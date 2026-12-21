@@ -1027,7 +1027,7 @@ pub fn analyze(
     // reason *no* analysis here can see. See `held_to_the_end`. Stretched
     // first, because a borrow's window is read from liveness and has to see
     // every value at its full length.
-    for (handle, through) in held_to_the_end(func, &mut regions) {
+    for (handle, through) in held_to_the_end(func, &mut regions, live) {
         live.hold_through(func, handle, |block| through.contains(&block));
     }
     let SlotOwnership {
@@ -1321,6 +1321,16 @@ fn control_flow(func: &Func) -> (Vec<Option<usize>>, Vec<rustc_hash::FxHashSet<u
 /// `super::undominated_names` applies to a frame object's names, through the same
 /// dominator walk.
 ///
+/// **Or the exit is entered without it.** An exit the definition reaches and
+/// does not dominate holds nothing of the handle's when neither the handle nor
+/// anything that names it is live into it or handed to it: the handle is given
+/// back on each edge into that exit, where the call ends on that path. A
+/// function's shared string-length throw, made at its first guard, is that
+/// exit for every handle made after the guard; refusing it released gtk-gir's
+/// input stream at its last read, before the read through its views (#1711).
+/// An exit that does receive a name -- a view of the handle as a block
+/// parameter -- still refuses.
+///
 /// **Every exit it reaches, not every exit.** An exit the definition does not
 /// reach has nothing to release, and asking for all of them made the rule a
 /// dead letter in Windows Runtime code: every `@ntsHresult` call branches to a
@@ -1333,6 +1343,7 @@ fn control_flow(func: &Func) -> (Vec<Option<usize>>, Vec<rustc_hash::FxHashSet<u
 fn held_to_the_end(
     func: &Func,
     regions: &mut CallRegions<'_>,
+    live: &liveness::Liveness,
 ) -> Vec<(ValueId, rustc_hash::FxHashSet<usize>)> {
     let held_by_something: rustc_hash::FxHashSet<ValueId> = func
         .values
@@ -1415,8 +1426,8 @@ fn held_to_the_end(
         if held_by_something.contains(&value) {
             continue;
         }
-        if let Some(through) = regions.value_held_through(value) {
-            found.push((value, through.clone()));
+        if let Some(through) = regions.handle_held_through(value, live) {
+            found.push((value, through));
         }
     }
     found
@@ -1432,13 +1443,36 @@ fn held_to_the_end(
 /// dominating everything; a block behind the entry's first branch, such as the
 /// generic body behind a `#whole` guard or anything past an early return, is
 /// the same case one step in.
+///
+/// **An exit entered without the value** is the one other case, and only for
+/// a counted foreign handle ([`Self::handle_held_through`]). A function's
+/// shared string-length throw (`lower::string_lengths`) is made at its first
+/// guard, so a handle made after that guard reaches it and does not dominate
+/// it. Where neither the handle nor anything that names it -- a view of it, or
+/// a block parameter some edge hands it to -- is live into that exit or
+/// handed to it, the exit reads nothing of the handle's: the handle is held
+/// through the blocks it dominates and given back on each edge into the exit
+/// (`rc`'s edge release), which is where the call ends on that path. Before
+/// this, such a handle fell back to a release at its last read (#1711).
 struct CallRegions<'a> {
     func: &'a Func,
     exits: Vec<BlockId>,
     idom: Vec<Option<BlockId>>,
     defined_in: Vec<Option<BlockId>>,
-    /// Per block, once asked: the blocks a value it defines is held through.
-    held: rustc_hash::FxHashMap<BlockId, Option<rustc_hash::FxHashSet<usize>>>,
+    /// Per block, once asked: the region a value it defines is held through.
+    held: rustc_hash::FxHashMap<BlockId, Option<Region>>,
+    /// Per value, once the first handle asks: what names it directly -- a
+    /// `Convert` or `FieldView` of it, or a block parameter an edge hands it
+    /// to.
+    named_by: Option<Vec<Vec<ValueId>>>,
+}
+
+/// What a block outside every cycle reaches.
+struct Region {
+    /// The blocks it reaches and dominates.
+    through: rustc_hash::FxHashSet<usize>,
+    /// The exits it reaches and does not dominate.
+    entered_apart: Vec<BlockId>,
 }
 
 impl<'a> CallRegions<'a> {
@@ -1467,6 +1501,7 @@ impl<'a> CallRegions<'a> {
             idom,
             defined_in,
             held: rustc_hash::FxHashMap::default(),
+            named_by: None,
         }
     }
 
@@ -1485,15 +1520,88 @@ impl<'a> CallRegions<'a> {
     /// than one object in a call or an exit it reaches can be entered
     /// without it.
     fn value_held_through(&mut self, value: ValueId) -> Option<&rustc_hash::FxHashSet<usize>> {
+        let region = self.region_of(value)?;
+        region.entered_apart.is_empty().then_some(&region.through)
+    }
+
+    /// [`Self::value_held_through`] for a counted foreign handle, which also
+    /// accepts an exit it reaches and does not dominate where nothing that
+    /// names it is live in or handed in (see [`CallRegions`]).
+    fn handle_held_through(
+        &mut self,
+        handle: ValueId,
+        live: &liveness::Liveness,
+    ) -> Option<rustc_hash::FxHashSet<usize>> {
+        let apart = self.region_of(handle)?.entered_apart.clone();
+        if !apart.is_empty() {
+            let names = self.names_of(handle);
+            for exit in apart {
+                let block = &self.func.blocks[exit.0 as usize];
+                if block.params.iter().any(|param| names.contains(param))
+                    || live.live_in(exit).iter().any(|value| names.contains(value))
+                {
+                    return None;
+                }
+            }
+        }
+        self.region_of(handle).map(|region| region.through.clone())
+    }
+
+    fn region_of(&mut self, value: ValueId) -> Option<&Region> {
         let block = self.defined_in.get(value.0 as usize).copied().flatten()?;
         if !self.held.contains_key(&block) {
-            let through = self.held_from(block);
-            self.held.insert(block, through);
+            let region = self.held_from(block);
+            self.held.insert(block, region);
         }
         self.held.get(&block).and_then(Option::as_ref)
     }
 
-    fn held_from(&self, block: BlockId) -> Option<rustc_hash::FxHashSet<usize>> {
+    /// The value and everything that names it, transitively.
+    fn names_of(&mut self, value: ValueId) -> rustc_hash::FxHashSet<ValueId> {
+        let func = self.func;
+        let named_by = self.named_by.get_or_insert_with(|| {
+            let mut named_by = vec![Vec::new(); func.values.len()];
+            for block in &func.blocks {
+                for &id in &block.ops {
+                    if let OpKind::Convert(inner) | OpKind::FieldView { value: inner, .. } =
+                        func.values[id.0 as usize].kind
+                    {
+                        named_by[inner.0 as usize].push(id);
+                    }
+                }
+                let edges: Vec<(BlockId, &[ValueId])> = match &block.terminator {
+                    super::Terminator::Jump { target, args } => vec![(*target, args)],
+                    super::Terminator::Branch {
+                        then_target,
+                        then_args,
+                        else_target,
+                        else_args,
+                        ..
+                    } => vec![(*then_target, then_args), (*else_target, else_args)],
+                    super::Terminator::Return(_)
+                    | super::Terminator::Unreachable
+                    | super::Terminator::FellThrough => Vec::new(),
+                };
+                for (target, args) in edges {
+                    let params = &func.blocks[target.0 as usize].params;
+                    for (arg, param) in args.iter().zip(params) {
+                        named_by[arg.0 as usize].push(*param);
+                    }
+                }
+            }
+            named_by
+        });
+        let mut names = rustc_hash::FxHashSet::default();
+        let mut queue = vec![value];
+        while let Some(at) = queue.pop() {
+            if names.insert(at) {
+                queue.extend(named_by[at.0 as usize].iter().copied());
+            }
+        }
+        names
+    }
+
+    fn held_from(&self, block: BlockId) -> Option<Region> {
         if self.exits.is_empty() || super::loops::in_a_cycle(self.func, block) {
             return None;
         }
@@ -1504,16 +1612,17 @@ impl<'a> CallRegions<'a> {
                 queue.extend(self.func.blocks[at.0 as usize].terminator.successors());
             }
         }
-        if !self
+        let entered_apart = self
             .exits
             .iter()
-            .filter(|exit| reached.contains(&(exit.0 as usize)))
-            .all(|exit| self.dominates(block, *exit))
-        {
-            return None;
-        }
+            .filter(|exit| reached.contains(&(exit.0 as usize)) && !self.dominates(block, **exit))
+            .copied()
+            .collect();
         reached.retain(|at| self.dominates(block, BlockId(u32::try_from(*at).unwrap_or(0))));
-        Some(reached)
+        Some(Region {
+            through: reached,
+            entered_apart,
+        })
     }
 }
 
@@ -6275,5 +6384,151 @@ mod tests {
             .expect("the handle just added");
         value.ty = super::HirType::PossiblyUndefined(Box::new(value.ty.clone()));
         assert!(super::holds_foreign_counts(&program));
+    }
+
+    fn handle(tag: &str) -> crate::hir::HirType {
+        crate::hir::HirType::NativePointer(crate::hir::native::Pointee::Opaque(
+            crate::hir::native::Handle {
+                tag: tag.to_owned(),
+                ancestors: vec!["GObject".to_owned()],
+                family: crate::hir::native::Family::GObject,
+                interface: false,
+                spelling: crate::hir::native::Spelling::Tag,
+            },
+        ))
+    }
+
+    /// `f(c) { b0: br c, b1, b2 } b1: unreachable  b2: { %1 = handle; %2 =
+    /// convert %1; br c, b1, b3 } b3: return`: a handle made after a shared
+    /// throwing exit (`b1`, a function's string-length throw) reaches it
+    /// without dominating it. With `through_param`, the edge from `b2` hands
+    /// the view `%2` to `b1`'s parameter, so the exit receives a name of the
+    /// handle.
+    fn after_a_shared_exit(through_param: bool) -> crate::hir::Func {
+        use crate::hir::{
+            Absent, Block, BlockId, ExactArithmetic, Func, HirType, Op, OpKind, Param, ParamShape,
+            Terminator, ValueId, facts::Facts,
+        };
+        let origin = nts_semantic_schema::Origin::source(nts_diagnostics::Location {
+            file: nts_diagnostics::SourceId(0),
+            span: nts_diagnostics::Span::new(0, 1),
+        });
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        };
+        let mut values = vec![
+            op(OpKind::Param(0), HirType::Bool),
+            op(OpKind::ConstNull, handle("GInputStream")),
+            op(OpKind::Convert(ValueId(1)), handle("GMemoryInputStream")),
+        ];
+        let (exit_params, from_entry, from_handle, entry_ops) = if through_param {
+            values.push(op(OpKind::BlockParam(0), handle("GMemoryInputStream")));
+            values.push(op(OpKind::ConstNull, handle("GMemoryInputStream")));
+            let names = |at| vec![ValueId(at)];
+            (names(3), names(4), names(2), vec![ValueId(0), ValueId(4)])
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), vec![ValueId(0)])
+        };
+        Func {
+            name: "f".to_owned(),
+            params: vec![Param {
+                name: "c".to_owned(),
+                ty: HirType::Bool,
+                origin: origin.clone(),
+                shape: ParamShape::Ordinary,
+                known: Facts::TOP,
+                written: None,
+            }],
+            return_type: HirType::Void,
+            written_return: None,
+            validation: None,
+            written_return_elements: Vec::new(),
+            result_absent: Absent::Impossible,
+            values,
+            blocks: vec![
+                Block {
+                    params: Vec::new(),
+                    ops: entry_ops,
+                    terminator: Terminator::Branch {
+                        cond: ValueId(0),
+                        then_target: BlockId(1),
+                        then_args: from_entry,
+                        else_target: BlockId(2),
+                        else_args: Vec::new(),
+                    },
+                },
+                Block {
+                    params: exit_params,
+                    ops: Vec::new(),
+                    terminator: Terminator::Unreachable,
+                },
+                Block {
+                    params: Vec::new(),
+                    ops: vec![ValueId(1), ValueId(2)],
+                    terminator: Terminator::Branch {
+                        cond: ValueId(0),
+                        then_target: BlockId(1),
+                        then_args: from_handle,
+                        else_target: BlockId(3),
+                        else_args: Vec::new(),
+                    },
+                },
+                Block {
+                    params: Vec::new(),
+                    ops: Vec::new(),
+                    terminator: Terminator::Return(None),
+                },
+            ],
+            origin: origin.clone(),
+            exported: false,
+            raises: false,
+            initializes_receiver: false,
+            abstract_declaration: false,
+            async_result: None,
+            frame: None,
+            obligations: Vec::new(),
+            exact: ExactArithmetic::default(),
+        }
+    }
+
+    /// A handle made after a shared exit it does not dominate is still held
+    /// to the end when that exit is entered without it: through the blocks
+    /// it dominates, given back on the edge into the exit (#1711). The
+    /// region's own rule, which every exit must be dominated for, still says
+    /// no.
+    #[test]
+    fn a_handle_is_held_past_a_shared_exit_entered_without_it() {
+        use crate::hir::ValueId;
+        let func = after_a_shared_exit(false);
+        let live = super::liveness::analyze(&func).expect("complete liveness");
+        let mut regions = super::CallRegions::of(&func);
+        let through = regions
+            .handle_held_through(ValueId(1), &live)
+            .expect("held past the shared exit");
+        let mut blocks: Vec<usize> = through.into_iter().collect();
+        blocks.sort_unstable();
+        assert_eq!(blocks, vec![2, 3]);
+        assert!(regions.value_held_through(ValueId(1)).is_none());
+        assert_eq!(
+            super::held_to_the_end(&func, &mut regions, &live)
+                .into_iter()
+                .map(|(handle, _)| handle)
+                .collect::<Vec<_>>(),
+            vec![ValueId(1), ValueId(2)]
+        );
+    }
+
+    /// The control: the same exit receiving a view of the handle through a
+    /// block parameter reads the handle, so nothing holds it past that exit.
+    #[test]
+    fn a_shared_exit_that_receives_a_view_of_the_handle_refuses_the_hold() {
+        use crate::hir::ValueId;
+        let func = after_a_shared_exit(true);
+        let live = super::liveness::analyze(&func).expect("complete liveness");
+        let mut regions = super::CallRegions::of(&func);
+        assert!(regions.handle_held_through(ValueId(1), &live).is_none());
+        assert!(regions.handle_held_through(ValueId(2), &live).is_none());
     }
 }

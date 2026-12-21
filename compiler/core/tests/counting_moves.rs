@@ -162,19 +162,22 @@ fn a_handed_back_receiver_is_a_move() {
 /// block can reach. Each function reads a chain out of a slot and only then
 /// overwrites the slot, and the overwrite, reachable round a loop or after
 /// the reads, made every read in the chain copy and release. What is left is
-/// the overwrite's own retain and release, and, on each throwing path, the
-/// release of the parameter the throw abandons. Counts on main before the
-/// change: 16, 2, 5 and 6.
+/// the overwrite's own retain and release; a throwing path that ends the
+/// process gives back nothing. Counts on main before the change: 16, 2, 5 and
+/// 6.
 #[test]
 fn a_borrow_ends_at_its_last_read() {
     let prepared = counted("a-borrow-ends-at-its-last-read");
     // `old.next!.value + old.next!.back!.value`, then `ring[slot] = fresh`.
-    // The overwrite gives back what the slot held, and each of the three
-    // throwing paths gives back the `fresh` it was handed. The earlier array
-    // load still anchors the borrowed chain even though it could pair with
-    // the final store. Choosing the take first raises the count to 11.
-    // Reusing the checked field read to remove the redundant guard is #998.
-    assert_eq!(counting_in(&prepared, "replaceAfterBranches"), 4);
+    // The overwrite gives back what the slot held. The three throwing paths
+    // end the process (`nts_uncaught`), so the edges into them give back
+    // nothing, as the throwing blocks themselves give back nothing after
+    // their terminal call (#1711): each of them gave back the `fresh` it was
+    // handed before. The earlier array load still anchors the borrowed chain
+    // even though it could pair with the final store. Choosing the take first
+    // raises the count. Reusing the checked field read to remove the
+    // redundant guard is #998.
+    assert_eq!(counting_in(&prepared, "replaceAfterBranches"), 1);
     // The store pairs with the load of `old.next`, which takes the slot's
     // reference rather than borrowing it: a take is a load fewer than a
     // borrow followed by a store that has to read the slot again.
@@ -204,13 +207,16 @@ fn a_loop_latch_forwards_captured_cells() {
 fn a_store_before_the_last_read_still_ends_the_borrow() {
     let prepared = counted_at("programs", "a-borrow-read-around-the-store-that-ends-it");
     for (after, before, kept, copied) in [
-        ("afterBranches", "beforeBranches", 5, 14),
+        // `beforeBranches`, `beforeLoop` and `beforeCarried` count fewer than
+        // they did (14, 10 and 9): an edge into a throw that ends the process
+        // gives nothing back (#1711).
+        ("afterBranches", "beforeBranches", 5, 13),
         ("afterCall", "beforeCall", 2, 5),
         // `before`'s exit where `next.next` is null releases nothing: its
         // own test proves the reference null on that edge.
         ("afterEarlyExit", "beforeEarlyExit", 4, 9),
-        ("afterLoop#whole", "beforeLoop#whole", 4, 10),
-        ("afterCarried#whole", "beforeCarried#whole", 3, 9),
+        ("afterLoop#whole", "beforeLoop#whole", 4, 8),
+        ("afterCarried#whole", "beforeCarried#whole", 3, 8),
         ("afterThrow", "beforeThrow", 4, 9),
     ] {
         assert_eq!(counting_in(&prepared, after), kept, "{after}");

@@ -258,6 +258,14 @@ fn insert_into(
     let grown = super::appended_results::consumed_left_sides(func);
     let arriving = last_use::arriving(func);
     let frame_names = last_use::frame_names(func, &stores)?;
+    // Which blocks end the process in a terminal call (`terminal_call` below).
+    // Read before the blocks are taken out, because an edge asks it of the
+    // block it lands in.
+    let terminal: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|block| terminal_call(func, summaries, block).is_some())
+        .collect();
     let blocks = std::mem::take(&mut func.blocks);
     let mut rebuilt = Vec::with_capacity(blocks.len());
     // Blocks created to hold an edge's releases. Appended after the originals,
@@ -267,10 +275,7 @@ fn insert_into(
 
     for (index, block) in blocks.into_iter().enumerate() {
         let at = BlockId(u32::try_from(index).unwrap_or(0));
-        let terminal_call = block.ops.last().copied().filter(|id| {
-            matches!(block.terminator, super::Terminator::Unreachable)
-                && summaries.exit.terminates(&func.value(*id).kind)
-        });
+        let terminal_call = terminal_call(func, summaries, &block);
         let Counted {
             mut ops,
             moved,
@@ -354,10 +359,20 @@ fn insert_into(
                 // have other ways in, which a proof for the block must agree
                 // with (a refusal's shared answer, `hir::destinations`).
                 let proven = own::proves_null_by(func, &block.terminator, successor.0 as usize);
+                // An edge into a block that ends the process gives nothing
+                // back, as that block itself gives nothing back after its
+                // terminal call: nothing runs after it, and what the block
+                // reads is live into it, so never dying here. A function's
+                // shared string-length throw is such a block for every guard
+                // the function has, and every handle held to the end
+                // (`own::held_to_the_end`) would otherwise be released on each
+                // of those edges: cold code the per-guard throws never had.
+                let ends = terminal[successor.0 as usize];
                 let mut dying: Vec<ValueId> = ordered(func, layouts, &map, live.available(at))
                     .into_iter()
                     .filter(|value| {
-                        !live.live_in(successor).contains(value)
+                        !ends
+                            && !live.live_in(successor).contains(value)
                             && !moved.contains(value)
                             && !early.contains(value)
                             && !map.borrowed(*value)
@@ -609,6 +624,15 @@ fn release_at_last_use(
 /// pass different things, and where a value's reference goes depends on which
 /// arm runs. A `Branch` condition is a `bool` and so is never counted, which is
 /// why it does not appear here.
+/// The call a block ends the process with, where it does: its last op, a
+/// terminal call (`outcomes::Exit::terminates`), before `Unreachable`.
+fn terminal_call(func: &Func, summaries: &own::Summaries, block: &super::Block) -> Option<ValueId> {
+    block.ops.last().copied().filter(|id| {
+        matches!(block.terminator, super::Terminator::Unreachable)
+            && summaries.exit.terminates(&func.value(*id).kind)
+    })
+}
+
 fn edges_of(terminator: &super::Terminator) -> Vec<(BlockId, Vec<ValueId>)> {
     match terminator {
         super::Terminator::Jump { target, args } => vec![(*target, args.clone())],
@@ -2004,6 +2028,143 @@ mod tests {
                 .iter()
                 .all(|v| !matches!(func.values[v.0 as usize].kind, OpKind::Release(ValueId(2)))),
             "the early exit releases a handle it never saw"
+        );
+    }
+
+    /// `f(n) { %1 = s(n); %2 = s(n); br ok(), b1, b2 } b1: { nts_uncaught(%2);
+    /// <end> } b2: { return later(%1) }`, in a program whose uncaught
+    /// exception ends the process. `%1` dies on the edge into `b1`; `%2` is
+    /// what `b1`'s call reads. With `returns`, `b1` ends in `return` instead,
+    /// so it does not end the process. With `handed`, the edge hands `%2` to
+    /// `b1`'s parameter `%6`, which the terminal call reads: a value dying on
+    /// the edge that the block still reads.
+    fn into_an_exit(returns: bool, handed: bool) -> Program {
+        let values = vec![
+            op(OpKind::Param(0), number()),                           // %0
+            call("nts_number_to_string", vec![ValueId(0)], string()), // %1
+            call("nts_number_to_string", vec![ValueId(0)], string()), // %2
+            call("ok", Vec::new(), HirType::Bool),                    // %3
+            call(
+                "nts_uncaught",
+                vec![ValueId(if handed { 6 } else { 2 })],
+                HirType::Void,
+            ), // %4
+            call("later", vec![ValueId(1)], number()),                // %5
+            op(OpKind::BlockParam(0), string()),                      // %6
+        ];
+        let mut program = straight(op(OpKind::Param(0), number()), Vec::new());
+        program.entry_unwind = Some(crate::hir::EntryUnwind::Terminal);
+        let func = &mut program.funcs[0];
+        func.values = values;
+        func.blocks = vec![
+            Block {
+                params: Vec::new(),
+                ops: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)],
+                terminator: Terminator::Branch {
+                    cond: ValueId(3),
+                    then_target: crate::hir::BlockId(1),
+                    then_args: if handed { vec![ValueId(2)] } else { Vec::new() },
+                    else_target: crate::hir::BlockId(2),
+                    else_args: Vec::new(),
+                },
+            },
+            Block {
+                params: if handed { vec![ValueId(6)] } else { Vec::new() },
+                ops: vec![ValueId(4)],
+                terminator: if returns {
+                    Terminator::Return(Some(ValueId(0)))
+                } else {
+                    Terminator::Unreachable
+                },
+            },
+            Block {
+                params: Vec::new(),
+                ops: vec![ValueId(5)],
+                terminator: Terminator::Return(Some(ValueId(5))),
+            },
+        ];
+        insert(&mut program).expect("complete RC analysis");
+        program
+    }
+
+    /// Where each of `%1` and `%2` is released, as the block each release
+    /// leads into or sits in: `(value, block)`.
+    fn releases_reaching(program: &Program) -> Vec<(u32, usize)> {
+        let func = &program.funcs[0];
+        let mut found = Vec::new();
+        for (at, block) in func.blocks.iter().enumerate() {
+            for id in &block.ops {
+                if let OpKind::Release(value) = func.values[id.0 as usize].kind {
+                    // An edge's own block lands in one successor; an original
+                    // block is where its release runs.
+                    let landing = match block.terminator {
+                        Terminator::Jump { target, .. } if at >= 3 => target.0 as usize,
+                        _ => at,
+                    };
+                    found.push((value.0, landing));
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// An edge into a block that ends the process releases nothing: not `%1`,
+    /// dead on that edge, and not `%2`, which the terminal call still reads
+    /// and nothing gives back after it. The other edge still gives `%2` back.
+    #[test]
+    fn an_edge_into_a_terminal_exit_gives_nothing_back() {
+        let program = into_an_exit(false, false);
+        let releases = releases_reaching(&program);
+        assert!(
+            releases.iter().all(|(_, block)| *block != 1),
+            "released on the way into the terminal exit: {releases:?}"
+        );
+        assert!(
+            releases.contains(&(2, 2)),
+            "%2 still dies on the other edge: {releases:?}"
+        );
+        assert!(
+            releases.contains(&(1, 2)),
+            "%1 still dies after `later`: {releases:?}"
+        );
+    }
+
+    /// A value the edge hands to the terminal block, whose terminal call reads
+    /// it: read before the end, and given back nowhere on the way, since
+    /// nothing runs after the call.
+    #[test]
+    fn a_value_handed_into_a_terminal_exit_is_read_and_never_given_back() {
+        let program = into_an_exit(false, true);
+        let releases = releases_reaching(&program);
+        assert!(
+            releases
+                .iter()
+                .all(|(value, block)| *block != 1 && *value != 6),
+            "released on the way into the terminal exit: {releases:?}"
+        );
+        let func = &program.funcs[0];
+        assert!(
+            func.blocks[1]
+                .ops
+                .iter()
+                .any(|id| matches!(&func.values[id.0 as usize].kind, OpKind::Call { args, .. } if args == &vec![ValueId(6)])),
+            "the terminal call still reads what it was handed"
+        );
+    }
+
+    /// The control: the same exit returning, so the call goes on after it,
+    /// gives `%1` back on the edge into it and `%2` after its read.
+    #[test]
+    fn an_edge_into_a_returning_exit_gives_back_what_dies_on_it() {
+        let releases = releases_reaching(&into_an_exit(true, false));
+        assert!(
+            releases.contains(&(1, 1)),
+            "%1 dies on the edge into the exit: {releases:?}"
+        );
+        assert!(
+            releases.contains(&(2, 1)),
+            "%2 dies in the exit: {releases:?}"
         );
     }
 

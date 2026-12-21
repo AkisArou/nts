@@ -277,6 +277,13 @@ fn analyze_using(
     // its own either (`own::views_borrow`): the same rule, for the same
     // reason. Where the view does take one, the handle living longer costs a
     // later release and nothing else.
+    //
+    // **To the root, not one step.** A view of a view keeps the handle alive
+    // too: a `GMemoryInputStream *` made as the `GInputStream *` its
+    // constructor answers, then passed as the `GInputStream *` a read takes,
+    // is two conversions from the handle that owns the reference. Adding
+    // only the nearer view left the handle dead in a block that read the
+    // outer one, and its release came before the read (gtk-gir's `read`).
     let viewed = counted_views(func, control)?;
 
     control.take(count.saturating_mul(3))?;
@@ -330,9 +337,11 @@ fn analyze_using(
                 control.take(named.len())?;
                 entering.extend(named.iter().copied());
             }
-            if let Some(handle) = viewed.get(&value) {
+            let mut view = value;
+            while let Some(&handle) = viewed.get(&view) {
                 control.take(1)?;
-                entering.insert(*handle);
+                entering.insert(handle);
+                view = handle;
             }
         }
         control.take(defined[index].len())?;
@@ -786,6 +795,72 @@ pub(in crate::hir) mod tests {
             result_absent: crate::hir::Absent::Impossible,
             validation: None,
             written_return_elements: Vec::new(),
+        }
+    }
+
+    fn gobject_handle(tag: &str) -> HirType {
+        HirType::NativePointer(crate::hir::native::Pointee::Opaque(
+            crate::hir::native::Handle {
+                tag: tag.to_owned(),
+                ancestors: vec!["GObject".to_owned()],
+                family: crate::hir::native::Family::GObject,
+                interface: false,
+                spelling: crate::hir::native::Spelling::Tag,
+            },
+        ))
+    }
+
+    /// `f(h) { %1 = convert h; ... %n = convert %(n-1); jump b1 } b1 { return %n }`:
+    /// the handle reached through `views` conversions, the outermost read in
+    /// a later block.
+    fn viewed_through(views: u32) -> Func {
+        let mut func = branching();
+        func.params[0].ty = gobject_handle("GMemoryInputStream");
+        func.values = vec![Op {
+            kind: OpKind::Param(0),
+            ty: gobject_handle("GMemoryInputStream"),
+            origin: origin(),
+        }];
+        for at in 1..=views {
+            func.values.push(Op {
+                kind: OpKind::Convert(ValueId(at - 1)),
+                ty: gobject_handle(if at % 2 == 0 {
+                    "GMemoryInputStream"
+                } else {
+                    "GInputStream"
+                }),
+                origin: origin(),
+            });
+        }
+        func.return_type = gobject_handle("GInputStream");
+        func.blocks = vec![
+            Block {
+                params: Vec::new(),
+                ops: (0..=views).map(ValueId).collect(),
+                terminator: Terminator::Jump {
+                    target: BlockId(1),
+                    args: Vec::new(),
+                },
+            },
+            Block {
+                params: Vec::new(),
+                ops: Vec::new(),
+                terminator: Terminator::Return(Some(ValueId(views))),
+            },
+        ];
+        func
+    }
+
+    #[test]
+    fn a_view_of_a_view_keeps_its_handle_live() {
+        for views in [1, 2, 3] {
+            let live = analyze(&viewed_through(views)).expect("complete liveness");
+            for at in 0..=views {
+                assert!(
+                    live.live_in(BlockId(1)).contains(&ValueId(at)),
+                    "{views} views: %{at} must be live where the outermost is read"
+                );
+            }
         }
     }
 

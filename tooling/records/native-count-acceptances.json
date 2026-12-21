@@ -50,6 +50,30 @@
       "issue": 1524
     },
     {
+      "path": "benchmarks/cases/json-serialize",
+      "backend": "c",
+      "perOp": 129736,
+      "source": "6964fbdea0f812d1a6522ac8299ecf62fff008387f9c9a745c0fed97eccebf2d",
+      "driver": "41096bf0fc80e909c4146681c54821bf4ff2305617e7c45b8339c47e05bd910e",
+      "commit": "dee500ba8e757751ec11b665cb37351071823483",
+      "evidence": "~/.cache/nts-scratch/1711/evidence/count-rises-dee500ba.md",
+      "sha256": "a98f4b6c14b9d2f03708d69c331a38ea347495eedf6b56eef1f0d95e8dfe2f08",
+      "decision": "count-rise-1711-json-serialize on #1711 (2026-12-21). Owner accepted json-serialize's rise from giving nothing back on edges into a terminal throw: C 129683 -> 129736 per op (+4.07 bp), LLVM 129678 -> 129732 (+4.17 bp); clang keeps a loop-invariant pointer in a register and spills the loop counter on a strictly smaller program.",
+      "issue": 1711
+    },
+    {
+      "path": "benchmarks/cases/json-serialize",
+      "backend": "llvm",
+      "perOp": 129732,
+      "source": "6964fbdea0f812d1a6522ac8299ecf62fff008387f9c9a745c0fed97eccebf2d",
+      "driver": "41096bf0fc80e909c4146681c54821bf4ff2305617e7c45b8339c47e05bd910e",
+      "commit": "dee500ba8e757751ec11b665cb37351071823483",
+      "evidence": "~/.cache/nts-scratch/1711/evidence/count-rises-dee500ba.md",
+      "sha256": "a98f4b6c14b9d2f03708d69c331a38ea347495eedf6b56eef1f0d95e8dfe2f08",
+      "decision": "count-rise-1711-json-serialize on #1711 (2026-12-21). Owner accepted json-serialize's rise from giving nothing back on edges into a terminal throw: C 129683 -> 129736 per op (+4.07 bp), LLVM 129678 -> 129732 (+4.17 bp); clang keeps a loop-invariant pointer in a register and spills the loop counter on a strictly smaller program.",
+      "issue": 1711
+    },
+    {
       "path": "benchmarks/cases/map-and-set",
       "backend": "c",
       "perOp": 111365,

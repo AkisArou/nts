@@ -22,6 +22,18 @@
 #
 # `escape` passing fails this script: the gap closed, or the check went blind,
 # and whichever it was, the expectation here has to change with it.
+#
+# Two more pairs, each a fixture and the control that differs from it in one
+# thing (#1711):
+#
+#   guarded        `lifetime` with a string built before the buffer, so the
+#                  buffer is made after the function's shared string-length
+#                  throw, an exit it reaches and does not dominate. It is
+#                  still held to the end; `lifetime` is its control.
+#   views / view   a stream made in a loop, so released at its last read, and
+#                  read after a branch through a view of a view (`views`) or,
+#                  the same stream over the same bytes, with no view (`view`,
+#                  the control). The read must be that last read.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 out=${1:-"$root/target/interop/gtk-iter-lifetime"}
@@ -78,7 +90,14 @@ for mode in nogc rc; do
   "$nts" build "$source/tsconfig.json" --out "$out/$mode" $flag
   # shellcheck disable=SC2086
   "$nts" build "$source/escape/tsconfig.json" --out "$out/$mode" $flag
+  for arm in guarded views view; do
+    # shellcheck disable=SC2086
+    "$nts" build "$source/$arm/tsconfig.json" --out "$out/$mode" $flag
+  done
   for product in lifetime lifetime-llvm; do check "$product" "lifetime hello world 6 11 " same; done
+  for product in guarded guarded-llvm; do check "$product" "guarded seven hello world 6 11 " same; done
+  for product in views views-llvm; do check "$product" "views 2:104,105 2:104,106 " same; done
+  for product in view view-llvm; do check "$product" "view 2:104,105 2:104,106 " same; done
   for product in escape escape-llvm; do check "$product" "escape 6 119 " differs; done
 done
-echo "a buffer outlives its iterators where a name holds it, and the escaping gap is still the recorded one: OK"
+echo "a buffer outlives its iterators where a name holds it, a stream its reads through views, and the escaping gap is still the recorded one: OK"
