@@ -2353,6 +2353,10 @@ fn call_text(
         _ => target.to_owned(),
     };
 
+    // The class a runtime or native helper hands its result back without:
+    // a conversion of the *value*, so it belongs to the assignment below and
+    // not to the call, which a discarded result still makes.
+    let mut handed_back = None;
     let call = if let Callee::Closure { slot } = callee {
         let signature = closure_signature(func, value, args, context.program, origin)?;
         let slot = native_column(context.program, *slot, origin)?;
@@ -2375,13 +2379,15 @@ fn call_text(
         let entry = dispatched_entry(context, *slot, &receiver, origin)?;
         format!("(({signature}){entry})({})", arguments.join(", "))
     } else if let Callee::Native(native) = callee {
-        native_call_expression(
+        let (call, managed) = native_call_expression(
             native,
             &arguments,
             context.program,
             &func.values[value.0 as usize].ty,
             origin,
-        )?
+        )?;
+        handed_back = managed;
+        call
     } else if matches!(callee, Callee::External(_))
         && matches!(
             func.values[value.0 as usize].kind,
@@ -2400,19 +2406,25 @@ fn call_text(
     } else if erases_result(callee) {
         // The runtime header returns a header pointer; the expression carries
         // the concrete managed type supplied by lowering.
-        let wanted = c_type_of(context.program, &func.values[value.0 as usize].ty, origin)?;
-        format!("({wanted}){}({})", call_name, arguments.join(", "))
+        handed_back = Some(c_type_of(
+            context.program,
+            &func.values[value.0 as usize].ty,
+            origin,
+        )?);
+        format!("{}({})", call_name, arguments.join(", "))
     } else {
         format!("{}({})", call_name, arguments.join(", "))
     };
 
+    // A table entry is typed with the declared class's header; the value is
+    // the static type's object.
     let wanted = &func.values[value.0 as usize].ty;
-    let call = if matches!(callee, Callee::Closure { .. } | Callee::Virtual { .. })
+    let dispatched = if matches!(callee, Callee::Closure { .. } | Callee::Virtual { .. })
         && matches!(wanted, HirType::Managed(ManagedType::Object(_)))
     {
-        format!("({})({call})", c_type_of(context.program, wanted, origin)?)
+        Some(c_type_of(context.program, wanted, origin)?)
     } else {
-        call
+        None
     };
     let cast = call_result_cast(declared, wanted, context, origin)?;
 
@@ -2424,7 +2436,20 @@ fn call_text(
     // through its own mangled C name, not the helper's.
     context.record_unicode_call(callee);
 
+    // Every conversion above is of the result, so each is spelled only where
+    // the result is assigned. A discarded result is a bare call statement:
+    // converting a value nobody reads is an expression whose result is unused.
+    // Nothing is owed for it here: a result that must be given back has its
+    // release, which reads it, so it is assigned.
     Ok(if context.read.contains(&value) {
+        let call = match handed_back {
+            Some(ty) => format!("({ty}){call}"),
+            None => call,
+        };
+        let call = match dispatched {
+            Some(ty) => format!("({ty})({call})"),
+            None => call,
+        };
         match cast {
             Some(ty) => format!("{name} = ({ty}){call};"),
             None => format!("{name} = {call};"),
@@ -2548,19 +2573,22 @@ fn call_result_cast(
         .transpose()
 }
 
+/// A native call, and the managed class its result converts to where it is
+/// read: the caller spells that conversion only on an assignment.
 fn native_call_expression(
     target: &nts_core::hir::native::Function,
     arguments: &[String],
     program: &Emission<'_>,
     result: &HirType,
     origin: &Origin,
-) -> Result<String, Diagnostic> {
+) -> Result<(String, Option<String>), Diagnostic> {
     // A record crosses by value: each one read from the storage its argument
     // points at, and a record result assigned through the destination.
     let (arguments, destination) = by_value_arguments(target, arguments);
     let arguments = arguments.as_slice();
-    // A send is refused a managed ABI where it is read, so the cast below is
-    // the whole of it.
+    // A send is refused a managed ABI where it is read, so the conversion
+    // below is the whole of it.
+    let mut managed = None;
     let call = if target.convention == nts_core::hir::native::Convention::Variable {
         // A constant: the variable itself, read where the value is used.
         program.native_name(target).to_owned()
@@ -2568,20 +2596,18 @@ fn native_call_expression(
         objc::send_expression(target, send, arguments)
     } else if let Some(vtable) = &target.vtable {
         com::vtable_expression(target, vtable, arguments)
-    } else if matches!(target.result, nts_core::hir::native::Type::Managed(_)) {
-        let wanted = c_type_of(program, result, origin)?;
-        format!(
-            "({wanted}){}({})",
-            program.native_name(target),
-            arguments.join(", ")
-        )
     } else {
+        if matches!(target.result, nts_core::hir::native::Type::Managed(_)) {
+            managed = Some(c_type_of(program, result, origin)?);
+        }
         format!("{}({})", program.native_name(target), arguments.join(", "))
     };
-    Ok(match destination {
+    // A record result (the destination) and a managed one are exclusive.
+    let call = match destination {
         Some(destination) => format!("*{destination} = {call}"),
         None => call,
-    })
+    };
+    Ok((call, managed))
 }
 
 /// The C arguments of a call through which records cross by value: `*vN` for

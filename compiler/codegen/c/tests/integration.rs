@@ -49,6 +49,9 @@ mod com_output_kinds;
 #[path = "com_status.rs"]
 mod com_status;
 
+#[path = "discarded_results.rs"]
+mod discarded_results;
+
 #[path = "dispatch_abi.rs"]
 mod dispatch_abi;
 
