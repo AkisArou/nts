@@ -72,24 +72,24 @@ fn an_environment_is_isolated_clocked_bounded_and_lets_go() {
         String::from_utf8_lossy(&compiled.stderr)
     );
 
-    let mut command = crate::common::bounded_java(&java);
-    command
+    let ran = nts_codegen_jvm::toolchain::command(&java)
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("EnvTest");
-    let ran = command.run();
-    let said = ran.stdout().trim().to_owned();
+        .arg("EnvTest")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
     assert!(
-        ran.success(),
-        "the environment test failed:\n{}",
-        ran.report()
+        ran.status.success(),
+        "the environment test failed:\n{said}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
     );
     // The **count**, not only the zero. A suite that stopped running half its
     // cases reports no failures perfectly well, which is the assertion
     // `android.rs` already makes about `PASS: 11` and the one every other
     // driver here was missing.
-    assert!(said.ends_with("25 checks, 0 failures"), "{said}");
+    assert!(said.ends_with("26 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -127,15 +127,19 @@ fn a_rejection_keeps_the_tag_it_arrived_with() {
         "the reject driver did not compile:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let mut command = crate::common::bounded_java(&java);
-    command
+    let ran = nts_codegen_jvm::toolchain::command(&java)
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("RejectTest");
-    let ran = command.run();
-    let said = ran.stdout().trim().to_owned();
-    assert!(ran.success(), "the reject test failed:\n{}", ran.report());
+        .arg("RejectTest")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
+    assert!(
+        ran.status.success(),
+        "the reject test failed:\n{said}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
     assert!(said.ends_with("10 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -176,18 +180,18 @@ fn one_default_environment_and_one_lane_owns_it() {
         "the default-lane driver did not compile:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let mut command = crate::common::bounded_java(&java);
-    command
+    let ran = nts_codegen_jvm::toolchain::command(&java)
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
-        .arg("DefaultLaneTest");
-    let ran = command.run();
-    let said = ran.stdout().trim().to_owned();
+        .arg("DefaultLaneTest")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
     assert!(
-        ran.success(),
-        "the default-lane test failed:\n{}",
-        ran.report()
+        ran.status.success(),
+        "the default-lane test failed:\n{said}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
     );
     assert!(said.ends_with("5 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -232,16 +236,20 @@ fn closing_under_arriving_completions_loses_nothing() {
         "the close-race driver did not compile:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let mut command = crate::common::bounded_java(&java);
-    command
+    let ran = nts_codegen_jvm::toolchain::command(&java)
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
         .arg("CloseRaceTest")
-        .arg("60");
-    let ran = command.run();
-    let said = ran.stdout().trim().to_owned();
-    assert!(ran.success(), "the close race failed:\n{}", ran.report());
+        .arg("60")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
+    assert!(
+        ran.status.success(),
+        "the close race failed:\n{said}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
     // The **count**, not only the zero. A suite that stopped running half its
     // cases reports no failures perfectly well, which is the assertion
     // `android.rs` already makes about `PASS: 11` and the one every other
@@ -276,27 +284,27 @@ fn close_waits_for_delayed_credits_without_losing_notifications() {
         String::from_utf8_lossy(&compiled.stderr)
     );
     for (driver, args, expected) in [
-        ("CloseDelayTest", vec!["join-first"], "4 checks, 0 failures"),
-        ("CloseDelayTest", vec![], "5 checks, 0 failures"),
+        ("CloseDelayTest", vec!["join-first"], "5 checks, 0 failures"),
+        ("CloseDelayTest", vec![], "6 checks, 0 failures"),
         (
             "nts.rt.CloseParkWindowTest",
             vec![],
             "14 checks, 0 failures",
         ),
     ] {
-        let mut command = crate::common::bounded_java(&java);
-        command
+        let ran = nts_codegen_jvm::toolchain::command(&java)
             .arg("-Xverify:all")
             .arg("-cp")
             .arg(format!("{}:{}", jar.display(), dir.display()))
             .arg(driver)
-            .args(args);
-        let ran = command.run();
-        let said = ran.stdout();
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
         assert!(
-            ran.success() && said.trim().ends_with(expected),
-            "{driver}:\n{}",
-            ran.report()
+            ran.status.success() && said.trim().ends_with(expected),
+            "{driver}:\n{said}\n{}",
+            String::from_utf8_lossy(&ran.stderr)
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

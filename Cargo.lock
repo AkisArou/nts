@@ -466,7 +466,6 @@ name = "nts-codegen-jvm"
 version = "0.0.0"
 dependencies = [
  "camino",
- "nix",
  "nts-build",
  "nts-codegen-common",
  "nts-core",

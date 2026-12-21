@@ -24,15 +24,6 @@ import nts.rt.NtsSocket;
  * acceptable for *every* host, against an honest server, silently.
  */
 public final class TlsTest {
-    /**
-     * The connect timeout every connect here passes: none. A timeout measured
-     * the wall clock, and under load a loopback handshake took longer than
-     * the 2 s one did. A connect that never completes leaves its worker in
-     * `connect` and the owner parked in `drain`, which the harness running
-     * this driver ends as a hang (`compiler/test-support/bounded_run.rs`).
-     */
-    static final int NO_TIMEOUT = 0;
-
     static int failures;
     /**
      * How many checks ran, printed beside the failures.
@@ -90,7 +81,7 @@ public final class TlsTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result result = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), host, port, true, NO_TIMEOUT, result, result);
+            NtsSocket.connect(env, NtsEnv.launch(env), host, port, true, 4000, result, result);
             NtsEnv.drain(env);
             if (!Double.isNaN(result.value) && result.name == null) { NtsSocket.close(result.value); }
             return result;

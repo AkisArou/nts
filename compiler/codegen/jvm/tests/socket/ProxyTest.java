@@ -32,15 +32,6 @@ import nts.rt.NtsSocket;
  * the test rather than either half.
  */
 public final class ProxyTest {
-    /**
-     * The connect timeout every connect here passes: none. A timeout measured
-     * the wall clock, and under load a loopback handshake took longer than
-     * the 2 s one did. A connect that never completes leaves its worker in
-     * `connect` and the owner parked in `drain`, which the harness running
-     * this driver ends as a hang (`compiler/test-support/bounded_run.rs`).
-     */
-    static final int NO_TIMEOUT = 0;
-
     static int failures;
     /**
      * How many checks ran, printed beside the failures.
@@ -350,7 +341,7 @@ public final class ProxyTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result connected = new Result();
-            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT,
+            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 4000,
                 "127.0.0.1", proxy.port(), NtsSocket.HTTP_PROXY, connected, connected);
             NtsEnv.drain(env);
             check(connected.settled == 1, "the tunnel settled " + connected.settled + " times");
@@ -406,7 +397,7 @@ public final class ProxyTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result connected = new Result();
-            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT,
+            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 4000,
                 "127.0.0.1", proxy.port(), NtsSocket.HTTP_PROXY, connected, connected);
             NtsEnv.drain(env);
             check(connected.name == null,
@@ -439,7 +430,7 @@ public final class ProxyTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result result = new Result();
-            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT,
+            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 4000,
                 "127.0.0.1", proxy.port(), NtsSocket.HTTP_PROXY, result, result);
             NtsEnv.drain(env);
             check(result.settled == 1, "a refused tunnel settled " + result.settled + " times");
@@ -463,10 +454,7 @@ public final class ProxyTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result connected = new Result();
-            // The platform's SOCKS client spends a connect timeout on the
-            // whole negotiation, this server's replies included, so with one a
-            // server thread kept off a core failed a correct hop (`NO_TIMEOUT`).
-            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT,
+            NtsSocket.connectVia(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 4000,
                 "127.0.0.1", server.port(), NtsSocket.SOCKS_PROXY, connected, connected);
             NtsEnv.drain(env);
             check(connected.name == null,
@@ -522,7 +510,7 @@ public final class ProxyTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result result = new Result();
-            NtsSocket.connectVia(env, NtsEnv.launch(env), asking, secure.port(), true, NO_TIMEOUT,
+            NtsSocket.connectVia(env, NtsEnv.launch(env), asking, secure.port(), true, 8000,
                 "127.0.0.1", proxy.port(), NtsSocket.HTTP_PROXY, result, result);
             NtsEnv.drain(env);
             if (result.name == null) { NtsSocket.close(result.value); }

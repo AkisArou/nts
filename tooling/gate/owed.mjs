@@ -546,8 +546,7 @@ export const RULES = [
   },
   // The Android gate invokes agrees-on-device.sh and dexes.sh. These exact
   // paths belong to separate, hand-run device instruments. on-device.sh calls
-  // barrier.sh and runs its suites through hang-guard.sh, and
-  // allocation-sweep.sh calls ref-bytes-on-device.sh.
+  // barrier.sh, and allocation-sweep.sh calls ref-bytes-on-device.sh.
   ...Object.entries({
     "allocation-sweep.sh": {
       asks: "what do the compiled and reference cases allocate on HotSpot and ART in a fresh bigint row",
@@ -559,7 +558,6 @@ export const RULES = [
     "aot-minima.sh": { asks: "what are the minimum AOT times across sittings", run: "sh tooling/android/aot-minima.sh awfy-permute" },
     "arm-barrier.sh": { asks: "does the ARM64 boot image emit a release store for the volatile field", run: "sh tooling/android/arm-barrier.sh" },
     "barrier.sh": { asks: "does ART emit the volatile publication barrier in the device suite", run: "sh tooling/android/barrier.sh" },
-    "hang-guard.sh": { asks: "does each device suite still end, by its CPU bound or no-progress window, and pass when it is not hung", run: "sh tooling/android/on-device.sh" },
     "on-device.sh": { asks: "do the JVM backend's Java suites pass on ART", run: "sh tooling/android/on-device.sh" },
     "proxy-app.sh": { asks: "what proxy settings does the Android framework propagate to a real app", run: "sh tooling/android/proxy-app.sh" },
     "ref-bytes-on-device.sh": { asks: "what does the reference case allocate on HotSpot and ART", run: "sh tooling/android/ref-bytes-on-device.sh generator" },

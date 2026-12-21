@@ -20,66 +20,6 @@
 #![allow(dead_code, unreachable_pub, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use crate::bounded_run::{self, BoundedCommand, Ended, RuntimeThread};
-
-/// The CPU bound of one run of a Java runtime driver, in CPU seconds of the
-/// whole JVM. The slowest driver (`Stress 16 200`) used 1.3 CPU s.
-pub const DRIVER_CPU_SECONDS: u64 = 60;
-
-/// The JVM's own service threads, as `/proc` names them (cut to 15 bytes),
-/// read from the pinned JDK (`runtime/jvm/jdk.txt`, Corretto 21.0.5) with the
-/// shared VM flags and its default collector, G1. They wake now and then
-/// whatever the program does: under load the wakeups of the compilers, the
-/// VM thread, monitor deflation and G1's service thread kept a blocked JVM's
-/// hang window from ever completing. A JDK that renames one leaves it counted,
-/// which can only keep a blocked driver running to its CPU bound.
-///
-/// Not `java`: the launcher's thread and the program's main thread both carry
-/// it. Not `process reaper` or any other thread the class library starts for
-/// the program's own work.
-pub const HOTSPOT_THREADS: &[RuntimeThread] = &[
-    // The JIT compilers, `C1 CompilerThread<N>` and `C2 CompilerThread<N>`:
-    // the cut falls before the number, so each is one exact name.
-    RuntimeThread::Exact("C1 CompilerThre"),
-    RuntimeThread::Exact("C2 CompilerThre"),
-    RuntimeThread::Exact("VM Thread"),
-    RuntimeThread::Exact("VM Periodic Tas"),
-    RuntimeThread::Exact("Service Thread"),
-    RuntimeThread::Exact("Monitor Deflati"),
-    RuntimeThread::Exact("Notification Th"),
-    RuntimeThread::Exact("Signal Dispatch"),
-    RuntimeThread::Exact("Reference Handl"),
-    RuntimeThread::Exact("Finalizer"),
-    RuntimeThread::Exact("Common-Cleaner"),
-    // G1, whose workers HotSpot numbers from 0.
-    RuntimeThread::Exact("G1 Main Marker"),
-    RuntimeThread::Exact("G1 Service"),
-    RuntimeThread::Numbered("GC Thread#"),
-    RuntimeThread::Numbered("G1 Conc#"),
-    RuntimeThread::Numbered("G1 Refine#"),
-];
-
-/// `java`, ready for a runtime driver's arguments, under the harness's bound.
-///
-/// A driver waits on the events it tests and carries no wall deadline: under
-/// load a deadline turned slowness into a failure. Its hangs are bounded here
-/// instead (`compiler/test-support/bounded_run.rs`): a spin by its CPU time, a
-/// block by the hang guard, which counts the driver's threads and not
-/// the JVM's own ([`HOTSPOT_THREADS`]).
-pub fn bounded_java(java: &Path) -> BoundedCommand {
-    bounded_java_within(java, DRIVER_CPU_SECONDS)
-}
-
-/// [`bounded_java`] at a CPU bound of `cpu_seconds`.
-pub fn bounded_java_within(java: &Path, cpu_seconds: u64) -> BoundedCommand {
-    let mut command = bounded_run::command(java, cpu_seconds);
-    command
-        .runtime_threads(HOTSPOT_THREADS)
-        .args(nts_jvm_emitter::toolchain::vm_flags());
-    command
-}
 
 /// `snapshot` prepared as `nts emit-jvm` prepares it.
 ///
@@ -210,14 +150,11 @@ pub fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// What a sabotaged run said, and how it ended.
+/// What a sabotaged run said.
 pub struct Ran {
     pub said: String,
     pub stderr: String,
     pub ok: bool,
-    /// The exit status, when the driver exited rather than being ended.
-    pub code: Option<i32>,
-    pub ended: Ended,
 }
 
 impl Ran {
@@ -256,31 +193,6 @@ pub fn with_sabotage(
     edits: &[(&str, &str)],
     driver: &Path,
     args: &[String],
-) -> Ran {
-    with_sabotage_within(
-        javac,
-        java,
-        name,
-        file,
-        edits,
-        driver,
-        args,
-        bounded_run::HANG_WINDOW,
-    )
-}
-
-/// [`with_sabotage`] with the hang guard's window set, for a sabotage whose
-/// point is that the driver blocks.
-#[allow(clippy::too_many_arguments)]
-pub fn with_sabotage_within(
-    javac: &Path,
-    java: &Path,
-    name: &str,
-    file: &str,
-    edits: &[(&str, &str)],
-    driver: &Path,
-    args: &[String],
-    hang_window: Duration,
 ) -> Ran {
     let root = repository();
     let dir = crate::scratch::StdScratchDir::path_in_std_target(&format!(
@@ -331,26 +243,17 @@ pub fn with_sabotage_within(
         String::from_utf8_lossy(&built.stderr)
     );
 
-    let mut class = driver.file_stem().unwrap().to_string_lossy().into_owned();
-    // A driver inside the runtime's package (to reach package-local hooks)
-    // runs by its qualified name.
-    let source = std::fs::read_to_string(driver).unwrap();
-    if let Some(package) = source.lines().find_map(|line| {
-        line.strip_prefix("package ")
-            .and_then(|rest| rest.trim().strip_suffix(';'))
-    }) {
-        class = format!("{package}.{class}");
+    let stem = driver.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut run = nts_jvm_emitter::toolchain::command(java);
+    run.arg("-cp").arg(&classes).arg(&stem);
+    for arg in args {
+        run.arg(arg);
     }
-    let mut run = bounded_java(java);
-    run.hang_window(hang_window);
-    run.arg("-cp").arg(&classes).arg(&class).args(args);
-    let ran = run.run();
+    let ran = run.output().unwrap();
     let out = Ran {
-        said: ran.stdout(),
-        stderr: format!("{}\n{}", ran.describe(), ran.stderr()),
-        ok: ran.success(),
-        code: ran.code(),
-        ended: ran.ended,
+        said: String::from_utf8_lossy(&ran.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
+        ok: ran.status.success(),
     };
     let _ = std::fs::remove_dir_all(&dir);
     out

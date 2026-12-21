@@ -7,9 +7,6 @@ mod published_consuming;
 #[path = "../../../test-support/scratch.rs"]
 mod scratch;
 
-#[path = "../../../test-support/bounded_run.rs"]
-mod bounded_run;
-
 #[path = "support/repo_input.rs"]
 mod repo_input;
 
@@ -93,9 +90,6 @@ mod generated_member_names;
 
 #[path = "gzip.rs"]
 mod gzip;
-
-#[path = "hang_guard.rs"]
-mod hang_guard;
 
 #[path = "identifier_parts.rs"]
 mod identifier_parts;

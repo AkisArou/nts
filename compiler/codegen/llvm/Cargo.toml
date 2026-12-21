@@ -21,7 +21,7 @@ nts-frontend-ts.workspace = true
 nts-semantic-schema.workspace = true
 nts-codegen-c.workspace = true
 camino.workspace = true
-nix = { workspace = true, features = ["process", "signal", "time"] }
+nix = { workspace = true, features = ["process", "signal"] }
 
 [[test]]
 name = "integration"

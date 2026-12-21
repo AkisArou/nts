@@ -19,15 +19,6 @@ import nts.rt.NtsSocket;
  * and that a refused launch creates no socket.
  */
 public final class SocketTest {
-    /**
-     * The connect timeout every connect here passes: none. A timeout measured
-     * the wall clock, and under load a loopback handshake took longer than
-     * the 2 s one did. A connect that never completes leaves its worker in
-     * `connect` and the owner parked in `drain`, which the harness running
-     * this driver ends as a hang (`compiler/test-support/bounded_run.rs`).
-     */
-    static final int NO_TIMEOUT = 0;
-
     static int failures;
     /**
      * How many checks ran, printed beside the failures.
@@ -89,7 +80,7 @@ public final class SocketTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result connected = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT, connected, connected);
+            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 2000, connected, connected);
             NtsEnv.drain(env);
             check(connected.settled == 1, "connect settled " + connected.settled + " times");
             check(connected.name == null, "connect failed: " + connected.name + " " + connected.message);
@@ -129,7 +120,7 @@ public final class SocketTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result connected = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT, connected, connected);
+            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 2000, connected, connected);
             NtsEnv.drain(env);
             final double handle = connected.value;
 
@@ -176,7 +167,7 @@ public final class SocketTest {
             NtsInbox.Slot only = NtsEnv.launch(env);
             check(only != null, "the first credit was refused");
             Result refused = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT, refused, refused);
+            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 2000, refused, refused);
             check(refused.settled == 0,
                 "a refused launch reported inline, before connect returned");
             // The held credit goes back *before* the drain, and it has to: an
@@ -230,43 +221,13 @@ public final class SocketTest {
         void close() { stop = true; try { listener.close(); } catch (IOException ignored) { /* stopping */ } }
     }
 
-    /**
-     * Accepts and then says nothing, holding every connection open until
-     * closed: an HTTP proxy that never answers `CONNECT`.
-     *
-     * <p>Its accept is the event `connectCancel` waits on. A worker connecting
-     * through it has published its socket for the canceller before it
-     * connects, so once this has accepted the worker's connection, the worker
-     * is running with a socket only a close can unblock: it is in `connect`
-     * or in the tunnel's exchange, which waits for a reply that never comes.
-     */
-    static final class Holding implements Runnable {
+    static final class Deaf {
         final ServerSocket listener;
-        final java.util.List<Socket> held = new java.util.ArrayList<Socket>();
-        volatile boolean stop;
-        Holding() throws IOException {
-            listener = new ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"));
+        Deaf() throws IOException {
+            listener = new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"));
         }
         int port() { return listener.getLocalPort(); }
-        @Override public void run() {
-            while (!stop) {
-                try {
-                    Socket peer = listener.accept();
-                    synchronized (held) { held.add(peer); held.notifyAll(); }
-                } catch (IOException closing) { if (stop) { return; } }
-            }
-        }
-        /** Wait, with no deadline, until `count` connections are held. */
-        void awaitAccepted(int count) throws InterruptedException {
-            synchronized (held) { while (held.size() < count) { held.wait(); } }
-        }
-        void close() {
-            stop = true;
-            try { listener.close(); } catch (IOException ignored) { /* stopping */ }
-            synchronized (held) {
-                for (Socket peer : held) { try { peer.close(); } catch (IOException ignored) { /* done */ } }
-            }
-        }
+        void close() { try { listener.close(); } catch (IOException ignored) { /* stopping */ } }
     }
 
     /**
@@ -280,42 +241,44 @@ public final class SocketTest {
      * dropped the connection.
      */
     static void connectCancel() throws Exception {
-        Holding proxy = new Holding();
-        Thread holder = new Thread(proxy, "holding");
-        holder.setDaemon(true);
-        holder.start();
+        Deaf deaf = new Deaf();
         Counting counting = new Counting();
         Thread counter = new Thread(counting, "counting");
         counter.setDaemon(true);
         counter.start();
+        java.util.List<Socket> filling = new java.util.ArrayList<Socket>();
         NtsEnv env = NtsEnv.create(NtsEnv.MONOTONIC, 8);
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
+            // Fill the accept queue. The count is deliberately generous: what
+            // matters is that the *next* connect hangs, and the exact depth at
+            // which a kernel stops completing handshakes is not a contract.
+            for (int i = 0; i < 8; i++) {
+                Socket filler = new Socket();
+                try {
+                    filler.connect(new java.net.InetSocketAddress("127.0.0.1", deaf.port()), 200);
+                    filling.add(filler);
+                } catch (IOException full) { break; }
+            }
             double before = NtsSocket.openCount();
 
-            // **Cancelled while it is running.** The worker has to be running,
-            // with its socket published, for the cancel to go through the
-            // close-under-the-worker path; a cancel that lands before the
-            // worker starts comes back `Cancelled` through the pre-start check
-            // instead, and passes without testing the close. A sleep cannot
-            // tell the two apart: it gives the worker no guaranteed time on a
-            // CPU, and the owner sees only completions it has pumped.
-            //
-            // So the cancel waits for an event: the holding proxy accepting
-            // the worker's connection. The worker publishes its socket before
-            // it connects, so from that accept on it is inside the connect
-            // with a socket only a close unblocks -- in `connect` itself or
-            // in the tunnel's exchange, waiting for a reply that never comes.
-            // Without the close the worker stays there, the queued connect
-            // below never starts, and the owner parks in `drain`, which the
-            // harness ends as a hang: the sabotage in `sabotage.rs` that
-            // removes the close is that control.
+            // **Cancelled while it is running.** The worker has to be *inside*
+            // `Socket.connect` for this to test what it says, and it very
+            // nearly did not: cancelling immediately after `connect` returns
+            // wins the scheduling race almost every time, the worker sees the
+            // flag before it has a socket, and the `Cancelled` that comes back
+            // was never routed through the close-under-the-worker path at all.
+            // The sabotage caught it -- removing that path left the suite green
+            // -- so the wait is here, and the assertion after it is what makes
+            // the wait honest rather than decorative.
             Result running = new Result();
-            double first = NtsSocket.connectVia(
-                env, NtsEnv.launch(env), "127.0.0.1", counting.port(), false, NO_TIMEOUT,
-                "127.0.0.1", proxy.port(), NtsSocket.HTTP_PROXY, running, running);
+            double first = NtsSocket.connect(
+                env, NtsEnv.launch(env), "127.0.0.1", deaf.port(), false, 20000, running, running);
             check(first > 0, "connect did not return a cancellable request");
-            proxy.awaitAccepted(1);
+            Thread.sleep(200);
+            check(running.settled == 0,
+                "the deaf listener did not hold the connect open -- its accept queue was "
+                + "not full, so this cancels nothing that is running");
 
             // **Cancelled before the worker reaches it**, which is a different
             // path: there is no socket to close, so the worker has to notice
@@ -339,7 +302,7 @@ public final class SocketTest {
             // counting listener can see and the completion cannot.
             Result early = new Result();
             double second = NtsSocket.connect(
-                env, NtsEnv.launch(env), "127.0.0.1", counting.port(), false, NO_TIMEOUT, early, early);
+                env, NtsEnv.launch(env), "127.0.0.1", counting.port(), false, 1500, early, early);
             NtsSocket.cancelConnect(second);
             check(early.settled == 0, "a queued connect settled before anything ran");
 
@@ -369,7 +332,8 @@ public final class SocketTest {
         } finally {
             NtsEnv.close(env);
             NtsEnv.leaveEnv(env, previous);
-            proxy.close();
+            for (Socket filler : filling) { try { filler.close(); } catch (IOException ignored) { /* done */ } }
+            deaf.close();
             counting.close();
         }
     }
@@ -391,7 +355,7 @@ public final class SocketTest {
             double[] handles = new double[3];
             for (int i = 0; i < handles.length; i++) {
                 Result connected = new Result();
-                NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT,
+                NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 2000,
                     connected, connected);
                 NtsEnv.drain(env);
                 check(connected.name == null, "connect " + i + " failed: " + connected.name);
@@ -415,14 +379,16 @@ public final class SocketTest {
             check(NtsSocket.openCount() == 0.0,
                 NtsSocket.openCount() + " connections survived the transition");
 
-            // `drain`, the event itself, and no wall deadline: a pump bounded
-            // at two seconds failed a correct transition whenever load kept the
-            // unblocked worker off a core that long. If the transition fails to
-            // unblock the worker, the worker stays in its read and the owner
-            // parks in `drain` with no CPU used, and the harness that runs
-            // this driver (`compiler/test-support/bounded_run.rs`) ends that
-            // hang and names it.
-            NtsEnv.drain(env);
+            // A bounded pump rather than `drain`. If the transition failed to
+            // unblock the worker, `drain` waits for a completion that is never
+            // coming and the suite **hangs** instead of failing -- which is
+            // what the sabotage did. Two seconds is far longer than a loopback
+            // read needs and far shorter than the tens of seconds a socket on
+            // a replaced network takes to give up on its own.
+            for (int i = 0; i < 200 && blocked.settled == 0; i++) {
+                NtsEnv.step(env);
+                Thread.sleep(10);
+            }
             check(blocked.settled == 1,
                 "the in-flight read settled " + blocked.settled + " times across a transition "
                 + "-- a completion dropped here strands the lane, because the connection is gone "
@@ -445,7 +411,7 @@ public final class SocketTest {
             // table grows by three on every handover, forever. The observable
             // is that the next connection reuses a slot rather than appending.
             Result again = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT,
+            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 2000,
                 again, again);
             NtsEnv.drain(env);
             check(again.name == null, "a connect after a transition failed: " + again.name);
@@ -482,7 +448,7 @@ public final class SocketTest {
         NtsSocket.fragmentWritesAt(7);
         try {
             Result connected = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT,
+            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 2000,
                 connected, connected);
             NtsEnv.drain(env);
             check(connected.name == null, "connect failed: " + connected.name);
@@ -538,7 +504,7 @@ public final class SocketTest {
         double handle;
         try {
             Result connected = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, NO_TIMEOUT, connected, connected);
+            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", echo.port(), false, 2000, connected, connected);
             NtsEnv.drain(env);
             handle = connected.value;
             check(NtsSocket.openCount() >= 1, "the connection was not registered");

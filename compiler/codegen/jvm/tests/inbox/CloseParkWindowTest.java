@@ -6,15 +6,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-/**
- * Return the last credit after reclaim checks it, before reclaim parks.
- *
- * <p>Every wait here is the event itself, with no wall deadline: a deadline
- * measures the machine's load, not the property. A lost wakeup leaves every
- * thread parked with no CPU used, which the harness that runs this driver
- * (`compiler/test-support/bounded_run.rs`) reports as a hang; a spin that never
- * ends reaches its CPU bound.
- */
+/** Return the last credit after reclaim checks it, before reclaim parks. */
 public final class CloseParkWindowTest {
     static int checks;
     static int failures;
@@ -65,7 +57,9 @@ public final class CloseParkWindowTest {
         }, "single-consumer-owner");
         lane.setDaemon(true);
         lane.start();
-        delivering.await();
+        if (!delivering.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+            throw new AssertionError("the owner never entered delivery");
+        }
         Thread foreign = new Thread(new Runnable() {
             @Override public void run() {
                 NtsEnv before = NtsEnv.installed();
@@ -87,8 +81,8 @@ public final class CloseParkWindowTest {
         foreign.setDaemon(true);
         foreign.start();
         try {
-            refused.await();
-            check(report.get() != null && report.get().contains("single-consumer-owner")
+            boolean finished = refused.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            check(finished && report.get() != null && report.get().contains("single-consumer-owner")
                 && report.get().contains("foreign-closer"), "foreign close did not name both threads: " + report.get());
             check(enterReport.get() != null && enterReport.get().contains("single-consumer-owner")
                 && enterReport.get().contains("foreign-closer"), "foreign enter stole ownership: " + enterReport.get());
@@ -102,8 +96,8 @@ public final class CloseParkWindowTest {
         } finally {
             resume.countDown();
         }
-        lane.join();
-        check(ownerFailure.get() == null, "the owner failed to close: " + ownerFailure.get());
+        lane.join(10_000);
+        check(!lane.isAlive() && ownerFailure.get() == null, "the owner failed to close: " + ownerFailure.get());
         check(NtsInbox.available(NtsEnv.inbox(environment.get())) == 26 && NtsEnv.outstanding(environment.get()) == 0,
             "the owner did not return all 26 credits");
     }
@@ -135,7 +129,11 @@ public final class CloseParkWindowTest {
                         checked.countDown();
                         // Do not await/join here: those may park and consume
                         // the very permit whose retention this test proves.
-                        while (!settled.get()) { Thread.yield(); }
+                        long watchdog = System.nanoTime() + 10_000_000_000L;
+                        while (!settled.get()) {
+                            if (System.nanoTime() > watchdog) { throw new AssertionError("producer never settled"); }
+                            Thread.yield();
+                        }
                     }
                 });
                 finished.set(true);
@@ -143,9 +141,9 @@ public final class CloseParkWindowTest {
         });
         closer.setDaemon(true);
         closer.start();
-        closer.join();
-        producer.join();
-        check(finished.get(), "last-credit notification was lost before park (abandon=" + abandon + ")");
+        closer.join(10_000);
+        producer.join(10_000);
+        check(finished.get() && !closer.isAlive(), "last-credit notification was lost before park (abandon=" + abandon + ")");
         check(checkpoints.get() == 1, "the check-before-park window was not forced exactly once");
         check(NtsInbox.available(inbox) == 26, "close returned " + NtsInbox.available(inbox) + " of 26 credits");
     }

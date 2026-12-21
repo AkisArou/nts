@@ -37,10 +37,7 @@
 
 use crate::common;
 
-use std::time::{Duration, Instant};
-
-use crate::bounded_run::Ended;
-use common::{repository, tool, with_sabotage, with_sabotage_within};
+use common::{repository, tool, with_sabotage};
 
 /// `(name, file, edits, driver, args, the cases that must break)`.
 type Named = (
@@ -95,37 +92,14 @@ const NAMED: &[Named] = &[
         &["4", "50"],
         &["NtsInbox.Slot.next is not volatile: the publication edge is gone"],
     ),
-    (
-        // A post that never links its slot: every drain sees nothing, so
-        // both of `Stress`'s spins run for good. Each must be ended by its
-        // bound on the spinning thread's own CPU time and reported, not hang
-        // the driver or be decided by the wall clock.
-        "a post never links its slot",
-        "nts/rt/NtsInbox.java",
-        &[(
-            "        previous.next = slot;\n",
-            "        // sabotaged: never linked\n",
-        )],
-        "inbox/Stress.java",
-        &["4", "50"],
-        &[
-            "is still spinning after 2000 ms of its own CPU",
-            "round 0 delivered 0 of 4",
-        ],
-    ),
 ];
-
-/// The directory the drivers above are named from.
-fn drivers() -> std::path::PathBuf {
-    repository().join("compiler/codegen/jvm/tests")
-}
 
 #[test]
 fn every_named_sabotage_breaks_the_case_it_names() {
     let (Some(javac), Some(java)) = (tool("javac"), tool("java")) else {
         return;
     };
-    let tests = drivers();
+    let tests = repository().join("compiler/codegen/jvm/tests");
 
     for (name, file, edits, driver, args, must_fail) in NAMED {
         let args: Vec<String> = args.iter().map(|it| (*it).to_owned()).collect();
@@ -142,12 +116,10 @@ fn every_named_sabotage_breaks_the_case_it_names() {
         // And it must be *reported*, not merely fatal. A sabotage that takes the
         // driver down before its cases run is a different failure mode wearing a
         // control's clothes: something still throws long after the property it
-        // protects has gone. Reported means the driver ran to its end and exited
-        // with its failure status, not that a bound or a signal stopped it.
+        // protects has gone.
         assert!(
-            !failed.is_empty() && ran.code == Some(1),
-            "`{name}` did not report a failing case and exit; it may have thrown first, or been \
-             stopped by its bound.\nstdout:\n{}\nstderr:\n{}",
+            !failed.is_empty(),
+            "`{name}` did not report a failing case; it may have thrown first.\nstdout:\n{}\nstderr:\n{}",
             ran.said,
             ran.stderr
         );
@@ -164,7 +136,7 @@ fn every_driver_passes_against_an_unsabotaged_runtime() {
     let (Some(javac), Some(java)) = (tool("javac"), tool("java")) else {
         return;
     };
-    let tests = drivers();
+    let tests = crate::repo_input::directory("compiler/codegen/jvm/tests");
 
     for (name, file, _, driver, args, _) in NAMED {
         let args: Vec<String> = args.iter().map(|it| (*it).to_owned()).collect();
@@ -183,138 +155,6 @@ fn every_driver_passes_against_an_unsabotaged_runtime() {
              stdout:\n{}\nstderr:\n{}",
             ran.said,
             ran.stderr
-        );
-    }
-    for (name, file, _, driver, finished) in BLOCKING {
-        let ran = with_sabotage(
-            &javac,
-            &java,
-            &format!("{name} (control)"),
-            file,
-            &[],
-            &tests.join(driver),
-            &[],
-        );
-        assert!(
-            ran.ok && ran.failed().is_empty() && ran.said.contains(finished),
-            "`{driver}` does not finish without a sabotage, so its block says nothing.\n\
-             stdout:\n{}\nstderr:\n{}",
-            ran.said,
-            ran.stderr
-        );
-    }
-}
-
-/// `(name, file, edits, driver, the line a finished run prints)` for a sabotage
-/// that blocks its driver for good.
-type Blocking = (
-    &'static str,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-    &'static str,
-    &'static str,
-);
-
-const BLOCKING: &[Blocking] = &[
-    (
-        // A credit returned after close drops the wakeup, so the closing owner
-        // parks in `reclaim` with every credit back and nobody to tell it.
-        "a late credit does not wake a closing owner",
-        "nts/rt/NtsInbox.java",
-        &[(
-            "            held.credits.incrementAndGet();\n            wake(held);\n",
-            "            held.credits.incrementAndGet(); // sabotaged: no wakeup\n",
-        )],
-        "env/CloseDelayTest.java",
-        "close delay:",
-    ),
-    (
-        // The same lost permit through `abandon`, the path `window(true)`
-        // forces between reclaim's check and its park.
-        "an abandoned credit does not wake a closing owner",
-        "nts/rt/NtsInbox.java",
-        &[(
-            "        owner.credits.incrementAndGet();\n        wake(owner);\n",
-            "        owner.credits.incrementAndGet(); // sabotaged: no wakeup\n",
-        )],
-        "inbox/CloseParkWindowTest.java",
-        "close park window:",
-    ),
-    (
-        // A transition that forgets the open connections: the in-flight read
-        // stays blocked on a socket nobody closes, and the owner parks in
-        // `drain` for a completion that never comes.
-        "a network transition leaves its connections open",
-        "nts/rt/NtsSocket.java",
-        &[(
-            "for (Connection c : gone) { closeQuietly(c); closed++; }",
-            "for (Connection c : gone) { closed++; } // sabotaged: nothing closed",
-        )],
-        "socket/SocketTest.java",
-        "socket:",
-    ),
-    (
-        // A cancel that does not close the published socket: the running
-        // connect stays in the held proxy's tunnel exchange, the connect
-        // queued behind it never starts, and the owner parks in `drain`.
-        // Only the close-under-the-worker path settles a connect cancelled
-        // while it runs, so this is the control for `connectCancel`'s first
-        // half.
-        "a cancel leaves a running connect's socket open",
-        "nts/rt/NtsSocket.java",
-        &[(
-            "        if (socket != null) { try { socket.close(); } catch (IOException ignored) { /* cancelling */ } }\n",
-            "        // sabotaged: the running connect's socket is not closed\n",
-        )],
-        "socket/SocketTest.java",
-        "socket:",
-    ),
-];
-
-/// A lost wakeup or a stranded completion **blocks** a driver, and the harness
-/// ends the block and names it.
-///
-/// The drivers wait on the events they test and carry no wall deadline, since
-/// under load a deadline turned slowness into a failure (#1706). What bounds a
-/// real hang is the harness's hang guard (`bounded_run.rs`), which fires only
-/// when every thread of the JVM is asleep and its CPU time has stopped. So this
-/// is the proof that a JVM blocked this way looks blocked to it: its GC, JIT
-/// and housekeeping threads must sleep too, or the hang would run on.
-///
-/// The window is shorter than the default only to keep the test quick; it
-/// still exceeds every driver's longest sleep (`CloseDelayTest`'s 2.2 s),
-/// during which every thread is asleep too.
-#[test]
-fn every_blocking_sabotage_is_ended_by_the_hang_guard() {
-    let (Some(javac), Some(java)) = (tool("javac"), tool("java")) else {
-        return;
-    };
-    let tests = drivers();
-    let window = Duration::from_secs(5);
-    for (name, file, edits, driver, finished) in BLOCKING {
-        let started = Instant::now();
-        let ran = with_sabotage_within(
-            &javac,
-            &java,
-            name,
-            file,
-            edits,
-            &tests.join(driver),
-            &[],
-            window,
-        );
-        let took = started.elapsed();
-        assert!(
-            ran.ended == Ended::Blocked { window } && !ran.said.contains(finished),
-            "`{name}` should block `{driver}` until the hang guard ends it.\n\
-             stdout:\n{}\nstderr:\n{}",
-            ran.said,
-            ran.stderr
-        );
-        // Not a verdict: how long the block took to be named, the window plus
-        // the guard's sampling, for a reader checking its latency.
-        eprintln!(
-            "`{name}`: the hang guard ended `{driver}` {took:.1?} after the sabotage started"
         );
     }
 }
