@@ -1058,6 +1058,7 @@
         "tooling/gate/rust-input-report.ts",
         "tooling/gate/rust-input-validation.test.ts",
         "tooling/gate/rust-input-validation.ts",
+        "tooling/gate/rust-inputs.test.ts",
         "tooling/gate/rust-inputs.ts",
         "tooling/gate/rust-loader.ts",
         "tooling/gate/rust-modules.test.ts",
@@ -1539,7 +1540,7 @@
         "tooling/gate/compile-counter.test.ts": 2,
         "tooling/gate/compile-time.mjs": 10,
         "tooling/gate/corpus.ts": 6,
-        "tooling/gate/costs.mjs": 12,
+        "tooling/gate/costs.mjs": 10,
         "tooling/gate/cputime.mjs": 23,
         "tooling/gate/cputime.test.mjs": 15,
         "tooling/gate/environment.test.ts": 1,
@@ -1581,7 +1582,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:696be05ffd2d9e51dbb88d3abec0a198fcf2f707f949450e0d04a38647868b8d"
+      "source": "sha256:a2960c47fda06772669d46c10bed316477805ebc1d1fcbfd7bccc4c8bc745f56"
     }
   }
 }
