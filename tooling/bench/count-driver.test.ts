@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,type CountCalibration,PRIME_WINDOWS,PROBE_RESOLUTION,
   WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
-  HORIZON_OPS,SETTLE_CONFIRMATION,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,GUARD_BASE_SECONDS,PARK_SECONDS,capture,cpuBound} from './count-driver.ts';
+  HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Supervise} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {readFileSync,writeFileSync} from 'node:fs';
@@ -679,9 +679,9 @@ test('a counted run that fails is the program\'s only when perf ran it to its en
   assert.equal(countedRunFailure(status(255),null),'instrument');
   assert.equal(countedRunFailure(status(255),header),'instrument');
   assert.equal(countedRunFailure(status(129),''),'instrument');
-  // timeout's bound, or its failure to run perf.
+  // A launcher's failure to run perf.
   assert.equal(countedRunFailure(status(124),ran),'instrument');
-  // The CPU limit's SIGXCPU, which perf passes through as 152 with its counter line.
+  // A host CPU limit's SIGXCPU, which perf passes through as 152 with its counter line.
   assert.equal(countedRunFailure(status(128+24),ran),'instrument');
   assert.equal(countedRunFailure(status(127),null),'instrument');
   // The OOM killer's SIGKILL of the counted program, which perf reports as 137 with its counter line.
@@ -744,19 +744,44 @@ test('each count process is planned from its last estimate of an operation, and 
   assert.equal(cpuBound(undefined),GUARD_BASE_SECONDS);
 });
 
-test('a counted process is bounded by CPU time, and one that parks is ended by the driver',async t=>{
-  const cwd=testScratch(t,'count-driver-guard'),env=testEnvironment();
-  // Its CPU limit ends a busy process with SIGXCPU, whatever the wall time:
-  // timeout raises the signal its command died of (perf, between them,
-  // passes it through as 152).
-  const busy=await capture(['prlimit','--cpu=1:6','--','/bin/sh','-c','while :; do :; done'],cwd,env);
-  assert.deepEqual([busy.signal,busy.parked],['SIGXCPU',false]);
-  assert.equal(countedRunFailure(busy,null),'instrument');
-  // A process whose CPU time stands still is ended once it has for the park bound.
-  const started=Date.now(),parked=await capture(['sleep','60'],cwd,env,1);
-  assert.equal(parked.parked,true);assert.ok(Date.now()-started<30_000,'ended long before it would have exited');
-  // Control: a process that keeps working is never taken for parked.
-  const working=await capture(['/bin/sh','-c','i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done'],cwd,env,1);
-  assert.deepEqual([working.status,working.parked],[0,false]);
-  assert.equal(PARK_SECONDS,120);
+/** A supervisor that records what it was asked and returns `result` over a clean exit. */
+function supervisor(result:Partial<Awaited<ReturnType<Supervise>>>={}){
+  const asked:{command:string;args:readonly string[];options:Parameters<Supervise>[2]}[]=[];
+  const supervise:Supervise=async(command,args,options)=>{
+    asked.push({command,args,options});
+    return {status:0,signal:null,out:'',stdout:'',stderr:'',elapsedMs:1,...result};
+  };
+  return {asked,supervise};
+}
+const guardEnv={PATH:'/usr/bin'};
+
+test('a counted process runs under the gate\'s command owner, its group\'s CPU budgeted from its plan and its stillness bounded',async()=>{
+  const {asked,supervise}=supervisor({stdout:'{"n":1}\n'});
+  const ran=await guardedRun(['perf','stat','--','prog'],'/work',guardEnv,4e11,supervise);
+  assert.deepEqual(ran,{command:['perf','stat','--','prog'],cwd:'/work',status:0,signal:null,stdout:'{"n":1}\n',stderr:''});
+  assert.deepEqual(asked,[{command:'perf',args:['stat','--','prog'],
+    options:{cwd:'/work',env:guardEnv,pollMs:5000,idleMs:120_000,cpuBudgetSeconds:GUARD_BASE_SECONDS+800,reportLiveness:false}}]);
+  assert.equal(cpuBound(4e11),920);assert.equal(PARK_SECONDS,120);
+  // A program's own failure passes through to the caller's verdict.
+  const failed=await guardedRun(['perf'],'/work',guardEnv,undefined,supervisor({status:3,stderr:'boom'}).supervise);
+  assert.deepEqual([failed.status,failed.stderr],[3,'boom']);
+  assert.equal(countedRunFailure(failed,'1,,work-1,1,100.00,,'),'program');
+});
+
+test('a counted process that parks is the instrument\'s failure, named',async()=>{
+  const {supervise}=supervisor({status:null,signal:'SIGTERM',hung:'command NOT RUN (hung): perf; no output, process-group CPU activity or busy thread for 120000 ms'});
+  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise),(error:unknown)=>error instanceof CountFailure&&
+    error.message==='count driver: counted run parked: command NOT RUN (hung): perf; no output, process-group CPU activity or busy thread for 120000 ms');
+});
+
+test('a counted process past its CPU budget is the instrument\'s failure, named',async()=>{
+  const {supervise}=supervisor({status:null,signal:'SIGTERM',runaway:'command NOT RUN (runaway): perf; process-group user+sys CPU 920.000 s reached its 920 s budget'});
+  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise),(error:unknown)=>error instanceof CountFailure&&
+    error.message==='count driver: counted run passed its CPU bound: command NOT RUN (runaway): perf; process-group user+sys CPU 920.000 s reached its 920 s budget');
+});
+
+test('a counted process that could not be run is the instrument\'s failure, named',async()=>{
+  const {supervise}=supervisor({status:null,error:Error('spawn perf ENOENT')});
+  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise),(error:unknown)=>error instanceof CountFailure&&
+    error.message==='count driver: counted run could not be run: spawn perf ENOENT');
 });

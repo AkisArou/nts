@@ -1,13 +1,14 @@
 // One definition of --count for native and host columns. A replay uses the
 // recorded warmup and work size, with the same empty subtraction.
 import assert from 'node:assert/strict';
-import {spawn,spawnSync} from 'node:child_process';
-import {closeSync,existsSync,mkdirSync,openSync,readFileSync,readdirSync,rmSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {closeSync,existsSync,mkdirSync,openSync,readFileSync,rmSync} from 'node:fs';
 import {basename,dirname,join} from 'node:path';
 import {durableRecord} from '../gate/durable-record.ts';
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {TIMED_WARMUP_CALLS} from '../../benchmarks/common/bench.mjs';
+import {activeCommand,COMMAND_ACTIVITY_POLL_MS} from '../gate/active-command.ts';
 
 export const COUNT_INSTRUMENT='instruction-calibrated-empty-subtracted-v1';
 // Count enough work to amortize residual counter resolution, without making
@@ -200,16 +201,16 @@ export function windowCounts(csv:string,names:readonly string[]):number[]{
 }
 /**
  * Whose failure a counted run's nonzero status is. The run is
- * `timeout -k 5 0 prlimit --cpu=... -- perf stat ... -- taskset -c N program`
- * (CountGuard), and only a status perf passed through from a program it
- * counted is the program's own outcome. Every other one is the instrument's
- * or the host's, and holds: timeout's failure to run a command (125-127); a
- * wrapper ended by a signal; a SIGKILL (137), which a program never sends
- * itself, so the kernel's OOM killer, its CPU limit or timeout's -k sent it;
- * a SIGXCPU (152), which only the CPU limit sends; and a perf that wrote no
- * counter line, which never ran the program to its end (an event it could
- * not open, a busy counter, a usage error). perf writes its counter line,
- * `<not counted>` included, whenever the program it ran has ended.
+ * `perf stat ... -- taskset -c N program` under CountGuard, and only a status
+ * perf passed through from a program it counted is the program's own
+ * outcome. Every other one is the instrument's or the host's, and holds: a
+ * launcher's failure to run a command (124-127); perf ended by a signal; a
+ * SIGKILL (137), which a program never sends itself, so the kernel's OOM
+ * killer sent it; a SIGXCPU (152), which only a CPU limit the host set
+ * sends; and a perf that wrote no counter line, which never ran the
+ * program to its end (an event it could not open, a busy counter, a usage
+ * error). perf writes its counter line, `<not counted>` included, whenever
+ * the program it ran has ended.
  */
 export function countedRunFailure(receipt:{status:number|null;signal:NodeJS.Signals|null},csv:string|null):'program'|'instrument'{
   if(receipt.signal!==null||receipt.status===null)return 'instrument';
@@ -425,47 +426,32 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
  * CountGuard: a counted process is bounded by the CPU time its planned work
  * needs, never by wall time, which load stretches: event-loop-files' node
  * confirmation was once ended by a 120 s wall bound before its first window.
- * Its CPU limit (RLIMIT_CPU, through prlimit) is GUARD_BASE_SECONDS plus its
- * planned instructions at GUARD_FLOOR_RATE, a rate every column counted runs
- * well above; the kernel ends a process past it with SIGXCPU. A process that
- * parks, its CPU time still for PARK_SECONDS of wall, is ended by the driver.
+ * Its process group's CPU budget is GUARD_BASE_SECONDS plus its planned
+ * instructions at GUARD_FLOOR_RATE, a rate every column counted runs well
+ * above, read from the group's user+sys time every COMMAND_ACTIVITY_POLL_MS
+ * (5 s). A process that parks, its CPU time, output and threads still for
+ * PARK_SECONDS of wall, is ended too. The gate's command owner (activeCommand) holds both bounds,
+ * the process group and the activity it reads.
  */
 export const GUARD_BASE_SECONDS=120;
 export const GUARD_FLOOR_RATE=500_000_000;
 export const PARK_SECONDS=120;
 /** The CPU seconds a counted process may use: GUARD_BASE_SECONDS plus its planned instructions at GUARD_FLOOR_RATE. */
 export const cpuBound=(planned:number|undefined)=>GUARD_BASE_SECONDS+Math.ceil((planned??0)/GUARD_FLOOR_RATE);
-/** The CPU clock ticks used so far by `pid` and every process under it, or null once it has gone. */
-function treeTicks(pid:number):number|null{
-  const ticks=(id:number):number=>{
-    let stat:string,children:string[]=[];
-    try{stat=readFileSync(`/proc/${id}/stat`,'utf8');}catch{return 0;}
-    try{children=readdirSync(`/proc/${id}/task`).flatMap(task=>readFileSync(`/proc/${id}/task/${task}/children`,'utf8').trim().split(/\s+/).filter(Boolean));}
-    catch{children=[];}
-    const fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
-    return Number(fields[11])+Number(fields[12])+children.reduce((sum,child)=>sum+ticks(Number(child)),0);
-  };
-  return existsSync(`/proc/${pid}`)?ticks(pid):null;
-}
+/** How a counted process is run: the gate's command owner, activeCommand. */
+export type Supervise=typeof activeCommand;
 /**
- * Runs `command` under `timeout 0`, which leads a process group of its own
- * and ends it whole when told to: the driver tells it once the group's CPU
- * time has stood still for `parkSeconds`.
+ * Runs one counted process as a process group of its own under the gate's
+ * command owner, bounded by CountGuard: the group's CPU time at
+ * cpuBound(planned), and its CPU time standing still, with no output and no
+ * busy thread, for PARK_SECONDS. Either bound is the instrument's failure.
  */
-export function capture(command:string[],cwd:string,env:NodeJS.ProcessEnv,parkSeconds=PARK_SECONDS){
-  return new Promise<{command:string[];cwd:string;status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string;parked:boolean}>((resolve,reject)=>{
-    const child=spawn('timeout',['-k','5','0',...command],{cwd,env,stdio:['ignore','pipe','pipe']});
-    let stdout='',stderr='',parked=false,last=-1,still=Date.now();
-    const watch=setInterval(()=>{
-      const now=child.pid===undefined?null:treeTicks(child.pid);
-      if(now===null)return;
-      if(now!==last){last=now;still=Date.now();return;}
-      if(!parked&&Date.now()-still>=parkSeconds*1000){parked=true;child.kill('SIGTERM');}
-    },Math.min(5000,parkSeconds*250));
-    child.stdout.on('data',part=>{stdout+=part;});child.stderr.on('data',part=>{stderr+=part;});
-    child.once('error',error=>{clearInterval(watch);reject(error);});
-    child.once('close',(status,signal)=>{clearInterval(watch);resolve({command,cwd,status,signal,stdout,stderr,parked});});
-  });
+export async function guardedRun(command:readonly string[],cwd:string,env:NodeJS.ProcessEnv,planned:number|undefined,supervise:Supervise=activeCommand){
+  const result=await supervise(command[0]!,command.slice(1),{cwd,env,pollMs:COMMAND_ACTIVITY_POLL_MS,idleMs:PARK_SECONDS*1000,cpuBudgetSeconds:cpuBound(planned),reportLiveness:false});
+  if(result.hung!==undefined)throw new CountFailure(`count driver: counted run parked: ${result.hung}`);
+  if(result.runaway!==undefined)throw new CountFailure(`count driver: counted run passed its CPU bound: ${result.runaway}`);
+  if(result.error!==undefined)throw new CountFailure(`count driver: counted run could not be run: ${result.error.message}`);
+  return {command:[...command],cwd,status:result.status,signal:result.signal,stdout:result.stdout,stderr:result.stderr};
 }
 /** A Sample that runs `program` under perf, one process an arm, each in its own folder under `folder`. */
 function perfSample(program:string,args:string[],cwd:string,folder:string,cpu:number,environment:NodeJS.ProcessEnv):Sample{
@@ -484,10 +470,8 @@ function perfSample(program:string,args:string[],cwd:string,folder:string,cpu:nu
       const env={...environment,NTS_BENCH_COUNT_MODE:'count',NTS_BENCH_COUNT_N:String(n),NTS_BENCH_COUNT_WARMUP:String(warmup),
         NTS_BENCH_COUNT_WINDOWS:names.join(','),NTS_BENCH_COUNT_CONTROL:control,NTS_BENCH_COUNT_ACK:ack};
       const events=names.flatMap(window=>['-e',cpu<16?`cpu_core/instructions,name=${window}/u`:`instructions/name=${window}/u`]);
-      const seconds=cpuBound(planned);
-      const receipt=await capture(['prlimit',`--cpu=${seconds}:${seconds+5}`,'--','perf','stat','-D','-1','--control',`fifo:${control},${ack}`,
-        '-x,','-o',csv,...events,'--','taskset','-c',String(cpu),program,...args],cwd,env);
-      if(receipt.parked)throw new CountFailure(`count driver: counted run parked: its CPU time stood still for ${PARK_SECONDS} s, so the driver ended it`);
+      const receipt=await guardedRun(['perf','stat','-D','-1','--control',`fifo:${control},${ack}`,
+        '-x,','-o',csv,...events,'--','taskset','-c',String(cpu),program,...args],cwd,env,planned);
       if(receipt.status!==0){
         const why=`count driver: counted run failed (status ${receipt.status}${receipt.signal?`, signal ${receipt.signal}`:''}): ${receipt.stderr||receipt.signal}`;
         throw countedRunFailure(receipt,existsSync(csv)?readFileSync(csv,'utf8'):null)==='program'?new CountedProgramFailed(why):new CountFailure(why);

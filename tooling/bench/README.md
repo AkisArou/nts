@@ -364,11 +364,16 @@ a settled one. Bun AOT is judged as a JIT column: `bun build
 JavaScriptCore's tiers.
 
 A counted process is bounded by CPU time, never by wall time, which load
-stretches (CountGuard): its CPU limit is 120 s plus its planned
-instructions, at the last estimate of an operation, at 5e8 a CPU-second, and
-the kernel ends a process past it with SIGXCPU. A process whose CPU time
-stands still for 120 s has parked, and the driver ends it. Either is the
-instrument's failure, never the program's. A JIT count that resolves but
+stretches (CountGuard): its process group's CPU budget is 120 s plus its
+planned instructions, at the last estimate of an operation, at 5e8 a
+CPU-second (`cpuBound`), read from the group's user+sys time every 5 s, so
+it covers a JVM's threads and every child. A process whose CPU time stands
+still for 120 s (`PARK_SECONDS`), with no output and no busy thread, has
+parked. The gate's command owner
+(`tooling/gate/active-command.ts`) runs the group and ends it past either
+bound. A parked group, one past its budget and a command that could not be
+run are each a named count-driver failure of the instrument's, never the
+program's. A JIT count that resolves but
 whose windows have not settled is taken again in a new process with sixteen
 times the repetitions and sixteen times the warmup, or the repetitions if
 more, up to a sixteenth of that bound at its warm operation, so that its
