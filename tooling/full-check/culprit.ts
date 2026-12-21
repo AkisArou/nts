@@ -125,8 +125,8 @@ export type Probe = {
   failures?: Record<string, string[]>;
   /**
    * Per step, the identity rows of subjects the run named and did not
-   * measure (an interop project skipped for an unreachable machine). A
-   * search aimed at one of them learns nothing of it from this probe.
+   * measure (an interop project skipped for an unreachable machine), or a
+   * kind-only row for unmeasured rust-inputs coverage paths.
    */
   unmeasuredSubjects?: Record<string, string[]>;
   /** Steps with no verdict in a probe that also failed another step. */
@@ -311,6 +311,14 @@ export function takenOut(input: SearchInput, index: number, reaching?: (culprit:
     .sort((a, b) => at.get(a)! - at.get(b)!);
 }
 
+const RUST_INPUT_PATHS = JSON.stringify(["path"]);
+
+export function subjectWasUnmeasured(p: Pick<Probe, "unmeasuredSubjects"> | undefined, step: string, row: string): boolean {
+  const unmeasured = p?.unmeasuredSubjects?.[step];
+  return unmeasured?.includes(row) === true ||
+    (step === "rust-inputs" && row.startsWith('["path",') && unmeasured?.includes(RUST_INPUT_PATHS) === true);
+}
+
 /**
  * A probe judged on the search's targets: a failed step whose failures all
  * lie outside its targets is green here; one with no failure identity cannot
@@ -321,7 +329,9 @@ export function takenOut(input: SearchInput, index: number, reaching?: (culprit:
 export function aimedAt(p: Probe, targets: Record<string, string[]> | undefined): Probe {
   if (!targets || (p.verdict !== "red" && p.verdict !== "green")) return p;
   const failed: string[] = [], unknown: string[] = [], unrun: string[] = [];
-  const skipsTarget = (step: string) => targets[step]!.some(row => p.unmeasuredSubjects?.[step]?.includes(row));
+  const missingTargets = (step: string) => targets[step]!.filter(row => subjectWasUnmeasured(p, step, row));
+  const skipsTarget = (step: string) => missingTargets(step).length > 0;
+  const missingReason = (step: string) => `${step} did not measure ${missingTargets(step).join(" ")}, which the search is aimed at`;
   for (const step of p.failed) {
     const target = targets[step];
     if (!target) { failed.push(step); continue; }
@@ -333,16 +343,20 @@ export function aimedAt(p: Probe, targets: Record<string, string[]> | undefined)
   for (const step of p.steps) {
     if (targets[step] && !p.failed.includes(step) && !p.unmeasured?.includes(step) && skipsTarget(step)) unrun.push(step);
   }
+  const partial = failed.includes("rust-inputs") && targets["rust-inputs"] && p.unmeasuredSubjects?.["rust-inputs"]?.includes(RUST_INPUT_PATHS)
+    ? skipsTarget("rust-inputs") ? missingReason("rust-inputs") : "rust-inputs did not measure coverage paths"
+    : undefined;
   if (unknown.length || unrun.length) {
     const reason = [
       ...(unknown.length ? [`no failure identity for ${unknown.join(", ")}, which the search is aimed at`] : []),
-      ...unrun.map(step => `${step} did not measure ${targets[step]!.filter(row => p.unmeasuredSubjects?.[step]?.includes(row)).join(" ")}, which the search is aimed at`),
+      ...unrun.map(missingReason),
+      ...(partial ? [partial] : []),
     ].join("; ");
     const unmeasured = [...p.unmeasured ?? [], ...unknown, ...unrun];
     if (!failed.length) return { ...p, verdict: "skip", failed, reason };
     return { ...p, verdict: "red", failed, reason, unmeasured };
   }
-  if (failed.length) return { ...p, verdict: "red", failed };
+  if (failed.length) return { ...p, verdict: "red", failed, ...(partial ? { reason: partial } : {}) };
   if (p.unmeasured?.length) return { ...p, verdict: "skip", failed: [], reason: `no verdict for ${p.unmeasured.join(", ")}` };
   return { ...p, verdict: "green", failed: [] };
 }
@@ -368,16 +382,20 @@ function judgeInitialProbe(p: Probe, originalTip: string, failures: Probe["failu
 
 /** A newer red can extend a range only if the failed steps still report the same failures. */
 function compareFailures(before: readonly string[], failures: Probe["failures"], after: Probe): { kind: "missing" | "changed"; reason: string } | undefined {
-  const changed: string[] = [], missing: string[] = [];
+  const changed: string[] = [], missing: string[] = [], unavailable: string[] = [];
   for (const step of [...new Set(after.failed)].sort()) {
     if (!before.includes(step)) { changed.push(`newest main added a failed step ${step}`); continue; }
     const was = failures?.[step], now = after.failures?.[step];
     if (!was?.length || !now?.length) { missing.push(step); continue; }
-    const oldIdentity = JSON.stringify([...new Set(was)].sort()), currentIdentity = JSON.stringify([...new Set(now)].sort());
+    const unmeasured = step === "rust-inputs" ? was.filter(row => !now.includes(row) && subjectWasUnmeasured(after, step, row)) : [];
+    const oldIdentity = JSON.stringify([...new Set(was.filter(row => !unmeasured.includes(row)))].sort());
+    const currentIdentity = JSON.stringify([...new Set(now)].sort());
     if (oldIdentity !== currentIdentity) changed.push(`newest main changed the failure identity for ${step}: old ${oldIdentity}, current ${currentIdentity}`);
+    else if (unmeasured.length) unavailable.push(`newest main did not measure ${step} subjects ${unmeasured.join(" ")}`);
   }
   if (changed.length) return { kind: "changed", reason: changed.join("; ") };
-  if (missing.length) return { kind: "missing", reason: `no failure identity for ${missing.join(", ")}: range not extended` };
+  if (missing.length) unavailable.push(`no failure identity for ${missing.join(", ")}`);
+  if (unavailable.length) return { kind: "missing", reason: `${unavailable.join("; ")}: range not extended` };
   return undefined;
 }
 
@@ -552,7 +570,11 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   const fixed = start === originalTip ? [] : cleared;
   if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes, ...(fixed.length ? { main: evidence(current), fixed } : {}) };
   if (result.kind === "culprit" && start === originalTip) result.flaky = [...new Set([...result.flaky, ...cleared])];
-  const note = [initialChange?.kind === "missing" && initialChange.reason, unmeasured.length && `${unmeasuredReason}; ${unmeasured.join(", ")} waits for the next run`].filter(Boolean).join("; ");
+  const proof = result.kind === "culprit" ? result.proof.red : undefined;
+  const partial = proof?.failed.includes("rust-inputs") && proof.unmeasuredSubjects?.["rust-inputs"]?.includes(RUST_INPUT_PATHS)
+    ? `${proof.base.slice(0, 12)}: ${proof.reason ?? "rust-inputs did not measure coverage paths"}` : undefined;
+  const note = [initialChange?.kind === "missing" && initialChange.reason,
+    unmeasured.length && `${unmeasuredReason}; ${unmeasured.join(", ")} waits for the next run`, partial].filter(Boolean).join("; ");
   return { ...result, probes, main: evidence(current),
     range: { tip: range.candidates.at(-1)!, candidates: range.candidates.length }, ...(note ? { note } : {}), ...(fixed.length ? { fixed } : {}) };
 }

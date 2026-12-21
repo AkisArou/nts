@@ -1092,6 +1092,76 @@ test("an interop search bisects on the projects that fail at the red tip, not on
   assert.equal(p.verdict, "green", "a failure of another project is not the tip's red");
 });
 
+test("a rust-inputs search aims at its red subjects and extends through a matching newer red", () => {
+  const step="rust-inputs";
+  const candidates=["first-red","old-red","culprit","tip"];
+  const newest="newest";
+  const histories=[
+    {old:["target","src/older.rs"],current:["target","src/lib.rs"]},
+    {old:["test","src/lib.rs","case::older"],current:["test","src/lib.rs","case::current"]},
+  ] as const;
+  for(const {old,current} of histories){
+    const failuresAt=(base:string)=>{
+      const row=base==="first-red"||base==="old-red"?old:base===GOOD?undefined:current;
+      return readFailureIdentities("fixture",[step],()=>row?failureIdentityFrame(step,[row]):"");
+    };
+    const failures=failuresAt("tip");
+    const aimed=aim([step],failures,[],SUBJECT_IDENTITY_STEPS);
+    assert.deepEqual(aimed.targets,{[step]:[JSON.stringify(current)]});
+    const result=search({good:GOOD,candidates,steps:aimed.steps,targets:aimed.targets,failures,pending:[],reverted:new Map()},
+      (base,reverts,steps)=>{
+        const red=base!==GOOD;
+        return {base,reverts,steps,run:base,verdict:red?"red":"green",failed:red?steps:[],failures:failuresAt(base)};
+      },{commit:()=>newest,reaches:()=>true});
+    assert.equal(result.kind,"culprit");
+    assert.equal(result.commit,"culprit");
+    assert.deepEqual(result.failures,failures);
+    assert.equal(result.probes.find(probe=>probe.base==="old-red")?.verdict,"green");
+    assert.deepEqual(result.range,{tip:newest,candidates:5});
+  }
+});
+
+test("a rust-inputs replay can prove a harness while its coverage path remains unmeasured", () => {
+  const step="rust-inputs", harness=["target","src/lib.rs"] as const, path=["path","runtime/data"] as const;
+  const harnessRow=JSON.stringify(harness), pathRow=JSON.stringify(path);
+  const partial=failureIdentityFrame(step,[harness],["path"]);
+  const full=failureIdentityFrame(step,[harness,path]);
+  const steps=[step], candidates=["older-green","culprit","tip"], latest="newest";
+  function observation(base:string, reverts:string[], requested:string[], log:string):Probe {
+    const read=()=>log;
+    return {base,reverts,steps:requested,run:base,verdict:log?"red":"green",failed:log?requested:[],
+      failures:readFailureIdentities("fixture",requested,read),unmeasuredSubjects:readUnmeasuredSubjects("fixture",requested,read)};
+  }
+  const historical=observation("culprit",[],steps,partial);
+  const pathTargets={[step]:[pathRow]};
+  assert.equal(aimedAt(historical,pathTargets).verdict,"skip");
+  assert.match(aimedAt(historical,pathTargets).reason??"",/did not measure \["path","runtime\/data"\]/);
+  assert.equal(aimedAt(observation("culprit",[],steps,failureIdentityFrame(step,[harness])),pathTargets).verdict,"green");
+  const main={commit:()=>latest,reaches:()=>true};
+  const failures=readFailureIdentities("fixture",steps,()=>full);
+  const targets=aim(steps,failures,[],SUBJECT_IDENTITY_STEPS).targets;
+  const input={good:GOOD,candidates,steps,targets,failures,pending:[],reverted:new Map<string,string>()};
+  const measure=(newestLog:string):Measure=>(base,reverts,requested)=>observation(base,reverts,requested,
+    base==="culprit"?partial:base==="tip"?full:base===latest?newestLog:"");
+  const extended=search(input,measure(full),main);
+  assert.equal(extended.kind,"culprit");
+  assert.equal(extended.commit,"culprit");
+  assert.deepEqual(extended.range,{tip:latest,candidates:4});
+  assert.deepEqual(extended.failures,{[step]:[harnessRow]});
+  assert.match(extended.note??"",/culprit: rust-inputs did not measure \["path","runtime\/data"\]/);
+
+  const incompleteNewest=search(input,measure(partial),main);
+  assert.equal(incompleteNewest.kind,"culprit");
+  assert.deepEqual(incompleteNewest.range,{tip:"tip",candidates:3});
+  assert.match(incompleteNewest.note??"",/did not measure rust-inputs subjects \["path","runtime\/data"\]: range not extended/);
+
+  const replayFailures=historical.failures!;
+  const replayOnly=search({...input,failures:replayFailures,targets:replayFailures},measure(partial),main);
+  assert.equal(replayOnly.kind,"culprit");
+  assert.deepEqual(replayOnly.range,{tip:latest,candidates:4});
+  assert.match(replayOnly.proof.red.reason??"",/did not measure coverage paths/);
+});
+
 test("counterfactual: main's interop reader, or an identity the search is not aimed at, names P, whose failure the tip does not have", () => {
   // Before #1413 interop fell through to the census reader, which finds no identity in its log.
   const before = twoInteropFailures(censusFailureIdentity, SUBJECT_IDENTITY_STEPS);

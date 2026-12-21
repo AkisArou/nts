@@ -38,7 +38,7 @@ import {withCargoConfigurationSync} from '../gate/cargo.ts';
 import { PRIORITIES, RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { versionedRecord } from "../gate/state-file.ts";
 import { assertStateVersion } from "../gate/state-version.ts";
-import { framedFailureIdentity } from "../gate/failure-identity.ts";
+import { framedFailureEvidence } from "../gate/failure-identity.ts";
 import { isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
 import { newJob, readOutcome, writeOutcome, type Job, type Outcome, type Units, type UnitSpec } from "./background.ts";
 import { Git } from "./git.ts";
@@ -315,15 +315,16 @@ export function interopUnmeasuredSubjects(text: string): string[] {
 }
 
 /**
- * Per subject step, the identity rows of the subjects a run named and did not
- * measure. A search aimed at such a subject cannot take the run's verdict of
- * the step as proof of it (culprit.ts `aimedAt`).
+ * Per subject step, the identity rows the run did not measure. A rust-inputs
+ * kind-only row marks a whole class of unmeasured subjects. A search aimed
+ * at one of these cannot take the step's verdict as proof of it.
  */
 export function readUnmeasuredSubjects(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const unmeasured: Record<string, string[]> = {};
   if (!run) return unmeasured;
   for (const step of steps) {
-    const rows = step === "interop" ? interopUnmeasuredSubjects(logOf(run, step, read)) : [];
+    const rows = step === "interop" ? interopUnmeasuredSubjects(logOf(run, step, read))
+      : step === "rust-inputs" ? readFailureFrame(run, step, read)?.unmeasuredKinds.map(kind => JSON.stringify([kind])) ?? [] : [];
     if (rows.length) unmeasured[step] = rows;
   }
   return unmeasured;
@@ -333,19 +334,26 @@ export function readUnmeasuredSubjects(run: string, steps: readonly string[], re
  * The steps whose identity rows are stable subjects with no verdict or output
  * detail: a project, a test file, a path. A culprit search is aimed at the red
  * run's rows of these steps, so a probe red on other subjects is not red for
- * it (culprit.ts `aim`). Census and framed rows carry detail that a commit
- * between the culprit and the tip may change; those steps bisect on the
- * step's verdict.
+ * it (culprit.ts `aim`). Other steps may carry detail that a commit between
+ * the culprit and the tip may change; those steps bisect on the step's verdict.
  */
-export const SUBJECT_IDENTITY_STEPS: ReadonlySet<string> = new Set(["interop", "tooling", "gate-inputs"]);
+export const SUBJECT_IDENTITY_STEPS: ReadonlySet<string> = new Set(["interop", "tooling", "gate-inputs", "rust-inputs"]);
 
-const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat", "example-refusals", "benches",
+const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat", "example-refusals", "benches", "rust-inputs",
   "rc", "llvm-rc", "examples", "llvm", "jvm"]);
+
+function readFailureFrame(run: string, step: string, read: RunText) {
+  try { return framedFailureEvidence(step, logOf(run, step, read)); }
+  catch (error) {
+    console.error(`${run}: ${String(error)}`);
+    return undefined;
+  }
+}
 
 export function readFailureIdentities(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const failures: Record<string, string[]> = {};
   for (const step of steps) {
-    const identity = FRAMED_FAILURE_STEPS.has(step) ? framedFailureIdentity(step, logOf(run, step, read))
+    const identity = FRAMED_FAILURE_STEPS.has(step) ? readFailureFrame(run, step, read)?.rows
       : step === "tooling" ? readToolingIdentity(run, read)
       : step === "interop" ? interopFailureIdentity(logOf(run, step, read))
       : step === "gate-inputs" ? [...new Set([...logOf(run, step, read).matchAll(/^(.+) newly owes the full gate: /gm)].map(row => row[1]!))].sort()

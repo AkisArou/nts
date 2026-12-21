@@ -120,6 +120,14 @@ export function reportLauncherDrops(launcher: NodeJS.ProcessEnv, write: (text: s
   if (names.length) write(`gate: discarded launcher variable names: ${names.join(", ")}\n`);
 }
 
+/** A subordinate observation can use the enclosing step's environment
+ * without authority to publish that step's result. */
+export function withoutStepInstrument(enclosing:NodeJS.ProcessEnv):NodeJS.ProcessEnv {
+  const env={...enclosing};
+  assignOwnedValues(env,{NTS_GATE_STEP_RESULT:undefined,NTS_GATE_STEP:undefined,NTS_GATE_STEP_ATTEMPT:undefined});
+  return env;
+}
+
 /** The runner binds telemetry ownership before launching a step. Children
  * retain it through the existing capability, independently of mock step names.
  * A step that declares no oracle use (`treeOnly`) gets no capability at all,

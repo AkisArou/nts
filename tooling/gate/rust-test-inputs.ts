@@ -4,7 +4,7 @@ import {readFileSync,readdirSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {constants as osConstants} from 'node:os';
 import {runAsCommand} from '../differential/command-entry/main.ts';
-import {basename,isAbsolute,relative,resolve,sep} from 'node:path';
+import {basename,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {durableRecord,durableRecordStream} from './durable-record.ts';
 import {emptyPathDescriptorArgument} from './rust-input-abi.ts';
 import {byteFact,byteFactText,canceledLifetime,fileObserverBirth,imageReaderRecipeValid,MAX_OBSERVATION_ROW_BYTES,LEGACY_OBSERVATION_ROW_BYTES,readCompressedRecords,readFileObservation,readObservationRow,retainedFileObserverReceipt,type ByteFact,type InputAttempt,type InheritedDescriptor,type ObservationEnd,type FileObserverReceipt,type CaptureArtifact,type ExecEntry} from './file-input-observer.ts';
@@ -27,6 +27,22 @@ export function testBuildStatus(value:unknown):number{
   return row.status;
 }
 export function readTestBuildStatus(file:string):number{return testBuildStatus(JSON.parse(readFileSync(file,'utf8')));}
+
+// The replay owner publishes this only for a red replay with complete traces.
+// The trace directory belongs to a single invocation of rust-inputs.
+const FAILED_REPLAY_TARGETS='failed-replay-targets.json';
+export function writeFailedReplayTargets(trace:string,targets:readonly string[]):void{
+  durableRecord(join(trace,FAILED_REPLAY_TARGETS),{version:1,targets});
+}
+export function readFailedReplayTargets(trace:string):string[]{
+  const file=join(trace,FAILED_REPLAY_TARGETS);
+  const receipt=JSON.parse(readFileSync(file,'utf8')) as {version?:unknown;targets?:unknown}|null;
+  if(receipt?.version!==1||!Array.isArray(receipt.targets)||!receipt.targets.length||
+    !receipt.targets.every(target=>typeof target==='string'&&!target.includes('\0')&&
+      target.split('/').every(part=>part&&part!=='.'&&part!=='..')))
+    fail('invalid failed replay target receipt '+file);
+  return receipt.targets;
+}
 
 export function testArtifactTargets(value:unknown,root:string):Map<string,RustTarget>{
   if(!value||typeof value!=='object')fail('missing Cargo artifact evidence');

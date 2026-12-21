@@ -34,7 +34,7 @@ import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start,
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountInput, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
+import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
@@ -781,7 +781,7 @@ async function checkTip(fx: Effects, state: State, search: Searching, main: stri
   const p = steps.length ? await measure(tip.commit, [], steps, true) : undefined;
   if (p?.verdict === "held") return { held: `the tip check at ${short(tip.commit)} is held: ${p.reason ?? "no reason"}` };
   const passed = new Set(!p?.run ? [] : p.verdict === "green" ? p.greenCoverage?.steps ?? [] : p.passed ?? []);
-  const unrun = (step: string) => aimed.targets[step]?.some(row => p?.unmeasuredSubjects?.[step]?.includes(row));
+  const unrun = (step: string) => aimed.targets[step]?.some(row => subjectWasUnmeasured(p, step, row));
   const fixed = steps.filter(step => passed.has(step) && !unrun(step));
   if (p) fx.log(`tip check at ${short(tip.commit)} (probe ${p.run || "none"}): ${steps.map(step =>
     `${step} ${fixed.includes(step) ? "green" : p.failed.includes(step) ? "red" : `without a verdict${p.reason ? ` (${p.reason})` : ""}`}`).join(", ")}`);

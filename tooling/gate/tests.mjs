@@ -46,12 +46,12 @@ import { pruneTestArtifacts } from "./test-artifacts.ts";
 import { TestScratch,createTestScratchRoot,verifyTestScratchRoot } from "./test-scratch.ts";
 import { exitAfterOutput } from "../differential/command-entry/main.ts";
 import {assertTestLayout} from './test-layout.ts';
-import {fileObserverArguments,prepareFileObserver} from './file-input-observer.ts';
-import {publishInputTrace,readTestArtifactTargets,readTestBuildStatus,readDoctestCalls} from './rust-test-inputs.ts';
+import {fileObserverArguments,prepareFileObserver,readFileObservation} from './file-input-observer.ts';
+import {publishInputTrace,readTestArtifactTargets,readTestBuildStatus,readDoctestCalls,writeFailedReplayTargets} from './rust-test-inputs.ts';
 import {pinWorkspaceTestCompiler,publishWorkspaceTestPin,testInvocation} from './test-profile.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {cargoConfiguration} from './cargo.ts';
-import {DIAGNOSTIC_ONLY_PREFIX,ToolingInstrumentError,publishToolingFailure,readStepInstrument} from './step-result.ts';
+import {DIAGNOSTIC_ONLY_PREFIX,ToolingInstrumentError,publishStepInstrument,publishToolingFailure,readStepInstrument} from './step-result.ts';
 import {durableRecord} from './durable-record.ts';
 import {prepareRustTestExecution} from './rust-test-execution.ts';
 import {prepareObserverImageReader,observerImageSession} from './file-input-observer-session.ts';
@@ -62,6 +62,9 @@ import {rustTestCommands,writeRustTestObservations} from './rust-test-measuremen
 
 /** @param {unknown} error */
 function traceFailure(error){return new ToolingInstrumentError('tooling-setup','Rust test inputs: '+String(error),{cause:error});}
+
+/** @param {string} text */
+function replayDiagnostic(text){return text.split('\n').map(line=>DIAGNOSTIC_ONLY_PREFIX+line).join('\n');}
 
 // Clip wide command lines individually so the linker's stderr can follow.
 const CARGO_FAILURE_LINE_BYTES = 2048;
@@ -130,7 +133,11 @@ const measurements=[];
 let replayWidth;
 const publishMeasurements=()=>{
   if(measurementRun)try{writeRustTestObservations(measurementRun,{units:measurements,width:replayWidth});}
-  catch(error){if(isCommandExit(error))throw error;console.error('Rust test scheduling history: '+String(error));}
+  catch(error){
+    if(isCommandExit(error))throw error;
+    const reason='Rust test scheduling history unwritten: '+String(error);
+    console.error(replayDiagnostic(reason));
+  }
 };
 /** @param {ReturnType<typeof rustTestCommand>} invocation @param {boolean} passed */
 const retainMeasurement=(invocation,passed)=>{
@@ -325,7 +332,7 @@ const runOne = (key) =>
       if(isCommandExit(error))throw error;
       const failure=traceFailure(error);traceFailures.push(failure.message);
       const leftovers=scratch.finish();
-      results.set(key,{status:2,signal:null,out:'NOT MEASURED: '+failure.message+'\n'+leftovers.join('\n'),seconds:0});
+      results.set(key,{status:2,signal:null,out:leftovers.join('\n'),traceProblems:[failure.message],replayMeasured:false,seconds:0});
       done();return;
     }
     const imageSession=trace&&imageReader&&fileObserver?observerImageSession(imageReader,fileObserver.receipt,trace.replace(/\.raw\.gz$/,'.image-reader.log'),replayEnvironment):undefined;
@@ -340,27 +347,49 @@ const runOne = (key) =>
     child.on("error", (e) => { out += `error: ${e.message}\n`; });
     child.on("close", async (status, signal) => {
       if(child.pid!==undefined)active--;
+      const traceProblems=[];
+      let completedFailure=false;
+      let replayMeasured=false;
       if(trace){
+        let publishingIndex=false;
         try{
           await imageSession?.finish();
+          publishingIndex=true;
           const complete=await publishInputTrace({raw:trace,output:trace.replace(/\.raw\.gz$/,'.index.jsonl.gz'),cwd:r.cwd,root:ROOT,target,observer:fileObserver?.receipt});
+          publishingIndex=false;
+          replayMeasured=true;
+          completedFailure=complete.terminal.exit!==0||complete.terminal.signal!==0;
           if(!execution)throw Error('missing pre-spawn replay receipt');
           const path=trace.replace(/\.raw\.gz$/,'.execution.json');
           durableRecord(path,execution.finish(complete.raw,complete.terminal.root));
           const bytes=readFileSync(path);executionReceipts.push({path,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
         }
-        catch(error){if(isCommandExit(error))throw error;const failure=traceFailure(error);traceFailures.push(failure.message);out+='NOT MEASURED: '+failure.message+'\n';status=2;}
+        catch(error){
+          if(isCommandExit(error))throw error;
+          traceProblems.push(traceFailure(error).message);
+          if(publishingIndex&&error instanceof Error&&'code' in error){
+            // A write can stop index derivation before it sees the terminal.
+            // Only a complete raw observation can supply the binary status.
+            try{
+              const {terminal}=await readFileObservation(trace,()=>{});
+              replayMeasured=true;
+              completedFailure=terminal.exit!==0||terminal.signal!==0;
+            }catch(rawError){if(isCommandExit(rawError))throw rawError;}
+          }
+          if(!replayMeasured)status=2;
+        }
       }
       cost[key] = (Date.now() - began) / 1000;
       try{replayCargoGuard.verify();}catch(error){
         if(isCommandExit(error))throw error;
         const failure=error instanceof ToolingInstrumentError?error:new ToolingInstrumentError('tooling-setup',String(error),{cause:error});
-        traceFailures.push(failure.message);out+='NOT MEASURED: '+failure.message+'\n';status=2;
+        traceProblems.push(failure.message);replayMeasured=false;if(!completedFailure)status=2;
       }
+      traceFailures.push(...traceProblems);
       const leftovers = scratch.finish();
       if (leftovers.length) out += `error: test scratch leaked by ${key} (removed):\n${leftovers.join(", ")}\n`;
-      retainMeasurement(invocation,status===0&&!leftovers.length);
-      results.set(key, { status: leftovers.length ? 1 : status, signal, out, seconds: cost[key] });
+      retainMeasurement(invocation,status===0&&!leftovers.length&&!traceProblems.length);
+      results.set(key, { status: leftovers.length ? 1 : status, signal, out, traceProblems, completedFailure, replayMeasured, seconds: cost[key] });
       done();
     });
   });
@@ -369,11 +398,9 @@ await Promise.all(Array.from({ length: plannedWidth }, async () => {
   while (next < queue.length) await runOne(queue[next++]);
 }));
 if(peakActive>0)replayWidth={planned:plannedWidth,achieved:peakActive};
-publishMeasurements();
-if(traceDirectory)durableRecord(join(traceDirectory,'executions.json'),{version:1,executions:executionReceipts.sort((a,b)=>a.path.localeCompare(b.path))});
-recordCosts("tests", cost);
 
 let passed = 0, failed = 0, ignored = 0;
+let completedRed=false;
 const bad = [];
 for (const r of replayed) {
   const key = name(r);
@@ -381,11 +408,22 @@ for (const r of replayed) {
   for (const m of res.out.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored/gm)) {
     passed += Number(m[1]); failed += Number(m[2]); ignored += Number(m[3]);
   }
-  if (res.status !== 0) bad.push({ key, res });
+  if (res.status !== 0) {
+    bad.push({ key, res });
+    completedRed ||= res.completedFailure || !res.traceProblems.length;
+  }
 }
-for (const { key, res } of bad) {
-  console.log(`  ---- ${key}: ${res.error ?? (res.signal ? `killed by ${res.signal}` : `exit ${res.status}`)}`);
-  console.log(failureReport(res.out).map((l) => `    ${l}`).join("\n"));
+completedRed ||= failed>0;
+for (const r of replayed){
+  const key=name(r),res=results.get(key);
+  if(res.status!==0){
+    console.log(`  ---- ${key}: ${res.error ?? (res.signal ? `killed by ${res.signal}` : `exit ${res.status}`)}`);
+    console.log(failureReport(res.out).map((l) => `    ${l}`).join("\n"));
+  }
+  for(const problem of res.traceProblems){
+    const reason='NOT MEASURED: '+problem;
+    console.log(completedRed?replayDiagnostic(reason):reason);
+  }
 }
 /**
  * What a failed binary said about why: each failing test's whole block,
@@ -414,12 +452,38 @@ const slowest = [...results].sort(([, a], [, b]) => (b.seconds ?? 0) - (a.second
   .map(([k, v]) => `${k.split(" ").pop()} ${Math.round(v.seconds ?? 0)}s`).join(", ");
 console.log(`  ${replayed.length} test binaries, ${doctests} doctest crate(s): ${passed} passed, ${failed} failed, ${ignored} ignored` +
   ` (build and doctests ${Math.round(compiled)} s, binaries ${Math.round((Date.now() - started) / 1000 - compiled)} s at ${JOBS} at once; slowest ${slowest})`);
+publishMeasurements();
+if(traceDirectory){
+  try{durableRecord(join(traceDirectory,'executions.json'),{version:1,executions:executionReceipts.sort((a,b)=>a.path.localeCompare(b.path))});}
+  catch(error){
+    if(isCommandExit(error))throw error;
+    if(!completedRed)throw error;
+    console.error(replayDiagnostic('execution manifest unwritten: '+String(error)));
+  }
+}
+recordCosts("tests",cost,completedRed?error=>console.error(replayDiagnostic('Rust test scheduling cache unwritten: '+String(error))):undefined);
+if(traceDirectory&&bad.length&&[...results.values()].every(result=>result.replayMeasured)){
+  // Replay results own binary statuses. Individual libtest cases appear
+  // only in the output, while the key here is Cargo's target source path.
+  try{writeFailedReplayTargets(traceDirectory,bad.map(({key})=>key));}
+  catch(error){
+    if(isCommandExit(error))throw error;
+    const code=error&&typeof error==='object'&&'code' in error&&typeof error.code==='string'?error.code:'write failed';
+    const reason='failed-replay receipt unwritten: '+code;
+    console.error(replayDiagnostic(reason));
+    try{publishStepInstrument('completed-regression',reason,process.env,bad.length);}
+    catch(publication){
+      if(isCommandExit(publication))throw publication;
+      console.error(replayDiagnostic('failed-replay verdict receipt unwritten: '+String(publication)));
+    }
+  }
+}
 if (bad.length === 0 && !owedTargets) {
   const pruned = pruneTestArtifacts(recorded.map((r) => r.argv[0]));
   console.log(`  test cache: removed ${pruned.binaries} obsolete executable(s), ${(pruned.bytes / 2 ** 30).toFixed(2)} GiB; current run kept`);
 }
 // An incomplete census cannot judge the product, or erase a completed failed assertion.
-if(traceFailures.length&&failed===0)publishToolingFailure(new ToolingInstrumentError('tooling-setup',traceFailures.join('\n')));
+if(traceFailures.length&&!completedRed)publishToolingFailure(new ToolingInstrumentError('tooling-setup',traceFailures.join('\n')));
 if(nativeTail&&!traceFailures.length&&!bad.length){
   const native=rustTestCommand(RUST_TEST_NATIVE,'bash',[fileURLToPath(new URL('../conformance/c-tests.sh',import.meta.url))],process.env);
   const result=spawnSync(native.command,native.args,{cwd:ROOT,env:native.env,stdio:'inherit'});
@@ -428,4 +492,4 @@ if(nativeTail&&!traceFailures.length&&!bad.length){
   if(result.error)throw result.error;
   if(result.status!==0)exitAfterOutput(result.status??1);
 }
-exitAfterOutput(traceFailures.length?2:bad.length === 0 ? 0 : 1);
+exitAfterOutput(completedRed?1:traceFailures.length?2:bad.length === 0 ? 0 : 1);

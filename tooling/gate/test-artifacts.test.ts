@@ -2,11 +2,15 @@ import {cargoSync} from './cargo.ts';
 import {gitArguments} from "./git-arguments/main.ts";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {testEnvironment} from "./test-environment.ts";
+import {ENVIRONMENT_CONTEXT} from "../differential/oracle-seal/main.ts";
 import assert from "node:assert/strict";
-import {readDoctestCalls,readInputTraceIndex,type InputIndexObservation,type InputSubject} from "./rust-test-inputs.ts";
+import {readDoctestCalls,readFailedReplayTargets,readInputTraceIndex,type InputIndexObservation,type InputSubject} from "./rust-test-inputs.ts";
 import {authenticateRustInputTrace} from './rust-input-authentication.ts';
 import {readFileObservation,retainedFileObserverReceipt,type InputAttempt,type ObservationEnd,type ObservationRow} from './file-input-observer.ts';
-import {readStepInstrument} from "./step-result.ts";
+import {framedFailureEvidence} from "./failure-identity.ts";
+import {readRustTestObservations} from "./rust-test-measurement.ts";
+import {completedStep,DIAGNOSTIC_ONLY_PREFIX,readStepInstrument} from "./step-result.ts";
+import {fixtureInput} from "./reader-inputs/main.ts";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -15,6 +19,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { pruneTestArtifacts } from "./test-artifacts.ts";
+
+const tracedReplay=fixtureInput(new URL("./rust-inputs.ts",import.meta.url),{dataNamespaces:{}});
 
 function assertFixtureToolchain(root:string):void {
   const channel=/^channel\s*=\s*"([^"]+)"/m.exec(readFileSync(new URL('../../rust-toolchain.toml',import.meta.url),'utf8'))![1]!;
@@ -28,7 +34,7 @@ function assertFixtureToolchain(root:string):void {
 
 /** Stage the parsed module graph, then give the tree its own Git inventory. */
 function testsFixture(root: string): void {
-  copyModuleClosure(["tooling/gate/tests.mjs"], root);
+  copyModuleClosure([tracedReplay], root);
   // The traced observer's image reader uses the installed TypeScript parser.
   // Package acquisition is separate from executable-module staging.
   mkdirSync(join(root,'node_modules'));
@@ -39,17 +45,26 @@ function testsFixture(root: string): void {
   assert.equal(initialized.status, 0, initialized.stderr);
 }
 
-function runTestsHelper(root: string, trace: string, owned: NodeJS.ProcessEnv = {}): SpawnSyncReturns<string> {
-  return spawnSync(process.execPath, [join(root, "tooling/gate/tests.mjs")], {
+function runTestsHelper(root: string, destination: string, owned: NodeJS.ProcessEnv = {}, route:"tests"|"rust-inputs"="tests", nativeTail=false): SpawnSyncReturns<string> {
+  const env=testEnvironment({
+    // This workspace exercises Cargo replay and never invokes the compiler.
+    NTS_BIN: join(root, "unused-nts"),
+    CARGO_TARGET_DIR: join(root, "target"), CARGO_BUILD_JOBS: "1",
+    CARGO_INCREMENTAL: undefined, NTS_TEST_PROFILE: undefined, NTS_TESTS_JOBS: "1",
+    NTS_GATE_COSTS_DIR: join(root, "costs"), NTS_RUST_INPUT_TRACE: destination, ...owned,
+  });
+  if(route==="rust-inputs"){
+    const temporary=join(destination,"tmp");
+    const prior=env[ENVIRONMENT_CONTEXT];
+    const context=prior?JSON.parse(prior):{report:{version:1,host:{},ambient:{}},owned:{}};
+    env[ENVIRONMENT_CONTEXT]=JSON.stringify({...context,temporary:{...context.temporary,path:temporary}});
+    env.NTS_GATE_RUN_DIR=destination;
+    env.NTS_GATE_STEP_DISK=JSON.stringify({path:join(temporary,route),id:"receipt-fault"});
+  }
+  return spawnSync(process.execPath, [join(root, "tooling/gate",route==="tests"?"tests.mjs":"rust-inputs.ts"),...(nativeTail?["--native-tail"]:[])], {
     cwd: root,
     encoding: "utf8",
-    env: testEnvironment({
-      // This workspace exercises Cargo replay and never invokes the compiler.
-      NTS_BIN: join(root, "unused-nts"),
-      CARGO_TARGET_DIR: join(root, "target"), CARGO_BUILD_JOBS: "1",
-      CARGO_INCREMENTAL: undefined, NTS_TEST_PROFILE: undefined, NTS_TESTS_JOBS: "1",
-      NTS_GATE_COSTS_DIR: join(root, "costs"), NTS_RUST_INPUT_TRACE: trace, ...owned,
-    }),
+    env,
   });
 }
 
@@ -164,6 +179,7 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     const trace=join(root,'input-trace');
     const result = runTestsHelper(root, trace);
     assertHelperOutcome(result, "successful replay", 0, /1 test binaries, 1 doctest crate\(s\): 2 passed, 0 failed/);
+    assert.throws(()=>readFailedReplayTargets(trace),{code:'ENOENT'});
     assertFixtureToolchain(root);
     const cargo:{observations:InputIndexObservation[]}={observations:[]},binary:{observations:InputIndexObservation[]}={observations:[]};
     await readInputTraceIndex(join(trace,'cargo.index.jsonl.gz'),row=>{if(row.kind==='observation')cargo.observations.push(row);});
@@ -201,6 +217,125 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     const productDiagnostic=assertFailedReplay(product);
     assert.match(product.stdout,/NOT MEASURED: Rust test inputs: Error: file input observer: incomplete census/,productDiagnostic);
     assert.equal(existsSync(stepResult),false);
+    writeFileSync(observer,before);
+    const completeRed=join(root,"complete-failed-replay");
+    assertFailedReplay(runTestsHelper(root,completeRed,step));
+    assert.deepEqual(readFailedReplayTargets(completeRed),["src/lib.rs"]);
+    // Fail only the identity publication. The reporter still gets the traced
+    // replay's diagnostics and its typed verdict on the inherited step path.
+    const writer=join(root,"tooling/gate/durable-record.ts"),source=readFileSync(writer,"utf8");
+    const writeSite="writeFileSync(record.file!,bytes);publish(record);";
+    const streamSite="const record=publication(path),input=new PassThrough();";
+    assert.equal(source.split(writeSite).length,2,"intercept the durable write once");
+    assert.equal(source.split(streamSite).length,2,"intercept the streaming write once");
+    const fault=`
+      if(process.env.REPLAY_WRITE_FAULT&&path.endsWith(process.env.REPLAY_WRITE_FAULT)){
+        throw Object.assign(new Error("No space left on device writing "+path),{code:"ENOSPC"});
+      }
+    `;
+    writeFileSync(writer,"let observationWrites=0;\n"+source.replace(writeSite,`
+      if(path.endsWith("/rust-test-units.json")&&++observationWrites===Number(process.env.TEST_OBSERVATION_WRITE_FAULT)){
+        throw Object.assign(new Error("No space left on device writing rust-test-units.json"),{code:"ENOSPC"});
+      }
+      ${fault}
+      ${writeSite}
+    `).replace(streamSite,fault+streamSite));
+    const costs=join(root,"tooling/gate/costs.mjs"),costSource=readFileSync(costs,"utf8");
+    const costWrite='writeFileSync(join(DIR, `${tool}.json`), JSON.stringify(merged, null, 1) + "\\n");';
+    assert.equal(costSource.split(costWrite).length,2,"intercept the scheduling cache write once");
+    writeFileSync(costs,costSource.replace(costWrite,`
+      if(tool==="tests"&&process.env.TEST_COST_WRITE_FAULT){
+        throw Object.assign(new Error("No space left on device writing tests.json"),{code:"ENOSPC"});
+      }
+      ${costWrite}
+    `));
+    const reportResult=join(root,"reporter-step-result.json");
+    const reportStep={NTS_GATE_STEP:"rust-inputs",NTS_GATE_STEP_ATTEMPT:"failed-replay-receipt",NTS_GATE_STEP_RESULT:reportResult};
+    const reporter=runTestsHelper(root,join(root,"reporter-run"),{...reportStep,REPLAY_WRITE_FAULT:"/failed-replay-targets.json"},"rust-inputs");
+    const combined=reporter.stdout+reporter.stderr;
+    const observed=readStepInstrument(reportResult,reportStep.NTS_GATE_STEP,reportStep.NTS_GATE_STEP_ATTEMPT);
+    assert.equal(observed?.verdict,"FAIL",combined);
+    assert.ok(observed);
+    assert.equal(observed.kind,"completed-regression");
+    assert.equal(observed.completedFailures,1);
+    assertHelperOutcome(reporter,"failed receipt after completed replay",1,/2 passed, 1 failed/);
+    assert.match(reporter.stdout,/---- src\/lib\.rs: exit 101/);
+    assert.match(reporter.stdout,/test real_failure \.\.\. FAILED/);
+    assert.ok(reporter.stderr.split("\n").includes(DIAGNOSTIC_ONLY_PREFIX+"failed-replay receipt unwritten: ENOSPC"));
+    assert.match(reporter.stderr,/rust-inputs: no failed replay target identity: .*ENOENT/);
+    assert.doesNotMatch(combined,/^nts failure identity /m);
+    const instrumentWriter=join(root,"tooling/differential/command-entry/instrument.ts");
+    const instrumentSource=readFileSync(instrumentWriter,"utf8");
+    const instrumentSite="writeFileSync(temporary,JSON.stringify(result)+'\\n');";
+    assert.equal(instrumentSource.split(instrumentSite).length,2,"intercept the completed replay's fallback verdict write once");
+    writeFileSync(instrumentWriter,instrumentSource.replace(instrumentSite,`
+      if(process.env.REPLAY_FALLBACK_WRITE_FAULT){
+        throw Object.assign(new Error("No space left on device writing fallback verdict"),{code:"ENOSPC"});
+      }
+      ${instrumentSite}
+    `));
+    rmSync(reportResult);
+    const noReceipt=runTestsHelper(root,join(root,"both-replay-receipts-unwritten"),{
+      ...reportStep,REPLAY_WRITE_FAULT:"/failed-replay-targets.json",REPLAY_FALLBACK_WRITE_FAULT:"1",
+    },"rust-inputs");
+    const noReceiptOutput=noReceipt.stdout+noReceipt.stderr;
+    assertHelperOutcome(noReceipt,"both replay receipts unwritten",1,/2 passed, 1 failed/);
+    assert.match(noReceipt.stderr,/\[nts-diagnostic\] failed-replay verdict receipt unwritten: .*No space left on device/);
+    assert.match(noReceipt.stderr,/rust-inputs: no failed replay target identity/);
+    assert.doesNotMatch(noReceiptOutput,/^nts failure identity /m);
+    assert.equal(readStepInstrument(reportResult,reportStep.NTS_GATE_STEP,reportStep.NTS_GATE_STEP_ATTEMPT),undefined);
+    assert.equal(completedStep(noReceipt.status,noReceipt.signal,noReceiptOutput).verdict,"FAIL");
+    writeFileSync(instrumentWriter,instrumentSource);
+    // Both the aggregate trace manifest and the scheduling cache may fail
+    // after a complete replay. The target is still measured, the paths aren't.
+    const aggregate=runTestsHelper(root,join(root,"aggregate-fault"),{
+      ...reportStep,REPLAY_WRITE_FAULT:"/executions.json",TEST_COST_WRITE_FAULT:"1",
+    },"rust-inputs");
+    assertHelperOutcome(aggregate,"failed aggregate after completed replay",1,/2 passed, 1 failed/);
+    assert.match(aggregate.stderr,/execution manifest unwritten: .*No space left on device/);
+    assert.match(aggregate.stderr,/Rust test scheduling cache unwritten: .*No space left on device/);
+    assert.deepEqual(framedFailureEvidence("rust-inputs",aggregate.stdout),{rows:['["target","src/lib.rs"]'],unmeasuredKinds:["path"]});
+    const aggregateInstrument=readStepInstrument(reportResult,reportStep.NTS_GATE_STEP,reportStep.NTS_GATE_STEP_ATTEMPT);
+    assert.equal(aggregateInstrument?.verdict,"FAIL",aggregate.stderr);
+    assert.equal(aggregateInstrument?.completedFailures,1);
+    for(const suffix of [".index.jsonl.gz",".execution.json"]){
+      rmSync(reportResult);
+      const partial=runTestsHelper(root,join(root,"binary-fault"+suffix),{
+        ...reportStep,REPLAY_WRITE_FAULT:"/binary-0"+suffix,
+      },"rust-inputs");
+      assertHelperOutcome(partial,"failed per-binary output "+suffix,1,/2 passed, 1 failed/);
+      assert.match(partial.stdout,/test real_failure \.\.\. FAILED/);
+      assert.ok(partial.stdout.split("\n").some(line=>line.startsWith(DIAGNOSTIC_ONLY_PREFIX)&&line.includes("No space left on device writing")&&line.endsWith(suffix)),partial.stdout);
+      assert.deepEqual(framedFailureEvidence("rust-inputs",partial.stdout),{rows:['["target","src/lib.rs"]'],unmeasuredKinds:["path"]});
+      const partialInstrument=readStepInstrument(reportResult,reportStep.NTS_GATE_STEP,reportStep.NTS_GATE_STEP_ATTEMPT);
+      assert.equal(partialInstrument?.verdict,"FAIL",partial.stderr);
+      assert.equal(completedStep(partial.status,partial.signal,partial.stdout+partial.stderr,partialInstrument).verdict,"FAIL");
+    }
+    // The tests route can also record per-unit scheduling observations.
+    // Keep its publisher, while the private fixture owns the subprocesses.
+    const measurement=join(root,"tooling/gate/rust-test-measurement.ts"),measurementSource=readFileSync(measurement,"utf8");
+    const placement="const step=enabled?toolingSlice():undefined;";
+    assert.equal(measurementSource.split(placement).length,2,"replace the fixture's measurement slice placement once");
+    writeFileSync(measurement,measurementSource.replace(placement,"const step=undefined;"));
+    for(const failedWrite of [1,2]){
+      const observationRun=join(root,`observation-write-${failedWrite}-fault`);
+      const observations=runTestsHelper(root,observationRun,{
+        ...step,NTS_GATE_RUN_DIR:observationRun,TEST_OBSERVATION_WRITE_FAULT:String(failedWrite),
+      },"tests",true);
+      const diagnostic=assertHelperOutcome(observations,`failed timing observation write ${failedWrite}`,1,/2 passed, 1 failed/);
+      assert.equal(readStepInstrument(stepResult,step.NTS_GATE_STEP,step.NTS_GATE_STEP_ATTEMPT),undefined);
+      const verdict=completedStep(observations.status,observations.signal,observations.stdout+observations.stderr);
+      assert.equal(verdict.verdict,"FAIL",`${verdict.instrument?.kind??verdict.reason}\n${diagnostic}`);
+      assert.equal(observations.stderr.match(/Rust test scheduling history unwritten: .*No space left on device/g)?.length,1);
+      assert.match(observations.stderr,/^\[nts-diagnostic\] Rust test scheduling history unwritten: .*No space left on device/m);
+      const retained=readRustTestObservations(observationRun);
+      assert.ok(retained,"the other scheduling observation was published");
+      assert.deepEqual(retained.width,failedWrite===1?{planned:1,achieved:1}:undefined);
+      assert.deepEqual(readFailedReplayTargets(observationRun),["src/lib.rs"]);
+    }
+    writeFileSync(measurement,measurementSource);
+    writeFileSync(writer,source);
+    writeFileSync(costs,costSource);
     // Break the first pass census before replay. The child explains its early end on stderr.
     const incompleteDrain=before.replace(completion,'drained = false;\n  '+completion);
     writeFileSync(observer,incompleteDrain);

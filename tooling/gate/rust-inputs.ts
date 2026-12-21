@@ -21,21 +21,54 @@
 // checked. coverage.json in the run directory keeps
 // the result.
 import {spawnSync} from 'node:child_process';
-import {mkdirSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runAsCommand,exitCommand,isCommandExit,registerCommandCloser} from '../differential/command-entry/main.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import type {Context} from './environment-types.ts';
 import {durableRecord} from './durable-record.ts';
-import {ToolingInstrumentError,publishToolingFailure} from './step-result.ts';
+import {DIAGNOSTIC_ONLY_PREFIX,ToolingInstrumentError,diskFull,publishStepInstrument,publishToolingFailure} from './step-result.ts';
 import {coverageOfCaptures,traceCaptures,declaredRustInputs,trackedPaths,describeCoverage,testReach} from './rust-input-coverage.ts';
+import {withoutStepInstrument} from './canonical-environment.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
 import {gitArguments} from './git-arguments/main.ts';
+import {readFailedReplayTargets} from './rust-test-inputs.ts';
+import {failureIdentityFrame} from './failure-identity.ts';
 
 const TESTS=fileURLToPath(new URL('./tests.mjs',import.meta.url));
+const COVERAGE_ONLY='--coverage-after-replay';
+
+async function measureCoverage(trace:string,reports:string,record:string){
+  const root=infrastructureProbe({purpose:'rust-inputs tree',command:'git',args:gitArguments(['rev-parse','--show-toplevel']),cwd:process.cwd()}).stdout.trim();
+  const result=await coverageOfCaptures({root,captures:traceCaptures(root,trace),reports,targets:declaredRustInputs(root),tracked:trackedPaths(root),reach:testReach});
+  durableRecord(record,{version:1,...result});
+  return {lines:describeCoverage(result),missedPaths:[...new Set(result.missed.map(gap=>gap.path||'.'))].sort()};
+}
+
+function measureCoverageAfterRed(trace:string,reports:string,record:string):Awaited<ReturnType<typeof measureCoverage>>{
+  // Coverage and every tool it launches can report its own errors. Only this
+  // reporter can publish a verdict once the replay has completed red.
+  const env=withoutStepInstrument(process.env);
+  const coverage=spawnSync(process.execPath,[fileURLToPath(import.meta.url),COVERAGE_ONLY,trace,reports,record],
+    {env,encoding:'utf8',maxBuffer:16*1024*1024});
+  if(coverage.error)throw coverage.error;
+  if(coverage.status!==0)throw Error(coverage.stderr.trim()||`coverage worker exited ${coverage.signal??coverage.status}`);
+  if(coverage.stderr)diagnostic(coverage.stderr.trimEnd());
+  return JSON.parse(coverage.stdout);
+}
+
+function diagnostic(text:string):void{
+  console.error(text.split('\n').map(line=>DIAGNOSTIC_ONLY_PREFIX+line).join('\n'));
+}
 
 runAsCommand(import.meta.url,async()=>{
+  if(process.argv[2]===COVERAGE_ONLY){
+    const [, , ,trace,reports,record]=process.argv;
+    if(!trace||!reports||!record)throw Error('rust-inputs coverage worker needs its trace, reports and record paths');
+    console.log(JSON.stringify(await measureCoverage(trace,reports,record)));
+    return;
+  }
   const run=process.env.NTS_GATE_RUN_DIR,raw=process.env[ENVIRONMENT_CONTEXT];
   if(!run||!raw)throw new ToolingInstrumentError('tooling-setup','rust-inputs runs inside a gate run (NTS_GATE_RUN_DIR and its environment context)');
   const context=JSON.parse(raw) as Context,capture=join(context.temporary.path,'rust-inputs');
@@ -46,21 +79,53 @@ runAsCommand(import.meta.url,async()=>{
   if(admitted.path!==capture)throw new ToolingInstrumentError('tooling-setup',`rust-inputs: its runner admitted ${admitted.path}, not ${capture}`);
   console.log(`  capture: ${capture}, admitted by its runner`);
   registerCommandCloser('rust-inputs capture',{close:()=>{rmSync(capture,{recursive:true,force:true});}});
-  const trace=join(capture,'trace'),reports=join(capture,'reports');mkdirSync(trace,{recursive:true});
+  mkdirSync(capture,{recursive:true});
+  const trace=mkdtempSync(join(capture,'trace-')),reports=join(capture,'reports');
   // The traced run is this step's own tests.mjs, in this step's environment.
   process.env.NTS_RUST_INPUT_TRACE=trace;
   const tests=spawnSync(process.execPath,[TESTS],{stdio:'inherit'});
   if(tests.error||tests.signal)throw new ToolingInstrumentError('tooling-setup','rust-inputs: traced tests '+(tests.signal?'killed by '+tests.signal:'not started: '+tests.error?.message));
-  if(tests.status!==0){console.log(`  the traced tests exited ${tests.status}; their own step reports why`);exitCommand(tests.status??1);}
-  const root=infrastructureProbe({purpose:'rust-inputs tree',command:'git',args:gitArguments(['rev-parse','--show-toplevel']),cwd:process.cwd()}).stdout.trim();
+  const testStatus=tests.status??1;
+  let failedTargets:string[]=[];
+  if(testStatus!==0){
+    console.log(`  the traced tests exited ${testStatus}; their own step reports why`);
+    // The failed replay receipt also attests that its raw observations completed.
+    try{failedTargets=readFailedReplayTargets(trace);}
+    catch(error){
+      if(isCommandExit(error))throw error;
+      diagnostic('rust-inputs: no failed replay target identity: '+String(error));
+      exitCommand(testStatus);
+    }
+  }
+  const replayRows=[...new Set(failedTargets)].sort().map(target=>['target',target] as const);
+  const record=join(run,'rust-inputs.coverage.json');
   let result;
-  try{result=await coverageOfCaptures({root,captures:traceCaptures(root,trace),reports,targets:declaredRustInputs(root),tracked:trackedPaths(root),reach:testReach});}
+  try{
+    result=replayRows.length?measureCoverageAfterRed(trace,reports,record):await measureCoverage(trace,reports,record);
+  }
   catch(error){
     if(isCommandExit(error))throw error;
-    const failure=new ToolingInstrumentError('tooling-setup','rust-inputs coverage: '+String(error),{cause:error});
-    publishToolingFailure(failure);console.error('NOT MEASURED: '+failure.message);exitCommand(2);
+    const reason='rust-inputs coverage: '+String(error);
+    if(replayRows.length){
+      diagnostic('NOT MEASURED: '+reason);
+      process.stdout.write(failureIdentityFrame('rust-inputs',replayRows,['path']));
+      try{publishStepInstrument('completed-regression',reason,process.env,replayRows.length);}
+      catch(publication){
+        if(isCommandExit(publication))throw publication;
+        const code=(publication as NodeJS.ErrnoException|null)?.code??String(publication);
+        diagnostic('rust-inputs instrument unwritten: '+code);
+      }
+      exitCommand(testStatus);
+    }
+    if(typeof error==='object'&&diskFull(error))throw error;
+    console.error('NOT MEASURED: '+reason);
+    publishToolingFailure(new ToolingInstrumentError('tooling-setup',reason,{cause:error}));exitCommand(2);
   }
-  durableRecord(join(run,'rust-inputs.coverage.json'),{version:1,...result});
-  for(const line of describeCoverage(result))console.log(line);
-  exitCommand(result.missed.length?1:0);
+  const {lines,missedPaths}=result;
+  for(const line of lines)console.log(line);
+  if(missedPaths.length||replayRows.length)process.stdout.write(failureIdentityFrame('rust-inputs',[
+    ...missedPaths.map(path=>['path',path] as const),
+    ...replayRows,
+  ]));
+  exitCommand(testStatus||(missedPaths.length?1:0));
 });

@@ -13,7 +13,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
+import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, readUnmeasuredSubjects, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
 import { aimedAt, type Probe } from "./culprit.ts";
 import { MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine,gateRunEntry, leaveLine, LINE_ENV, readLine, startedGrowth, STARTED_VERSION, writeStarted, type AdmissionObservation, type StartedJob } from "../gate/live-admission.ts";
@@ -49,6 +49,7 @@ import {fixtureToolingSlice} from "../gate/tooling-slice-fixture.ts";
 import {startTestUnit,testUserManager} from "../gate/test-unit.ts";
 import {waitFor} from "../gate/test-wait.ts";
 import {layout} from "./layout.ts";
+import {failureIdentityFrame,framedFailureEvidence} from "../gate/failure-identity.ts";
 import type {DiskCensus} from "./disk-census.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
@@ -1390,6 +1391,37 @@ test("a run's tooling failure identity is read from its runner's raw log", t => 
   writeFileSync(join(run, TOOLING_RAW_LOG), "tooling files: 1 in 1.0 s; their walls sum to 1.0 s, 1.0 running at once on average, of 1 at most\ntooling file     1.0 s from      0.0 s  tooling/x.test.ts (failed)\n");
   writeFileSync(join(run, "tooling.log"), "  ✖ x\n");
   assert.deepEqual(readFailureIdentities(run, ["tooling"]), { tooling: ["tooling/x.test.ts"] });
+});
+
+test("the rust-inputs identity reader requires a complete frame from the step", t => {
+  const {root:run}=observeFilesystem(t);
+  const step="rust-inputs", log=join(run,step+".log");
+  const diagnostic="    test a_case ... FAILED\n  1 failed\n";
+  const frame='nts failure identity {"version":1,"step":"rust-inputs","count":2,"rows":[["target","src/lib.rs"],["path","runtime/data"]]}\n';
+  writeFileSync(log,diagnostic+frame);
+  assert.deepEqual(readFailureIdentities(run,[step]),{
+    [step]:['["path","runtime/data"]','["target","src/lib.rs"]'],
+  });
+  assert.deepEqual(readUnmeasuredSubjects(run,[step]),{});
+  for(const output of [diagnostic,diagnostic+frame.slice(0,-1),diagnostic+frame+frame]){
+    writeFileSync(log,output);
+    assert.deepEqual(readFailureIdentities(run,[step]),{});
+  }
+});
+
+test("the rust-inputs frame keeps replay failures separate from unavailable coverage paths", t => {
+  const {root:run}=observeFilesystem(t);
+  const step="rust-inputs", log=join(run,step+".log");
+  const frame=failureIdentityFrame(step,[["target","src/lib.rs"]],["path"]);
+  writeFileSync(log,frame);
+  writeFileSync(join(run,"format.log"),failureIdentityFrame("format",[["path","runtime/a.c"]]));
+  assert.deepEqual(readFailureIdentities(run,[step,"format"]),{
+    [step]:['["target","src/lib.rs"]'],format:['["path","runtime/a.c"]'],
+  });
+  assert.deepEqual(readUnmeasuredSubjects(run,[step,"format"]),{[step]:['["path"]']});
+  const unknown=frame.replace('"unmeasuredKinds":["path"]','"unmeasuredKinds":["unexpected"]');
+  assert.throws(()=>framedFailureEvidence(step,unknown),/rust-inputs failure identity: unknown unmeasured kind "unexpected"/);
+  assert.throws(()=>framedFailureEvidence(step,failureIdentityFrame(step,[["path","runtime/data"]],["path"])),/rows reported for unmeasured kind path/);
 });
 
 test("the interop step's failure identity is its FAILED projects, counted by the step's own total", t => {

@@ -61,14 +61,19 @@ export function longestFirst(tool, projects, where = (p) => p, {untimedFirst = f
   return [...projects].sort((a, b) => cost.get(b) - cost.get(a));
 }
 
-/** Remember what each project took, for the next run's order. */
-export function recordCosts(tool, seconds) {
+/** Remember what each project took, for the next run's order.
+ * @param {string} tool
+ * @param {Record<string,number>} seconds
+ * @param {(error:unknown)=>void} [onWriteFailure]
+ */
+export function recordCosts(tool, seconds, onWriteFailure) {
   try {
     mkdirSync(DIR, { recursive: true });
     const merged = { ...read(tool), ...seconds };
     writeFileSync(join(DIR, `${tool}.json`), JSON.stringify(merged, null, 1) + "\n");
-  } catch {
+  } catch (error) {
     // Order is an optimisation; failing to remember it must not fail a step.
+    onWriteFailure?.(error);
   }
 }
 
