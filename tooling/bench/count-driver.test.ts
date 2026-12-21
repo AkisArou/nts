@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,type CountCalibration,PRIME_WINDOWS,PROBE_RESOLUTION,
   WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
-  HORIZON_OPS,SETTLE_CONFIRMATION,GUARD_BASE_SECONDS,PARK_SECONDS,capture,cpuBound} from './count-driver.ts';
+  HORIZON_OPS,SETTLE_CONFIRMATION,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,GUARD_BASE_SECONDS,PARK_SECONDS,capture,cpuBound} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {readFileSync,writeFileSync} from 'node:fs';
@@ -197,7 +197,7 @@ test('a JIT tier-up that lands inside one empty window is caught by their spread
   const result=await netCount(tieringAt('count-500-5500/empty-2'),JIT);
   const {counts}=calibrated(result);
   assert.deepEqual(counts.map(count=>[count.reps,count.spread]),[[500,8_000_000],[8000,0],[8000,0],[8000,0]]);
-  assert.deepEqual(counts.map(count=>count.warmup),[5500,8000,9017,144_272],'grown, warmed to the floor of its warm operations, and confirmed');
+  assert.deepEqual(counts.map(count=>count.warmup),[5500,8000,9017,20_000],'grown, warmed to the floor of its warm operations, and confirmed at the horizon');
   assert.ok(counts[0]!.net<PROBE_RESOLUTION*counts[0]!.spread,'caught by the spread');
   assert.equal(perOperation(result),122_000);
 });
@@ -248,7 +248,7 @@ test('a transition out of the empty windows lands in a JIT count\'s priming wind
   }});
   const arms:string[]=[];
   const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return transition(n,warmup,arm,empties,works,primes);},JIT);
-  assert.deepEqual(arms,['probe-1','probe-16','count-500-5500','count-500-88000']);
+  assert.deepEqual(arms,['probe-1','probe-16','count-500-5500','count-500-20000']);
   assert.equal(result.drift,1);assert.equal(perOperation(result),200_000);
   assert.equal(result.brackets['count-500-5500']!.primes[0],40_000+500*200_000+30_000_000,'the priming window carried the transition');
   // Control: an AOT count judges no ratio and takes no priming window, so a
@@ -268,25 +268,27 @@ test('a JIT cell on a cold plateau past both work windows is confirmed at a long
   // the floor at 286 operations, agrees with itself at the cold value. Its
   // confirmation at 16 times that warmup reads the settled value, a drop
   // past a tenth; judged as a count of its own it is sized again from its
-  // warm operation and confirmed in turn.
+  // warm operation and confirmed in turn, at the horizon, where sixteen
+  // times its warmup would pass it.
   const arms:string[]=[];
   const sample=jit({settle:3900,tiering:[0],settled:[0],warm:3_850_000,hot:296_000});
   const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
-  assert.deepEqual(arms,['probe-1','count-26-286','count-26-4576','count-372-4576','count-372-73216']);
+  assert.deepEqual(arms,['probe-1','count-26-286','count-26-4576','count-372-4576','count-372-20000']);
   assert.deepEqual(calibrated(result).counts,[{reps:26,warmup:286,net:100_100_000,net_2:100_100_000,spread:0,reference:1},
     {reps:26,warmup:4576,net:7_696_000,net_2:7_696_000,spread:0,confirming:true},
     {reps:372,warmup:4576,net:110_112_000,net_2:110_112_000,spread:0,reference:1},
-    {reps:372,warmup:73_216,net:110_112_000,net_2:110_112_000,spread:0,confirming:true}]);
+    {reps:372,warmup:20_000,net:110_112_000,net_2:110_112_000,spread:0,confirming:true}]);
   assert.equal(perOperation(result),296_000);
   assert.ok(result.counted.warmup>3900,'read after the plateau');
 });
 
 test('control: a JIT cell settled from the start costs one confirming process',async()=>{
-  // The same column with no plateau: its first count is confirmed at once.
+  // The same column with no plateau: its first count is confirmed at once,
+  // at the horizon (16 times its warmup of 3,717 would pass it).
   const arms:string[]=[];
   const sample=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000});
   const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
-  assert.deepEqual(arms,['probe-1','probe-16','count-338-3717','count-338-59472']);
+  assert.deepEqual(arms,['probe-1','probe-16','count-338-3717','count-338-20000']);
   assert.equal(perOperation(result),296_000);
   assert.deepEqual([calibrated(result).reps,calibrated(result).warmup],[338,3717]);
 });
@@ -296,33 +298,60 @@ test('a confirmation that rises, or moves within a tenth, accepts the count it c
   // the tolerance: either keeps the lower warmup's count.
   for(const [later,accepted] of [[400_000,true],[270_000,true],[260_000,false]] as const){
     const arms:string[]=[];
-    const sample=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000,work:(_arm,n,done)=>done>=50_000?n*(later-296_000):0});
+    const sample=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000,work:(_arm,n,done)=>done>=10_000?n*(later-296_000):0});
     const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
-    assert.equal(arms[3],'count-338-59472',String(later));
+    assert.equal(arms[3],'count-338-20000',String(later));
     if(accepted)assert.deepEqual([arms.length,perOperation(result)],[4,296_000],String(later));
     else assert.equal(perOperation(result),later,'a drop past a tenth is read after the longer warmup');
   }
 });
 
-test('a confirmation planned under the cap never fails for cost, and one past it fails by name with both counts',async()=>{
-  // One operation of 24G instructions confirms at a warmup of 16, 3.84e11
-  // planned, under SETTLE_CAP_INSTRUCTIONS; one of 26G would plan 4.16e11.
-  const flat=(cost:number)=>jit({settle:0,tiering:[0],settled:[0],warm:cost,hot:cost});
-  const arms:string[]=[],under=flat(24e9);
-  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return under(n,warmup,arm,empties,works,primes);},JIT);
-  assert.deepEqual(arms,['probe-1','count-1-1','count-1-16']);assert.equal(perOperation(result),24e9);
-  await assert.rejects(netCount(flat(26e9),JIT,undefined,'giant-node'),(error:unknown)=>error instanceof CountFailure&&
-    /^count driver: giant-node never settled: 26000000000\.0 instructions an operation at warmup 1 cannot be confirmed at warmup 16 within 400000000000 instructions: its count at 1 repetitions \(warmup 1\): .*$/.test(error.message));
+test('a confirmation is clamped to the timed path\'s horizon, which never fails it',async()=>{
+  // json-stringify-fused's Bun JIT in the cost run of #1703: 22.5M an
+  // operation at a warmup of 65, then 19.0M at 1,466, whose sixteenfold
+  // confirmation, 23,456 operations, would pass the horizon and the cap.
+  assert.deepEqual(confirmationWarmup(1466,18_963_893),{confirming:HORIZON_OPS,least:1466*CONFIRMATION_FLOOR});
+  // A horizon closer than half the factor is still the state the timed path measures.
+  assert.deepEqual(confirmationWarmup(5000,50_000),{confirming:HORIZON_OPS,least:HORIZON_OPS});
   // A column at 30M an operation until its 100th, 20M until its 2,000th and
-  // 15M after: its floor count at 37 is confirmed at 592 and drops, and
-  // that one, sized again, at 9,472 and drops again. Its count there would
-  // be confirmed at 151,552 operations, 2.3e12 instructions: past the cap,
-  // it fails, naming the count and the one it dropped from.
+  // 15M after: its floor count at 37 is confirmed at 592 and drops, and that
+  // one, sized again, at 9,472 and drops again. Its count there is confirmed
+  // at the horizon, not at 151,552 operations, 2.3e12 instructions.
+  const arms:string[]=[];
   const stepped=jit({settle:100,tiering:[0],settled:[0],warm:30_000_000,hot:15_000_000,
     work:(_arm,n,done)=>Math.max(0,Math.min(done+n,2000)-Math.max(done,100))*5_000_000});
-  await assert.rejects(netCount(stepped,JIT,undefined,'stepped-node'),(error:unknown)=>error instanceof CountFailure&&
-    /^count driver: stepped-node never settled: 15000000\.0 instructions an operation at warmup 9472, dropped from 20000000\.0 at warmup 592, cannot be confirmed at warmup 151552 within 400000000000 instructions: its count at 8 repetitions \(warmup 9472\): .*; the count it dropped from at 6 repetitions \(warmup 592\): .*$/.test(error.message),
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return stepped(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms.filter(arm=>arm.startsWith('count-')).slice(-2),['count-8-9472','count-8-20000']);
+  assert.equal(perOperation(result),15_000_000);
+  assert.equal(calibrated(result).warmup,9472);
+});
+
+test('a confirmation is clamped to the cap, and one the cap leaves under half its factor fails by name with both counts',async()=>{
+  // jetstream-esprima-next-wtb's node in the cost run of #1703: grown to a
+  // warmup of 41 planned at 610M an operation, it read 750M there, whose
+  // sixteenfold confirmation would take 4.9e11 instructions; the cap
+  // confirms it at 533 operations, 13 times its warmup.
+  assert.deepEqual(confirmationWarmup(41,750_127_418),{confirming:533,least:41*CONFIRMATION_FLOOR});
+  // One operation of 24G instructions confirms at a warmup of 16, 3.84e11;
+  // one of 26G at 15, the most the cap allows, still past half the factor.
+  const flat=(cost:number)=>jit({settle:0,tiering:[0],settled:[0],warm:cost,hot:cost});
+  for(const [cost,confirming] of [[24e9,16],[26e9,15]] as const){
+    const arms:string[]=[],sample=flat(cost);
+    const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+    assert.deepEqual(arms,['probe-1','count-1-1',`count-1-${confirming}`],String(cost));assert.equal(perOperation(result),cost);
+    assert.ok(confirming*cost<=SETTLE_CAP_INSTRUCTIONS);
+  }
+  // A column at 24G an operation for its first 5 and 20G after: its count at
+  // a warmup of 1 is confirmed at 16 and drops, and that count, a candidate,
+  // could be confirmed within the cap only at 20 operations, under the 128
+  // half the factor needs: it fails, naming both counts.
+  const dropping=jit({settle:5,tiering:[0],settled:[0],warm:24e9,hot:20e9});
+  await assert.rejects(netCount(dropping,JIT,undefined,'dropping-node'),(error:unknown)=>error instanceof CountFailure&&
+    /^count driver: dropping-node never settled: 20000000000\.0 instructions an operation at warmup 16, dropped from 24000000000\.0 at warmup 1, can be confirmed within 400000000000 instructions only at warmup 20, under the 128 it needs: its count at 1 repetitions \(warmup 16\): .*; the count it dropped from at 1 repetitions \(warmup 1\): .*$/.test(error.message),
     'named with both counts');
+  // Control: the same column without the drop has a candidate at a warmup of
+  // 1, under the cap at 16 times it, and is accepted.
+  assert.equal(perOperation(await netCount(flat(24e9),JIT)),24e9);
 });
 
 test('a JIT cell whose cold probe sizes a tiny count is warmed past the floor before it is read',async()=>{
@@ -336,7 +365,7 @@ test('a JIT cell whose cold probe sizes a tiny count is warmed past the floor be
   const arms:string[]=[];
   const sample=jit({settle:5000,tiering:[0],settled:[0],warm:125_000,hot:116_000,cold:12_000_000});
   const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
-  assert.deepEqual(arms,['probe-1','count-9-92','count-881-8800','count-881-140800']);
+  assert.deepEqual(arms,['probe-1','count-9-92','count-881-8800','count-881-20000']);
   const {warmup}=calibrated(result);
   assert.ok(warmup*perOperation(result)>=WARMUP_FLOOR_INSTRUCTIONS,'warmed past the floor');
   assert.ok(warmup>5000,'past the tier-up');
@@ -375,7 +404,7 @@ test('a stateful row\'s JIT cell settles against its AOT drift, and is grown onl
   // A settled JIT cell drifts as the AOT column does: accepted in its first count process.
   const arms:string[]=[],sample=stateful(0);
   const settled=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},reference);
-  assert.deepEqual(arms,['probe-1','probe-16','count-1000-11000','count-1000-176000']);
+  assert.deepEqual(arms,['probe-1','probe-16','count-1000-11000','count-1000-20000']);
   assert.equal(perOperation(settled),100_000);
   // Control: the same row with its tier-up still running through the second
   // work window, past its warmup floor (its probes, all warm, size a count
@@ -414,7 +443,7 @@ test('a stateful row\'s JIT cell is held to its AOT executable over the same ope
   const ratioAt=(warmup:number,reps:number)=>cost(warmup+2*reps+1,warmup+3*reps)/cost(warmup+reps+1,warmup+2*reps);
   const same:Judging={kind:'jit',reference:async(warmup,reps)=>{asked.push([warmup,reps]);return ratioAt(warmup,reps);}};
   const settled=await netCount(doubling,same);
-  assert.deepEqual(calibrated(settled).counts.map(count=>[count.reps,count.warmup,count.reference]),[[1000,11000,1],[1000,176000,undefined]]);
+  assert.deepEqual(calibrated(settled).counts.map(count=>[count.reps,count.warmup,count.reference]),[[1000,11000,1],[1000,20000,undefined]]);
   assert.deepEqual(asked,[[11000,1000]]);assert.equal(settled.drift,1);assert.equal(perOperation(settled),2*a);
   // Control: held to the AOT count's own ratio, the same settled column is
   // misjudged by half and grown until its warmup can no longer be confirmed
@@ -489,7 +518,7 @@ test('a count\'s verdict and value do not depend on the order its empty windows 
     assert.deepEqual(calibrated(result).counts,[{reps:63,warmup:691,net:9_036_814,net_2:9_036_814,spread:14_875_494},
       {reps:1008,warmup:1008,net:123_797_485,net_2:123_797_485,spread:14_314},
       {reps:1008,warmup:8957,net:123_797_485,net_2:123_797_485,spread:14_314,reference:1},
-      {reps:1008,warmup:143_312,net:123_797_485,net_2:123_797_485,spread:14_314,confirming:true}],`order ${order}`);
+      {reps:1008,warmup:20_000,net:123_797_485,net_2:123_797_485,spread:14_314,confirming:true}],`order ${order}`);
     assert.equal(result.instructions,123_797_485);
     near(perOperation(result),122_815,1e-4);
   }
@@ -695,8 +724,8 @@ test('a candidate warmed past the timed path\'s horizon is accepted; one short o
   assert.match(java,new RegExp(`static final long TIMED_WARMUP_NS = ${String(TIMED_WARMUP_NS).replace(/\B(?=(\d{3})+$)/g,'_')}L;`));
   // At 50k an operation the floor warms 22,000 operations, past the horizon:
   // one count. At 60k it warms 18,334, short of it: one count and its
-  // confirmation at 16 times that warmup.
-  for(const [cost,expected] of [[50_000,['count-2000-22000']],[60_000,['count-1667-18334','count-1667-293344']]] as const){
+  // confirmation, at the horizon itself.
+  for(const [cost,expected] of [[50_000,['count-2000-22000']],[60_000,['count-1667-18334','count-1667-20000']]] as const){
     const arms:string[]=[],sample=jit({settle:0,tiering:[0],settled:[0],warm:cost,hot:cost});
     await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
     assert.deepEqual(arms.filter(arm=>arm.startsWith('count-')),expected,String(cost));
@@ -708,7 +737,8 @@ test('each count process is planned from its last estimate of an operation, and 
   await netCount(async(n,warmup,arm,empties,works,primes,planned)=>{plans.push([arm,planned]);return sample(n,warmup,arm,empties,works,primes);},JIT);
   assert.deepEqual(plans.filter(([arm])=>arm.startsWith('probe-')).map(([,planned])=>planned),[undefined,undefined]);
   // The confirmation: its checksum call, warmup, priming and work windows at the candidate's own 296k.
-  const warmup=3717*SETTLE_CONFIRMATION;
+  const {confirming:warmup}=confirmationWarmup(3717,296_000);
+  assert.equal(warmup,HORIZON_OPS);
   assert.deepEqual(plans.at(-1),[`count-338-${warmup}`,(1+warmup+3*338)*296_000]);
   assert.equal(cpuBound(plans.at(-1)![1]),GUARD_BASE_SECONDS+Math.ceil((1+warmup+3*338)*296_000/500_000_000));
   assert.equal(cpuBound(undefined),GUARD_BASE_SECONDS);

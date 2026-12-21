@@ -31,7 +31,8 @@ const PROBE_GROWTH=16;
  * first is within 1/SETTLE_TOLERANCE of its row's AOT reference's over the
  * same operations (until then it is taken again larger). A candidate warmed
  * by fewer than HORIZON_OPS operations is then confirmed by one more process
- * at SETTLE_CONFIRMATION times its warmup and the same repetitions; one
+ * at SETTLE_CONFIRMATION times its warmup, clamped as below, and the same
+ * repetitions; one
  * warmed past them is accepted. Agreement between two windows at one warmup cannot tell a cold
  * plateau from a settled column: number-format-significant's nts JVM read
  * 3.85M instructions an operation at a warmup of 304 in both windows, and
@@ -46,21 +47,37 @@ const PROBE_GROWTH=16;
  *
  * The warmup floor (WARMUP_FLOOR_INSTRUCTIONS) counts instructions, which a
  * cold operation meets at once, while tier-up thresholds count operations:
- * the confirmation's factor, not the floor, is what spans a plateau, so a
- * confirmation is never clamped. SETTLE_CAP_INSTRUCTIONS bounds the warmup a
- * confirmation is planned at, from the operation its candidate measured, and
- * a grown count's warmup is planned at most a SETTLE_CONFIRMATION-th of it,
- * from the operation its last count measured, so that its own confirmation
- * fits: a grown warmup at the cap itself could never be confirmed. A column whose operations
- * cost more once warmer runs past it by that much: case-convert-unchanged's
- * Bun JIT, planned at 88k instructions an operation to a warmup of 113,615,
- * ran it at 109k. A confirmation the cap does not allow is a named "never
- * settled" failure that carries the candidate and the count it dropped from.
+ * the confirmation's factor, not the floor, is what spans a plateau. A
+ * confirmation is warmed SETTLE_CONFIRMATION times its candidate's warmup,
+ * clamped to HORIZON_OPS, the state the timed path measures, and to the
+ * operations SETTLE_CAP_INSTRUCTIONS allows at the candidate's own
+ * operation. A grown count's warmup is planned at most a
+ * SETTLE_CONFIRMATION-th of the cap, from the operation its last count
+ * measured, so that its own confirmation fits; a column whose operations cost
+ * more once warmer runs past that plan: jetstream-esprima-next-wtb's node,
+ * planned at 610M instructions an operation to a warmup of 41, read 750M
+ * there, whose sixteenfold confirmation would take 4.9e11. The cap's clamp
+ * confirms it at 533 operations. A cap that leaves fewer than
+ * CONFIRMATION_FLOOR times the warmup, short of the horizon, means the
+ * column's operation more than doubled between two counts: that column is
+ * unstable, and a confirmation so close to its candidate could not tell a
+ * cold plateau from a settled one. It is a named "never settled" failure that
+ * carries the candidate and the count it dropped from.
  */
 export const SETTLE_TOLERANCE=10;
 export const SETTLE_CONFIRMATION=16;
 export const HORIZON_OPS:number=TIMED_WARMUP_CALLS;
 export const SETTLE_CAP_INSTRUCTIONS=400_000_000_000;
+/** The least share of SETTLE_CONFIRMATION a clamped confirmation keeps: half its factor. */
+export const CONFIRMATION_FLOOR=SETTLE_CONFIRMATION/2;
+/**
+ * The warmup a candidate warmed `warmup` operations of `warm` instructions is
+ * confirmed at, and the least the cap may leave it before the candidate fails.
+ */
+export function confirmationWarmup(warmup:number,warm:number):{confirming:number;least:number}{
+  return {confirming:Math.min(warmup*SETTLE_CONFIRMATION,HORIZON_OPS,Math.floor(SETTLE_CAP_INSTRUCTIONS/warm)),
+    least:Math.min(warmup*CONFIRMATION_FLOOR,HORIZON_OPS)};
+}
 /**
  * The least warmup a JIT count is taken after, in instructions of its own
  * warm operations: the timed path's order (bench.mjs and Bench.java warm
@@ -266,7 +283,7 @@ export type SettlingRecord={kind:'aot'}|{kind:'jit';reference:'aot'|'none'};
 const settlingRecord=(judging:Judging):SettlingRecord=>judging.kind==='aot'?judging:{kind:'jit',reference:judging.reference?'aot':'none'};
 /** One count process's size and nets, and for a JIT count the ratio it was held to. */
 export type CountTaken={reps:number;warmup:number;net:number;net_2:number;spread:number;reference?:number;
-  /** Set on a count that confirms the candidate before it, at SETTLE_CONFIRMATION times its warmup. */
+  /** Set on a count that confirms the candidate before it, at its confirmationWarmup. */
   confirming?:true};
 /** How a count chose its size: replayed, or calibrated by its probe, with every count it took until one resolved and settled. */
 export type CountCalibration={reps:number;warmup:number;empty_brackets:number;settling:SettlingRecord;replay:true;reference?:number}|{reps:number;
@@ -354,7 +371,7 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
   const floor=(perOperation:number)=>judging.kind==='jit'?Math.ceil(SIZING_SLACK*WARMUP_FLOOR_INSTRUCTIONS/perOperation):0;
   const counts:CountTaken[]=[];
   // A candidate awaits its confirmation: the next count, at
-  // SETTLE_CONFIRMATION times its warmup and the same repetitions.
+  // its confirmationWarmup and the same repetitions.
   let candidate:{count:Sized;calibration:CountCalibration}|undefined,dropped:Sized|undefined;
   for(let reps=probe.reps,warmup=Math.max(probe.reps,floor(probe.perOperation));;){
     const count=await counted(reps,warmup);
@@ -385,11 +402,11 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
     taken.reference=ratio;
     if(settles(count,ratio)){
       if(warmup>=HORIZON_OPS)return accept(count,calibration);
-      const confirming=warmup*SETTLE_CONFIRMATION;
-      if(confirming*warm>SETTLE_CAP_INSTRUCTIONS)throw new CountFailure(`count driver: ${name} never settled: `+
+      const {confirming,least}=confirmationWarmup(warmup,warm);
+      if(confirming<least)throw new CountFailure(`count driver: ${name} never settled: `+
         `${perOperation(count.net,reps)} instructions an operation at warmup ${warmup}`+
         (dropped?`, dropped from ${perOperation(dropped.net,dropped.reps)} at warmup ${dropped.warmup},`:'')+
-        ` cannot be confirmed at warmup ${confirming} within ${SETTLE_CAP_INSTRUCTIONS} instructions: `+
+        ` can be confirmed within ${SETTLE_CAP_INSTRUCTIONS} instructions only at warmup ${confirming}, under the ${least} it needs: `+
         numbers('its count',count)+(dropped?'; '+numbers('the count it dropped from',dropped):''));
       candidate={count,calibration};warmup=confirming;continue;
     }

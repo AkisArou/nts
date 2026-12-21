@@ -338,8 +338,9 @@ number-format-significant's nts JVM read 3.85M instructions an operation in
 both windows after 304 operations, and 286k after 3,909. A candidate warmed
 by fewer operations than the timed path's own warmup (`HORIZON_OPS`, read
 from `bench.mjs`'s `TIMED_WARMUP_CALLS`, which `Bench.java` matches) is
-confirmed by one more process at sixteen times its warmup and the same
-repetitions (`SETTLE_CONFIRMATION`); one warmed past it is accepted, since a
+confirmed by one more process with the same repetitions, warmed sixteen
+times as long (`SETTLE_CONFIRMATION`) but never past that horizon; one
+warmed past it is accepted, since a
 count as warm as the timing beside it cannot be colder than that timing. If
 that count reads more than a tenth
 less an operation, the candidate was cold, and the confirmation is judged as
@@ -347,11 +348,18 @@ a count of its own, sized again from its warm operation and, once a
 candidate, confirmed in turn. A rise, or a change within a tenth, accepts
 the candidate, since a stateful row's work rises with the operations before
 it (event-state). A column settled from the start costs one more process.
-The confirmation is never clamped: it is what spans a plateau. Its warmup,
-planned at the candidate's operation, must stay within 4e11 instructions
-(`SETTLE_CAP_INSTRUCTIONS`), a runaway bound: one that would pass it is a
-count-driver failure, "never settled", that names the candidate and the
-count it dropped from. Bun AOT is judged as a JIT column: `bun build
+The confirmation's factor is what spans a plateau. Its warmup, planned at
+the candidate's operation, also stays within 4e11 instructions
+(`SETTLE_CAP_INSTRUCTIONS`), a runaway bound, and is clamped to the most
+operations that bound allows (`confirmationWarmup`). A clamp that leaves it
+under half the factor, eight times the candidate's warmup, short of the
+horizon (`CONFIRMATION_FLOOR`), is a count-driver failure, "never settled",
+that names the candidate's warmup, the confirmation it could have and the
+operation it measured, and the count it dropped from: a grown warmup is
+planned so that sixteen times it fits the bound, so only a column whose
+operation more than doubles between two counts reaches it, and a
+confirmation that close to its candidate could not tell a cold plateau from
+a settled one. Bun AOT is judged as a JIT column: `bun build
 --compile` ships Bun's runtime, which still runs the program through
 JavaScriptCore's tiers.
 
