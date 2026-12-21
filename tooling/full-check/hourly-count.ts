@@ -29,13 +29,13 @@ const duration = (ms: number) => `${Math.max(0, Math.floor(ms / 60_000))} min`;
 type LightCount = Pick<Layout, "count" | "lightCount" | "countMaintenance" | "countSweep">;
 
 /** Publishes the verdict for this hour even while maintenance holds a place in the line. */
-export function runLightCount(layout: LightCount, now: () => Date, survey: () => CountResult, log: (line: string) => void): CountRecord {
+export function runLightCount(layout: LightCount, now: () => Date, survey: (at: Date) => CountResult, log: (line: string) => void): CountRecord {
   const at = now();
   const first = readCount(layout.lightCount)?.first_at ?? at.toISOString();
   let recorded: CountRecord;
   let lines: string[];
   try {
-    const result = survey();
+    const result = survey(at);
     const upkeep = readReceipt<Maintenance>(layout.countMaintenance);
     const full = readCount(layout.count), sweep = readReceipt<{ at: string }>(layout.countSweep);
     const wait = upkeep?.phase === "waiting"

@@ -832,7 +832,10 @@ they cannot poison the reusable baseline for unchanged artifacts.
   survey runs from its own timer, `nts-full-check-count.timer`, whatever the
   parts are doing. It checks branches, worktrees, cache roots, slices and disk
   from live observations and the published disk census, outside the machine
-  line. Each activation journals its verdict or a named `count: SKIP` when it
+  line. A live full-check measurement waiting on disk for at least 15 minutes
+  raises the `full-check-disk-wait` alarm in the survey's red lines. The alarm
+  uses the measurement's receipt and clears on a later survey once its wait
+  ends. Each activation journals its verdict or a named `count: SKIP` when it
   cannot publish one. The survey disables systemd's start rate limit so a
   burst of failed starts still reaches its skip reporter. Its optional working
   directory lets the reporter start when the controller checkout is unavailable.
@@ -2010,8 +2013,14 @@ the tooling strict checker owns the source's type checking.
   `build.ts`, Clippy, test profiles, the inner loop) and run temporaries
   (`TemporaryAdmission`) admit the same way. A waiting request publishes one
   record in the capacity's waits file, with its owner's birth identity and
-  cgroup, so an observer outside the process (the gate's and full check's run
-  bounds) names the wait; it reports once when first refused, naming what
+  cgroup, actual mount and device, free bytes, floor and start time. The
+  full-check supervisor reads the candidate's own wait namespace and matches
+  the owner to the run's cgroup. The run log names each owned wait when it is
+  first seen, including when several waits overlap. Status and the hourly
+  alarm use the oldest wait's receipt, whose largest measured
+  holders come from the published census for that device and carry their
+  observation dates. Historical waits with missing filesystem identity are
+  labeled unknown. Admission reports once when first refused, naming what
   reclamation kept and why, and once when admitted. The record ends in every
   exit path and expires with its owner. Fixtures carry a private
   `NTS_DISK_CAPACITY` namespace with their resource capability; an absent
@@ -2373,7 +2382,18 @@ the tooling strict checker owns the source's type checking.
   path, or `~/.cache` holds an nts folder that `tooling/full-check/keep.json`
   does not name with its reason. Issue-named scratch (`nts-scratch/<N>` and
   `nts-<N>-scratch`) needs no per-issue row: the sweep below keeps or removes
-  it. Non-issue exceptions remain explicit.
+  it. The disk census measures both forms on the devices holding the full
+  check's tree and target, within its bounded walk. The count reports a red
+  line for each issue measured above 40 GiB on one of those devices,
+  naming its paths, allocated sizes and census date so the worker can release
+  disposable build products. A budget total uses complete measurements from
+  one scratch pass. The census rotates an issue's paths on the same device
+  together. A group cut short by an earlier group gets the next turn. A
+  group that runs out of budget on the first turn yields to the others.
+  Incomplete coverage is reported even when the census has an earlier
+  measurement for a path. This budget is a report. Deletion remains with
+  the approved retention kinds below, and admission uses the filesystem
+  floor. Non-issue exceptions remain explicit.
   The full count runs under maintenance and includes the deeper cache,
   citation and target observations.
   If a historical gate probe recreates `~/.cache/nts-gate/bin`, the count
@@ -3864,6 +3884,13 @@ death; an absent timestamp remains explicit after forced termination.
   failed with after that retry, and at once in the full check, which measures
   a red again before acting. Nothing sizes a step's temporary. Clippy has one declared cache on every route
   ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
+
+- **Full-check disk waits and issue scratch have reported limits.** The
+  measurement observes its candidate's own wait. The hourly survey raises a
+  disk-wait alarm at 15 minutes and reports an issue's census usage above
+  40 GiB on a device the full check's tree or target uses. The budget reports
+  usage and leaves deletion to the approved retention kinds.
+  ([log](records/notebooks/decisions-log.md#full-check-disk-waits-and-issue-scratch-have-reported-limits-12-21)).
 
 - **Compiled cleanup follows observed ownership.** Inactivity and CPU decisions
   consume supplied observations; real-child controls use readiness barriers.

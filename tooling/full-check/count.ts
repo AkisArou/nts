@@ -1,4 +1,4 @@
-import {readKeep,declaredTargets,FULL_CHECK_RUN_NAME,type Keep,type DeclaredTarget} from './keep.ts';
+import {readKeep,declaredTargets,FULL_CHECK_RUN_NAME,issueScratchNumber,type Keep,type DeclaredTarget} from './keep.ts';
 import {judgeIssueScratch,liveIssueScratch,type IssueFolder,type IssueScratchObservations,type IssueScratchRemoval} from './issue-scratch.ts';
 import {once,readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
 import {settled,UnreadableEntry} from './settled.ts';
@@ -7,7 +7,7 @@ export {readKeep,declaredTargets,KEEP_FILE,type Keep,type DeclaredTarget} from '
 import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile} from '../gate/disk-reclamation.ts';
 import {DiskCapacity,type DiskFilesystem} from '../gate/disk-capacity.ts';
 import {durableRecord} from '../gate/durable-record.ts';
-import {ntsCacheName,readDiskCensus,type DiskCensus} from './disk-census.ts';
+import {describeFullCheckDiskWait,ntsCacheName,readDiskCensus,type DiskCensus,type ReportedDiskWait} from './disk-census.ts';
 import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
 import {listedCgroupPopulated} from '../gate/host-observations.ts';
@@ -134,6 +134,8 @@ export type CountInput = {
   pinOwnerObservation?:PinOwnerObservation;
   /** Read-only device observations and sizes already measured by disk owners. */
   disk?: CountDisk;
+  /** The live full-check measurement receipt, as observed by its supervisor. */
+  diskWait?: {run:string;wait:ReportedDiskWait};
 };
 
 /** One sweep's reads, shared by every kind: `shared(read)` runs each read
@@ -470,8 +472,9 @@ function judgeFolder(entry: Entry, keep: Keep, context: Context, removable: Remo
     case "folders":
     case "issue-scratch":
       for (const child of children) {
-        if(keep.kind==='issue-scratch'&&/^[1-9][0-9]*$/.test(child.name)){
-          issueScratch(child,Number(child.name),context);continue;
+        const issue=keep.kind==='issue-scratch'?issueScratchNumber(at+'/'+child.name):null;
+        if(issue!==null){
+          issueScratch(child,issue,context);continue;
         }
         const inner = keep.folders[child.name];
         if (!inner) lines.push(`${display(child.path, context)}: kept by no entry of keep.json under ${entry.name}/`);
@@ -592,7 +595,6 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
   }
 }
 
-const legacyIssueFolder = (name: string) => /^nts-([1-9][0-9]*)-scratch$/.exec(name);
 const cacheRoots = (input: CountInput) => folders(input.cache, input.folderStat).filter(entry => ntsCacheName(entry.name));
 
 function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): void {
@@ -600,8 +602,8 @@ function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[]
   const context: Context = { cache: input.cache, main: input.main, verified: input.verified, held: input.held ?? [], now: input.now, root: input.root, plan: input.plan, folderStat: input.folderStat,
     issues:input.issues,fullCheckRuns:input.fullCheckRuns,...(input.agentPins?{agentPins:input.agentPins}:{}),openIssues:once(readOpenIssues),readOpenIssues,issueFolders:[] };
   for (const entry of cacheRoots(input)) {
-    const legacy=legacyIssueFolder(entry.name);
-    if(legacy){issueScratch(entry,Number(legacy[1]),context);continue;}
+    const legacy=issueScratchNumber(entry.name);
+    if(legacy!==null){issueScratch(entry,legacy,context);continue;}
     const rule = keep[entry.name];
     if (!rule) red.push(`${display(entry.path, context)}: an nts folder no rule keeps`);
     else red.push(...judgeFolder(entry, rule, context, removable,notes,notices));
@@ -644,7 +646,7 @@ function holderLines(holders:DiskCensus['filesystems'][number]['holders'],census
 
 /** The hourly count reads live free space and the daily census's published
  * observation. Holder sizes are historical and the device must still match. */
-function diskLines(disk: CountDisk, censusFile:string, now:number, notes: string[], notices: string[]): void {
+function diskLines(disk: CountDisk, censusFile:string, cache:string, now:number, red:string[], notes: string[], notices: string[]): void {
   let census:DiskCensus|null=null;
   try {
     census=disk.census();
@@ -654,6 +656,7 @@ function diskLines(disk: CountDisk, censusFile:string, now:number, notes: string
   const observed=census&&censusTime(census.at,now);
   const attemptLabel=census?.at.slice(0,10)===new Date(now).toISOString().slice(0,10)?'incomplete today':'incomplete in latest census';
   if(census?.notes.length)notes.push(`disk census has ${census.notes.length} observation note(s) (${observed}). See ${censusFile}`);
+  if(census?.issueScratch)issueScratchBudget(census.issueScratch,census.at,cache,red,notes);
   for (const row of disk.filesystems()) {
     const measured=census?.filesystems.find(one=>one.device===row.device&&one.mount===row.mount);
     notices.push(`disk ${row.mount} (${row.device}): ${gib(row.freeBytes)} GiB free, ${gib(row.floorBytes)} GiB floor, `+
@@ -667,6 +670,36 @@ function diskLines(disk: CountDisk, censusFile:string, now:number, notes: string
     }
   }
 }
+
+const ISSUE_SCRATCH_BUDGET=40*2**30;
+
+/** A budget total needs every path measured in this census's scratch pass.
+ * Earlier sizes in the inventory are retained as evidence for rotation. */
+function issueScratchBudget(inventory:NonNullable<DiskCensus['issueScratch']>,at:string,cache:string,red:string[],notes:string[]):void{
+  for(const {mount,device,holders} of inventory.filesystems){
+    const issues=new Map<number,{bytes:number;paths:string[];missing:string[]}>();
+    for(const {path,size,state} of holders){
+      const issue=issueScratchNumber(relative(cache,path));
+      if(issue===null)continue;
+      const usage=issues.get(issue)??{bytes:0,paths:[],missing:[]};
+      if(state==='measured'&&size){
+        usage.bytes+=size.bytes;
+        usage.paths.push(`${path} (${gib(size.bytes)} GiB as of ${size.at})`);
+      }else usage.missing.push(`${path} (${state})`);
+      issues.set(issue,usage);
+    }
+    for(const [issue,{bytes,paths,missing}] of issues){
+      if(missing.length){
+        notes.push(`issue scratch budget: #${issue} incomplete on ${mount} (${device}), census ${at}; ${missing.join(', ')}`);
+        continue;
+      }
+      if(bytes<=ISSUE_SCRATCH_BUDGET)continue;
+      red.push(`issue scratch budget: #${issue} measured ${gib(bytes)} GiB against 40 GiB on ${mount} (${device}), census ${at}; ${paths.join(', ')}. Worker to release disposable build products.`);
+    }
+  }
+}
+
+const DISK_WAIT_ALARM_MS=15*60_000;
 
 /** The count's own interval: a slice younger than this may be a live run's, not a leftover. */
 const HOUR_MS = 3_600_000;
@@ -712,8 +745,13 @@ function survey(input: CountInput, addCacheLines: (red: string[], notes: string[
   worktreeLines(input, red, notices);
   addCacheLines(red, notes, notices, removable);
   sliceLines(input, red, notes, stoppable);
+  if(input.diskWait){
+    const {run,wait}=input.diskWait,age=input.now-Date.parse(wait.since);
+    if(age>=DISK_WAIT_ALARM_MS)
+      red.push(`full-check-disk-wait: ${run}, ${Math.floor(age/60_000)} min; ${describeFullCheckDiskWait(wait)}`);
+  }
   if (input.disk) {
-    try { diskLines(input.disk, fullCheckLayout(input.cache).diskCensus, input.now, notes, notices); }
+    try { diskLines(input.disk, fullCheckLayout(input.cache).diskCensus, input.cache, input.now, red, notes, notices); }
     catch (error) { notes.push(`disk inventory unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return { verdict: red.length ? "FAIL" : notes.length ? "INSTRUMENT" : "PASS", red, notes, ...(notices.length?{notices}:{}), removable, stoppable };
@@ -727,7 +765,7 @@ export function count(input: CountInput, keep: Record<string, Keep> = readKeep()
 export function countSurvey(input: CountInput, keep: Record<string, Keep> = readKeep()): CountResult {
   return survey(input, red => {
     for (const { name } of cacheRoots(input)) {
-      if (!keep[name] && !legacyIssueFolder(name)) red.push(`~/.cache/${name}: an nts folder no rule keeps`);
+      if (!keep[name] && issueScratchNumber(name) === null) red.push(`~/.cache/${name}: an nts folder no rule keeps`);
     }
   });
 }

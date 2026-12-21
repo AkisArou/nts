@@ -8,14 +8,14 @@ import {generatedJavaScript} from '../gate/generated-javascript.ts';
 // another commit or from a non-canonical environment vouches for nothing.
 import assert from "node:assert/strict";
 import type {SpawnSyncReturns} from "node:child_process";
-import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync,utimesSync, writeFileSync } from "node:fs";
+import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync,symlinkSync,utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
 import { aimedAt, type Probe } from "./culprit.ts";
-import { MeasurementBound,measurementFailure,measuring,runLineWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine,gateRunEntry, leaveLine, LINE_ENV, readLine, startedGrowth, STARTED_VERSION, writeStarted, type AdmissionObservation, type StartedJob } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
 import { historyFile, stepsGrowth } from "../gate/step-scheduling.ts";
@@ -27,14 +27,14 @@ import { verdictPath } from "../landing/verdict.ts";
 import { Git } from "./git.ts";
 import {EventEmitter} from "node:events";
 import {PassThrough} from "node:stream";
-import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
+import { dispatchCountCommand, fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { selectController } from "./controller.ts";
-import { emptyState, readState } from "./state.ts";
+import { emptyState, readCount, readState, writeState } from "./state.ts";
 import { controllerRunReferences } from "./run-retention.ts";
-import { childSlice } from "../gate/tooling-slice.ts";
+import { childSlice, unitComponent } from "../gate/tooling-slice.ts";
 import { OOM_SCORE, placeForOom, RANK_SLICES } from "../gate/ranks.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
-import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
+import {DiskCapacity,type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {repository as observedRepository} from "./repository-observations-fixture.ts";
@@ -43,6 +43,13 @@ import {candidateCommand,type CandidateCommand} from '../landing/candidate-envir
 import { writeOutcome } from "./background.ts";
 import { stubUnits } from "./repository-fixture.ts";
 import { interopFormats, interopLog } from "./culprit-history-fixture.ts";
+import {copyModuleClosure} from "../gate/module-closure-fixture.ts";
+import {fixtureInput} from "../gate/reader-inputs/main.ts";
+import {fixtureToolingSlice} from "../gate/tooling-slice-fixture.ts";
+import {startTestUnit,testUserManager} from "../gate/test-unit.ts";
+import {waitFor} from "../gate/test-wait.ts";
+import {layout} from "./layout.ts";
+import type {DiskCensus} from "./disk-census.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
 
@@ -235,6 +242,180 @@ test("a run of sleeping processes is held at its stall bound, with the bound and
 const disk:TemporaryDiskWait={id:'capture',pid:1,identity:'fixture',cgroup:'/full-check',path:'/runs/capture',
   bytes:GiB,what:'fixture capture',since:'1970-01-01T00:00:00.000Z',freeBytes:39.5*GiB,floorBytes:40*GiB,holders:[]};
 
+function diskWaitStatus(run:string,progress:MeasurementProgress):string{
+  return statusText(fullCheckStatus(emptyState(),{main:null,verified:null,unverified:null,landedAt:()=>"",controller:null,count:null,
+    measurement:{run,progress},now:new Date(progress.updated_at)})).split("\n").find(line=>line.startsWith("measuring:"))!;
+}
+
+test("status renders a historical disk wait without observing its filesystem",t=>{
+  const {root}=observeFilesystem(t),run=join(root,`core-${COMMIT.slice(0,12)}-historical`);
+  mkdirSync(run);
+  const m=observedMeasurement(8);
+  m.sample(0,{disk});
+  writeFileSync(join(run,MEASUREMENT_PROGRESS),JSON.stringify(m.progress(true)));
+  const live=liveMeasurement(root,COMMIT,p=>measuring(p,()=>identity));
+  assert.ok(live);
+  // The fake filesystem refuses statfs and any access outside the receipt's namespace.
+  assert.match(diskWaitStatus(live.run,live.progress),/filesystem unknown \(historical\), device unknown \(historical\); since 1970-01-01T00:00:00\.000Z; largest holders unmeasured/);
+});
+
+test("the full check logs overlapping candidate disk waits and publishes the hourly alarm",async t=>{
+  const repo=scratchRepo(t,"full-check-disk-wait");
+  const paths={...layout(repo.dir),tree:repo.root};
+  const {slice}=fixtureToolingSlice(t);
+  const unit="nts-test-1739-"+unitComponent("t");
+  const history=join(repo.dir,"observations");
+  const at="2026-12-21T01:33:00.000Z",clippyAt="2026-12-21T01:32:00.000Z",observed="2026-12-21T01:25:00.000Z";
+  const space={freeBytes:19*GiB,freeInodes:2**20,mount:"/mnt/nts-data",
+    mountIdentity:{id:"2",device:"259:3",aliases:["/mnt/nts-data"],descendants:[]}};
+  const {NTS_DISK_CAPACITY:decoy,...owned}=ownMemory(history,{disk:space,
+    clock:{kind:"fixed",now:0},wallClock:{kind:"fixed",now:Date.parse(at)}});
+  const clippyHistory=join(repo.dir,"clippy-observations");
+  const clippySpace={freeBytes:17*GiB,freeInodes:2**20,mount:"/",
+    mountIdentity:{id:"1",device:"259:2",aliases:["/"],descendants:[]}};
+  const clippyObservations=ownMemory(clippyHistory,{disk:clippySpace,wallClock:{kind:"fixed",now:Date.parse(clippyAt)}});
+  const env={...repo.env,...owned,NTS_DISK_CAPACITY:decoy,NTS_TOOLING_SLICE:slice};
+  const pin=process.versions.node,installations=join(repo.dir,"node"),node=join(installations,pin,"bin","node");
+  mkdirSync(dirname(node),{recursive:true});
+  symlinkSync(process.execPath,node);
+  const census:DiskCensus={version:2,at:observed,notes:[],pending:[],filesystems:[
+    {device:"259:2",mount:"/",complete:true,holders:[{path:"/root/holder",state:"measured",size:{at:observed,bytes:500*GiB}}]},
+    {device:"259:3",mount:"/mnt/alias",complete:true,holders:[
+      {path:"/scratch",state:"measured",size:{at:observed,bytes:385*GiB}},
+      {path:"/full-check/target",state:"measured",size:{at:observed,bytes:32*GiB}},
+    ]},
+  ]};
+  mkdirSync(paths.home,{recursive:true});
+  writeFileSync(paths.diskCensus,JSON.stringify(census));
+  copyModuleClosure([fixtureInput(new URL("../gate/canonical-environment.ts",import.meta.url),{dataNamespaces:{}})],repo.root);
+  const commit=repo.commit({"tooling/gate/pinned.sh":`#!/bin/sh
+if [ "$NTS_GATE_SETUP_ONLY" = 1 ]; then
+  mkdir -p "$CARGO_TARGET_DIR"
+else
+  exec node "$NTS_GATE_TREE/disk-child.mjs"
+fi
+`},"disk wait candidate");
+  const prefix=`wide-probe-${commit.slice(0,12)}-`;
+  const startRust=join(repo.dir,"start-rust");
+  writeState(paths.state,{...emptyState(),now:{doing:"probe",commit,since:clippyAt}});
+  writeFileSync(join(repo.root,"disk-child.mjs"),generatedJavaScript(`
+import {existsSync} from "node:fs";
+import {join} from "node:path";
+import {DiskCapacity} from ${JSON.stringify(new URL("../gate/disk-capacity.ts",import.meta.url).href)};
+import {durableRecord} from ${JSON.stringify(new URL("../gate/durable-record.ts",import.meta.url).href)};
+import {waitFor} from ${JSON.stringify(new URL("../gate/test-wait.ts",import.meta.url).href)};
+const wait={everyMs:25,report:()=>{}};
+const clippy=new DiskCapacity({env:{...${JSON.stringify(clippyObservations)},NTS_DISK_CAPACITY:process.env.NTS_DISK_CAPACITY}})
+  .admit(join(process.env.CARGO_TARGET_DIR,"clippy"),"Clippy build",wait);
+await waitFor("the parent observing the Clippy wait",()=>existsSync(${JSON.stringify(startRust)}));
+await new DiskCapacity().admit(process.env.CARGO_TARGET_DIR,"rust-inputs Rust test build",wait);
+await clippy;
+durableRecord(join(process.env.NTS_GATE_RUN_DIR,"summary.json"),{
+  identities:{commit:${JSON.stringify(commit)}},environment:{canonical:true},steps:[{name:"clippy",verdict:"PASS"},{name:"rust-inputs",verdict:"PASS"}],
+});
+`));
+  const driver=join(repo.dir,"driver.mjs");
+  writeFileSync(driver,generatedJavaScript(`
+import {pinnedGate} from ${JSON.stringify(new URL("./measure.ts",import.meta.url).href)};
+const paths=${JSON.stringify(paths)};
+const gate=pinnedGate(paths,paths.tree,console.log,{owned:${JSON.stringify({...owned,NTS_TOOLING_SLICE:slice})},
+  nodeInstallations:${JSON.stringify(installations)},pin:()=>${JSON.stringify(pin)}});
+const result=gate.run(${JSON.stringify(commit)},["clippy","rust-inputs"],"wide-probe");
+if(result.verdict!=="green") throw Error(JSON.stringify(result));
+`));
+  const child=startTestUnit(["--pipe","--wait","--collect","--unit="+unit,"--",process.execPath,driver],{env,cwd:repo.root});
+  let run:string|undefined;
+  const stopped=()=>{
+    const stop=child.stopped();
+    const log=run&&join(run,"full-check.log");
+    return stop&&log&&existsSync(log)?stop+"\n"+readFileSync(log,"utf8"):stop;
+  };
+  try{
+    await waitFor("the wide probe to create its own run folder",()=>{
+      const name=existsSync(paths.runs)&&readdirSync(paths.runs).find(name=>name.startsWith(prefix));
+      if(name)run=join(paths.runs,name);
+      return !!run;
+    },{stopped});
+    assert.ok(run);
+    const log=join(run,"full-check.log");
+    const diskCapability=runDiskCapacity(run);
+    const candidateEnv={...env,NTS_DISK_CAPACITY:diskCapability};
+    const waits=()=>existsSync(diskCapability)?new DiskCapacity({env:candidateEnv,pool:null}).diskWaits():[];
+    const clippy=()=>waits().find(wait=>wait.what==="Clippy build");
+    const rust=()=>waits().find(wait=>wait.what==="rust-inputs Rust test build");
+    const diskLines=()=>readFileSync(log,"utf8").split("\n").filter(line=>line.startsWith("full check disk wait:"));
+    const current=()=>liveMeasurement(paths.runs,commit);
+    await waitFor("the supervisor receipt to include the Clippy wait ID",()=>{
+      const request=clippy();
+      return !!request&&current()?.progress.disk?.id===request.id;
+    },{stopped});
+    const live=current();
+    assert.ok(live?.progress.disk);
+    const rootWait=live.progress.disk.id;
+    const status=diskWaitStatus(run,live.progress);
+    t.diagnostic(status);
+    const rootEvidence=/Clippy build waits for disk: 17\.0 GiB free, below the 40\.0 GiB floor; filesystem \/, device 259:2; since 2026-12-21T01:32:00\.000Z; largest measured holders \/root\/holder 500\.0 GiB/;
+    assert.match(status,rootEvidence);
+    assert.match(diskLines()[0]!,rootEvidence);
+    assert.equal(diskLines().length,1);
+    writeFileSync(startRust,"");
+    await waitFor("the child to publish the younger Rust wait",()=>!!rust(),{stopped});
+    for (const tick of [6_000,12_000]) {
+      const observedAt=Date.parse(at)+tick;
+      ownMemory(history,{clock:{kind:"fixed",now:tick},wallClock:{kind:"fixed",now:observedAt}});
+      await waitFor("the supervisor to sample both active waits",()=>
+        current()?.progress.updated_at===new Date(observedAt).toISOString(),{stopped});
+      assert.equal(clippy()?.id,rootWait);
+      assert.ok(rust());
+    }
+    assert.equal(current()?.progress.disk?.id,rootWait,"the oldest wait still owns status");
+    const rustEvidence=/rust-inputs Rust test build waits for disk: 19\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:3; since 2026-12-21T01:33:00\.000Z; largest measured holders \/scratch 385\.0 GiB \(as of 2026-12-21T01:25:00\.000Z\), \/full-check\/target 32\.0 GiB/;
+    const observedLines=diskLines();
+    t.diagnostic(observedLines.join("\n"));
+    assert.equal(observedLines.length,2,"both wait IDs have a first observation while Clippy still owns status");
+    assert.match(observedLines[1]!,rustEvidence);
+    assert.doesNotMatch(observedLines[1]!,/\/root\/holder/);
+
+    const survey=async (age:number)=>{
+      const unused=()=>assert.fail("the hourly survey uses neither maintenance nor admission");
+      const lines:string[]=[];
+      const now=()=>new Date(Date.parse(clippyAt)+age);
+      assert.equal(await dispatchCountCommand(["--count-survey"],{
+        layout:paths,root:paths.controllerRun,env,now,log:line=>lines.push(line),
+        surveyInput:now=>({now,cache:repo.dir,root:repo.root,shared:repo.root,main:commit,verified:null,
+          plan:"",local:[],remote:[],pulls:[],issues:[],worktrees:[],slices:[],activeUnits:[]}),
+        full:unused,upkeep:unused,owners:{units:stubUnits(),clock:unused},followController:unused,
+        releaseBootstrapLock:unused,admit:unused,scope:unused,flock:unused,
+      }),0);
+      const record=readCount(paths.lightCount);
+      assert.ok(record);
+      const alarm=record.lines.find(line=>line.startsWith("full-check-disk-wait:"));
+      assert.deepEqual(lines.filter(line=>line.includes("full-check-disk-wait:")),alarm?["  red: "+alarm]:[]);
+      return {alarm,verdict:record.verdict};
+    };
+    const threshold=15*60_000;
+    assert.equal((await survey(threshold-1)).alarm,undefined);
+    const alarm=await survey(threshold);
+    assert.equal(alarm.verdict,"FAIL");
+    assert.ok(alarm.alarm);
+    assert.ok(alarm.alarm.startsWith(`full-check-disk-wait: ${run}, 15 min;`));
+    assert.match(alarm.alarm,rootEvidence);
+    ownMemory(history,{disk:{...space,freeBytes:40*GiB}});
+    await waitFor("the younger Rust wait to clear while Clippy still waits",()=>!rust()&&clippy()?.id===rootWait,{stopped});
+    assert.equal(current()?.progress.disk?.id,rootWait);
+    assert.equal(diskLines().length,2,"each wait ID was logged once");
+    ownMemory(clippyHistory,{disk:{...clippySpace,freeBytes:40*GiB}});
+    const result=await child.ended;
+    assert.equal(result.status,0,result.stderr+"\n"+readFileSync(log,"utf8"));
+    assert.equal(readMeasurementProgress(run)?.disk,null);
+    assert.deepEqual(waits(),[]);
+    assert.equal((await survey(threshold+60_000)).alarm,undefined);
+  }finally{
+    testUserManager("systemctl",["stop",unit+".service"],{env});
+    await child.ended;
+  }
+});
+
 test("a run whose temporary waits for disk is held at its stall bound, and its reason names the wait",t=>{
   rejectLiveTestEffects(t);
   const m=observedMeasurement(8);
@@ -242,7 +423,7 @@ test("a run whose temporary waits for disk is held at its stall bound, and its r
   assert.equal(m.progress().wall_s,0);
   assert.equal(m.sample(7000,{disk}),null);
   const held=m.sample(8000,{disk}),progress=m.progress();
-  assert.match(held!,/^full check run made no progress outside waits for its stall bound of 8 s: in 8 s it ran 0\.0 cpu-s, lost 0 s to higher-ranked CPU work and stalled 8 s; 8 s of its stall waiting for disk: fixture capture waits for disk: 39\.5 GiB free, below the 40\.0 GiB floor$/);
+  assert.match(held!,/^full check run made no progress outside waits for its stall bound of 8 s: in 8 s it ran 0\.0 cpu-s, lost 0 s to higher-ranked CPU work and stalled 8 s; 8 s of its stall waiting for disk: fixture capture waits for disk: 39\.5 GiB free, below the 40\.0 GiB floor;/);
   assert.equal(progress.held,held);
   assert.equal(progress.disk_stalled_s,8);
   assert.equal(progress.disk?.what,"fixture capture");
@@ -289,7 +470,8 @@ test("a run whose step start waits in the line is not held, and the status names
   const status=fullCheckStatus(readState(join(root,"absent")),{main:null,verified:null,unverified:null,landedAt:()=>"",controller:null,count:null,
     measurement:live,now:new Date(live.progress.updated_at)});
   assert.match(statusText(status),new RegExp(`^measuring: ${run} \\(full-check rank\\): ran 0 cpu-s in 5 s, stalled 0 of 3 s, lost 0 s to higher-ranked CPU work, waited memory 5 s; `
-    +`its step start of the full check's gate run \\(own\\) waits in its line since \\S+, 0 min$`,"m"));
+    +`its step start of the full check's gate run \\(own\\) waits in its memory line since \\S+, 0 min$`,"m"));
+  assert.doesNotMatch(statusText(status),/waits for disk/);
 });
 
 test("a run's wait in its own line says why it waits as its line decides it now, read anew at each sample, and a new wait replaces the old one",t=>{
@@ -318,7 +500,7 @@ test("a run's wait in its own line says why it waits as its line decides it now,
   assert.equal(progress.waiting?.observed_since,new Date(0).toISOString(),"the same wait keeps when it was first seen");
   const status=(waiting:MeasurementProgress)=>statusText(fullCheckStatus(readState(join(root,"absent")),{main:null,verified:null,unverified:null,landedAt:()=>"",controller:null,count:null,
     measurement:{run:"/runs/core-1267d",progress:waiting},now:new Date(65_000)}));
-  assert.match(status(progress),new RegExp(`its native-counts of ${gate} \\(native-counts\\) waits in its line since 1970-01-01T00:00:00\\.000Z, 1 min: `
+  assert.match(status(progress),new RegExp(`its native-counts of ${gate} \\(native-counts\\) waits in its memory line since 1970-01-01T00:00:00\\.000Z, 1 min: `
     +`-7\\.7 GiB of room \\(18\\.2 GiB available, 25\\.9 GiB still to come for 1 started job, most for ${gate} \\(25\\.9 GiB; its largest step: tooling, 12\\.0 GiB\\)\\) is below the 4\\.0 GiB start floor$`,"m"),
     "why it waits is the newest reading");
   // Controls: a wait the machine or the landing's headroom holds alone says so.

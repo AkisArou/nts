@@ -10,7 +10,7 @@ import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 import { readOutcome } from "./background.ts";
-import { count, countSurvey, sweep, type CountInput, type Keep } from "./count.ts";
+import { count, sweep, type CountInput, type Keep } from "./count.ts";
 import { dispatchCountCommand, type CountCommandEffects } from "./service.ts";
 import { layout, readCount } from "./state.ts";
 import { COUNT_DISPATCH_UNIT, COUNT_MAINTENANCE_UNIT, countMaintenanceServiceText, countServiceText, countTimerText } from "./unit.ts";
@@ -25,14 +25,14 @@ function commandFromUnit(text: string): string[] {
 
 function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
   const root = testScratch(t, "hourly-count"), cache = join(root, "cache"), paths = layout(cache), clock = join(root, "clock");
-  const logs = join(cache, "nts-count-fixture"), expired = join(logs, "expired"), healthy = join(logs, "healthy");
+  const logs = join(cache, "nts-landing"), expired = join(logs, "expired"), healthy = join(logs, "healthy");
   mkdirSync(expired, { recursive: true });
   mkdirSync(healthy);
   const aged = new Date(EPOCH - 4 * 24 * HOUR), recent = new Date(EPOCH);
   utimesSync(expired, aged, aged);
   utimesSync(healthy, recent, recent);
   const keep: Record<string, Keep> = {
-    "nts-count-fixture": { kind: "logs", who: "private count control", why: "test logs" },
+    "nts-landing": { kind: "logs", who: "private count control", why: "test logs" },
     "nts-full-check": { kind: "kept", why: "private count reports" },
   };
   let time = 0, wake: (() => void) | undefined, fullReads = 0;
@@ -66,9 +66,9 @@ function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
   const measured = "/private/count-maintenance.slice";
   const fx: CountCommandEffects = {
     root: paths.controller, layout: paths, env, now, log,
-    survey: () => {
+    surveyInput: now => {
       if (fault === "survey") throw Error("accepted main plan unavailable");
-      return countSurvey(input(), keep);
+      return { ...input(), now };
     },
     full: () => ({
       file: paths.count, now, log, stopSlices: () => [],

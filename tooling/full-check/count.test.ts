@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import {fileURLToPath} from 'node:url';
 import { test, type TestContext } from "node:test";
 import {CARGO_PROFILE_LOCKS,retainIncremental} from '../gate/incremental-retention.ts';
-import { count, declaredTargets, targetInventory, poolWorktree, populated, parseWorktrees, planNames, readKeep, stopSlices, sweep, writerNames, type CountInput, type Keep, type Slice } from "./count.ts";
+import { count, countSurvey, declaredTargets, targetInventory, poolWorktree, populated, parseWorktrees, planNames, readKeep, stopSlices, sweep, writerNames, type CountInput, type Keep, type Slice } from "./count.ts";
 import {declaredRunRoots,scratchRecordCitations} from './keep.ts';
 import {costLedger} from './cost-retention.ts';
 import { waitFor } from "../gate/test-wait.ts";
@@ -766,6 +766,115 @@ test("the retained service targets' incremental state is reported against its bo
   assert.match(under.notes[1]!,/no retention recorded$/);
   const over=lines(32*1024);
   assert.deepEqual(over.red.map(line=>line.split(':')[0]),['~/.cache/nts-landing/target/nts-dev/incremental'],'only the profile over its bound is red');
+});
+
+test('the count reports per-issue scratch against the budget only on full-check devices',t=>{
+  const cache=cacheFixture(t),GiB=2**30,paths=fullCheckLayout(cache);
+  const current=join(cache,'nts-scratch/123'),legacy=join(cache,'nts-123-scratch'),elsewhere=join(cache,'nts-scratch/456'),data=join(cache,'data');
+  for(const path of [current,legacy,elsewhere,paths.tree,paths.target])mkdirSync(path,{recursive:true});
+  const disk=(path:string)=>{
+    const onData=[paths.tree,paths.target,current,legacy].includes(path);
+    return {mount:onData?data:'/',freeBytes:19*GiB,freeInodes:1000};
+  };
+  const filesystems=['/',data].map(mount=>({mount,device:mount,freeBytes:19*GiB,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const reads:string[]=[],sizes=new Map([[current,30],[legacy,11],[elsewhere,76]]);
+  const census=measureDiskCensus([legacy],filesystems,{disk,now:()=>0,censusAllocatedBytes:path=>{
+    reads.push(path);
+    return sizes.get(path)!*GiB;
+  }},{now:()=>new Date(NOW),issueScratch:{cache,paths:[current,legacy,elsewhere]}});
+  writeFileSync(paths.diskCensus,JSON.stringify(census));
+  assert.deepEqual(reads,[legacy,legacy,current],'both paths are measured in the scratch pass, and the other filesystem needs no walk');
+  const owned=input(t,{cache,disk:{filesystems:()=>filesystems,census:()=>readDiskCensus(paths.diskCensus)}});
+  const report=countSurvey(owned,KEEP);
+  const lines=report.red.filter(line=>line.startsWith('issue scratch budget:'));
+  assert.deepEqual(lines,[
+    `issue scratch budget: #123 measured 41.00 GiB against 40 GiB on ${data} (${data}), census ${census.at}; `+
+    `${current} (30.00 GiB as of ${census.at}), ${legacy} (11.00 GiB as of ${census.at}). Worker to release disposable build products.`,
+  ]);
+  assert.deepEqual(report.removable,[]);
+  const prior=new Date(NOW-86_400_000).toISOString();
+  for(const state of ['deferred','incomplete'] as const){
+    const moved={...census,issueScratch:{...census.issueScratch!,filesystems:census.issueScratch!.filesystems.map(row=>({
+      ...row,complete:false,holders:row.holders.map(holder=>holder.path===legacy?{...holder,state,size:{bytes:30*GiB,at:prior}}:holder),
+    }))}};
+    writeFileSync(paths.diskCensus,JSON.stringify(moved));
+    const partial=countSurvey(owned,KEEP);
+    assert.deepEqual(partial.red.filter(line=>line.startsWith('issue scratch budget:')),[]);
+    assert.ok(partial.notes.includes(`issue scratch budget: #123 incomplete on ${data} (${data}), census ${census.at}; ${legacy} (${state})`));
+  }
+  assert.deepEqual(reads,[legacy,legacy,current],'the count uses the census without walking scratch');
+});
+
+for(const fits of [true,false])test(fits
+  ?'the scratch census recovers a deferred issue by rotating both paths on the device together'
+  :'an issue that cannot fit in the scratch pass yields its next turn',t=>{
+  const cache=cacheFixture(t),paths=fullCheckLayout(cache),GiB=2**30,minute=60_000;
+  const targetDevice=join(cache,'data'),first=join(cache,'nts-scratch/1728'),last=join(cache,'nts-scratch/1737');
+  const legacy=join(cache,'nts-1734-scratch'),current=join(cache,'nts-scratch/1734');
+  const scratch=[first,legacy,current,last];
+  for(const path of scratch)mkdirSync(path,{recursive:true});
+  const disk=(path:string)=>({mount:scratch.includes(path)||path===paths.target?targetDevice:'/',freeBytes:19*GiB,freeInodes:1000});
+  const filesystems=['/',targetDevice].map(mount=>({mount,device:mount,freeBytes:19*GiB,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const surveyInput=input(t,{cache,disk:{filesystems:()=>filesystems,census:()=>readDiskCensus(paths.diskCensus)}});
+  const turns=Array.from({length:4},(_,day)=>{
+    let clock=0;
+    const attempted:string[]=[];
+    const census=measureDiskCensus([paths.home],filesystems,{disk,now:()=>clock,censusAllocatedBytes:(path,remaining)=>{
+      if(path===paths.home){clock+=20*minute;return 0;}
+      attempted.push(path);
+      const duration=!fits&&(path===legacy||path===current)?200_000:2.5*minute;
+      clock+=Math.min(duration,remaining);
+      if(duration>remaining)throw Error('fixture walk exceeded remaining budget');
+      return 30*GiB;
+    }},{deadline:25*minute,now:()=>new Date(NOW+day*DAY+clock),previous:readDiskCensus(paths.diskCensus),issueScratch:{cache,paths:scratch}});
+    writeFileSync(paths.diskCensus,JSON.stringify(census));
+    const report=countSurvey(surveyInput,KEEP);
+    const pair=census.issueScratch!.filesystems.find(row=>row.device===targetDevice)!.holders.filter(row=>row.path===legacy||row.path===current);
+    return {attempted,pending:census.issueScratch!.pending,pair,
+      red:report.red.filter(line=>line.startsWith('issue scratch budget: #1734')),
+      notes:report.notes.filter(line=>line.startsWith('issue scratch budget: #1734'))};
+  });
+  t.diagnostic(JSON.stringify(turns.map(turn=>({attempted:turn.attempted.map(path=>path.slice(cache.length+1)),
+    pair:turn.pair.map(({state})=>state),breach:turn.red.length}))));
+  const [cutShort,retry,other,later]=turns;
+  assert.deepEqual(cutShort!.attempted,[first,legacy]);
+  assert.deepEqual(cutShort!.pending,[legacy,current,last]);
+  assert.deepEqual(cutShort!.pair.map(row=>[row.state,row.size]),[['deferred',null],['deferred',null]]);
+  assert.deepEqual(cutShort!.red,[]);
+  assert.match(cutShort!.notes[0]!,/incomplete/);
+  assert.deepEqual(retry!.attempted,[legacy,current]);
+  assert.deepEqual(other!.attempted,[last,first],'the unrelated issues also get a turn');
+  assert.deepEqual(later!.attempted,[legacy,current]);
+  if(fits){
+    for(const turn of [retry!,later!]){
+      assert.deepEqual(turn.pair.map(row=>row.state),['measured','measured']);
+      assert.equal(turn.pair[0]!.size?.at,turn.pair[1]!.size?.at,'the whole issue has one observation time');
+      assert.match(turn.red[0]!,/#1734 measured 60\.00 GiB against 40 GiB/);
+      assert.deepEqual(turn.notes,[]);
+    }
+  }else{
+    assert.deepEqual(retry!.pair.map(row=>[row.state,row.size]),[['incomplete',null],['incomplete',null]]);
+    assert.equal(turns.some(turn=>turn.red.length>0),false);
+  }
+});
+
+test('scratch on another full-check device takes a separate turn for the same issue',t=>{
+  const cache=cacheFixture(t),paths=fullCheckLayout(cache),GiB=2**30,minute=60_000;
+  const legacy=join(cache,'nts-1734-scratch'),current=join(cache,'nts-scratch/1734'),data=join(cache,'data');
+  for(const path of [legacy,current])mkdirSync(path,{recursive:true});
+  const disk=(path:string)=>({mount:path===current||path===paths.target?data:'/',freeBytes:19*GiB,freeInodes:1000});
+  const filesystems=['/',data].map(mount=>({mount,device:mount,freeBytes:19*GiB,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  let clock=0;
+  const census=measureDiskCensus([paths.home],filesystems,{disk,now:()=>clock,censusAllocatedBytes:(path,remaining)=>{
+    const duration=(path===paths.home?20:3)*minute;
+    clock+=Math.min(duration,remaining);
+    if(duration>remaining)throw Error('fixture walk exceeded remaining budget');
+    return 50*GiB;
+  }},{deadline:25*minute,now:()=>new Date(NOW+clock),issueScratch:{cache,paths:[legacy,current]}});
+  const report=countSurvey(input(t,{cache,disk:{filesystems:()=>filesystems,census:()=>census}}),KEEP);
+  assert.equal(report.red.filter(line=>line.startsWith('issue scratch budget: #1734')).length,1);
+  assert.match(report.red.find(line=>line.startsWith('issue scratch budget: #1734'))!,/#1734 measured 50\.00 GiB/);
+  assert.equal(report.notes.filter(line=>line.startsWith('issue scratch budget: #1734 incomplete')).length,1);
 });
 
 test('the daily census ranks outer holders by each device share and the hourly count reads its age',t=>{

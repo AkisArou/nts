@@ -6523,3 +6523,11 @@ both slots. If the next slot also arrives while the probe is still active,
 the newest slot replaces the carried night and the controller names the
 night that went unrun. [Workflow](../../workflow.md#benchmarks)
 
+## Full-check disk waits and issue scratch have reported limits (12-21)
+
+For #1739 the coordinator approved observing the candidate's own disk wait,
+with the device's latest published census attached to the measurement receipt.
+The hourly count raises a named red line for a wait of at least 15 minutes and
+reports each issue whose measured scratch exceeds 40 GiB on a device used by
+the full check's tree or target. The budget authorizes no deletion and leaves
+admission to the existing disk floor. [Workflow](../../workflow.md#the-machine)

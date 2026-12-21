@@ -19,8 +19,8 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // that waits for disk (admission.ts's TemporaryAdmission.acquire) is recorded
 // in the disk capacity's waits; the bound reads the record whose owner runs in
 // the run's slice, keeps it in the receipt, and a held reason says how much of
-// the stall it took and who holds the disk. What holds it, a pool tree's build
-// promise, may never end on its own, so the wait spends the stall bound.
+// the stall it took and which holders the last disk census measured. The
+// space may never return on its own, so the wait spends the stall bound.
 //
 // **The bound starts when the run's command is in its slice.** The run's
 // scope says so with a byte on READY_FD, written just before it execs the
@@ -76,7 +76,8 @@ import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
-import { DiskCapacity, describeDiskWait, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
+import { DiskCapacity, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
+import { describeFullCheckDiskWait, observedDiskWait, readDiskCensus, type DiskCensus, type ReportedDiskWait } from "./disk-census.ts";
 
 
 export const MEASUREMENT_HOLD = "measurement-hold.txt";
@@ -138,7 +139,7 @@ export type MeasurementProgress = Omit<ProgressState, "expired"> & {
   /** The run's wait in its own line, and since when this observer has seen it. */
   waiting: (RunWait & { observed_since: string }) | null;
   /** The run's disk wait (disk-capacity.ts) and since when this observer has seen it, and the stall it has taken; absent from an older receipt. */
-  disk?: (TemporaryDiskWait & { observed_since: string }) | null;
+  disk?: (ReportedDiskWait & { observed_since: string }) | null;
   disk_stalled_s?: number;
   held: string | null;
 };
@@ -163,11 +164,11 @@ export function measuring(progress: MeasurementProgress, identify = processIdent
 }
 
 /** The reason a run stopped at a bound records; with the disk wait that took `disk.stalled_s` of its stall, the holders that disk wait named. */
-export function runBoundReason(state: ProgressState, bounds: RunBounds, disk?: { wait: TemporaryDiskWait; stalled_s: number }): string {
+export function runBoundReason(state: ProgressState, bounds: RunBounds, disk?: { wait: ReportedDiskWait; stalled_s: number }): string {
   const why = state.expired === "cpu_s" ? `used its CPU bound of ${bounds.cpu_s} cpu-s`
     : state.expired === "lifecycle_s" ? `made no step progress for its lifecycle bound of ${bounds.lifecycle_s} s: no step ran, started or finished for ${Math.round(state.outside_s)} s of its own time`
     : `made no progress outside waits for its stall bound of ${bounds.stall_s} s`;
-  const named = disk && disk.stalled_s > 0 ? `; ${Math.round(disk.stalled_s)} s of its stall waiting for disk: ${describeDiskWait(disk.wait)}` : "";
+  const named = disk && disk.stalled_s > 0 ? `; ${Math.round(disk.stalled_s)} s of its stall waiting for disk: ${describeFullCheckDiskWait(disk.wait)}` : "";
   return `full check run ${why}: ${progressSummary(state)}${named}`;
 }
 
@@ -179,7 +180,7 @@ type MeasurementSample = {
   wallNow: number;
   cpu: CpuSample;
   wait: RunWait | null;
-  disk: TemporaryDiskWait | null;
+  disk: ReportedDiskWait | null;
   steps?: StepLifecycle;
 };
 
@@ -190,7 +191,7 @@ export class MeasurementBound {
   #state: ProgressState | undefined;
   #waiting: MeasurementProgress["waiting"] = null;
   #disk: NonNullable<MeasurementProgress["disk"]> | null = null;
-  #lastDisk: TemporaryDiskWait | null = null;
+  #lastDisk: ReportedDiskWait | null = null;
   #diskStalled = 0;
 
   constructor(bounds: RunBounds, startedMs: number) {
@@ -277,7 +278,7 @@ export const runKey = (label: string): string => {
 };
 
 async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, key: string, history: string,
-  observations: NodeJS.ProcessEnv, command: string[]): Promise<number> {
+  observations: NodeJS.ProcessEnv, censusFile: string | undefined, command: string[]): Promise<number> {
   if (!toolingSlice({ NTS_TOOLING_SLICE: slice }) || !isAbsolute(run) || !validBounds(bounds) || !PRIORITIES.includes(rank) || !KEY.test(key) || !command.length) {
     throw new Error("a full-check measurement needs a run, its own slice, positive bounds, a rank and a key");
   }
@@ -361,19 +362,37 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     }
   };
   let capacity: DiskCapacity | undefined, diskFailure: string | undefined;
-  // The waiting disk request whose owner runs in the run's slice. Unreadable
-  // waits name nothing, and excuse nothing either way.
-  const diskWait = (): TemporaryDiskWait | null => {
+  let reportedDisk: ReportedDiskWait | null = null;
+  const holderEvidence = new Map<string, ReportedDiskWait["census"]>();
+  // Log every owned wait when it first appears. The oldest one supplies the
+  // status line and the bound's current disk wait.
+  const diskWait = (): ReportedDiskWait | null => {
+    let found: TemporaryDiskWait[];
     try {
       capacity ??= new DiskCapacity({ env, host });
-      const found = capacity.diskWaits().find(row => row.cgroup === group || row.cgroup.startsWith(`${group}/`)) ?? null;
-      diskFailure = undefined; return found;
+      found = capacity.diskWaits().filter(row => row.cgroup === group || row.cgroup.startsWith(`${group}/`))
+        .sort((a,b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
+      diskFailure = undefined;
     } catch (error) {
       const failure = `full check run bound cannot read the disk waits: ${String(error)}`;
       if (failure !== diskFailure) console.error(failure);
       diskFailure = failure;
       return null;
     }
+    let census: DiskCensus | null | undefined;
+    for (const wait of found) {
+      if (holderEvidence.has(wait.id)) continue;
+      if (census === undefined) {
+        census = null;
+        try { if (censusFile) census = readDiskCensus(censusFile); }
+        catch (error) { console.error(`full check disk wait cannot read its holder census: ${String(error)}`); }
+      }
+      const observed = observedDiskWait(wait, census);
+      holderEvidence.set(wait.id, observed.census);
+      console.error(`full check disk wait: ${describeFullCheckDiskWait(observed)}`);
+    }
+    const oldest = found[0];
+    return oldest ? { ...oldest, census: holderEvidence.get(oldest.id) } : null;
   };
   // Before its runner publishes a lifecycle, no step has run: setup counts.
   const steps = (): StepLifecycle | undefined => {
@@ -409,9 +428,11 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (!bound) return;
     publishNested();
     const now = host.now();
-    const reason = bound.observe({ now, wait: wait(), cpu: cpu(), steps: steps(), disk: diskWait(), wallNow: host.wallNow() });
+    const disk = diskWait(), changed = disk?.id !== reportedDisk?.id;
+    const reason = bound.observe({ now, wait: wait(), cpu: cpu(), steps: steps(), disk, wallNow: host.wallNow() });
+    reportedDisk = disk;
     if (reason) expire(reason);
-    if (expired || now - written >= RECEIPT_MS) { receipt(true); written = now; }
+    if (changed || expired || now - written >= RECEIPT_MS) { receipt(true); written = now; }
   };
   let acquired=false;
   let status = 124;
@@ -553,8 +574,10 @@ runAsCommand(import.meta.url,async()=>{
     if (!statSync(history, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`full check ${key} scheduling history ${history}: directory unavailable`);
     const observations = command[0]?.startsWith("--observations=")
       ? JSON.parse(command.shift()!.slice("--observations=".length)) as NodeJS.ProcessEnv : {};
+    const censusFile = command[0]?.startsWith("--disk-census=") ? command.shift()!.slice("--disk-census=".length) : undefined;
+    if (censusFile !== undefined && !isAbsolute(censusFile)) throw Error(`full check ${key}: invalid disk census path`);
     process.exitCode = await measure({ stall_s: Number(stall), lifecycle_s: optional(lifecycle), cpu_s: optional(cpu) },
-      run!, slice!, rank as Priority, key!, history, observations, command);
+      run!, slice!, rank as Priority, key!, history, observations, censusFile, command);
   }
   catch (error) { console.error(error); process.exitCode = 1; }
 });

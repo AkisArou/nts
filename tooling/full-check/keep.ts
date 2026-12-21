@@ -105,6 +105,11 @@ const RESULTS=acceptedRevisionData(new URL('../../results/',import.meta.url));
 const DOCS=acceptedRevisionData(new URL('../../docs/',import.meta.url));
 /** A Git grep prefilter for scratchMentions; the boundaries are decided in JavaScript. */
 export const SCRATCH_FOLDER_PATTERN='nts-scratch/[1-9][0-9]*|nts-[1-9][0-9]*-scratch';
+const ISSUE_SCRATCH_FOLDER=/^(?:nts-scratch\/([1-9][0-9]*)|nts-([1-9][0-9]*)-scratch)$/;
+export function issueScratchNumber(folder:string):number|null{
+  const match=ISSUE_SCRATCH_FOLDER.exec(folder);
+  return match?Number(match[1]??match[2]):null;
+}
 export const FULL_CHECK_RUNS='nts-full-check/runs';
 export const FULL_CHECK_RUN_NAME=/^[A-Za-z0-9_-]+$/;
 const HOME_PREFIXES=['~/.cache/','$HOME/.cache/','${HOME}/.cache/'];

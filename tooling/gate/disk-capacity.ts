@@ -9,7 +9,7 @@
 import {existsSync,mkdirSync,readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
-import {dirname,join,resolve} from 'node:path';
+import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as pause} from 'node:timers/promises';
 import {type Git} from '../landing/git.ts';
@@ -32,15 +32,16 @@ const GiB=2**30;
 export {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 
 /** One statfs reading of the filesystem holding `path`, against its floor. */
-export type DiskReading=DiskFloor&{path:string;freeBytes:number;admitted:boolean};
+export type DiskReading=DiskFilesystem&{path:string;admitted:boolean};
 export type DiskFilesystem=DiskFloor&{device:string;freeBytes:number};
 
 /** A request that waits for disk: its owner by birth identity and cgroup,
  * what it is, since when, and the reading it last saw. A record whose owner
- * is gone has expired. Nothing holds disk, so `holders` is always empty; the
- * field stays for the readers of the version-1 record. */
+ * is gone has expired. Admission reserves no bytes, so the version-1
+ * `holders` field stays empty. Older owners omitted the mount and device. */
 export type TemporaryDiskWait={id:string;pid:number;identity:string;cgroup:string;path:string;bytes:number;what:string;since:string;
-  freeBytes:number;floorBytes:number;holders:never[]};
+  freeBytes:number;floorBytes:number;holders:never[];mount?:string;device?:string};
+type DiskWaitReading=Pick<TemporaryDiskWait,'freeBytes'|'floorBytes'|'mount'|'device'>;
 type TemporaryDiskWaits={version:1;waits:TemporaryDiskWait[]};
 /** The live record of one waiting request; `end` removes it, once. */
 export type DiskWaitRecord={readonly id:string;update(reading:DiskReading):void;end():void};
@@ -111,7 +112,7 @@ export class DiskCapacity {
     path=resolve(path);
     const disk=this.observeDisk(path);
     const floor=diskFloor(disk,this.floors);
-    return {...floor,path,mount:disk.mount,freeBytes:disk.freeBytes,admitted:disk.freeBytes>=floor.floorBytes};
+    return {...floor,path,mount:disk.mount,device:diskDevice(disk),freeBytes:disk.freeBytes,admitted:disk.freeBytes>=floor.floorBytes};
   }
   private observeDisk(path:string):DiskSpace{
     const disk=this.host.disk(resolve(path));
@@ -206,7 +207,9 @@ export class DiskCapacity {
     for(const wait of row.waits){
       if(!wait||typeof wait.id!=='string'||!wait.id||!Number.isSafeInteger(wait.pid)||wait.pid<=0||typeof wait.identity!=='string'||!wait.identity
         ||typeof wait.cgroup!=='string'||!wait.cgroup.startsWith('/')||typeof wait.path!=='string'||resolve(wait.path)!==wait.path||!bytes(wait.bytes)
-        ||typeof wait.what!=='string'||!wait.what||!Number.isFinite(Date.parse(wait.since))||!bytes(wait.freeBytes)||!bytes(wait.floorBytes)||!Array.isArray(wait.holders))
+        ||typeof wait.what!=='string'||!wait.what||!Number.isFinite(Date.parse(wait.since))||!bytes(wait.freeBytes)||!bytes(wait.floorBytes)||!Array.isArray(wait.holders)
+        ||wait.mount!==undefined&&(typeof wait.mount!=='string'||!isAbsolute(wait.mount))
+        ||wait.device!==undefined&&(typeof wait.device!=='string'||!wait.device))
         throw Error('invalid temporary disk wait: '+this.waitStateFile);
     }
     return row.waits.filter(wait=>wait.identity===processIdentity(wait.pid));
@@ -214,12 +217,12 @@ export class DiskCapacity {
   /** Records that this process's request at `path` waits, as `reading` saw
    * it. Writes share the capacity lock, so concurrent waiters never lose each
    * other's records. */
-  beginWait(what:string,path:string,bytes:number,reading:Pick<DiskReading,'freeBytes'|'floorBytes'>,since:string):DiskWaitRecord{
+  beginWait(what:string,path:string,bytes:number,reading:DiskWaitReading,since:string):DiskWaitRecord{
     const pid=process.pid,identity=processIdentity(pid),id=randomUUID();
     if(!identity)throw Error('disk waiter has no process birth identity');
     const cgroup=processCgroup(pid).split('\n').find(line=>line.startsWith('0::'))?.slice(3);
     if(!cgroup)throw Error('disk waiter has no unified cgroup');
-    const of=(seen:Pick<DiskReading,'freeBytes'|'floorBytes'>):TemporaryDiskWait=>({id,pid,identity,cgroup,path:resolve(path),bytes,what,since,freeBytes:seen.freeBytes,floorBytes:seen.floorBytes,holders:[]});
+    const of=({freeBytes,floorBytes,mount,device}:DiskWaitReading):TemporaryDiskWait=>({id,pid,identity,cgroup,path:resolve(path),bytes,what,since,freeBytes,floorBytes,mount,device,holders:[]});
     // Expired records are dropped with every write.
     const store=(next:TemporaryDiskWait|null)=>{
       const waits=this.diskWaits().filter(wait=>wait.id!==id);

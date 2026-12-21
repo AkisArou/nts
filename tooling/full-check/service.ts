@@ -33,7 +33,7 @@ import { prepareTree } from "../landing/service.ts";
 import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Job, type Outcome, type Seen, type Units, type UnitSpec, type WaitedUnitSpec } from "./background.ts";
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
-import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
+import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountInput, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
@@ -41,7 +41,7 @@ import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
-import { describeDiskWait } from "../gate/disk-capacity.ts";
+import { describeFullCheckDiskWait } from "./disk-census.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
 import { describeStartFailure, LANDING_HOME, Queue, type StartFailure } from "../landing/queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
@@ -3729,7 +3729,7 @@ export type CountCommandEffects = {
   env: NodeJS.ProcessEnv;
   now: () => Date;
   log: (line: string) => void;
-  survey: () => CountResult;
+  surveyInput: (now: number) => CountInput;
   full: () => CountEffects;
   upkeep: (inventoryOnly: boolean) => UpkeepEffects;
   owners: Pick<UpkeepUnitOptions, "units" | "clock" | "wait" | "print">;
@@ -3749,7 +3749,7 @@ function productionCountCommand(layout: Layout): CountCommandEffects {
   return {
     layout, root: ROOT, env: { ...launcherEnvironment(), CARGO_TARGET_DIR: layout.target },
     now: () => new Date(), log: stamp,
-    survey: () => countSurvey(gather(ROOT)),
+    surveyInput: now => gather(ROOT, undefined, now),
     full: () => countEffects(layout),
     upkeep: upkeepEffects,
     owners: { units: systemdUnits(low), clock: hostObservations().now },
@@ -3786,7 +3786,12 @@ export async function dispatchCountCommand(argv: readonly string[], fx: CountCom
     const selected = fx.followController(argv);
     if (selected !== null) return selected;
   }
-  if (options.count === "survey") runLightCount(layout, fx.now, fx.survey, fx.log);
+  if (options.count === "survey") runLightCount(layout, fx.now, at => {
+    const input = fx.surveyInput(+at);
+    const measurement = liveMeasurement(layout.runs, currentWork(readState(layout.state))?.commit);
+    const wait = measurement?.progress.disk;
+    return countSurvey({ ...input, diskWait: measurement && wait ? { run: measurement.run, wait } : undefined });
+  }, fx.log);
   else if (options.count === "maintenance") await runBoundedUpkeep(fx, MAINTENANCE_OWNERS);
   else if (options.count === "legacy")
     await runHourlyCount(fx.full(), () => runBoundedUpkeep(fx, UPKEEP_OWNERS), () => admitHourlyCount(fx.env, fx.log, fx.admit));
@@ -3946,10 +3951,10 @@ export function measurementText(m: NonNullable<FullCheckStatus["measurement"]>):
   return `${m.run}${m.rank === undefined ? "" : ` (${m.rank} rank)`}: ran ${m.cpu_s.toFixed(0)}${m.bounds.cpu_s === null ? "" : ` of ${m.bounds.cpu_s}`} cpu-s in ${Math.round(m.wall_s)} s, `
     + `stalled ${Math.round(m.stalled_s)} of ${m.bounds.stall_s} s${m.bounds.lifecycle_s === null ? "" : `, outside steps ${Math.round(m.outside_s)} of ${m.bounds.lifecycle_s} s`}`
     + `, lost ${Math.round(m.cpu_lost_s)} s to higher-ranked CPU work${waits.length ? `, waited ${waits.join(", ")}` : ""}`
-    + `${!m.waiting ? "" : `; its ${m.waiting.what} (${m.waiting.id}) waits in its line`}`
+    + `${!m.waiting ? "" : `; its ${m.waiting.what} (${m.waiting.id}) waits in its memory line`}`
     + `${m.waiting ? ` since ${m.waiting.observed_since}${m.waited_now_s === null ? "" : `, ${minutes(m.waited_now_s)}`}` : ""}`
     + `${m.waiting?.reason ? `: ${m.waiting.reason}` : ""}`
-    + `${m.disk ? `; ${describeDiskWait(m.disk)}, since ${m.disk.observed_since}` : ""}`;
+    + `${m.disk ? `; ${describeFullCheckDiskWait(m.disk)}` : ""}`;
 }
 
 /**

@@ -850,16 +850,21 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
           throw new Error(`full check ${label} scheduling history ${history}: ${String(error)}`);
         }
       }
-      const observations = Object.fromEntries(HOST_OBSERVATION_ENVIRONMENT
-        .filter(name => name !== "NTS_GATE_COSTS_DIR" && options.owned?.[name] !== undefined)
-        .map(name => [name, options.owned?.[name]]));
-      const grants = Object.keys(observations).length ? [`--observations=${JSON.stringify(observations)}`] : [];
+      const observations = {
+        ...Object.fromEntries(HOST_OBSERVATION_ENVIRONMENT
+          .filter(name => name !== "NTS_GATE_COSTS_DIR" && options.owned?.[name] !== undefined)
+          .map(name => [name, options.owned?.[name]])),
+        // The supervisor reads the candidate's wait records, including when
+        // the launcher and candidate use different disk namespaces.
+        NTS_DISK_CAPACITY: ranked.NTS_DISK_CAPACITY,
+      };
       return candidateCommand(selected.node, {
         tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
           ...countEnvironment, ...inventoryEnvironment, [ACCEPTED_BASE]: commit }, standalone: true,
         command: ['sh', pinned, '--environment-ready', ...countArguments, commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
-        bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label), `--history=${history}`, ...grants] });
+        bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label), `--history=${history}`,
+        `--observations=${JSON.stringify(observations)}`, `--disk-census=${layout.diskCensus}`] });
       });
     } finally {
       // After the run, still under the gate-tree lock its builds ran in:
