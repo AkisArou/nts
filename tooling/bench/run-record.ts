@@ -78,7 +78,7 @@ export type Row = {
    * observation (launch-cell.ts); "peak-rss" when every cell is one ranked by
    * its launches' peak resident set (peak-rss-cell.ts).
    */
-  kind?: typeof LAUNCH_KIND | typeof PEAK_RSS_KIND | typeof EXECUTABLE_SIZE_KIND;
+  kind?: RowKind;
   /** Transient report/history projection; persisted size rows rank shipped bytes. */
   sizeView?: "stripped";
   strippedVerdicts?: Row["verdicts"];
@@ -114,7 +114,18 @@ export type RunRecord = {
   columns: string[];
   sourceCommit: string;
   compiler: { commit: string | null; sha256: string | null };
-  harness: { identity: string; contract: string | null; files: { path: string; sha256: string }[] };
+  /**
+   * `contract` is the throughput rows' harness contract. A row kind measured
+   * through its own path (launch, peak RSS, executable size) names its own in
+   * `kindContracts`, so a change to the throughput loop leaves its history
+   * comparable; a run without one holds every row to `contract`.
+   */
+  harness: {
+    identity: string;
+    contract: string | null;
+    kindContracts?: Partial<Record<RowKind, string>>;
+    files: { path: string; sha256: string }[];
+  };
   machine: { identity: string | null; conditions: Json };
   comparators: Record<Comparator, Build | null>;
   verdictPolicy: typeof POLICY;
@@ -124,6 +135,13 @@ export type RunRecord = {
 type Obj = Record<string, unknown>;
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(message);
+}
+/** The kinds of row that are not throughput rows. */
+export type RowKind = typeof LAUNCH_KIND | typeof PEAK_RSS_KIND | typeof EXECUTABLE_SIZE_KIND;
+const ROW_KINDS: readonly RowKind[] = [LAUNCH_KIND, PEAK_RSS_KIND, EXECUTABLE_SIZE_KIND];
+/** The harness contract a row was measured under: its kind's own, or the run's throughput contract. */
+export function rowContract(harness: RunRecord["harness"], kind: RowKind | undefined): string | null {
+  return (kind && harness.kindContracts?.[kind]) ?? harness.contract;
 }
 function obj(value: unknown, keys: readonly string[], at: string): Obj {
   check(
@@ -140,6 +158,13 @@ function obj(value: unknown, keys: readonly string[], at: string): Obj {
 function text(value: unknown, at: string): string {
   check(typeof value === "string" && value.length > 0, at + ": expected nonempty string");
   return value;
+}
+function kindContracts(value: unknown): Partial<Record<RowKind, string>> {
+  check(value !== null && typeof value === "object" && !Array.isArray(value), "harness.kindContracts: expected object");
+  const entries = Object.entries(value as Obj);
+  check(entries.length > 0 && entries.every(([kind]) => (ROW_KINDS as readonly string[]).includes(kind)),
+    "harness.kindContracts: names no row kind or an unknown one");
+  return Object.fromEntries(entries.map(([kind, contract]) => [kind, text(contract, "harness.kindContracts." + kind)]));
 }
 function nullableText(value: unknown, at: string): string | null {
   return value === null ? null : text(value, at);
@@ -355,7 +380,8 @@ function decode(value: unknown, derive: boolean): RunRecord {
     "missing inventory or standing column",
   );
   const compiler = obj(o.compiler, ["commit", "sha256"], "compiler"),
-    harness = obj(o.harness, ["identity", "contract", "files"], "harness"),
+    harness = obj(o.harness, ["identity", "contract", "files",
+      ...(o.harness !== null && typeof o.harness === "object" && Object.hasOwn(o.harness, "kindContracts") ? ["kindContracts"] : [])], "harness"),
     machine = obj(o.machine, ["identity", "conditions"], "machine");
   const policy = obj(o.verdictPolicy, ["version", "authority"], "verdictPolicy");
   check(isDeepStrictEqual(policy, POLICY), "unsupported verdict policy or authority");
@@ -380,6 +406,7 @@ function decode(value: unknown, derive: boolean): RunRecord {
   const harnessValue = {
     identity: text(harness.identity, "harness.identity"),
     contract: nullableText(harness.contract, "harness.contract"),
+    ...(Object.hasOwn(harness, "kindContracts") ? { kindContracts: kindContracts(harness.kindContracts) } : {}),
     files: list(harness.files, "harness.files").map((x) => {
       const f = obj(x, ["path", "sha256"], "harness file");
       return {
@@ -430,7 +457,7 @@ function decode(value: unknown, derive: boolean): RunRecord {
       eligibleForBest = bool(r.eligibleForBest, name + ".eligibleForBest");
     if (eligibleForBest)
       check(
-        workloadIdentity && harnessValue.contract && machineValue.identity,
+        workloadIdentity && rowContract(harnessValue, r.kind as RowKind | undefined) && machineValue.identity,
         "eligible row lacks workload/harness/machine identity",
       );
     const builds=Object.hasOwn(r,'builds')?readBuildDetails(r.builds):undefined;
@@ -597,10 +624,11 @@ const OWN_BEST_FLOOR = 1.05;
 const timed = (row: Row): boolean => row.kind === undefined || row.kind === LAUNCH_KIND;
 
 function priorRows(run: RunRecord, row: Row, runs: RunRecord[]): PriorRow[] {
-  if (!row.eligibleForBest || !row.workloadIdentity || !run.harness.contract || !run.machine.identity) return [];
+  const contract = rowContract(run.harness, row.kind);
+  if (!row.eligibleForBest || !row.workloadIdentity || !contract || !run.machine.identity) return [];
   return runs.flatMap((prior) => {
     if (prior.id === run.id || newestFirst(prior, run) <= 0 ||
-        prior.machine.identity !== run.machine.identity || prior.harness.contract !== run.harness.contract) return [];
+        prior.machine.identity !== run.machine.identity || rowContract(prior.harness, row.kind) !== contract) return [];
     const candidate = prior.rows.find((r) =>
       r.name === row.name && r.kind === row.kind && r.workloadIdentity === row.workloadIdentity && r.eligibleForBest);
     return candidate && prior.compiler.commit ? [{ run: prior, row: row.sizeView ? { ...candidate, sizeView: row.sizeView } : candidate }] : [];
@@ -869,7 +897,7 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
   const heading = run.purpose === "sitting"
     ? `# Benchmark sitting\n\nScratch evidence; cannot be published. Sitting: [${run.id}](${run.id}.json)`
     : `# Benchmark results\n\nNewest complete run: [${run.id}](runs/${run.id}.json)`;
-  const header = `${heading}. Compiler ${run.compiler.commit}; source ${run.sourceCommit}. Harness ${run.harness.identity}; contract ${run.harness.contract ?? "unknown (historical)"}. Verdict policy v${POLICY.version}, [The bar](../../${POLICY.authority}).\n\n${counts.join("\n")}\n\n${coverageHeader(model.coverage)}\n\nConditions: ${JSON.stringify(run.machine.conditions)}. Per-row conditions and sibling samples are retained in the run JSON. Standing ratios compare cells within this run. Each backend is held separately to the bar: node and Bun JIT require 0.80×; Bun AOT/ScriptC ties use max(1.05, the two cells' observed spread). A refusal is not a timing.\n\n` +
+  const header = `${heading}. Compiler ${run.compiler.commit}; source ${run.sourceCommit}. Harness ${run.harness.identity}; contract ${run.harness.contract ?? "unknown (historical)"}${Object.entries(run.harness.kindContracts ?? {}).map(([kind, contract]) => `, ${kind} rows ${contract}`).join("")}. Verdict policy v${POLICY.version}, [The bar](../../${POLICY.authority}).\n\n${counts.join("\n")}\n\n${coverageHeader(model.coverage)}\n\nConditions: ${JSON.stringify(run.machine.conditions)}. Per-row conditions and sibling samples are retained in the run JSON. Standing ratios compare cells within this run. Each backend is held separately to the bar: node and Bun JIT require 0.80×; Bun AOT/ScriptC ties use max(1.05, the two cells' observed spread). A refusal is not a timing.\n\n` +
     "Own-best comparisons use each backend/comparator's best prior within-run ratio on the same machine, workload/input and harness contract. Timed comparisons also require the same comparator build. Only verified OK pairs are comparable. The change is current ratio / prior ratio. Its allowance is max(1.05, the product of the four cell spreads), ordered current backend, current comparator, prior backend, prior comparator.\n\n" +
     "For timed pairs, backend time and comparator time each show current / prior. A ratio loss is marked SLOWER only if the backend time factor also exceeds its own allowance, max(1.05, the product of its two spreads). A ratio loss alone stays visible. Every established comparator must support SLOWER for the backend to be flagged. A timed flag warrants a paired timing check. Missing comparisons are unestablished. Historical runs with unknown completion times sort by the date recorded in their filename.\n";
   const tableFor = (rows: RowResult[]): string => {

@@ -15225,6 +15225,30 @@
       }
     },
     {
+      "source": "tooling/bench/src/harness_shape.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "conservative",
+            "path": "../../../benchmarks/common/"
+          },
+          {
+            "kind": "file",
+            "path": "../../../benchmarks/common/Bench.java"
+          },
+          {
+            "kind": "file",
+            "path": "../../../benchmarks/common/bench.mjs"
+          },
+          {
+            "kind": "file",
+            "path": "../../../benchmarks/common/main.cpp"
+          }
+        ]
+      }
+    },
+    {
       "source": "tooling/bench/src/loop_host.rs",
       "declarations": {
         "imports": [],

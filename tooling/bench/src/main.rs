@@ -41,6 +41,7 @@ mod cli;
 mod count_noise;
 /// Counting mode: fixed-work `instructions:u` under perf's control FIFO.
 mod execution;
+mod harness_shape;
 mod loop_host;
 mod reference_link;
 mod references;
@@ -410,6 +411,7 @@ fn run() -> Result<()> {
         let counting = Counting {
             cpu: execution::count_cpu()?,
             out: out.clone(),
+            settling: Settling::Aot,
             driver: match args.count_driver.as_deref() {
                 Some(path) => Utf8Path::new(path)
                     .canonicalize_utf8()
@@ -1155,7 +1157,7 @@ fn run_workload_case(
         links: Links::of(&emitted.specialized),
         refused: emitted.refused.as_deref(),
     };
-    let (results, absences) = variants(
+    let (results, absences, reference) = variants(
         root,
         case,
         out,
@@ -1179,7 +1181,17 @@ fn run_workload_case(
         name,
         count_scriptc,
     )?;
-    let hosts = measure_hosts(root, case, out, name, &workload, &sources, counting, builds)?;
+    let jit = counting.map(|counting| counting.jit(reference));
+    let hosts = measure_hosts(
+        root,
+        case,
+        out,
+        name,
+        &workload,
+        &sources,
+        jit.as_ref(),
+        builds,
+    )?;
     let node = results::host_measured(&hosts, "node")?;
     let bun = results::host_measured(&hosts, "Bun JIT")?;
     Ok(Measurements {
@@ -1503,9 +1515,12 @@ fn variants(
     counting: Option<&Counting>,
     selection: Option<&Selection>,
     builds: &mut build::Recorder<'_>,
-) -> Result<(Vec<Option<Measured>>, Absences)> {
+) -> Result<(Vec<Option<Measured>>, Absences, Option<Utf8PathBuf>)> {
     let mut results: Vec<Option<Measured>> = Vec::new();
     let mut absences = Absences::default();
+    // The row's first counted AOT executable, in column order, which the JIT
+    // columns after every AOT column settle against.
+    let mut reference = None;
     let driver = native_driver(case, out, name, emission.initializes, workload)?;
     let promised = workload
         .numeric()
@@ -1565,6 +1580,8 @@ fn variants(
         };
         let cpp = vec![front, root.join("benchmarks/common/main.cpp")];
         let mut c = runtime_sources(out, emission.links);
+        let jit = counting.map(|counting| counting.jit(reference.clone()));
+        let jit = jit.as_ref();
         match variant.generated {
             // Not a C++ file linked against a generated object, so it leaves
             // this loop rather than joining the command line below. A refused
@@ -1574,14 +1591,14 @@ fn variants(
                 let program = jvm
                     .take()
                     .context("the JVM column runs, so its program was emitted")?;
-                let run = jvm_case(root, case, out, name, program, workload, counting, builds);
+                let run = jvm_case(root, case, out, name, program, workload, jit, builds);
                 let (measured, absence) = jvm_observed(run, &mut absences.outcomes)?;
                 absences.jvm = absence;
                 results.push(measured);
                 continue;
             }
             Generated::JavaReference => {
-                results.push(java_cell(root, case, out, name, counting, builds)?);
+                results.push(java_cell(root, case, out, name, jit, builds)?);
                 continue;
             }
             Generated::Specialized => c.push(specialized.to_owned()),
@@ -1618,8 +1635,11 @@ fn variants(
             )
         });
         results.push(observe(built, variant.generated, &mut absences.outcomes)?);
+        if let (Some(counting), None, Some(Some(_))) = (counting, &reference, results.last()) {
+            reference = Some(counting.reference(name, &binary)?);
+        }
     }
-    Ok((results, absences))
+    Ok((results, absences, reference))
 }
 
 /// The JVM column's measurement, and why it has none when it has none.
@@ -2143,6 +2163,12 @@ fn host_columns(
             .env("NTS_BENCH_COUNT", "1")
             .env("NTS_BENCH_COUNT_CPU", counting.cpu.to_string())
             .env("NTS_BENCH_COUNT_OUT", counting.out.as_str());
+        if let Settling::Jit {
+            reference: Some(path),
+        } = &counting.settling
+        {
+            command.env("NTS_BENCH_COUNT_REFERENCE", path.as_str());
+        }
     }
     let output = command
         .output()
@@ -3300,7 +3326,7 @@ fn compile(
     if !link.status.success() {
         bail!("link: {}", String::from_utf8_lossy(&link.stderr));
     }
-    Ok(())
+    harness_shape::one_window_loop(binary)
 }
 
 /// How many processes each variant is run in, best taken.
@@ -3466,10 +3492,69 @@ fn measure(command: &mut std::process::Command) -> Result<Measured> {
 /// How `--count` reaches a column: the CPU it pins to (never a measurement
 /// CPU, and no measurement lock is taken) and where each counted run's
 /// perf FIFOs and CSV live, under the bench build directory.
+#[derive(Clone)]
 struct Counting {
     cpu: u32,
     out: Utf8PathBuf,
     driver: Utf8PathBuf,
+    settling: Settling,
+}
+
+/// How the count driver accepts a column once its count resolves
+/// (count-driver.ts `Settling`): an AOT column on resolution alone, a JIT
+/// column once its two work windows drift as the row's AOT executable's do
+/// at the same warmup and repetitions, which the driver counts from the
+/// reference this names (`Counting::reference`).
+#[derive(Clone, Debug, PartialEq)]
+enum Settling {
+    Aot,
+    Jit { reference: Option<Utf8PathBuf> },
+}
+
+impl Settling {
+    /// The driver's command-line word.
+    fn word(&self) -> String {
+        match self {
+            Settling::Aot => "aot".to_owned(),
+            Settling::Jit { reference: None } => "jit".to_owned(),
+            Settling::Jit {
+                reference: Some(path),
+            } => format!("jit={path}"),
+        }
+    }
+}
+
+impl Counting {
+    /// The same counting for a JIT column, held to its row's AOT reference.
+    fn jit(&self, reference: Option<Utf8PathBuf>) -> Counting {
+        Counting {
+            settling: Settling::Jit { reference },
+            ..self.clone()
+        }
+    }
+
+    /// Name a counted AOT executable as its row's reference: the program the
+    /// driver runs at a JIT column's own warmup and repetitions, from where
+    /// this count ran it, to learn how the row's work drifts between two
+    /// windows there. Its folder also keeps each such count, once a size.
+    fn reference(&self, name: &str, binary: &Utf8Path) -> Result<Utf8PathBuf> {
+        let folder = self.out.join(format!("count/{name}-reference"));
+        match std::fs::remove_dir_all(&folder) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("removing {folder}"));
+            }
+            _ => {}
+        }
+        std::fs::create_dir_all(&folder).with_context(|| format!("creating {folder}"))?;
+        let path = folder.join("reference.json");
+        let reference = serde_json::json!({
+            "program": binary.canonicalize_utf8()?,
+            "args": [],
+            "cwd": Utf8PathBuf::try_from(std::env::current_dir()?)?,
+        });
+        std::fs::write(&path, reference.to_string()).with_context(|| format!("writing {path}"))?;
+        Ok(path)
+    }
 }
 
 /// The one JSON line a driver in a counting mode prints.
@@ -3502,6 +3587,7 @@ fn count(
         .arg(&counting.driver)
         .arg(counting.cpu.to_string())
         .arg(counting.out.join(format!("count/{name}-{label}")))
+        .arg(counting.settling.word())
         .arg("--")
         .arg(command.get_program())
         .args(command.get_args());
@@ -4117,6 +4203,7 @@ mod tests {
                 cpu: 0,
                 out: dir.join(format!("out-{code}")),
                 driver,
+                settling: super::Settling::Aot,
             };
             let Err(error) = super::count(
                 &mut std::process::Command::new("true"),
@@ -4138,6 +4225,65 @@ mod tests {
             );
             assert!(
                 format!("{error:#}").contains(&format!("stopped {code}")),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A JIT column names its row's AOT reference to the driver, which an
+    /// AOT column and a row with no counted AOT column do not; a reference
+    /// is the executable's own path, arguments and directory.
+    #[test]
+    fn a_jit_column_settles_against_its_rows_aot_reference() -> anyhow::Result<()> {
+        use super::Settling;
+        assert_eq!(Settling::Aot.word(), "aot");
+        assert_eq!(Settling::Jit { reference: None }.word(), "jit");
+        let dir = super::scratch::ScratchDir::in_target("count-driver-settling");
+        let driver = dir.join("driver.mjs");
+        std::fs::write(
+            &driver,
+            format!(
+                "process.stderr.write('settling ' + process.argv[4] + ' then ' + process.argv[5]); process.exit({});\n",
+                super::COUNT_INSTRUMENT_EXIT
+            ),
+        )?;
+        let aot = super::Counting {
+            cpu: 0,
+            out: dir.join("out"),
+            driver: driver.clone(),
+            settling: Settling::Aot,
+        };
+        let reference = aot.reference("row", &driver)?;
+        assert_eq!(
+            reference,
+            dir.join("out/count/row-reference/reference.json")
+        );
+        let named: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&reference)?)?;
+        assert_eq!(named["program"], driver.canonicalize_utf8()?.as_str());
+        assert_eq!(named["args"], serde_json::json!([]));
+        assert_eq!(
+            named["cwd"],
+            std::env::current_dir()?
+                .to_str()
+                .expect("a UTF-8 directory")
+        );
+        let word = format!("jit={reference}");
+        for (counting, word) in [
+            (aot.clone(), "aot"),
+            (aot.jit(Some(reference.clone())), word.as_str()),
+            (aot.jit(None), "jit"),
+        ] {
+            let Err(error) = super::count(
+                &mut std::process::Command::new("true"),
+                &counting,
+                "row",
+                "node",
+            ) else {
+                panic!("the stand-in driver counts nothing");
+            };
+            assert!(
+                format!("{error:#}").contains(&format!("settling {word} then --")),
                 "{error:#}"
             );
         }

@@ -257,22 +257,25 @@ test("launch rows refuse an nts that is missing or built from other sources than
   assert.equal(ntsIdentity(nts, root, head).sourceDigest, digest);
 });
 
-/** The count driver's own outcome for a column whose every bracket prints
- * `checksum`: `floor` instructions in an empty bracket and `perOperation`
- * more per operation, or, given `work`, that fixed count in every bracket
- * that runs operations. */
+/** The count driver's own outcome for a JIT column whose every process prints
+ * `checksum`: `floor` instructions in each empty window and `perOperation`
+ * more per operation in each work window, or, given `work`, that fixed count
+ * in every work window. */
 async function counted(checksum: string, brackets: { floor: number; perOperation?: number; work?: number }) {
-  return netCount(async (n, warmup) => ({
-    instructions: n === 0 ? brackets.floor : brackets.work ?? brackets.floor + n * brackets.perOperation!,
+  const work = (n: number) => brackets.work ?? brackets.floor + n * brackets.perOperation!;
+  return netCount(async (n, warmup, _arm, empties, works, primes) => ({
     value: { checksum, n, warmup, nsPerOp: n ? 2 : 0 },
-  })).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
+    works: Array.from({ length: works }, () => work(n)),
+    primes: Array.from({ length: primes }, () => work(n)),
+    empties: Array.from({ length: empties }, () => brackets.floor),
+  }), { kind: "jit", reference: null }).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
 }
 test("a counted host cell is held to the oracle, and a load-failed count is informational, never a checksum", async () => {
   const ok = countedCell(await counted("4008000000000000", { floor: 1_000_000, perOperation: 1_000_000 }), "4008000000000000", null);
   assert.equal(ok.status, "OK");
   assert.equal(ok.instructions, 100_000_000);
   assert.equal(ok.counted_reps, 100);
-  // #1109: strings under load, node's empty bracket above its one-operation probe.
+  // #1109: strings under load, node's empty window above its one-operation probe.
   const loaded = await counted("4008000000000000", { floor: 1_284_187, work: 1_065_373 });
   assert.ok(loaded instanceof Error, "a negative calibration is no count");
   const failed = countedCell(loaded, "4008000000000000", null);

@@ -17,11 +17,19 @@
 // the reason written there: a harness that lost a bit in transit would report a
 // disagreement it caused itself.
 //
+// Every path runs the workload through one loop, run_window(), compiled once:
+// the checksum, the warmup, the timed trials, calibration and every counted
+// window. Under LTO the workload inlines into whatever loop calls it, and each
+// such loop is its own copy, compiled under its own register pressure: on
+// closures a counting loop beside the timed one ran 3 more instructions an
+// iteration than the timed copy. One out-of-line loop is the only copy, so
+// what is counted is what is timed. nts-bench checks each native binary for
+// exactly one run_window (tooling/bench/src/harness_shape.rs).
+//
 // Counting mode (tooling/bench/README.md is the spec) is selected by
 // NTS_BENCH_COUNT_MODE, spelled exactly as bench.mjs spells it: calibrate
-// picks a fixed repetition count, count warms that same loop and runs it
-// inside perf's enable/disable bracket. The timed path below is the original
-// code shape on purpose; counting branches before it and changes none of it.
+// picks a fixed repetition count, count warms the window loop once and then
+// runs each of its windows inside perf's enable/disable bracket.
 #include "harness.h"
 #include <chrono>
 #include <cstdint>
@@ -49,12 +57,39 @@ static long long count_env(const char *name) {
   return end != text && *end == '\0' ? value : -1;
 }
 
-static double run_loop(long long reps) {
-  double sink = 0;
-  for (long long i = 0; i < reps; i++) {
-    sink += bench_run();
+// One window: the sum of its operations and the time they took.
+struct Window {
+  double sum;
+  double elapsed;
+};
+
+// The one loop. Out of line, so no caller gets a copy of the workload of its
+// own; its count is read through a volatile, so clang cannot specialize a
+// clone for a caller's constant (the checksum's 1, an empty window's 0). The
+// sum starts at -0.0, the exact identity of +, so one operation returns
+// bench_run()'s own bits. The loop times itself, and its sum outlives the
+// clock's call after it, so the sum is kept as a loop inlined into a timing
+// caller keeps it: in a stack slot across a workload called out of line (a
+// reload, an add and a spill an operation), in a register when the workload
+// inlines. A loop that returned its sum bound it to the register a call
+// returns in, and spilled and reloaded it twice an operation more.
+[[gnu::noinline]] static void run_window(long long reps, Window *out) {
+  volatile long long opaque = reps;
+  const long long times = opaque;
+  const double start = now_ns();
+  double sum = -0.0;
+  for (long long i = 0; i < times; i++) {
+    sum += bench_run();
   }
-  return sink;
+  out->elapsed = now_ns() - start;
+  out->sum = sum;
+}
+
+// `reps` operations through the one loop.
+static Window window(long long reps) {
+  Window ran;
+  run_window(reps, &ran);
+  return ran;
 }
 
 static void perf_command(std::FILE *control, std::FILE *acknowledgement,
@@ -84,16 +119,16 @@ static int calibrate(double checksum) {
   const double until = now_ns() + 300'000'000.0;
   long long warmed = 0;
   while (warmed < 20000 && now_ns() < until) {
-    bench_run();
+    window(1);
     warmed++;
   }
   long long reps = 1;
   double elapsed = 0;
   double sink = 0;
   for (;;) {
-    const double start = now_ns();
-    sink += run_loop(reps);
-    elapsed = now_ns() - start;
+    const Window ran = window(reps);
+    sink += ran.sum;
+    elapsed = ran.elapsed;
     if (elapsed >= 20'000'000.0 || reps >= 50'000'000LL) break;
     reps = reps * 2 < 50'000'000LL ? reps * 2 : 50'000'000LL;
   }
@@ -109,6 +144,21 @@ static int calibrate(double checksum) {
   return 0;
 }
 
+// One counted window: perf enables the named event (every event when the
+// name is empty), the loop runs `reps` operations, and perf disables it.
+static void count_window(std::FILE *control, std::FILE *acknowledgement,
+                         const char *name, long long reps, double *sink,
+                         double *elapsed) {
+  char command[48];
+  std::snprintf(command, sizeof command, *name ? "enable %s" : "enable", name);
+  perf_command(control, acknowledgement, command);
+  const Window ran = window(reps);
+  *sink = ran.sum;
+  *elapsed = ran.elapsed;
+  std::snprintf(command, sizeof command, *name ? "disable %s" : "disable", name);
+  perf_command(control, acknowledgement, command);
+}
+
 static int count(double checksum) {
   const long long n = count_env("NTS_BENCH_COUNT_N");
   const long long warmed = count_env("NTS_BENCH_COUNT_WARMUP");
@@ -116,19 +166,54 @@ static int count(double checksum) {
     std::fprintf(stderr, "fixed counts are required: NTS_BENCH_COUNT_N and NTS_BENCH_COUNT_WARMUP\n");
     return 1;
   }
-  // Warm up the loop being counted, outside the bracket.
-  run_loop(warmed);
+  // NTS_BENCH_COUNT_WINDOWS names the windows counted after the one warmup,
+  // in order: a window named `work...` runs the n operations, every other
+  // window runs none, on the same path; the one named `work-1`, or else the
+  // first work window, is the one reported (a primed count's work-0 is not).
+  // Unset, one unnamed window runs the n operations.
+  char windows[128] = "";
+  const char *const named = std::getenv("NTS_BENCH_COUNT_WINDOWS");
+  if (named != nullptr) {
+    const std::size_t length = std::strlen(named);
+    if (length == 0 || length >= sizeof windows ||
+        std::strspn(named, "abcdefghijklmnopqrstuvwxyz0123456789-,") != length) {
+      std::fprintf(stderr, "invalid NTS_BENCH_COUNT_WINDOWS: %s\n", named);
+      return 1;
+    }
+    std::memcpy(windows, named, length + 1);
+  }
+  // Warm up the loop being counted, outside every window.
+  window(warmed);
   std::FILE *const control = std::fopen(std::getenv("NTS_BENCH_COUNT_CONTROL"), "w");
   std::FILE *const acknowledgement = std::fopen(std::getenv("NTS_BENCH_COUNT_ACK"), "r");
   if (control == nullptr || acknowledgement == nullptr) {
     std::fprintf(stderr, "perf control acknowledgement missing\n");
     return 1;
   }
-  perf_command(control, acknowledgement, "enable");
-  const double start = now_ns();
-  const double sink = run_loop(n);
-  const double elapsed = now_ns() - start;
-  perf_command(control, acknowledgement, "disable");
+  double sink = 0;
+  double elapsed = 0;
+  if (named == nullptr) {
+    count_window(control, acknowledgement, "", n, &sink, &elapsed);
+  } else {
+    bool worked = false;
+    for (char *window = std::strtok(windows, ","); window != nullptr;
+         window = std::strtok(nullptr, ",")) {
+      const bool work = std::strncmp(window, "work", 4) == 0;
+      double window_sink = 0;
+      double window_elapsed = 0;
+      count_window(control, acknowledgement, window, work ? n : 0,
+                   &window_sink, &window_elapsed);
+      if (work && (!worked || std::strcmp(window, "work-1") == 0)) {
+        sink = window_sink;
+        elapsed = window_elapsed;
+        worked = true;
+      }
+    }
+    if (!worked) {
+      std::fprintf(stderr, "NTS_BENCH_COUNT_WINDOWS names no work window\n");
+      return 1;
+    }
+  }
   std::fclose(control);
   std::fclose(acknowledgement);
   if (sink != sink) {
@@ -144,7 +229,7 @@ static int count(double checksum) {
 int main(void) {
   const char *const mode = std::getenv("NTS_BENCH_COUNT_MODE");
   if (mode != nullptr) {
-    const double checksum = bench_run();
+    const double checksum = window(1).sum;
     if (std::strcmp(mode, "calibrate") == 0) return calibrate(checksum);
     if (std::strcmp(mode, "count") == 0) return count(checksum);
     std::fprintf(stderr, "unknown NTS_BENCH_COUNT_MODE: %s\n", mode);
@@ -152,13 +237,13 @@ int main(void) {
   }
 
   // Warm up, and take the value the runner will compare.
-  double checksum = bench_run();
+  double checksum = window(1).sum;
 
   // Calibrate to roughly 100ms of work, so a fast case is not measured by
   // clock granularity and a slow one does not take all day.
-  double start = now_ns();
-  volatile double sink = bench_run();
-  double one = now_ns() - start;
+  const Window first = window(1);
+  volatile double sink = first.sum;
+  double one = first.elapsed;
   long reps = static_cast<long>(1e8 / (one > 1.0 ? one : 1.0));
   if (reps < 1) {
     reps = 1;
@@ -171,11 +256,9 @@ int main(void) {
   // the mean measures the machine's other tenants as much as the code.
   double best = 1e30;
   for (int trial = 0; trial < 5; trial++) {
-    double began = now_ns();
-    for (long i = 0; i < reps; i++) {
-      sink += bench_run();
-    }
-    double per = (now_ns() - began) / static_cast<double>(reps);
+    const Window ran = window(reps);
+    sink += ran.sum;
+    double per = ran.elapsed / static_cast<double>(reps);
     if (per < best) {
       best = per;
     }

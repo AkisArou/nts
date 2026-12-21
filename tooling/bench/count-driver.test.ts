@@ -1,47 +1,110 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,countedEnvironment,countedRunFailure,instructionCount,netCount,replayRepetitions} from './count-driver.ts';
-import {spawnSync} from 'node:child_process';
-import {readFileSync} from 'node:fs';
+import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,type CountCalibration,PRIME_WINDOWS,PROBE_RESOLUTION,
+  WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
+  HORIZON_OPS,SETTLE_CONFIRMATION,GUARD_BASE_SECONDS,PARK_SECONDS,capture,cpuBound} from './count-driver.ts';
+import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
+import {spawn,spawnSync} from 'node:child_process';
+import {readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {testScratch} from '../gate/test-scratch.ts';
 import {testEnvironment} from '../gate/test-environment.ts';
 import {cpuList,gateCpus,inheritedCpus} from '../gate/affinity.ts';
 
-test('the active pinned PMU must measure the whole instruction bracket',()=>{
-  assert.equal(instructionCount('<not counted>,,cpu_atom/instructions/u,0,0.00,,\n319719383,,cpu_core/instructions/u,20645101,100.00,,\n'),319719383);
-  assert.equal(instructionCount('80,,instructions:u,10,100.00,,\n'),80);
-  for(const input of ['5,,cpu_core/instructions/u,10,50.00,,\n','no counters here\n'])assert.throws(()=>instructionCount(input),/count driver:/);
+test('each window is counted on one PMU for its whole window, or the count refuses by name',()=>{
+  const names=windowNames(3,2);
+  assert.deepEqual(names,['empty-1','empty-2','empty-3','work-1','work-2']);
+  const csv=(lines:string[])=>'# started on Mon Dec 21 00:41:35 2026\n\n'+lines.join('\n')+'\n';
+  // perf 7.3's CSV for one count process on a P-core (CPU 6): one named event a window.
+  const counted=['2062,,empty-1,10078,100.00,,','1387,,empty-2,2280,100.00,,','1387,,empty-3,2324,100.00,,','8001008,,work-1,1761774,100.00,,',
+    '8001009,,work-2,1761790,100.00,,'];
+  assert.deepEqual(windowCounts(csv(counted),names),[2062,1387,1387,8001008,8001009]);
+  // On an E-core the generic event also lists the other PMU's copy, not counted.
+  const hybrid=counted.flatMap(line=>[line,`<not counted>,,${line.split(',')[2]},0,0.00,,`]);
+  assert.deepEqual(windowCounts(csv(hybrid),names),[2062,1387,1387,8001008,8001009]);
+  // A window perf multiplexed is a scaled count, and a window it did not count is none.
+  assert.throws(()=>windowCounts(csv(counted.map(line=>line.replace(',empty-2,2280,100.00',',empty-2,2280,50.00'))),names),
+    /^AssertionError.*count driver: window empty-2 ran 50\.00% of its time on its PMU, so its count is scaled/s);
+  assert.throws(()=>windowCounts(csv(counted.filter(line=>!line.includes(',work-2,'))),names),/count driver: window work-2 was not counted on one PMU/);
+  assert.throws(()=>windowCounts(csv(counted.map(line=>line.includes(',empty-3,')?'<not counted>,,empty-3,0,0.00,,':line)),names),
+    /count driver: window empty-3 was not counted on one PMU/);
+  assert.throws(()=>windowCounts(csv([...counted,'1388,,empty-1,2280,100.00,,']),names),/count driver: window empty-1 was not counted on one PMU/);
 });
 
-test('count sizing uses instructions and subtracts the matching empty bracket',async()=>{
-  const calls:{n:number;warmup:number;arm:string}[]=[];
-  const result=await netCount(async(n,warmup,arm)=>{
-    calls.push({n,warmup,arm});
-    // Setup costs can differ after warmup; the matching empty bracket owns it.
-    return {instructions:(warmup?2300:2000)+n*6_000_000,value:{n,warmup,checksum:'same',nsPerOp:n?1:0}};
-  });
-  const reps=Math.ceil(COUNT_TARGET_INSTRUCTIONS/6_000_000);
-  assert.deepEqual(calls,[{n:0,warmup:0,arm:'probe-empty'},{n:1,warmup:0,arm:'probe-1'},
-    {n:0,warmup:reps,arm:'empty'},{n:reps,warmup:reps,arm:'work'}]);
-  assert.equal(result.instructions,reps*6_000_000);assert.equal(result.instrument,COUNT_INSTRUMENT);
-  assert.deepEqual(result.calibration,{reps,warmup:reps,target_instructions:COUNT_TARGET_INSTRUCTIONS,
-    probe_operations:1,per_operation_instructions:6_000_000});
-});
-
-test('replay skips the probes and repeats the original warmup and counted work',async()=>{
-  const calls:unknown[]=[];
-  const sample=(checksum:string)=>async(n:number,warmup:number,arm:string)=>{
-    calls.push({n,warmup,arm});
-    return {instructions:2200+n*1621,value:{n,warmup,checksum:arm==='work'?checksum:'same',nsPerOp:n?1:0}};
+type Window={instructions:number;value:{n:number;warmup:number;checksum:string;nsPerOp:number}};
+/**
+ * A count process from a per-window fixture, as the harness runs one: its
+ * empty windows in order, then its priming window and its work windows, each
+ * named `<process>/<window>` and told how many operations the process ran
+ * before it.
+ */
+const inProcess=(window:(n:number,warmup:number,arm:string,done:number)=>Promise<Window>|Window)=>
+  async(n:number,warmup:number,arm:string,empties:number,works:number,primes:number)=>{
+    const counts:number[]=[],primed:Window[]=[],worked:Window[]=[];
+    for(let i=1;i<=empties;i++)counts.push((await window(0,warmup,`${arm}/empty-${i}`,warmup)).instructions);
+    for(let i=1;i<=primes;i++)primed.push(await window(n,warmup,`${arm}/work-0`,warmup+(i-1)*n));
+    for(let i=1;i<=works;i++)worked.push(await window(n,warmup,`${arm}/work-${i}`,warmup+(primes+i-1)*n));
+    return {value:(primed[0]??worked[0])!.value,works:worked.map(work=>work.instructions),primes:primed.map(work=>work.instructions),empties:counts};
   };
-  const reps=60_167;
-  const result=await netCount(sample('same'),reps);
-  assert.deepEqual(calls,[{n:0,warmup:reps,arm:'empty'},{n:reps,warmup:reps,arm:'work'}]);
+const AOT:Judging={kind:'aot'},JIT:Judging={kind:'jit',reference:null};
+/** A JIT column held to a fixed reference ratio, whatever the count's size. */
+const heldTo=(ratio:number):Judging=>({kind:'jit',reference:async()=>ratio});
+const value=(n:number,warmup:number)=>({n,warmup,checksum:'same',nsPerOp:n?1:0});
+
+test('count sizing uses instructions and subtracts the median of its empty windows',async()=>{
+  const calls:{n:number;warmup:number;arm:string;empties:number;works:number}[]=[];
+  const windows=inProcess((n,warmup)=>
+    // Setup costs can differ after warmup; the matching empty windows own it.
+    ({instructions:(warmup?2300:2000)+n*6_000_000,value:value(n,warmup)}));
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{calls.push({n,warmup,arm,empties,works,primes});return windows(n,warmup,arm,empties,works,primes);},AOT);
+  const reps=Math.ceil(COUNT_TARGET_INSTRUCTIONS/6_000_000);
+  // One process for the probe and one for the count, its warmup paid once.
+  assert.deepEqual(calls,[{n:1,warmup:0,arm:'probe-1',empties:1,works:1,primes:0},
+    {n:reps,warmup:reps,arm:`count-${reps}-${reps}`,empties:3,works:2,primes:0}]);
+  assert.equal(result.instructions,reps*6_000_000);assert.equal(result.instrument,COUNT_INSTRUMENT);assert.equal(result.drift,1);
+  assert.deepEqual(result.calibration,{reps,warmup:reps,empty_brackets:3,settling:AOT,target_instructions:COUNT_TARGET_INSTRUCTIONS,
+    warmup_floor_instructions:0,probe_operations:1,per_operation_instructions:6_000_000,counts:[{reps,warmup:reps,net:reps*6_000_000,net_2:reps*6_000_000,spread:0}]});
+});
+
+test('replay skips the probes and counts the original warmup and work in one process',async()=>{
+  const calls:unknown[]=[];
+  const reps=60_167,sample=inProcess((n,warmup)=>({instructions:2200+n*1621,value:value(n,warmup)}));
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{calls.push({n,warmup,arm,empties,works,primes});
+    return sample(n,warmup,arm,empties,works,primes);},AOT,reps);
+  assert.deepEqual(calls,[{n:reps,warmup:reps,arm:`count-${reps}-${reps}`,empties:3,works:2,primes:0}]);
   assert.equal(result.instructions,reps*1621);
-  assert.deepEqual(result.calibration,{reps,warmup:reps,replay:true});
-  await assert.rejects(netCount(sample('changed'),reps),/checksums disagree/);
+  assert.deepEqual(result.calibration,{reps,warmup:reps,empty_brackets:3,settling:AOT,replay:true});
+  // A replay cannot grow, so a replay that nets no work names its numbers.
+  await assert.rejects(netCount(inProcess((n,warmup)=>({instructions:2200,value:value(n,warmup)})),AOT,reps,'event-state-nts'),
+    (error:unknown)=>error instanceof CountFailure&&
+      /^count driver: event-state-nts's replay netted no work: its count at 60167 repetitions \(warmup 60167\): work windows 2200, 2200 instructions, empty windows 2200, 2200, 2200 \(median 2200, spread 0\), nets 0, 0$/.test(error.message));
+  // Any positive net is its count: an outlier in one empty window, past its
+  // spread's resolution, moves neither the median nor the net.
+  const spiked=inProcess((n,warmup,arm)=>({instructions:2200+n*1621+(arm.endsWith('/empty-2')?20*reps*1621:0),value:value(n,warmup)}));
+  assert.equal((await netCount(spiked,AOT,reps,'event-state-nts')).instructions,reps*1621);
+  // A replay is native, so a JIT column never replays.
+  await assert.rejects(netCount(sample,JIT,reps,'event-state-node'),/count driver: a replay is an AOT count/);
+});
+
+test('a native packet replays exactly the process its calibrated count ran',async()=>{
+  // nts-bench replays a native row from its recorded repetitions, and an AOT
+  // count's warmup is its repetitions, so the packet's repetitions ask for
+  // the very process the calibration counted: same size, same warmup, same
+  // windows, same counts.
+  const counter=(calls:unknown[])=>async(n:number,warmup:number,arm:string,empties:number,works:number,primes:number)=>{
+    calls.push({n,warmup,arm,empties,works,primes});
+    return inProcess((n,warmup)=>({instructions:2200+n*1621,value:value(n,warmup)}))(n,warmup,arm,empties,works,primes);
+  };
+  const calibratedCalls:unknown[]=[],replayCalls:unknown[]=[];
+  const counted=await netCount(counter(calibratedCalls),AOT);
+  const {reps,warmup}=calibrated(counted);
+  assert.equal(warmup,reps,'an AOT count is warmed by its own repetitions');
+  const replay=replayRepetitions(JSON.stringify({'event-state.nts':reps}),'/build/event-state.nts')!;
+  const replayed=await netCount(counter(replayCalls),AOT,replay);
+  assert.deepEqual(replayCalls,calibratedCalls.slice(-1));
+  assert.deepEqual([replayed.instructions,replayed.drift,replayed.brackets[`count-${reps}-${reps}`]],
+    [counted.instructions,counted.drift,counted.brackets[`count-${reps}-${reps}`]]);
 });
 
 test('only listed executables replay, and each driver validates the entire packet',()=>{
@@ -54,26 +117,25 @@ test('only listed executables replay, and each driver validates the entire packe
   for(const name of ['event-state.ntsf64','event-state.C++','java','unlisted.nts']){
     const unlisted='/build/'+name;
     assert.equal(replayRepetitions(packet,unlisted),undefined);
-    assert.throws(()=>replayRepetitions('{"event-state.ntsf64":60167}',unlisted),/invalid replay executable event-state.ntsf64/);
+    assert.throws(()=>replayRepetitions('{"event-state.ntsf64":1}',unlisted),/invalid replay executable event-state.ntsf64/);
     assert.throws(()=>replayRepetitions('{"event-state.nts":1.5}',unlisted),/event-state.nts repetitions must be a whole number/);
   }
-  for(const value of [0,-5,1.5,'1',50_000_001])assert.throws(
-    ()=>replayRepetitions(JSON.stringify({'event-state.nts':value}),path),/event-state.nts repetitions must be a whole number/);
+  for(const reps of [0,-5,1.5,'1',50_000_001,{warmup:1,reps:1}])assert.throws(
+    ()=>replayRepetitions(JSON.stringify({'event-state.nts':reps}),path),/event-state.nts repetitions must be a whole number/);
 });
 
 // node's empty brackets, measured for #992: 80k-235k user instructions from
 // its own threads, moving by more than one cold event-state operation costs.
 const noisy=(perOperation:number)=>{
   const floors=[106_047,98_518-8_000,235_257,219_103,102_054];let draw=0;
-  return async(n:number,warmup:number)=>({instructions:floors[draw++%floors.length]!+n*perOperation,
-    value:{n,warmup,checksum:'same',nsPerOp:n?1:0}});
+  return inProcess((n,warmup)=>({instructions:floors[draw++%floors.length]!+n*perOperation,value:value(n,warmup)}));
 };
 
-test('a probe whose one operation is under its empty bracket grows until it resolves',async()=>{
+test('a probe whose one operation is under its empty window grows until it resolves',async()=>{
   const calls:number[]=[],sample=noisy(8_000);
-  const result=await netCount(async(n,warmup,arm)=>{if(arm.startsWith('probe'))calls.push(n);return sample(n,warmup);});
-  // 1 and 16 operations sit inside the noise; 256 nets 2.0M against 106k.
-  assert.deepEqual(calls,[0,1,16,256]);
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{if(arm.startsWith('probe'))calls.push(n);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  // 1 and 16 operations sit inside the noise; 256 nets 2.0M against its 219k.
+  assert.deepEqual(calls,[1,16,256]);
   assert.ok('probe_operations' in result.calibration);
   assert.equal(result.calibration.probe_operations,256);
   const estimate=result.calibration.per_operation_instructions;
@@ -81,33 +143,503 @@ test('a probe whose one operation is under its empty bracket grows until it reso
   assert.ok(result.instructions>0);
 });
 
-test('a probe that never clears its empty bracket is an instrument failure that names its numbers',async()=>{
-  await assert.rejects(netCount(async(n,warmup)=>({instructions:100_000+(n%2)*50,value:{n,warmup,checksum:'same',nsPerOp:1}})),
+const calibrated=(result:{calibration:CountCalibration})=>{
+  assert.ok('probe_operations' in result.calibration,'a calibrated count');
+  return result.calibration;
+};
+const perOperation=(result:{instructions:number;counted:{n:number}})=>result.instructions/result.counted.n;
+const near=(actual:number,expected:number,share:number)=>assert.ok(Math.abs(actual-expected)/expected<share,`${actual} is not within ${share} of ${expected}`);
+/**
+ * A JIT-shaped column, a window at a time: an empty window is `base` plus its
+ * threads' work, drawn in turn from `tiering` until the process has run
+ * `settle` operations and from `settled` after; each operation before the
+ * `settle`th costs `warm` and each after it `hot`; the very first operation
+ * of a process costs `cold` when nothing warmed it. `work` adds a window's
+ * own extra instructions, by name.
+ */
+function jit(shape:{base?:number;settle:number;tiering:number[];settled:number[];warm:number;hot:number;cold?:number;
+  work?:(arm:string,n:number,done:number)=>number}){
+  let draw=0;
+  return inProcess((n,warmup,arm,done)=>{
+    const threads=done>=shape.settle?shape.settled:shape.tiering;
+    const warm=Math.max(0,Math.min(done+n,shape.settle)-done),first=done===0&&n>0?(shape.cold??shape.warm)-shape.warm:0;
+    return {instructions:(shape.base??40_000)+threads[draw++%threads.length]!+warm*shape.warm+(n-warm)*shape.hot+first+(shape.work?.(arm,n,done)??0),
+      value:value(n,warmup)};
+  });
+}
+
+test('a count inside its empty windows\' noise grows instead of failing the row',async()=>{
+  // node's strings column on main (#1703, CPU 16): one cold operation cost
+  // 13.3M, a warm one 196k while it tiers and 122k once settled, and its
+  // warmed empty brackets spread by up to 12M while tiering and 43k after.
+  // The cold probe sized a count of 7 operations, whose 12M empty bracket
+  // outweighed its 1.4M of work: "invalid empty-subtracted instructions".
+  const result=await netCount(jit({settle:1000,tiering:[0,3_000_000,12_000_000],settled:[0,40_000,20_000],warm:200_000,hot:122_000,cold:13_300_000}),JIT);
+  const {counts}=calibrated(result);
+  assert.equal(counts[0]!.reps,7);assert.ok(counts[0]!.net<PROBE_RESOLUTION*counts[0]!.spread,'the failing count is inside its noise');
+  assert.ok(result.counted.warmup>=1000,'accepted once the JIT settled');
+  near(perOperation(result),122_000,0.001);
+});
+
+test('a JIT tier-up that lands inside one empty window is caught by their spread, and the count grows or refuses',async()=>{
+  // A column at 200k an operation tiers up to 122k while the first count's
+  // second empty window runs: the compiler thread's 8M land in that window,
+  // and the work after it runs hot. Against the cold probe's empty window
+  // nothing shows; against its own empty windows the count is inside its noise.
+  const tieringAt=(first:string)=>{
+    let tiered=false;
+    return inProcess((n,warmup,arm)=>{
+      const landed=!tiered&&arm===first;if(landed)tiered=true;
+      return {instructions:40_000+(landed?8_000_000:0)+n*(tiered?122_000:200_000),value:value(n,warmup)};
+    });
+  };
+  // Its probes size a count of 500 after the warmup floor's 5,500.
+  const result=await netCount(tieringAt('count-500-5500/empty-2'),JIT);
+  const {counts}=calibrated(result);
+  assert.deepEqual(counts.map(count=>[count.reps,count.spread]),[[500,8_000_000],[8000,0],[8000,0],[8000,0]]);
+  assert.deepEqual(counts.map(count=>count.warmup),[5500,8000,9017,144_272],'grown, warmed to the floor of its warm operations, and confirmed');
+  assert.ok(counts[0]!.net<PROBE_RESOLUTION*counts[0]!.spread,'caught by the spread');
+  assert.equal(perOperation(result),122_000);
+});
+
+test('a JIT cell still tiering across its work windows is taken again larger until they agree',async()=>{
+  // #1729: a column at 200k an operation tiers to 122k at its 6700th, past
+  // its warmup floor. Its probes size a count of 500 after a warmup of 5,500
+  // and its priming window, which resolves, but its first work window runs
+  // warm and its second 300 operations hot: 0.77 of the first.
+  // Taken again 16 times larger and warmed 16 times longer, both windows run
+  // hot and agree, and the count, warmed past the timed path's horizon,
+  // reads the settled 122k without a confirmation.
+  const arms:string[]=[];
+  const sample=jit({settle:6700,tiering:[0],settled:[0],warm:200_000,hot:122_000});
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','probe-16','count-500-5500','count-8000-88000']);
+  assert.deepEqual(calibrated(result).counts,[{reps:500,warmup:5500,net:100_000_000,net_2:76_600_000,spread:0,reference:1},
+    {reps:8000,warmup:88000,net:976_000_000,net_2:976_000_000,spread:0,reference:1}]);
+  assert.equal(perOperation(result),122_000);assert.equal(result.drift,1);
+  // Control: the same column counted as AOT is accepted at its first resolved count, still tiering.
+  assert.equal(perOperation(await netCount(jit({settle:6700,tiering:[0],settled:[0],warm:200_000,hot:122_000}),AOT)),200_000);
+});
+
+test('a collection a JIT cell\'s warmup leaves due lands in its first work window, and a larger window amortizes it',async()=>{
+  // Bun's cyclic-churn and growth-grown on the smoke run of #1703: work-1
+  // carried a collection debt the empty windows, which allocate nothing,
+  // left to it, and no longer warmup removed it. A fixed 30M lump in the
+  // first work window of every count of a 200k column: 500 operations read
+  // 0.77, and 8000 read 0.98 and settle, with the lump a 54th of the count.
+  const sample=jit({settle:0,tiering:[0],settled:[0],warm:200_000,hot:200_000,work:arm=>arm.startsWith('count-')&&arm.endsWith('/work-1')?30_000_000:0});
+  const result=await netCount(sample,JIT);
+  assert.deepEqual(calibrated(result).counts.map(count=>[count.reps,count.warmup]),[[500,5500],[8000,88000]]);
+  near(perOperation(result),200_000*(1+30_000_000/1_600_000_000),1e-6);
+});
+
+test('a transition out of the empty windows lands in a JIT count\'s priming window, and its work windows are one experiment',async()=>{
+  // json-parse-typed's Bun JIT at 16 operations (#1703): its first work
+  // window after the empty windows read 136.7M an operation and the next two
+  // 95.7M and 94.9M, so work-1 against work-2 read 0.70 at every size the cap
+  // allowed. Here the first window with operations after the empty windows
+  // carries a 30M lump, whatever its name: the priming window takes it, and
+  // the count settles in its first process at the hot cost.
+  const lumped=new Set<string>();
+  const transition=jit({settle:0,tiering:[0],settled:[0],warm:200_000,hot:200_000,work:(arm,n)=>{
+    const process=arm.split('/')[0]!;
+    if(n===0||!process.startsWith('count-')||lumped.has(process))return 0;
+    lumped.add(process);return 30_000_000;
+  }});
+  const arms:string[]=[];
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return transition(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','probe-16','count-500-5500','count-500-88000']);
+  assert.equal(result.drift,1);assert.equal(perOperation(result),200_000);
+  assert.equal(result.brackets['count-500-5500']!.primes[0],40_000+500*200_000+30_000_000,'the priming window carried the transition');
+  // Control: an AOT count judges no ratio and takes no priming window, so a
+  // native count runs the process it always ran; the same transition stays
+  // in its work-1.
+  lumped.clear();
+  const native=await netCount(transition,AOT);
+  assert.deepEqual(native.brackets[`count-${calibrated(native).reps}-${calibrated(native).reps}`]!.primes,[]);
+  near(native.drift,100/130,1e-6);
+});
+
+test('a JIT cell on a cold plateau past both work windows is confirmed at a longer warmup, and read after it',async()=>{
+  // number-format-significant's nts JVM in the cost run of #1703: 3.85M
+  // instructions an operation in both work windows at a warmup of 304, and
+  // 286k after 3,909. Here a column costs 3.85M an operation until its
+  // 3,900th and 296k after it, quiet throughout: its first count, warmed to
+  // the floor at 286 operations, agrees with itself at the cold value. Its
+  // confirmation at 16 times that warmup reads the settled value, a drop
+  // past a tenth; judged as a count of its own it is sized again from its
+  // warm operation and confirmed in turn.
+  const arms:string[]=[];
+  const sample=jit({settle:3900,tiering:[0],settled:[0],warm:3_850_000,hot:296_000});
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','count-26-286','count-26-4576','count-372-4576','count-372-73216']);
+  assert.deepEqual(calibrated(result).counts,[{reps:26,warmup:286,net:100_100_000,net_2:100_100_000,spread:0,reference:1},
+    {reps:26,warmup:4576,net:7_696_000,net_2:7_696_000,spread:0,confirming:true},
+    {reps:372,warmup:4576,net:110_112_000,net_2:110_112_000,spread:0,reference:1},
+    {reps:372,warmup:73_216,net:110_112_000,net_2:110_112_000,spread:0,confirming:true}]);
+  assert.equal(perOperation(result),296_000);
+  assert.ok(result.counted.warmup>3900,'read after the plateau');
+});
+
+test('control: a JIT cell settled from the start costs one confirming process',async()=>{
+  // The same column with no plateau: its first count is confirmed at once.
+  const arms:string[]=[];
+  const sample=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000});
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','probe-16','count-338-3717','count-338-59472']);
+  assert.equal(perOperation(result),296_000);
+  assert.deepEqual([calibrated(result).reps,calibrated(result).warmup],[338,3717]);
+});
+
+test('a confirmation that rises, or moves within a tenth, accepts the count it confirms',async()=>{
+  // A rise is a stateful row's legitimate work (event-state), and a tenth is
+  // the tolerance: either keeps the lower warmup's count.
+  for(const [later,accepted] of [[400_000,true],[270_000,true],[260_000,false]] as const){
+    const arms:string[]=[];
+    const sample=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000,work:(_arm,n,done)=>done>=50_000?n*(later-296_000):0});
+    const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+    assert.equal(arms[3],'count-338-59472',String(later));
+    if(accepted)assert.deepEqual([arms.length,perOperation(result)],[4,296_000],String(later));
+    else assert.equal(perOperation(result),later,'a drop past a tenth is read after the longer warmup');
+  }
+});
+
+test('a confirmation planned under the cap never fails for cost, and one past it fails by name with both counts',async()=>{
+  // One operation of 24G instructions confirms at a warmup of 16, 3.84e11
+  // planned, under SETTLE_CAP_INSTRUCTIONS; one of 26G would plan 4.16e11.
+  const flat=(cost:number)=>jit({settle:0,tiering:[0],settled:[0],warm:cost,hot:cost});
+  const arms:string[]=[],under=flat(24e9);
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return under(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','count-1-1','count-1-16']);assert.equal(perOperation(result),24e9);
+  await assert.rejects(netCount(flat(26e9),JIT,undefined,'giant-node'),(error:unknown)=>error instanceof CountFailure&&
+    /^count driver: giant-node never settled: 26000000000\.0 instructions an operation at warmup 1 cannot be confirmed at warmup 16 within 400000000000 instructions: its count at 1 repetitions \(warmup 1\): .*$/.test(error.message));
+  // A column at 30M an operation until its 100th, 20M until its 2,000th and
+  // 15M after: its floor count at 37 is confirmed at 592 and drops, and
+  // that one, sized again, at 9,472 and drops again. Its count there would
+  // be confirmed at 151,552 operations, 2.3e12 instructions: past the cap,
+  // it fails, naming the count and the one it dropped from.
+  const stepped=jit({settle:100,tiering:[0],settled:[0],warm:30_000_000,hot:15_000_000,
+    work:(_arm,n,done)=>Math.max(0,Math.min(done+n,2000)-Math.max(done,100))*5_000_000});
+  await assert.rejects(netCount(stepped,JIT,undefined,'stepped-node'),(error:unknown)=>error instanceof CountFailure&&
+    /^count driver: stepped-node never settled: 15000000\.0 instructions an operation at warmup 9472, dropped from 20000000\.0 at warmup 592, cannot be confirmed at warmup 151552 within 400000000000 instructions: its count at 8 repetitions \(warmup 9472\): .*; the count it dropped from at 6 repetitions \(warmup 592\): .*$/.test(error.message),
+    'named with both counts');
+});
+
+test('a JIT cell whose cold probe sizes a tiny count is warmed past the floor before it is read',async()=>{
+  // objects-node in the cost run before the floor: its probe read a cold
+  // first operation, sized a count of 10 repetitions, and warmed it by 10
+  // operations, 1.2M instructions. Here the column tiers until its 5000th
+  // operation (125k each, 6.25e8 instructions), then runs at 116k: its
+  // windows agree either side of that, so only the warmup decides which it
+  // reads. The floor warms the count from its own warm operation past the
+  // tier-up.
+  const arms:string[]=[];
+  const sample=jit({settle:5000,tiering:[0],settled:[0],warm:125_000,hot:116_000,cold:12_000_000});
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','count-9-92','count-881-8800','count-881-140800']);
+  const {warmup}=calibrated(result);
+  assert.ok(warmup*perOperation(result)>=WARMUP_FLOOR_INSTRUCTIONS,'warmed past the floor');
+  assert.ok(warmup>5000,'past the tier-up');
+  assert.equal(perOperation(result),116_000);
+});
+
+test('a JIT cell that deoptimizes after its kth operation is read after the deoptimization',async()=>{
+  // logical-assignment-node's shape: 1.38M an operation, then 3.0M from its
+  // 500th on. The probe sizes 73 repetitions; warmed by 73 operations, all
+  // three work windows would end before the 500th and agree at 1.38M. The
+  // floor puts the warmup at 798 operations, past the deoptimization.
+  const k=500,before=1_380_000,after=3_000_000;
+  const arms:string[]=[];
+  const sample=jit({settle:0,tiering:[0],settled:[0],warm:before,hot:before,work:(_arm,n,done)=>Math.max(0,done+n-Math.max(done,k))*(after-before)});
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','count-73-798','count-73-12768']);
+  const {warmup}=calibrated(result);
+  assert.ok(warmup*before>=WARMUP_FLOOR_INSTRUCTIONS,'warmed past the floor at its cold operation');
+  assert.ok(warmup>=k,'past the deoptimization');
+  assert.equal(perOperation(result),after);
+});
+
+/**
+ * A stateful row: each operation of its second work window costs 30% more
+ * than one of its first, in every column, as a growing table's would.
+ * `settle` gives a JIT column's tier-up (warm 150k, then hot 100k).
+ */
+const stateful=(settle:number)=>jit({settle,tiering:[0],settled:[0],warm:150_000,hot:100_000,
+  work:(arm,n)=>arm.endsWith('/work-2')?Math.round(0.3*n*100_000):0});
+
+test('a stateful row\'s JIT cell settles against its AOT drift, and is grown only while it still tiers',async()=>{
+  // The AOT column's two windows are the row's own drift: 1.3.
+  const native=await netCount(stateful(0),AOT);
+  assert.equal(native.drift,1.3);
+  const reference=heldTo(native.drift);
+  // A settled JIT cell drifts as the AOT column does: accepted in its first count process.
+  const arms:string[]=[],sample=stateful(0);
+  const settled=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},reference);
+  assert.deepEqual(arms,['probe-1','probe-16','count-1000-11000','count-1000-176000']);
+  assert.equal(perOperation(settled),100_000);
+  // Control: the same row with its tier-up still running through the second
+  // work window, past its warmup floor (its probes, all warm, size a count
+  // of 667 after 7,334, whose work-2 runs 531 operations warm), drifts 1.13,
+  // so it is taken again 16 times larger and longer, past the horizon, and
+  // settles.
+  const tiering=await netCount(stateful(9200),reference);
+  assert.deepEqual(calibrated(tiering).counts.map(count=>[count.reps,count.warmup]),[[667,7334],[10672,117_344]]);
+  near(calibrated(tiering).counts[0]!.net_2/calibrated(tiering).counts[0]!.net,1.1320,1e-3);
+  assert.equal(perOperation(tiering),100_000);assert.equal(tiering.drift,1.3);
+  // With no AOT column to say the row drifts, plain agreement never settles
+  // it: once its warmup can no longer grow and still be confirmed within the
+  // cap, the count fails by name, with both per-operation counts and the
+  // ratio it was held to.
+  await assert.rejects(netCount(stateful(0),JIT,undefined,'map-growing-node'),(error:unknown)=>error instanceof CountFailure&&
+    /^count driver: map-growing-node never settled: its count at 256000 repetitions \(warmup 250000\): work-1 100000\.0 and work-2 130000\.0 instructions an operation, a ratio of 1\.3000 against 1 \(the row counted no AOT column\), outside 1\/10 of it, and its warmup cannot grow and still be confirmed within 400000000000 instructions$/.test(error.message));
+  await assert.rejects(netCount(stateful(0),heldTo(1.6),undefined,'map-growing-node'),
+    /never settled: .* a ratio of 1\.3000 against the row's AOT ratio 1\.6000 over the same operations, outside 1\/10 of it/);
+});
+
+test('a stateful row\'s JIT cell is held to its AOT executable over the same operations, not over the AOT count\'s own',async()=>{
+  // Each operation past the 2500th costs twice what one before it does, in
+  // every column, as a table that doubled would, so how far work-2 drifts
+  // from work-1 depends on which operations the windows cover: 1.5 at the
+  // AOT count's own 1000 after 1000, whose work-2 crosses the step, and 1 at
+  // a JIT count's warmup floor of 11,000, past it.
+  const a=100_000,step=2500;
+  const cost=(first:number,last:number)=>a*(last-first+1)+a*Math.max(0,last-Math.max(first-1,step));
+  const doubling=jit({settle:0,tiering:[0],settled:[0],warm:a,hot:a,work:(_arm,n,done)=>n?cost(done+1,done+n)-n*a:0});
+  const native=await netCount(doubling,AOT);
+  assert.deepEqual([calibrated(native).reps,calibrated(native).warmup],[1000,1000]);assert.equal(native.drift,1.5);
+  // The reference is asked for the JIT count's own warmup and repetitions,
+  // and counts them primed as the JIT count is: work-1 covers operations
+  // warmup+reps+1 to warmup+2*reps.
+  const asked:[number,number][]=[];
+  const ratioAt=(warmup:number,reps:number)=>cost(warmup+2*reps+1,warmup+3*reps)/cost(warmup+reps+1,warmup+2*reps);
+  const same:Judging={kind:'jit',reference:async(warmup,reps)=>{asked.push([warmup,reps]);return ratioAt(warmup,reps);}};
+  const settled=await netCount(doubling,same);
+  assert.deepEqual(calibrated(settled).counts.map(count=>[count.reps,count.warmup,count.reference]),[[1000,11000,1],[1000,176000,undefined]]);
+  assert.deepEqual(asked,[[11000,1000]]);assert.equal(settled.drift,1);assert.equal(perOperation(settled),2*a);
+  // Control: held to the AOT count's own ratio, the same settled column is
+  // misjudged by half and grown until its warmup can no longer be confirmed
+  // within the cap.
+  await assert.rejects(netCount(doubling,heldTo(native.drift),undefined,'doubling-node'),(error:unknown)=>error instanceof CountFailure&&
+    /^count driver: doubling-node never settled: its count at 16000 repetitions \(warmup 125000\): .*a ratio of 1\.0000 against the row's AOT ratio 1\.5000 over the same operations/.test(error.message));
+});
+
+test('a second work window inside the noise is no agreement: the count grows its repetitions',async()=>{
+  // The first work window resolves; the second, whose operations cost a
+  // twentieth, does not clear ten times the empty windows' 1M spread. Two
+  // windows inside the noise would agree by chance, so neither column is
+  // judged until both resolve: here the JIT column's row drifts as much.
+  for(const settling of [AOT,heldTo(0.05)]){
+    const result=await netCount(inProcess((n,warmup,arm)=>({instructions:40_000+(arm.startsWith('count-')&&arm.endsWith('/empty-2')?1_000_000:0)+
+      n*(arm.endsWith('/work-2')?5_000:100_000),value:value(n,warmup)})),settling);
+    const {counts}=calibrated(result);
+    assert.equal(counts[0]!.net_2<PROBE_RESOLUTION*counts[0]!.spread&&counts[0]!.net>=PROBE_RESOLUTION*counts[0]!.spread,true,settling.kind);
+    assert.equal(calibrated(result).reps,16*counts[0]!.reps,settling.kind);
+    assert.equal(calibrated(result).warmup,calibrated(result).reps,settling.kind);
+  }
+});
+
+test('a settling word names an AOT column, a JIT column, or a JIT column and its row\'s AOT reference',()=>{
+  assert.deepEqual(parseSettling('aot'),{kind:'aot'});
+  assert.deepEqual(parseSettling('jit'),{kind:'jit',reference:null});
+  assert.deepEqual(parseSettling('jit=/out/count/fib-reference/reference.json'),{kind:'jit',reference:'/out/count/fib-reference/reference.json'});
+  for(const word of [undefined,'','JIT','jit=','jit=1.3','jit=reference.json','--'])
+    assert.throws(()=>parseSettling(word),/settling must be aot, jit or jit=<an absolute reference path>/);
+});
+
+test('control: a quiet count is one probe process a size, one count, and one more sized from its warm operations past the horizon',async()=>{
+  // An nts JVM-like column: 50k per cold operation, 33k once warm, quiet
+  // threads. The probes size its first count from the cold 50k; that count
+  // reads 33k, so it is taken once more, sized to the target and the warmup
+  // floor from 33k, past the timed path's horizon, and accepted.
+  const arms:string[]=[],sample=jit({settle:1000,tiering:[0,50_000,25_000],settled:[0,50_000,25_000],warm:50_000,hot:33_000});
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(arms,['probe-1','probe-16','count-2065-22710','count-3334-33334']);
+  assert.deepEqual(Object.keys(result.brackets),arms);
+  assert.equal(calibrated(result).counts.length,2);
+  near(perOperation(result),33_000,0.001);
+});
+
+// strings-node's brackets from a final strings run of #1703 (CPU 6-15), each
+// taken by the two-process driver in a process of its own, standing here for
+// the windows of one process: the probe's cold empty bracket for each probe's
+// empty window, and the three warmup-63 empty brackets for that count's
+// empty windows, in any order. That driver took one work bracket a count,
+// which stands for each work window, the priming one included. They are
+// keyed by repetitions alone: a count's windows stand for that size after
+// any warmup.
+const stringsNode:Record<string,number>={'probe-1/empty-1':1_256_190,'probe-1/work-1':352_425,
+  'probe-16/empty-1':1_256_190,'probe-16/work-1':26_759_401,
+  'count-63/empty-1':12_705_391,'count-63/empty-2':14_939_095,'count-63/empty-3':63_601,'count-63/work-0':21_742_205,'count-63/work-1':21_742_205,
+  'count-63/work-2':21_742_205,'count-1008/empty-1':106_232,'count-1008/empty-2':91_918,'count-1008/empty-3':99_837,
+  'count-1008/work-0':123_897_322,'count-1008/work-1':123_897_322,'count-1008/work-2':123_897_322};
+const replayed=(windows:Record<string,number>)=>inProcess((n,warmup,arm)=>{
+  const instructions=windows[arm.replace(/^(count-\d+)-\d+\//,'$1/')];assert.ok(instructions!==undefined,'unrecorded window '+arm);
+  return {instructions,value:value(n,warmup)};
+});
+
+test('a count\'s verdict and value do not depend on the order its empty windows ran in',async()=>{
+  // The review of 8b7769c57d: judged against the cold probe's empty bracket,
+  // the first and third of these swapped accepted the 63-repetition work
+  // bracket at 344,105 instructions per operation. Against their own spread,
+  // every order grows it to 1,008 and reads 122,815, which it reads again
+  // after the warmup floor that warm operation sets.
+  const empties=['count-63/empty-1','count-63/empty-2','count-63/empty-3'].map(arm=>stringsNode[arm]!);
+  for(const order of [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]){
+    const result=await netCount(replayed({...stringsNode,...Object.fromEntries(order.map((from,i)=>[`count-63/empty-${i+1}`,empties[from]!]))}),JIT);
+    assert.deepEqual(calibrated(result).counts,[{reps:63,warmup:691,net:9_036_814,net_2:9_036_814,spread:14_875_494},
+      {reps:1008,warmup:1008,net:123_797_485,net_2:123_797_485,spread:14_314},
+      {reps:1008,warmup:8957,net:123_797_485,net_2:123_797_485,spread:14_314,reference:1},
+      {reps:1008,warmup:143_312,net:123_797_485,net_2:123_797_485,spread:14_314,confirming:true}],`order ${order}`);
+    assert.equal(result.instructions,123_797_485);
+    near(perOperation(result),122_815,1e-4);
+  }
+});
+
+test('a count whose first empty window matches the probe\'s cold one still grows while its empty windows spread',async()=>{
+  // The rule the review refused accepted this count at its calibrated size:
+  // its first warmed empty sits on the cold probe's, so their gap is
+  // nothing. Its second carries a 30M collection, which its net does not
+  // clear ten times over, so it is taken again at 16 times the size.
+  let collected=false;
+  const result=await netCount(inProcess((n,warmup,arm)=>{
+    const collection=!collected&&arm.startsWith('count-')&&arm.endsWith('/empty-2');if(collection)collected=true;
+    return {instructions:100_000+n*33_000+(collection?30_000_000:0),value:value(n,warmup)};
+  }),JIT);
+  const {counts,reps}=calibrated(result);
+  assert.equal(counts.length,2);assert.equal(counts[0]!.spread,30_000_000);assert.ok(counts[0]!.net<PROBE_RESOLUTION*counts[0]!.spread);
+  assert.equal(reps,16*counts[0]!.reps);
+  assert.equal(perOperation(result),33_000);
+});
+
+test('an outlier in one empty window never moves the count, and a larger one grows it',async()=>{
+  // One collection lands in the count's first empty window, as nts JVM's 3.4M did at warmup 4096.
+  for(const outlier of [3_400_000,40_000_000]){
+    let warmed=0;
+    const result=await netCount(inProcess((n,warmup)=>({instructions:40_000+n*33_000+(n===0&&warmup>0&&warmed++===0?outlier:0),
+      value:value(n,warmup)})),JIT);
+    assert.equal(calibrated(result).counts.length,outlier<COUNT_TARGET_INSTRUCTIONS/PROBE_RESOLUTION?1:2);
+    assert.equal(perOperation(result),33_000,'the median empty window is a quiet one');
+  }
+});
+
+test('a count takes its work windows as measured, and the cold empty window only sizes the probe',async()=>{
+  // Every probe's cold empty window carries a 40M collection: the probe grows
+  // past it, and the count is judged by its own warmed empty windows alone.
+  // Its work windows carry extra instructions, which resolve like any work:
+  // the count moves by their share.
+  for(const share of [0.3,0.05]){
+    const arms:string[]=[];
+    const sample=jit({settle:0,tiering:[0],settled:[0],warm:33_000,hot:33_000,
+      work:(arm,n)=>arm.startsWith('probe-')&&arm.endsWith('/empty-1')?40_000_000:arm.startsWith('count-')&&arm.includes('/work-')?Math.round(share*n*33_000):0});
+    const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+    const reps=calibrated(result).reps;
+    assert.deepEqual(arms.filter(arm=>!arm.startsWith('probe-')),[`count-${reps}-${calibrated(result).warmup}`],`outlier of ${share}`);
+    assert.equal(calibrated(result).counts.length,1);
+    near(perOperation(result),33_000*(1+share),0.001);
+  }
+});
+
+test('work folded to nothing after warmup is an instrument failure that names its column and numbers',async()=>{
+  const folded=jit({settle:1,tiering:[0],settled:[0,40_000,20_000],warm:0,hot:0,cold:5_000_000});
+  await assert.rejects(netCount(folded,JIT,undefined,'strings-nts--jvm-'),(error:unknown)=>error instanceof CountFailure&&
+    /^count driver: strings-nts--jvm- never resolved: its count at 50000000 repetitions \(warmup 50000000\): work windows \d+, \d+ instructions, empty windows \d+, \d+, \d+ \(median \d+, spread 40000\), nets -?\d+, -?\d+, under the 400000 its resolution needs$/.test(error.message));
+});
+
+test('a probe that never clears its empty window is an instrument failure that names its numbers',async()=>{
+  await assert.rejects(netCount(inProcess((n,warmup)=>({instructions:100_000+(n%2)*50,value:{n,warmup,checksum:'same',nsPerOp:1}})),AOT),
     (error:unknown)=>error instanceof CountFailure&&
-      /count driver: a probe of 50000000 operations netted 0 instructions, under 10 times its empty bracket's 100000/.test(error.message));
-  // Control: a program whose answer changes between brackets is the program's failure, not the counter's.
-  await assert.rejects(netCount(async(n,warmup,arm)=>({instructions:2000+n*6_000_000,
-    value:{n,warmup,checksum:arm==='work'?'changed':'same',nsPerOp:1}})),
+      /^count driver: the counted program's probe of 50000000 operations netted 0 instructions, under 10 times its empty window's 100000$/.test(error.message));
+  // Control: a program whose answer changes between processes is the program's failure, not the counter's.
+  await assert.rejects(netCount(inProcess((n,warmup,arm)=>({instructions:2000+n*6_000_000,
+    value:{n,warmup,checksum:arm.startsWith('count-')?'changed':'same',nsPerOp:1}})),AOT),
     (error:unknown)=>!(error instanceof CountFailure)&&/count driver: checksums disagree/.test(String(error)));
 });
 
 test('a changed checksum or work request and nonpositive net counts refuse',async()=>{
-  for(const mode of ['checksum','work','net'])await assert.rejects(netCount(async(n,warmup,arm)=>({
+  for(const mode of ['checksum','work','net'])await assert.rejects(netCount(inProcess((n,warmup,arm)=>({
     instructions:mode==='net'?2000:2000+n*6_000_000,
-    value:{n:mode==='work'?n+1:n,warmup,checksum:mode==='checksum'&&arm==='work'?'changed':'same',nsPerOp:1},
-  })),/count driver:/);
+    value:{n:mode==='work'?n+1:n,warmup,checksum:mode==='checksum'&&arm.startsWith('count-')?'changed':'same',nsPerOp:1},
+  })),AOT),/count driver:/);
+  // A driver that counted other windows than it was asked is no count.
+  await assert.rejects(netCount(async(n,warmup)=>({value:{n,warmup,checksum:'same',nsPerOp:1},works:[2000+n*6_000_000],empties:[2000]}),AOT),
+    /count driver: driver counted other windows than it was asked/);
+});
+
+/**
+ * Runs bench.mjs's count mode against a stand-in for perf's control FIFO:
+ * every command it writes is recorded and acknowledged as perf does, with
+ * "ack\n" and a NUL. Returns the commands and the JSON line it printed.
+ */
+async function harnessWindows(t:Parameters<typeof testScratch>[0],windows:string|undefined){
+  const folder=testScratch(t,'bench-harness-windows'),control=join(folder,'control'),ack=join(folder,'ack');
+  assert.equal(spawnSync('mkfifo',[control,ack]).status,0);
+  const entry=join(folder,'entry.mjs');
+  writeFileSync(entry,`import { measure } from ${JSON.stringify(fileURLToPath(new URL('../../benchmarks/common/bench.mjs',import.meta.url)))};\n`+
+    'let calls = 0;\nmeasure(() => ++calls);\n');
+  // The stand-in holds both FIFOs open, as perf does, acknowledges each
+  // command, and ends at `quit`, which the test sends once the program has.
+  const perf=spawn(process.execPath,['-e',`
+    const {openSync,readSync,writeSync}=require('node:fs');
+    const control=openSync(${JSON.stringify(control)},'r+'),ack=openSync(${JSON.stringify(ack)},'r+'),byte=Buffer.alloc(1),commands=[];
+    for(let line='';readSync(control,byte,0,1,null)===1;){
+      const next=byte.toString();if(next!=='\\n'){line+=next;continue;}
+      if(line==='quit')break;commands.push(line);line='';writeSync(ack,'ack\\n\\0');
+    }
+    process.stdout.write(JSON.stringify(commands));`],{env:testEnvironment(),stdio:['ignore','pipe','inherit']});
+  let commands='';perf.stdout.on('data',(d:Buffer)=>commands+=d);
+  const perfEnded=new Promise(resolve=>perf.on('close',resolve));
+  const env={...testEnvironment(),NTS_BENCH_COUNT_MODE:'count',NTS_BENCH_COUNT_N:'5',NTS_BENCH_COUNT_WARMUP:'7',
+    NTS_BENCH_COUNT_CONTROL:control,NTS_BENCH_COUNT_ACK:ack,...windows===undefined?{}:{NTS_BENCH_COUNT_WINDOWS:windows}};
+  const ran=spawnSync(process.execPath,[entry],{env,encoding:'utf8',timeout:60_000});
+  writeFileSync(control,'quit\n');await perfEnded;
+  return {status:ran.status,stderr:ran.stderr,commands:JSON.parse(commands) as string[],
+    value:ran.status===0?JSON.parse(ran.stdout.trim().split('\n').at(-1)!):undefined};
+}
+
+test('the JS harness counts each named window after one warmup, reports work-1 past a priming window, and one unnamed window when none is named',async t=>{
+  // Named: three empty windows of no operation, then two work windows of n.
+  const named=await harnessWindows(t,windowNames(3,2).join(','));
+  assert.equal(named.status,0,named.stderr);
+  assert.deepEqual(named.commands,['enable empty-1','disable empty-1','enable empty-2','disable empty-2','enable empty-3','disable empty-3',
+    'enable work-1','disable work-1','enable work-2','disable work-2']);
+  // After the checksum's call and 7 warmup calls, the first work window
+  // counted calls 9 to 13, and its sink is the one reported; the second ran 14 to 18.
+  assert.deepEqual([named.value.n,named.value.warmup,named.value.sink],[5,7,9+10+11+12+13]);
+  // Primed: work-0 runs between the empty windows and work-1, calls 9 to 13,
+  // and is discarded; work-1, calls 14 to 18, is the one reported.
+  const primed=await harnessWindows(t,windowNames(3,2,PRIME_WINDOWS).join(','));
+  assert.equal(primed.status,0,primed.stderr);
+  assert.deepEqual(primed.commands,['enable empty-1','disable empty-1','enable empty-2','disable empty-2','enable empty-3','disable empty-3',
+    'enable work-0','disable work-0','enable work-1','disable work-1','enable work-2','disable work-2']);
+  assert.deepEqual([primed.value.n,primed.value.warmup,primed.value.sink],[5,7,14+15+16+17+18]);
+  // Unnamed, the single window the layout adapter enables with every event it counts.
+  const single=await harnessWindows(t,undefined);
+  assert.equal(single.status,0,single.stderr);
+  assert.deepEqual(single.commands,['enable','disable']);
+  assert.deepEqual([single.value.n,single.value.warmup,single.value.sink],[5,7,9+10+11+12+13]);
+  // Windows that name no work, or names perf would not take, are refused before any window.
+  for(const bad of ['empty-1,empty-2','empty 1,work-1']){
+    const refused=await harnessWindows(t,bad);
+    assert.notEqual(refused.status,0);assert.deepEqual(refused.commands,[]);
+    assert.match(refused.stderr,/NTS_BENCH_COUNT_WINDOWS/);
+  }
 });
 
 test('the driver exits with its own status when its instrument fails, so the row is held, not lost',t=>{
   const folder=testScratch(t,'count-driver-exit');
-  const ran=spawnSync(process.execPath,[fileURLToPath(new URL('./count-driver.ts',import.meta.url)),'4',folder,'--','true'],{encoding:'utf8',env:testEnvironment()});
+  const driver=fileURLToPath(new URL('./count-driver.ts',import.meta.url));
+  const ran=spawnSync(process.execPath,[driver,'4',folder,'aot','--','true'],{encoding:'utf8',env:testEnvironment()});
   assert.equal(ran.status,COUNT_INSTRUMENT_EXIT,ran.stderr);
   assert.match(ran.stderr,/count instrument failed: .*CPU must be outside 4-5/);
+  // A column that does not say how it settles is the instrument's failure too, before anything runs.
+  const unsaid=spawnSync(process.execPath,[driver,'6',folder,'sideways','--','true'],{encoding:'utf8',env:testEnvironment()});
+  assert.equal(unsaid.status,COUNT_INSTRUMENT_EXIT,unsaid.stderr);
+  assert.match(unsaid.stderr,/count instrument failed: .*settling must be aot, jit or jit=<an absolute reference path>, not sideways/);
 });
 
 test('a counted run that fails is the program\'s only when perf ran it to its end and passed its status through',()=>{
-  // perf's own CSV after a program it ran ended, as perf 6.x writes it on a hybrid CPU.
-  const ran='\n<not counted>,,cpu_atom/instructions/u,0,0.00,,\n2293106,,cpu_core/instructions/u,1293660,100.00,,\n';
+  // perf's own CSV after a program it ran ended, as perf 7.3 writes its named windows on a hybrid CPU.
+  const ran='\n<not counted>,,empty-1,0,0.00,,\n2062,,empty-1,10078,100.00,,\n<not counted>,,work-1,0,0.00,,\n2293106,,work-1,1293660,100.00,,\n';
   const header='# started on Sun Nov 29 15:00:00 2026\n\n';
   const status=(code:number|null,signal:NodeJS.Signals|null=null)=>({status:code,signal});
   // Controls: the program's own exit and its own crash are its outcome.
@@ -118,8 +650,10 @@ test('a counted run that fails is the program\'s only when perf ran it to its en
   assert.equal(countedRunFailure(status(255),null),'instrument');
   assert.equal(countedRunFailure(status(255),header),'instrument');
   assert.equal(countedRunFailure(status(129),''),'instrument');
-  // timeout's bound on a loaded machine, or its failure to run perf.
+  // timeout's bound, or its failure to run perf.
   assert.equal(countedRunFailure(status(124),ran),'instrument');
+  // The CPU limit's SIGXCPU, which perf passes through as 152 with its counter line.
+  assert.equal(countedRunFailure(status(128+24),ran),'instrument');
   assert.equal(countedRunFailure(status(127),null),'instrument');
   // The OOM killer's SIGKILL of the counted program, which perf reports as 137 with its counter line.
   assert.equal(countedRunFailure(status(128+9),ran),'instrument');
@@ -145,10 +679,54 @@ test('the counted program receives the fixed hash key through perf and taskset',
     if(caller===undefined)delete env.NTS_HASH_KEY;else env.NTS_HASH_KEY=caller;
     // The program reports the key it received and fails, which ends the count
     // as the program's own outcome once perf has run it to its end.
-    const ran=spawnSync(process.execPath,[driver,String(cpu),join(folder,name),'--',
+    const ran=spawnSync(process.execPath,[driver,String(cpu),join(folder,name),'aot','--',
       '/bin/sh','-c','printf %s "${NTS_HASH_KEY-absent}" > "$1"; exit 7','sh',report],{encoding:'utf8',env});
     assert.notEqual(ran.status,COUNT_INSTRUMENT_EXIT,'perf could not count the program here, so it never ran: '+ran.stderr);
     assert.match(ran.stderr,/counted run failed \(status 7\)/);
     assert.equal(readFileSync(report,'utf8'),COUNT_HASH_KEY,'the key the counted program received with caller key '+name);
   }
+});
+
+test('a candidate warmed past the timed path\'s horizon is accepted; one short of it is confirmed',async()=>{
+  // The horizon is the timed path's own warmup, read from the harness.
+  assert.equal(HORIZON_OPS,TIMED_WARMUP_CALLS);
+  const java=readFileSync(fileURLToPath(new URL('../../benchmarks/common/Bench.java',import.meta.url)),'utf8');
+  assert.match(java,new RegExp(`static final int TIMED_WARMUP_CALLS = ${TIMED_WARMUP_CALLS};`),'Bench.java warms as bench.mjs does');
+  assert.match(java,new RegExp(`static final long TIMED_WARMUP_NS = ${String(TIMED_WARMUP_NS).replace(/\B(?=(\d{3})+$)/g,'_')}L;`));
+  // At 50k an operation the floor warms 22,000 operations, past the horizon:
+  // one count. At 60k it warms 18,334, short of it: one count and its
+  // confirmation at 16 times that warmup.
+  for(const [cost,expected] of [[50_000,['count-2000-22000']],[60_000,['count-1667-18334','count-1667-293344']]] as const){
+    const arms:string[]=[],sample=jit({settle:0,tiering:[0],settled:[0],warm:cost,hot:cost});
+    await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
+    assert.deepEqual(arms.filter(arm=>arm.startsWith('count-')),expected,String(cost));
+  }
+});
+
+test('each count process is planned from its last estimate of an operation, and a probe plans none',async()=>{
+  const plans:[string,number|undefined][]=[],sample=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000});
+  await netCount(async(n,warmup,arm,empties,works,primes,planned)=>{plans.push([arm,planned]);return sample(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(plans.filter(([arm])=>arm.startsWith('probe-')).map(([,planned])=>planned),[undefined,undefined]);
+  // The confirmation: its checksum call, warmup, priming and work windows at the candidate's own 296k.
+  const warmup=3717*SETTLE_CONFIRMATION;
+  assert.deepEqual(plans.at(-1),[`count-338-${warmup}`,(1+warmup+3*338)*296_000]);
+  assert.equal(cpuBound(plans.at(-1)![1]),GUARD_BASE_SECONDS+Math.ceil((1+warmup+3*338)*296_000/500_000_000));
+  assert.equal(cpuBound(undefined),GUARD_BASE_SECONDS);
+});
+
+test('a counted process is bounded by CPU time, and one that parks is ended by the driver',async t=>{
+  const cwd=testScratch(t,'count-driver-guard'),env=testEnvironment();
+  // Its CPU limit ends a busy process with SIGXCPU, whatever the wall time:
+  // timeout raises the signal its command died of (perf, between them,
+  // passes it through as 152).
+  const busy=await capture(['prlimit','--cpu=1:6','--','/bin/sh','-c','while :; do :; done'],cwd,env);
+  assert.deepEqual([busy.signal,busy.parked],['SIGXCPU',false]);
+  assert.equal(countedRunFailure(busy,null),'instrument');
+  // A process whose CPU time stands still is ended once it has for the park bound.
+  const started=Date.now(),parked=await capture(['sleep','60'],cwd,env,1);
+  assert.equal(parked.parked,true);assert.ok(Date.now()-started<30_000,'ended long before it would have exited');
+  // Control: a process that keeps working is never taken for parked.
+  const working=await capture(['/bin/sh','-c','i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done'],cwd,env,1);
+  assert.deepEqual([working.status,working.parked],[0,false]);
+  assert.equal(PARK_SECONDS,120);
 });

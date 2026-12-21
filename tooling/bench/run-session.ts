@@ -23,13 +23,32 @@ import {
   type Json,
   type Comparator,
   type RunRecord,
+  type RowKind,
 } from "./run-record.ts";
+import { LAUNCH_KIND } from "./launch-cell.ts";
+import { PEAK_RSS_KIND } from "./peak-rss-cell.ts";
+import { EXECUTABLE_SIZE_KIND } from "./executable-size-cell.ts";
 import { fromNts, type Metadata } from "./run-producers.ts";
 import { pinnedComparators, sha256 } from "./comparator-pins.ts";
 import { comparatorRecipes } from "./comparator-workspace.ts";
 import { groupRows, readBenchmarkGroups } from "./groups.ts";
 import { readJournal } from "./run-journal.ts";
 import { requireCoveredDepInfo, requireSourceDigest } from "./source-identity.ts";
+/**
+ * The throughput rows' harness contract: every timed and counted path runs the
+ * workload through the harness's one window loop (README, Counting mode).
+ */
+export const THROUGHPUT_CONTRACT = "one-window-loop-v1";
+/**
+ * Launch, peak-RSS and executable-size rows measure through their own launch
+ * path, not the window loop, so the loop's contract change leaves their
+ * contract, and their own-best history, as it was.
+ */
+export const LAUNCHED_ROW_CONTRACTS = {
+  [LAUNCH_KIND]: "opaque-bit-input-v1",
+  [PEAK_RSS_KIND]: "opaque-bit-input-v1",
+  [EXECUTABLE_SIZE_KIND]: "opaque-bit-input-v1",
+} as const satisfies Record<RowKind, string>;
 const SOURCE=fileURLToPath(new URL("../..",import.meta.url));
 const CASES=relative(SOURCE,fileURLToPath(dataDirectory(new URL("../../benchmarks/cases/",import.meta.url))));
 const COMMON=relative(SOURCE,fileURLToPath(dataDirectory(new URL("../../benchmarks/common/",import.meta.url))));
@@ -111,7 +130,7 @@ export function begin(root: string, binary: string, sourceDigest: string): Metad
     columns: [...SESSION_COLUMNS],
     sourceCommit: commit,
     compiler: { commit: compilerCommit, sha256: sha256(binary) },
-    harness: { identity, contract: "opaque-bit-input-v1", files },
+    harness: { identity, contract: THROUGHPUT_CONTRACT, kindContracts: LAUNCHED_ROW_CONTRACTS, files },
     machine: {
       identity: createHash("sha256")
         .update(JSON.stringify({ host: hostname(), cpus: cpus().map((c) => c.model), cpu: 4 }))

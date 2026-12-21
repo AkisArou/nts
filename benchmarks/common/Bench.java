@@ -9,6 +9,14 @@
 public final class Bench {
     private static volatile double consumed;
 
+    /**
+     * The timed path's warmup: this many calls, or TIMED_WARMUP_NS, whichever
+     * ends first; bench.mjs's TIMED_WARMUP_CALLS and TIMED_WARMUP_NS, which
+     * the count driver's confirmation horizon reads, are the same bounds.
+     */
+    static final int TIMED_WARMUP_CALLS = 20000;
+    static final long TIMED_WARMUP_NS = 300_000_000L;
+
     private Bench() {}
 
     /**
@@ -36,11 +44,11 @@ public final class Bench {
             return;
         }
         // Counting mode (tooling/bench/README.md is the spec), spelled exactly
-        // as bench.mjs and main.cpp spell it. The timed path below is the
-        // original code shape on purpose; counting branches before it.
+        // as bench.mjs and main.cpp spell it. Every path, timed or counted,
+        // runs the workload through runWindow.
         String countMode = System.getenv("NTS_BENCH_COUNT_MODE");
         if (countMode != null) {
-            double counted = work.run();
+            double counted = runWindow(work, 1);
             if (countMode.equals("calibrate")) {
                 calibrate(work, counted);
             } else if (countMode.equals("count")) {
@@ -52,7 +60,7 @@ public final class Bench {
         }
         // One call before anything: it takes the checksum, loads the classes and
         // runs every `<clinit>`, so none of that lands inside a timed region.
-        double checksum = work.run();
+        double checksum = runWindow(work, 1);
 
         // Let the JIT reach steady state. Timing a cold interpreter would
         // flatter us enormously and mean nothing.
@@ -76,20 +84,20 @@ public final class Bench {
         // those rows carry. Default unchanged, so this measures nothing until
         // somebody asks it to.
         long started = System.nanoTime();
-        long budget = 300_000_000L;
+        long budget = TIMED_WARMUP_NS;
         String raise = System.getenv("NTS_BENCH_WARMUP_MS");
         if (raise != null) {
             budget = Long.parseLong(raise) * 1_000_000L;
         }
         long until = started + budget;
-        int cap = raise == null ? 20000 : Integer.MAX_VALUE;
+        int cap = raise == null ? TIMED_WARMUP_CALLS : Integer.MAX_VALUE;
         for (int i = 0; i < cap && System.nanoTime() < until; i++) {
-            work.run();
+            runWindow(work, 1);
         }
         boolean settled = settle(work, started);
 
         long probe = System.nanoTime();
-        work.run();
+        runWindow(work, 1);
         double one = System.nanoTime() - probe;
         long reps = (long) Math.floor(1e8 / Math.max(one, 1));
         reps = Math.min(Math.max(reps, 1), 50_000_000L);
@@ -98,9 +106,7 @@ public final class Bench {
         double sink = 0;
         for (int trial = 0; trial < 5; trial++) {
             long began = System.nanoTime();
-            for (long i = 0; i < reps; i++) {
-                sink += work.run();
-            }
+            sink += runWindow(work, reps);
             double per = (double) (System.nanoTime() - began) / (double) reps;
             if (per < best) {
                 best = per;
@@ -122,10 +128,12 @@ public final class Bench {
         System.out.printf("%.4f %016x%s%n", best, bits, settled ? "" : " warm-capped");
     }
 
-    // The one loop counting mode warms up and counts, spelled once so warmup
-    // tiers up the very loop the counter then brackets.
-    private static double runLoop(Work work, long reps) {
-        double sink = 0;
+    // The one loop every path runs, timed or counted, spelled once so warmup
+    // tiers up the very loop that is then timed or counted (main.cpp's
+    // run_window). The sum starts at -0.0, the exact identity of +, so one
+    // operation returns run()'s own bits.
+    private static double runWindow(Work work, long reps) {
+        double sink = -0.0;
         for (long i = 0; i < reps; i++) {
             sink += work.run();
         }
@@ -137,12 +145,12 @@ public final class Bench {
     }
 
     private static void calibrate(Work work, double checksum) {
-        // The timed path's warmup bounds: 20,000 calls or 300 ms, then settle.
+        // The timed path's warmup bounds, then settle.
         long started = System.nanoTime();
-        long until = started + 300_000_000L;
+        long until = started + TIMED_WARMUP_NS;
         long warmed = 0;
-        while (warmed < 20000 && System.nanoTime() < until) {
-            work.run();
+        while (warmed < TIMED_WARMUP_CALLS && System.nanoTime() < until) {
+            runWindow(work, 1);
             warmed++;
         }
         settle(work, started);
@@ -151,7 +159,7 @@ public final class Bench {
         double sink = 0;
         for (;;) {
             long began = System.nanoTime();
-            sink += runLoop(work, reps);
+            sink += runWindow(work, reps);
             elapsed = System.nanoTime() - began;
             if (elapsed >= 20_000_000L || reps >= 50_000_000L) {
                 break;
@@ -189,6 +197,28 @@ public final class Bench {
         }
     }
 
+    /** One counted window's loop result and its elapsed time. */
+    private static final class Window {
+        double sink;
+        long elapsed;
+    }
+
+    /**
+     * One counted window: perf enables the named event (every event when the
+     * name is empty), the loop runs {@code reps} operations, and perf
+     * disables it.
+     */
+    private static Window countWindow(Work work, java.io.OutputStream control, java.io.InputStream acknowledgement,
+        String name, long reps) throws java.io.IOException {
+        Window window = new Window();
+        perfCommand(control, acknowledgement, name.isEmpty() ? "enable" : "enable " + name);
+        long began = System.nanoTime();
+        window.sink = runWindow(work, reps);
+        window.elapsed = System.nanoTime() - began;
+        perfCommand(control, acknowledgement, name.isEmpty() ? "disable" : "disable " + name);
+        return window;
+    }
+
     private static void count(Work work, double checksum) {
         long n;
         long warmed;
@@ -201,21 +231,42 @@ public final class Bench {
         if (n < 0 || warmed < 0) {
             throw new AssertionError("fixed counts are required: NTS_BENCH_COUNT_N and NTS_BENCH_COUNT_WARMUP");
         }
-        // Warm up the loop being counted, outside the bracket, then let the
-        // JIT go quiet as the timed path does before it measures.
-        runLoop(work, warmed);
-        settle(work, System.nanoTime());
-        double sink;
-        long elapsed;
+        // NTS_BENCH_COUNT_WINDOWS names the windows counted after the one
+        // warmup, in order: a window named `work...` runs the n operations,
+        // every other window runs none, on the same path; the one named
+        // `work-1`, or else the first work window, is the one reported (a
+        // primed count's work-0 is not). Unset, one unnamed window runs the n
+        // operations.
+        String named = System.getenv("NTS_BENCH_COUNT_WINDOWS");
+        if (named != null && !named.matches("[a-z0-9-]+(,[a-z0-9-]+)*")) {
+            throw new AssertionError("invalid NTS_BENCH_COUNT_WINDOWS: " + named);
+        }
+        String[] windows = named == null ? new String[] {""} : named.split(",");
+        if (named != null && java.util.Arrays.stream(windows).noneMatch(name -> name.startsWith("work"))) {
+            throw new AssertionError("NTS_BENCH_COUNT_WINDOWS names no work window");
+        }
+        // Warm up the loop being counted, outside every window, by exactly
+        // the operations asked: a stateful row's windows cover the operations
+        // after it, which the row's AOT reference repeats. The timed path's
+        // settle() runs as many more as the clock allows; a count is judged
+        // settled from its own windows instead.
+        runWindow(work, warmed);
+        double sink = 0;
+        long elapsed = 0;
+        boolean reported = false;
         try (
             java.io.OutputStream control = new java.io.FileOutputStream(System.getenv("NTS_BENCH_COUNT_CONTROL"));
             java.io.InputStream acknowledgement = new java.io.FileInputStream(System.getenv("NTS_BENCH_COUNT_ACK"))
         ) {
-            perfCommand(control, acknowledgement, "enable");
-            long began = System.nanoTime();
-            sink = runLoop(work, n);
-            elapsed = System.nanoTime() - began;
-            perfCommand(control, acknowledgement, "disable");
+            for (String name : windows) {
+                boolean counted = name.isEmpty() || name.startsWith("work");
+                Window window = countWindow(work, control, acknowledgement, name, counted ? n : 0);
+                if (counted && (!reported || name.equals("work-1"))) {
+                    sink = window.sink;
+                    elapsed = window.elapsed;
+                    reported = true;
+                }
+            }
         } catch (java.io.IOException failed) {
             throw new AssertionError("perf control acknowledgement missing", failed);
         }
@@ -260,7 +311,7 @@ public final class Bench {
         long compiled = jit.getTotalCompilationTime();
         long window = System.nanoTime();
         for (;;) {
-            work.run();
+            runWindow(work, 1);
             long now = System.nanoTime();
             if (now - window >= QUIET_NS) {
                 long after = jit.getTotalCompilationTime();
@@ -309,22 +360,20 @@ public final class Bench {
         threads.setThreadAllocatedMemoryEnabled(true);
         long self = Thread.currentThread().getId();
 
-        double sink = work.run();
-        long until = System.nanoTime() + 300_000_000L;
-        for (int i = 0; i < 20000 && System.nanoTime() < until; i++) {
-            sink += work.run();
+        double sink = runWindow(work, 1);
+        long until = System.nanoTime() + TIMED_WARMUP_NS;
+        for (int i = 0; i < TIMED_WARMUP_CALLS && System.nanoTime() < until; i++) {
+            sink += runWindow(work, 1);
         }
 
         long probe = System.nanoTime();
-        work.run();
+        runWindow(work, 1);
         double one = System.nanoTime() - probe;
         long reps = (long) Math.floor(1e9 / Math.max(one, 1));
         reps = Math.min(Math.max(reps, 1000), 10_000_000L);
 
         long before = threads.getThreadAllocatedBytes(self);
-        for (long i = 0; i < reps; i++) {
-            sink += work.run();
-        }
+        sink += runWindow(work, reps);
         long after = threads.getThreadAllocatedBytes(self);
 
         if (Double.isNaN(sink)) {

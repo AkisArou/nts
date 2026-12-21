@@ -5,18 +5,29 @@
 // source rather than a hand-maintained JavaScript copy. There is no second
 // version of the program to drift.
 //
-// Counting mode (tooling/bench/README.md is the spec) is selected by
-// NTS_BENCH_COUNT_MODE. The timed path below is the original code shape on
-// purpose: its warmup loop lives inside measure() so the whole function is
-// OSR-compiled before the timed loop runs, and node's column — every row's
-// denominator — measures the same thing it always did. Counting branches
-// before it and changes none of it.
+// Every path runs the workload through one loop, runWindow() (runWindowAsync
+// for a promised workload): the checksum, the warmup, the timed trials,
+// calibration and every counted window. The warmup therefore tiers up the
+// very loop that is then timed or counted, and an ahead-of-time compiler of
+// this file (ScriptC) is handed one loop rather than one per path, as
+// main.cpp's run_window is. Counting mode (tooling/bench/README.md is the
+// spec) is selected by NTS_BENCH_COUNT_MODE.
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 
 // The sixty-four bits, not the number's text: `%.17g` and JavaScript's
 // shortest round-trip disagree on values like 0.1, and the runner compares
 // checksums as strings. (The timed path spells this inline, as it always
 // has; the counting paths share this spelling.)
+/**
+ * The timed path's warmup: this many calls, or TIMED_WARMUP_NS, whichever
+ * ends first. Bench.java warms by the same bounds, and the count driver
+ * confirms a JIT count's warmup up to this many operations
+ * (count-driver.ts, Settling): a count warmed past it is as warm as the
+ * timing beside it.
+ */
+export const TIMED_WARMUP_CALLS = 20000;
+export const TIMED_WARMUP_NS = 300_000_000n;
+
 function checksumBits(value) {
   const view = new DataView(new ArrayBuffer(8));
   view.setFloat64(0, value);
@@ -48,12 +59,27 @@ function perfControl() {
   };
 }
 
-// The one loop counting mode warms up and counts, spelled once so warmup
-// tiers up the very loop the counter then brackets — a warmup in a different
-// shape would leave the counted loop to be compiled mid-count on a TurboFan
-// worker, and its instructions would move with scheduling.
-function runLoop(run, reps) {
-  let sink = 0;
+// NTS_BENCH_COUNT_WINDOWS names the windows counted after the one warmup, in
+// order: a window named `work...` runs the n operations, every other window
+// runs none, on the same path; the one named `work-1`, or else the first work
+// window, is the one reported (a primed count's work-0 is not). Unset, one
+// unnamed window runs the n operations.
+function countWindows() {
+  const named = process.env.NTS_BENCH_COUNT_WINDOWS;
+  if (named === undefined) return [""];
+  if (!/^[a-z0-9-]+(,[a-z0-9-]+)*$/.test(named)) throw new Error("invalid NTS_BENCH_COUNT_WINDOWS: " + named);
+  const windows = named.split(",");
+  if (!windows.some((name) => name.startsWith("work"))) throw new Error("NTS_BENCH_COUNT_WINDOWS names no work window");
+  return windows;
+}
+
+// The one loop, spelled once so warmup tiers up the very loop that is then
+// timed or counted: a warmup in a different shape would leave that loop to be
+// compiled mid-measurement on a TurboFan worker, and its instructions would
+// move with scheduling. The sum starts at -0, the exact identity of +, so one
+// operation returns run()'s own value.
+function runWindow(run, reps) {
+  let sink = -0;
   for (let i = 0; i < reps; i++) {
     sink += run();
   }
@@ -61,11 +87,11 @@ function runLoop(run, reps) {
 }
 
 function calibrate(run, checksum) {
-  // The timed path's warmup bounds: 20,000 calls or 300 ms.
-  const until = process.hrtime.bigint() + 300_000_000n;
+  // The timed path's warmup bounds.
+  const until = process.hrtime.bigint() + TIMED_WARMUP_NS;
   let warmed = 0;
-  while (warmed < 20000 && process.hrtime.bigint() < until) {
-    run();
+  while (warmed < TIMED_WARMUP_CALLS && process.hrtime.bigint() < until) {
+    runWindow(run, 1);
     warmed++;
   }
   let reps = 1;
@@ -73,7 +99,7 @@ function calibrate(run, checksum) {
   let sink = 0;
   for (;;) {
     const start = process.hrtime.bigint();
-    sink += runLoop(run, reps);
+    sink += runWindow(run, reps);
     elapsed = Number(process.hrtime.bigint() - start);
     if (elapsed >= 20_000_000 || reps >= 50_000_000) break;
     reps = Math.min(reps * 2, 50_000_000);
@@ -89,14 +115,28 @@ function count(run, checksum) {
   if (!Number.isSafeInteger(n) || n < 0 || !Number.isSafeInteger(warmed) || warmed < 0) {
     throw new Error("fixed counts are required: NTS_BENCH_COUNT_N and NTS_BENCH_COUNT_WARMUP");
   }
-  // Warm up the loop being counted, outside the bracket.
-  runLoop(run, warmed);
+  const windows = countWindows();
+  // Warm up the loop being counted, outside every window.
+  runWindow(run, warmed);
   const { control, acknowledgement } = perfControl();
-  perfCommand(control, acknowledgement, "enable");
-  const start = process.hrtime.bigint();
-  const sink = runLoop(run, n);
-  const elapsed = Number(process.hrtime.bigint() - start);
-  perfCommand(control, acknowledgement, "disable");
+  let sink = 0;
+  let elapsed = 0;
+  let reported = false;
+  for (const name of windows) {
+    // One counted window: perf enables the named event (every event when the
+    // name is empty), the loop runs, and perf disables it.
+    const counted = name === "" || name.startsWith("work");
+    perfCommand(control, acknowledgement, name === "" ? "enable" : "enable " + name);
+    const start = process.hrtime.bigint();
+    const windowSink = runWindow(run, counted ? n : 0);
+    const windowElapsed = Number(process.hrtime.bigint() - start);
+    perfCommand(control, acknowledgement, name === "" ? "disable" : "disable " + name);
+    if (counted && (!reported || name === "work-1")) {
+      sink = windowSink;
+      elapsed = windowElapsed;
+      reported = true;
+    }
+  }
   closeSync(control);
   closeSync(acknowledgement);
   if (Number.isNaN(sink)) throw new Error("unreachable");
@@ -111,7 +151,7 @@ function count(run, checksum) {
 }
 
 export function measure(run) {
-  const checksum = run();
+  const checksum = runWindow(run, 1);
 
   const mode = process.env.NTS_BENCH_COUNT_MODE;
   if (mode === "calibrate") return calibrate(run, checksum);
@@ -127,13 +167,13 @@ export function measure(run) {
   // benchmark that takes eight minutes to warm up does not get run. A long
   // call tiers up inside itself through on-stack replacement, so it does not
   // need the count anyway.
-  const until = process.hrtime.bigint() + 300_000_000n;
-  for (let i = 0; i < 20000 && process.hrtime.bigint() < until; i++) {
-    run();
+  const until = process.hrtime.bigint() + TIMED_WARMUP_NS;
+  for (let i = 0; i < TIMED_WARMUP_CALLS && process.hrtime.bigint() < until; i++) {
+    runWindow(run, 1);
   }
 
   const probe = process.hrtime.bigint();
-  run();
+  runWindow(run, 1);
   const one = Number(process.hrtime.bigint() - probe);
   let reps = Math.floor(1e8 / Math.max(one, 1));
   reps = Math.min(Math.max(reps, 1), 50_000_000);
@@ -142,9 +182,7 @@ export function measure(run) {
   let sink = 0;
   for (let trial = 0; trial < 5; trial++) {
     const began = process.hrtime.bigint();
-    for (let i = 0; i < reps; i++) {
-      sink += run();
-    }
+    sink += runWindow(run, reps);
     const per = Number(process.hrtime.bigint() - began) / reps;
     if (per < best) {
       best = per;
@@ -172,8 +210,8 @@ export function measure(run) {
 // call whether it was a promise, which would change the synchronous rows'
 // timed code. A native column joins the same promise on the libuv host
 // (benchmarks/common/settle.c).
-async function runLoopAsync(run, reps) {
-  let sink = 0;
+async function runWindowAsync(run, reps) {
+  let sink = -0;
   for (let i = 0; i < reps; i++) {
     sink += await run();
   }
@@ -181,10 +219,10 @@ async function runLoopAsync(run, reps) {
 }
 
 async function calibrateAsync(run, checksum) {
-  const until = process.hrtime.bigint() + 300_000_000n;
+  const until = process.hrtime.bigint() + TIMED_WARMUP_NS;
   let warmed = 0;
-  while (warmed < 20000 && process.hrtime.bigint() < until) {
-    await run();
+  while (warmed < TIMED_WARMUP_CALLS && process.hrtime.bigint() < until) {
+    await runWindowAsync(run, 1);
     warmed++;
   }
   let reps = 1;
@@ -192,7 +230,7 @@ async function calibrateAsync(run, checksum) {
   let sink = 0;
   for (;;) {
     const start = process.hrtime.bigint();
-    sink += await runLoopAsync(run, reps);
+    sink += await runWindowAsync(run, reps);
     elapsed = Number(process.hrtime.bigint() - start);
     if (elapsed >= 20_000_000 || reps >= 50_000_000) break;
     reps = Math.min(reps * 2, 50_000_000);
@@ -208,13 +246,25 @@ async function countAsync(run, checksum) {
   if (!Number.isSafeInteger(n) || n < 0 || !Number.isSafeInteger(warmed) || warmed < 0) {
     throw new Error("fixed counts are required: NTS_BENCH_COUNT_N and NTS_BENCH_COUNT_WARMUP");
   }
-  await runLoopAsync(run, warmed);
+  const windows = countWindows();
+  await runWindowAsync(run, warmed);
   const { control, acknowledgement } = perfControl();
-  perfCommand(control, acknowledgement, "enable");
-  const start = process.hrtime.bigint();
-  const sink = await runLoopAsync(run, n);
-  const elapsed = Number(process.hrtime.bigint() - start);
-  perfCommand(control, acknowledgement, "disable");
+  let sink = 0;
+  let elapsed = 0;
+  let reported = false;
+  for (const name of windows) {
+    const counted = name === "" || name.startsWith("work");
+    perfCommand(control, acknowledgement, name === "" ? "enable" : "enable " + name);
+    const start = process.hrtime.bigint();
+    const windowSink = await runWindowAsync(run, counted ? n : 0);
+    const windowElapsed = Number(process.hrtime.bigint() - start);
+    perfCommand(control, acknowledgement, name === "" ? "disable" : "disable " + name);
+    if (counted && (!reported || name === "work-1")) {
+      sink = windowSink;
+      elapsed = windowElapsed;
+      reported = true;
+    }
+  }
   closeSync(control);
   closeSync(acknowledgement);
   if (Number.isNaN(sink)) throw new Error("unreachable");
@@ -229,20 +279,20 @@ async function countAsync(run, checksum) {
 }
 
 export async function measureAsync(run) {
-  const checksum = await run();
+  const checksum = await runWindowAsync(run, 1);
 
   const mode = process.env.NTS_BENCH_COUNT_MODE;
   if (mode === "calibrate") return calibrateAsync(run, checksum);
   if (mode === "count") return countAsync(run, checksum);
   if (mode !== undefined) throw new Error("unknown NTS_BENCH_COUNT_MODE: " + mode);
 
-  const until = process.hrtime.bigint() + 300_000_000n;
-  for (let i = 0; i < 20000 && process.hrtime.bigint() < until; i++) {
-    await run();
+  const until = process.hrtime.bigint() + TIMED_WARMUP_NS;
+  for (let i = 0; i < TIMED_WARMUP_CALLS && process.hrtime.bigint() < until; i++) {
+    await runWindowAsync(run, 1);
   }
 
   const probe = process.hrtime.bigint();
-  await run();
+  await runWindowAsync(run, 1);
   const one = Number(process.hrtime.bigint() - probe);
   let reps = Math.floor(1e8 / Math.max(one, 1));
   reps = Math.min(Math.max(reps, 1), 50_000_000);
@@ -251,9 +301,7 @@ export async function measureAsync(run) {
   let sink = 0;
   for (let trial = 0; trial < 5; trial++) {
     const began = process.hrtime.bigint();
-    for (let i = 0; i < reps; i++) {
-      sink += await run();
-    }
+    sink += await runWindowAsync(run, reps);
     const per = Number(process.hrtime.bigint() - began) / reps;
     if (per < best) {
       best = per;

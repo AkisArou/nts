@@ -1,7 +1,7 @@
 import {runAsCommand} from "../differential/command-entry/main.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { countDriver } from "./count-driver.ts";
+import { countDriver, parseSettling, type Settling } from "./count-driver.ts";
 import {activeCommand, COMMAND_IDLE_GUARD_MS, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
 import {ToolingInstrumentError, publishToolingFailure} from "../gate/step-result.ts";
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
@@ -212,9 +212,9 @@ export type CountOutcome = Awaited<ReturnType<typeof countDriver>> | Error;
 export function countedCell(outcome: CountOutcome, expected: string, build: Receipt | null): Cell {
   if (outcome instanceof Error)
     return absent("INVALID", "count failed: " + outcome.message, { build, calibration: "failed" } as unknown as Json);
-  const { calibration, counted, instructions, brackets, instrument } = outcome;
+  const { calibration, counted, instructions, drift, brackets, instrument } = outcome;
   const details = (extra: Record<string, unknown>) =>
-    ({ brackets, build, instrument, calibration, counted, ...extra }) as unknown as Json;
+    ({ brackets, build, instrument, calibration, counted, drift, ...extra }) as unknown as Json;
   if (counted.checksum !== expected)
     return absent("INVALID", "Checksum disagreement; no count accepted", details({ expected }));
   return {
@@ -251,15 +251,24 @@ export function projectedTimer(canonical: string): string {
 const COUNTING = process.env.NTS_BENCH_COUNT === "1";
 const COUNT_CPU = process.env.NTS_BENCH_COUNT_CPU ?? "";
 const COUNT_OUT = process.env.NTS_BENCH_COUNT_OUT ?? "";
+/**
+ * The row's AOT reference (count-driver.ts, Settling), which nts-bench names
+ * when one of the row's AOT columns counted: node, Bun JIT and Bun AOT run a
+ * JIT and settle against it; ScriptC is compiled ahead of time and does not.
+ */
+const COUNT_REFERENCE = process.env.NTS_BENCH_COUNT_REFERENCE;
+type Engine = "jit" | "aot";
+const settlingOf = (engine: Engine): Settling =>
+  parseSettling(engine === "aot" ? "aot" : COUNT_REFERENCE === undefined ? "jit" : `jit=${COUNT_REFERENCE}`);
 /** A path handed to a child that runs from the row's workspace must not depend on this process's cwd. */
 function outsideWorkspace(path: string, what: string): void {
   assert.ok(isAbsolute(path), `${what} must be absolute, since comparators run from their workspace: ${path}`);
 }
-async function executeCounted(program:string,args:string[],cwd:string,label:string){
+async function executeCounted(program:string,args:string[],cwd:string,label:string,engine:Engine){
   assert.match(COUNT_CPU,/^\d+$/,"counted runs name their CPU");
   assert.ok(COUNT_OUT,"counted runs name their output directory");
   outsideWorkspace(COUNT_OUT,"the count output directory");
-  return countDriver({program,args,cwd,folder:join(COUNT_OUT,"count",label),cpu:Number(COUNT_CPU),env:process.env});
+  return countDriver({program,args,cwd,folder:join(COUNT_OUT,"count",label),cpu:Number(COUNT_CPU),env:process.env,settling:settlingOf(engine)});
 }
 async function measure(
   program: string,
@@ -267,12 +276,13 @@ async function measure(
   cwd: string,
   expected: string | null,
   build: Receipt | null,
-  countedLabel = "host",
-  cold: Cold | null = null,
+  countedLabel: string,
+  cold: Cold | null,
+  engine: Engine,
 ): Promise<Cell> {
   if (COUNTING) {
     assert.ok(expected !== null, "a counted host column is held to the node oracle's checksum");
-    const outcome = await executeCounted(program, args, cwd, countedLabel)
+    const outcome = await executeCounted(program, args, cwd, countedLabel, engine)
       .catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
     return countedCell(outcome, expected, build);
   }
@@ -480,12 +490,15 @@ async function workspaceColumns(root: string, name: string, sourceHarness: strin
   } else {
     cells.node = oracle && process.env.NTS_BENCH_LANES
       ? absent("NOT_RUN", "Filtered count: node ran only as the uncounted checksum oracle")
-      : await measure(process.execPath, [entry, ...input], cwd, oracle?.checksum ?? null, null, `${name}-node`, cold);
+      : await measure(process.execPath, [entry, ...input], cwd, oracle?.checksum ?? null, null, `${name}-node`, cold, "jit");
     const expected = oracle ? oracle.checksum : cells.node.status === "OK" ? cells.node.checksum : null;
     if (pins.bun && !process.env.NTS_BENCH_LANES) {
-      cells["Bun JIT"] = await measure(pins.bun, [...workspace.bunRun, entry, ...input], cwd, expected, null, `${name}-bun-jit`, cold);
+      cells["Bun JIT"] = await measure(pins.bun, [...workspace.bunRun, entry, ...input], cwd, expected, null, `${name}-bun-jit`, cold, "jit");
       const aot = await buildBunAot(workspace, pins.bun, entry, directory);
-      cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, cwd, expected, aot.build, `${name}-bun-aot`, cold);
+      // `bun build --compile` bundles the program with Bun's runtime, which
+      // still runs it through JavaScriptCore's tiers: a JIT column, settled
+      // and confirmed as one.
+      cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, cwd, expected, aot.build, `${name}-bun-aot`, cold, "jit");
     }
     if (pins.scriptc && !process.env.NTS_BENCH_LANES) {
       // Only the counted build has the elapsed guard for this type check.
@@ -493,7 +506,7 @@ async function workspaceColumns(root: string, name: string, sourceHarness: strin
       if (COUNTING && scriptcDeclarations) workspace.stage(readComparatorSources(scriptcDeclarations));
       const scriptc = await buildScriptC(root, pins.scriptc, entry, workspace, directory);
       cells.ScriptC = "status" in scriptc ? scriptc
-        : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, cwd, expected, scriptc.build, `${name}-scriptc`, cold);
+        : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, cwd, expected, scriptc.build, `${name}-scriptc`, cold, "aot");
     }
   }
   const artifacts = [join(directory, "bun-aot"), join(directory, "scriptc-native")]

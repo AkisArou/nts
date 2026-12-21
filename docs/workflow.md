@@ -1520,8 +1520,13 @@ directory of its own, so rows count at once, and `--counts <file>` writes
 each row's structured counts, one JSON line a row, for the full check's
 `native-counts` step. One shared count driver
 chooses fixed work from an instruction-count probe that grows until its net
-is ten times its own empty bracket, warms the empty and work processes by
-that same count, and subtracts the matching empty bracket.
+is ten times its own empty window, warms one process (a JIT column's by at
+least 1e9 instructions), counts three empty
+windows and two work windows in it (a JIT column's after one discarded
+priming window), and subtracts the empty windows' median. A count whose nets are not ten times their spread is taken again
+larger, as is a JIT column whose second work window does not drift from
+its first as its row's AOT executable's does over the same operations
+(`tooling/bench/README.md`, counting mode).
 Neither the chosen repetitions nor the subtraction depends on wall time.
 The counter runs on any CPU outside 4–5.
 It takes no measurement lock and publishes no run record, so agents count

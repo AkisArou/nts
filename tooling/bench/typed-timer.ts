@@ -8,8 +8,8 @@ export function typedTimer(source: string): string {
       "function perfCommand(control: number, acknowledgement: number, value: string): void {",
     ],
     [
-      "function runLoop(run, reps) {",
-      "function runLoop(run: () => number, reps: number): number {",
+      "function runWindow(run, reps) {",
+      "function runWindow(run: () => number, reps: number): number {",
     ],
     [
       "function calibrate(run, checksum) {",
@@ -21,8 +21,8 @@ export function typedTimer(source: string): string {
     ],
     ["export function measure(run) {", "export function measure(run: () => number): void {"],
     [
-      "async function runLoopAsync(run, reps) {",
-      "async function runLoopAsync(run: () => Promise<number>, reps: number): Promise<number> {",
+      "async function runWindowAsync(run, reps) {",
+      "async function runWindowAsync(run: () => Promise<number>, reps: number): Promise<number> {",
     ],
     [
       "async function calibrateAsync(run, checksum) {",

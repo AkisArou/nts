@@ -7,7 +7,22 @@ under `results/benchmarks/runs/`. Each native backend faces every comparator
 independently. The rendered `full.md` uses the newest complete run; partial runs
 remain records of their own. Each backend/comparator pair compares its within-run
 ratio with its best prior ratio on the same machine, source/input inventory and
-harness contract. Timed pairs also require matching comparator digests, versions,
+harness contract. The current contract, `one-window-loop-v1`, runs every timed
+and counted path of a harness through its one window loop (Counting mode), so
+a reference's timed loop is the code its count measures; a run under an earlier
+contract is never an own-best for it. A loop kept for counting alone is
+compiled apart from the timed one, with the workload inlined into each, and
+reads other code: such a copy read 10.8% more instructions an operation than
+the shared loop on C++ in-narrowing, and 2.7% more on ScriptC strings. The
+loop times itself and stores its sum and time after the clock's second call,
+so the sum is kept as a loop inlined into a timing caller keeps it: a
+workload called out of line pays one call, a reload, an add, a spill and the
+loop's own decrement and branch an operation, and a workload inlined into it
+keeps its sum in a register. A loop that returned its sum, or added to it
+through a pointer or a volatile, paid one to three instructions an operation
+more on the smallest rows. event-state's nts columns still read one
+instruction an operation more than main's inlined loop: clang copies the
+workload's result to a second register before the runtime's tick call. Timed pairs also require matching comparator digests, versions,
 commits and recipes. A ratio loss exceeds max(1.05, the product of the current and
 prior backend and comparator spreads). A timed loss is marked SLOWER only if
 the current backend time divided by its prior time also exceeds max(1.05, the
@@ -254,13 +269,139 @@ The index must be clean; only the new record and generated page are staged.
 
 `nts-bench --count [case ...]` (or `--count --group <name>`) counts instead
 of timing: one count-driver owner serves native, Java and JS columns. It
-chooses repetitions from an instruction-count probe, uses that fixed work
-for warmup, and subtracts a matching empty bracket from the work bracket.
-The probe runs 1, 16, 256, … operations until its net is at least ten times
-its own empty bracket: a JIT's threads run inside an empty bracket and move
-it between processes by as much as one operation costs, so a single
-operation's net can come out negative. A probe that never resolves is a
-count-driver failure that names its operations, net and floor.
+chooses repetitions from an instruction-count probe and counts each process
+in windows. A counted process warms the loop once, then runs three empty
+windows and two work windows, in that order, and a JIT column's process a
+priming window, work-0, between them: an empty window runs the work
+windows' own path with no operation, so it cannot change the program's
+state, and the priming and work windows each run the same n operations, the
+first work window counting the same operations as a replay at the same size
+does. perf
+counts one named instruction event a window (`-D -1 --control`), and the
+harness (`benchmarks/common/main.cpp`, `Bench.java`, `bench.mjs`) enables
+and disables each by name and waits for perf's acknowledgement around it
+(`NTS_BENCH_COUNT_WINDOWS`: a window named `work...` runs the n operations,
+and the one named `work-1`, or else the first, is the one reported: its
+sink and time belong to the counted window, never the priming one). A
+counted process runs exactly the warmup asked; the JVM's timed path keeps
+warming until compilation goes quiet, which its count does not, so a
+stateful row's windows cover the same operations in every column. Every window, the warmup and the timed
+trials run the workload through one loop, the harness's window loop
+(`run_window` in main.cpp, `runWindow` in bench.mjs and `Bench.java`), so
+what is counted is the code that is timed; nts-bench refuses a native
+binary whose `run_window` was inlined or cloned
+(`src/harness_shape.rs`). A window perf did not count on one PMU
+for its whole time, multiplexed or missing, is a count-driver failure that
+names it. An empty window is not empty: a JIT's own threads add one-sided
+work to it, a tier-up or a collection, which subtraction cannot remove. So
+a count subtracts the median of its three empty windows from each work
+window and takes their spread as its noise, and it resolves once both nets
+are at least ten times that spread; until then it is taken again, in a new
+process, sixteen times as large. An outlier in one empty window moves a
+resolved count by at most a tenth, and the order the windows ran in never
+changes the verdict or the count. The count is work-1's net.
+
+The second work window says whether the column has settled. The priming
+window, counted and discarded, makes work-1 follow a work window exactly as
+work-2 does, so the transition out of the empty windows lands in it rather
+than in work-1: json-parse-typed's Bun JIT at 16 operations read 136.7M,
+95.7M and 94.9M instructions an operation in three work windows, its first
+carrying what the next two did not. It runs after the warmup rather than out
+of it, which would leave a count whose warmup is its repetitions with none.
+An AOT column
+(nts C, f64, LLVM, C++, ScriptC) tiers nothing and is accepted once it
+resolves, warmed by its own repetitions. A JIT column is warmed by at least
+1e9 instructions (`WARMUP_FLOOR_INSTRUCTIONS`) and counted over at least
+1e8, each judged at its own warm operation: a cold probe that reads a first
+operation's parsing and compiling sizes a count of a few operations, which
+objects' node column once warmed by 10 operations, 1.2M instructions, and a
+column that deoptimizes after its kth operation reads the code it will not
+keep until its warmup passes k. Its first count is warmed to the floor at the
+probe's operation; once it resolves, its own net an operation sizes it
+again, and a count whose repetitions fall short of 1e8 instructions, or
+whose warmup falls short of 1e9, is taken again sized to both, with a tenth
+to spare, before it is judged. A JIT column (node, Bun JIT, Bun
+AOT, Java, nts JVM) is settled when its second net over its first is within
+a tenth of its row's AOT executable's over the same operations: the row's
+first counted AOT column (nts C before f64, C++ and LLVM), which the driver
+counts again at the JIT count's own warmup and repetitions, once a size,
+in the row's `count/<row>-reference/` folder. A stateful row's
+per-operation work legitimately moves from one window to the next, by an
+amount that depends on which operations the windows cover. A row with no
+counted AOT column holds the ratio to 1 (`count-driver.ts <cpu> <folder>
+aot|jit|jit=<reference.json>`; host columns read the reference from
+`NTS_BENCH_COUNT_REFERENCE`). Such a count is only a candidate: two
+windows at one warmup cannot tell a cold plateau from a settled column,
+since the warmup floor counts instructions, which a cold operation meets at
+once, while a tier-up threshold counts operations.
+number-format-significant's nts JVM read 3.85M instructions an operation in
+both windows after 304 operations, and 286k after 3,909. A candidate warmed
+by fewer operations than the timed path's own warmup (`HORIZON_OPS`, read
+from `bench.mjs`'s `TIMED_WARMUP_CALLS`, which `Bench.java` matches) is
+confirmed by one more process at sixteen times its warmup and the same
+repetitions (`SETTLE_CONFIRMATION`); one warmed past it is accepted, since a
+count as warm as the timing beside it cannot be colder than that timing. If
+that count reads more than a tenth
+less an operation, the candidate was cold, and the confirmation is judged as
+a count of its own, sized again from its warm operation and, once a
+candidate, confirmed in turn. A rise, or a change within a tenth, accepts
+the candidate, since a stateful row's work rises with the operations before
+it (event-state). A column settled from the start costs one more process.
+The confirmation is never clamped: it is what spans a plateau. Its warmup,
+planned at the candidate's operation, must stay within 4e11 instructions
+(`SETTLE_CAP_INSTRUCTIONS`), a runaway bound: one that would pass it is a
+count-driver failure, "never settled", that names the candidate and the
+count it dropped from. Bun AOT is judged as a JIT column: `bun build
+--compile` ships Bun's runtime, which still runs the program through
+JavaScriptCore's tiers.
+
+A counted process is bounded by CPU time, never by wall time, which load
+stretches (CountGuard): its CPU limit is 120 s plus its planned
+instructions, at the last estimate of an operation, at 5e8 a CPU-second, and
+the kernel ends a process past it with SIGXCPU. A process whose CPU time
+stands still for 120 s has parked, and the driver ends it. Either is the
+instrument's failure, never the program's. A JIT count that resolves but
+whose windows have not settled is taken again in a new process with sixteen
+times the repetitions and sixteen times the warmup, or the repetitions if
+more, up to a sixteenth of that bound at its warm operation, so that its
+own confirmation fits: a longer warmup lets a tier-up finish, and a longer
+window amortizes what no warmup removes, such as a collection the warmup
+left due to the first work window, which is steady-state work. These
+bounds hold the warmup as planned from the last count's operation, so a
+column whose operations cost more once warmer runs past them by that share:
+case-convert-unchanged's Bun JIT, planned at 88k instructions an operation,
+warmed 113,615 operations at 109k. One whose warmup cannot grow within its
+bound is a count-driver failure, "never settled", that names both work
+windows' per-operation counts and the ratio it was held to. A column whose
+processes settle into different shapes reads differently from process to
+process. Three
+processes each of strings, cyclic-churn, logical-assignment,
+module-closures and json-parse-typed agree within a tenth on node, Bun JIT,
+Bun AOT, Java and nts JVM, except five cells: strings Bun JIT read 78,106,
+78,123 and 67,101 instructions an operation; cyclic-churn Java 167,078,
+184,790 and 185,351, and its nts JVM 289,161, 260,673 and 260,093;
+logical-assignment nts JVM 1,025,319, 1,235,792 and 1,237,997; and
+json-parse-typed Bun JIT, whose 1e8-instruction target is one operation a
+window, 96,427,911, 159,036,693 and 95,124,382. logical-assignment's node
+column runs 1.38M instructions an operation until it deoptimizes, and 3.0M
+after: warmed past the floor, it reads 3.0M in each process. Measuring each
+row's JIT repeatability belongs to the band cohort.
+
+The probe runs cold, one process a size: an empty window, then 1, 16,
+256, … operations in one work window, until their net is at least ten times
+that empty window, and it sizes the count to 1e8 instructions; that cold
+window sizes the probe only and never judges a count. A replay
+(`NTS_BENCH_COUNT_REPS`, below) is a native count: one count process at
+its recorded repetitions, warmed by as many, which cannot grow. Any
+positive net is its count, and one that nets no work is a count-driver
+failure that names its numbers.
+A probe that never resolves, or a count that never resolves, up to 50,000,000
+operations, is a count-driver failure that names its column, repetitions,
+work window, empty windows, net and the resolution it needed; nts-bench
+still holds such a native or JVM row as an instrument error. With
+`NTS_BENCH_COUNT_WINDOWS` unset the harness counts one unnamed window of
+the work, enabling every event perf was given, which the layout adapter
+uses.
 Wall time never chooses the repetitions. Each counter is pinned to one CPU
 outside the measurement pair 4–5. The printed cell is net instructions per
 operation, beside each column's empirical repeat range from the
@@ -276,7 +417,7 @@ checksum agreement a timed row keeps is kept here too: calibration and
 the counted run must print the same checksum, and every column must agree
 with node's checksum from one uncounted run of the same entry and input,
 before any count prints. Node's own count is informational: one the driver
-cannot take (a JIT's threads can leave the empty bracket above the work
+cannot take (a JIT's threads can leave its empty windows above the work
 under load) prints `--` with a note beside the row and never drops it, and
 a row whose oracle run did not complete fails by name.
 

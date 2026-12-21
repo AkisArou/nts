@@ -594,7 +594,7 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
         let workload = serde_json::from_value(
             serde_json::json!({"roots":["work"],"numeric":{"callee":"work","seed":1.0}}),
         )?;
-        let (cells, absent) = crate::variants(
+        let (cells, absent, reference) = crate::variants(
             &root,
             &case,
             &out,
@@ -616,6 +616,10 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
             &mut recorder,
         )?;
         assert!(cells.iter().all(Option::is_none));
+        assert!(
+            reference.is_none(),
+            "a row with no counted AOT column names no reference"
+        );
         let reason = absent.cpp.context("missing C++ corpus reason")?;
         assert!(reason.contains("awfy.ts --acquire"));
         assert_eq!(absent.java.as_deref(), Some(reason.as_str()));

@@ -7,7 +7,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COMPARATORS, COLUMNS, POLICY, parseRun, publishRun, readRuns, renderFull, sealRun, sittingDirectory } from "./run-record.ts";
+import { BACKENDS, COMPARATORS, COLUMNS, POLICY, ownBest, parseRun, publishRun, readRuns, renderFull, sealRun, sittingDirectory, type RunRecord } from "./run-record.ts";
+import { LAUNCHED_ROW_CONTRACTS, THROUGHPUT_CONTRACT } from "./run-session.ts";
 import { unsharedLaunches } from "../jvm/launcher-audit.ts";
 import { newTestScratch, testScratch } from "../gate/test-scratch.ts";
 import { readJournal } from "./run-journal.ts";
@@ -247,4 +248,34 @@ test("sitting directory command refuses missing, empty and extra paths by name",
     assert.equal(result.status, 1);
     assert.match(result.stderr, /sitting-directory requires exactly one non-empty path/);
   }
+});
+
+test("the window loop's contract leaves launched rows' own-best history in place", () => {
+  // The committed 2026-12-18 run, as the next run under today's contracts:
+  // its launch, peak-RSS and size rows still find their bests, which runs
+  // under the throughput loop's old contract hold, and its throughput rows
+  // find none.
+  const runs = readRuns(fileURLToPath(new URL("../..", import.meta.url)));
+  const recorded = runs.find((run) => run.id.startsWith("2026-12-18-5c9b6ac5174c"))!;
+  assert.equal(recorded.harness.contract, "opaque-bit-input-v1");
+  const next: RunRecord = {
+    ...structuredClone(recorded),
+    id: "2099-01-01-" + pin + "-next",
+    startedAt: "2099-01-01T00:00:00.000Z",
+    harness: { ...recorded.harness, contract: THROUGHPUT_CONTRACT, kindContracts: LAUNCHED_ROW_CONTRACTS },
+  };
+  const bests = (run: RunRecord, name: string) => {
+    const row = run.rows.find((r) => r.name === name)!;
+    return BACKENDS.flatMap((backend) => COMPARATORS.map((comparator) => ownBest(run, row, backend, comparator, [...runs, next])))
+      .filter((best) => best !== null);
+  };
+  const before = { ...next, harness: recorded.harness };
+  for (const name of ["startup-empty", "rss-clbg-binary-trees-10", "size-hello"]) {
+    assert.ok(bests(before, name).length > 0, name + " has a prior best");
+    assert.deepEqual(bests(next, name), bests(before, name), name);
+  }
+  const startup = bests(next, "startup-empty").find((best) => best.backend === "nts C" && best.comparator === "node");
+  assert.ok(startup && Math.abs(startup.ratio - 0.0044547) < 1e-7, "startup-empty's nts C/node best: " + JSON.stringify(startup));
+  const throughput = next.rows.find((row) => row.kind === undefined && bests(before, row.name).length > 0)!;
+  assert.deepEqual(bests(next, throughput.name), [], throughput.name + " is compared under its new contract only");
 });
