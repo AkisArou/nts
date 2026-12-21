@@ -40,12 +40,8 @@ export async function prepareOracles(requests:OracleRequest[],options:{
   const outputRoots=[options.directory,...requests.map(request=>request.options.directory)];
   const result:Record<string,OraclePreparation>={};
   const bytes=options.memoryBytes??ORACLE_COMPILE_MEMORY_BYTES,workers=Math.min(options.workers,requests.length);let next=0;
-  // The preparation's memory is its job's reservation: inside a gate step's,
-  // or any other its environment names, it asks for nothing; alone, it
-  // reserves what earlier preparations held per worker, never more than its
-  // workers' resident allowances, which the census run caps anyway, once in
-  // the machine's memory ledger. No compile waits on the host's memory. An
-  // empty population reserves nothing and starts nothing.
+  // Preparation admits once for the batch. Inside an existing job its
+  // forecast shares that job's charge. An empty batch needs no admission.
   let reservation:JobAdmission|null=null;
   if(workers>0){
     try{reservation=await admitJob({key:'oracle-preparation',what:'oracle preparation of '+requests.length+' program(s)'},
@@ -115,6 +111,5 @@ export async function prepareOracles(requests:OracleRequest[],options:{
     if(failed?.status==='rejected')throw failed.reason instanceof ToolingInstrumentError||failed.reason instanceof PressureError||options.signal?.aborted?failed.reason
       :new ToolingInstrumentError('tooling-setup','oracle worker was not measured: '+String(failed.reason),{cause:failed.reason});
     writeFileSync(join(directory,'members.json'),JSON.stringify(result,null,2)+'\n');return result;
-  // A reservation this preparation made ends with it; one it ran inside is its job's.
-  }finally{if(reservation&&!reservation.inherited){reservation.release();await reservation.closed;}}
+  }finally{if(reservation){reservation.release();await reservation.closed;}}
 }

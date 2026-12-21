@@ -16,6 +16,7 @@ import { closeSelection, holdSelection, SELECTION_KEY, SELECTION_RANK, selection
 import { lineStatus } from "../gate/admit.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { JOB_ENV, LOG_DIR, lineView } from "../gate/live-admission.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import { PRIORITIES, PRIORITY_ENV } from "../gate/ranks.ts";
 import { historyFile, jobPeak, readCostHistory, writeCostHistory } from "../gate/step-scheduling.ts";
 import { removable } from "../gate/run-temporary.ts";
@@ -131,10 +132,16 @@ test("a selection closed twice, or inside another job, leaves nothing behind", a
   await closeSelection(undefined);
   assert.deepEqual(lineView(f.line), { waiting: [], started: [] });
   assert.equal(env[JOB_ENV], undefined, "the caller's environment never names it");
-  const inside = await holdSelection("dry-run", "f".repeat(40), join(f.root, "tree/target"), { env: { ...f.env, [JOB_ENV]: "outer" }, report: () => {} });
-  assert.equal(inside.inherited, true, "inside a job it is that job");
+  const outer = await admitJob({ key: "outer", what: "outer selection job" }, { env, report: () => {} });
+  try {
+    const inside = await holdSelection("dry-run", "f".repeat(40), join(f.root, "tree/target"), { env, report: () => {} });
+    try {
+      assert.equal(inside.inherited, true, "inside a job it is that job");
+      assert.deepEqual(lineView(f.line).started.map(entry => entry.id), [outer.id]);
+      assert.deepEqual(lineView(f.line).waiting, []);
+    } finally { await closeSelection(inside); }
+  } finally { await closeSelection(outer); }
   assert.deepEqual(lineView(f.line), { waiting: [], started: [] });
-  await closeSelection(inside);
 });
 
 /**

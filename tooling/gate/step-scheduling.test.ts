@@ -30,7 +30,7 @@ import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {ownMemory, type OwnMemory} from "./test-memory.ts";
 import {oomRank,OOM_SCORE} from "./ranks.ts";
-import {JOB_ENV, LINE_DIR, lineDir, lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
+import {LINE_DIR, lineDir, lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
 const fixtureBaseline=(text:string)=>text.split('\n').map(line=>line&&!line.startsWith('#')&&line.split('\t').length===4?line+'\t'+STEP_CPU_MEASURE:line).join('\n');
@@ -618,7 +618,7 @@ esac
   assert.deepEqual([format.memory.measured_peak_bytes, records.memory.measured_peak_bytes], [Math.floor(0.1 * GiB), null]);
   assert.equal(records.memory.bound_bytes, unmeasuredLimit(32 * GiB - 2 * GiB) - unmeasuredLimit(32 * GiB - 2 * GiB) % 4096, "never measured: the widest step's share bounds it");
   assert.deepEqual(summary.memory.unmeasured, ["records"]);
-  assert.match(readFileSync(records.log, "utf8"), /^job [0-9a-f-]{36}$/m, "a step's tools run inside the run's started job");
+  assert.ok(readFileSync(records.log, "utf8").split("\n").includes(`job ${summary.memory.job}`), "a step's tools run inside the run's started job");
   if (!canonical) return;
   // The next run in this target is measured by what this one held.
   const kept = readCostHistory(history).steps.get("format")!.memory!;
@@ -874,24 +874,23 @@ function withBuiltin<T extends object, K extends keyof T & string>(target: T, na
 const withFs = <K extends "existsSync" | "readFileSync" | "openSync">(name: K, replacement: (original: typeof fs[K]) => typeof fs[K], body: () => void | Promise<void>) =>
   withBuiltin(fs, name, replacement, body);
 
-test("a job started inside another reads no history: nothing waits, nothing is forecast", async t => {
+test("a job started inside another uses its history to forecast under the live parent", async t => {
   const root = testScratch(t, "nested-admission-reads");
   const memory = ownMemory(join(root, "memory"));
   treeHistory(root, "other", { jobs: [{ key: "census", peak: 3 * GiB }] }, lineDir(memory));
   assert.equal(recordJobPeak("census", GiB, memory), undefined);
-  const env: NodeJS.ProcessEnv = { ...memory, [JOB_ENV]: "outer-job" };
-  const reads: string[] = [];
-  await withFs("readFileSync", original => ((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (typeof file === "string" && file.startsWith(root)) reads.push(file);
-    return (original as (...args: unknown[]) => unknown)(file, ...rest);
-  }) as typeof fs.readFileSync, async () => {
+  const env: NodeJS.ProcessEnv = { ...memory };
+  const outer = await admitJob({ key: "outer-job", what: "outer job" }, { env });
+  try {
     const nested = await admitJob({ key: "census", what: "a nested census" }, { env });
-    assert.deepEqual([nested.id, nested.inherited], ["outer-job", true]);
-    assert.deepEqual(reads, [], "a nested job reads neither its history nor the register");
+    try {
+      assert.deepEqual([nested.id, nested.inherited], [outer.id, true]);
+      assert.deepEqual(lineView(lineDir(env)).started.map(job => job.id), [outer.id]);
+      assert.deepEqual(lineView(lineDir(env)).waiting, []);
+      assert.equal(keyForecast("census", env).peakBytes, GiB);
+    } finally { nested.release(); await nested.closed; }
     await assert.rejects(admitJob({ key: "Not A Key", what: "a nested census" }, { env }), TypeError, "a bad key still fails nested");
-    assert.equal(keyForecast("census", env).peakBytes, GiB, "control: a forecast reads the histories");
-    assert.ok(reads.length >= 2, `control: the forecast's reads are counted (${reads.length})`);
-  });
+  } finally { outer.release(); await outer.closed; }
 });
 
 test("a reader that sees a tree's history directory gone keeps the entry the tree names again before its removal", async t => {

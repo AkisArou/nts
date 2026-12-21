@@ -225,21 +225,20 @@ const liveCapture:DependencyCaptureIO={
   build:runDependencyBuild,
   report:text=>process.stderr.write(text+'\n'),
 };
-async function runDependencyBuild(capability:DependencyCapability,inputSha256:string,env:NodeJS.ProcessEnv,signal:AbortSignal|undefined,accept:(result:BuildResult)=>void){
-  // A gate step uses its reservation. Standalone captures are bounded by
-  // their previous captures and the same resident ceiling.
+export async function runDependencyBuild(capability:DependencyCapability,inputSha256:string,env:NodeJS.ProcessEnv,signal:AbortSignal|undefined,accept:(result:BuildResult)=>void){
   let reservation:JobAdmission;
   try{reservation=await admitJob({key:'oracle-dependency-capture',what:'oracle dependency capture'},{env,signal,report:message=>process.stderr.write(message+'\n')});}
   catch(error){if(signal?.aborted)throw new ToolingInstrumentError('tooling-setup','oracle dependency capture canceled while it waited for memory');throw error;}
-  const memory=new MemoryRun({budgetBytes:CAPTURE_BYTES,id:'oracledependency'+process.pid});
+  let memory:MemoryRun|undefined;
   try{
+    memory=new MemoryRun({budgetBytes:CAPTURE_BYTES,id:'oracledependency'+process.pid});
     const worker=memory.worker('build',CAPTURE_BYTES),scope=worker.scope('prlimit',['--core=0','--cpu='+CAPTURE_CPU_SECONDS+':'+(CAPTURE_CPU_SECONDS+1),process.execPath,fileURLToPath(import.meta.url),'--build',JSON.stringify(capability),inputSha256],env);
     const run=await activeCommand('systemd-run',scope.argv,{cwd:capability.source,env:scope.env,cpuBudgetSeconds:CAPTURE_CPU_SECONDS,idleMs:120_000,maxBuffer:32*2**20});
     const peakBytes=Number(readFileSync('/sys/fs/cgroup'+memory.group+'/memory.peak','utf8'));
     const cpu=Object.fromEntries(readFileSync('/sys/fs/cgroup'+memory.group+'/cpu.stat','utf8').trim().split('\n').map(line=>{const [key,value]=line.split(' ');return [key!,Number(value)];}));
     const result={run,args:scope.argv,scope:memory.group,peakBytes,cpu,oom:worker.counters().oom};
     accept(result);return result;
-  }finally{try{memory.close();await memory.closed;}finally{if(!reservation.inherited){reservation.release();await reservation.closed;}}}
+  }finally{try{memory?.close();await memory?.closed;}finally{reservation.release();await reservation.closed;}}
 }
 
 export async function sealDependencyCapability(capability:DependencyCapability,env:NodeJS.ProcessEnv,signal?:AbortSignal,io=liveCapture):Promise<DependencyCapability>{

@@ -17,7 +17,7 @@ import {assertSealedOracleRun,refuseDeclinedOracle} from '../differential/oracle
 import {exitCommand,isCommandExit,registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import type {NodeResolutionSession} from '../differential/oracle-runtime.ts';
 import type {JobRequest} from './job-admission.ts';
-import {JOB_ENV,lineDir,startedJobCoversProcess} from './live-admission.ts';
+import {JOB_ENV,lineDir,parentClaim} from './live-admission.ts';
 import {toolingSlice} from './tooling-slice.ts';
 import {HOST_CAPABILITIES,FIXED_AMBIENT,UNSET_AMBIENT,ownedCacheEnvironment,hostEnvironment,declaredOracleToolchain} from './host-environment.ts';
 import type {Context,EnvironmentReport,GateEnvironment} from './environment-types.ts';
@@ -378,11 +378,19 @@ export async function withPreparedOracle(
   const source=realpathSync(resolve(dirname(fileURLToPath(import.meta.url)),'../..'));
   const values=strings(options.owned??{}),{base,inherited}=oracleEntryInputs(process.env,values);
   const parentJob=base[JOB_ENV];
-  if(parentJob!==undefined&&!startedJobCoversProcess(lineDir(base),parentJob,process.pid))
-    throw new ToolingInstrumentError('tooling-setup','oracle entry '+JOB_ENV+' does not name a live job covering this process: '+parentJob);
+  let rejectedParent=false;
+  if(parentJob!==undefined){
+    const claim=parentClaim(lineDir(base),parentJob);
+    if(!claim.job){
+      process.stderr.write('memory: oracle entry: '+claim.reason+'; waiting in its own line\n');
+      delete base[JOB_ENV];
+      delete base.NTS_TOOLING_SLICE;
+      rejectedParent=true;
+    }
+  }
   if(inherited?.seal){
     assertSealedOracleRun(base);
-    if(reuseOracleEntry(inherited,source))return main(base);
+    if(!rejectedParent&&reuseOracleEntry(inherited,source))return main(base);
     // A foreign seal supplies an image candidate; this source prepares its own.
   }
   const abort=new AbortController();

@@ -295,11 +295,18 @@ if (process.argv[1] === ${JSON.stringify(ADMIT)} && process.argv[2] === "--exec-
       "--", process.execPath, "--input-type=module", "-e", SCOPE_PROBE, "spaced argument", "$literal"];
     const result = await f.launch(generatedJavaScript(`${READ_PLACEMENT}
 import {spawnSync} from "node:child_process";
+import {JOB_ENV,leaveStarted,lineDir,newJobId,processIdentity,STARTED_VERSION,writeStarted} from ${JSON.stringify(new URL("./live-admission.ts",import.meta.url).href)};
+const dir=lineDir(), outer=${route==="capped"} ? newJobId(dir) : undefined;
+if(outer){
+  writeStarted(dir,{version:STARTED_VERSION,id:outer,rank:${JSON.stringify(caller)},what:"ranks outer",key:null,
+    owner:processIdentity(process.pid),measure:{tree:process.pid},peakBytes:null,toCome:null,since:new Date().toISOString()});
+  process.env[JOB_ENV]=outer;
+}
 const result = spawnSync(process.execPath, ${JSON.stringify(args)}, {encoding: "utf8"});
+if(outer)leaveStarted(dir,outer);
 process.stdout.write(JSON.stringify({caller: score(), callerGroup: fixtureCgroup(), slice: process.env.NTS_TOOLING_SLICE ?? null,
   status: result.status, stdout: result.stdout, stderr: result.stderr}));`),
-      { [PRIORITY_ENV]: destination, NTS_TOOLING_SLICE: destinationSlice, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
-        NTS_MACHINE_JOB: route === "capped" ? "fixture" : undefined });
+      { [PRIORITY_ENV]: destination, NTS_TOOLING_SLICE: destinationSlice, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
     assert.equal(result.status, 0, result.stderr);
     const seen = JSON.parse(result.stdout) as { caller: number; callerGroup: string; slice: string | null; status: number; stdout: string; stderr: string };
     t.diagnostic(result.stdout);

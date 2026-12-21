@@ -77,10 +77,10 @@
 // **The register.** One file per started job under `<line>/started/`: its
 // rank, what it is, its owner process, what measures it (its cgroup, or its
 // owner's process tree), its measured peak and, for a gate run, the growth it
-// publishes. A reader drops an entry whose owner has gone, so a crashed job
-// never holds anyone. A job started inside another (JOB_ENV in its
-// environment: a gate step's tools, what a landing's build job starts)
-// starts at once and registers nothing: the job it runs in counts it.
+// publishes. A bound slice remains visible until it drains. A live handoff
+// (JOB_ENV) lets nested work attach its growth to that entry without a
+// waiter. Readers count the larger of the job's remaining growth and the
+// sum of its children's remaining growth.
 //
 // **One start at a time.** The decision that starts a job is made again under
 // the flock on `<line>/lock`, and its registration (or a gate run's new
@@ -94,16 +94,17 @@
 // (the landing headroom's input), a landing run's `landing-pressure` at its
 // start and end, and each `oom-retry` (admit.ts). It is evidence and the
 // landing's peaks; a failed write is said once and changes no decision.
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { HostObservationError, parseUnreclaimed, type HostObservations, type PressureReading } from "./host-observations.ts";
+import { HostObservationError, parseUnreclaimed, scopeMayHold, type HostObservations, type PressureReading } from "./host-observations.ts";
 import { PRIORITIES, RANK_SLICE, RANK_SLICES, type Priority } from "./ranks.ts";
 import { readProcessStat, readProcessStats } from "../differential/process-stat/main.ts";
 import { fileLockDeadline, lockFileSync, type FileLock } from "../differential/file-lock.ts";
 import { releaseWaker } from "../landing/release-wake.ts";
+import { processCgroup as readProcessCgroup } from "../landing/tree-users.ts";
 import { landingProtectionLayers, type ProtectedGroups } from "./landing-protection.ts";
 
 /** Room every job needs to start: the 2 GiB the system keeps, and 2 GiB to begin in. */
@@ -140,6 +141,13 @@ export const LINE_ENV = "NTS_MEMORY_LEDGER";
 /** The started job a process runs inside: its admissions start at once and register nothing. */
 export const JOB_ENV = "NTS_MACHINE_JOB";
 export const lineDir = (env: NodeJS.ProcessEnv = process.env) => env[LINE_ENV] || LINE_DIR;
+
+const lineIdentity = (dir: string) => {
+  mkdirSync(dir, { recursive: true });
+  return createHash("sha256").update(realpathSync(dir)).digest("hex").slice(0, 24);
+};
+/** A start, bound to its line. Membership in its measure is still required. */
+export const newJobId = (dir: string): string => `${randomUUID()}.${lineIdentity(dir)}`;
 
 /** A job in the line. `arrived` is wall-clock milliseconds; `id` makes two waiters of one process distinct. */
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string };
@@ -468,6 +476,8 @@ export type StartedJob = {
   /** Its name in the scheduling history, where its peak goes; null for a gate run, whose steps have their own. */
   key: string | null;
   owner: ProcessIdentity; measure: JobMeasure;
+  /** A bound slice can still hold work while its supervisor exits. */
+  drain?: true;
   /** The most its key last held, on RUN_PEAK_BASIS; null when never measured. */
   peakBytes: number | null;
   /** The growth its holder publishes (a gate run's, from its running steps), in place of peak less charge. */
@@ -506,6 +516,7 @@ export type StartedJob = {
 };
 
 const startedFile = (id: string) => `${id}.json`;
+const START_ID = /^[\w-]+(?:\.[a-f0-9]{24})?$/;
 /** Beside a started entry, the most its sampler has seen: written by the sampler's thread, which its holder may be blocked behind. */
 const sampledFile = (id: string) => `${id}.peak`;
 
@@ -514,12 +525,13 @@ export function startedProblem(value: unknown): string | null {
   const job = value as StartedJob;
   if (typeof job !== "object" || job === null) return "not an object";
   if (job.version !== STARTED_VERSION) return `version ${JSON.stringify(job.version)} is not ${STARTED_VERSION}`;
-  if (typeof job.id !== "string" || typeof job.what !== "string") return "no id or what";
+  if (typeof job.id !== "string" || !START_ID.test(job.id) || typeof job.what !== "string") return "invalid id or missing what";
   if (!(PRIORITIES as readonly string[]).includes(job.rank) || typeof job.since !== "string") return "no rank or since";
   if (job.key !== null && typeof job.key !== "string") return "a key that is neither null nor a string";
   const owner = job.owner, measure = job.measure as Record<string, unknown>;
   if (typeof owner !== "object" || owner === null || !Number.isSafeInteger(owner.pid) || typeof owner.boot !== "string" || typeof owner.start !== "string") return "no owner";
   if (typeof measure !== "object" || measure === null || !(typeof measure.cgroup === "string" || Number.isSafeInteger(measure.tree))) return "no measure";
+  if (job.drain !== undefined && (job.drain !== true || typeof measure.cgroup !== "string")) return "invalid drain boundary";
   const bytes = (n: unknown) => n === null || (Number.isSafeInteger(n) && (n as number) >= 0);
   const borrowed = job.borrowed as unknown;
   const sources = borrowed === undefined || (typeof borrowed === "object" && borrowed !== null && !Array.isArray(borrowed)
@@ -577,12 +589,15 @@ export function growthDetail(job: Pick<AdmittedGrowth, "part" | "decided">): str
 
 const validStarted = (value: unknown): value is StartedJob => startedProblem(value) === null;
 
-/** The started jobs in `dir` whose owners still run; a departed owner's entry is removed. */
+/** Started jobs stay visible while the owner runs or its bound slice drains. */
 export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => boolean = alive): StartedJob[] {
   const jobs: StartedJob[] = [];
   for (const { value } of readEntries(dir, STARTED_DIR)) {
     if (!validStarted(value)) continue;
-    if (!isAlive(value.owner)) { leaveStarted(dir, value.id); continue; }
+    if (!isAlive(value.owner) && !(value.drain && "cgroup" in value.measure && scopeMayHold(value.measure.cgroup))) {
+      leaveStarted(dir, value.id);
+      continue;
+    }
     const sampled = readSampledPeak(dir, value.id);
     jobs.push(sampled === undefined ? value : { ...value, sampledPeak: sampled });
   }
@@ -590,14 +605,53 @@ export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => bo
   return jobs.sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
 }
 
+const beneath = (group: string, ancestor: string) => group === ancestor || group.startsWith(ancestor === "/" ? "/" : `${ancestor}/`);
+
+function measuresProcess(measure: JobMeasure, pid: number): boolean {
+  if ("tree" in measure) {
+    for (let current = pid; current > 0;) {
+      if (current === measure.tree) return true;
+      const stat = readProcessStat(current);
+      if (!stat?.live || stat.parent === current) return false;
+      current = stat.parent;
+    }
+    return false;
+  }
+  const group = processCgroup(pid);
+  return group !== null && beneath(group, measure.cgroup);
+}
+
+function readStart(dir: string, id: string): StartedJob | undefined {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(join(dir, STARTED_DIR, startedFile(id)), "utf8"));
+    if (validStarted(raw) && raw.id === id) {
+      const sampledPeak = readSampledPeak(dir, id);
+      return sampledPeak === undefined ? raw : { ...raw, sampledPeak };
+    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return undefined;
+}
+
+/** A rejected handoff confers no admission. The caller reports it and uses its own line. */
+export function parentClaim(dir: string, id: string | undefined, pid = process.pid):
+  { job: StartedJob; reason?: never } | { job?: never; reason: string } {
+  const reason = (why: string) => ({ reason: `${JOB_ENV} ${id ?? "(unset)"}: ${why}` });
+  if (!id) return reason("missing parent identity");
+  if (!START_ID.test(id)) return reason("malformed parent identity");
+  const tag = id.split(".")[1];
+  if (tag !== undefined && tag !== lineIdentity(dir)) return reason("foreign line");
+  const job = readStart(dir, id);
+  if (!job) return reason("stale or unknown start in this line");
+  if (!alive(job.owner)) return reason("dead parent");
+  if (!measuresProcess(job.measure, pid)) return reason("parent measure is not an ancestor of this process");
+  return { job };
+}
+
 /** A handoff is live only while its started job still measures this process. */
 export function startedJobCoversProcess(dir: string, id: string, pid: number): boolean {
-  const job = readStarted(dir).find(job => job.id === id);
-  if (!job) return false;
-  const { measure } = job;
-  if ("tree" in measure) return processTree(measure.tree).has(pid);
-  const group = processCgroup(pid);
-  return group !== null && (group === measure.cgroup || group.startsWith(`${measure.cgroup}/`));
+  return parentClaim(dir, id, pid).job !== undefined;
 }
 
 /** The line's live waiters and started jobs in `dir`, as a reader sees them now. */
@@ -659,6 +713,8 @@ export function apportion(parts: Readonly<Record<string, number>>, total: number
 export function leaveStarted(dir: string, id: string): void {
   rmSync(join(dir, STARTED_DIR, startedFile(id)), { force: true });
   rmSync(join(dir, STARTED_DIR, sampledFile(id)), { force: true });
+  if (START_ID.test(id))
+    rmSync(nestedDirectory(dir, id), { force: true, recursive: true });
 }
 
 /**
@@ -715,6 +771,156 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
   const held = Math.max(charge, job.sampledPeak ?? 0);
   if (job.peakBytes !== null && held <= job.peakBytes) return Math.max(0, job.peakBytes - charge);
   return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
+}
+
+const nestedDirectory = (dir: string, parent: string) => join(dir, STARTED_DIR, `${parent}.children`);
+type NestedNeed = { what: string; toCome: number; measure?: JobMeasure } | { what: string; measure: JobMeasure; peakBytes: number | null };
+type NestedChild = NestedNeed & { version: 1; owner: ProcessIdentity };
+const nestedBytes = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
+function isNestedChild(value: unknown): value is NestedChild {
+  const child = value as NestedChild;
+  return Boolean(child && child.version === 1 && typeof child.what === "string" &&
+    child.owner && Number.isSafeInteger(child.owner.pid) && typeof child.owner.start === "string" && typeof child.owner.boot === "string" &&
+    (child.measure === undefined || child.measure && typeof child.measure === "object" &&
+      ("cgroup" in child.measure ? typeof child.measure.cgroup === "string" : Number.isSafeInteger(child.measure.tree))) &&
+    ("toCome" in child ? nestedBytes(child.toCome) : child.measure && (child.peakBytes === null || nestedBytes(child.peakBytes))));
+}
+
+function nestedChildren(dir: string, job: StartedJob, prune = false): NestedChild[] {
+  const orphaned = job.drain && !alive(job.owner);
+  return readEntries(dir, join(STARTED_DIR, `${job.id}.children`)).flatMap(({ path, value }) => {
+    if (!isNestedChild(value)) return [];
+    if (alive(value.owner) || orphaned || (value.measure && "cgroup" in value.measure && scopeMayHold(value.measure.cgroup))) return [value];
+    if (prune && alive(job.owner)) rmSync(path, { force: true });
+    return [];
+  });
+}
+
+function measuredCharge(measure: JobMeasure, host: Pick<HostObservations, "cgroupCharge" | "processCharge">): number {
+  try { return jobCharge(measure, host); } catch { return 0; }
+}
+
+function containsMeasure(outer: JobMeasure, inner: JobMeasure): boolean {
+  if ("tree" in inner) return measuresProcess(outer, inner.tree);
+  return "cgroup" in outer && beneath(inner.cgroup, outer.cgroup);
+}
+
+/** Identical meters describe the same work. Disjoint meters add their
+ * remaining growth at the closest containing meter, or at the root. */
+function nestedRemaining(children: readonly NestedChild[], host: Pick<HostObservations, "cgroupCharge" | "processCharge">): number {
+  type Meter = { measure: JobMeasure; charge?: number; own: number; children: Meter[] };
+  const meters = new Map<string, Meter>();
+  let separate = 0;
+  for (const child of children) {
+    const measure = child.measure;
+    if (!measure) {
+      if ("toCome" in child) separate += child.toCome;
+      continue;
+    }
+    const key = "cgroup" in measure ? measure.cgroup : String(measure.tree);
+    let meter = meters.get(key);
+    if (!meter) {
+      meter = { measure, own: 0, children: [] };
+      meters.set(key, meter);
+    }
+    const remaining = "toCome" in child ? child.toCome :
+      jobGrowth({ peakBytes: child.peakBytes, toCome: null }, meter.charge ??= measuredCharge(measure, host));
+    meter.own = Math.max(meter.own, remaining);
+  }
+  const roots: Meter[] = [];
+  for (const meter of meters.values()) {
+    let parent: Meter | undefined;
+    for (const candidate of meters.values()) {
+      if (candidate === meter || !containsMeasure(candidate.measure, meter.measure)) continue;
+      if (parent === undefined || containsMeasure(parent.measure, candidate.measure)) parent = candidate;
+    }
+    (parent?.children ?? roots).push(meter);
+  }
+  const total = (siblings: readonly Meter[]): number =>
+    siblings.reduce((sum, meter) => sum + Math.max(meter.own, total(meter.children)), 0);
+  return separate + total(roots);
+}
+
+/** Children spend a single pool of unused growth. Only the excess is new growth. */
+export function effectiveJobGrowth(dir: string, job: StartedJob, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
+  charge: number): { bytes: number; excess: number } {
+  const own = jobGrowth(job, charge);
+  const children = nestedRemaining(nestedChildren(dir, job), host);
+  return { bytes: Math.max(own, children), excess: Math.max(0, children - own) };
+}
+
+const nestedMissFile = "forecast.peak";
+/** Highest demand the nested claims exposed beyond this start's forecast. */
+export function nestedForecastPeak(dir: string, id: string): number {
+  try {
+    const bytes = Number(readFileSync(join(nestedDirectory(dir, id), nestedMissFile), "utf8"));
+    return nestedBytes(bytes) ? bytes : 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return 0;
+  }
+}
+
+export class ParentClaimError extends Error {}
+type NestedGrowthClaim = {
+  release(): Promise<void>;
+};
+
+async function changeNested<T>(dir: string, change: () => T, signal?: AbortSignal): Promise<T> {
+  for (;;) {
+    signal?.throwIfAborted();
+    const lock = lockLine(dir);
+    if (lock) {
+      try { return change(); } finally { lock.release(); }
+    }
+    await pause(LOCK_RETRY_MS, undefined, { signal });
+  }
+}
+
+/**
+ * Attach growth to a live parent, without a waiter or a second started job.
+ * The line lock covers both a child's publication and the sum used to
+ * remember a forecast miss. A standalone gate already publishes its step
+ * forecasts on its own started entry.
+ */
+export async function claimNestedGrowth(dir: string, parent: string, host: HostObservations,
+  need: NestedNeed, signal?: AbortSignal): Promise<NestedGrowthClaim | null> {
+  const owner = processIdentity(process.pid);
+  if (!owner) throw new Error("this process has no identity in /proc");
+  const child: NestedChild = { ...need, owner, version: 1 };
+  const name = `${randomUUID()}.json`, folder = nestedDirectory(dir, parent);
+  const readParent = () => {
+    const claim = parentClaim(dir, parent);
+    if (!claim.job) throw new ParentClaimError(claim.reason);
+    return claim.job;
+  };
+  const publish = (job: StartedJob) => {
+    writeWhole(folder, name, child);
+    if (job.key === null) return;
+    const charge = measuredCharge(job.measure, host);
+    const { bytes, excess } = effectiveJobGrowth(dir, job, host, charge);
+    const needed = charge + bytes;
+    if (excess > 0 && needed > Math.max(job.peakBytes ?? 0, nestedForecastPeak(dir, parent))) {
+      writeWhole(folder, nestedMissFile, needed);
+      appendLog(dir, { kind: "nested-forecast-miss", id: parent, key: job.key, what: job.what, excess_bytes: excess, peak_bytes: needed });
+    }
+  };
+  const attached = await changeNested(dir, () => {
+    const job = readParent();
+    if (need.measure && !containsMeasure(job.measure, need.measure))
+      throw new ParentClaimError(`${JOB_ENV} ${parent}: nested measure ${JSON.stringify(need.measure)} is outside the parent measure`);
+    if (job.key === null && job.toCome !== null) return false;
+    nestedChildren(dir, job, true);
+    publish(job);
+    return true;
+  }, signal);
+  if (!attached) return null;
+  return {
+    release: () => changeNested(dir, () => {
+      rmSync(join(folder, name), { force: true });
+    }),
+  };
 }
 
 /** Which figure decides a nested run's growth still to come (`nestedRunForecast`). */
@@ -791,10 +997,9 @@ export function nestedRunForecaster(peakBytes: number | null): (inner: Parameter
 export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
   isAlive: (owner: ProcessIdentity) => boolean = alive): AdmittedGrowth[] {
   return readStarted(dir, isAlive).map(job => {
-    let charge: number;
-    try { charge = jobCharge(job.measure, host); } catch { charge = 0; }
+    const charge = measuredCharge(job.measure, host);
     const part = largestPart(job.parts);
-    return { id: job.id, what: job.what, rank: job.rank, bytes: jobGrowth(job, charge), ...(job.borrowed ? { borrowed: job.borrowed } : {}),
+    return { id: job.id, what: job.what, rank: job.rank, bytes: effectiveJobGrowth(dir, job, host, charge).bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
       ...(part ? { part } : {}), ...(job.decided ? { decided: job.decided } : {}) };
   });
 }
@@ -823,7 +1028,7 @@ export function lockLine(dir: string): FileLock | null {
 // The log.
 // ---------------------------------------------------------------------------
 
-export type LogRecord = { version: typeof LOG_VERSION; kind: "start" | "run-peak" | "landing-pressure" | "oom-retry" | "rust-test-forecast-miss"; at: string } & Record<string, unknown>;
+export type LogRecord = { version: typeof LOG_VERSION; kind: "start" | "run-peak" | "landing-pressure" | "oom-retry" | "rust-test-forecast-miss" | "nested-forecast-miss"; at: string } & Record<string, unknown>;
 
 const unwritable = new Set<string>();
 
@@ -1213,7 +1418,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
  */
 export type LineWait = { id: string; what: string; rank: Priority; since: string };
 function processCgroup(pid: number): string | null {
-  try { return readFileSync(`/proc/${pid}/cgroup`, "utf8").split("\n").find(line => line.startsWith("0::"))?.slice(3) ?? null; }
+  try { return /^0::(\/.*)$/m.exec(readProcessCgroup(pid))?.[1] ?? null; }
   catch { return null; }
 }
 

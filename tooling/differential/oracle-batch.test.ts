@@ -64,17 +64,27 @@ class OracleWorker{
 mock.module(${JSON.stringify(emit)},{namedExports:{...await import(${JSON.stringify(emit)}),OracleWorker,TypeScriptDiagnosticError:class extends Error{}}});
 const {prepareOracles,preparedOracle}=await import(${JSON.stringify(batch)});
 const {CaseBudgetError,PressureError,publishPressure}=await import(${JSON.stringify(new URL('../gate/step-result.ts',import.meta.url).href)});
+const {admitJob,recordJobPeak}=await import(${JSON.stringify(new URL('../gate/job-admission.ts',import.meta.url).href)});
+const {lineStatus}=await import(${JSON.stringify(new URL('../gate/admit.ts',import.meta.url).href)});
 const budget=mode==='timeout'||mode==='memory-cap';
 const requests=[{key:'case',options:{entry:join(root,'input.ts'),directory:join(root,'emit')}}];
 if(budget)requests.push({key:'next',options:{entry:join(root,'next.ts'),directory:join(root,'following')}});
+const env=${testEnvironmentHandoff(["NTS_MACHINE_JOB","NTS_GATE_STEP","NTS_GATE_STEP_ATTEMPT","NTS_GATE_STEP_RESULT","NTS_GATE_STEP_MEMORY_BYTES"])};
 const prepare=()=>prepareOracles(requests,{
-  directory:join(root,'preparation'),toolchain:root,workers:1,env:${testEnvironmentHandoff(["NTS_MACHINE_JOB","NTS_GATE_STEP","NTS_GATE_STEP_ATTEMPT","NTS_GATE_STEP_RESULT","NTS_GATE_STEP_MEMORY_BYTES"])},memoryBytes:mode==='memory-cap'?128*2**20:2*2**30});
+  directory:join(root,'preparation'),toolchain:root,workers:1,env,memoryBytes:mode==='memory-cap'?128*2**20:2*2**30});
 if(mode==='pressure'){
-  await assert.rejects(prepare(),error=>{
-    assert.ok(error instanceof PressureError,String(error));
-    assert.match(error.message,/aggregate reservation is smaller/);
-    publishPressure(error);return true;
-  });
+  assert.equal(recordJobPeak('oracle-preparation',6*2**30,env),undefined);
+  const outer=await admitJob({key:'oracle-batch-parent',what:'oracle batch parent'},{env});
+  try{
+    await assert.rejects(prepare(),error=>{
+      assert.ok(error instanceof PressureError,String(error));
+      assert.match(error.message,/aggregate reservation is smaller/);
+      publishPressure(error);return true;
+    });
+    const [remaining]=lineStatus(env).started;
+    assert.equal(remaining.id,outer.id);
+    assert.equal(remaining.nested_excess_bytes,0);
+  }finally{outer.release();await outer.closed;}
   const verdict=JSON.parse(readFileSync(process.env.NTS_GATE_STEP_RESULT));
   assert.equal(verdict.kind,'memory-pressure');assert.equal(verdict.verdict,'INSTRUMENT');
   assert.equal(existsSync(join(root,'preparation/members.json')),false,'pressure publishes no case row');

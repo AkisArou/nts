@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {dirname,join,relative} from 'node:path';
+import {writeFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {
   CaseBudgetError,captureDependencies,dependencyCleanupFailure,dependencyPackageInventory,
@@ -12,6 +13,11 @@ import {assertOracleProducerSource} from './oracle-workspace-fixture.ts';
 import {observed,requiredObservation} from './oracle-test-observations.ts';
 import {compileRuntimeRepositoryClaims} from '../gate/rust-input-claims.ts';
 import type {DependencyEntry} from '../inputs/dependency-inventory.ts';
+import {generatedJavaScript} from '../gate/generated-javascript.ts';
+import {fixtureEnvironment,testEnvironmentHandoff} from '../gate/test-environment.ts';
+import {ownMemoryEnv} from '../gate/test-memory.ts';
+import {testScratch} from '../gate/test-scratch.ts';
+import {spawnTest} from '../gate/test-wait.ts';
 
 import {dependencyObservations as fixture,digest,ROOT,RUN,PACKAGE,COMMAND,VALUE,UNREAD,PRODUCER,NODE,FILES,canonical} from './oracle-dependency-observations-fixture.ts';
 
@@ -170,6 +176,46 @@ test('a real failed producer drains and leaves no disk wait',async()=>{
   assert.match(f.required(join(directory,'failed.json')).toString(),/tooling-setup/);
   assert.equal(f.waits.size,0);assert.equal(f.leases.size,0);assert.equal(f.locks.size,0);
   assert.equal(f.io.exists(join(directory,'ready.json')),false);
+});
+
+test('a thrown dependency capture returns its nested growth before the caller exits',t=>{
+  const root=testScratch(t,'failed-capture-growth'), script=join(root,'throw.mjs');
+  const memory=new URL('../census/worker-memory.ts',import.meta.url).href;
+  writeFileSync(script,generatedJavaScript(`
+import assert from "node:assert/strict";
+import {mock} from "node:test";
+import {admitJob,recordJobPeak} from ${JSON.stringify(new URL('../gate/job-admission.ts',import.meta.url).href)};
+import {lineStatus} from ${JSON.stringify(new URL('../gate/admit.ts',import.meta.url).href)};
+const GiB=2**30,env=${testEnvironmentHandoff()};
+assert.equal(recordJobPeak("capture-parent",2*GiB,env),undefined);
+assert.equal(recordJobPeak("oracle-dependency-capture",6*GiB,env),undefined);
+const parent=await admitJob({key:"capture-parent",what:"capture parent"},{env});
+const failure=Error("fixture capture initialization failed");
+const real=await import(${JSON.stringify(memory)});
+mock.module(${JSON.stringify(memory)},{namedExports:{...real,MemoryRun:class{
+  constructor(){
+    const [row]=lineStatus(env).started;
+    assert.equal(row.id,parent.id);
+    assert.equal(row.to_come_bytes,6*GiB);
+    throw failure;
+  }
+}}});
+try{
+  const {runDependencyBuild}=await import(${JSON.stringify(new URL('./oracle-dependencies.ts',import.meta.url).href)});
+  await assert.rejects(runDependencyBuild(${JSON.stringify(fixture().cap('throws'))},"",env,undefined,()=>{}),error=>error===failure);
+  const [row]=lineStatus(env).started;
+  assert.equal(row.id,parent.id);
+  assert.equal(row.to_come_bytes,2*GiB);
+  assert.equal(row.nested_excess_bytes,0);
+}finally{
+  parent.release();
+  await parent.closed;
+}
+`));
+  const result=spawnTest(process.execPath,['--experimental-test-module-mocks',script],{
+    encoding:'utf8',env:ownMemoryEnv(join(root,'memory'),fixtureEnvironment(t)),
+  });
+  assert.equal(result.status,0,result.stdout+result.stderr);
 });
 
 test('canceling an admission wait ends its wait record',async()=>{

@@ -100,7 +100,7 @@ import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInst
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
-import {admitLive,gateRunEntry,gateRunWaiting,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
+import {admitLive,claimNestedGrowth,gateRunEntry,gateRunWaiting,appendLog,gib,JOB_ENV,leaveStarted,lineDir,newJobId,parentClaim,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
 import {stepsGrowth, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
@@ -176,7 +176,7 @@ let env = process.env;
 // The started job the run runs inside (an admit.ts job's, an outer gate
 // step's), handed with the slice that job measures: the run keeps both as
 // owned values (runParentHandoff), so its step slices nest in that job.
-const LAUNCHER_JOB = process.env[JOB_ENV] || undefined;
+let launcherJob = process.env[JOB_ENV];
 const color = (code, text) => `\x1b[${code}m${text}\x1b[0m`;
 
 // ---------------------------------------------------------------------------
@@ -245,7 +245,19 @@ const standalone = !env[ENVIRONMENT_CONTEXT];
 // The launcher's job and its slice are owned values of the run. A job
 // without its slice is refused before anything runs, as a tooling-setup
 // instrument the command entry publishes (runParentHandoff).
-let normalized = gateEnvironment(argSteps.length && standalone ? {...env,NTS_GATE_STEPS:argSteps.join(" ")} : env, { run: RUN_DIR, standalone, oracleAdmissionContext: "gate", oracleRoot: ROOT, owned: runParentHandoff(env) });
+let parentHandoff = runParentHandoff(env);
+if (launcherJob !== undefined) {
+  const claim = parentClaim(lineDir(env), launcherJob);
+  if (!claim.job) {
+    process.stderr.write(`memory: gate run ${RUN_DIR}: ${claim.reason}; waiting in its own line\n`);
+    env = { ...env };
+    delete env[JOB_ENV];
+    delete env.NTS_TOOLING_SLICE;
+    launcherJob = undefined;
+    parentHandoff = {};
+  }
+}
+let normalized = gateEnvironment(argSteps.length && standalone ? {...env,NTS_GATE_STEPS:argSteps.join(" ")} : env, { run: RUN_DIR, standalone, oracleAdmissionContext: "gate", oracleRoot: ROOT, owned: parentHandoff });
 env = normalized.env;
 // In-process provisioning resolves tools through the run's canonical PATH too.
 if (env.PATH === undefined) delete process.env.PATH;
@@ -479,7 +491,7 @@ function stepCompiler(step) {
 function stepEnv(step, slots, scope, startupDirectory) {
   // The step runs inside the run's slice and the run's started job: a tool in
   // it that is admitted runs inside the run instead of waiting in the line again.
-  const owned={NTS_TOOLING_SLICE:scope.slice,[JOB_ENV]:runJob?.id??LAUNCHER_JOB,[WORKER_STARTUP_DIRECTORY]:startupDirectory};
+  const owned={NTS_TOOLING_SLICE:scope.slice,[JOB_ENV]:runJob?.id??launcherJob,[WORKER_STARTUP_DIRECTORY]:startupDirectory};
   if(['typescript-c','typescript-llvm','typescript-jvm'].includes(step.name)){
     // Only the successful prerequisite's run-owned root may issue this
     // handoff. A caller's shell variable is never a reference authority.
@@ -713,7 +725,7 @@ function used(includeElastic = true) {
   let slots = 0, fe = 0, riding = 0;
   const locks = new Set();
   let elastic = 0;
-  for (const [name, r] of [...running, ...(admitting ? [[admitting.step.name, admitting]] : [])]) {
+  for (const [name, r] of [...running, ...(admitting && !running.has(admitting.step.name) ? [[admitting.step.name, admitting]] : [])]) {
     const s = BY_NAME.get(name);
     if (s.lock) locks.add(s.lock);
     if (r.elastic) {
@@ -1221,12 +1233,12 @@ function publishToCome(drained = false) {
  */
 function registerRun() {
   capacity = host.memory().totalBytes - 2 * GiB;
-  if (LAUNCHER_JOB || !scopes) return;
+  if (launcherJob !== undefined || !scopes) return;
   const owner = processIdentity(process.pid);
   if (owner === null) throw new Error("this process has no identity in /proc");
-  const dir = lineDir(env), id = randomUUID();
+  const dir = lineDir(env), id = newJobId(dir);
   /** @type {import('./live-admission.ts').StartedJob} */
-  const entry = { version: STARTED_VERSION, id, rank: PRIORITY, what: `gate run ${RUN_DIR}`, key: null, owner, measure: { cgroup: scopes.group },
+  const entry = { version: STARTED_VERSION, id, rank: PRIORITY, what: `gate run ${RUN_DIR}`, key: null, owner, measure: { cgroup: scopes.group }, drain: true,
     peakBytes: null, toCome: 0, since: new Date().toISOString() };
   writeStarted(dir, entry);
   runJob = { dir, id, entry };
@@ -1245,15 +1257,21 @@ function admitStart(step, slots, rider) {
   // Its wait is published before it is decided: a controller outside the line holds lower ranks behind it.
   publishToCome();
   const { peak, borrowed } = admissionForecast(step, slots);
-  admitLive({ rank: PRIORITY, what: `${step.name} of gate run ${RUN_DIR}`, dir: runJob?.dir ?? lineDir(env), host, signal: controller.signal, commit,
+  const startAdmission = launcherJob !== undefined
+    ? Promise.resolve({ waitedMs: 0 })
+    : admitLive({ rank: PRIORITY, what: `${step.name} of gate run ${RUN_DIR}`, dir: runJob?.dir ?? lineDir(env), host, signal: controller.signal, commit,
     forecast: { peakBytes: peak ?? null, borrowed },
-    report: (line) => process.stdout.write(`  ${line}\n`) }).then(started => {
-    admitting = null;
+    report: (line) => process.stdout.write(`  ${line}\n`) });
+  startAdmission.then(async started => {
     if (started.waitedMs >= 1000) { memoryRecord.starts_waited++; memoryRecord.waited_s += (host.now() - asked) / 1000; }
-    if (stopping) { finish(step.name, "NOT RUN", interrupted ?? "stopped", { stopped: true }); if (running.size === 0 && auditPending.size === 0) done(); return; }
-    start(step, slots, rider);
-    schedule();
-  }, error => {
+    if (!stopping) await start(step, slots, rider, controller.signal);
+    admitting = null;
+    if (!stopping) schedule();
+    else {
+      if (!running.has(step.name) && !results.has(step.name)) finish(step.name, "NOT RUN", interrupted ?? "stopped", { stopped: true });
+      if (running.size === 0 && auditPending.size === 0) done();
+    }
+  }).catch(error => {
     admitting = null;
     publishToCome();
     if (controller.signal.aborted) {
@@ -1344,7 +1362,8 @@ function schedule() {
   if (pending.length === 0 && running.size === 0 && !admitting && auditPending.size === 0) done();
 }
 
-function start(step, slots, rider = false) {
+/** @param {typeof STEPS[number]} step @param {number} slots @param {AbortSignal} signal */
+async function start(step, slots, rider = false, signal) {
   const bound = boundOf(step);
   const testUnits=step.name==='tests'&&rustTests?testForecast(slots):undefined;
   let scope;
@@ -1356,7 +1375,7 @@ function start(step, slots, rider = false) {
     finish(step.name, "INSTRUMENT", `step scope setup failed: ${error.message}`, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT" } });
     report(step.name); stop(`step scope setup failed: ${error.message}`); return;
   }
-  try{diagnostics?.beginStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);stop(`host observation: ${error}`);return;}
+  try{diagnostics?.beginStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);await scope.drain();stop(`host observation: ${error}`);return;}
   // The limits above it as it starts: a kill it suffers with none of them reached is the machine's (killCause).
   const ancestorsAtStart = ancestorOoms(host, scope.group);
   // The bound samples the step's slice: what it ran, and how long it was
@@ -1369,28 +1388,42 @@ function start(step, slots, rider = false) {
   };
   let firstCpu;
   try { firstCpu = sampleCpu(); }
-  catch (error) {if(isCommandExit(error))throw error; stop(`host observation: ${step.name}'s CPU: ${error}`); return; }
+  catch (error) {if(isCommandExit(error))throw error; await scope.drain(); stop(`host observation: ${step.name}'s CPU: ${error}`); return; }
   const log = join(RUN_DIR, `${step.name}.log`);
   const timeFile = join(RUN_DIR, `${step.name}.gnu-time`);
   rmSync(join(RUN_DIR, `${step.name}.instrument.json`), { force: true });
-  const fd = openSync(log, "w");
   let cmd = countCommand !== undefined && step.name === NATIVE_COUNTS_STEP
     ? [process.execPath, countCommand, "--probe", countCommit ?? "", "--snapshot-digest", countSnapshot ?? ""]
     : ["sh", join(HERE, "all.sh"), "--call", step.name];
   if (existsSync("/usr/bin/time")) cmd = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", timeFile, ...cmd];
   if (!step.favoured && FAVOURED_PLANNED()) cmd = ["nice", "-n", "5", ...cmd];
   const launch = scope.command(cmd[0], cmd.slice(1));
-  // Its window opens before its first process can write.
-  treeAudit?.started(step.name);
-  const child = spawn(launch.command, launch.args, {
-    cwd: ROOT,
-    env: stepEnv(step, slots, scope, startupDirectory),
-    stdio: ["ignore", fd, fd],
-    detached: true,
-  });
-  closeSync(fd);
-  const started = Date.now();
   const { peak: chargeForecast, borrowed } = admissionForecast(step, slots);
+  /** @type {Awaited<ReturnType<typeof claimNestedGrowth>>} */
+  let claim = null;
+  let child;
+  try {
+    if (launcherJob !== undefined) claim = await claimNestedGrowth(lineDir(env), launcherJob, host,
+      { what: step.name, measure: { cgroup: scope.group }, peakBytes: chargeForecast ?? null }, signal);
+    signal.throwIfAborted();
+    const fd = openSync(log, "w");
+    try {
+      // Its window opens before its first process can write.
+      treeAudit?.started(step.name);
+      child = spawn(launch.command, launch.args, {
+        cwd: ROOT,
+        env: stepEnv(step, slots, scope, startupDirectory),
+        stdio: ["ignore", fd, fd],
+        detached: true,
+      });
+    } finally { closeSync(fd); }
+  } catch (error) {
+    if (isCommandExit(error)) throw error;
+    await scope.drain();
+    await claim?.release();
+    throw error;
+  }
+  const started = Date.now();
   const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peak: undefined, charge: 0, chargeForecast, borrowed };
   running.set(step.name, owned);
   markTimeline(step.name, "start");
@@ -1505,7 +1538,7 @@ function start(step, slots, rider = false) {
     sampleStep(step.name, owned);
     let drained, cleanupError, entered, entryError;
     try { entered = scope.entry(); } catch (error) {if(isCommandExit(error))throw error; entryError = `step scope entry was not proved: ${error.message}`; }
-    try { drained = await scope.drain(); }
+    try { drained = await scope.drain(); await claim?.release(); }
     catch (error) {if(isCommandExit(error))throw error;
       if(relinquished())return;
       cleanupError = `step scope cleanup failed: ${error.message}`;
@@ -1859,7 +1892,7 @@ async function writeSummary() {
     // The run's memory: its rank, its registration in the machine's line,
     // the most it held, how long its step starts waited in the line, and the
     // steps with no measured peak in this target's history.
-    memory: { priority: PRIORITY, job: runJob?.id ?? LAUNCHER_JOB ?? null, capacity_bytes: capacity, ...memoryRecord,
+    memory: { priority: PRIORITY, job: runJob?.id ?? launcherJob ?? null, capacity_bytes: capacity, ...memoryRecord,
       history: HISTORY_FILE, unmeasured: unmeasured() },
     requested: plan,
     accept_skip: [...ACCEPT_SKIP],

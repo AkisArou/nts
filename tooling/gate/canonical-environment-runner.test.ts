@@ -1,7 +1,7 @@
-import { testUserManager, spawnTestUnit } from "./test-unit.ts";
+import { startTestUnit, testUserManager, spawnTestUnit } from "./test-unit.ts";
 // One gate process proves canonical handoff, owned observations, summary and drain.
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {test,type TestContext} from 'node:test';
 import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -13,24 +13,27 @@ import {copyModuleClosure,overrideStagedModule} from './module-closure-fixture.t
 import {runTemporaryIdentity} from './run-temporary.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
-import {spawnTest} from './test-wait.ts';
+import {spawnTest,waitFor} from './test-wait.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {LEGACY_NATIVE_COUNTS_SKIP,STANDING_GATE_POLICY} from './verdict-policy.ts';
-import {JOB_ENV} from './live-admission.ts';
+import {admitLive,alive,JOB_ENV,processIdentity,readLine,readStarted,STARTED_VERSION,writeStarted} from './live-admission.ts';
+import {hostObservations} from './host-observations.ts';
+import {ownMemory} from './test-memory.ts';
+import {writeCostHistory,historyFile,readCostHistory} from './step-scheduling.ts';
+import {describeStatus,lineStatus} from './admit.ts';
 import {RANK_SLICES} from './ranks.ts';
-import {fixtureToolingSlice} from './tooling-slice-fixture.ts';
 
 // The runner seals oracle dependencies through this stand-in, which records
 // that it was called; the step script below is each step's whole command.
-function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string,workspaceCompiler=false,standaloneArgs?:readonly string[],launcher:Record<string,string>={}){
+function stageRunner(t:TestContext,name:string,steps:string,stepScript:string,workspaceCompiler=false,standaloneArgs?:readonly string[],wrapped=false){
   const {dir:run,root,git}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   const acceptedBase=git(['rev-parse','refs/heads/main']);
   const foreign=standaloneArgs?scratchRepo(t,`${name}-foreign`):undefined;
   if(foreign)assert.notEqual(foreign.commit({'foreign':'foreign main'},'advance foreign main'),acceptedBase);
   mkdirSync(gate,{recursive:true});
-  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/test-scratch.ts'],root);
+  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/test-scratch.ts',...(wrapped?['tooling/gate/admit.ts']:[])],root);
   overrideStagedModule(root,'tooling/gate/canonical-environment.ts',staged=>generatedJavaScript(
     `export * from ${JSON.stringify(staged)};
 import {writeFileSync} from 'node:fs';
@@ -71,15 +74,21 @@ fi
     handoff.report.host.NTS_ORACLE_DEPENDENCIES=cap;
     return {planned,env:{...planned.env,[ENVIRONMENT_CONTEXT]:JSON.stringify(handoff),NTS_ORACLE_DEPENDENCIES:cap}};
   };
-  const {env,planned}=foreign?{env:{...hostEnvironment(base),NTS_GATE_RUN_DIR:directory,GIT_DIR:join(foreign.root,'.git'),...launcher},planned:undefined}:prepared();
+  const {env,planned}=foreign?{env:{...hostEnvironment(base),NTS_GATE_RUN_DIR:directory,GIT_DIR:join(foreign.root,'.git'),...(wrapped?memory:{})},planned:undefined}:prepared();
   const unit='nts-1152-canonical-canary-'+run.split('/').pop()!+'.service';
   t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
-  const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
+  const args=['--quiet','--pipe','--wait','--collect','--unit='+unit,
     '-p','LimitCORE=0','-p','CPUWeight=20','--working-directory='+root,
-    // A launcher's slice holds the run, as admit.ts's slice holds its command.
-    ...(launcher.NTS_TOOLING_SLICE?['--slice='+launcher.NTS_TOOLING_SLICE]:[]),
     ...Object.entries(env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
-    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs'),...(standaloneArgs??[])], { env:fixtureEnvironment(t) });
+    'taskset','-c','0-3,6-31',process.execPath,
+    ...(wrapped?[join(gate,'admit.ts'),'--key','nested-gate','--',process.execPath]:[]),
+    join(gate,'run.mjs'),...(standaloneArgs??[])];
+  return {acceptedBase,args,directory,planned,memory,root,run};
+}
+
+function runnerFixture(...options:Parameters<typeof stageRunner>){
+  const {acceptedBase,args,directory,planned,memory}=stageRunner(...options);
+  const actual=spawnTestUnit(args,{env:fixtureEnvironment(options[0])});
   const summary=JSON.parse(readFileSync(join(directory,"summary.json"),"utf8"));
   const step=(name:string)=>summary.steps.find((row:{name:string})=>row.name===name);
   return {acceptedBase,actual,directory,planned,summary,step,memory,sealed:existsSync(join(directory,'sealed'))};
@@ -113,17 +122,83 @@ writeFileSync(env.NTS_GATE_RUN_DIR+'/accepted-'+env.NTS_GATE_STEP+'.json',JSON.s
 // names the steps measures them. A run that kept the job and lost the slice put
 // its steps in a sibling rank slice, outside the job, and every oracle step was
 // refused.
-test('an admitted standalone gate roots its steps in the slice its job measures',t=>{
-  // A started slice bound to this test, as admit.ts starts its command's.
-  const job='0b8d6a2c-3f4e-4a5b-9c6d-7e8f9a0b1c2d',{slice}=fixtureToolingSlice(t);
-  const {actual,summary}=runnerFixture(t,'admitted-run','records test-host','',false,['records','test-host'],
-    {[JOB_ENV]:job,NTS_TOOLING_SLICE:slice});
-  assert.equal(actual.status,0,actual.stdout+actual.stderr);
-  assert.equal(summary.memory.job,job);
-  assert.deepEqual(summary.steps.map((row:{name:string})=>row.name).sort(),['records','test-host']);
-  for(const row of summary.steps){
-    assert.ok(row.scope.slice.startsWith(slice.slice(0,-6)+'-'),`${row.name} runs in ${row.scope.slice}, outside ${slice}`);
-    assert.ok(row.scope.group.includes(`/${slice}/`),row.scope.group);
+test('admit runs a nested gate with one charge while an unrelated contender waits',async t=>{
+  const wait=JSON.stringify(new URL('./test-wait.ts',import.meta.url).href);
+  const {args,directory,memory,run,root}=stageRunner(t,'admitted-run','records',`
+import {existsSync,writeFileSync} from 'node:fs';
+import {waitFor} from ${wait};
+const directory=process.env.NTS_GATE_RUN_DIR;
+writeFileSync(directory+'/nested-ready',process.env.${JOB_ENV});
+await waitFor('nested step release',()=>existsSync(directory+'/nested-finish'));
+`,false,['records'],true);
+  const dir=memory.NTS_MEMORY_LEDGER, host=hostObservations(memory), GiB=2**30;
+  // As in the full check, the candidate gets a private line while its
+  // supervisor's whole-run entry stays in the machine line.
+  const machine=ownMemory(join(run,'machine')).NTS_MEMORY_LEDGER, measuredRun=randomUUID();
+  const owner=processIdentity(process.pid);
+  assert.ok(owner);
+  writeStarted(machine,{version:STARTED_VERSION,id:measuredRun,rank:'full-check',what:'full-check core',key:'full-check-core',
+    owner,measure:{tree:process.pid},peakBytes:12*GiB,toCome:null,since:new Date().toISOString()});
+  const machineBefore=readStarted(machine);
+  const history=historyFile(memory);
+  assert.equal(writeCostHistory(history,{jobs:[{key:'nested-gate',peak:6*GiB}],
+    steps:[{name:'records',memory:{unit:'step',peak:8*GiB}}]}),undefined);
+  ownMemory(join(run,'memory'),{availableKiB:8*GiB/1024});
+  const unitEnv=fixtureEnvironment(t);
+  const running=startTestUnit(args,{env:unitEnv});
+  const ready=join(directory,'nested-ready'), finish=join(directory,'nested-finish');
+  const abort=new AbortController();
+  let contender:Promise<unknown>|undefined;
+  try{
+    await waitFor('outer gate job in its own line',()=>readStarted(dir).some(job=>job.key==='nested-gate'),{stopped:running.stopped});
+    const [parent]=readStarted(dir);
+    assert.ok(parent&&'cgroup' in parent.measure);
+    contender=admitLive({dir,host,rank:'agent',what:'unrelated contender',signal:abort.signal,report:()=>{}}).catch(error=>{
+      if(!abort.signal.aborted)throw error;
+    });
+    const waiters=()=>readLine(dir,alive);
+    await waitFor('unrelated work waiting',()=>waiters().some(row=>row.what==='unrelated contender'),{stopped:running.stopped});
+    const nestedWaiter=()=>waiters().find(row=>row.what.startsWith('records of gate run '));
+    await waitFor('nested step starts or queues',()=>existsSync(ready)||nestedWaiter()!==undefined,{stopped:running.stopped});
+    assert.equal(nestedWaiter(),undefined,`nested step queued behind its parent\n${describeStatus(lineStatus(memory))}`);
+    assert.equal(readFileSync(ready,'utf8'),parent.id);
+    const [visible]=lineStatus(memory).started;
+    assert.deepEqual(readStarted(dir).map(entry=>entry.id),[parent.id]);
+    assert.deepEqual(readStarted(machine),machineBefore);
+    assert.deepEqual(readLine(machine,alive),[]);
+    assert.ok(visible&&visible.nested_excess_bytes>0,describeStatus(lineStatus(memory)));
+    assert.match(describeStatus(lineStatus(memory)),/nested excess/);
+    // An outside caller presenting the real capability must still enter the line.
+    const forged=startTestUnit([...args.slice(0,args.indexOf('taskset')).filter(arg=>!arg.startsWith('--unit=')),
+      '--unit='+`nts-1101-forged-${run.split('/').pop()!}.service`, `--setenv=${JOB_ENV}=${parent.id}`,
+      'taskset','-c','0-3,6-31',process.execPath,join(root,'tooling/gate/admit.ts'),'--key','forged-probe','--what','forged probe','--',process.execPath,'--version'],
+      {env:unitEnv});
+    const unit=`nts-1101-forged-${run.split('/').pop()!}.service`;
+    try{
+      await waitFor('forged claim waiting like unrelated work',()=>waiters().some(row=>row.what==='forged probe'),{stopped:forged.stopped});
+      assert.deepEqual(readStarted(dir).map(entry=>entry.id),[parent.id]);
+      testUserManager('systemctl',['stop',unit]);
+      assert.match((await forged.ended).stderr,/not an ancestor.*waiting in its own line/);
+    }finally{
+      testUserManager('systemctl',['stop',unit]);
+      await forged.ended;
+    }
+    writeFileSync(finish,'');
+    const result=await running.ended;
+    assert.equal(result.status,0,result.stdout+result.stderr);
+    const summary=JSON.parse(readFileSync(join(directory,'summary.json'),'utf8'));
+    assert.equal(summary.memory.job,parent.id);
+    assert.ok(summary.steps[0].scope.group.startsWith(parent.measure.cgroup+'/'));
+    assert.ok((readCostHistory(history).jobs.get('nested-gate')?.observations.at(-1)?.peak??0)>=8*GiB);
+    await contender;
+    assert.deepEqual(readStarted(dir),[]);
+    assert.deepEqual(readStarted(machine),machineBefore);
+  }finally{
+    abort.abort();
+    if(existsSync(directory))writeFileSync(finish,'');
+    testUserManager('systemctl',['stop','nts-1152-canonical-canary-'+run.split('/').pop()!+'.service']);
+    await running.ended;
+    await contender;
   }
 });
 

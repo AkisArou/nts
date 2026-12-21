@@ -32,8 +32,8 @@
 // retried again. A command ended by a signal it was passed is never retried.
 //
 // Started inside another job (JOB_ENV, set for a gate step's tools and an
-// admit.ts command's), it runs at once inside that one, registers nothing,
-// and becomes the command (execve), as its retry belongs to the job outside.
+// admit.ts command's), it runs at once inside that one, attaches its growth
+// there and becomes the command (execve), as its retry belongs to the job outside.
 //
 // With `--measurement-lock` (with-lock.sh), it also takes the measurement
 // CPUs: their queue is waited in outside the line, so a CPU wait holds nobody
@@ -49,11 +49,12 @@
 import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
-import { HostObservationError, hostObservations, type HostObservations } from "./host-observations.ts";
-import { admitLive, alive, appendLog, describeLandingForecast, gib, growthDetail, JOB_ENV, jobCharge, jobGrowth, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
+import { HostObservationError, hostObservations, scopeMayHold, type HostObservations } from "./host-observations.ts";
+import { admitLive, alive, appendLog, claimNestedGrowth, describeLandingForecast, effectiveJobGrowth, gib, growthDetail, JOB_ENV, jobCharge, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
+  nestedForecastPeak, newJobId, parentClaim, ParentClaimError, type StartedJob,
   parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
   type GrowthPart, type LandingForecast, type NestedDecision } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
@@ -245,12 +246,21 @@ async function takeJoint(dir: string, joint: JointAdmission, signal: AbortSignal
 /** Inside another job: take the CPUs if asked, then become the command.
  * The existing unit carries the handoff unless rankedScopeArgs binds and
  * registers a new scope for a cap or a move to the rank hierarchy. */
-async function insideJob(options: Options, file: string, joint: (JointAdmission & { close(): void }) | undefined): Promise<void> {
+async function insideJob(options: Options, file: string, parent: StartedJob, host: HostObservations,
+  forecast: ReturnType<typeof keyForecast>, joint: (JointAdmission & { close(): void }) | undefined): Promise<void> {
   const placement = (() => {
     try { return rankedScopeArgs(options.priority, process.env, options.memoryMax === undefined ? {} : { memoryMax: String(options.memoryMax) }); }
     catch (error) { throw new Refusal(`cannot place the command among the ranks' work: ${(error as Error).message}`, 125); }
   })();
   const launcher = placement === null ? null : locate("systemd-run");
+  const slice = placement?.find(arg => arg.startsWith("--slice="))?.slice("--slice=".length);
+  if ("cgroup" in parent.measure && placement !== null) {
+    const ancestor = basename(parent.measure.cgroup);
+    if (slice !== ancestor && !(ancestor.endsWith(".slice") && slice?.startsWith(ancestor.slice(0, -6) + "-"))) {
+      joint?.close();
+      throw new ParentClaimError(`${JOB_ENV} ${parent.id}: the command's scope would leave the parent measure`);
+    }
+  }
   const execve = process.execve?.bind(process);
   if (execve === undefined) throw new Refusal(`node ${process.version} cannot become another program (process.execve)`, 125);
   prepareCommandExec();
@@ -263,13 +273,20 @@ async function insideJob(options: Options, file: string, joint: (JointAdmission 
   }
   const caller = rankForOom(options.priority, say);
   const program = invocation(file, options.args);
+  let claim;
+  try {
+    claim = await claimNestedGrowth(lineDir(), parent.id, host, { what: options.what, measure: { tree: process.pid }, peakBytes: forecast.peakBytes });
+  } catch (error) {
+    joint?.close();
+    throw error;
+  }
   try {
     if (placement !== null) {
-      const slice = placement.find(arg => arg.startsWith("--slice="))?.slice("--slice=".length);
       execve(launcher!, ["systemd-run", ...placement, ...scopedInvocation(program, slice, caller)], process.env);
     }
     else execve(program[0]!, [program[0] === "/bin/sh" ? "sh" : options.command, ...program.slice(1)], process.env);
   } catch (error) {
+    await claim?.release();
     joint?.close();
     throw new Refusal(`cannot run ${options.command}: ${(error as Error).message}`, 126);
   }
@@ -281,20 +298,34 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   const options = parse(argv);
   const file = locate(options.command);
   const measurement = () => options.measurement && measurementAdmission({ ...options.measurement, priority: options.priority, report: say });
-  if (process.env[JOB_ENV]) { await insideJob(options, file, measurement()); return undefined; }
-  const launcher = locate("systemd-run");
   const env = process.env, host = hostObservations(env), dir = lineDir(env);
+  const forecast = keyForecast(options.key, env);
+  const parent = env[JOB_ENV];
+  if (parent !== undefined) {
+    try {
+      const inherited = parentClaim(dir, parent);
+      if (!inherited.job) throw new ParentClaimError(inherited.reason);
+      await insideJob(options, file, inherited.job, host, forecast, measurement());
+      return undefined;
+    }
+    catch (error) {
+      if (!(error instanceof ParentClaimError)) throw error;
+      say(`memory: ${options.what}: ${error.message}; waiting in its own line`);
+      delete env[JOB_ENV];
+      delete env.NTS_TOOLING_SLICE;
+    }
+  }
+  const launcher = locate("systemd-run");
   let owner: string;
   try { owner = requireOwnUnit(); } catch (error) { throw new Refusal(`cannot place the command among the ranks' work: ${(error as Error).message}`, 125); }
-  const forecast = keyForecast(options.key, env);
   const caller = rankForOom(options.priority, say);
   const waiting = new AbortController();
   let child: OwnedGroup | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
-  const id = randomUUID();
+  let id: string | undefined, group: string | undefined;
   let joint: ReturnType<typeof measurement>;
   // The most any run of the command held: each run's sampler ends with it.
   let peak = 0;
-  let retired: Promise<void> | undefined, cleaned = false;
+  let retired: Promise<void> | undefined, cleaned: Promise<void> | undefined;
   const retire = () => retired ??= (async () => {
     if (sampler) {
       try { peak = Math.max(peak, sampler.stop()); } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
@@ -302,17 +333,19 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       peak = Math.max(peak, sampler.current());
       sampler = undefined;
     }
-    leaveStarted(dir, id);
+    if (id !== undefined) peak = Math.max(peak, nestedForecastPeak(dir, id));
     joint?.close();
     joint = undefined;
   })();
-  const cleanup = async () => {
-    await retire();
-    if (cleaned) return;
-    cleaned = true;
-    if (peak > 0) { const warning = recordJobPeak(options.key, peak, env); if (warning) say(`memory: ${options.key}'s peak is not in its history: ${warning}`); }
-    if (slice !== undefined) { const ending = slice; slice = undefined; try { stopToolingSlice(ending); } catch (error) { say(`admit: ${String(error)}`); } }
+  const forgetDrained = () => {
+    if (id !== undefined && (group === undefined || !scopeMayHold(group))) leaveStarted(dir, id);
   };
+  const cleanup = () => cleaned ??= (async () => {
+    await retire();
+    if (slice !== undefined) { const ending = slice; slice = undefined; try { stopToolingSlice(ending); } catch (error) { say(`admit: ${String(error)}`); } }
+    forgetDrained();
+    if (peak > 0) { const warning = recordJobPeak(options.key, peak, env); if (warning) say(`memory: ${options.key}'s peak is not in its history: ${warning}`); }
+  })();
   let ended: Promise<unknown> = Promise.resolve();
   const unregister = registerCommandCloser("admission " + options.what, {
     cancel: reason => {
@@ -329,20 +362,21 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     // The job's payload inherits the launcher descriptors in this slice.
     // startBoundSlice publishes the new boundary before the payload enters.
     const name = newToolingSlice(false, env, options.priority);
-    let group: string;
     try { group = startBoundSlice(name, owner, { rank: options.priority, ...(options.memoryMax === undefined ? {} : { max: options.memoryMax }) }); }
     catch (error) { throw new Refusal(`cannot start the command's slice ${name}: ${(error as Error).message}`, 125); }
     slice = name;
-    const entry = startedEntry(id, { key: options.key, what: options.what }, options.priority, { cgroup: group }, forecast);
-    const childEnv = { ...env, [JOB_ENV]: id, NTS_TOOLING_SLICE: name };
     let arrived: number | undefined, retryStatus: number | undefined;
     for (let run = 1; ; run++) {
       if (waiting.signal.aborted) return undefined;
       retired = undefined;
+      const attempt = newJobId(dir);
+      id = attempt;
+      const entry = { ...startedEntry(attempt, { key: options.key, what: options.what }, options.priority, { cgroup: group }, forecast), drain: true as const };
+      const childEnv = { ...env, [JOB_ENV]: attempt, NTS_TOOLING_SLICE: name };
       let start;
       try {
         joint = measurement();
-        start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id, report: say, signal: waiting.signal, forecast,
+        start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id: attempt, report: say, signal: waiting.signal, forecast,
           commit: () => writeStarted(dir, entry), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
       } catch (error) {
         if (waiting.signal.aborted) return undefined;
@@ -351,7 +385,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
         return retryStatus;
       }
       arrived = start.arrived;
-      sampler = samplePeak({ cgroup: group }, options.key, env, say, { dir, id });
+      sampler = samplePeak({ cgroup: group }, options.key, env, say, { dir, id: attempt });
       let before: MemoryEvents | null = null;
       try { before = cgroupEvents(host, group); }
       catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill will be named: ${String(error)}`); }
@@ -375,13 +409,14 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
             + (signalled ? "it was being stopped, so it is not run again" : "not retried again"));
           return statusOf(result);
         }
-        try { await waitForEmptyCgroup(() => populated(group)); }
+        try { await waitForEmptyCgroup(() => populated(group!)); }
         catch (error) {
           say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure), but its slice did not empty (${String(error)}); not run again`);
           return statusOf(result);
         }
         say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure); it waits its turn and runs once more`);
         await retire();
+        forgetDrained();
         retryStatus = statusOf(result);
         continue;
       }
@@ -398,14 +433,14 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 8;
+const LINE_STATUS_VERSION = 9;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
   machine: { total_bytes: number; available_bytes: number };
   line: { id: string; what: string; rank: Priority; pid: number; waited_s: number }[];
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
-    sampled_peak_bytes: number | null; to_come_bytes: number;
+    sampled_peak_bytes: number | null; to_come_bytes: number; nested_excess_bytes: number;
     /** The keys whose peak came from another tree's history, by the histories it came from; null when every peak is its own. */
     borrowed: Readonly<Record<string, readonly string[]>> | null;
     /**
@@ -500,9 +535,12 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
   return { version: LINE_STATUS_VERSION, kind: "memory", at: new Date(now).toISOString(), line_dir: dir,
     machine: { total_bytes: machine.totalBytes, available_bytes: machine.availableBytes },
     line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
-    started: started.map(({ job, charge }) => ({ id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
-      charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0),
-      borrowed: job.borrowed ?? null, largest_part: largestPart(job.parts) ?? null, decided: job.decided ?? null })),
+    started: started.map(({ job, charge }) => {
+      const { bytes, excess } = effectiveJobGrowth(dir, job, host, charge ?? 0);
+      return { id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
+        charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: bytes, nested_excess_bytes: excess,
+        borrowed: job.borrowed ?? null, largest_part: largestPart(job.parts) ?? null, decided: job.decided ?? null };
+    }),
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
     landing_protection: landingProtectionStatus(host, landingHome, env, userManagerShow),
@@ -541,7 +579,7 @@ export function describeStatus(status: LineStatus): string {
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
     ...status.started.flatMap(job => [`    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
       + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `
-      + `${gib(job.to_come_bytes)} to come${growthDetail({ ...(job.largest_part ? { part: job.largest_part } : {}), ...(job.decided ? { decided: job.decided } : {}) })}  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
+      + `${gib(job.to_come_bytes)} to come${job.nested_excess_bytes > 0 ? `, nested excess ${gib(job.nested_excess_bytes)}` : ""}${growthDetail({ ...(job.largest_part ? { part: job.largest_part } : {}), ...(job.decided ? { decided: job.decided } : {}) })}  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
       ...Object.entries(job.borrowed ?? {}).map(([key, files]) => `      ${key}: peak from ${files.join(", ")}`)]),
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),

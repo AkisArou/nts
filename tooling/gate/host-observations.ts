@@ -28,6 +28,14 @@ export function isCgroupDeparture(error:unknown,group:string):boolean{
   if(error instanceof CgroupDeparted)return error.group===group;
   return ['ENOENT','ENODEV','ESRCH'].includes((error as NodeJS.ErrnoException)?.code??'');
 }
+/** Scope lifetime is a kernel fact. An unreadable scope may still hold work. */
+export function scopeMayHold(group:string):boolean{
+  try{return new CgroupObservations().populated(group);}
+  catch(error){
+    return !isCgroupDeparture(error,group)&&
+      !(error instanceof HostObservationError&&isCgroupDeparture(error.cause,group));
+  }
+}
 /** All live cgroup operations share this provenance and errno boundary.
  * A successful stat, a parent's listing, or a retained inode proves existence.
  * Merely asking for a path does not. */

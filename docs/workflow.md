@@ -3025,7 +3025,8 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same in a `kind: "memory"` envelope at version 8.
+  it. A parent's row shows any nested excess over its own remaining growth.
+  `--json` prints the same in a `kind: "memory"` envelope at version 9.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -3099,8 +3100,17 @@ the tooling strict checker owns the source's type checking.
     or a quarter of its charge for a step no history has measured or one past its peak. The starting job's
     own size is never charged. A job started inside another
     (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, what a
-    landing's build starts) starts at once and registers nothing; the job it
-    runs in counts it. A gate run started inside a job keeps that job and
+    landing's build starts) starts at once with no ticket if the same line
+    still has a live start whose measure contains it. A rejected identity is
+    named and the job goes through ordinary admission in its own line.
+    Sibling claims publish and release under the line lock. The line counts
+    the larger of the parent's own remaining growth and the sum of the
+    children's remaining growth as one started job. It applies the same
+    calculation at each measured scope, taking the maximum for claims on
+    the same meter and adding growth from disjoint child scopes. When the sum exceeds
+    the parent's forecast, the demand joins the parent's key history as a
+    forecast miss. The parent's bound scope remains counted until it drains
+    if work survives its supervisor. A gate run started inside a job keeps that job and
     the slice the job measures (`NTS_TOOLING_SLICE`, handed with it by
     `admit.ts` and by a step's environment) and roots its step slices in
     that slice, so the job measures every step; a job handed without its

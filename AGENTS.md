@@ -408,7 +408,9 @@ An oracle test's supplied canonical environment is already sealed with
   waits its turn again and runs it once more. A second such kill, or a kill
   at its own `--memory-max`, ends with the command's status. A job started
   inside another (`NTS_MACHINE_JOB` set: a gate step's tools, an admit.ts
-  command) starts at once and registers nothing. A gate step is bounded only
+  command) starts at once, with no ticket, after the line verifies the live
+  parent measures it. The parent's growth is the larger of its own remaining
+  growth and the sum of its children's remaining growth. A gate step is bounded only
   against runaways: at twice its measured peak, or half the machine when never
   measured. If the machine itself runs out, the kernel kills the full check's
   ordinary work first, then agents' (admit.ts ranks yours), then a culprit

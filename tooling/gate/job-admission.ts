@@ -7,16 +7,15 @@
 //
 // A job started inside another (JOB_ENV in its environment: a gate step's
 // tools, an admit.ts command, what a landing's build job starts) starts at
-// once and registers nothing: the job it runs in counts its memory.
+// once. Its remaining growth belongs to the started job that measures it.
 //
 // It is measured as its owner's process tree: the anonymous and shared
 // memory its processes map, workers in scopes of their own included, since a
 // scope does not change a process's parent. A job that has a cgroup of its
 // own (admit.ts's job slice) names it instead.
-import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { CgroupDeparted, hostObservations, hostObservationEnvironment, HostObservationError } from "./host-observations.ts";
-import { admitLive, JOB_ENV, jobCharge, leaveStarted, lineDir, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
+import { admitLive, claimNestedGrowth, JOB_ENV, jobCharge, leaveStarted, lineDir, nestedForecastPeak, newJobId, ParentClaimError, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
 import { historyFile, KEY, machinePeaks, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
 import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
@@ -28,7 +27,7 @@ export type JobRequest = { key: string; what: string };
 /** A started job's handle. `release` ends it once; `closed` settles when its sampler has drained. */
 export type JobAdmission = {
   id: string;
-  /** True inside another job: nothing waited, nothing is registered or measured. */
+  /** True inside another job: its started entry holds this job's growth. */
   inherited: boolean;
   /** What its children inherit (JOB_ENV), already set in the environment it was given. */
   env: Record<string, string>;
@@ -120,15 +119,34 @@ export async function admitJob(request: JobRequest,
   options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; report?: (line: string) => void; measure?: JobMeasure; joint?: JointAdmission } = {}): Promise<JobAdmission> {
   const env = options.env ?? process.env;
   const report = options.report ?? (line => process.stderr.write(`${line}\n`));
-  // A nested job reads nothing: the job it runs in counts its memory.
   checkKey(request.key);
   const inside = env[JOB_ENV];
-  if (inside) return { id: inside, inherited: true, env: {}, release: () => {}, closed: Promise.resolve() };
   const forecast = keyForecast(request.key, env);
   const rank = priorityOf(env), dir = lineDir(env), host = hostObservations(env);
-  rankForOom(rank, report);
   const measure = options.measure ?? { tree: process.pid };
-  const id = randomUUID(), entry = startedEntry(id, request, rank, measure, forecast);
+  if (inside !== undefined) {
+    try {
+      const claim = await claimNestedGrowth(dir, inside, host, { what: request.what, measure, peakBytes: forecast.peakBytes }, options.signal);
+      if (!claim) return { id: inside, inherited: true, env: {}, release: () => {}, closed: Promise.resolve() };
+      let finish!: () => void;
+      const closed = new Promise<void>(resolve => { finish = resolve; });
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        void claim.release().catch(error => report(`memory: ${request.what}: ${String(error)}`)).finally(finish);
+      };
+      const unregister = registerCommandCloser("nested admission " + request.key, { close: release, closed: () => closed });
+      void closed.then(unregister);
+      return { id: inside, inherited: true, env: {}, release, closed };
+    } catch (error) {
+      if (!(error instanceof ParentClaimError)) throw error;
+      report(`memory: ${request.what}: ${error.message}; waiting in its own line`);
+      delete env[JOB_ENV];
+    }
+  }
+  rankForOom(rank, report);
+  const id = newJobId(dir), entry = startedEntry(id, request, rank, measure, forecast);
   await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, forecast, commit: () => writeStarted(dir, entry),
     ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
   let sampler: ReturnType<typeof samplePeak>;
@@ -142,7 +160,7 @@ export async function admitJob(request: JobRequest,
     if (released) return;
     released = true;
     let peak = 0;
-    try { peak = sampler.stop(); }
+    try { peak = Math.max(sampler.stop(), nestedForecastPeak(dir, id)); }
     finally {
       leaveStarted(dir, id);
       if (env[JOB_ENV] === id) { if (before === undefined) delete env[JOB_ENV]; else env[JOB_ENV] = before; }

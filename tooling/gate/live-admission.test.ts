@@ -16,6 +16,7 @@ import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
   appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
+  claimNestedGrowth, effectiveJobGrowth, newJobId, parentClaim,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
@@ -29,7 +30,7 @@ import { releaseWaker } from "../landing/release-wake.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { CgroupObservations, hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
 import { MeasurementBusy, measurementAdmission, measurementQueue } from "./measurement-admission.ts";
-import { assignTestValues, fixtureEnvironment } from "./test-environment.ts";
+import { assignTestValues, fixtureEnvironment, testEnvironmentHandoff } from "./test-environment.ts";
 import { ownMemory } from "./test-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 import { spawnTest, waitFor } from "./test-wait.ts";
@@ -842,6 +843,151 @@ async function waitsOrStarts(l: ReturnType<typeof line>, job: Job) {
 
 const logRecords = (dir: string) => readdirSync(join(dir, LOG_DIR)).flatMap(day => readFileSync(join(dir, LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
 
+test("nested growth shares the parent's admission and serializes sibling changes", async t => {
+  const root = testScratch(t, "nested-growth"), memory = join(root, "memory");
+  const group = hostObservations({}).ownCgroup();
+  const env = ownMemory(memory, { ...reading(8 * GiB), resident: { kind: "fixed", defaultBytes: GiB } });
+  const dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env), id = newJobId(dir);
+  const parent: StartedJob = { version: STARTED_VERSION, id, rank: "agent", what: "parent", key: "test-parent",
+    owner: me, measure: { cgroup: group }, peakBytes: 6 * GiB, toCome: null, since: new Date().toISOString() };
+  writeStarted(dir, parent);
+  const view = () => {
+    assert.deepEqual(readStarted(dir).map(entry => entry.id), [id]);
+    assert.deepEqual(readLine(dir, alive), []);
+    const { bytes, excess } = effectiveJobGrowth(dir, parent, host, GiB);
+    return [bytes / GiB, excess / GiB];
+  };
+  for (const order of [[0, 1], [1, 0]]) {
+    const [first, second] = await Promise.all([6, 3].map(need =>
+      claimNestedGrowth(dir, id, host, { what: "child " + need, toCome: need * GiB })));
+    assert.ok(first && second);
+    assert.deepEqual(view(), [9, 4]);
+    const claims = [first, second];
+    await claims[order[0]!]!.release();
+    assert.deepEqual(view(), order[0] === 0 ? [5, 0] : [6, 1]);
+    await claims[order[1]!]!.release();
+    assert.deepEqual(view(), [5, 0]);
+  }
+  leaveStarted(dir, id);
+});
+
+test("parent claims name a missing, foreign, stale, dead, or non-ancestor start", t => {
+  const root = testScratch(t, "nested-identity"), dir = join(root, "line"), other = join(root, "other");
+  const id = newJobId(dir);
+  const reason = (line: string, value: string | undefined) => parentClaim(line, value).reason;
+  assert.match(reason(dir, undefined)!, /missing/);
+  assert.match(reason(other, id)!, /foreign line/);
+  assert.match(reason(dir, id)!, /stale/);
+  const job: StartedJob = { version: STARTED_VERSION, id, rank: "agent", what: "parent", key: "test-parent", owner: me,
+    measure: { cgroup: "/unrelated-job.slice" }, peakBytes: null, toCome: null, since: new Date().toISOString() };
+  writeStarted(dir, job);
+  assert.match(reason(dir, id)!, /not an ancestor/);
+  writeStarted(dir, { ...job, owner: { ...me, start: "not-current" } });
+  assert.match(reason(dir, id)!, /dead parent/);
+});
+
+test("overlapping gate, oracle and census measures fold at each level", async t => {
+  const root = testScratch(t, "nested-meter-tree"), memory = ownMemory(join(root, "memory"), reading(8 * GiB));
+  const dir = memory.NTS_MEMORY_LEDGER, host = hostObservations(memory), id = newJobId(dir);
+  const { slice, group } = fixtureToolingSlice(t);
+  const unit = "nts-1101-meters-" + randomUUID(), ready = join(root, "ready"), finish = join(root, "finish");
+  const env = fixtureEnvironment(t, memory);
+  const payload = generatedJavaScript(`
+import {existsSync} from "node:fs";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
+import {durableRecord} from ${JSON.stringify(new URL("./durable-record.ts", import.meta.url).href)};
+import {waitFor} from ${JSON.stringify(new URL("./test-wait.ts", import.meta.url).href)};
+const workers = [0,1].map(() => spawn(process.execPath, ["-e", "process.stdin.resume()"], {stdio:["pipe","ignore","ignore"]}));
+const exits = workers.map(worker => once(worker,"exit"));
+durableRecord(${JSON.stringify(ready)}, {oracle:process.pid, workers:workers.map(worker=>worker.pid)});
+await waitFor("meter tree release",()=>existsSync(${JSON.stringify(finish)}));
+for(const worker of workers)worker.stdin.end();
+await Promise.all(exits);
+`);
+  const child = startTestUnit(["--unit=" + unit, "--collect", "--wait", "--pipe", "--quiet", ...toolingSliceArgs({ NTS_TOOLING_SLICE: slice }, "agent"),
+    process.execPath, "--input-type=module", "-e", payload], { env });
+  const parent: StartedJob = { version: STARTED_VERSION, id, rank: "agent", what: "parent", key: "meter-root",
+    owner: me, measure: { cgroup: "/" }, peakBytes: 2 * GiB, toCome: null, since: new Date().toISOString() };
+  writeStarted(dir, parent);
+  const claims: NonNullable<Awaited<ReturnType<typeof claimNestedGrowth>>>[] = [];
+  const claim = async (what: string, measure: NonNullable<Parameters<typeof claimNestedGrowth>[3]["measure"]>, need: number) => {
+    const active = await claimNestedGrowth(dir, id, host, { what, measure, toCome: need * GiB });
+    assert.ok(active);
+    claims.push(active);
+    return active;
+  };
+  const remaining = () => effectiveJobGrowth(dir, parent, host, 0).bytes / GiB;
+  try {
+    await waitFor("oracle and workers in the gate step's scope", () => existsSync(ready), { stopped: child.stopped });
+    const { oracle, workers: [first, second] } = JSON.parse(readFileSync(ready, "utf8"));
+    await claim("gate step", { cgroup: group }, 4);
+    await claim("oracle entry", { tree: oracle }, 6);
+    assert.equal(remaining(), 6);
+    await claim("census worker", { tree: first }, 9);
+    assert.equal(remaining(), 9);
+    await claim("same census meter", { tree: first }, 3);
+    assert.equal(remaining(), 9);
+    const sibling = await claim("disjoint worker", { tree: second }, 5);
+    assert.equal(remaining(), 14);
+    await sibling.release();
+    assert.equal(remaining(), 9);
+    writeFileSync(finish, "");
+    const result = await child.ended;
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  } finally {
+    await Promise.all(claims.map(active => active.release()));
+    leaveStarted(dir, id);
+    testUserManager("systemctl", ["stop", unit], { env });
+    await child.ended;
+  }
+});
+
+test("a departed owner leaves its populated slice charged until it drains", async t => {
+  const root = testScratch(t, "nested-orphan"), memory = ownMemory(join(root, "memory"), {
+    ...reading(8 * GiB), resident: { kind: "fixed", defaultBytes: GiB },
+  });
+  const dir = memory.NTS_MEMORY_LEDGER, host = hostObservations(memory), id = newJobId(dir);
+  const { slice, group } = fixtureToolingSlice(t);
+  const unit = "nts-1101-orphan-" + randomUUID();
+  const ready = join(root, "ready"), finish = join(root, "finish");
+  const admission = new URL("./live-admission.ts", import.meta.url).href;
+  const publish = generatedJavaScript(`
+import {processIdentity,STARTED_VERSION,writeStarted,claimNestedGrowth} from ${JSON.stringify(admission)};
+import {hostObservations} from ${JSON.stringify(new URL("./host-observations.ts", import.meta.url).href)};
+const dir=${JSON.stringify(dir)},id=${JSON.stringify(id)};
+writeStarted(dir,{version:STARTED_VERSION,id,rank:"agent",what:"orphaned job",key:"orphan-probe",
+  owner:processIdentity(process.pid),measure:{cgroup:${JSON.stringify(group)}},drain:true,
+  peakBytes:6*2**30,toCome:null,since:new Date().toISOString()});
+await claimNestedGrowth(dir,id,hostObservations(),{what:"interrupted nested claim",toCome:8*2**30});
+`);
+  const payload = generatedJavaScript(`
+import assert from "node:assert/strict";
+import {existsSync,writeFileSync} from "node:fs";
+import {spawnTest,waitFor} from ${JSON.stringify(new URL("./test-wait.ts", import.meta.url).href)};
+const published=spawnTest(process.execPath,["--input-type=module","-e",${JSON.stringify(publish)}],{env:${testEnvironmentHandoff()},encoding:"utf8"});
+assert.equal(published.status,0,published.stdout+published.stderr);
+writeFileSync(${JSON.stringify(ready)},"");
+await waitFor("orphaned work's release",()=>existsSync(${JSON.stringify(finish)}));
+`);
+  const env = fixtureEnvironment(t, memory);
+  const child = startTestUnit(["--unit=" + unit, "--collect", "--wait", "--pipe", "--quiet", ...toolingSliceArgs({ NTS_TOOLING_SLICE: slice }, "agent"),
+    ...Object.entries(memory).map(([name,value]) => `--setenv=${name}=${value}`),
+    process.execPath, "--input-type=module", "-e", payload], { env });
+  try {
+    await waitFor("owner exits while its scope still runs", () => existsSync(ready), { stopped: child.stopped });
+    assert.match(parentClaim(dir, id).reason!, /dead parent/);
+    assert.deepEqual(startedGrowth(dir, host).map(({ id, bytes }) => [id, bytes]), [[id, 8 * GiB]]);
+    writeFileSync(finish, "");
+    const result = await child.ended;
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    await waitFor("the bound cgroup drains", () => readStarted(dir).length === 0);
+  } finally {
+    testUserManager("systemctl", ["stop", unit], { env });
+    await child.ended;
+  }
+});
+
 test("an oracle entry's cold capture uses its holder while unrelated jobs wait in FIFO order", async t => {
   if (process.platform !== "linux") { t.skip("Linux machine line and capture scope"); return; }
   const root = testScratch(t, "oracle-holder"), tree = join(root, "tree");
@@ -955,8 +1101,8 @@ await waitFor("oracle payload release", () => existsSync(${JSON.stringify(finish
 
     const stale = spawnTest(command[0]!, command.slice(1), { cwd: tree, encoding: "utf8",
       env: { ...planned.env, [JOB_ENV]: holder.id } });
-    assert.notEqual(stale.status, 0, stale.stdout + stale.stderr);
-    assert.match(stale.stderr, /NTS_MACHINE_JOB does not name a live job covering this process/);
+    assert.equal(stale.status, 0, stale.stdout + stale.stderr);
+    assert.match(stale.stderr, /NTS_MACHINE_JOB .*stale or unknown start.*waiting in its own line/);
     assert.deepEqual(readStarted(dir), []);
   } finally {
     abort.abort();
