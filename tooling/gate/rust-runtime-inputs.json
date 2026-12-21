@@ -4499,6 +4499,18 @@
       }
     },
     {
+      "source": "compiler/codegen/jvm/tests/hang_guard.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "hang_guard/HangGuard.java"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/codegen/jvm/tests/identifier_parts.rs",
       "declarations": {
         "imports": [],
@@ -5019,6 +5031,18 @@
           {
             "kind": "file",
             "path": "inbox/Stress.java"
+          },
+          {
+            "kind": "file",
+            "path": "env/CloseDelayTest.java"
+          },
+          {
+            "kind": "file",
+            "path": "inbox/CloseParkWindowTest.java"
+          },
+          {
+            "kind": "file",
+            "path": "socket/SocketTest.java"
           }
         ]
       }

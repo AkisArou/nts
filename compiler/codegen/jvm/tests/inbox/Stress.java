@@ -1,5 +1,9 @@
 // Generated from a member-templates source by generate-members.ts. Do not edit.
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import nts.rt.NtsInbox;
 import nts.rt.NtsRefusal;
@@ -16,6 +20,80 @@ public final class Stress {
     static void fail(String what) {
         failures++;
         if (failures < 6) { System.out.println("FAILED: " + what); }
+    }
+
+    /**
+     * How long a spin may run, in **its own CPU time**, after the event that
+     * should end it before the spin counts as stuck.
+     *
+     * <p>A wall deadline cannot decide this: a starved thread loses seconds of
+     * scheduling under load and looks stuck when it never ran. A thread that
+     * is not scheduled accrues no CPU time, so load cannot reach this bound,
+     * and a loop that is really stuck reaches it at once.
+     */
+    static final long STUCK_CPU_MILLIS = 2000;
+
+    /**
+     * One thread's CPU time, read from outside it.
+     *
+     * <p>From `/proc`, because this driver also runs on ART, which has no
+     * `java.lang.management`. The thread names itself through
+     * `/proc/thread-self` before it starts the work being bounded; anyone can
+     * then read its `stat` while the thread stays alive. A descriptor opened
+     * before exit can still fail with ESRCH when read after exit.
+     */
+    static final class ThreadCpu {
+        /** `sysconf(_SC_CLK_TCK)`: `USER_HZ`, 100 on every Linux ABI. */
+        static final long MILLIS_PER_TICK = 10;
+        final String stat;
+
+        private ThreadCpu(String stat) { this.stat = stat; }
+
+        /** The calling thread's. `/proc/thread-self` links to `<tgid>/task/<tid>`. */
+        static ThreadCpu ofCurrentThread() throws IOException {
+            String task = Files.readSymbolicLink(Paths.get("/proc/thread-self")).toString();
+            if (!task.matches("[0-9]+/task/[0-9]+")) {
+                throw new IOException("/proc/thread-self links to " + task + ", not <tgid>/task/<tid>");
+            }
+            ThreadCpu cpu = new ThreadCpu("/proc/" + task + "/stat");
+            cpu.millis();
+            return cpu;
+        }
+
+        /** Its CPU time so far. The caller keeps the thread alive. */
+        long millis() throws IOException {
+            return ticks(new String(Files.readAllBytes(Paths.get(stat)), "US-ASCII")) * MILLIS_PER_TICK;
+        }
+
+        /**
+         * `utime + stime` from a `stat` line. The name field is parenthesised
+         * and may itself hold spaces and parentheses, so fields are counted
+         * from the last `)`.
+         */
+        static long ticks(String line) throws IOException {
+            int close = line.lastIndexOf(')');
+            String[] fields = close < 0 ? new String[0] : line.substring(close + 1).trim().split(" +");
+            if (fields.length < 13) { throw new IOException("not a stat line: " + line); }
+            try { return Long.parseLong(fields[11]) + Long.parseLong(fields[12]); }
+            catch (NumberFormatException malformed) { throw new IOException("not a stat line: " + line); }
+        }
+    }
+
+    /** The parser, against a name holding spaces and parentheses. */
+    static void statParser() {
+        try {
+            long ticks = ThreadCpu.ticks(
+                "4242 (a (b) ) c) R 1 4242 4242 0 -1 4194560 120 0 0 0 37 5 0 0 20 0 1 0 77 0 0");
+            if (ticks != 42) { fail("the stat parser read " + ticks + " ticks of 42"); }
+        } catch (IOException e) {
+            fail("the stat parser refused a name with parentheses: " + e.getMessage());
+        }
+        try {
+            ThreadCpu.ticks("4242 (truncated) R 1 2");
+            fail("the stat parser accepted a truncated line");
+        } catch (IOException expected) {
+            // The point: a short read is a failure to measure, not zero CPU.
+        }
     }
 
     /**
@@ -39,8 +117,6 @@ public final class Stress {
             CountDownLatch ready = new CountDownLatch(1);
             CountDownLatch done = new CountDownLatch(producers);
             java.util.List<Thread> threads = new java.util.ArrayList<Thread>();
-            final java.util.concurrent.ConcurrentLinkedQueue<NtsInbox.Slot> posted =
-                new java.util.concurrent.ConcurrentLinkedQueue<NtsInbox.Slot>();
             for (int p = 0; p < producers; p++) {
                 final int who = p;
                 Thread t = new Thread(new Runnable() {
@@ -59,7 +135,6 @@ public final class Stress {
                                 delivered.incrementAndGet();
                             }
                         });
-                        posted.add(slot);
                         done.countDown();
                     }
                 });
@@ -68,14 +143,14 @@ public final class Stress {
             }
             ready.countDown();
             done.await();
-            // Drain until every producer's completion has been seen. A gap is
-            // transient, not terminal, so this retries rather than spinning
-            // inside the inbox.
-            int seen = 0;
-            long deadline = System.nanoTime() + 10_000_000_000L;
-            while (seen < producers && System.nanoTime() < deadline) { seen += NtsInbox.drain(inbox); }
-            if (seen != producers) { fail("round " + round + " delivered " + seen + " of " + producers); }
+            // Every post finished before done opened. A gap now means a
+            // missing completion, rather than a producer still linking it.
+            int seen = NtsInbox.drain(inbox);
             for (Thread t : threads) { t.join(); }
+            if (seen != producers) {
+                fail("round " + round + " delivered " + seen + " of " + producers);
+                break;
+            }
         }
         if (torn.get() != 0) { fail(torn.get() + " completions saw bytes written before the post"); }
         if (delivered.get() != producers * rounds) {
@@ -129,43 +204,12 @@ public final class Stress {
     }
 
     /**
-     * The publication property, **observed failing** rather than only asserted.
+     * Exercise a consumer that is already spinning when a producer posts.
      *
-     * <p>I had this wrong for a long time and the record said so: that on x86
-     * the keyword is unfalsifiable, because x86-TSO does not reorder stores
-     * with stores. That is true of the *hardware* and it is not the whole of
-     * what `volatile` does. It constrains the **compiler** as well, and C2 is
-     * free to hoist a plain load out of a loop -- so a consumer that drains in
-     * a loop can read the link once and spin on a register forever, having
-     * never seen a post that happened.
-     *
-     * <p>Which is exactly the failure the publication edge exists to prevent,
-     * and it is observable right here:
-     *
-     * <pre>
-     *   volatile link:  drained 1 of 1
-     *   plain link:     drained 0 of 1, gave up after 2000ms
-     * </pre>
-     *
-     * <p>So one of the two manifestations is available on this machine after
-     * all. The other is not: a weakly ordered machine can break this with the
-     * compiler behaving perfectly, and only real ARM shows that. Two failure
-     * modes, one keyword, and exactly one of them is testable here.
-     *
-     * <p>**And only on HotSpot.** Run under ART with the keyword removed, this
-     * passes -- its JIT did not hoist the load in the window the test allows.
-     * So the check discriminates on the desktop and not on the device, which is
-     * the opposite of the usual direction and worth knowing before someone
-     * reads a green device run as covering it. What the device does cover is
-     * the declaration ratchet and the barrier that `tooling/android/barrier.sh`
-     * reads out of the compiled code.
-     *
-     * <p>`drain` returns on the first null link, so the hoistable read is the
-     * *caller's* loop rather than anything inside the queue -- which is why the
-     * spin below is bare.
-     *
-     * <p>Bounded rather than open-ended: the failure being tested for is an
-     * infinite loop, so the test must not be one.
+     * <p>`drain` returns on the first null link. Keeping the caller's loop
+     * bare lets a JIT hoist that read if the link is plain. A JIT may still
+     * reload a plain link, so `linkIsVolatile` separately checks the required
+     * declaration. Both the warm-up and the spin bound count the owner's CPU.
      */
     static void publicationIsVisible() throws Exception {
         final NtsInbox inbox = NtsInbox.withCapacity(4);
@@ -177,23 +221,51 @@ public final class Stress {
         // passed with the keyword removed. The instrument was preventing the
         // failure it was looking for, for the third time in this repository.
         final int[] seen = { 0 };
+        final ThreadCpu[] ownerCpu = { null };
+        final IOException[] unreadable = { null };
+        final CountDownLatch named = new CountDownLatch(1);
+        final CountDownLatch finished = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
         Thread owner = new Thread(new Runnable() {
             @Override public void run() {
+                try { ownerCpu[0] = ThreadCpu.ofCurrentThread(); }
+                catch (IOException e) { unreadable[0] = e; named.countDown(); return; }
+                named.countDown();
                 while (seen[0] == 0) { seen[0] = NtsInbox.drain(inbox); }
+                // Publish the result and retain the task through the last
+                // CPU sample, even if the post finished before it started.
+                finished.countDown();
+                try { release.await(); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
         }, "owner");
         owner.setDaemon(true);
         owner.start();
-        Thread.sleep(400);           // long enough for C2 to compile the spin
-        NtsInbox.post(slot, new NtsResumable() { @Override public void ¢nts$resume() { } });
-        owner.join(2000);
-        boolean stuck = owner.isAlive();
-        if (stuck || seen[0] != 1) {
-            fail("the owner drained " + seen[0] + " of 1 and "
-                + (stuck ? "is still spinning" : "stopped")
-                + " -- a post that happened was never seen, which is the publication "
-                + "edge failing through the compiler rather than the hardware");
+        try {
+            named.await();
+            if (unreadable[0] != null) {
+                NtsInbox.abandon(slot);
+                fail("cannot read the owner's CPU time, so its spin cannot be bounded: " + unreadable[0]);
+                return;
+            }
+            ThreadCpu cpu = ownerCpu[0];
+            // Warm up the bare spin on its own CPU before giving it the post.
+            long started = cpu.millis();
+            while (cpu.millis() - started < 400) { Thread.sleep(10); }
+            NtsInbox.post(slot, new NtsResumable() { @Override public void ¢nts$resume() { } });
+            long posted = cpu.millis();
+            while (!finished.await(10, TimeUnit.MILLISECONDS)) {
+                if (cpu.millis() - posted >= STUCK_CPU_MILLIS) {
+                    fail("the owner is still spinning after " + STUCK_CPU_MILLIS
+                        + " ms of its own CPU without seeing a post that happened");
+                    return;
+                }
+            }
+            if (seen[0] != 1) { fail("the owner drained " + seen[0] + " of 1"); }
+        } finally {
+            release.countDown();
         }
+        owner.join();
     }
 
     /**
@@ -217,6 +289,7 @@ public final class Stress {
     }
 
     public static void main(String[] args) throws Exception {
+        statParser();
         publicationIsVisible();
         linkIsVolatile();
         int producers = args.length > 0 ? Integer.parseInt(args[0]) : 16;

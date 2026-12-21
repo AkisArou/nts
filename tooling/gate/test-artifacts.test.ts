@@ -198,6 +198,37 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     assert.ok(binary.observations.some(row=>row.subjects.some(subject=>named(subject)===join(root,'runtime-data'))&&row.operation==='directory'));
     assert.ok(existsSync(join(root,"target/nts-dev/incremental")));
     assert.equal(existsSync(join(root,"target/debug")),false);
+    // An instrument abort makes its case unmeasured. Its diagnostics and
+    // libtest status cannot create a replay failure or erase a real one.
+    const lib=join(root,"src/lib.rs"),cleanLib=readFileSync(lib,"utf8");
+    const guardReceipt=join(root,"guard-step-result.json");
+    const guardStep={NTS_GATE_STEP:"rust-inputs",NTS_GATE_STEP_ATTEMPT:"guard-receipt",NTS_GATE_STEP_RESULT:guardReceipt};
+    appendFileSync(lib,`
+#[test] fn observer_stall() {
+    let reports = std::path::PathBuf::from(std::env::var_os("NTS_RUST_TEST_INSTRUMENTS").unwrap());
+    std::fs::write(reports.join("observer_stall"), "file observer stalled").unwrap();
+    panic!("NOT MEASURED: file observer stalled\\nNo space left on device in observer output");
+}
+`);
+    const guardTrace=join(root,"guard-only-trace");
+    const guardOnly=runTestsHelper(root,guardTrace,guardStep);
+    assertHelperOutcome(guardOnly,"instrument-only guard",2,/2 passed, 0 failed, 0 ignored, 1 not measured/);
+    const guardResult=readStepInstrument(guardReceipt,guardStep.NTS_GATE_STEP,guardStep.NTS_GATE_STEP_ATTEMPT);
+    assert.ok(guardResult);
+    assert.equal(guardResult.verdict,"INSTRUMENT");
+    assert.match(guardResult.reason,/observer_stall: file observer stalled/);
+    assert.throws(()=>readFailedReplayTargets(guardTrace),{code:"ENOENT"});
+    rmSync(guardReceipt);
+    appendFileSync(lib,'\n#[test] fn guard_product_failure() { panic!("guard product failure"); }\n');
+    const guardMixedTrace=join(root,"guard-mixed-trace");
+    const guardMixed=runTestsHelper(root,guardMixedTrace,guardStep);
+    assertHelperOutcome(guardMixed,"guard and completed assertion",1,/2 passed, 1 failed, 0 ignored, 1 not measured/);
+    assert.match(guardMixed.stdout,/guard product failure/);
+    assert.equal(readStepInstrument(guardReceipt,guardStep.NTS_GATE_STEP,guardStep.NTS_GATE_STEP_ATTEMPT),undefined);
+    assert.equal(completedStep(guardMixed.status,guardMixed.signal,guardMixed.stdout+guardMixed.stderr).verdict,"FAIL");
+    assert.deepEqual(readFailedReplayTargets(guardMixedTrace),["src/lib.rs"]);
+    writeFileSync(lib,cleanLib);
+
     // Mutate only the private staged observer: successful product tests with
     // incomplete observations must keep their named instrument diagnostic.
     const observer=join(root,'tooling/gate/file-input-observer.c'),before=readFileSync(observer,'utf8');

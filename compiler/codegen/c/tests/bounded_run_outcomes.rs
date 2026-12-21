@@ -88,6 +88,112 @@ fn a_program_asleep_with_no_cpu_used_is_ended_by_the_hang_guard() {
 }
 
 #[test]
+fn a_pipe_read_and_a_futex_certify_program_sleep() {
+    let pipe = r"
+#include <unistd.h>
+int main(void) {
+    int pair[2];
+    char byte;
+    if (pipe(pair)) return 2;
+    return read(pair[0], &byte, 1) == 1 ? 0 : 3;
+}
+";
+    let futex = r"
+#include <pthread.h>
+int main(void) {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+    if (pthread_mutex_lock(&lock)) return 2;
+    while (pthread_cond_wait(&ready, &lock) == 0) {}
+    return 3;
+}
+";
+    let window = Duration::from_secs(1);
+    for (name, source) in [("pipe_read", pipe), ("futex_wait", futex)] {
+        let (_dir, binary) = build(name, source);
+        let run = bounded_run::command(&binary, 60).hang_window(window).run();
+        assert_eq!(
+            run.ended,
+            Ended::Blocked { window },
+            "{name} must supply a readable program wait channel: {}",
+            run.report()
+        );
+    }
+}
+
+#[test]
+fn a_withheld_seccomp_reply_is_an_observer_stall() {
+    let (_dir, binary) = build(
+        "withheld_reply",
+        r#"
+#include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void) {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {sizeof(filter) / sizeof(filter[0]), filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) { perror("no_new_privs"); return 2; }
+    int listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                           SECCOMP_FILTER_FLAG_NEW_LISTENER, &program);
+    if (listener < 0 && errno == EBUSY) return 77;
+    if (listener < 0) { perror("seccomp listener"); return 3; }
+    pid_t tracee = fork();
+    if (tracee < 0) { perror("fork"); return 4; }
+    if (tracee == 0) {
+        close(listener);
+        syscall(SYS_getppid);
+        _exit(5);
+    }
+    struct seccomp_notif request = {0};
+    if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &request) < 0) {
+        perror("receive notification");
+        return 6;
+    }
+    puts("observer withheld notification");
+    fflush(stdout);
+    pause();
+    return 7;
+}
+"#,
+    );
+    let window = Duration::from_secs(2);
+    let run = bounded_run::command(&binary, 60)
+        .hang_window(Duration::from_secs(1))
+        .instrument_window(window)
+        .run_to_end();
+    // The Rust input observer already owns the listener on this syscall
+    // filter tree. The untraced test and the external observer control each
+    // exercise the stall with one listener.
+    if run.code() == Some(77) && std::env::var_os("NTS_RUST_INPUT_TRACE").is_some() {
+        eprintln!("withheld-reply fixture requires an independent seccomp listener");
+        return;
+    }
+    assert_eq!(
+        run.ended,
+        Ended::ObserverStalled { window },
+        "{}",
+        run.report()
+    );
+    assert_eq!(
+        run.stdout(),
+        "observer withheld notification\n",
+        "{}",
+        run.report()
+    );
+}
+
+#[test]
 fn a_failing_exit_reports_its_status_and_its_report() {
     let (_dir, binary) = build(
         "disagree",
@@ -102,23 +208,28 @@ fn a_failing_exit_reports_its_status_and_its_report() {
     );
 }
 
-/// The main thread sleeps in `pthread_join` while its worker spins for three
-/// times the window: the program is busy, not blocked.
+/// The main thread sleeps in `pthread_join` while its worker spins to the
+/// CPU bound.
 #[test]
 fn a_main_thread_waiting_on_a_busy_thread_is_not_blocked() {
     let (_dir, binary) = build(
         "thread",
         &format!(
             "{SPIN}#include <pthread.h>\n\
-             static void *work(void *unused) {{ (void)unused; spin(3); return 0; }}\n\
+             static void *work(void *unused) {{ (void)unused; spin(-1); return 0; }}\n\
              int main(void) {{ pthread_t t; pthread_create(&t, 0, work, 0); \
              pthread_join(t, 0); printf(\"joined\\n\"); return 0; }}\n"
         ),
     );
-    let run = bounded_run::command(&binary, 60)
+    let run = bounded_run::command(&binary, 3)
         .hang_window(Duration::from_secs(1))
         .run();
-    assert!(run.success(), "{}", run.report());
+    assert_eq!(
+        run.ended,
+        Ended::CpuBound { seconds: 3 },
+        "{}",
+        run.report()
+    );
 }
 
 /// The same for a forked child: the parent sleeps in `waitpid`.
@@ -360,7 +471,7 @@ fn the_cpu_reading_counts_exited_threads() {
 
 #[test]
 fn a_stat_line_parses_whatever_the_name_holds() {
-    let line = "4242 (a (b) c) S 1 4242 4242 0 -1 4194372 120 0 0 0 37 5 0 0 20 0 3 0 \
+    let line = "4242 (a (b) c) S 1 4242 4242 0 -1 4194372 120 0 0 0 37 5 200 99 20 0 3 0 \
                 900 1000 50 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n";
     assert_eq!(
         bounded_run::parse_stat(line),
@@ -370,6 +481,7 @@ fn a_stat_line_parses_whatever_the_name_holds() {
             pgrp: 4242,
             flags: 4_194_372,
             cpu: 42,
+            waited_cpu: 299,
         })
     );
     assert_eq!(bounded_run::parse_stat("4242 (cut"), None);

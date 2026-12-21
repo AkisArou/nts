@@ -32,6 +32,9 @@ nts-frontend-ts.workspace = true
 # verifies the Android pins with must be one function, because the interesting
 # failure is exactly when two copies disagree.
 nts-build.workspace = true
+# `compiler/test-support/bounded_run.rs`, the bound every Java driver runs
+# under: it reads its program's end without reaping it and kills its group.
+nix = { workspace = true, features = ["process", "signal", "time"] }
 
 [lints]
 workspace = true

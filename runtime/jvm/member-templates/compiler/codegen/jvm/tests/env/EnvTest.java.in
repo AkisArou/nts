@@ -41,20 +41,33 @@ public final class EnvTest {
         check(NtsEnv.now(b) == 5.0, "environment b's clock is " + NtsEnv.now(b));
     }
 
-    /** Virtual time jumps and is reproducible; monotonic time does not jump. */
+    /**
+     * Virtual time jumps and is reproducible; monotonic time does not jump.
+     *
+     * <p>No wall-clock bound on the virtual drain: a drain that really waited
+     * out the virtual hour would park with every thread asleep, and what runs
+     * this driver ends that as a hang -- the desktop harness
+     * (`compiler/test-support/bounded_run.rs`) and, on a device,
+     * `tooling/android/hang-guard.sh`; one that spun would reach its CPU
+     * bound. A bound in real time failed whenever load kept this thread off
+     * a core for a second.
+     */
     static void clocks() {
         NtsEnv virtual = NtsEnv.create(NtsEnv.VIRTUAL);
         NtsEnv.postDelayed(virtual, new NtsCallback() { public void call() { } }, 3_600_000, false);
-        long before = System.nanoTime();
         NtsEnv.drain(virtual);
-        long spent = System.nanoTime() - before;
         check(NtsEnv.now(virtual) == 3_600_000.0, "virtual time did not jump to the due moment");
-        check(spent < 1_000_000_000L, "a virtual hour took " + (spent / 1_000_000) + "ms of real time");
 
+        // A fresh monotonic clock reads no more than the real time measured
+        // around its creation and its first reading, however long load made
+        // that.
+        long around = System.nanoTime();
         NtsEnv real = NtsEnv.create(NtsEnv.MONOTONIC);
-        check(NtsEnv.isMonotonic(real), "a monotonic environment reports virtual");
         double first = NtsEnv.now(real);
-        check(first >= 0.0 && first < 1000.0, "a fresh monotonic clock reads " + first);
+        double elapsed = (System.nanoTime() - around) / 1_000_000.0;
+        check(NtsEnv.isMonotonic(real), "a monotonic environment reports virtual");
+        check(first >= 0.0 && first <= elapsed,
+            "a fresh monotonic clock reads " + first + " after " + elapsed + "ms of real time");
         final boolean[] fired = { false };
         long start = System.nanoTime();
         NtsEnv.postDelayed(real, new NtsCallback() { public void call() { fired[0] = true; } }, 20, false);

@@ -28,6 +28,15 @@ import nts.rt.NtsSocket;
  * and the cross-adapter assertion the plan requires is the pair.
  */
 public final class HttpGzipTest {
+    /**
+     * The connect timeout every connect here passes: none. A timeout measured
+     * the wall clock, and under load a loopback handshake took longer than
+     * the 2 s one did. A connect that never completes leaves its worker in
+     * `connect` and the owner parked in `drain`, which the harness running
+     * this driver ends as a hang (`compiler/test-support/bounded_run.rs`).
+     */
+    static final int NO_TIMEOUT = 0;
+
     static int failures;
     /**
      * How many checks ran, printed beside the failures.
@@ -121,7 +130,7 @@ public final class HttpGzipTest {
         String contentLength = null;
         try {
             Result connected = new Result();
-            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", server.port(), false, 4000, connected, connected);
+            NtsSocket.connect(env, NtsEnv.launch(env), "127.0.0.1", server.port(), false, NO_TIMEOUT, connected, connected);
             NtsEnv.drain(env);
             check(connected.name == null, "connect failed: " + connected.name + " " + connected.message);
             double handle = connected.value;

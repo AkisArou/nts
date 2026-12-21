@@ -4742,6 +4742,12 @@ pub use nts_jvm_emitter::toolchain;
 #[path = "../tests/common/mod.rs"]
 mod test_common;
 
+/// The bound the shared driver runner (`test_common::bounded_java`) runs under.
+#[cfg(test)]
+#[allow(dead_code)] // The unit tests reach the runner, not every outcome accessor.
+#[path = "../../../test-support/bounded_run.rs"]
+mod bounded_run;
+
 #[cfg(test)]
 #[path = "../../../test-support/scratch.rs"]
 mod scratch;

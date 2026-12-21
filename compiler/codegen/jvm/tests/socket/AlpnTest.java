@@ -41,6 +41,15 @@ import nts.rt.NtsSocket;
  * device.
  */
 public final class AlpnTest {
+    /**
+     * The connect timeout every connect here passes: none. A timeout measured
+     * the wall clock, and under load a loopback handshake took longer than
+     * the 2 s one did. A connect that never completes leaves its worker in
+     * `connect` and the owner parked in `drain`, which the harness running
+     * this driver ends as a hang (`compiler/test-support/bounded_run.rs`).
+     */
+    static final int NO_TIMEOUT = 0;
+
     static int failures;
     static int checks;
 
@@ -90,7 +99,7 @@ public final class AlpnTest {
         NtsEnv previous = NtsEnv.enterEnv(env);
         try {
             Result result = new Result();
-            NtsSocket.connectVia(env, NtsEnv.launch(env), "localhost", port, true, 4000,
+            NtsSocket.connectVia(env, NtsEnv.launch(env), "localhost", port, true, NO_TIMEOUT,
                 null, 0, NtsSocket.DIRECT, offer, result, result);
             NtsEnv.drain(env);
             if (!Double.isNaN(result.value) && result.name == null) {

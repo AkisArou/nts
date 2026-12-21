@@ -93,17 +93,32 @@ keytool $nts_jdk_flags -genkeypair -alias nts-web -keyalg RSA -keysize 2048 -val
 
 adb push "$work/dex/classes.dex" /data/local/tmp/nts-device.dex > /dev/null
 adb push "$work/store.p12" /data/local/tmp/store.p12 > /dev/null
+adb push "$here/tooling/android/hang-guard.sh" /data/local/tmp/nts-hang-guard.sh > /dev/null
+
+# Every suite runs inside `hang-guard.sh`, the device's form of the desktop
+# harness's bounds: a CPU limit for a spin and a no-progress window for a
+# park, with no wall-clock verdict. The suites wait on the events they test
+# rather than on deadlines, so without it a lost wakeup would park a suite for
+# good and strand every case after it; `adb shell` itself waits forever. The
+# values are the desktop's (`DRIVER_CPU_SECONDS` and `HANG_WINDOW`).
+guard="sh /data/local/tmp/nts-hang-guard.sh 60 60"
 
 failed=0
+run_guarded() {
+  status=0
+  out=$(adb shell "$1" 2>&1) || status=$?
+  printf '%s\n' "$out"
+  # A driver can print its summary before teardown. Its exit status also
+  # has to report success, even when a guard ends it after the summary.
+  if [ "$status" -ne 0 ]; then
+    echo "FAILED: $2 exited $status" >&2
+    failed=1
+  fi
+}
+
 run() {
   echo "--- $1"
-  # `|| true`, because `set -e` is on and a command substitution that exits
-  # non-zero kills the script. A case that *crashes* on the device -- which is
-  # what a `NoSuchMethodError` does -- would otherwise stop the suite where it
-  # stood, printing nothing about why and leaving every later case unrun. That
-  # happened, and the exit code was 137 with no failing case named.
-  out=$(adb shell "CLASSPATH=/data/local/tmp/nts-device.dex app_process /data/local/tmp $1 $2" 2>&1) || true
-  echo "$out"
+  run_guarded "CLASSPATH=/data/local/tmp/nts-device.dex $guard app_process /data/local/tmp $1 $2" "$1"
   case "$out" in
     *"0 failures"*|*"PASS:"*) ;;
     *) failed=1 ;;
@@ -172,8 +187,7 @@ if [ -n "$r8" ]; then
   adb push "$work/shrunk/classes.dex" /data/local/tmp/nts-shrunk.dex > /dev/null
   adb push "$work/testonly/classes.dex" /data/local/tmp/nts-testonly.dex > /dev/null
   echo "--- org.nts.web.NetworkPrimitivesTest, against the R8-shrunk library"
-  out=$(adb shell "CLASSPATH=/data/local/tmp/nts-testonly.dex:/data/local/tmp/nts-shrunk.dex app_process /data/local/tmp org.nts.web.NetworkPrimitivesTest /data/local/tmp/store.p12" 2>&1)
-  echo "$out"
+  run_guarded "CLASSPATH=/data/local/tmp/nts-testonly.dex:/data/local/tmp/nts-shrunk.dex $guard app_process /data/local/tmp org.nts.web.NetworkPrimitivesTest /data/local/tmp/store.p12" "org.nts.web.NetworkPrimitivesTest (R8)"
   case "$out" in *"PASS:"*) ;; *) failed=1 ;; esac
   adb shell rm -f /data/local/tmp/nts-shrunk.dex /data/local/tmp/nts-testonly.dex
 else
@@ -274,6 +288,6 @@ kill "$alpn_server" 2>/dev/null || true
 echo "--- volatile barrier, through ART's own compiler"
 if sh "$here/tooling/android/barrier.sh"; then :; else failed=1; fi
 
-adb shell rm -f /data/local/tmp/nts-device.dex /data/local/tmp/store.p12
+adb shell rm -f /data/local/tmp/nts-device.dex /data/local/tmp/store.p12 /data/local/tmp/nts-hang-guard.sh
 [ "$failed" -eq 0 ] || { echo "device run failed"; exit 1; }
 echo "device: every suite green on ART"

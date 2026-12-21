@@ -73,21 +73,17 @@ fn every_producer_publishes_and_every_credit_returns() {
         String::from_utf8_lossy(&compiled.stderr)
     );
 
-    let ran = nts_codegen_jvm::toolchain::command(&java)
+    let mut command = crate::common::bounded_java(&java);
+    command
         .arg("-Xverify:all")
         .arg("-cp")
         .arg(format!("{}:{}", jar.display(), dir.display()))
         .arg("Stress")
         .arg("16")
-        .arg("200")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
-    assert!(
-        ran.status.success(),
-        "the inbox stress failed:\n{said}\n{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+        .arg("200");
+    let ran = command.run();
+    let said = ran.stdout().trim().to_owned();
+    assert!(ran.success(), "the inbox stress failed:\n{}", ran.report());
     // The **counts**, not only the zeros. A vector file that generated nothing
     // prints `0 vectors, 0 chunk/output combinations, 0 mismatches` and would
     // satisfy an assertion on the last number alone -- which is the same hole
