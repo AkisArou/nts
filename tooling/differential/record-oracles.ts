@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {prepareOracles,preparedOracle,OracleCompileBudgetError,ORACLE_COMPILE_MEMORY_BYTES,type OraclePreparation} from "./oracle-batch.ts";
 import { admitJob } from "../gate/job-admission.ts";
+import { JOB_ENV } from "../gate/live-admission.ts";
 import {withPreparedOracle} from '../gate/canonical-environment.ts';
 import {isCommandExit} from './command-entry/main.ts';
 import {oracleIdentity} from "./oracle-services.ts";
@@ -276,7 +277,7 @@ function addNoOracle(table: Table, plan: Plan, reason: string): Table {
  * bound before it names its entry, is a failure with what it said, and the
  * recording holds on it.
  */
-export async function planAll(binary: string, root: string, evidence: string, rc = false, only?: string, named?: string[], limits?: OraclePlannerLimits) {
+export async function planAll(binary: string, root: string, evidence: string, rc = false, only?: string, named?: string[], limits?: OraclePlannerLimits, env = process.env) {
   mkdirSync(evidence, { recursive: true });
   // The fixture each project plans, which the entry a plan budget names is one of.
   const fixtures = new Map<string, string>();
@@ -320,7 +321,7 @@ export async function planAll(binary: string, root: string, evidence: string, rc
     for (let first = 0; first < backends.length; first += 2) {
       const results = await Promise.all(backends.slice(first, first + 2).map(async (backend): Promise<{ backend: string; plan?: Plan; budget?: OracleBudget & { phase: "plan" }; source?: string; error?: string }> => {
         try {
-          const planned = await runOraclePlanner(binary, [config], { cwd: root, env: { ...process.env, NTS_BACKEND: backend, NTS_CHECKERS: "1", NTS_RC: rc ? "1" : "0" }, limits });
+          const planned = await runOraclePlanner(binary, [config], { cwd: root, env: { ...env, NTS_BACKEND: backend, NTS_CHECKERS: "1", NTS_RC: rc ? "1" : "0" }, limits });
           if ("plan" in planned) return { backend, plan: JSON.parse(planned.plan) as Plan };
           // A budget is for the entry its planner named before its bound.
           if (!planned.entry) return { backend, error: `oracle planner passed its CPU bound before it named its entry: ${planned.budget.reason}` };
@@ -587,6 +588,27 @@ export function fixtureConfig(root: string, evidence: string, name: string): str
   return generatedBenchmarkProject(evidence, root, logical.split("/").at(-1)!);
 }
 
+const ORACLE_ENTRY = {entry:import.meta.url};
+const PLANNING_KEY = "record-oracles-plan";
+const entryOptions = () => oracleCommandOptions(process.env,{CARGO_BUILD_JOBS:'integer',NTS_BENCH_CPUS:'measurement-cpu',NTS_CPU_EVENTS:'text',NTS_ORACLE_PLAN_BIN:'text'});
+
+async function planNamed(root: string, cache: string, evidence: string, names: string[], env: NodeJS.ProcessEnv) {
+  let binary = env.NTS_ORACLE_PLAN_BIN;
+  if (!binary) {
+    // The build's temporary is its own: inside a canonical context, in the
+    // run's registered temporary and registered there (childTemporary).
+    const temporary = childTemporary({ ...env, CARGO_BUILD_JOBS: env.CARGO_BUILD_JOBS ?? "4" }, join(cache, "tmp"), "plan-build-");
+    const build = spawnSync("sh", ["-c", 'ulimit -c 0; exec nice -n 19 taskset -c 0-3,6-31 "$1" "$2" build --profile nts-dev -p nts-differential --bin oracle-plan',"oracle-plan-build",process.execPath,CARGO_OWNER], {
+      cwd: root, stdio: "inherit", env: temporary.env,
+    });
+    rmSync(temporary.dir, { recursive: true, force: true });
+    if (build.status !== 0) throw new Error("building the fixture planner failed");
+    binary = join(root, "target/nts-dev/oracle-plan");
+  }
+  await planAll(resolve(binary), root, evidence, false, undefined, names, undefined, env);
+  await planAll(resolve(binary), root, evidence, true, undefined, names, undefined, env);
+}
+
 async function recordNamed(names: string[]) {
   setPriority(process.pid, 19);
   if (process.platform === "linux") {
@@ -602,20 +624,16 @@ async function recordNamed(names: string[]) {
   console.log(`oracle evidence: ${evidence}`);
   names = [...new Set(names)].sort();
   for (const name of names) fixtureConfig(root, evidence, name);
-  let binary = process.env.NTS_ORACLE_PLAN_BIN;
-  if (!binary) {
-    // The build's temporary is its own: inside a canonical context, in the
-    // run's registered temporary and registered there (childTemporary).
-    const temporary = childTemporary({ ...process.env, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS ?? "4" }, join(cache, "tmp"), "plan-build-");
-    const build = spawnSync("sh", ["-c", 'ulimit -c 0; exec nice -n 19 taskset -c 0-3,6-31 "$1" "$2" build --profile nts-dev -p nts-differential --bin oracle-plan',"oracle-plan-build",process.execPath,CARGO_OWNER], {
-      cwd: root, stdio: "inherit", env: temporary.env,
-    });
-    rmSync(temporary.dir, { recursive: true, force: true });
-    if (build.status !== 0) throw new Error("building the fixture planner failed");
-    binary = join(root, "target/nts-dev/oracle-plan");
+  const planning = await admitJob({ key: PLANNING_KEY, what: `record-oracles plan ${names.join(" ")}` });
+  let prepared = process.env;
+  try {
+    await withPreparedOracle(async env => {
+      await planNamed(root, cache, evidence, names, env);
+      prepared = env;
+    }, { ...ORACLE_ENTRY, admissionScope: "setup", owned: entryOptions() });
+  } finally {
+    try { planning.release(); } finally { await planning.closed; }
   }
-  await planAll(resolve(binary), root, evidence, false, undefined, names);
-  await planAll(resolve(binary), root, evidence, true, undefined, names);
   const manifest = json(join(evidence, "plans.json")) as Manifest, plans = manifest.plans;
   const selected = new Set(plans.map(plan => plan.source));
   // An entry whose planner ran past its bound planned no population: its plan budget publishes its fixture.
@@ -631,7 +649,11 @@ async function recordNamed(names: string[]) {
   const stage = join(evidence, "recorded-table.json");
   writeTable(stage, before);
   const script = fileURLToPath(import.meta.url);
-  const measure = spawnSync("sh", [join(root, "tooling/gate/with-lock.sh"), "--wait", "--key", "record-oracles", process.execPath, script, "record", evidence, stage], { cwd: root, stdio: "inherit" });
+  // The joint wrapper owns the next admission. Pass the seal on without the
+  // expired planning token, preserving any live admission from our caller.
+  const measure = spawnSync("sh", [fileURLToPath(new URL("../gate/with-lock.sh", import.meta.url)), "--wait", "--key", "record-oracles", process.execPath, script, "record", evidence, stage], {
+    cwd: root, stdio: "inherit", env: { ...prepared, [JOB_ENV]: process.env[JOB_ENV] },
+  });
   if (measure.status !== 0) throw new Error(`recording refused; checked-in records unchanged; evidence: ${evidence}`);
   const identities = new Set(plans.map(plan => `${plan.source}\0${identity(plan).signature}`));
   if (!readFileSync(join(root, GENERATOR)).equals(originalHeader)) throw new Error(`generator header changed during recording; nothing published; evidence: ${evidence}`);
@@ -653,16 +675,14 @@ async function main() {
   const arguments_ = process.argv.slice(2);
   const [mode, first, second, third, fourth] = arguments_;
   const named = /^(tests\/programs|benchmarks\/cases)\//.test(mode ?? "");
-  // Planning, preparing and measuring oracles: their memory, reserved once
-  // for the whole recording, by what earlier recordings held. The measuring
-  // child a named recording starts runs inside it.
-  if (named || ["plan", "plan-rc", "record"].includes(mode!)) {
-    await admitJob({ key: "record-oracles", what: `record-oracles ${named ? `${arguments_.length} fixture(s)` : mode}` },
-      { report: line => console.error(line) });
-    await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{CARGO_BUILD_JOBS:'integer',NTS_BENCH_CPUS:'measurement-cpu',NTS_CPU_EVENTS:'text',NTS_ORACLE_PLAN_BIN:'text'})});
+  if (["plan", "plan-rc", "record"].includes(mode!)) {
+    await withPreparedOracle(()=>{}, { ...ORACLE_ENTRY, ambient:true, admissionScope:"setup", owned:entryOptions() });
   }
   if (named) await recordNamed(arguments_);
-  else if (["plan", "plan-rc"].includes(mode!) && first && second && third) await planAll(resolve(first), resolve(second), resolve(third), mode === "plan-rc", fourth?.replace(/^--only=/, ""));
+  else if (["plan", "plan-rc"].includes(mode!) && first && second && third) {
+    await admitJob({ key: PLANNING_KEY, what: `record-oracles ${mode}` });
+    await planAll(resolve(first), resolve(second), resolve(third), mode === "plan-rc", fourth?.replace(/^--only=/, ""));
+  }
   else if (mode === "no-oracle" && first && second && third && fourth) {
     const manifest = json(join(resolve(first), "plans.json")) as Manifest;
     const output = resolve(second), table: Table = existsSync(output) ? json(output) : { version: 1, rows: [] };
