@@ -3185,6 +3185,45 @@ fn typechecked_snapshot(
 }
 
 /// `nts stats`: see the command's comment in `main`.
+/// Which element types grew holes (`hir::holes::holey`), and what holding
+/// them to that cost: a checked read per element read, a guard per operation
+/// that does not know holes, a carry per copy that keeps them, and a fill per
+/// copy by iteration.
+fn print_hole_stats(program: &hir::Program) {
+    let mut costs = [0usize; 4];
+    for func in &program.funcs {
+        for id in func.blocks.iter().flat_map(|block| &block.ops) {
+            if let OpKind::Call {
+                callee: hir::Callee::External(name),
+                ..
+            } = &func.values[id.0 as usize].kind
+            {
+                match name.as_str() {
+                    "nts_array_hole_checked" => costs[0] += 1,
+                    "nts_array_dense" => costs[1] += 1,
+                    "nts_array_holes_carried" => costs[2] += 1,
+                    "nts_array_holes_filled" => costs[3] += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut elements: Vec<String> = program
+        .holey_elements
+        .iter()
+        .map(|element| format!("{element:?}").replace(' ', ""))
+        .collect();
+    elements.sort();
+    println!("holes.holey_elements {}", elements.len());
+    for element in &elements {
+        println!("holes.holey_element.{element} 1");
+    }
+    println!("holes.checked_reads {}", costs[0]);
+    println!("holes.dense_guards {}", costs[1]);
+    println!("holes.carries {}", costs[2]);
+    println!("holes.fills {}", costs[3]);
+}
+
 fn dump_stats(tsconfig: &CompilationProject) -> Result<()> {
     let snapshot = typechecked_snapshot(tsconfig)?;
     let (header, prepared, invalid) = prepare_for_listing(tsconfig, &snapshot)?;
@@ -3245,6 +3284,7 @@ fn dump_stats(tsconfig: &CompilationProject) -> Result<()> {
     for (key, value) in rows {
         println!("{key} {value}");
     }
+    print_hole_stats(program);
     println!(
         "accumulators.candidates {}",
         prepared.accumulators.sites.len()

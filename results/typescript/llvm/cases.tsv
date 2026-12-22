@@ -10818,7 +10818,6 @@ tests/typescript/typed-array-routes/search-last-index-of-field-nan-zero.ts	{"kin
 tests/typescript/typed-array-routes/search-last-index-of-generic-unconverted-needle.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/typed-array-routes/search-last-index-of-static-bigint-needle.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/typed-paths/array-holes.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/typed-paths/array-length-assignment.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: growing an array by its length would leave holes, which have no representation here (2 to 4)"}}
 tests/typescript/typed-paths/beyond-int32.ts	{"kind":"pass"}
 tests/typescript/typed-paths/concatenation-order.ts	{"kind":"pass"}
 tests/typescript/typed-paths/discriminated-union.ts	{"kind":"pass"}

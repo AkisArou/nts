@@ -38,8 +38,30 @@ pub(super) fn packed_arguments_type() -> HirType {
 /// mutable tuple can move between positions before the call reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SpreadAbsence {
+    /// Every pointer absence in the array means one thing. `Undefined` says
+    /// the element type admits `undefined`, so a hole reads as it.
     Uniform(Absent),
+    /// The element type admits neither `null` nor `undefined`. No stored
+    /// element is a null pointer, and a hole is no value of the type: its
+    /// read stops by name (`hir::holes`).
+    Excluded,
     Ambiguous,
+}
+
+impl SpreadAbsence {
+    /// The one meaning a null pointer has in the concatenation of two
+    /// spreads, if it has one. An excluded spread stores no null pointer, so
+    /// it takes the other's meaning for `undefined`.
+    pub(super) fn join(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            _ if self == other => Some(self),
+            (Self::Excluded, Self::Uniform(Absent::Undefined))
+            | (Self::Uniform(Absent::Undefined), Self::Excluded) => {
+                Some(Self::Uniform(Absent::Undefined))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -551,7 +573,8 @@ impl FuncBuilder<'_> {
     }
 
     fn read_spread(&mut self, spread: &Spread, index: ValueId, origin: &Origin) -> ValueId {
-        let value = self.read_spread_payload(spread, index, origin);
+        let undefined = spread.absence == SpreadAbsence::Uniform(Absent::Undefined);
+        let value = self.read_spread_payload(spread, index, undefined, origin);
         if spread.absence == SpreadAbsence::Ambiguous {
             let null = self.push(OpKind::ConstNull, spread.element.clone(), origin.clone());
             let present = self.push(
@@ -573,13 +596,35 @@ impl FuncBuilder<'_> {
         value
     }
 
-    fn read_spread_payload(&mut self, spread: &Spread, index: ValueId, origin: &Origin) -> ValueId {
-        self.push(
+    /// A spread is read by iteration, so a hole in it is `undefined`. Where
+    /// the slot read admits `undefined` (`undefined`), the read is marked so a
+    /// hole answers it (`hir::holes`); elsewhere a hole stops at the read by
+    /// name.
+    fn read_spread_payload(
+        &mut self,
+        spread: &Spread,
+        index: ValueId,
+        undefined: bool,
+        origin: &Origin,
+    ) -> ValueId {
+        let read = self.push(
             OpKind::ArrayGet {
                 array: spread.array,
                 index,
                 checked: true,
             },
+            spread.element.clone(),
+            origin.clone(),
+        );
+        if !undefined
+            || !tags::payload_is_a_reference(&spread.element)
+            || spread.element.counting().is_some()
+        {
+            return read;
+        }
+        self.runtime_call(
+            crate::hir::holes::HOLE_READ,
+            vec![read],
             spread.element.clone(),
             origin.clone(),
         )
@@ -593,12 +638,19 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> ValueId {
         let (value, absence) = match (spread.absence, positional) {
-            (SpreadAbsence::Ambiguous, Some(absence)) | (SpreadAbsence::Uniform(absence), _) => {
-                (self.read_spread_payload(spread, offset, origin), absence)
-            }
+            (SpreadAbsence::Ambiguous, Some(absence)) | (SpreadAbsence::Uniform(absence), _) => (
+                self.read_spread_payload(spread, offset, absence == Absent::Undefined, origin),
+                absence,
+            ),
             (SpreadAbsence::Ambiguous, None) => {
                 (self.read_spread(spread, offset, origin), Absent::Impossible)
             }
+            // No stored element is a null pointer, so the erase's meaning
+            // for one is moot; it keeps `undefined`'s, as it always had.
+            (SpreadAbsence::Excluded, _) => (
+                self.read_spread_payload(spread, offset, false, origin),
+                Absent::Undefined,
+            ),
         };
         self.erase_supplied(value, &spread.element, absence, origin)
     }

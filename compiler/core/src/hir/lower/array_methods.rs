@@ -396,6 +396,7 @@ impl FuncBuilder<'_> {
             ty.clone(),
             origin.clone(),
         );
+        let read = self.hole_read(id, array, read, &ty, &origin);
         // A typed array's element is narrower than the `number` every
         // expression around it is typed in -- TypeScript says `Uint8Array[i]`
         // is a `number`, and it is. Converting here keeps the HIR well typed
@@ -450,6 +451,79 @@ impl FuncBuilder<'_> {
             return Ok(self.push(OpKind::Convert(read), declared, origin));
         }
         Ok(read)
+    }
+
+    /// A read of an array of references whose type admits `undefined`, marked
+    /// so that a hole answers it (`hir::holes`): where the element type is
+    /// holey the mark maps the hole to the null pointer, which is this
+    /// type's `undefined`, and where it is packed the mark folds away before
+    /// anything else reads the program.
+    fn hole_read(
+        &mut self,
+        id: NodeId,
+        array: ValueId,
+        read: ValueId,
+        ty: &HirType,
+        origin: &Origin,
+    ) -> ValueId {
+        let arrays = matches!(
+            self.values[array.0 as usize].ty,
+            HirType::Managed(ManagedType::Array(_))
+        );
+        if !arrays || !crate::hir::tags::payload_is_a_reference(ty) || ty.counting().is_some() {
+            return read;
+        }
+        let Some(&checked) = self.snapshot.node_types.get(&id) else {
+            return read;
+        };
+        if self.absence_of_type(checked, ty, false) != Absent::Undefined {
+            return read;
+        }
+        self.runtime_call(
+            crate::hir::holes::HOLE_READ,
+            vec![read],
+            ty.clone(),
+            origin.clone(),
+        )
+    }
+
+    /// A copy made by iterating an array of references -- a spread, `Array.from`,
+    /// a rest element, a rest parameter a call spreads into -- reads each hole
+    /// as `undefined`, where the `slice` or `concat` it is made with keeps the
+    /// hole. Marked after the copy (`hir::holes`): where the
+    /// element type `checked` gives admits `undefined`, the copy's holes become
+    /// it; where it does not, the copy stops by name if it holds one, as a read
+    /// of one does. In a packed type the mark folds away.
+    pub(super) fn iterated_copy(
+        &mut self,
+        checked: Option<nts_semantic_schema::TypeId>,
+        copy: ValueId,
+        helper: &str,
+        origin: &Origin,
+    ) {
+        if !crate::hir::holes::KEEPS_HOLES.contains(&helper) {
+            return;
+        }
+        let HirType::Managed(ManagedType::Array(element)) = self.values[copy.0 as usize].ty.clone()
+        else {
+            return;
+        };
+        let admits = checked
+            .and_then(
+                |array| match self.snapshot.types.get(array.0 as usize).map(|r| &r.kind) {
+                    Some(TypeKind::Array(element)) => Some(*element),
+                    _ => None,
+                },
+            )
+            .is_some_and(|checked| {
+                self.absence_of_type(checked, &element, false) == Absent::Undefined
+            });
+        let mark = if admits {
+            crate::hir::holes::HOLES_FILLED
+        } else {
+            crate::hir::holes::DENSE
+        };
+        self.runtime_call(mark, vec![copy], HirType::Void, origin.clone());
     }
 
     /// The array and index of an `xs[i]`, lowered in source order.

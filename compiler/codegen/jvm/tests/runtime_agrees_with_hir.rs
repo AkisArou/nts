@@ -330,6 +330,7 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
         .chain(&NATIVE_CONCAT_ABI_HELPERS)
         .chain(&NATIVE_INLINE_STRING_HELPERS)
         .chain(&NATIVE_STRING_VIEW_HELPERS)
+        .chain(&NATIVE_ARRAY_HOLE_HELPERS)
         .filter(|name| !refused_names.contains(**name))
         .collect();
     assert!(
@@ -520,7 +521,8 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 165 adds a raw Set's five forms to NATIVE_COLUMN_HELPERS.
 // 173 for NATIVE_INLINE_STRING_HELPERS, below: the nine with parameter records.
 // 178 for NATIVE_STRING_VIEW_HELPERS, below: the five with parameter records.
-const REFUSED_FLOOR: usize = 178;
+// 183 for NATIVE_ARRAY_HOLE_HELPERS, below: the five hole helpers.
+const REFUSED_FLOOR: usize = 184;
 
 const NATIVE_CONCAT_ABI_HELPERS: [&str; 2] = ["nts_str_bigint_fragment", "nts_str_concat_alloc"];
 
@@ -548,6 +550,19 @@ const NATIVE_STRING_VIEW_HELPERS: [&str; 5] = [
     "nts_units_char_code_at_fn",
     "nts_units_char_code_at_int",
     "nts_units_char_code_at_int_fn",
+];
+
+/// The helpers of a hole in an array of references (`hir::holes::holey`).
+/// This lane's arrays never grow by their length, so every element type is
+/// packed here: the lowering's marks fold away before it, and preparation adds
+/// no check. Each is refused by name and counted in the floor.
+const NATIVE_ARRAY_HOLE_HELPERS: [&str; 6] = [
+    "nts_array_dense",
+    "nts_array_hole_checked",
+    "nts_array_hole_is",
+    "nts_array_hole_read",
+    "nts_array_holes_carried",
+    "nts_array_holes_filled",
 ];
 
 /// The raw f64 column forms of a `Map`'s and a `Set`'s helpers

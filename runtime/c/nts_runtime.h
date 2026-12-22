@@ -1807,6 +1807,17 @@ _Static_assert(NTS_ARRAY_IMMUTABLE == (1u << NTS_PRESENCE_SHIFT) &&
                "flag an object shares");
 void nts_array_mark_null_slots(NtsArray *array);
 
+/* An array that holds or held a hole (`NTS_ARRAY_HOLE`, below): the third of
+ * an array's presence bits. Set by the one writer that makes a hole, growth
+ * by `length`, carried by the copies that keep holes (`slice`, `concat`), and
+ * never cleared. Only arrays of a type the compiler calls holey are ever
+ * asked: an operation that does not know holes is preceded there by
+ * `nts_array_dense`, which stops by name on an array carrying this. */
+#define NTS_ARRAY_HOLEY (1u << (NTS_PRESENCE_SHIFT + 2u))
+_Static_assert((NTS_ARRAY_HOLEY & (NTS_ARRAY_IMMUTABLE | NTS_NULL_SLOTS |
+                                   ((1u << NTS_PRESENCE_SHIFT) - 1u))) == 0u,
+               "an array's flags are the presence bits, one each");
+
 /* Record every optional property the construction itself wrote, in one store.
  *
  * A class field declaration defines its property even with no initialiser, so
@@ -3832,16 +3843,47 @@ double nts_array_pop(NtsArray *a);
 double nts_array_shift(NtsArray *a);
 /* `splice(start, count)`, two arguments: the removed run, handed back as a new
  * array. See the note beside the definition. */
-/* `a.length = n`, which JavaScript uses to truncate in place. Shrinking only:
- * growing would leave holes, which have no representation here, and a
- * non-integral or negative length is a `RangeError`. Both refuse rather than
- * being answered, the way `nts_bigint_from_number` does.
+/* `a.length = n`. Shrinking truncates in place. Growing leaves holes, which
+ * an array of references marks with `NTS_ARRAY_HOLE` (below) and every other
+ * element kind still refuses, having no hole in its representation yet. A
+ * non-integral or negative length is a `RangeError`, which refuses the way
+ * `nts_bigint_from_number` does.
  *
  * `_ref` and `_value` release what they drop. `splice` beside them does not
  * have to, because it *moves* the dropped run into the array it returns. */
 void nts_array_set_length(NtsArray *a, double n);
 void nts_array_set_length_ref(NtsArray *a, double n);
 void nts_array_set_length_value(NtsArray *a, double n);
+
+/* # A hole in an array of references
+ *
+ * `a.length = n` past the end leaves holes: slots the array does not have,
+ * which read as `undefined` and which `forEach` and its family skip. An array
+ * of references marks each one with this sentinel, a real, disjoint, immortal
+ * object address like `NTS_UNDEFINED_REFERENCE`, so a hole is told apart from
+ * a stored `undefined` (the null pointer) and from every element. Retaining,
+ * releasing and tracing it take the ordinary immortal paths, so copying one
+ * (`slice`, `concat`) keeps the hole where it was.
+ *
+ * Only an array whose element type the compiler's proof calls holey can hold
+ * one (`hir::holes`): every other array's reads compile as before. In a
+ * holey type, a read whose type admits `undefined` answers it through
+ * `nts_array_hole_read`, a read whose type does not stops by name through
+ * `nts_array_hole_checked`, and a walk that skips holes asks
+ * `nts_array_hole_is`. docs/foundations/objects.md#holes has the design. */
+extern const NtsHeader nts_array_hole;
+#define NTS_ARRAY_HOLE ((NtsHeader *)&nts_array_hole)
+NTS_READS_ONLY bool nts_array_hole_is(const void *element);
+NTS_READS_ONLY void *nts_array_hole_read(void *element);
+void *nts_array_hole_checked(void *element);
+/* Before an operation that does not know holes, on an array of a holey type:
+ * stops by name where the array carries `NTS_ARRAY_HOLEY`. */
+void nts_array_dense(const NtsArray *array);
+/* After a copy that keeps holes: `to` carries `from`'s `NTS_ARRAY_HOLEY`. */
+void nts_array_holes_carried(NtsArray *to, const NtsArray *from);
+/* After a copy made by iterating, whose element type admits `undefined`: each
+ * hole the copy kept becomes `undefined`, and the copy is packed. */
+void nts_array_holes_filled(NtsArray *array);
 
 /* `push` on an array whose **elements** are erased.
  *
