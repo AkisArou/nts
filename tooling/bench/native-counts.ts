@@ -76,11 +76,14 @@ export function rowObservations(text: string, row: string, digest: string, expla
     return all({ kind: "failed", stage: result.stage, reason: brief(String(result.reason)) });
   }
   assert.equal(result.status, "counted", `${row}: unknown row status ${String(result.status)}`);
-  const cells = result.cells as Record<string, { instructions?: unknown; reps?: unknown; absent?: unknown } | undefined>;
+  const cells = result.cells as Record<string, { instructions?: unknown; reps?: unknown; absent?: unknown; unsettled?: { warmup?: unknown } } | undefined>;
   return new Map(COUNT_BACKENDS.map((backend): [CountBackend, CountObservation] => {
     const cell = cells?.[COUNT_COLUMNS[backend]];
     assert.ok(cell, `${row}: no ${COUNT_COLUMNS[backend]} cell`);
     if (typeof cell.absent === "string") return [backend, { kind: "absent", reason: brief(cell.absent) }];
+    // A count the driver marked unsettled is never a base or head.
+    if (cell.unsettled !== undefined)
+      return [backend, { kind: "absent", reason: `unsettled at warmup ${String(cell.unsettled.warmup)}: an unsettled count is never a base or head` }];
     const { instructions, reps } = cell;
     assert.ok(Number.isSafeInteger(instructions) && (instructions as number) > 0 && Number.isSafeInteger(reps) && (reps as number) > 0, `${row}: malformed ${COUNT_COLUMNS[backend]} count`);
     return [backend, { kind: "counted", instructions: instructions as number, reps: reps as number }];

@@ -167,6 +167,12 @@ test("a row's structured counts become one observation per backend", () => {
     "nts C": { instructions: 101_699_726, reps: 16 }, "nts LLVM": { absent: "refused" }, "C++": { absent: "not counted" } } }), "fib", DIGEST);
   assert.deepEqual(counted.get("c"), { kind: "counted", instructions: 101_699_726, reps: 16 });
   assert.deepEqual(counted.get("llvm"), { kind: "absent", reason: "refused" });
+  // A count marked unsettled beside a settled one is never a base or head; the settled one is.
+  const marked = rowObservations(lines({ version: 1, row: "fib", status: "counted", cells: {
+    "nts C": { instructions: 101_699_726, reps: 16 }, "nts LLVM": { instructions: 101_699_726, reps: 16,
+      unsettled: { warmup: 16, reach: 20_000, work_1_per_op: 6_356_232.9, work_2_per_op: 8_263_102.8, ratio: 1.3, reference: 1 } } } }), "fib", DIGEST);
+  assert.deepEqual(marked.get("c"), { kind: "counted", instructions: 101_699_726, reps: 16 });
+  assert.deepEqual(marked.get("llvm"), { kind: "absent", reason: "unsettled at warmup 16: an unsettled count is never a base or head" });
   for (const stage of ["row", "instrument"] as const) {
     const failed = rowObservations(lines({ version: 1, row: "fib", status: "failed", stage, reason: "why" }), "fib", DIGEST);
     assert.deepEqual([...failed.values()], COUNT_BACKENDS.map(() => ({ kind: "failed", stage, reason: "why" })));

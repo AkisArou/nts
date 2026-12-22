@@ -68,10 +68,69 @@ struct Measured {
     /// The fixed repetitions that bracket counted.
     #[serde(default)]
     counted_reps: Option<u64>,
-    /// A JIT count accepted at its reach short of the timed path's horizon:
-    /// the warmest count within the count driver's cap, not a confirmation.
+    /// The count driver's marks on a JIT count it did not confirm.
+    #[serde(flatten)]
+    marks: CountMarks,
+}
+
+/// The count driver's marks on a JIT count it accepted without confirming
+/// it: at its reach short of the timed path's horizon (`reach_limited`), and
+/// never settled there (`unsettled`). An unsettled count is never a
+/// reference: the structured count line carries the mark so that no band
+/// cohort, base or head takes it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct CountMarks {
+    /// The warmest count within the count driver's cap, not a confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reach_limited: Option<ReachLimited>,
+    /// Accepted at its reach because it could warm no further, its windows
+    /// still apart: never settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsettled: Option<Unsettled>,
+}
+
+/// count-driver.ts's mark on a count that never settled: its warmup and
+/// reach, its two work windows an operation, their ratio and the ratio it was
+/// held to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Unsettled {
+    warmup: u64,
+    reach: u64,
+    work_1_per_op: f64,
+    work_2_per_op: f64,
+    ratio: f64,
+    reference: f64,
+}
+
+impl CountMarks {
+    /// The marks in a count's calibration: each one's warmup is the
+    /// calibration's own.
+    fn of(calibration: &serde_json::Value) -> Result<Self> {
+        let marks: Self = serde_json::from_value(serde_json::json!({
+            "reach_limited": calibration["reach_limited"], "unsettled": calibration["unsettled"]
+        }))
+        .context("invalid count mark")?;
+        let warmup = calibration["warmup"].as_u64();
+        for (name, marked) in [
+            (
+                "reach-limited",
+                marks.reach_limited.as_ref().map(|mark| mark.warmup),
+            ),
+            (
+                "unsettled",
+                marks.unsettled.as_ref().map(|mark| mark.warmup),
+            ),
+        ] {
+            if let Some(marked) = marked
+                && warmup != Some(marked)
+            {
+                bail!(
+                    "invalid {name} mark: its warmup {marked} is not its calibration's, {warmup:?}"
+                );
+            }
+        }
+        Ok(marks)
+    }
 }
 
 /// count-driver.ts's mark on a count accepted at its reach below
@@ -84,25 +143,6 @@ struct ReachLimited {
     reach: u64,
     per_operation_instructions: f64,
     cap_instructions: u64,
-}
-
-impl ReachLimited {
-    /// The mark in a count's calibration, if it carries one: its warmup is
-    /// the calibration's own.
-    fn of(calibration: &serde_json::Value) -> Result<Option<Self>> {
-        let mark: Self = match &calibration["reach_limited"] {
-            serde_json::Value::Null => return Ok(None),
-            mark => serde_json::from_value(mark.clone()).context("invalid reach-limited mark")?,
-        };
-        let warmup = calibration["warmup"].as_u64();
-        if warmup != Some(mark.warmup) {
-            bail!(
-                "invalid reach-limited mark: its warmup {} is not its calibration's, {warmup:?}",
-                mark.warmup
-            );
-        }
-        Ok(Some(mark))
-    }
 }
 
 /// Which translation unit, if any, the compiler contributes to a variant.
@@ -521,27 +561,45 @@ fn count_cell(measured: &Measurements, at: Option<usize>, host: Option<&str>) ->
     "--".to_owned()
 }
 
-/// Name each counted cell accepted at its reach below the timed path's
-/// horizon, beside its row: the count table's mark that the cell is the
-/// warmest count within the cap, not a confirmed one.
-fn reach_notes(measured: &Measurements, columns: &[CountColumn]) -> Result<Vec<String>> {
+/// A counted column's marks: a generated column's from its measurement, a
+/// host column's from its counted cell.
+fn column_marks(
+    measured: &Measurements,
+    at: Option<usize>,
+    host: Option<&str>,
+) -> Result<CountMarks> {
+    match (at, host) {
+        (Some(at), _) => Ok(measured
+            .results
+            .get(at)
+            .and_then(Option::as_ref)
+            .map(|cell| cell.marks.clone())
+            .unwrap_or_default()),
+        (None, Some(host)) => match &measured.hosts {
+            Some(hosts) if hosts["cells"][host]["status"] == "OK" => {
+                CountMarks::of(&hosts["cells"][host]["details"]["calibration"])
+            }
+            _ => Ok(CountMarks::default()),
+        },
+        (None, None) => Ok(CountMarks::default()),
+    }
+}
+
+/// Name each counted cell the count driver accepted without confirming it,
+/// beside its row: one at its reach below the timed path's horizon, the
+/// warmest count within the cap, and one that never settled there, whose
+/// value is never a reference.
+fn count_notes(measured: &Measurements, columns: &[CountColumn]) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     for &(name, at, host, _) in columns {
-        let mark = match (at, host) {
-            (Some(at), _) => measured
-                .results
-                .get(at)
-                .and_then(Option::as_ref)
-                .and_then(|cell| cell.reach_limited.clone()),
-            (None, Some(host)) => match &measured.hosts {
-                Some(hosts) if hosts["cells"][host]["status"] == "OK" => {
-                    ReachLimited::of(&hosts["cells"][host]["details"]["calibration"])?
-                }
-                _ => None,
-            },
-            (None, None) => None,
-        };
-        if let Some(mark) = mark {
+        let marks = column_marks(measured, at, host)?;
+        if let Some(mark) = marks.unsettled {
+            notes.push(format!(
+                "note: {:<16} {name} unsettled at warmup {}: work windows {:.1} and {:.1} instructions an operation, a ratio of {:.4} against its reference's {:.4}, at its reach of {} operations; accepted, never settled, never a reference",
+                measured.shown, mark.warmup, mark.work_1_per_op, mark.work_2_per_op, mark.ratio, mark.reference, mark.reach
+            ));
+        }
+        if let Some(mark) = marks.reach_limited {
             notes.push(format!(
                 "note: {:<16} {name} reach-limited (cap-limited): accepted at warmup {}, at or past its reach of {} operations at {:.1} instructions an operation within {} instructions, the warmest count the instrument takes, not a confirmation",
                 measured.shown, mark.warmup, mark.reach, mark.per_operation_instructions, mark.cap_instructions
@@ -708,7 +766,7 @@ fn count_cases(
         }
         let cells = columns.map(|(_, variant, host, _)| count_cell(&measured, variant, host));
         println!("{}\t{}", measured.shown, cells.join("\t").as_str());
-        for note in reach_notes(&measured, &columns)? {
+        for note in count_notes(&measured, &columns)? {
             println!("{note}");
         }
         counts.counted(name, &measured, timeouts)?;
@@ -764,20 +822,18 @@ impl CountsFile {
         Ok(())
     }
 
-    /// A counted row: each generated column's count, or why it has none.
+    /// A counted row: each column's count with its marks, or why it has none.
     fn counted(
         &mut self,
         row: &str,
         measured: &Measurements,
         host_timeouts: serde_json::Map<String, serde_json::Value>,
     ) -> Result<()> {
-        let cells: serde_json::Map<String, serde_json::Value> = COUNT_COLUMNS
-            .iter()
-            .filter_map(|(column, variant, _, _)| {
-                variant.map(|at| ((*column).to_owned(), counted_cell(measured, at)))
-            })
-            .chain(host_timeouts)
-            .collect();
+        let mut cells = serde_json::Map::new();
+        for &(column, at, host, _) in &COUNT_COLUMNS {
+            cells.insert(column.to_owned(), counted_cell(measured, at, host)?);
+        }
+        cells.extend(host_timeouts);
         self.write(&serde_json::json!({
             "version": 1, "row": row, "status": "counted", "cells": cells
         }))
@@ -798,24 +854,54 @@ impl CountsFile {
     }
 }
 
-/// A generated column's structured count: its net instructions and the
-/// repetitions they bracket, or why it has none.
-fn counted_cell(measured: &Measurements, at: usize) -> serde_json::Value {
-    if let Some(cell) = measured.results.get(at).and_then(Option::as_ref)
-        && let (Some(instructions), Some(reps)) = (cell.instructions, cell.counted_reps)
+/// A column's structured count: its net instructions, the repetitions they
+/// bracket and the count driver's marks, or why it has none.
+fn counted_cell(
+    measured: &Measurements,
+    at: Option<usize>,
+    host: Option<&str>,
+) -> Result<serde_json::Value> {
+    let host_cell = host.and_then(|host| Some(&measured.hosts.as_ref()?["cells"][host]));
+    let counted = match (at, host_cell) {
+        (Some(at), _) => measured
+            .results
+            .get(at)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.instructions.zip(cell.counted_reps)),
+        (None, Some(cell)) if cell["status"] == "OK" => cell["instructions"]
+            .as_u64()
+            .zip(cell["counted_reps"].as_u64()),
+        _ => None,
+    };
+    if let Some((instructions, reps)) = counted
         && reps > 0
     {
-        return serde_json::json!({"instructions": instructions, "reps": reps});
+        let mut cell = serde_json::json!({"instructions": instructions, "reps": reps});
+        if let (Some(cell), serde_json::Value::Object(marks)) = (
+            cell.as_object_mut(),
+            serde_json::to_value(column_marks(measured, at, host)?)?,
+        ) {
+            cell.extend(marks);
+        }
+        return Ok(cell);
     }
-    let reason = measured
-        .absences
-        .outcomes
-        .iter()
-        .find(|(column, _)| column.index() == at)
-        .map(|(_, outcome)| outcome.to_string())
-        .or_else(|| (!measured.lowers).then(|| "refused".to_owned()))
-        .unwrap_or_else(|| "not counted".to_owned());
-    serde_json::json!({"absent": reason})
+    let reason = match (at, host_cell) {
+        (Some(at), _) => measured
+            .absences
+            .outcomes
+            .iter()
+            .find(|(column, _)| column.index() == at)
+            .map(|(_, outcome)| outcome.to_string())
+            .or_else(|| (!measured.lowers).then(|| "refused".to_owned())),
+        (None, Some(cell)) => cell["status"].as_str().map(|status| {
+            cell["reason"]
+                .as_str()
+                .map_or_else(|| status.to_owned(), |reason| format!("{status}: {reason}"))
+        }),
+        _ => None,
+    }
+    .unwrap_or_else(|| "not counted".to_owned());
+    Ok(serde_json::json!({"absent": reason}))
 }
 
 /// What a counted row cost, by phase, beside its counts: the row's wall
@@ -3721,7 +3807,7 @@ fn counted_measurement(value: &serde_json::Value) -> Result<Measured> {
                 .as_u64()
                 .context("counted run named no repetitions")?,
         ),
-        reach_limited: ReachLimited::of(&value["calibration"])?,
+        marks: CountMarks::of(&value["calibration"])?,
     })
 }
 
@@ -3948,7 +4034,7 @@ fn measure_once(command: &mut std::process::Command) -> Result<Measured> {
         warm_capped,
         instructions: None,
         counted_reps: None,
-        reach_limited: None,
+        marks: CountMarks::default(),
     })
 }
 
@@ -3988,7 +4074,7 @@ mod tests {
             warm_capped: false,
             instructions: Some(1_000_000),
             counted_reps: Some(1),
-            reach_limited: None,
+            marks: super::CountMarks::default(),
         };
         let hosts = serde_json::json!({"oracle": oracle, "cells": {"node": node}});
         Measurements {
@@ -4099,20 +4185,21 @@ mod tests {
             per_operation_instructions: 31_034_949.2,
             cap_instructions: 400_000_000_000,
         };
+        let marks = super::CountMarks {
+            reach_limited: Some(mark.clone()),
+            unsettled: None,
+        };
         let mut bun = node_counted();
         bun["details"] =
             serde_json::json!({"calibration": {"warmup": 14_070, "reach_limited": mark}});
         let mut observation = counted_observation(&oracle_ok(), &node_counted());
         assert_eq!(
-            super::reach_notes(&observation, &super::COUNT_COLUMNS)?,
+            super::count_notes(&observation, &super::COUNT_COLUMNS)?,
             Vec::<String>::new()
         );
-        observation.results[5]
-            .as_mut()
-            .context("Java")?
-            .reach_limited = Some(mark.clone());
+        observation.results[5].as_mut().context("Java")?.marks = marks.clone();
         observation.hosts.as_mut().context("hosts")?["cells"]["Bun JIT"] = bun;
-        let notes = super::reach_notes(&observation, &super::COUNT_COLUMNS)?;
+        let notes = super::count_notes(&observation, &super::COUNT_COLUMNS)?;
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].contains(" Java reach-limited (cap-limited): accepted at warmup 14070, at or past its reach of 12888 operations at 31034949.2 instructions an operation within 400000000000 instructions, the warmest count the instrument takes"), "{}", notes[0]);
         assert!(
@@ -4125,15 +4212,62 @@ mod tests {
             "instrument": "instruction-calibrated-empty-subtracted-v1", "instructions": 15_901_158_281_u64,
             "counted": {"nsPerOp": 1.0, "checksum": "same", "n": 512},
             "calibration": {"warmup": 14_070, "reach_limited": mark}}))?;
-        assert_eq!(driven.reach_limited, Some(mark.clone()));
+        assert_eq!(driven.marks, marks);
         // A mark whose warmup is not its calibration's is refused.
         let error =
-            super::ReachLimited::of(&serde_json::json!({"warmup": 12_888, "reach_limited": mark}))
+            super::CountMarks::of(&serde_json::json!({"warmup": 12_888, "reach_limited": mark}))
                 .expect_err("a mark whose warmup disagrees");
         assert!(
-            error
-                .to_string()
-                .contains("its warmup 14070 is not its calibration's, Some(12888)"),
+            error.to_string().contains(
+                "invalid reach-limited mark: its warmup 14070 is not its calibration's, Some(12888)"
+            ),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsettled_count_is_named_and_carried_on_its_count_line() -> anyhow::Result<()> {
+        // A Bun JIT cell the count driver accepted at its reach of 13,333
+        // operations with its work windows 1.3 apart against 1, beside a
+        // settled node cell: the note names its windows and the ratios, and
+        // the structured count line carries the mark on its cell alone.
+        let mark = super::Unsettled {
+            warmup: 13_333,
+            reach: 13_333,
+            work_1_per_op: 30_000_000.0,
+            work_2_per_op: 39_000_000.0,
+            ratio: 1.3,
+            reference: 1.0,
+        };
+        let mut bun = node_counted();
+        bun["details"] = serde_json::json!({"calibration": {"warmup": 13_333, "unsettled": mark}});
+        let mut observation = counted_observation(&oracle_ok(), &node_counted());
+        observation.hosts.as_mut().context("hosts")?["cells"]["Bun JIT"] = bun;
+        let notes = super::count_notes(&observation, &super::COUNT_COLUMNS)?;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains(" Bun JIT unsettled at warmup 13333: work windows 30000000.0 and 39000000.0 instructions an operation, a ratio of 1.3000 against its reference's 1.0000, at its reach of 13333 operations; accepted, never settled, never a reference"), "{}", notes[0]);
+        let scratch = super::scratch::ScratchDir::in_target("count-unsettled-line");
+        let path = scratch.join("counts.jsonl");
+        let mut counts = super::CountsFile::create(Some(path.as_str()))?;
+        counts.counted("case", &observation, serde_json::Map::new())?;
+        let row: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(
+            row["cells"]["Bun JIT"],
+            serde_json::json!({"instructions": 1_000_000, "reps": 1, "unsettled": mark})
+        );
+        assert_eq!(
+            row["cells"]["node"],
+            serde_json::json!({"instructions": 1_000_000, "reps": 1})
+        );
+        assert_eq!(row["cells"]["nts C"]["instructions"], 1_000_000);
+        // A mark whose warmup is not its calibration's is refused.
+        let error = super::CountMarks::of(&serde_json::json!({"warmup": 1, "unsettled": mark}))
+            .expect_err("a mark whose warmup disagrees");
+        assert!(
+            error.to_string().contains(
+                "invalid unsettled mark: its warmup 13333 is not its calibration's, Some(1)"
+            ),
             "{error}"
         );
         Ok(())
@@ -4654,7 +4788,7 @@ mod tests {
             warm_capped: false,
             instructions: None,
             counted_reps: None,
-            reach_limited: None,
+            marks: super::CountMarks::default(),
         }
     }
 

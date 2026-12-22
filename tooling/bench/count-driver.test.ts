@@ -275,9 +275,9 @@ test('a JIT cell on a cold plateau past both work windows is confirmed at a long
   const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
   assert.deepEqual(arms,['probe-1','count-26-286','count-26-4576','count-372-4576','count-372-20000']);
   assert.deepEqual(calibrated(result).counts,[{reps:26,warmup:286,net:100_100_000,net_2:100_100_000,spread:0,reference:1},
-    {reps:26,warmup:4576,net:7_696_000,net_2:7_696_000,spread:0,confirming:true},
+    {reps:26,warmup:4576,net:7_696_000,net_2:7_696_000,spread:0,confirming:true,reference:1},
     {reps:372,warmup:4576,net:110_112_000,net_2:110_112_000,spread:0,reference:1},
-    {reps:372,warmup:20_000,net:110_112_000,net_2:110_112_000,spread:0,confirming:true}]);
+    {reps:372,warmup:20_000,net:110_112_000,net_2:110_112_000,spread:0,confirming:true,reference:1}]);
   assert.equal(perOperation(result),296_000);
   assert.ok(result.counted.warmup>3900,'read after the plateau');
 });
@@ -373,6 +373,39 @@ test('a regrown count that can reach the horizon within the cap is planned there
   assert.deepEqual(calibrated(reached).reach_limited,{warmup:16_000,reach:16_000,per_operation_instructions:25e6,cap_instructions:SETTLE_CAP_INSTRUCTIONS});
 });
 
+test('a confirmation whose own windows disagree does not accept its candidate, whichever way its operation moved',async()=>{
+  // awfy-deltablue's Bun JIT in the cost run at 6700cfa4, its windows as perf
+  // wrote them (~/.cache/nts-scratch/1703/cost-final14/out/count/
+  // awfy-deltablue-bun-jit/<arm>/perf.csv; its net-count.json's SHA-256
+  // begins 3dfda95fde53ef72). Its count at 21 operations read 52.8M an
+  // operation and settled (1.0494 against its AOT reference's 1.0000); its
+  // confirmation at 336 read 72.5M and 52.0M in its two work windows, 0.7164
+  // apart, where the row's C++ executable over the same operations reads
+  // 0.99988 (pilot6's ratio-336-3.json, nets 43,655,753 and 43,650,480):
+  // still tiering. At 6700cfa4 that rise accepted 52.8M; the pilot at the
+  // same commit counted the cell at 31.5M. Judged as a count of its own, it
+  // is grown to its reach at 72.5M, 5,514 operations, which the capture
+  // never ran.
+  const saved:Record<string,{empties:number[];works:number[];primes:number[]}>={
+    'probe-1':{empties:[4_771_139],primes:[],works:[132_852_258]},
+    'count-1-9':{empties:[60_771,24_150,21_617],primes:[62_437_531],works:[54_084_569,92_264_760]},
+    'count-3-21':{empties:[1_036_785,1_061_872,22_803],primes:[192_509_958],works:[159_322_786,167_148_754]},
+    'count-3-336':{empties:[212_244,24_150,21_617],primes:[211_888_977],works:[217_623_531,155_901_334]},
+  };
+  const ratios:Record<string,number>={'21-3':1.0000084919889414,'336-3':0.999879214086629};
+  // The counterpart that settles there: the C++ executable's own two windows.
+  near(43_650_480/43_655_753,ratios['336-3']!,1e-12);
+  const reference:Judging={kind:'jit',reference:async(warmup,reps)=>{
+    const ratio=ratios[`${warmup}-${reps}`];assert.ok(ratio!==undefined,`no AOT ratio over ${warmup}-${reps}`);return ratio;}};
+  const arms:string[]=[];
+  await assert.rejects(netCount(async(n,warmup,arm)=>{
+    arms.push(arm);const windows=saved[arm];if(!windows)throw Error('unrecorded process '+arm);
+    return {value:value(n,warmup),...windows};
+  },reference,undefined,'awfy-deltablue-bun-jit'),/^Error: unrecorded process count-48-5514$/);
+  assert.deepEqual(arms,['probe-1','count-1-9','count-3-21','count-3-336','count-48-5514']);
+  assert.equal(reachOf(217_599_381/3),5514);
+});
+
 test('a count planned at its reach whose operation reads dearer there is accepted past its own reach, marked with both',async()=>{
   // awfy-deltablue's Bun JIT in the cost run at 17dd53e2 was planned at the
   // 14,070 operations its count at 13,820 allowed (28.4M an operation), and
@@ -431,17 +464,25 @@ test('a count that neither settles nor can reach the horizon within the cap is t
   assert.deepEqual(calibrated(result).reach_limited,{warmup:12_878,reach:12_878,per_operation_instructions:31_058_823,cap_instructions:SETTLE_CAP_INSTRUCTIONS});
 });
 
-test('a count whose next count would warm past its reach fails by name, with its reach',async()=>{
+test('a count that never settles is accepted at its reach marked unsettled, never as settled',async()=>{
   // A column at 30M an operation whose second window always reads 1.3 times
   // its first, with no AOT column to say the row drifts: taken again at its
   // reach of 13,333 operations, then larger there, until its next count's
-  // 16,384 repetitions would warm past that reach.
+  // 16,384 repetitions would warm past that reach. It can warm no further,
+  // so it is accepted there, marked unsettled with both windows and the
+  // ratio it was held to, and reach-limited.
   const drifting=jit({settle:0,tiering:[0],settled:[0],warm:30e6,hot:30e6,work:(arm,n)=>arm.endsWith('/work-2')?0.3*n*30e6:0});
   const arms:string[]=[];
-  await assert.rejects(netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return drifting(n,warmup,arm,empties,works,primes);},JIT,undefined,'drifting-node'),
-    (error:unknown)=>error instanceof CountFailure&&
-    /^count driver: drifting-node never settled: its count at 1024 repetitions \(warmup 13333\): .*a ratio of 1\.3000 against 1 \(the row counted no AOT column\), outside 1\/10 of it, and its reach, 13333 operations within 400000000000 instructions at 30000000\.0 an operation, is under the 16384 operations its next count, of 16384 repetitions, would warm$/.test(error.message));
-  assert.deepEqual(arms.filter(arm=>arm.startsWith('count-')),['count-4-37','count-64-13333','count-1024-13333']);
+  const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return drifting(n,warmup,arm,empties,works,primes);},JIT,undefined,'drifting-node');
+  assert.deepEqual(arms,['probe-1','count-4-37','count-64-13333','count-1024-13333']);
+  const calibration=calibrated(result);
+  assert.deepEqual([calibration.reps,calibration.warmup],[1024,13_333]);assert.equal(perOperation(result),30e6);
+  assert.deepEqual(calibration.unsettled,{warmup:13_333,reach:13_333,work_1_per_op:30e6,work_2_per_op:39e6,ratio:1.3,reference:1});
+  assert.deepEqual(calibration.reach_limited,{warmup:13_333,reach:13_333,per_operation_instructions:30e6,cap_instructions:SETTLE_CAP_INSTRUCTIONS});
+  assert.ok(!('settled' in calibration)&&!calibration.counts.at(-1)!.confirming,'no settled flag, no confirmation');
+  // Control: the same column without the drift settles and carries no unsettled mark.
+  const steady=await netCount(jit({settle:0,tiering:[0],settled:[0],warm:30e6,hot:30e6}),JIT);
+  assert.equal(calibrated(steady).unsettled,undefined);
 });
 
 test('a confirmation is clamped to the cap, and a candidate the cap leaves under half its factor is taken again at its reach, marked',async()=>{
@@ -535,13 +576,15 @@ test('a stateful row\'s JIT cell settles against its AOT drift, and is grown onl
   near(calibrated(tiering).counts[0]!.net_2/calibrated(tiering).counts[0]!.net,1.1320,1e-3);
   assert.equal(perOperation(tiering),100_000);assert.equal(tiering.drift,1.3);
   // With no AOT column to say the row drifts, plain agreement never settles
-  // it: once its warmup can no longer grow and still be confirmed within the
-  // cap, the count fails by name, with both per-operation counts and the
-  // ratio it was held to.
-  await assert.rejects(netCount(stateful(0),JIT,undefined,'map-growing-node'),(error:unknown)=>error instanceof CountFailure&&
-    /^count driver: map-growing-node never settled: its count at 256000 repetitions \(warmup 256000\): work-1 100000\.0 and work-2 130000\.0 instructions an operation, a ratio of 1\.3000 against 1 \(the row counted no AOT column\), outside 1\/10 of it, and its reach, 20000 operations within 400000000000 instructions at 100000\.0 an operation, is under the 4096000 operations its next count, of 4096000 repetitions, would warm$/.test(error.message));
-  await assert.rejects(netCount(stateful(0),heldTo(1.6),undefined,'map-growing-node'),
-    /never settled: .* a ratio of 1\.3000 against the row's AOT ratio 1\.6000 over the same operations, outside 1\/10 of it/);
+  // it: grown past the horizon by its repetitions until its next count would
+  // pass the cap, it is accepted there marked unsettled, with both
+  // per-operation counts and the ratio it was held to.
+  for(const [judging,reference] of [[JIT,1],[heldTo(1.6),1.6]] as const){
+    const unsettled=calibrated(await netCount(stateful(0),judging,undefined,'map-growing-node'));
+    assert.deepEqual([unsettled.reps,unsettled.warmup],[256_000,256_000]);
+    assert.deepEqual(unsettled.unsettled,{warmup:256_000,reach:HORIZON_OPS,work_1_per_op:100_000,work_2_per_op:130_000,ratio:1.3,reference});
+    assert.equal(unsettled.reach_limited,undefined,'at the horizon it is not cap-limited');
+  }
 });
 
 test('a stateful row\'s JIT cell is held to its AOT executable over the same operations, not over the AOT count\'s own',async()=>{
@@ -555,20 +598,21 @@ test('a stateful row\'s JIT cell is held to its AOT executable over the same ope
   const doubling=jit({settle:0,tiering:[0],settled:[0],warm:a,hot:a,work:(_arm,n,done)=>n?cost(done+1,done+n)-n*a:0});
   const native=await netCount(doubling,AOT);
   assert.deepEqual([calibrated(native).reps,calibrated(native).warmup],[1000,1000]);assert.equal(native.drift,1.5);
-  // The reference is asked for the JIT count's own warmup and repetitions,
+  // The reference is asked for the JIT count's own warmup and repetitions, and
+  // its confirmation's, whose own windows are judged before it confirms,
   // and counts them primed as the JIT count is: work-1 covers operations
   // warmup+reps+1 to warmup+2*reps.
   const asked:[number,number][]=[];
   const ratioAt=(warmup:number,reps:number)=>cost(warmup+2*reps+1,warmup+3*reps)/cost(warmup+reps+1,warmup+2*reps);
   const same:Judging={kind:'jit',reference:async(warmup,reps)=>{asked.push([warmup,reps]);return ratioAt(warmup,reps);}};
   const settled=await netCount(doubling,same);
-  assert.deepEqual(calibrated(settled).counts.map(count=>[count.reps,count.warmup,count.reference]),[[1000,11000,1],[1000,20000,undefined]]);
-  assert.deepEqual(asked,[[11000,1000]]);assert.equal(settled.drift,1);assert.equal(perOperation(settled),2*a);
+  assert.deepEqual(calibrated(settled).counts.map(count=>[count.reps,count.warmup,count.reference]),[[1000,11000,1],[1000,20000,1]]);
+  assert.deepEqual(asked,[[11000,1000],[20000,1000]]);assert.equal(settled.drift,1);assert.equal(perOperation(settled),2*a);
   // Control: held to the AOT count's own ratio, the same settled column is
-  // misjudged by half and grown until its warmup can no longer be confirmed
-  // within the cap.
-  await assert.rejects(netCount(doubling,heldTo(native.drift),undefined,'doubling-node'),(error:unknown)=>error instanceof CountFailure&&
-    /^count driver: doubling-node never settled: its count at 256000 repetitions \(warmup 256000\): .*a ratio of 1\.0000 against the row's AOT ratio 1\.5000 over the same operations/.test(error.message));
+  // misjudged by half and grown until it can warm no further, where it is
+  // accepted marked unsettled, never as settled.
+  const misjudged=calibrated(await netCount(doubling,heldTo(native.drift),undefined,'doubling-node'));
+  assert.deepEqual([misjudged.reps,misjudged.warmup,misjudged.unsettled?.ratio,misjudged.unsettled?.reference],[256_000,256_000,1,1.5]);
 });
 
 test('a second work window inside the noise is no agreement: the count grows its repetitions',async()=>{
@@ -637,7 +681,7 @@ test('a count\'s verdict and value do not depend on the order its empty windows 
     assert.deepEqual(calibrated(result).counts,[{reps:63,warmup:691,net:9_036_814,net_2:9_036_814,spread:14_875_494},
       {reps:1008,warmup:1008,net:123_797_485,net_2:123_797_485,spread:14_314},
       {reps:1008,warmup:8957,net:123_797_485,net_2:123_797_485,spread:14_314,reference:1},
-      {reps:1008,warmup:20_000,net:123_797_485,net_2:123_797_485,spread:14_314,confirming:true}],`order ${order}`);
+      {reps:1008,warmup:20_000,net:123_797_485,net_2:123_797_485,spread:14_314,confirming:true,reference:1}],`order ${order}`);
     assert.equal(result.instructions,123_797_485);
     near(perOperation(result),122_815,1e-4);
   }

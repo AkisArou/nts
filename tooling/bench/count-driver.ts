@@ -41,7 +41,11 @@ const PROBE_GROWTH=16;
  * shows the candidate was cold: it is judged as a count of its own, and once
  * a candidate, confirmed in turn. A rise, or a change within the tolerance,
  * accepts the candidate: a stateful row's work legitimately rises with the
- * operations before it (event-state). HORIZON_OPS is the timed path's own
+ * operations before it (event-state). A confirmation is judged by its own windows first: one
+ * that does not settle, whichever way its operation moved, is judged as a
+ * count of its own: awfy-deltablue's Bun JIT, settled at 52.8M an operation
+ * after 21, read 72.5M after 336 with work windows 0.716 apart against its
+ * AOT reference's 0.9999, still tiering, and its cell counted 31.5M once settled. HORIZON_OPS is the timed path's own
  * warmup (bench.mjs and Bench.java warm TIMED_WARMUP_CALLS calls): a count
  * warmed past it is at least as warm as the timing it stands beside, so a
  * plateau beyond it would mislead that timing too, which no count can fix.
@@ -67,10 +71,12 @@ const PROBE_GROWTH=16;
  * that has not settled is taken again at its reach, or past it only by its
  * own repetitions: awfy-deltablue's Bun JIT, unsettled at 31.1M an operation
  * after 3,584, whose reach is 12,878, could neither be confirmed nor grown
- * under the old plan, and failed. One whose next count would warm past its
- * reach, or whose repetitions are already MAX_REPETITIONS, is a named "never
- * settled" failure with its numbers. Recorded settle warmups (#1740) are the
- * route past the cap.
+ * under the old plan, and failed. One that can grow no further, its next
+ * count past the cap or its repetitions at MAX_REPETITIONS, is taken again
+ * at its reach if it is short of it; at its reach it is accepted marked
+ * unsettled (Unsettled), with its windows and the ratio it was held to, and
+ * is never a reference. A count that never resolves is a named failure.
+ * Recorded settle warmups (#1740) are the route past the cap.
  */
 export const SETTLE_TOLERANCE=10;
 export const SETTLE_CONFIRMATION=16;
@@ -87,6 +93,13 @@ export const reachOf=(warm:number)=>Math.min(HORIZON_OPS,Math.floor(SETTLE_CAP_I
  * operation reads dearer than that one's is at or past its own reach.
  */
 export type ReachLimited={warmup:number;reach:number;per_operation_instructions:number;cap_instructions:number};
+/**
+ * The mark a count that never settled carries, accepted at its reach because
+ * it can warm no further: its warmup and reach, its two work windows an
+ * operation, their ratio and the ratio it was held to. It is never settled and
+ * never a reference: no band cohort, base or head takes it.
+ */
+export type Unsettled={warmup:number;reach:number;work_1_per_op:number;work_2_per_op:number;ratio:number;reference:number};
 /**
  * The warmup a candidate warmed `warmup` operations of `warm` instructions is
  * confirmed at, and the least the cap may leave it before it is taken again at its reach.
@@ -282,16 +295,9 @@ const settles=(sized:Sized,ratio:number)=>Math.abs(sized.drift-ratio)*SETTLE_TOL
 /** A confirmation's first work window an operation is more than 1/SETTLE_TOLERANCE under its candidate's: the candidate was cold. */
 const dropsFrom=(candidate:Sized,confirmation:Sized)=>
   confirmation.net/confirmation.reps*SETTLE_TOLERANCE<candidate.net/candidate.reps*(SETTLE_TOLERANCE-1);
-const perOperation=(net:number,reps:number)=>(net/reps).toFixed(1);
 function numbers(what:string,sized:Sized):string{
   return `${what} at ${sized.reps} repetitions (warmup ${sized.warmup}): work windows ${sized.works.join(', ')} instructions, `+
     `empty windows ${sized.empties.join(', ')} (median ${sized.empty}, spread ${sized.spread}), nets ${sized.net}, ${sized.net2}`;
-}
-function drifted(what:string,sized:Sized,judging:Judging&{kind:'jit'},ratio:number):string{
-  return `${what} at ${sized.reps} repetitions (warmup ${sized.warmup}): work-1 ${perOperation(sized.net,sized.reps)} and work-2 `+
-    `${perOperation(sized.net2,sized.reps)} instructions an operation, a ratio of ${sized.drift.toFixed(4)} against `+
-    (judging.reference===null?'1 (the row counted no AOT column)':`the row's AOT ratio ${ratio.toFixed(4)} over the same operations`)+
-    `, outside 1/${SETTLE_TOLERANCE} of it`;
 }
 
 type Probe={operations:number;perOperation:number;reps:number};
@@ -305,7 +311,7 @@ export type CountTaken={reps:number;warmup:number;net:number;net_2:number;spread
 /** How a count chose its size: replayed, or calibrated by its probe, with every count it took until one resolved and settled. */
 export type CountCalibration={reps:number;warmup:number;empty_brackets:number;settling:SettlingRecord;replay:true;reference?:number}|{reps:number;
   warmup:number;empty_brackets:number;settling:SettlingRecord;target_instructions:number;warmup_floor_instructions:number;probe_operations:number;
-  per_operation_instructions:number;counts:CountTaken[];reach_limited?:ReachLimited};
+  per_operation_instructions:number;counts:CountTaken[];reach_limited?:ReachLimited;unsettled?:Unsettled};
 async function calibrate(take:Sample,name:string):Promise<Probe>{
   // The probe runs cold, one process a size: an empty window, then
   // 1, 16, 256, … operations, until their net is PROBE_RESOLUTION times that
@@ -398,9 +404,13 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
       warmup_floor_instructions:judging.kind==='jit'?WARMUP_FLOOR_INSTRUCTIONS:0,
       probe_operations:probe.operations,per_operation_instructions:probe.perOperation,counts};
     if(candidate){
-      // A confirmation that does not drop accepts its candidate; one that
-      // drops, or does not resolve, is judged as a count of its own.
-      if(resolved(count)&&!dropsFrom(candidate.count,count))return accept(candidate.count,candidate.calibration);
+      // A confirmation accepts its candidate only once its own work windows
+      // settle, before it is compared with the candidate, and then only if it
+      // does not drop. One that does not resolve, does not settle or drops is
+      // judged as a count of its own: a warmer process whose windows still
+      // disagree is still tiering, whichever way its operation moved.
+      if(judging.kind==='jit'&&resolved(count)&&settles(count,taken.reference=await heldTo(judging,count))&&
+        !dropsFrom(candidate.count,count))return accept(candidate.count,candidate.calibration);
       candidate=undefined;
     }
     if(!resolved(count)){
@@ -415,24 +425,25 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
       warmup=Math.max(warmup,reps,floor(warm));
       continue;
     }
-    const ratio=await heldTo(judging,count);
+    const ratio=taken.reference??await heldTo(judging,count);
     taken.reference=ratio;
     const reach=reachOf(warm);
+    // A count at its reach short of the horizon is marked reach-limited.
+    const limited=reach<HORIZON_OPS?{reach_limited:{warmup,reach,per_operation_instructions:warm,cap_instructions:SETTLE_CAP_INSTRUCTIONS}}:{};
     if(settles(count,ratio)){
-      if(warmup>=reach)return accept(count,reach<HORIZON_OPS?{...calibration,reach_limited:{warmup,reach,per_operation_instructions:warm,cap_instructions:SETTLE_CAP_INSTRUCTIONS}}:calibration);
+      if(warmup>=reach)return accept(count,{...calibration,...limited});
       const {confirming,least}=confirmationWarmup(warmup,warm);
       if(confirming<least){warmup=reach;continue;}
       candidate={count,calibration};warmup=confirming;continue;
     }
-    // Grown, it is taken again sixteen times larger at its reach, which a
-    // settled count is accepted at, or past it only by its repetitions.
+    // Grown, it is taken again sixteen times larger at its reach, or past it
+    // only by its repetitions, while the cap allows. One that can grow no
+    // further is taken again at its reach if it is short of it, and at its
+    // reach is accepted marked unsettled: never as settled.
     const larger=Math.min(MAX_REPETITIONS,reps*PROBE_GROWTH),next=Math.max(warmup,reach,larger);
-    if(reps>=MAX_REPETITIONS)throw new CountFailure(`count driver: ${name} never settled: `+
-      `${drifted('its count',count,judging,ratio)}, at warmup ${warmup} of its reach of ${reach} operations, and its repetitions are already the most a count takes, ${MAX_REPETITIONS}`);
-    if(next*warm>SETTLE_CAP_INSTRUCTIONS)throw new CountFailure(`count driver: ${name} never settled: `+
-      `${drifted('its count',count,judging,ratio)}, and its reach, ${reach} operations within ${SETTLE_CAP_INSTRUCTIONS} instructions at `+
-      `${perOperation(count.net,reps)} an operation, is under the ${next} operations its next count, of ${larger} repetitions, would warm`);
-    reps=larger;warmup=next;
+    if(reps<MAX_REPETITIONS&&next*warm<=SETTLE_CAP_INSTRUCTIONS){reps=larger;warmup=next;continue;}
+    if(warmup<reach){warmup=reach;continue;}
+    return accept(count,{...calibration,...limited,unsettled:{warmup,reach,work_1_per_op:warm,work_2_per_op:count.net2/reps,ratio:count.drift,reference:ratio}});
   }
 }
 

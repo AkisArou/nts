@@ -341,13 +341,19 @@ from `bench.mjs`'s `TIMED_WARMUP_CALLS`, which `Bench.java` matches) is
 confirmed by one more process with the same repetitions, warmed sixteen
 times as long (`SETTLE_CONFIRMATION`) but never past that horizon; one
 warmed past it is accepted, since a
-count as warm as the timing beside it cannot be colder than that timing. If
-that count reads more than a tenth
-less an operation, the candidate was cold, and the confirmation is judged as
-a count of its own, sized again from its warm operation and, once a
-candidate, confirmed in turn. A rise, or a change within a tenth, accepts
-the candidate, since a stateful row's work rises with the operations before
-it (event-state). A column settled from the start costs one more process.
+count as warm as the timing beside it cannot be colder than that timing.
+The confirmation is judged by its own two windows first, against the row's
+AOT reference over its own operations: one whose windows do not settle is
+still tiering, whichever way its operation moved, and is judged as a count
+of its own. awfy-deltablue's Bun JIT settled at 52.8M instructions an
+operation after 21 operations, and its confirmation read 72.5M after 336
+with windows 0.716 apart against its C++ executable's 0.9999; the cell
+counted 31.5M once settled. A settled confirmation that reads more than a
+tenth less an operation shows the candidate was cold: it is judged as a
+count of its own, sized again from its warm operation and, once a
+candidate, confirmed in turn. A settled rise, or a change within a tenth,
+accepts the candidate, since a stateful row's work rises with the
+operations before it (event-state). A column settled from the start costs one more process.
 The confirmation's factor is what spans a plateau. Its warmup, planned at
 the candidate's operation, also stays within 4e11 instructions
 (`SETTLE_CAP_INSTRUCTIONS`), a runaway bound, and is clamped to the most
@@ -387,11 +393,17 @@ times the repetitions: a longer warmup lets a tier-up finish, and a longer
 window amortizes what no warmup removes, such as a collection the warmup
 left due to the first work window, which is steady-state work. Its warmup
 is its reach, or its repetitions if more, from its last count's operation,
-since a count at its reach is accepted when it settles. One whose next
-count would warm past its reach within the bound, or whose repetitions are
-already the most a count takes, is a count-driver failure, "never settled",
-that names both work windows' per-operation counts, the ratio it was held
-to and its reach. A column whose
+since a count at its reach is accepted when it settles. One that can grow
+no further, its next count past the bound or its repetitions already the
+most a count takes, is taken again at its reach if it is short of it. At
+its reach it can warm no further: it is accepted, never as settled, and its
+calibration carries `unsettled` (its warmup and reach, both work windows'
+per-operation counts, their ratio and the ratio it was held to). The count
+table names it in an `unsettled at warmup W` note beside its row, and the
+structured count line (`--counts`) carries the mark, so no reference takes
+it: native-counts refuses it as a base or head, and `count-bands.ts` refuses
+it as a band sample. A count whose windows never resolve is a count-driver
+failure, "never resolved". A column whose
 processes settle into different shapes reads differently from process to
 process. Three
 processes each of strings, cyclic-churn, logical-assignment,
@@ -429,7 +441,10 @@ is checked tightly; JIT tiering spread is reported without refusing a landing.
 The range describes that cohort, not a guarantee about a future JIT draw.
 `node tooling/bench/count-bands.ts --cohort <runs.json> --provenance <origin.json>
 --record` writes a complete measured cohort; it retains samples and provenance,
-and the reader recomputes the ranges before using them. No measurement lock
+and the reader recomputes the ranges before using them. Each run in
+`runs.json` carries its `--counts` line's cells; a column's sample is its
+count an operation, rounded as the table rounds it, and a run whose cell
+has no count, or is marked `unsettled`, is refused. No measurement lock
 is taken and no run record is published, so counted runs proceed in
 parallel; a timed row still comes from a locked session on CPU 4. The
 checksum agreement a timed row keeps is kept here too: calibration and
@@ -471,7 +486,9 @@ starts that folder afresh, so it holds exactly the rows the run attempted.
 `target/bench`, so rows count at once in processes of their own, and
 `--counts <file>` writes the run's structured counts: a header naming the
 binary's source digest, then one JSON line per attempted row, with each
-column's net instructions and repetitions or why it has none, and whether a
+column's net instructions and repetitions and the count driver's
+`reach_limited` and `unsettled` marks, host columns included, or why it has
+none, and whether a
 failed row stopped in its own code or in the count instrument. The full
 check's `native-counts` step (`native-counts.ts`) reads them; its record and
 base rule are in docs/workflow.md, "After landing: the full check".

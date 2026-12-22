@@ -18,6 +18,22 @@ const positive=(value:unknown,name:string):number=>{
   return value;
 };
 
+/**
+ * A run's count for one column, an operation, from its structured count line
+ * (nts-bench --counts), rounded as the count table rounds it. A column with
+ * no count, and one the count driver marked unsettled, is no band sample.
+ */
+function sample(cells:Record<string,unknown>,name:string,run:number):number{
+  const cell=cells[name];
+  if(cell===undefined)return fail(`run ${run} has incomplete columns: no ${name} cell`);
+  const counted=object(cell,`run ${run} ${name} cell`);
+  if(typeof counted.absent==='string')return fail(`run ${run} has incomplete columns: ${name} has no count (${counted.absent})`);
+  if(counted.unsettled!==undefined)
+    return fail(`run ${run}'s ${name} count is unsettled at warmup ${String(object(counted.unsettled,'unsettled mark').warmup)}: an unsettled count is never a band sample`);
+  const instructions=BigInt(positive(counted.instructions,`run ${run} ${name} instructions`)),reps=BigInt(positive(counted.reps,`run ${run} ${name} reps`));
+  return positive(Number((instructions+reps/2n)/reps),`run ${run} ${name} count an operation`);
+}
+
 export function deriveBands(input:unknown,metadata:unknown){
   if(!Array.isArray(input)||input.length<2)fail('at least two complete runs are required');
   const provenance=object(metadata,'provenance');
@@ -38,9 +54,9 @@ export function deriveBands(input:unknown,metadata:unknown){
   const runs=input.map((value,index)=>{
     const row=object(value,'run '+index);
     if(row.run!==index||row.commit!==provenance.source_commit)fail('run '+index+' has a different identity or order');
-    if(!Array.isArray(row.counts)||row.counts.length!==names.length)fail('run '+index+' has incomplete columns');
+    const cells=object(row.cells,'run '+index+' cells');
     if(typeof row.wall_s!=='number'||!Number.isFinite(row.wall_s)||row.wall_s<0||!Array.isArray(row.load)||row.load.length!==3||row.load.some(x=>typeof x!=='number'||!Number.isFinite(x)||x<0))fail('run '+index+' has invalid observation context');
-    return {run:index,wall_s:row.wall_s,load:row.load as number[],counts:row.counts.map((x,column)=>positive(x,`run ${index} column ${column}`))};
+    return {run:index,wall_s:row.wall_s,load:row.load as number[],counts:names.map(name=>sample(cells,name,index))};
   });
   if(provenance.runs!==runs.length)fail('provenance run count disagrees with the cohort');
   const {columns:_derivedColumns,...origin}=provenance;
