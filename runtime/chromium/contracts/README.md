@@ -35,7 +35,7 @@ its C completion invokes the compiled synchronous increment on an explicitly
 owned counter. It does not compensate for a missing retain in generated code.
 
 Null resume drops are also explicit in the inspected source:
-[`C Suspend emission`](../../../compiler/codegen/c/src/emit.rs) and
+[`C Suspend emission`](../../../compiler/codegen/c/src/emit/operations.rs) and
 [`LLVM Suspend emission`](../../../compiler/codegen/llvm/src/lib.rs).
 The host must not guess what an arbitrary null-drop task's state contains.
 Before document teardown can cancel generated awaits, the compiler/runtime

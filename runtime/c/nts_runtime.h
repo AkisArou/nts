@@ -165,10 +165,10 @@ NTS_RUNTIME_SYMBOLS_BEGIN
  *      position. The table is binary-searched and a test in that crate asserts
  *      the order.
  *
- *   2. `compiler/codegen/c/src/emit.rs`, `ERASES_CLASS` -- a row `(name, n)`
- *      for **each parameter that takes an `NtsHeader *`**, sorted. A test reads
- *      this header's text and compares, so it will tell you which parameters
- *      qualify rather than leaving you to judge.
+ *   2. `compiler/codegen/c/src/emit/calls.rs`, `ERASES_CLASS` -- a row
+ *      `(name, n)` for **each parameter that takes an `NtsHeader *`**, sorted.
+ *      A test reads this header's text and compares, so it will tell you which
+ *      parameters qualify rather than leaving you to judge.
  *
  *   3. `runtime::READS_ONLY` -- must agree with `NTS_READS_ONLY` here, checked
  *      by `compiler/core/tests/runtime_signatures.rs`. Marking a helper `pure`

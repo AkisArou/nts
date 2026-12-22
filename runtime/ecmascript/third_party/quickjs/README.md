@@ -93,7 +93,7 @@ program too -- so `nts emit-c --main` prints them.
 Nothing, in these files. `libunicode.c` needs `_POSIX_C_SOURCE` because
 quickjs-ng's `cutils.h` reaches for `clock_gettime`, `readlink` and
 `pthread_condattr_setclock`, and that `#define` lives in the *emitter's* prefix
-(`UNICODE_SOURCE` in `compiler/codegen/c/src/emit.rs`) rather than in their
+(`UNICODE_SOURCE` in `compiler/codegen/c/src/emit/support.rs`) rather than in their
 source. Updating upstream stays a file copy.
 
 Replacing `cutils.h` with a shim was considered and measured away: `libunicode.c`
