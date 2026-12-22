@@ -68,6 +68,41 @@ struct Measured {
     /// The fixed repetitions that bracket counted.
     #[serde(default)]
     counted_reps: Option<u64>,
+    /// A JIT count accepted at its reach short of the timed path's horizon:
+    /// the warmest count within the count driver's cap, not a confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reach_limited: Option<ReachLimited>,
+}
+
+/// count-driver.ts's mark on a count accepted at its reach below
+/// `HORIZON_OPS`: the warmup it took, and the warmup its cap allows at the
+/// operation it measured, which a count planned from a cheaper operation
+/// may be past.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ReachLimited {
+    warmup: u64,
+    reach: u64,
+    per_operation_instructions: f64,
+    cap_instructions: u64,
+}
+
+impl ReachLimited {
+    /// The mark in a count's calibration, if it carries one: its warmup is
+    /// the calibration's own.
+    fn of(calibration: &serde_json::Value) -> Result<Option<Self>> {
+        let mark: Self = match &calibration["reach_limited"] {
+            serde_json::Value::Null => return Ok(None),
+            mark => serde_json::from_value(mark.clone()).context("invalid reach-limited mark")?,
+        };
+        let warmup = calibration["warmup"].as_u64();
+        if warmup != Some(mark.warmup) {
+            bail!(
+                "invalid reach-limited mark: its warmup {} is not its calibration's, {warmup:?}",
+                mark.warmup
+            );
+        }
+        Ok(Some(mark))
+    }
 }
 
 /// Which translation unit, if any, the compiler contributes to a variant.
@@ -486,6 +521,36 @@ fn count_cell(measured: &Measurements, at: Option<usize>, host: Option<&str>) ->
     "--".to_owned()
 }
 
+/// Name each counted cell accepted at its reach below the timed path's
+/// horizon, beside its row: the count table's mark that the cell is the
+/// warmest count within the cap, not a confirmed one.
+fn reach_notes(measured: &Measurements, columns: &[CountColumn]) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    for &(name, at, host, _) in columns {
+        let mark = match (at, host) {
+            (Some(at), _) => measured
+                .results
+                .get(at)
+                .and_then(Option::as_ref)
+                .and_then(|cell| cell.reach_limited.clone()),
+            (None, Some(host)) => match &measured.hosts {
+                Some(hosts) if hosts["cells"][host]["status"] == "OK" => {
+                    ReachLimited::of(&hosts["cells"][host]["details"]["calibration"])?
+                }
+                _ => None,
+            },
+            (None, None) => None,
+        };
+        if let Some(mark) = mark {
+            notes.push(format!(
+                "note: {:<16} {name} reach-limited (cap-limited): accepted at warmup {}, at or past its reach of {} operations at {:.1} instructions an operation within {} instructions, the warmest count the instrument takes, not a confirmation",
+                measured.shown, mark.warmup, mark.reach, mark.per_operation_instructions, mark.cap_instructions
+            ));
+        }
+    }
+    Ok(notes)
+}
+
 /// Report host counts lost to calibration, disagreement or a bound. Retain
 /// timed-out cells beside the counts from the rest of the row.
 fn note_uncounted_hosts(measured: &Measurements) -> serde_json::Map<String, serde_json::Value> {
@@ -643,6 +708,9 @@ fn count_cases(
         }
         let cells = columns.map(|(_, variant, host, _)| count_cell(&measured, variant, host));
         println!("{}\t{}", measured.shown, cells.join("\t").as_str());
+        for note in reach_notes(&measured, &columns)? {
+            println!("{note}");
+        }
         counts.counted(name, &measured, timeouts)?;
     }
     if host_timeout_count > 0 {
@@ -3653,6 +3721,7 @@ fn counted_measurement(value: &serde_json::Value) -> Result<Measured> {
                 .as_u64()
                 .context("counted run named no repetitions")?,
         ),
+        reach_limited: ReachLimited::of(&value["calibration"])?,
     })
 }
 
@@ -3879,6 +3948,7 @@ fn measure_once(command: &mut std::process::Command) -> Result<Measured> {
         warm_capped,
         instructions: None,
         counted_reps: None,
+        reach_limited: None,
     })
 }
 
@@ -3918,6 +3988,7 @@ mod tests {
             warm_capped: false,
             instructions: Some(1_000_000),
             counted_reps: Some(1),
+            reach_limited: None,
         };
         let hosts = serde_json::json!({"oracle": oracle, "cells": {"node": node}});
         Measurements {
@@ -4013,6 +4084,59 @@ mod tests {
             super::count_cell(&calibrated, None, Some("node")),
             "1000000"
         );
+    }
+
+    /// #1703: a count accepted at its reach below the horizon is named
+    /// beside its row, whether a variant column or a host cell carries it,
+    /// and a count without the mark adds nothing.
+    #[test]
+    fn a_reach_limited_count_is_named_beside_its_row() -> anyhow::Result<()> {
+        // awfy-deltablue's Bun JIT at 17dd53e2: planned at 14,070 operations,
+        // it read 31.0M an operation there, whose reach is 12,888.
+        let mark = super::ReachLimited {
+            warmup: 14_070,
+            reach: 12_888,
+            per_operation_instructions: 31_034_949.2,
+            cap_instructions: 400_000_000_000,
+        };
+        let mut bun = node_counted();
+        bun["details"] =
+            serde_json::json!({"calibration": {"warmup": 14_070, "reach_limited": mark}});
+        let mut observation = counted_observation(&oracle_ok(), &node_counted());
+        assert_eq!(
+            super::reach_notes(&observation, &super::COUNT_COLUMNS)?,
+            Vec::<String>::new()
+        );
+        observation.results[5]
+            .as_mut()
+            .context("Java")?
+            .reach_limited = Some(mark.clone());
+        observation.hosts.as_mut().context("hosts")?["cells"]["Bun JIT"] = bun;
+        let notes = super::reach_notes(&observation, &super::COUNT_COLUMNS)?;
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains(" Java reach-limited (cap-limited): accepted at warmup 14070, at or past its reach of 12888 operations at 31034949.2 instructions an operation within 400000000000 instructions, the warmest count the instrument takes"), "{}", notes[0]);
+        assert!(
+            notes[1].contains(" Bun JIT reach-limited (cap-limited)"),
+            "{}",
+            notes[1]
+        );
+        // The driver's calibration carries the mark into the column's measurement.
+        let driven = super::counted_measurement(&serde_json::json!({
+            "instrument": "instruction-calibrated-empty-subtracted-v1", "instructions": 15_901_158_281_u64,
+            "counted": {"nsPerOp": 1.0, "checksum": "same", "n": 512},
+            "calibration": {"warmup": 14_070, "reach_limited": mark}}))?;
+        assert_eq!(driven.reach_limited, Some(mark.clone()));
+        // A mark whose warmup is not its calibration's is refused.
+        let error =
+            super::ReachLimited::of(&serde_json::json!({"warmup": 12_888, "reach_limited": mark}))
+                .expect_err("a mark whose warmup disagrees");
+        assert!(
+            error
+                .to_string()
+                .contains("its warmup 14070 is not its calibration's, Some(12888)"),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -4530,6 +4654,7 @@ mod tests {
             warm_capped: false,
             instructions: None,
             counted_reps: None,
+            reach_limited: None,
         }
     }
 

@@ -351,15 +351,23 @@ it (event-state). A column settled from the start costs one more process.
 The confirmation's factor is what spans a plateau. Its warmup, planned at
 the candidate's operation, also stays within 4e11 instructions
 (`SETTLE_CAP_INSTRUCTIONS`), a runaway bound, and is clamped to the most
-operations that bound allows (`confirmationWarmup`). A clamp that leaves it
-under half the factor, eight times the candidate's warmup, short of the
-horizon (`CONFIRMATION_FLOOR`), is a count-driver failure, "never settled",
-that names the candidate's warmup, the confirmation it could have and the
-operation it measured, and the count it dropped from: a grown warmup is
-planned so that sixteen times it fits the bound, so only a column whose
-operation more than doubles between two counts reaches it, and a
-confirmation that close to its candidate could not tell a cold plateau from
-a settled one. Bun AOT is judged as a JIT column: `bun build
+operations that bound allows (`confirmationWarmup`).
+
+A column's reach (`reachOf`) is the warmest count the instrument takes: the
+horizon, or the operations the 4e11 bound allows at its operation if fewer.
+A count at its reach that settles is accepted with no confirmation. A
+candidate whose confirmation the bound leaves under half the factor, eight
+times its warmup, short of the horizon (`CONFIRMATION_FLOOR`), is not
+confirmed that close, which could not tell a cold plateau from a settled
+one: it is taken again at its reach. This is an instrument limit. A count
+accepted at a reach short of the horizon is the warmest count within the
+bound, not a confirmed one: its `net-count.json` calibration carries
+`reach_limited` (the warmup it took, its reach at the operation it measured,
+that operation and the bound), and the count table names it in a
+`reach-limited (cap-limited)` note beside its row. A count is planned at the
+reach of the count before it, so one whose operation reads dearer is accepted
+at or past its own reach, and its mark says both. Recorded
+settle warmups (#1740) are the route past it. Bun AOT is judged as a JIT column: `bun build
 --compile` ships Bun's runtime, which still runs the program through
 JavaScriptCore's tiers.
 
@@ -378,17 +386,12 @@ whose windows have not settled is taken again in a new process with sixteen
 times the repetitions: a longer warmup lets a tier-up finish, and a longer
 window amortizes what no warmup removes, such as a collection the warmup
 left due to the first work window, which is steady-state work. Its warmup
-is the horizon, or its repetitions if more, when that warmup fits the 4e11
-bound at its warm operation, since a count at the horizon is accepted when
-it settles, with no confirmation. Otherwise it is sixteen times the warmup,
-or the repetitions if more, up to a sixteenth of the bound, so that its own
-confirmation fits. These
-bounds hold the warmup as planned from the last count's operation, so a
-column whose operations cost more once warmer runs past them by that share:
-case-convert-unchanged's Bun JIT, planned at 88k instructions an operation,
-warmed 113,615 operations at 109k. One whose warmup cannot grow within its
-bound is a count-driver failure, "never settled", that names both work
-windows' per-operation counts and the ratio it was held to. A column whose
+is its reach, or its repetitions if more, from its last count's operation,
+since a count at its reach is accepted when it settles. One whose next
+count would warm past its reach within the bound, or whose repetitions are
+already the most a count takes, is a count-driver failure, "never settled",
+that names both work windows' per-operation counts, the ratio it was held
+to and its reach. A column whose
 processes settle into different shapes reads differently from process to
 process. Three
 processes each of strings, cyclic-churn, logical-assignment,

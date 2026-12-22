@@ -52,22 +52,25 @@ const PROBE_GROWTH=16;
  * confirmation is warmed SETTLE_CONFIRMATION times its candidate's warmup,
  * clamped to HORIZON_OPS, the state the timed path measures, and to the
  * operations SETTLE_CAP_INSTRUCTIONS allows at the candidate's own
- * operation. A grown count is planned at the horizon when its warmup fits
- * the cap there, from the operation its last count measured, since a count
- * at the horizon needs no confirmation: clbg-k-nucleotide's Java, unsettled
- * at 16.0M an operation after 7,936, was planned a confirmable 1,563 instead
- * of 20,000, under the warmup it had, and failed. One that cannot reach the
- * horizon is planned at most a SETTLE_CONFIRMATION-th of the cap, so that
- * its own confirmation fits; a column whose operations cost
- * more once warmer runs past that plan: jetstream-esprima-next-wtb's node,
- * planned at 610M instructions an operation to a warmup of 41, read 750M
- * there, whose sixteenfold confirmation would take 4.9e11. The cap's clamp
- * confirms it at 533 operations. A cap that leaves fewer than
- * CONFIRMATION_FLOOR times the warmup, short of the horizon, means the
- * column's operation more than doubled between two counts: that column is
- * unstable, and a confirmation so close to its candidate could not tell a
- * cold plateau from a settled one. It is a named "never settled" failure that
- * carries the candidate and the count it dropped from.
+ * operation: jetstream-esprima-next-wtb's node, at 750M instructions an
+ * operation after 41, is confirmed at 533 operations rather than 656.
+ *
+ * A column's reach (reachOf) is the warmest count the instrument takes: the
+ * horizon, or the operations SETTLE_CAP_INSTRUCTIONS allows at its operation
+ * if fewer. A count at its reach that settles is accepted, with no
+ * confirmation: at the horizon it is the state the timed path measures, and
+ * short of it, the best measurement within the cap, which the count marks
+ * reach-limited (cap-limited) with its reach and operation. A candidate whose
+ * confirmation the cap leaves under CONFIRMATION_FLOOR times its warmup, short
+ * of the horizon, is not confirmed that close to it, which could not tell a
+ * cold plateau from a settled one: it is taken again at its reach. A count
+ * that has not settled is taken again at its reach, or past it only by its
+ * own repetitions: awfy-deltablue's Bun JIT, unsettled at 31.1M an operation
+ * after 3,584, whose reach is 12,878, could neither be confirmed nor grown
+ * under the old plan, and failed. One whose next count would warm past its
+ * reach, or whose repetitions are already MAX_REPETITIONS, is a named "never
+ * settled" failure with its numbers. Recorded settle warmups (#1740) are the
+ * route past the cap.
  */
 export const SETTLE_TOLERANCE=10;
 export const SETTLE_CONFIRMATION=16;
@@ -75,9 +78,18 @@ export const HORIZON_OPS:number=TIMED_WARMUP_CALLS;
 export const SETTLE_CAP_INSTRUCTIONS=400_000_000_000;
 /** The least share of SETTLE_CONFIRMATION a clamped confirmation keeps: half its factor. */
 export const CONFIRMATION_FLOOR=SETTLE_CONFIRMATION/2;
+/** A column's reach: the warmest count the instrument takes at `warm` instructions an operation. */
+export const reachOf=(warm:number)=>Math.min(HORIZON_OPS,Math.floor(SETTLE_CAP_INSTRUCTIONS/warm));
+/**
+ * The mark a count accepted at its reach short of the horizon carries in its
+ * calibration: the warmup it took, and its reach at the operation it measured.
+ * A count is planned at the reach of the count before it, so a count whose
+ * operation reads dearer than that one's is at or past its own reach.
+ */
+export type ReachLimited={warmup:number;reach:number;per_operation_instructions:number;cap_instructions:number};
 /**
  * The warmup a candidate warmed `warmup` operations of `warm` instructions is
- * confirmed at, and the least the cap may leave it before the candidate fails.
+ * confirmed at, and the least the cap may leave it before it is taken again at its reach.
  */
 export function confirmationWarmup(warmup:number,warm:number):{confirming:number;least:number}{
   return {confirming:Math.min(warmup*SETTLE_CONFIRMATION,HORIZON_OPS,Math.floor(SETTLE_CAP_INSTRUCTIONS/warm)),
@@ -293,7 +305,7 @@ export type CountTaken={reps:number;warmup:number;net:number;net_2:number;spread
 /** How a count chose its size: replayed, or calibrated by its probe, with every count it took until one resolved and settled. */
 export type CountCalibration={reps:number;warmup:number;empty_brackets:number;settling:SettlingRecord;replay:true;reference?:number}|{reps:number;
   warmup:number;empty_brackets:number;settling:SettlingRecord;target_instructions:number;warmup_floor_instructions:number;probe_operations:number;
-  per_operation_instructions:number;counts:CountTaken[]};
+  per_operation_instructions:number;counts:CountTaken[];reach_limited?:ReachLimited};
 async function calibrate(take:Sample,name:string):Promise<Probe>{
   // The probe runs cold, one process a size: an empty window, then
   // 1, 16, 256, … operations, until their net is PROBE_RESOLUTION times that
@@ -377,7 +389,7 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
   const counts:CountTaken[]=[];
   // A candidate awaits its confirmation: the next count, at
   // its confirmationWarmup and the same repetitions.
-  let candidate:{count:Sized;calibration:CountCalibration}|undefined,dropped:Sized|undefined;
+  let candidate:{count:Sized;calibration:CountCalibration}|undefined;
   for(let reps=probe.reps,warmup=Math.max(probe.reps,floor(probe.perOperation));;){
     const count=await counted(reps,warmup);
     const taken:CountTaken={reps,warmup,net:count.net,net_2:count.net2,spread:count.spread,...(candidate?{confirming:true as const}:{})};
@@ -389,7 +401,7 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
       // A confirmation that does not drop accepts its candidate; one that
       // drops, or does not resolve, is judged as a count of its own.
       if(resolved(count)&&!dropsFrom(candidate.count,count))return accept(candidate.count,candidate.calibration);
-      dropped=candidate.count;candidate=undefined;
+      candidate=undefined;
     }
     if(!resolved(count)){
       if(reps>=MAX_REPETITIONS)throw new CountFailure(`count driver: ${name} never resolved: ${numbers('its count',count)}, `+
@@ -405,27 +417,22 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
     }
     const ratio=await heldTo(judging,count);
     taken.reference=ratio;
+    const reach=reachOf(warm);
     if(settles(count,ratio)){
-      if(warmup>=HORIZON_OPS)return accept(count,calibration);
+      if(warmup>=reach)return accept(count,reach<HORIZON_OPS?{...calibration,reach_limited:{warmup,reach,per_operation_instructions:warm,cap_instructions:SETTLE_CAP_INSTRUCTIONS}}:calibration);
       const {confirming,least}=confirmationWarmup(warmup,warm);
-      if(confirming<least)throw new CountFailure(`count driver: ${name} never settled: `+
-        `${perOperation(count.net,reps)} instructions an operation at warmup ${warmup}`+
-        (dropped?`, dropped from ${perOperation(dropped.net,dropped.reps)} at warmup ${dropped.warmup},`:'')+
-        ` can be confirmed within ${SETTLE_CAP_INSTRUCTIONS} instructions only at warmup ${confirming}, under the ${least} it needs: `+
-        numbers('its count',count)+(dropped?'; '+numbers('the count it dropped from',dropped):''));
+      if(confirming<least){warmup=reach;continue;}
       candidate={count,calibration};warmup=confirming;continue;
     }
-    // Grown, a count whose warmup can reach the horizon within
-    // SETTLE_CAP_INSTRUCTIONS, at this count's warm operation, is planned
-    // there: settled, it is accepted with no confirmation. One that cannot is
-    // planned so that its confirmation still fits the cap; one whose warmup
-    // is already there never settles.
-    const larger=Math.min(MAX_REPETITIONS,reps*PROBE_GROWTH),horizon=Math.max(warmup,HORIZON_OPS,larger);
-    if(reps<MAX_REPETITIONS&&horizon*warm<=SETTLE_CAP_INSTRUCTIONS){reps=larger;warmup=horizon;continue;}
-    const longer=Math.min(Math.max(warmup*PROBE_GROWTH,larger),Math.floor(SETTLE_CAP_INSTRUCTIONS/(SETTLE_CONFIRMATION*warm)));
-    if(reps>=MAX_REPETITIONS||longer<=warmup)throw new CountFailure(`count driver: ${name} never settled: `+
-      `${drifted('its count',count,judging,ratio)}, and its warmup cannot grow and still be confirmed within ${SETTLE_CAP_INSTRUCTIONS} instructions`);
-    reps=larger;warmup=longer;
+    // Grown, it is taken again sixteen times larger at its reach, which a
+    // settled count is accepted at, or past it only by its repetitions.
+    const larger=Math.min(MAX_REPETITIONS,reps*PROBE_GROWTH),next=Math.max(warmup,reach,larger);
+    if(reps>=MAX_REPETITIONS)throw new CountFailure(`count driver: ${name} never settled: `+
+      `${drifted('its count',count,judging,ratio)}, at warmup ${warmup} of its reach of ${reach} operations, and its repetitions are already the most a count takes, ${MAX_REPETITIONS}`);
+    if(next*warm>SETTLE_CAP_INSTRUCTIONS)throw new CountFailure(`count driver: ${name} never settled: `+
+      `${drifted('its count',count,judging,ratio)}, and its reach, ${reach} operations within ${SETTLE_CAP_INSTRUCTIONS} instructions at `+
+      `${perOperation(count.net,reps)} an operation, is under the ${next} operations its next count, of ${larger} repetitions, would warm`);
+    reps=larger;warmup=next;
   }
 }
 
