@@ -662,6 +662,7 @@
         "tooling/differential/program-oracles.test.ts",
         "tooling/differential/program-oracles.ts",
         "tooling/differential/record-call-costs.ts",
+        "tooling/differential/record-oracles-admission.test.ts",
         "tooling/differential/record-oracles.test.ts",
         "tooling/differential/record-oracles.ts",
         "tooling/differential/runtime-paths/main.ts",
@@ -1549,7 +1550,6 @@
         "tooling/gate/integrity.test.mjs": 7,
         "tooling/gate/jvm-launcher-audit.test.ts": 2,
         "tooling/gate/measurement-cpus.test.ts": 1,
-        "tooling/gate/measurement.ts": 8,
         "tooling/gate/native-case-result.test.ts": 2,
         "tooling/gate/oracle-record.test.ts": 14,
         "tooling/gate/oracle-records.test.ts": 2,
@@ -1584,7 +1584,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:120a90d8f989457c5e6d9440279011f3758bb4a141712db32b1179dc4ab0c0cc"
+      "source": "sha256:cee29c4c54273f83d531f0b832aef628ad9005e866711942bb61736ca633e40c"
     }
   }
 }
