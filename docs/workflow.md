@@ -3046,11 +3046,7 @@ the tooling strict checker owns the source's type checking.
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
   it. A parent's row shows any nested excess over its own remaining growth.
-  Live CPU tickets waiting outside the memory line appear under `waiting for
-  measurement CPUs`. A ticket that is also waiting for memory appears in the
-  memory line alone. A dead ticket owner drops out of status, and CPU tickets
-  carry no forecast. `--json` prints the same in a `kind: "memory"` envelope
-  at version 10, with the CPU waiters in `measurement_waiting`.
+  `--json` prints the same in a `kind: "memory"` envelope at version 9.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -4230,8 +4226,7 @@ death; an absent timestamp remains explicit after forced termination.
   the CPU mutex outside the line; it starts when it can take the mutex
   nonblocking and the line lets it start, under the line's lock. Waiting for
   memory, another measurement or quiet CPUs holds neither. The wrapper is
-  the entry point. `record-oracles.ts` releases its named run's planning
-  admission before starting the wrapper. A measurement inside an ancestor's job is that job's
+  the entry point; a measurement inside an ancestor's job is that job's
   ([log](records/notebooks/decisions-log.md#measurement-admission-takes-memory-and-cpus-together-11-10)).
 - **Case retirement is asynchronous cleanup.** A worker retains its scope
   until its final peak reaches the broker, and its parent retains the worker.
@@ -4284,9 +4279,6 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#unmeasured-jobs-use-live-accounting-11-10)).
   `tooling/conformance/refusal-diff.ts` starts each project as its own
   `hir-compare` job, so a run holds only its running projects.
-  `record-oracles-plan` measures oracle planning, including a named run's
-  planner build and preparation. `record-oracles` measures oracle recording
-  under the CPU lock.
 - **A landing's selection starts at its caller's rank** (11-21): selecting
   a commit's steps is a `landing-selection` job in the machine's line at a
   landing's rank for the service and an agent's for `--dry-run`, and it ends

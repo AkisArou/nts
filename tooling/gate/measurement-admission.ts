@@ -5,12 +5,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { alive, assertLineLocked, lineDir, processIdentity, type JointAdmission, type ProcessIdentity } from "./live-admission.ts";
+import { assertLineLocked, lineDir, processIdentity, type JointAdmission, type ProcessIdentity } from "./live-admission.ts";
 import { PRIORITIES, type Priority } from "./ranks.ts";
 import { coreTicks, QuietWindow } from "./measurement.ts";
 
 export class MeasurementBusy extends Error { status = 75; }
-type Ticket = { id: string; seq: number; priority: Priority; owner: ProcessIdentity; what?: string; arrived?: number };
+type Ticket = { id: string; seq: number; priority: Priority; owner: ProcessIdentity };
+const live = (owner: ProcessIdentity) => {
+  const now = processIdentity(owner.pid);
+  return now?.boot === owner.boot && now?.start === owner.start;
+};
 
 /** Rank, then arrival. */
 const queueOrder = (a: Ticket, b: Ticket) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || a.seq - b.seq;
@@ -19,29 +23,7 @@ const queueOrder = (a: Ticket, b: Ticket) => PRIORITIES.indexOf(a.priority) - PR
 export const measurementQueue = (lock: string, line = lineDir()): string =>
   join(line, "measurements", createHash("sha256").update(resolve(lock)).digest("hex"));
 
-function queueEntries(directory: string) {
-  try { return readdirSync(directory, { withFileTypes: true }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-}
-
-function ticketsIn(directory: string): { path: string; ticket: Ticket }[] {
-  return queueEntries(directory).filter(entry => entry.isFile() && entry.name.endsWith(".json")).flatMap(entry => {
-    const path = join(directory, entry.name);
-    try { return [{ path, ticket: JSON.parse(readFileSync(path, "utf8")) as Ticket }]; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  });
-}
-
-/** Status reads the live CPU tickets without entering them in memory admission. */
-export function measurementWaiters(line: string) {
-  return queueEntries(join(line, "measurements")).filter(entry => entry.isDirectory())
-    .flatMap(entry => ticketsIn(join(line, "measurements", entry.name)).map(({ ticket }) => ticket))
-    .filter(ticket => alive(ticket.owner))
-    .sort((a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || (a.arrived ?? 0) - (b.arrived ?? 0));
-}
-
-export function measurementAdmission(options: { lock: string; priority: Priority; wait: boolean; quiet: boolean; report(line: string): void;
-  description?: { what: string; wallNow(): number } }):
+export function measurementAdmission(options: { lock: string; priority: Priority; wait: boolean; quiet: boolean; report(line: string): void }):
   JointAdmission & { close(): void } {
   const { lock, priority, report } = options, line = lineDir(), directory = measurementQueue(lock, line);
   const owner = processIdentity(process.pid);
@@ -74,13 +56,15 @@ export function measurementAdmission(options: { lock: string; priority: Priority
       assertLineLocked(line);
       mkdirSync(directory, { recursive: true });
       const tickets: Ticket[] = [];
-      for (const { path, ticket: other } of ticketsIn(directory)) {
-        if (alive(other.owner)) tickets.push(other); else remove(path);
+      for (const name of readdirSync(directory).filter(name => name.endsWith(".json"))) {
+        const path = join(directory, name);
+        let other: Ticket;
+        try { other = JSON.parse(readFileSync(path, "utf8")) as Ticket; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+        if (live(other.owner)) tickets.push(other); else remove(path);
       }
       if (!ticket) {
-        const description = options.description;
-        ticket = { id, seq: 1 + Math.max(0, ...tickets.map(other => other.seq)), priority, owner,
-          ...(description ? { what: description.what, arrived: description.wallNow() } : {}) };
+        ticket = { id, seq: 1 + Math.max(0, ...tickets.map(other => other.seq)), priority, owner };
         writeFileSync(`${file}.next`, JSON.stringify(ticket), { mode: 0o600 });
         renameSync(`${file}.next`, file);
         tickets.push(ticket);
