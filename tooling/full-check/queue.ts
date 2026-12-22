@@ -5,6 +5,7 @@
 // revert the full check no longer stands behind is withdrawn. The queue's
 // answers are read back, so a records commit it refused is seen and retried.
 import { LANDING_HOME, Queue, submit, type AnswerOptions, type HoldExpectation, type State, type Submission, type WithdrawOptions } from "../landing/queue.ts";
+import type { RevertRange } from "./git.ts";
 
 export type SubmitOptions = {
   first?: boolean; once?: boolean; id?: string; unlessLive?: string; beforeEnqueue?: () => undefined;
@@ -25,7 +26,7 @@ export type LandingQueue = {
   withPublicationLock?(write: () => boolean): boolean;
   /** A queued or running landing prevents new wide work, while held answers do not. */
   busy(): string | null;
-  censusReverts?(): { tip: string; culprit: string }[];
+  censusReverts?(): { tip: string; culprit: string; range?: RevertRange }[];
 };
 
 /**
@@ -53,12 +54,13 @@ export function landingQueue(where: { root?: string; home?: string } = {}): Land
     censusReverts: () => {
       const queue = new Queue(where.home ?? LANDING_HOME), checking = queue.checking();
       const reverts = queue.results().flatMap(result =>
-        result.state === "landed" && result.tip && result.censusRevert ? [{ tip: result.tip, culprit: result.censusRevert }] : []);
+        result.state === "landed" && result.tip && result.censusRevert
+          ? [{ tip: result.tip, culprit: result.censusRevert, range: result.censusRevertRange }] : []);
       const publication = checking?.inventoryPublication;
       // The full check tests ancestry against its measured commit. The queue's
       // atomic publication binding already names the new tip before the CAS.
       if (checking?.phase === "landing" && publication?.censusRevert)
-        reverts.push({ tip: publication.tip, culprit: publication.censusRevert });
+        reverts.push({ tip: publication.tip, culprit: publication.censusRevert, range: publication.censusRevertRange });
       return reverts;
     },
     busy: () => {

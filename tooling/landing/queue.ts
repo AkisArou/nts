@@ -1,4 +1,4 @@
-import {assertStateVersion,assertWritableState,FutureStateVersionError} from '../gate/state-version.ts';
+import {assertWritableState,FutureStateVersionError} from '../gate/state-version.ts';
 import {withStateLock,versionedRecord,withStateWrite} from '../gate/state-file.ts';
 // The landing queue: one durable file per change waiting to land, checked one
 // at a time against the newest main, each answered by a result file.
@@ -20,10 +20,12 @@ import {withStateLock,versionedRecord,withStateWrite} from '../gate/state-file.t
 // full check calls it with `first` to put a revert ahead of every change.
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import {LANDING_HOME} from './layout.ts';
+import { queueJsonFiles as files, readQueueJson as readJson } from "./queue-receipts.ts";
 import { RELEASE_WAKE_FILE, type ReleaseWake } from "./release-wake.ts";
 export {LANDING_HOME} from './layout.ts';
+export { readLandedSpan } from "./queue-receipts.ts";
 import { join } from "node:path";
 import { systemdEnvironment } from "../gate/environment.ts";
 import { INFRASTRUCTURE_PROBE_BOUND_MS } from "../gate/infrastructure-probe.ts";
@@ -33,6 +35,7 @@ import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { revParse, sharedCheckout } from "./git.ts";
 import { holder, processIdentity } from "./lock.ts";
 import type { InventoryPublication } from "./inventories.ts";
+import type { RevertRange } from "../full-check/git.ts";
 
 export type Entry = {
   version: 1; id: string; sha: string;
@@ -71,6 +74,7 @@ export type Result = {
   base?: string; tip?: string; commits?: string[]; run?: string;
   /** The authenticated culprit that this landing reverted. */
   censusRevert?: string;
+  censusRevertRange?: RevertRange;
   /** The check ran without the landing's kernel protection, and why (Checking.unprotected). */
   unprotected?: string;
   landing?: string[]; deferred?: string[]; estimate_s?: number; wall_s?: number;
@@ -104,8 +108,6 @@ export class UnreadableWaitingSubmissionError extends Error {
 }
 
 const now = () => new Date().toISOString();
-const readJson = <T>(path: string): T | null => { try { const value:unknown=JSON.parse(readFileSync(path,"utf8"));assertStateVersion(value,1,path);return value as T; } catch(error) {if(error instanceof FutureStateVersionError)throw error;return null;} };
-const files = (dir: string) => { try { return readdirSync(dir).filter(name => name.endsWith(".json")).sort(); } catch { return []; } };
 
 /** The queue owns transaction order; the store owns its state and clock. */
 export type QueueEffects = {

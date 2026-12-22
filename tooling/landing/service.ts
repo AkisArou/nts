@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, hasInventoryWriters, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git } from "./git.ts";
 import { acquire } from "./lock.ts";
 import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
-import { Queue, UnreadableWaitingSubmissionError, type Checking, type Entry, type Result } from "./queue.ts";
+import { Queue, readLandedSpan, UnreadableWaitingSubmissionError, type Checking, type Entry, type Result } from "./queue.ts";
 import { createWithdrawalWatch, WithdrawalRequested, type WithdrawalWatch } from './withdrawal-watch.ts';
 import {landingLayout} from './layout.ts';
 import { RunLifetime, cancelReason, certifyDrain, recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions, type StepResult } from "./run.ts";
@@ -62,6 +62,7 @@ import {workspaceTestStep} from '../gate/test-profile.ts';
 import { parseDiagnosticRecord } from "../gate/tooling-type-records.ts";
 import { runAsCommand } from "../differential/command-entry/main.ts";
 import { assertInventoryPublication, keepCheckedDiagnostics, observeToolingTypes, ownedCulprit, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
+import type { RevertRange } from "../full-check/git.ts";
 
 export const KEEP_DAYS = 3;
 const LANDING_BUDGET_SECONDS = 600;
@@ -389,7 +390,7 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
     const paths = effectsOf(config).git.changedPaths(g, base, tip);
     const checked = await selectAndRun(config, queue, entry, base, tip, paths, cancellation, disk);
     if ("answer" in checked) return checked.answer;
-    const { selected, steps, run, ran, culprit, legacyTypes } = checked;
+    const { selected, steps, run, ran, culprit, censusRevertRange, legacyTypes } = checked;
     const facts = { base, tip, run, landing: steps, deferred: deferredSteps(selected.selection),
       ...(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? { deferred_tests: selected.tooling.deferred } : {}), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh };
     if(ran.state==='cancelled')return queue.answer(entry,{state:'withdrawn',...facts,message:'withdrawn: its owned commands, scopes and reservation have drained'});
@@ -407,7 +408,10 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
     const published = inventoryPublication?.tip ?? tip;
     if (inventoryPublication && !paths.length && published === tip)
       return queue.answer(entry, { state: "withdrawn", ...facts, message: "withdrawn: nothing left after replay; no inventory rows regenerated" });
-    if (inventoryPublication && culprit) inventoryPublication.censusRevert = culprit;
+    if (inventoryPublication && culprit) {
+      inventoryPublication.censusRevert = culprit;
+      if (censusRevertRange) inventoryPublication.censusRevertRange = censusRevertRange;
+    }
     try {
       const receipt = effectsOf(config).verdict(config.home, {
         commit: published, tree: effectsOf(config).git.treeOf(g, published), submission: entry.sha, landing: entry.id, base, selected, ran,
@@ -428,12 +432,13 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
   return queue.answer(entry, { state: "held", message: "main moved under three checks of it in a row" });
 }
 
-type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran; culprit?: string; legacyTypes: boolean };
+type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran; culprit?: string; censusRevertRange?: RevertRange; legacyTypes: boolean };
 type Cancellation = { signal: AbortSignal; waitForRetry: () => Promise<void>; hold: (reason: string) => void };
 
 /** Prepare each endpoint synchronously, then lend the checkout to the
  * read-only checker until its recorded group has drained. */
-export async function observeInventories(config: Config, queue: Queue, entry: Checking, base: string, parent: string, culprit: string, cancellation?: Cancellation) {
+export async function observeInventories(config: Config, queue: Queue, entry: Checking, base: string, parent: string, culprit: string,
+  cancellation?: Cancellation, tip = culprit) {
   const run = join(config.home, "runs", `${inventoryRunPrefix}${short(entry.sha)}-${effectsOf(config).wallNow()}`);
   const path = join(run, inventoryObservations);
   const launcher = config.env ?? process.env;
@@ -443,8 +448,9 @@ export async function observeInventories(config: Config, queue: Queue, entry: Ch
   const started = clock.now();
   const elapsed = () => (clock.now() - started) / 1000;
   const owner = { commit: base, node: process.version };
+  const observation = `tooling-types revert observations for ${short(culprit)}${tip !== culprit ? ` through ${short(tip)}` : ""}`;
   const endpoints: { revision: string; wall_s: number; inventory: ReturnType<typeof parseDiagnosticRecord> }[] = [];
-  const audit = () => ({ version: 1, owner, parent, culprit, wall_s: elapsed(), endpoints });
+  const audit = () => ({ version: 1, owner, parent, culprit, ...(tip !== culprit ? { tip } : {}), wall_s: elapsed(), endpoints });
   const deadline = AbortSignal.timeout(LANDING_BUDGET_SECONDS * 1000);
   queue.update({ run });
   const lifetime = new RunLifetime(cancellation?.signal, "landing tooling-types observation drain");
@@ -458,7 +464,7 @@ export async function observeInventories(config: Config, queue: Queue, entry: Ch
   let revision = parent;
   try {
     durableRecord(path, audit());
-    const hold = await admitJob({ key: "landing-inventory-revert", what: `tooling-types revert observations for ${short(culprit)}` },
+    const hold = await admitJob({ key: "landing-inventory-revert", what: observation },
       { env: admissionEnv, signal, report: line => config.log(line) });
     lifetime.move();
     const observe = async (endpoint: string) => {
@@ -489,7 +495,7 @@ export async function observeInventories(config: Config, queue: Queue, entry: Ch
       return result.stdout;
     };
     let before: string, after: string;
-    try { before = await observe(parent); after = await observe(culprit); }
+    try { before = await observe(parent); after = await observe(tip); }
     finally { await closeSelection(hold); }
     const measured = audit();
     durableRecord(path, measured);
@@ -500,7 +506,7 @@ export async function observeInventories(config: Config, queue: Queue, entry: Ch
     const reason = deadline.aborted ? budgetExceeded().message : String(error);
     throw Error(`could not observe tooling-types at ${revision}: ${reason}; logs ${run}`);
   } finally {
-    try { config.log(`tooling-types revert observations for ${short(culprit)} took ${elapsed().toFixed(1)} s; ${path}`); }
+    try { config.log(`${observation} took ${elapsed().toFixed(1)} s; ${path}`); }
     finally { lifetime.complete(); }
   }
 }
@@ -516,6 +522,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
   let inventoryPolicy: Awaited<ReturnType<typeof prepareInventoryPolicy>> | undefined;
   let observations: Awaited<ReturnType<typeof observeInventories>>["audit"] | undefined;
   let culprit: string | undefined;
+  let censusRevertRange: RevertRange | undefined;
   let legacyTypes = false;
   try {
     const inventories = effectsOf(config).inventories;
@@ -523,11 +530,12 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       const g = git(config);
       culprit = ownedCulprit(g, base, entry);
       legacyTypes = !!culprit && !hasInventoryWriters(g, tip);
-      inventoryPolicy = await inventories.policy(g, base, entry, async (parent, culprit) => {
-        const measured = await observeInventories(config, queue, entry, base, parent, culprit, cancellation);
+      inventoryPolicy = await inventories.policy(g, base, entry, async (parent, end) => {
+        const measured = await observeInventories(config, queue, entry, base, parent, culprit ?? end, cancellation, end);
         observations = measured.audit;
+        censusRevertRange = { parent, tip: end };
         return measured;
-      });
+      }, sha => readLandedSpan(sha, config.home));
     }
   } catch (error) {
     if (error instanceof InventoryObservationInterrupted) throw error;
@@ -590,14 +598,14 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       const total = (effectsOf(config).wallNow() - beganAt) / 1000;
       config.log(`revert landing ${short(tip)}: ${total.toFixed(1)} s including ${observations.wall_s.toFixed(1)} s for tooling-types observations${total > LANDING_BUDGET_SECONDS ? `; exceeded the ${LANDING_BUDGET_SECONDS} s landing budget` : ""}`);
     }
-    return { selected, steps, run, ran, culprit, legacyTypes };
+    return { selected, steps, run, ran, culprit, censusRevertRange, legacyTypes };
   } finally { await closeSelection(selectionHold); }
 }
 
 /** After main moved to `tip`: push it, give the task's tree back, delete its branch, answer. */
 function finishLanding(config: Config, queue: Queue, entry: Entry, base: string, tip: string, selection: Selection | null, ran: Ran | null, note: string | null): Result {
   const g = git(config);
-  const censusRevert = queue.checking()?.inventoryPublication?.censusRevert;
+  const { censusRevert, censusRevertRange } = queue.checking()?.inventoryPublication ?? {};
   // Main has moved: what follows tidies up, and its failures are reported, never a reason to un-land.
   const pushed = config.remote ? effectsOf(config).git.push(g, config.remote) : { ok: true as const };
   let pool: ReturnType<Pool["release"]> | null = null;
@@ -623,6 +631,7 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
     ran?.refresh.length ? `${ran.refresh.length} native refresh request(s), answered by the full check after landing` : ""].filter(Boolean);
   return queue.answer(entry, { state: "landed", message: parts.join("; "), base, tip, commits, pushed: pushed.ok, branch, pool: pool?.tree?.path ?? null,
     ...(censusRevert ? { censusRevert } : {}),
+    ...(censusRevertRange ? { censusRevertRange } : {}),
     ...(ran ? { run: ran.run, wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh } : {}),
     ...(selection ? { landing: landingSteps(selection), deferred: deferredSteps(selection), estimate_s: Math.round(selection.estimate.seconds) } : {}) });
 }

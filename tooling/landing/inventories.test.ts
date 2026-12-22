@@ -6,6 +6,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { API } from "typescript/sync";
+import { composeReverts, Git as FullCheckGit, LANDING_SPAN } from "../full-check/git.ts";
 import { collectFullGateCensus, fullGateRetirements, restoreFullGateAllowances, runFullGateCensus } from "../gate/full-gate-census.ts";
 import { fullGateFamily } from "../gate/full-gate-record-family.ts";
 import { emitInventory, INVENTORY_STEPS, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
@@ -24,7 +25,7 @@ import { parseDiagnosticRecord, serializeDiagnosticRecord, TOOLING_PROJECT } fro
 import { checkTypeInventory, checkTypeProjects, writeTypeProjectRecord } from "../gate/tooling-types.ts";
 import { advanceMain, committedInventory, commitMessage, commitParents, conflictedFiles, hasInventoryWriters, INVENTORY_PATHS, landingReplay } from "./git.ts";
 import { assertInventoryPublication, keepCheckedDiagnostics, landingInventoryPolicy, observeToolingTypes, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
-import { liveQueueEffects, Queue } from "./queue.ts";
+import { liveQueueEffects, Queue, readLandedSpan } from "./queue.ts";
 import type { Ran } from "./run.ts";
 import { scratchRepo } from "./scratch-repo.ts";
 import { drain, machineConfig, observeInventories, prepareTree, recoverInterruptedLanding, type Config } from "./service.ts";
@@ -79,7 +80,8 @@ function fixture(t: TestContext, writers = true, extra: Record<string, string> =
     repo.git(["switch", "-q", "-c", name, from]);
     return repo.commit(edits, message);
   };
-  const check = async (on: string, sha: string, run: string, by = "agent", first = false) => {
+  const check = async (on: string, sha: string, run: string, by = "agent", first = false,
+    landedSpan?: (culprit: string) => readonly string[] | undefined) => {
     const queue = new Queue(join(run, "queue"));
     queue.submit(sha, { by, first });
     const entry = queue.take()!;
@@ -108,7 +110,7 @@ function fixture(t: TestContext, writers = true, extra: Record<string, string> =
       observed.push(...result.audit.endpoints.map(row => row.revision));
       measurements.push(result.before, result.after);
       return result;
-    });
+    }, landedSpan);
     repo.git(["switch", "-q", "--detach", replay.tip]);
     return { problems: measure(policy, run), candidate: replay.tip, observed, measurements, allowance: policy.baseline["tooling-types"]! };
   };
@@ -240,6 +242,43 @@ test("an owned revert of the middle commit restores just its measured allowances
   assert.equal(committedInventory(git, publication.tip, fallback), fallbackRecord([]));
   assert.deepEqual(runFullGateCensus(repo.root, fullCensus, { baseline }).problems, []);
   assert.deepEqual(parseDiagnosticRecord(JSON.parse(committedInventory(git, publication.tip, diagnostics))).projects[TOOLING_PROJECT]?.counts, { [first]: 1 });
+});
+
+test("an owned span restores the net diagnostic drop and regenerates the submitted inventory", async t => {
+  const { repo, git, base, check, types } = fixture(t);
+  const culprit = repo.commit({ "README.md": "culprit\n" }, "culprit");
+  const middle = repo.commit({ [second]: broken + "export const second = missing;\n" }, "raise a count");
+  const last = repo.commit({ [first]: "export const value = 0;\n", [second]: broken }, "drop two counts");
+  const record = join(repo.root, diagnostics);
+  writeTypeProjectRecord(record, types(), parseDiagnosticRecord(JSON.parse(readFileSync(record, "utf8"))));
+  const inventory = repo.commit({ [diagnostics]: readFileSync(record, "utf8") }, "Regenerate landing inventories");
+  const main = repo.commit({ later: "unrelated\n" }, "another landing");
+  const home = join(repo.dir, "landings"), queue = new Queue(home), span = [culprit, middle, last, inventory];
+  queue.answer(queue.submit(inventory), { state: "landed", message: "landed", base, tip: inventory, commits: span });
+  queue.answer(queue.submit(main), { state: "landed", message: "landed", base: inventory, tip: main, commits: [main] });
+  const landingSpan = (sha: string) => readLandedSpan(sha, home);
+  const message = (commits: readonly string[]) =>
+    `Revert "culprit"\n\n${commits.map(sha => `This reverts commit ${sha}.\n`).join("")}\n${LANDING_SPAN}${base} ${commits.at(-1)}\n`;
+  const composer = new FullCheckGit(repo.root, repo.env);
+  const made = composeReverts(composer, main, [culprit], (_culprit, commits) => message(commits),
+    undefined, new Map([[culprit, { parent: base, tip: inventory, commits: span }]]));
+  assert.ok("commit" in made, JSON.stringify(made));
+  const ref = "refs/full-check/reverts/" + culprit.slice(0, 12);
+  const forged = composer.run(["commit-tree", composer.run(["rev-parse", `${made.commit}^{tree}`]), "-p", main, "-F", "-"], message([...span, main]));
+  repo.git(["update-ref", ref, forged]);
+  const rejected = await check(main, forged, join(repo.dir, "forged-span"), "full-check", true, landingSpan);
+  assert.deepEqual(rejected.observed, [base, culprit]);
+  assert.match(rejected.problems.join("\n"), /tooling\/a\.ts: strict diagnostics rose from 0 to 1/);
+
+  repo.git(["update-ref", ref, made.commit]);
+  const run = join(repo.dir, "span"), result = await check(main, made.commit, run, "full-check", true, landingSpan);
+  assert.deepEqual(result.observed, [base, inventory]);
+  assert.deepEqual(result.problems, []);
+  const counts = (body: string) => parseDiagnosticRecord(JSON.parse(body)).projects[TOOLING_PROJECT]!.counts;
+  assert.deepEqual(counts(result.allowance), { [first]: 1, [second]: 1 }, "the temporary count increase grants no allowance");
+  assert.equal(committedInventory(git, result.candidate, diagnostics), committedInventory(git, main, diagnostics));
+  const published = publishInventories(git, result.candidate, green(run));
+  assert.deepEqual(counts(committedInventory(git, published.tip, diagnostics)), { [first]: 1, [second]: 1 });
 });
 
 function historicalFixture(t: TestContext) {

@@ -142,7 +142,7 @@ class History {
         const rev=argv.at(-1)!;
         if(rev.endsWith('^{tree}'))return ok(this.treeId(this.tree(requireCommit(rev.slice(0,-7)))));
         const sha=commit(rev);
-        return sha?ok(argv.includes('--short=12')?sha.slice(0,12):sha):refused('unknown revision: '+rev);
+        return sha?ok(argv.includes('--short=12')?sha.slice(0,12):sha):refused(argv.includes('--quiet')?'':'unknown revision: '+rev);
       }
       case 'rev-list':return ok(this.range(w,argv.at(-1)!).reverse().join('\n'));
       case 'log':{
@@ -161,6 +161,7 @@ class History {
         return ok(revisions.map(sha=>{
           const row=this.commits.get(sha)!;
           if(argv.includes('--format=%cI'))return row.timestamp;
+          if(argv.includes('--format=%P'))return row.parent??'';
           return argv.includes('--format=%s')?row.message.split('\n')[0]:row.message;
         }).join('\n'));
       }
@@ -195,13 +196,15 @@ class History {
       case 'ls-tree':{
         const sep=argv.indexOf('--'),tree=this.tree(requireCommit(argv[sep-1]!));
         const paths=[...tree.keys()].filter(path=>argv.slice(sep+1).some(spec=>matches(path,spec))).sort();
+        if(argv.includes('--format=%(objectname)'))return ok(paths.map(path=>this.treeId(new Map([[path,tree.get(path)!]]))).join('\n'));
         return ok(argv.includes('-z')?paths.map(path=>path+'\0').join(''):paths.join('\n'));
       }
       case 'diff':{
         if(argv.includes('--cached'))return ok([...w.staged.keys()].sort().join('\n'));
         assert.equal(value(0),'--name-only');
         const names=changed(this.tree(requireCommit(value(1))),this.tree(requireCommit(value(2))));
-        return ok(names.filter(path=>!argv[4]||matches(path,argv[4])).join('\n'));
+        const separator=argv.indexOf('--');
+        return ok(names.filter(path=>separator<0||argv.slice(separator+1).some(spec=>matches(path,spec))).join('\n'));
       }
       case 'status':{
         const working=this.working(root);
@@ -252,8 +255,9 @@ class History {
       }
       case 'merge-tree':{
         const base=argv.find(arg=>arg.startsWith('--merge-base='))!.slice('--merge-base='.length);
-        const next=patch(this.tree(requireCommit(base)),this.tree(requireCommit(argv.at(-2)!)),this.tree(requireCommit(argv.at(-1)!)));
-        return next?ok(this.treeId(next)):refused('fixture merge conflict');
+        const current=this.tree(requireCommit(argv.at(-2)!));
+        const next=patch(this.tree(requireCommit(base)),current,this.tree(requireCommit(argv.at(-1)!)));
+        return next?ok(this.treeId(next)):{status:1,stdout:this.treeId(current),stderr:''};
       }
       case 'cherry-pick':{
         const picked=this.commits.get(requireCommit(value(0)))!;

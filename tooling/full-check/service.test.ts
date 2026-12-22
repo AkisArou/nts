@@ -55,7 +55,7 @@ import {CENSUS_RETIREMENTS_TRAILER, rebaseOnto} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
 import {assertNoObservedProcessUsers} from "../landing/tree-users.ts";
 import {treeProcessFixture} from "../landing/tree-users-fixture.ts";
-import {composeReverts, Git, revertsIn} from "./git.ts";
+import {composeReverts, Git, LANDING_SPAN, recordedRevertSpan, revertsIn, type RevertSpan} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
 import {censusFailureIdentity,interopFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readMeasuredRun,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
@@ -67,7 +67,7 @@ import { failureIdentityFrame, type FailureRow } from "../gate/failure-identity.
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import { answerOf, landingQueue, type LandingQueue } from "./queue.ts";
-import { Queue, SERVICE_UNIT, liveQueueEffects, type QueueEffects } from "../landing/queue.ts";
+import { Queue, SERVICE_UNIT, liveQueueEffects, readLandedSpan, type QueueEffects } from "../landing/queue.ts";
 import {admitLive, enterLine, leaveLine, lineDir, readLine, waiterOrder, type Waiter} from '../gate/live-admission.ts';
 import {gateEnvironment} from "../gate/canonical-environment.ts";
 import {hostObservations} from "../gate/host-observations.ts";
@@ -2606,6 +2606,139 @@ function culpritQueueFixture(repo: Repository, now: () => Date, effects: Partial
   return { queue, submitted, landing };
 }
 
+async function observeQueuedNotice(fx: Effects, culprit: string) {
+  const stop = Error("stop after queueing the inverse and before reopening its issues");
+  const log = fx.log;
+  fx.log = line => {
+    if (/^revert .*: submitted /.test(line)) throw stop;
+    log(line);
+  };
+  try { await assert.rejects(cycle(fx), error => error === stop); }
+  finally { fx.log = log; }
+  const reserved = readState(fx.layout.state).culprits.find(row => row.commit === culprit)?.reservation;
+  assert.ok(reserved, "the notice is persisted before any issue is contacted");
+  return reserved;
+}
+
+for (const span of [false, true]) test(span ? "a landing span reopens both named issues once in span order"
+  : "a single inverse reopens exactly the culprit's issue", async t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  const now = new Date("2026-11-06T12:00:00Z");
+  const { queue, landing } = culpritQueueFixture(repo, () => now);
+  const calls: string[][] = [];
+  const issue: Effects["issue"] = (n, comment) => reopenIssue(args => {
+    calls.push([...args]);
+    return { status: 0, stderr: "" };
+  }, n, comment);
+  const fx = { ...harness(repo, gate, { now, issue }), queue: landing,
+    landedSpan: (sha: string) => readLandedSpan(sha, queue.home) };
+  const good = repo.commit({ source: "good\n" }, "green");
+  await cycle(fx);
+  const culprit = repo.commit({ source: "red\n", "RED/tests": "" }, span ? "culprit\n\nPart of #91" : "culprit\n\nFixes #91");
+  const tip = span ? repo.commit({ source: "edits the culprit\n" }, "last\n\nCloses: #17\n\nResolves #91") : culprit;
+  queue.submit(tip);
+  queue.answer(queue.take()!, { state: "landed", message: "landed", base: good, tip, commits: span ? [culprit, tip] : [culprit] });
+  const saved = await observeQueuedNotice(fx, culprit);
+  const issues = span ? [91, 17] : [91];
+  assert.deepEqual(saved.notice.issues, issues);
+  assert.equal(calls.length, 0);
+  await cycle(fx);
+  await cycle(fx);
+  assert.deepEqual(calls.map(args => args.slice(0, 3)),
+    issues.flatMap(n => [["issue", "comment", String(n)], ["issue", "reopen", String(n)]]));
+  assert.deepEqual(fx.told.map(row => row.n), issues);
+  if (span) {
+    assert.ok(saved.notice.comment.includes(tip.slice(0, 12)));
+    assert.ok(saved.notice.task.includes(tip.slice(0, 12)));
+  }
+});
+
+function heldSpanRetry(repo: Repository, main: string, saved: string, culprit: string) {
+  const now = new Date("2026-11-06T12:00:00Z");
+  const { queue, landing } = culpritQueueFixture(repo, () => now);
+  const entry = queue.submit(saved, { first: true, by: "full-check" });
+  queue.answer(queue.take()!, { state: "held", message: "retry required" });
+  const fx = { ...harness(repo, fakeGate(repo), { now }), queue: landing };
+  const state = emptyState(), run = "fixture-red-run", at = now.toISOString();
+  state.culprits.push({ commit: culprit, part: "core", steps: ["tests"], run, found_at: at, revert: entry.id, revertCommit: saved });
+  state.core.last_run = { commit: main, run, verdict: "held", at, failed: [] };
+  writeState(repo.layout.state, state);
+  return { fx, queue, entry };
+}
+
+function spanRetryMessage({ parent, tip, commits }: RevertSpan): string {
+  return ["Revert a landing span", "", ...commits.map(sha => `This reverts commit ${sha}.`), "",
+    LANDING_SPAN + parent + " " + tip, "Full-check-run: fixture-red-run", "Full-check-step: tests"].join("\n");
+}
+
+async function assertSpanAncestryRetry(repo: Repository, main: string, saved: string, span: RevertSpan): Promise<string> {
+  const { git } = repo, culprit = span.commits[0]!;
+  const { fx, queue, entry } = heldSpanRetry(repo, main, saved, culprit);
+  const run = git.try.bind(git);
+  let faults = 0;
+  git.try = (args, input) => {
+    if (args.join(" ") === `merge-base --is-ancestor ${span.tip} ${main}`) {
+      faults++;
+      return { status: 128, stdout: "", stderr: "unable to read ancestry" };
+    }
+    return run(args, input);
+  };
+  try { await cycle(fx); }
+  finally { git.try = run; }
+  assert.equal(faults, 1);
+  assert.match(fx.lines.at(-1)!, /revert reconciliation held: git merge-base --is-ancestor .*exit 128: unable to read ancestry/);
+  assert.equal(queue.result(entry.id)?.state, "held");
+  const held = readState(repo.layout.state);
+  assert.equal(held.heldCulpritAction, undefined);
+  assert.equal(held.culprits[0]?.revertCommit, saved);
+  assert.deepEqual(queue.waiting(), []);
+  assert.deepEqual(fx.told, []);
+
+  await cycle(fx);
+  const [replacement] = queue.waiting();
+  assert.ok(replacement, fx.lines.join("\n"));
+  assert.equal(queue.result(entry.id)?.state, "withdrawn");
+  assert.equal(git.firstParent(replacement.sha), main);
+  assert.deepEqual(recordedRevertSpan(git.run(["log", "-1", "--format=%B", replacement.sha])), span);
+  assert.equal(readState(repo.layout.state).culprits[0]?.revertCommit, replacement.sha);
+  return replacement.sha;
+}
+
+test("a held span survives a Git ancestry failure and retries the same span once Git recovers", async t => {
+  const repo = diskRepository(t);
+  const parent = repo.commit({ source: "good\n" }, "base");
+  const culprit = repo.commit({ source: "red\n" }, "culprit");
+  const tip = repo.commit({ source: "edits the culprit\n" }, "same landing");
+  const span = { parent, tip, commits: [culprit, tip] };
+  const saved = composeReverts(repo.git, tip, [culprit], () => spanRetryMessage(span), undefined, new Map([[culprit, span]]));
+  assert.ok("commit" in saved);
+  const main = repo.commit({ later: "unrelated\n" }, "later landing");
+  const replacement = await assertSpanAncestryRetry(repo, main, saved.commit, span);
+  assert.equal(repo.git.run(["show", `${replacement}:source`]), "good");
+  assert.equal(repo.git.run(["show", `${replacement}:later`]), "unrelated");
+});
+
+test("a held span that skips another landing is withdrawn and stays fix-forward", async t => {
+  const repo = diskRepository(t);
+  const parent = repo.commit({ source: "good\n" }, "base");
+  const culprit = repo.commit({ source: "red\n" }, "culprit\n\nFixes #42");
+  const other = repo.commit({ other: "another landing\n" }, "another landing");
+  const tip = repo.commit({ source: "edits the culprit\n" }, "later");
+  const span = { parent, tip, commits: [culprit, tip] };
+  const saved = repo.git.run(["commit-tree", `${tip}^{tree}`, "-p", tip, "-F", "-"], spanRetryMessage(span));
+  const main = repo.commit({ later: "unrelated\n" }, "advance main");
+  const { fx, queue, entry } = heldSpanRetry(repo, main, saved, culprit);
+  queue.submit(other);
+  queue.answer(queue.take()!, { state: "landed", message: "landed", base: culprit, tip: other, commits: [other] });
+  await cycle(fx);
+  assert.equal(queue.result(entry.id)?.state, "withdrawn");
+  assert.deepEqual(queue.waiting(), []);
+  const state = readState(repo.layout.state);
+  assert.equal(state.culprits[0]?.revert, null);
+  assert.match(state.culprits[0]?.reason ?? "", /is not contiguous on/);
+  assert.match(fx.told[0]?.comment ?? "", /fix .*forward/i);
+});
+
 async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<QueueEffects, "remove" | "record">> = {}, stopAfterSubmit?: Error, repo: Repository = repository(t)) {
   const gate = fakeGate(repo);
   let now = new Date("2026-11-06T12:00:00Z");
@@ -2630,6 +2763,155 @@ async function culpritLandingFixture(t: TestContext, effects: Partial<Pick<Queue
     now = new Date(now.getTime() + minutes * 60_000);
   } };
 }
+
+test("the full check queues a landing span and replays its recorded inverse in probes and retries", async t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  let now = new Date("2026-11-06T12:00:00Z");
+  const { queue, landing } = culpritQueueFixture(repo, () => now);
+  const good = repo.commit({ "x.txt": "original\n" }, "good");
+  const fx = { ...measuredInline(harness(repo, gate), good), queue: landing, now: () => now,
+    landedSpan: (sha: string) => readLandedSpan(sha, queue.home) };
+  await cycle(fx);
+  const first = repo.commit({ "x.txt": "first\n" }, "first in landing");
+  const culprit = repo.commit({ "RED/tests": "", "x.txt": "red\n" }, "culprit\n\nFixes #42");
+  const last = repo.commit({ "x.txt": "builds on red\n" }, "last in landing");
+  queue.submit(last);
+  queue.answer(queue.take()!, { state: "landed", message: "landed", base: good, tip: last, commits: [first, culprit, last] });
+  await cycle(fx);
+  const [entry] = queue.waiting();
+  assert.ok(entry, [...fx.lines, ...fx.told.map(row => row.comment)].join("\n"));
+  const spanOf = (sha: string) => recordedRevertSpan(repo.git.run(["log", "-1", "--format=%B", sha]));
+  assert.deepEqual(spanOf(entry.sha), { parent: first, tip: last, commits: [culprit, last] });
+  assert.deepEqual(fx.told.map(row => row.n), [42]);
+  assert.match(fx.told[0]!.comment, /covers the landing span/);
+  const assertInverse = (sha: string) => assert.equal(repo.git.run(["show", `${sha}:x.txt`]), "first");
+  assertInverse(entry.sha);
+
+  const pending = probe(fx, readState(repo.layout.state), "core");
+  assert.equal((await pending.measure(culprit, [culprit], ["tests"], true)).verdict, "green");
+  assertInverse(gate.measured.at(-1)!.commit);
+  assert.equal((await pending.measure(last, [culprit, last], ["tests"], true)).verdict, "green");
+  assertInverse(gate.measured.at(-1)!.commit);
+
+  queue.answer(queue.take()!, { state: "held", message: "retry required" });
+  const main = repo.commit({ "later.txt": "another landing\n" }, "advance after hold");
+  now = new Date(now.getTime() + 60_000);
+  const run = repo.git.try.bind(repo.git);
+  let failedRead = false;
+  repo.git.try = (args, input) => {
+    if (!failedRead && args[0] === "log" && args.at(-1) === entry.sha) {
+      failedRead = true;
+      return { status: 128, stdout: "", stderr: "unable to read saved commit" };
+    }
+    return run(args, input);
+  };
+  await cycle(fx);
+  assert.ok(failedRead);
+  assert.equal(queue.result(entry.id)?.state, "held");
+  assert.equal(readState(repo.layout.state).heldCulpritAction, undefined);
+  assert.deepEqual(fx.told.map(row => row.n), [42]);
+  assert.match(fx.lines.at(-1)!, /revert reconciliation held: cannot read saved revert .* unable to read saved commit/);
+
+  await cycle(fx);
+  const [replacement] = queue.waiting();
+  assert.ok(replacement, [...fx.lines, ...fx.told.map(row => row.comment)].join("\n"));
+  assert.notEqual(replacement.sha, entry.sha);
+  assert.deepEqual(spanOf(replacement.sha), { parent: first, tip: last, commits: [culprit, last] });
+  assertInverse(replacement.sha);
+  assert.equal(repo.git.commit(`${replacement.sha}^1`), main);
+  const landed = revertsIn(repo.git, [culprit, last, replacement.sha]);
+  const historical = probe(fx, emptyState(), "core", false, landed);
+  assert.equal((await historical.measure(last, [last], ["tests"], true)).verdict, "green");
+  assertInverse(gate.measured.at(-1)!.commit);
+});
+
+async function pendingSpanSearch(t: TestContext, toolingFailure: boolean) {
+  const repo = repository(t), steps = ["build", "tests", "typescript-c"];
+  const gate = toolingFilesGate(repo, fakeGate(repo, { all: steps, wide: [] }));
+  const reach = new Map<string, string[]>();
+  const { queue, landing, submitted } = culpritQueueFixture(repo, () => new Date("2026-11-06T12:00:00Z"));
+  const fx = { ...harness(repo, gate, { reachEach: (_base, _tip, commits) =>
+    commits.map(commit => ({ catalogue: steps, reached: reach.get(commit) ?? [] })) }),
+    queue: landing, landedSpan: (sha: string) => readLandedSpan(sha, queue.home) };
+  const good = repo.commit({ "x.txt": "original\n", "tooling/a.test.ts": "green\n" }, "green");
+  await cycle(fx);
+  const a = repo.commit({ "x.txt": "red\n", "RED/tests": "" }, "A broke Rust\n\nFixes #42");
+  const b = repo.commit({ "x.txt": "builds on A\n", "tooling/a.test.ts": toolingFailure ? "BROKEN\n" : "another green test\n" },
+    "B followed A and edited deferred tooling\n\nFixes #43");
+  reach.set(a, ["tests"]);
+  reach.set(b, ["tests", "tooling"]);
+  queue.submit(b);
+  queue.answer(queue.take()!, { state: "landed", message: "landed", base: good, tip: b, commits: [a, b] });
+  await cycle(fx);
+  assert.equal(submitted.length, 1, fx.lines.join("\n"));
+  const revert = submitted[0]!;
+  assert.deepEqual(recordedRevertSpan(repo.git.run(["log", "-1", "--format=%B", revert]))?.commits, [a, b]);
+  const fixedRust = repo.commit({ "RED/tests": null }, "a later landing fixes Rust");
+  reach.set(fixedRust, ["tests"]);
+  steps.push("tooling");
+  return { repo, fx, queue, submitted, revert, reach };
+}
+
+test("a pending span takes out a deferred tooling failure reached only by its later member", async t => {
+  const { repo, fx, submitted, revert } = await pendingSpanSearch(t, true);
+  await cycle(fx);
+  assert.deepEqual(submitted, [revert]);
+  assert.deepEqual(fx.told.map(row => row.n), [42, 43]);
+  assert.match(readState(repo.layout.state).core.last_run?.search?.result ?? "", /explained by pending reverts/);
+});
+
+test("an unrelated later commit remains attributable while a span waits", async t => {
+  const { repo, fx, submitted, reach } = await pendingSpanSearch(t, false);
+  const c = repo.commit({ "RED/typescript-c": "" }, "C broke a separate step\n\nFixes #44");
+  reach.set(c, ["typescript-c"]);
+  await cycle(fx);
+  assert.equal(submitted.length, 2, fx.lines.join("\n"));
+  assert.match(repo.git.run(["log", "-1", "--format=%B", submitted[1]!]), new RegExp(`This reverts commit ${c}\\.`));
+  assert.deepEqual(fx.told.map(row => row.n), [42, 43, 44]);
+});
+
+test("a failed saved-message read holds the applicability check for a waiting landing span", async t => {
+  const { repo, fx, queue, submitted, revert } = await pendingSpanSearch(t, true);
+  repo.commit({ "x.txt": "an unrelated edit to the same line\n" }, "another landing");
+  const run = repo.git.try.bind(repo.git);
+  let reads = 0;
+  repo.git.try = (args, input) => {
+    // The first read finds the members for the probe, the second is on current main.
+    if (args[0] === "log" && args.at(-1) === revert && ++reads === 2)
+      return { status: 128, stdout: "", stderr: "unable to read saved commit" };
+    return run(args, input);
+  };
+  await cycle(fx);
+  assert.equal(reads, 2, fx.lines.join("\n"));
+  assert.deepEqual(queue.waiting().map(entry => entry.sha), [revert]);
+  assert.deepEqual(submitted, [revert]);
+  assert.deepEqual(fx.told.map(row => row.n), [42, 43]);
+  assert.match(readState(repo.layout.state).core.last_run?.search?.result ?? "", /^held: cannot read saved revert .* unable to read saved commit/);
+});
+
+test("a git execution failure holds the finding without looking for a broader inverse", async t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  let spanReads = 0, inverseAttempts = 0;
+  const good = repo.commit({ "x.txt": "clean\n" }, "green");
+  const fx = { ...harness(repo, gate), landedSpan: () => { spanReads++; return [a, b]; } };
+  await cycle(fx);
+  const a = repo.commit({ "x.txt": "red\n", "RED/tests": "" }, "culprit\n\nFixes #42");
+  const b = repo.commit({ "x.txt": "builds on red\n" }, "later in same landing");
+  const run = repo.git.try.bind(repo.git);
+  repo.git.try = (args, input) => {
+    if (args[0] !== "merge-tree" || inverseAttempts++) return run(args, input);
+    return { status: 128, stdout: "", stderr: "unable to write object: No space left on device" };
+  };
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.equal(inverseAttempts, 1);
+  assert.equal(spanReads, 0);
+  assert.deepEqual(state.culprits, []);
+  assert.deepEqual(fx.submitted, []);
+  assert.deepEqual(fx.told, []);
+  assert.equal(verified(repo), good);
+  assert.match(state.core.last_run?.search?.result ?? "", /^held: git merge-tree: exit 128: unable to write object/);
+});
 
 test("a declined queued-conflict stand-down leaves the search blocked", async t => {
   const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t);

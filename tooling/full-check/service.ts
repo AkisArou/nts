@@ -37,13 +37,13 @@ import { count as countMachine, countLines, countSurvey, gather, stopSlices as s
 import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
-import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
+import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, RevertExecutionError, revertedBy, revertsIn, type RevertSpan } from "./git.ts";
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeFullCheckDiskWait } from "./disk-census.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
-import { describeStartFailure, LANDING_HOME, Queue, type StartFailure } from "../landing/queue.ts";
+import { describeStartFailure, LANDING_HOME, Queue, readLandedSpan, type StartFailure } from "../landing/queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
 import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
 import { FULL_GATE_RECORD } from "../gate/full-gate-census.ts";
@@ -52,7 +52,7 @@ import { listedIn, type Listed } from "../records/pending.ts";
 import { RECORDER_IDLE_SECONDS, RECORDS_CHECKPOINT_ENV } from "../records/recorder-command.ts";
 import { RECORDING_SUPERSEDED } from "../records/recorder-core.ts";
 import { newTest262Fails, newTest262FailsTask, writeNewFails } from "../records/test262-fails.ts";
-import { ghIn, issueComment, makeRevert, reopenIssue, scopedRevertPaths, selectRecordRevert, standDownComment, standDownLine, taskLine, type Finding, type StandDown } from "./revert.ts";
+import { ghIn, issueComment, landingSpanLabel, makeRevert, reopenIssue, revertIssueScope, scopedRevertPaths, selectRecordRevert, standDownComment, standDownLine, taskLine, type Finding, type StandDown } from "./revert.ts";
 import { filterWithheldRecords, landedWithheldRecords, withheldRecordProof, withholdRecords } from "./withheld-records.ts";
 import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
@@ -79,6 +79,8 @@ export type Effects = {
   queue: LandingQueue;
   /** When each commit reached main, from the landing results; no Git-time proxy. */
   landedTimes: () => ReadonlyMap<string, string>;
+  /** The suffix owned by one successful landing receipt. */
+  landedSpan?: (culprit: string) => readonly string[] | undefined;
   /** A live higher-priority memory request, or null when none waits. */
   memoryWaiter: () => string | null;
   /** An authorized handoff requested by the supervisor. */
@@ -170,6 +172,10 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
       fx.log(error.message);writeState(fx.layout.state,state);return "idle";
     }
     if (error instanceof ControllerRestart) return "restart";
+    if (error instanceof RevertExecutionError) {
+      fx.log(`revert reconciliation held: ${error.message}`);
+      return "idle";
+    }
     if (error instanceof SearchYield) {
       // The next cycle runs the due work first (scheduleCycle), then the search resumes.
       delete state.now;
@@ -498,9 +504,11 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
       const recorded = fx.git.run(["log", "-1", "--invert-grep", "--grep=^" + CENSUS_RETIREMENTS_TRAILER + "$",
         "--format=%H", work.commit, "--", FULL_GATE_RECORD]);
       const pending = reverts.filter(({ tip }) => fx.git.isAncestor(tip, work.commit) && (!recorded || !fx.git.isAncestor(tip, recorded)));
-      if (pending.length) work = { ...work, options: { ...work.options, censusReverts: [...new Set([
-        ...work.options.censusReverts ?? [], ...pending.map(item => item.culprit),
-      ])] } };
+      if (pending.length) {
+        const inverses = [...work.options.censusReverts ?? [], ...pending.map(item => item.range ?? item.culprit)];
+        work = { ...work, options: { ...work.options, censusReverts: [...new Map(inverses.map(inverse =>
+          [typeof inverse === "string" ? inverse : `${inverse.parent}..${inverse.tip}`, inverse])).values()] } };
+      }
     }
   }
   const what = typeof owner === "string" ? owner : "probe";
@@ -800,7 +808,11 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
   const open = state.searching;
   const search = open?.part === part && open.commit === red.commit && open.run === red.run ? open
     : open || fx.measurement ? openSearch(fx, state, { part, commit: red.commit, run: red.run, probes: {} }) : undefined;
-  const outcome = await searchAndRevert(fx, state, part, red, main, search ? search.reach ??= {} : {});
+  const outcome = await searchAndRevert(fx, state, part, red, main, search ? search.reach ??= {} : {}).catch(error => {
+    if (!(error instanceof RevertExecutionError)) throw error;
+    fx.log(`culprit search held: ${error.message}`);
+    return { result: `held: ${error.message}`, confirmation: undefined, heldRuns: undefined };
+  });
   const attempted = state.core.confirmation_attempted;
   // The confirmation's own search cannot displace wide again, even if it proves a newer main.
   if (outcome.confirmation && red.commit !== attempted && outcome.confirmation.commit !== attempted) {
@@ -834,10 +846,11 @@ function beginSearch(fx: Effects, part: Part, red: RunRecord): Searching {
 
 function carriedCensus(git: Git, commit: string, message: string): boolean {
   if (!message.split("\n").includes(CENSUS_RETIREMENTS_TRAILER)) return false;
-  const before = git.try(["show", `${commit}^:${FULL_GATE_RECORD}`]);
-  const after = git.try(["show", `${commit}:${FULL_GATE_RECORD}`]);
   // Only the authenticated records route can land a change to the census.
-  return before.status === 0 && after.status === 0 && before.stdout !== after.stdout;
+  const parent = git.firstParent(commit);
+  const inventory = (rev: string) => git.run(["ls-tree", "--format=%(objectname)", rev, "--", FULL_GATE_RECORD]);
+  const before = parent && inventory(parent), after = inventory(commit);
+  return Boolean(before && after && before !== after);
 }
 
 /**
@@ -915,7 +928,10 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     for (const [culprit, revert] of reverts) landedReverts.set(culprit, revert);
     return reverts;
   };
-  const probes = probe(fx, state, part, Boolean(aimed.targets.blockers), landedReverts);
+  const pendingOwners = state.culprits.filter(c => foreignRevert(fx, c) ||
+    (c.revertCommit && c.revert && fx.queue.answer(c.revert) === "waiting"));
+  const pendingReverts = savedPendingReverts(fx.git, pendingOwners);
+  const probes = probe(fx, state, part, Boolean(aimed.targets.blockers), landedReverts, pendingReverts);
   const search = state.searching;
   const reach = (base: string, commits: string[]): Reach[] => {
     // One selection per range for this red run, its stand-down searches included.
@@ -930,6 +946,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       if (reached.length !== commits.length) throw Error("incomplete range selection");
       fx.log(`reach of ${commits.length} commit(s) since ${short(base)}: ${reached.filter(one => one === null).length} unknown (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
     } catch (error) {
+      if (error instanceof RevertExecutionError) throw error;
       fx.log(`reach unknown, every commit is searched: ${String(error)}`);
       reached = commits.map(() => null);
     }
@@ -988,8 +1005,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   const candidates = firstParents(fx.git, good, red.commit);
   const reverted = revertsOn(candidates);
-  const pending = state.culprits.filter(c => foreignRevert(fx, c) ||
-    (c.revertCommit && c.revert && fx.queue.answer(c.revert) === "waiting")).map(c => c.commit);
+  const pending = [...new Set([...pendingOwners.map(c => c.commit), ...pendingReverts.keys()])];
   const linkedFixes = new Set(forward.values());
   const fix = candidates.findLast(commit => commit !== red.commit && linkedFixes.has(commit));
   const blockerTargets = aimed.targets.blockers;
@@ -1091,10 +1107,12 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       // culprit is fixed forward instead, and the search runs again with it
       // standing, so the steps it broke are awaited and the rest searched.
       const main = fx.git.commit("refs/heads/main");
-      const blocker = state.culprits.find(c => c.commit === result.culprit && c.revertCommit && c.revert && !foreignRevert(fx, c) && fx.queue.answer(c.revert) === "waiting");
+      const owner = pendingReverts.get(result.culprit)?.owner ?? result.culprit;
+      const blocker = state.culprits.find(c => c.commit === owner && c.revertCommit && c.revert && !foreignRevert(fx, c) && fx.queue.answer(c.revert) === "waiting");
       if (blocker && main) {
+        const prior = readRevertMessage(fx.git, blocker.revertCommit!);
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`,
-          () => priorRevertScope(fx.git, blocker.revertCommit));
+          () => scopedRevertPaths(prior), revertSpans(blocker.commit, prior));
         if ("conflict" in onMain) {
           if (!await standDown(fx, state, blocker, main, onMain.conflict)) return outcome(`blocked: ${result.reason}`);
           const next = await searchAndRevert(fx, state, part, red, start, asked);
@@ -1199,7 +1217,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
           if (stillRed.length) finding.checked = { commit: check, run: next.run };
           if (unknown.length) fx.log(`fix-forward check for ${short(result.commit)} at ${short(check)} was inconclusive on ${unknown.join(", ")} (${judged.reason ?? judged.verdict}); using the historical proof`);
         }
-        const parent = fx.git.commit(`${result.commit}^`) ?? good;
+        const parent = fx.git.firstParent(result.commit) ?? good;
         const receipt = (commit: string, verdict: "red" | "green") =>
           ({ commit, run: result.probes.findLast(p => p.base === commit && p.verdict === verdict && p.run)?.run ?? "" });
         finding.moved = {
@@ -1254,17 +1272,21 @@ function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "he
     if (!base) return { kind: "held", reason: "current main is unavailable" };
     const onMain = culpritOnMain(fx.git, finding.culprit, base);
     if (onMain !== "present") return { kind: "settled", reason: `${short(finding.culprit)} is ${onMain === "reverted" ? "already reverted" : "absent"} on main ${short(base)}` };
-    let made = makeRevert(fx.git, base, finding);
+    const made = makeRevert(fx.git, base, finding, fx.landedSpan);
     let withheld: WithheldRecord[] = [];
     if ("commit" in made && finding.records && "rows" in finding.records) {
       try { withheld = withholdRecords(fx.git, finding.culprit, base, fx.now().toISOString(), finding.records.rows); }
-      catch (error) { made = {conflict: `records revert held: ${message(error)} (proof ${finding.run})`}; }
+      catch (error) { return { kind: "held", reason: `records revert: ${message(error)} (proof ${finding.run})` }; }
     }
     const revert = "commit" in made ? made.commit : null, why = "conflict" in made ? made.conflict : undefined;
     const culprit: Culprit = { commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
       found_at: fx.now().toISOString(), revert: null, ...(why === undefined ? {} : { reason: why, found_on: base }),
       ...(finding.failures ? { failures: finding.failures } : {}) };
-    const notice = culpritNotice(fx, finding.culprit, issueComment(finding, revert, why, base), taskLine(finding, revert, why));
+    const saved = revert ? readRevertMessage(fx.git, revert) : undefined;
+    const notice = culpritNotice(fx.git, finding.culprit, saved, commits => ({
+      comment: issueComment(finding, revert, why, base, commits),
+      task: taskLine(finding, revert, why, commits),
+    }));
     if (revert) {
       if (withheld.length) {
         rememberWithheldRecords(fx, state, withheld);
@@ -1317,9 +1339,10 @@ function tellWithheldRecords(fx: Effects, state: State): void {
   }
 }
 
-function culpritNotice(fx: Effects, culprit: string, comment: string, task: string): NonNullable<State["culpritAction"]>["notice"] {
-  const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit]));
-  return { issues, comment, task, needsTask: issues.length === 0 };
+function culpritNotice(git: Git, culprit: string, saved: string | undefined,
+  describe: (commits: readonly string[]) => Pick<CulpritAction["notice"], "comment" | "task">): CulpritAction["notice"] {
+  const { commits, issues } = revertIssueScope(git, culprit, saved);
+  return { ...describe(commits), issues, needsTask: issues.length === 0 };
 }
 
 function reserveCulpritRevert(culprit: Culprit, commit: string, notice: CulpritAction["notice"]): void {
@@ -1328,24 +1351,47 @@ function reserveCulpritRevert(culprit: Culprit, commit: string, notice: CulpritA
   delete culprit.reason;
 }
 
-function previousRevertMessage(fx: Effects, culprit: Culprit, revert: string): string {
-  const prior = fx.git.try(["log", "-1", "--format=%B", revert]);
-  return prior.status === 0 ? prior.stdout.trim() : [
-    `Revert "${fx.git.subject(culprit.commit)}"`, "", `This reverts commit ${culprit.commit}.`, "",
-    `Full-check-step: ${culprit.steps.join(" ")}`, `Full-check-run: ${culprit.run}`,
-  ].join("\n");
+function readRevertMessage(git: Git, revert: string): string {
+  try { return git.run(["log", "-1", "--format=%B", revert]); }
+  catch (error) {
+    throw new RevertExecutionError(`cannot read saved revert ${short(revert)}: ${message(error)}`, { cause: error });
+  }
 }
 
 function composeReplacement(fx: Effects, main: string, culprit: Culprit, revert: string, prior: string) {
   const paths = scopedRevertPaths(prior);
   const result = composeReverts(fx.git, main, [culprit.commit],
     () => `${prior.replace(REPLACES_REVERT, "").trimEnd()}\nFull-check-replaces-revert: ${revert}\n`,
-    () => paths);
+    () => paths, revertSpans(culprit.commit, prior));
   return paths && "conflict" in result ? {conflict: `${result.conflict} (proof ${culprit.run})`} : result;
 }
 
-function priorRevertScope(git: Git, revert: string | null | undefined): string[] | undefined {
-  return revert ? scopedRevertPaths(git.try(["log", "-1", "--format=%B", revert]).stdout) : undefined;
+function revertSpans(culprit: string, message: string): Map<string, RevertSpan> | undefined {
+  const span = recordedRevertSpan(message);
+  return span ? new Map([[culprit, span]]) : undefined;
+}
+
+type SavedRevert = { owner: string; span?: RevertSpan; paths?: string[] };
+
+function readSavedRevert(git: Git, sha: string, owner: string): SavedRevert {
+  const message = readRevertMessage(git, sha);
+  return { owner, span: recordedRevertSpan(message), paths: scopedRevertPaths(message) };
+}
+
+/** Every member can select the pending inverse, and a span owns its aliases. */
+function savedPendingReverts(git: Git, culprits: readonly Culprit[]): Map<string, SavedRevert> {
+  const byMember = new Map<string, SavedRevert>();
+  for (const culprit of culprits) {
+    const sha = culprit.revertCommit ?? culprit.reservation?.commit;
+    if (!sha) continue;
+    const saved = readSavedRevert(git, sha, culprit.commit);
+    for (const member of saved.span?.commits ?? [culprit.commit]) {
+      const previous = byMember.get(member);
+      if ((saved.span?.commits.length ?? 1) > (previous?.span?.commits.length ?? (previous ? 1 : 0)))
+        byMember.set(member, saved);
+    }
+  }
+  return byMember;
 }
 
 const REPLACES_REVERT = /^Full-check-replaces-revert: [0-9a-f]{40,64}$/m;
@@ -1365,7 +1411,7 @@ function landedCulpritRevert(git: Git, culprit: string, at: string, submitted: s
       "--grep", `This reverts commit ${culprit}.`, `${culprit}..${at}`]).split("\n").filter(Boolean);
     return revertsIn(git, [culprit, ...commits]).get(culprit);
   }
-  return landed.find(sha => sha === submitted || revertedBy(git.try(["log", "-1", "--format=%B", sha]).stdout).includes(culprit));
+  return landed.find(sha => sha === submitted || revertedBy(readRevertMessage(git, sha)).includes(culprit));
 }
 
 function foreignRevert(fx: Effects, culprit: Culprit): boolean {
@@ -1420,8 +1466,8 @@ async function reconcileCulpritReverts(fx: Effects, state: State): Promise<void>
       await standDown(fx, state, culprit, main, receipt, "terminal");
       continue;
     }
-    const prior = previousRevertMessage(fx, culprit, revertCommit);
-    if (!answer.hold || (REPLACES_REVERT.test(prior) && fx.git.commit(`${revertCommit}^1`) === main &&
+    const prior = readRevertMessage(fx.git, revertCommit);
+    if (!answer.hold || (REPLACES_REVERT.test(prior) && fx.git.firstParent(revertCommit) === main &&
         fx.now().getTime() - Date.parse(answer.at) < HELD_RETRY_MS)) {
       if (culprit.reason !== receipt) {
         culprit.reason = receipt;
@@ -1454,14 +1500,16 @@ async function followHeldCulpritAction(fx: Effects, state: State): Promise<void>
   if (culprit?.revertCommit && current && owned(fx.queue.answer(hold.id))) {
     if (foreignRevert(fx, culprit)) return;
     const revert = culprit.revertCommit;
-    const next = tip === main ? action.next : composeReplacement(fx, tip, culprit, revert, previousRevertMessage(fx, culprit, revert));
+    const next = tip === main ? action.next : composeReplacement(fx, tip, culprit, revert, readRevertMessage(fx.git, revert));
     if (fx.git.commit("refs/heads/main") !== tip) return;
     if ("conflict" in next) {
       await standDown(fx, state, culprit, tip, next.conflict, "withdrawn");
       return;
     }
-    const retry = `The full check queued revert ${next.commit} of ${culprit.commit} on main ${short(tip)} after ${action.receipt}.`;
-    const notice = culpritNotice(fx, culprit.commit, retry, `- ${retry}`);
+    const notice = culpritNotice(fx.git, culprit.commit, readRevertMessage(fx.git, next.commit), commits => {
+      const retry = `The full check queued revert ${next.commit} of ${landingSpanLabel(commits) ?? culprit.commit} on main ${short(tip)} after ${action.receipt}.`;
+      return { comment: retry, task: `- ${retry}` };
+    });
     if (publishCulpritDecision(fx, culprit, tip, () => {
       reserveCulpritRevert(culprit, next.commit, notice);
       delete state.heldCulpritAction;
@@ -1480,11 +1528,15 @@ async function standDown(fx: Effects, state: State, culprit: Culprit, main: stri
     if (completed && await recoverWideCulprit(fx, state, culprit, completed)) return true;
   }
   const entry = culprit.revert!, revert = culprit.revertCommit ?? entry;
-  if (priorRevertScope(fx.git, culprit.revertCommit) && !why.includes(culprit.run)) why += ` (proof ${culprit.run})`;
+  const saved = culprit.revertCommit ? readRevertMessage(fx.git, culprit.revertCommit) : undefined;
+  if (saved && scopedRevertPaths(saved) && !why.includes(culprit.run)) why += ` (proof ${culprit.run})`;
   const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
-  const forward = `Fix ${culprit.commit} forward because its ${why}. The full check awaits a fix for ${culprit.steps.join(", ")}.`;
-  const notice = culpritNotice(fx, culprit.commit, disposition === "terminal" ? forward : standDownComment(told),
-    disposition === "terminal" ? `- ${forward}` : standDownLine(told));
+  const notice = culpritNotice(fx.git, culprit.commit, saved, commits => {
+    const span = landingSpanLabel(commits);
+    if (disposition !== "terminal") return { comment: standDownComment(told, span), task: standDownLine(told, span) };
+    const forward = `Fix ${culprit.commit} forward because its ${why}.${span ? ` The queued revert would have covered ${span}.` : ""} The full check awaits a fix for ${culprit.steps.join(", ")}.`;
+    return { comment: forward, task: `- ${forward}` };
+  });
   const publish = () => {
     if (disposition === "withdrawn") delete state.heldCulpritAction;
     state.culpritAction = { culprit: culprit.commit, notice,
@@ -1837,7 +1889,8 @@ function probeCountInputs(fx: Effects, candidate: string): { options: PinnedCoun
  * (toolingNamesOn); its failures are read back under the red run's names, and
  * its cached verdicts are keyed by the list that ran.
  */
-export function probe(fx: Effects, state: State, part: Part, blockerSubjects = false, landedReverts: ReadonlyMap<string, string> = new Map()) {
+export function probe(fx: Effects, state: State, part: Part, blockerSubjects = false, landedReverts: ReadonlyMap<string, string> = new Map(),
+  pendingReverts = savedPendingReverts(fx.git, state.culprits)) {
   const occurrences = new Map<string, number>();
   const subjects = (p: Probe, blockerRun = p.run) => blockerSubjects && p.steps.includes("blockers") ? withBlockerSubjects(p, blockerRun) : p;
   let instrument: { controller: string; inputs: CountInstrument; key: string } | undefined;
@@ -1852,6 +1905,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
         const inputs = countInstrumentAt(fx.git, controller, source);
         instrument = { controller, inputs, key: countInstrumentKey(inputs) };
       } catch (error) {
+        if (error instanceof RevertExecutionError) throw error;
         return { verdict: "skip", reason: `native-counts: cannot identify the pinned count instrument: ${message(error)}` };
       }
     }
@@ -1919,18 +1973,24 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     if(part==="wide")beforeWideMeasurement(fx,state);
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
-    const scopes = new Map<string, string[]>();
+    const scopes = new Map<string, string[]>(), spans = new Map<string, RevertSpan>();
     for (const commit of reverts) {
-      const pending = state.culprits.find(culprit => culprit.commit === commit);
-      const paths = priorRevertScope(fx.git, landedReverts.get(commit) ?? pending?.revertCommit ?? pending?.reservation?.commit);
+      const landed = landedReverts.get(commit);
+      const { paths, span } = (landed ? readSavedRevert(fx.git, landed, commit) : pendingReverts.get(commit)) ?? {};
       if (paths) scopes.set(commit, paths);
+      if (span) {
+        const through = span.commits.findLastIndex(member => onFirstParent(fx.git, member, base));
+        const prefix = span.commits.slice(0, through + 1);
+        if (prefix.length > 1) spans.set(commit, { parent: span.parent, tip: prefix.at(-1)!, commits: prefix });
+      }
     }
-    const scopeKey = scopes.size ? JSON.stringify([...scopes]) : undefined;
+    const scopeKey = reverts.length ? JSON.stringify({ inventories: "current", scopes: [...scopes], spans: [...spans] }) : undefined;
     // Count evidence is scoped to the clean composition, including cases restored or removed by a revert.
     const compose = () => reverts.length
-      ? composeReverts(fx.git, base, reverts, culprit => `full check: ${short(base)} without ${short(culprit)}\n\nThis reverts commit ${culprit}.\n`,
-        culprit => scopes.get(culprit))
-      : { commit: base };
+      ? composeReverts(fx.git, base, reverts, (culprit, commits) =>
+        `full check: ${short(base)} without ${short(culprit)}\n\n${commits.map(commit => `This reverts commit ${commit}.\n`).join("")}`,
+        culprit => scopes.get(culprit), spans)
+      : { commit: base, inverses: [] };
     const countLine = steps.includes(NATIVE_COUNTS) ? compose() : undefined;
     if (countLine && "conflict" in countLine) return { ...result("blocked", "", [], countLine.conflict), blockedBy: countLine.culprit };
     const request: CountProbeRequest = countLine ? countRequest(countLine.commit) : { options: {} };
@@ -1953,7 +2013,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
     const commit = composed.commit;
     const tooling = steps.includes("tooling") ? toolingAt?.(base)?.filter(chain => !toolingScope || toolingScope.includes(chain.file)) : undefined;
-    const on = tooling ? toolingNamesOn(fx.git, tooling, commit, reverts) : undefined;
+    const on = tooling ? toolingNamesOn(fx.git, tooling, commit, reverts.flatMap(culprit => spans.get(culprit)?.commits ?? [culprit])) : undefined;
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
@@ -1981,7 +2041,10 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     }
     let all: string[];
     try { all = fx.gate.steps(commit).all; }
-    catch (error) { return result("skip", "", [], error instanceof Error ? error.message : String(error)); }
+    catch (error) {
+      if (error instanceof RevertExecutionError) throw error;
+      return result("skip", "", [], message(error));
+    }
     // A step the commit does not have is not red there: a step added red is
     // found at the commit that added it. So is a red tooling file the line
     // has under no name, which a later commit added.
@@ -1999,7 +2062,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     }
     const options = { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
       ...(files?.length ? { tooling: files } : {}), ...(blockers?.length ? { blockers } : {}), ...countProbe,
-      ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) };
+      ...(composed.inverses.length && present.includes("gate-inputs") ? { censusReverts: composed.inverses } : {}) };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
       lastGreen: state[part].last_green, options }, { probePart: part });
     return subjects(finishProbe(fx, state, owner, present, options, m));
@@ -3602,6 +3665,7 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
     ...controllerGates(layout, ROOT, stamp),
     queue: landingQueue(),
     landedTimes,
+    landedSpan: readLandedSpan,
     memoryWaiter: () => wideMemoryWaiter(readLine(lineDir(), alive)),
     restartTarget: () => handoff.aborted ? String(handoff.reason) : null,
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),

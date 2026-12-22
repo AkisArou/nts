@@ -18,7 +18,7 @@ import { TOOLING_DIAGNOSTICS } from "../gate/tooling-type-records.ts";
 import { inventoryDigest } from "../gate/landing-inventory-output.ts";
 
 export const INVENTORY_PATHS = { "gate-inputs": FULL_GATE_RECORD, "tooling-types": TOOLING_DIAGNOSTICS } as const;
-const inventories = Object.values(INVENTORY_PATHS);
+export const inventories = Object.values(INVENTORY_PATHS);
 
 export type GitResult = { status: number; stdout: string; stderr: string };
 export type Git = { root: string; env?: NodeJS.ProcessEnv;
@@ -57,7 +57,7 @@ export function treeOf(git: Git, rev: string): string {
 }
 export function isAncestor(git: Git, ancestor: string, of: string): boolean {
   const r = run(git, ["merge-base", "--is-ancestor", ancestor, of]);
-  if (r.status > 1) throw new GitError(`git merge-base --is-ancestor: ${r.stderr}`);
+  if (r.status !== 0 && r.status !== 1) throw new GitError(`git merge-base --is-ancestor: ${r.stderr || `exit ${r.status}`}`);
   return r.status === 0;
 }
 export function hasCommit(git: Git, sha: string): boolean {

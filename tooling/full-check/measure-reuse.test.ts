@@ -23,6 +23,7 @@ import { replaceOnce } from "../landing/lock-fixture.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { verdictPath } from "../landing/verdict.ts";
 import { cachedCensusRevert, pinnedGate } from "./measure.ts";
+import { composeReverts, Git, type RevertRange } from "./git.ts";
 import { candidateEnvironmentFixture } from "./run-environment-fixture.ts";
 import { layout } from "./state.ts";
 
@@ -82,7 +83,7 @@ writeFileSync(process.env.NTS_GATE_RUN_DIR+'/summary.json',JSON.stringify({
   ]);
 });
 
-test("a pinned core gives its census policy to gate-inputs and checks the published diagnostic record", t => {
+test("a pinned core gives its census policy to gate-inputs and checks the published diagnostic record", async t => {
   const repo = scratchRepo(t, "pinned-core-inventory"), paths = layout(repo.dir);
   const installations = join(repo.dir, "installed");
   const bin = join(installations, process.versions.node, "bin");
@@ -123,15 +124,25 @@ test("a pinned core gives its census policy to gate-inputs and checks the publis
     [TOOLING_DIAGNOSTICS]: record,
     [FULL_GATE_RECORD]: JSON.stringify({ version: 2, files: [], policy: [] }),
     [module]: "export const value = 1;\n",
+    [restored]: "existing unplaced input\n",
+    "fixture-reader.txt": "unplaced\n",
     "subject.ts": generatedJavaScript(`import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {writeFileSync} from "node:fs";
+import {readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {durableRecord} from "./tooling/gate/durable-record.ts";
-import {inventoryPolicy} from "./tooling/gate/landing-inventory-output.ts";
+import {emitInventory,inventoryPolicy} from "./tooling/gate/landing-inventory-output.ts";
 const run = process.env.NTS_GATE_RUN_DIR;
 process.env.NTS_GATE_STEP = "gate-inputs";
 const census = inventoryPolicy("gate-inputs");
+const environment = JSON.parse(process.env.NTS_GATE_ENV_CONTEXT).report;
+if (census.observe) {
+  const declared = readFileSync(new URL("./fixture-reader.txt", import.meta.url), "utf8").trim() === "declared";
+  emitInventory("gate-inputs", JSON.stringify({version: 2, files: declared ? [] : [${JSON.stringify(restored)}], policy: []}), process.env);
+  durableRecord(join(run, "summary.json"), {
+    identities: {commit: process.argv[2]}, environment, verdict: "green", steps: [{name:"gate-inputs", verdict:"PASS"}],
+  });
+} else {
 assert.equal(census.emit, true);
 assert.deepEqual(JSON.parse(census.baseline["gate-inputs"]).files, [${JSON.stringify(restored)}]);
 const types = spawnSync(process.execPath, [new URL("./tooling/gate/tooling-types.ts", import.meta.url).pathname], {
@@ -140,18 +151,19 @@ const types = spawnSync(process.execPath, [new URL("./tooling/gate/tooling-types
 if (types.error) throw types.error;
 writeFileSync(join(run, "tooling-types.log"), types.stdout + types.stderr);
 durableRecord(join(run, "summary.json"), {
-  identities: {commit: process.argv[2]}, environment: JSON.parse(process.env.NTS_GATE_ENV_CONTEXT).report,
+  identities: {commit: process.argv[2]}, environment,
   verdict: types.status === 0 ? "green" : "red",
   steps: [{name: "gate-inputs", verdict: "PASS"}, {name: "tooling-types", verdict: types.status === 0 ? "PASS" : "FAIL"}],
-});\n`),
+});
+}\n`),
   }, "strict project with a published diagnostic inventory");
   cachedCensusRevert(paths.home, clean, () => ({ files: [restored] }));
   const { slice } = fixtureToolingSlice(t);
   const gate = pinnedGate(paths, repo.root, () => {}, { nodeInstallations: installations,
     env: { ...hostEnvironment(repo.env), NTS_TOOLING_SLICE: slice },
     owned: { ...ownMemory(join(repo.dir, "observations")), NTS_TOOLING_SLICE: slice } });
-  const run = (commit: string, label: string) => {
-    const result = gate.run(commit, ["gate-inputs", "tooling-types"], label, undefined, { censusReverts: [clean] });
+  const run = (commit: string, label: string, inverses: readonly (string | RevertRange)[] = [clean]) => {
+    const result = gate.run(commit, ["gate-inputs", "tooling-types"], label, undefined, { censusReverts: inverses });
     const stepLog = join(result.run, "tooling-types.log"), runLog = join(result.run, "full-check.log");
     assert.ok(existsSync(stepLog), JSON.stringify(result) + (existsSync(runLog) ? "\n" + readFileSync(runLog, "utf8") : ""));
     const log = readFileSync(stepLog, "utf8");
@@ -179,4 +191,25 @@ durableRecord(join(run, "summary.json"), {
   const replay = run(legacy, "core-probe");
   assert.deepEqual(replay.result.steps, { "gate-inputs": "PASS", "tooling-types": "PASS" }, replay.log);
   assert.equal(replay.policy.baseline["tooling-types"], record);
+
+  repo.git(["switch", "-q", "--detach", clean]);
+  const a = repo.commit({ "span.txt": "red\n" }, "A broke a wide-only check");
+  const b = repo.commit({ "span.txt": "builds on A\n", "fixture-reader.txt": "declared\n" }, "B placed the existing fallback input");
+  const git = new Git(repo.root, repo.env);
+  const range = { parent: clean, tip: b };
+  await t.test("a span restores the fallback allowance retired by its later member", () => {
+    const span = composeReverts(git, b, [a], () => "take out the span", undefined, new Map([[a, { ...range, commits: [a, b] }]]));
+    assert.ok("commit" in span);
+    assert.deepEqual(span.inverses, [range]);
+    const spanRun = run(span.commit, "core-after-span", span.inverses);
+    assert.deepEqual(spanRun.result.steps, { "gate-inputs": "PASS", "tooling-types": "PASS" }, spanRun.log);
+    assert.deepEqual(JSON.parse(spanRun.policy.baseline["gate-inputs"]!).files, [restored]);
+  });
+  await t.test("a single inverse restores the same allowance from its own endpoints", () => {
+    const singleton = composeReverts(git, b, [b], () => "take out only B");
+    assert.ok("commit" in singleton);
+    assert.deepEqual(singleton.inverses, [{ parent: a, tip: b }]);
+    const singleRun = run(singleton.commit, "core-after-single-revert", singleton.inverses);
+    assert.deepEqual(singleRun.result.steps, { "gate-inputs": "PASS", "tooling-types": "PASS" }, singleRun.log);
+  });
 });

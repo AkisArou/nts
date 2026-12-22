@@ -41,7 +41,7 @@ import { assertStateVersion } from "../gate/state-version.ts";
 import { framedFailureEvidence } from "../gate/failure-identity.ts";
 import { isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
 import { newJob, readOutcome, writeOutcome, type Job, type Outcome, type Units, type UnitSpec } from "./background.ts";
-import { Git } from "./git.ts";
+import { Git, type RevertRange } from "./git.ts";
 import { layout as defaultLayout } from "./layout.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
 import { BLOCKERS_RAW_LOG, blockerFailures } from "../conformance/blocker-evidence.ts";
@@ -493,7 +493,7 @@ export type Gate = {
  * The controller declares the protocol for this step even if the base is missing.
  */
 export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; blockers?: readonly string[]; countBase?: string;
-  countController?: string; countSnapshot?: string; countApprovals?: string; censusReverts?: readonly string[] };
+  countController?: string; countSnapshot?: string; countApprovals?: string; censusReverts?: readonly (string | RevertRange)[] };
 type CountMode = { kind: "seed" } | { kind: "probe"; snapshot: string };
 
 /** The rank every full-check run has unless its controller names another, and every candidate knows. */
@@ -691,8 +691,10 @@ export function fullCheckBound(lastGreen: RunRecord | undefined, steps: readonly
 type CensusRevertDelta = { files: string[]; unavailable?: string };
 
 /** Completed observations of an immutable history outlive measurement runs. */
-export function cachedCensusRevert(home: string, culprit: string, observe: () => CensusRevertDelta): CensusRevertDelta {
-  if (!/^[0-9a-f]{40,64}$/.test(culprit)) throw Error(`invalid census culprit: ${culprit}`);
+export function cachedCensusRevert(home: string, inverse: string | RevertRange, observe: () => CensusRevertDelta): CensusRevertDelta {
+  const endpoints = typeof inverse === "string" ? [inverse] : [inverse.parent, inverse.tip];
+  if (!endpoints.every(sha => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha))) throw Error(`invalid census revert endpoints: ${endpoints.join(" ")}`);
+  const culprit = endpoints.join("-");
   const file = join(home, "census-reverts", culprit + ".json");
   try {
     const seen = JSON.parse(readFileSync(file, "utf8")) as CensusRevertDelta & { version: number; culprit: string };
@@ -902,7 +904,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     if (result.error) log(`the measured gate did not start: ${result.error.message}`);
     return readMeasuredRun(run, commit, steps, result);
   };
-  const censusPolicy = (commit: string, culprits: readonly string[], rank: Priority): InventoryPolicy => {
+  const censusPolicy = (commit: string, inverses: readonly (string | RevertRange)[], rank: Priority): InventoryPolicy => {
     const observe = (revision: string) => {
       const baseline = committedInventory(source, revision, FULL_GATE_RECORD);
       const seen = measure(revision, ["gate-inputs"], "inventory-revert", undefined, rank, undefined, undefined,
@@ -913,13 +915,14 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     };
     let baseline = committedInventory(source, commit, FULL_GATE_RECORD);
     const unavailable: string[] = [];
-    for (const culprit of culprits) {
-      const delta = cachedCensusRevert(layout.home, culprit, () => {
-        const parent = git.commit(`${culprit}^1`);
-        if (!parent) throw Error(`cannot observe the census before ${culprit}: it has no parent`);
-        const obsolete = [parent, culprit].find(revision => !hasInventoryWriters(source, revision));
+    for (const inverse of inverses) {
+      const delta = cachedCensusRevert(layout.home, inverse, () => {
+        const tip = typeof inverse === "string" ? inverse : inverse.tip;
+        const parent = typeof inverse === "string" ? git.commit(`${tip}^1`) : inverse.parent;
+        if (!parent) throw Error(`cannot observe the census before ${tip}: it has no parent`);
+        const obsolete = [parent, tip].find(revision => !hasInventoryWriters(source, revision));
         return obsolete ? { files: [], unavailable: `${obsolete.slice(0,12)} predates the census writer and grants no fallback allowance` }
-          : { files: fullGateRetirements(observe(parent), observe(culprit)) };
+          : { files: fullGateRetirements(observe(parent), observe(tip)) };
       });
       if (delta.unavailable) unavailable.push(delta.unavailable);
       if (delta.files.length) baseline = restoreFullGateAllowances(baseline, delta.files);

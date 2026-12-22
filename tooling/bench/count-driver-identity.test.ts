@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { COUNT_DRIVER_ENTRY as PROBE_DRIVER_ENTRY } from "./count-probe-launcher.ts";
-import { COUNT_DRIVER_ENTRY, COUNT_DRIVER_PATHS, countAcceptanceDriverProblems, countDriverIdentity, countDriverListing, driverIdentityOf } from "./count-driver-identity.ts";
+import { COUNT_DRIVER_ENTRY, COUNT_DRIVER_PATHS, countAcceptanceDriverProblems, countDriverIdentity, countDriverListing, driverIdentityOf, fullCheckCulpritRevert } from "./count-driver-identity.ts";
+import { composeReverts, Git, LANDING_SPAN } from "../full-check/git.ts";
+import { inventories } from "../landing/git.ts";
+import { Queue, readLandedSpan } from "../landing/queue.ts";
+import { scratchRepo } from "../landing/scratch-repo.ts";
 import { compareCounts, verdictOf, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 
@@ -125,6 +130,44 @@ test("a full-check culprit revert passes and names, for each acceptance it stran
   assert.match(stranded({ revision, driver: a }), new RegExp(`re-base it to ${a} with a fresh count at that driver: verified ${revision}'s snapshot records driver ${a.slice(0, 12)}, so its rows are compared again$`));
   assert.match(stranded({ revision, driver: recorded }), new RegExp(`retire it: verified ${revision}'s snapshot records driver ${recorded.slice(0, 12)}, so every row is recorded fresh`));
   assert.match(stranded({ error: "no verified" }), new RegExp(`re-base it to ${a} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise \\(verified's count driver is unknown: no verified\\)$`));
+});
+
+test("benchmark approvals accept the receipt-backed driver span with current generated inventories", t => {
+  const repo = scratchRepo(t, "driver-revert-span"), git = new Git(repo.root, repo.env);
+  const driver = "tooling/bench/src/main.rs";
+  const inventory = (value: string) => Object.fromEntries(inventories.map(path => [path, value + "\n"]));
+  const parent = repo.commit({ [COUNT_DRIVER_ENTRY]: "// driver\n", [driver]: "base\n", ...inventory("accepted") }, "accepted driver");
+  const a = repo.commit({ [driver]: "first change\n" }, "first driver change");
+  const b = repo.commit({ [driver]: "second change\n", ...inventory("driver landing") }, "finish driver landing");
+  const main = repo.commit(inventory("later inventory publication"), "regenerate only");
+  const run = "/runs/red";
+  const span = { parent, tip: b, commits: [a, b] };
+  const message = (_culprit: string, commits: readonly string[]) =>
+    `Revert "driver"\n\n${commits.map(sha => `This reverts commit ${sha}.\n`).join("")}\nFull-check-run: ${run}\nFull-check-step: native-counts\n${LANDING_SPAN}${parent} ${b}\n`;
+  const made = composeReverts(git, main, [a], message, undefined, new Map([[a, span]]));
+  assert.ok("commit" in made);
+  const home = join(repo.dir, "queue"), queue = new Queue(home), lookup = (sha: string) => readLandedSpan(sha, home);
+  const read = () => fullCheckCulpritRevert(repo.root, made.commit, main, lookup);
+  const unrecorded = read();
+  assert.ok(unrecorded && "refused" in unrecorded);
+  assert.match(unrecorded.refused, /span does not match one landed receipt/);
+  queue.submit(b);
+  queue.answer(queue.take()!, { state: "landed", message: "landed", base: parent, tip: b, commits: [a, b] });
+  const verified = read();
+  assert.deepEqual(verified, { revert: { culprit: a, run } });
+  assert.ok(verified && "revert" in verified);
+  const accepted = countDriverListing(repo.root, main), candidate = countDriverListing(repo.root, made.commit);
+  const tools = () => MEASURED_TOOLS, approval = acceptance(driverIdentityOf(accepted, tools()));
+  const counts = countAcceptanceDriverProblems({ accepted, candidate, acceptances: [approval], tools,
+    verified: () => ({ revision: parent, driver: driverIdentityOf(candidate, tools()) }), revert: verified.revert });
+  assert.deepEqual(counts.problems, []);
+  assert.equal(counts.stranded.length, 1);
+  for (const path of inventories) assert.equal(git.run(["show", `${made.commit}:${path}`]), "later inventory publication");
+
+  const forged = repo.commit({ [driver]: "unrelated driver change\n" }, message(a, [a, b]));
+  const forgedClaim = fullCheckCulpritRevert(repo.root, forged, main, lookup);
+  assert.ok(forgedClaim && "refused" in forgedClaim);
+  assert.match(forgedClaim.refused, /but its tree is not accepted main .* with the landing span's diff reversed/);
 });
 
 test("after a revert restores verified's driver, a stranded approval stays red until it is re-based there with a fresh count", () => {

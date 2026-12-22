@@ -11,10 +11,12 @@ import { createHash } from "node:crypto";
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { snapshotOf } from "../full-check/counts.ts";
+import { Git, matchesLandedRevertSpan, recordedRevertSpan, revertTree } from "../full-check/git.ts";
 import { layout } from "../full-check/layout.ts";
 import { acceptedRevision, acceptedRevisionData, type AcceptedRevision } from "../gate/accepted-revision-data.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { dataDirectory, fileInput } from "../gate/reader-inputs/main.ts";
+import { readLandedSpan } from "../landing/queue-receipts.ts";
 import { readCountAcceptances, readSnapshots, staleDriverAcceptances, staleDriverProblem, strandedDriverNote, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -113,27 +115,31 @@ const git = (root: string, args: string[], input?: string) =>
  * Whether `head` is a full-check culprit revert of a commit on accepted
  * `main`. Its message is only a claim: the controller's Full-check-run and
  * Full-check-step trailers make one, and the commit counts only when its tree
- * is `main`'s with the named culprit's diff reversed, computed here as the
- * controller computes it (full-check/git.ts's composeReverts). Without the
- * trailers it is an ordinary change; a claim that does not verify is refused.
+ * is accepted main with the named inverse applied. A span also needs the
+ * successful landing receipt that owns all its members.
  */
-export function fullCheckCulpritRevert(root: string, head: string, main: string): { revert: CulpritRevert } | { refused: string } | undefined {
+export function fullCheckCulpritRevert(root: string, head: string, main: string,
+  landedSpan: (culprit: string) => readonly string[] | undefined = readLandedSpan): { revert: CulpritRevert } | { refused: string } | undefined {
   const message = git(root, ["log", "-1", "--format=%B", head]);
   const trailers = git(root, ["interpret-trailers", "--parse"], message);
   const runs = [...trailers.matchAll(/^Full-check-run: (.+)$/gm)], steps = [...trailers.matchAll(/^Full-check-step: (.+)$/gm)];
   if (!runs.length && !steps.length) return undefined;
   const claim = `${head.slice(0, 12)} claims to be a full-check culprit revert`;
   if (runs.length !== 1 || steps.length !== 1) return { refused: `${claim} without exactly one Full-check-run and one Full-check-step trailer` };
-  const culprits = [...message.matchAll(/^This reverts commit ([0-9a-f]{40})\.$/gm)].map(match => match[1]!);
-  if (culprits.length !== 1) return { refused: `${claim} but names ${culprits.length} reverted commits` };
+  const culprits = [...message.matchAll(/^This reverts commit ([0-9a-f]{40}|[0-9a-f]{64})\.$/gm)].map(match => match[1]!);
+  const span = recordedRevertSpan(message);
+  if (span ? culprits.join(" ") !== span.commits.join(" ") : culprits.length !== 1)
+    return { refused: `${claim} but names ${culprits.length} reverted commits` };
   const culprit = culprits[0]!;
-  const attempt = (args: string[]) => { try { return git(root, args).trim(); } catch { return undefined; } };
-  if (attempt(["merge-base", "--is-ancestor", culprit, main]) === undefined) return { refused: `${claim} of ${culprit.slice(0, 12)}, which is not on accepted main ${main.slice(0, 12)}` };
-  const parent = attempt(["rev-parse", "--verify", `${culprit}^1`]);
-  const reversed = parent && attempt(["merge-tree", "--write-tree", "--no-messages", `--merge-base=${culprit}`, main, parent])?.split("\n")[0];
-  if (!reversed) return { refused: `${claim} of ${culprit.slice(0, 12)}, whose diff does not reverse cleanly on accepted main ${main.slice(0, 12)}` };
-  if (git(root, ["rev-parse", `${head}^{tree}`]).trim() !== reversed)
-    return { refused: `${claim} of ${culprit.slice(0, 12)}, but its tree is not accepted main ${main.slice(0, 12)} with that commit's diff reversed` };
+  const repo = new Git(root), claimed = `${claim} of ${culprit.slice(0, 12)}`;
+  if (!repo.isAncestor(culprit, main)) return { refused: `${claimed}, which is not on accepted main ${main.slice(0, 12)}` };
+  if (span && !matchesLandedRevertSpan(repo, main, span, landedSpan(culprit)))
+    return { refused: `${claimed}, but its span does not match one landed receipt on accepted main ${main.slice(0, 12)}` };
+  const parent = span?.parent ?? repo.firstParent(culprit);
+  const reversed = parent && revertTree(repo, main, { parent, tip: span?.tip ?? culprit });
+  if (!reversed || reversed.conflict) return { refused: `${claimed}, whose diff does not reverse cleanly on accepted main ${main.slice(0, 12)}` };
+  if (repo.run(["rev-parse", `${head}^{tree}`]) !== reversed.tree)
+    return { refused: `${claimed}, but its tree is not accepted main ${main.slice(0, 12)} with ${span ? "the landing span's" : "that commit's"} diff reversed` };
   return { revert: { culprit, run: runs[0]![1]!.trim() } };
 }
 

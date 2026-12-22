@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {test} from "node:test";
-import {issueComment, revertMessage, standDownComment, standDownLine, type Finding} from "./revert.ts";
+import { liveQueueEffects, Queue, readLandedSpan } from "../landing/queue.ts";
+import { recordedRevertSpan, revertedBy } from "./git.ts";
+import { repository } from "./repository-fixture.ts";
+import {issueComment, makeRevert, revertMessage, standDownComment, standDownLine, type Finding} from "./revert.ts";
 
 const finding: Finding = {
   part: "core", culprit: "bad-commit", subject: "breaks tests", steps: ["tests"],
@@ -31,6 +36,95 @@ const previousIssue = `The full check found that bad-commit ("breaks tests") tur
 
 The task is open again: land it again with a fix.
 `;
+
+function landingHistory(t: Parameters<typeof repository>[0]) {
+  const repo = repository(t), home = join(repo.root, "landing");
+  const base = repo.commit({ source: "good\n" }, "base");
+  const first = repo.commit({ source: "good after first commit\n" }, "first commit");
+  const culprit = repo.commit({ source: "red\n" }, "middle culprit");
+  const last = repo.commit({ source: "builds on red\n" }, "last commit");
+  const queue = new Queue(home), readSpan = (sha: string) => readLandedSpan(sha, home);
+  const record = (start: string, tip: string, commits: string[]) =>
+    queue.answer(queue.submit(tip), { state: "landed", message: "landed", base: start, tip, commits });
+  const make = (main: string) => makeRevert(repo.git, main, { ...finding, culprit, good: base }, readSpan);
+  return { repo, home, base, first, culprit, last, record, make };
+}
+
+test("a conflicting middle culprit reverts its landing suffix and keeps other landings", t => {
+  const { repo, base, first, culprit, last, record, make } = landingHistory(t);
+  record(base, last, [first, culprit, last]);
+  const main = repo.commit({ later: "unrelated\n" }, "next landing");
+  record(last, main, [main]);
+  const made = make(main);
+  assert.ok("commit" in made, JSON.stringify(made));
+  assert.deepEqual(made.span, [culprit, last]);
+  assert.equal(repo.git.commit(`${made.commit}^1`), main);
+  assert.equal(repo.git.run(["show", `${made.commit}:source`]), "good after first commit");
+  assert.equal(repo.git.run(["show", `${made.commit}:later`]), "unrelated");
+  const message = repo.git.run(["log", "-1", "--format=%B", made.commit]);
+  assert.match(message, /^Revert landing span starting at/);
+  assert.deepEqual(revertedBy(message), [culprit, last]);
+  assert.deepEqual(recordedRevertSpan(message), { parent: first, tip: last, commits: [culprit, last] });
+  const comment = issueComment({ ...finding, culprit }, made.commit, undefined, main, made.span);
+  assert.ok(comment.includes(`landing span \`${culprit.slice(0, 12)}\`, \`${last.slice(0, 12)}\``));
+  assert.match(comment, /The task is open again: land it again with a fix/);
+});
+
+test("a clean single-commit inverse never widens to the landing span", t => {
+  const { repo, first, culprit } = landingHistory(t);
+  const made = makeRevert(repo.git, culprit, { ...finding, culprit }, () => assert.fail("landed span read on a clean inverse"));
+  assert.ok("commit" in made);
+  assert.equal(made.span, undefined);
+  assert.equal(repo.git.run(["diff", "--name-only", first, made.commit]), "");
+});
+
+test("an already-on-main receipt owns no commit and leaves the original span applicable", t => {
+  const { home, base, first, culprit, last, record, make } = landingHistory(t);
+  record(last, last, []);
+  assert.equal(readLandedSpan(last, home), undefined);
+  record(base, last, [first, culprit, last]);
+  assert.deepEqual(readLandedSpan(culprit, home), [culprit, last]);
+  const made = make(last);
+  assert.ok("commit" in made, JSON.stringify(made));
+  assert.deepEqual(made.span, [culprit, last]);
+});
+
+test("an unrelated landing on the same lines stays fix-forward, including a receipt crossing its boundary", t => {
+  const { repo, base, first, culprit, last, record, make } = landingHistory(t);
+  record(base, last, [first, culprit, last]);
+  const main = repo.commit({ source: "another landing edit\n" }, "next landing");
+  record(last, main, [main]);
+  const made = make(main);
+  assert.ok("conflict" in made);
+  assert.match(made.conflict, /revert of landing span .* does not apply/);
+  assert.match(issueComment({ ...finding, culprit }, null, made.conflict), /fix it forward/);
+
+  const crossing = makeRevert(repo.git, main, { ...finding, culprit }, () => [culprit, main]);
+  assert.ok("conflict" in crossing, "a receipt with a gap cannot widen the inverse");
+  record(base, main, [first, culprit, last, main]);
+  assert.ok("conflict" in make(main), "a receipt overlapping another successful landing cannot widen the inverse");
+});
+
+test("a receipt read during a partial write counts as missing and the reader leaves the queue alone", t => {
+  const { home, base, first, culprit, last, make } = landingHistory(t);
+  const writer = new Queue(home, {
+    ...liveQueueEffects,
+    record(path, value, lock) {
+      if (path.startsWith(join(home, "results") + "/")) {
+        writeFileSync(path, "{");
+        const files = readdirSync(home, { recursive: true });
+        assert.equal(readLandedSpan(culprit, home), undefined);
+        assert.ok("conflict" in make(last));
+        assert.deepEqual(readdirSync(home, { recursive: true }), files);
+        writeFileSync(path, JSON.stringify(value));
+      } else liveQueueEffects.record(path, value, lock);
+    },
+  });
+  const entry = writer.submit(last);
+  writer.answer(entry, { state: "landed", message: "landed", base, tip: last, commits: [first, culprit, last] });
+  assert.deepEqual(readLandedSpan(culprit, home), [culprit, last]);
+  assert.ok("commit" in make(last));
+});
 
 test("an existing finding without a note retains its exact revert and issue text", () => {
   assert.equal(revertMessage(finding), previousRevert);

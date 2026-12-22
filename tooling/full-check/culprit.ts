@@ -47,7 +47,7 @@ import { moduleClosure } from "../gate/module-closure.ts";
 import { installationCatalogTrust } from "../inputs/dependency-inputs.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
-import type { Git } from "./git.ts";
+import { RevertExecutionError, type Git } from "./git.ts";
 
 /** Counts compare candidate artifacts using the controller's measurement code.
  * The other steps test the candidate's own rules, fixtures and tooling. */
@@ -163,7 +163,7 @@ export type SearchInput = {
   steps: string[];
   /** The original red run's step-owned identities; absent detail cannot extend its range. */
   failures?: Record<string, string[]>;
-  /** Culprits already found whose reverts have not landed (the service's record). */
+  /** Every member of the service's pending reverts, selectable by its own reach. */
   pending: string[];
   /** Culprits the range itself reverts: culprit -> its first revert in the range. */
   reverted: Map<string, string>;
@@ -292,10 +292,9 @@ export function nextProbe(green: number, red: number, skipped: ReadonlySet<numbe
 }
 
 /**
- * The culprits to take out of candidate `index` (-1: the last green commit):
- * found at or before it, and not yet reverted by it; with `reaching`, only
- * those whose change reaches the searched steps, since no other can change
- * their verdict and its revert could only block the line.
+ * The revert members to take out of candidate `index` (-1: the last green
+ * commit). Each member can select its inverse when it reaches the searched
+ * steps, after it was introduced and until the revert itself lands.
  */
 export function takenOut(input: SearchInput, index: number, reaching?: (culprit: string) => boolean): string[] {
   const at = new Map(input.candidates.map((sha, i) => [sha, i]));
@@ -486,7 +485,11 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
     const key = JSON.stringify([input.good, commits.at(-1), commits.length]);
     let known = asked.get(key);
     if (!known) {
-      try { known = main.reach(input.good, commits); } catch { known = commits.map(() => null); }
+      try { known = main.reach(input.good, commits); }
+      catch (error) {
+        if (error instanceof RevertExecutionError) throw error;
+        known = commits.map(() => null);
+      }
       if (known.length !== commits.length) known = commits.map(() => null);
       asked.set(key, known);
     }

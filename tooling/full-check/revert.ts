@@ -11,7 +11,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { recordPath, SCOPED_RECORD, scopedProgramRecordRevert } from "../differential/oracle-record-paths.ts";
-import { composeReverts, type Git } from "./git.ts";
+import { issuesNamed } from "../tasks/links.ts";
+import { composeReverts, LANDING_SPAN, recordedRevertSpan, type Git, type RevertRange } from "./git.ts";
 import type { Part, RecordFailure } from "./state.ts";
 import { probeStepRun, type MainProbe, type Probe } from "./culprit.ts";
 
@@ -183,12 +184,12 @@ function movedLines(m: Moved, base: string, path = (run: string) => run): string
   ];
 }
 
-export function revertMessage(finding: Finding, base = finding.main.through): string {
+export function revertMessage(finding: Finding, base = finding.main.through, commits: readonly string[] = [finding.culprit], range?: RevertRange): string {
   const runs = finding.probes.length ? `\nProbes: ${finding.probes.join(", ")}.` : "";
   return [
-    `Revert "${finding.subject}"`,
+    commits.length > 1 ? `Revert landing span starting at "${finding.subject}"` : `Revert "${finding.subject}"`,
     "",
-    `This reverts commit ${finding.culprit}.`,
+    ...commits.map(commit => `This reverts commit ${commit}.`),
     "",
     `The full check's ${finding.part} run was red at ${short(finding.tip)} in`,
     `${finding.steps.join(", ")} (run ${finding.run}). Among the ${finding.candidates}`,
@@ -204,21 +205,37 @@ export function revertMessage(finding: Finding, base = finding.main.through): st
     "",
     `Full-check-step: ${finding.steps.join(" ")}`,
     `Full-check-run: ${finding.run}`,
+    ...(range && commits.length > 1 ? [`${LANDING_SPAN}${range.parent} ${range.tip}`] : []),
     ...(finding.records && "rows" in finding.records ? [...finding.records.rows.keys()].sort().map(path => SCOPED_RECORD + path) : []),
     "",
   ].join("\n");
 }
 
-/** The line the coordinator makes an issue of, for a culprit whose commit names none. */
-export function taskLine(finding: Finding, revert: string | null, why?: string): string {
-  const done = revert ? `its revert ${short(revert)} is queued first` : `its revert does not apply on main (${why ?? "no revert"}): fix it forward`;
+/** The persisted inverse identifies both the source changes and the issue recipients. */
+export function revertIssueScope(git: Git, culprit: string, saved?: string): { commits: readonly string[]; issues: number[] } {
+  const span = saved === undefined ? undefined : recordedRevertSpan(saved);
+  const commits = span?.commits ?? [culprit];
+  const issues = [...new Set(commits.flatMap(commit => issuesNamed(git.run(["log", "-1", "--format=%B", commit]))))];
+  return { commits, issues };
+}
+
+export function landingSpanLabel(commits: readonly string[]): string | undefined {
+  return commits.length > 1 ? `the landing span ${commits.map(commit => `\`${short(commit)}\``).join(", ")}` : undefined;
+}
+
+/** The line the coordinator makes an issue of when the finding has no reachable task. */
+export function taskLine(finding: Finding, revert: string | null, why?: string, commits: readonly string[] = [finding.culprit]): string {
+  const span = landingSpanLabel(commits);
+  const done = revert ? `its revert ${short(revert)} is queued first${span ? `, covering ${span}` : ""}` : `its revert does not apply on main (${why ?? "no revert"}): fix it forward`;
   return `- Land ${short(finding.culprit)} ("${finding.subject}") again with a fix: it turned ${finding.steps.join(", ")} red in the full check's ${finding.part} run (${finding.run}); ${done}.`;
 }
 
 /** What the full check says on the culprit's issue: the red steps, their logs, the search and the revert. */
-export function issueComment(finding: Finding, revert: string | null, why?: string, base = finding.main.through): string {
+export function issueComment(finding: Finding, revert: string | null, why?: string, base = finding.main.through,
+  commits: readonly string[] = [finding.culprit]): string {
   const logs = finding.steps.map(step => `\`${join(finding.run, `${step}.log`)}\``).join(", ");
   const probes = finding.probes.length ? `, measured in ${finding.probes.map(run => `\`${run}\``).join(", ")}` : "";
+  const span = landingSpanLabel(commits);
   return [
     `The full check found that ${short(finding.culprit)} ("${finding.subject}") turned ${finding.steps.join(", ")} red in its ${finding.part} run at ${short(finding.tip)}.`,
     "",
@@ -229,6 +246,7 @@ export function issueComment(finding: Finding, revert: string | null, why?: stri
     ...(finding.checked ? [`- The culprit's failures repeated at ${short(finding.checked.commit)} (probe \`${finding.checked.run}\`).`] : []),
     ...(finding.moved ? movedLines(finding.moved, base, run => `\`${run}\``).map(line => `- ${line}`) : []),
     ...(base !== finding.main.through ? [`- Revert applicability was checked on main at ${short(base)}.`] : []),
+    ...(span ? [`- The revert covers ${span}.`] : []),
     ...(revert ? [`- Its revert, ${short(revert)}, is queued first in the landing check.`] : [
       `- Its revert does not apply on main (${why ?? "no revert"}), so it is not reverted: fix it forward.`,
       `- Until a commit naming this issue lands after ${short(base)}, the full check awaits that fix on ${finding.steps.join(", ")}: it searches none of their failures around this commit, and tells this issue nothing more.`,
@@ -243,11 +261,13 @@ export function issueComment(finding: Finding, revert: string | null, why?: stri
 export type StandDown = { part: Part; culprit: string; subject: string; steps: string[]; revert: string; main: string; why: string };
 
 /** What the full check says on the culprit's issue when its queued revert stops applying on main. */
-export function standDownComment(d: StandDown): string {
+export function standDownComment(d: StandDown, span?: string): string {
   return [
     `The full check's revert ${short(d.revert)} of ${short(d.culprit)} ("${d.subject}"), which turned ${d.steps.join(", ")} red in its ${d.part} run, no longer applies on main ${short(d.main)} (${d.why}): it is withdrawn.`,
     "",
-    `- Fix it forward. Until a commit naming this issue lands after ${short(d.main)}, the full check awaits that fix on ${d.steps.join(", ")}: it searches none of their failures around this commit, and tells this issue nothing more.`,
+    ...(span ? [`- The withdrawn revert would have covered ${span}.`,
+      `- Fix the failure forward. The full check awaits a fix for the original culprit on ${d.steps.join(", ")}.`] : [
+      `- Fix it forward. Until a commit naming this issue lands after ${short(d.main)}, the full check awaits that fix on ${d.steps.join(", ")}: it searches none of their failures around this commit, and tells this issue nothing more.`]),
     "",
     "The task is open again: fix it forward.",
     "",
@@ -255,8 +275,8 @@ export function standDownComment(d: StandDown): string {
 }
 
 /** The line the coordinator makes an issue of, when the culprit whose revert stopped applying names none. */
-export function standDownLine(d: StandDown): string {
-  return `- Fix ${short(d.culprit)} ("${d.subject}") forward: it turned ${d.steps.join(", ")} red in the full check's ${d.part} run, and its revert ${short(d.revert)} no longer applies on main ${short(d.main)} (${d.why}), so it is withdrawn.`;
+export function standDownLine(d: StandDown, span?: string): string {
+  return `- Fix ${short(d.culprit)} ("${d.subject}") forward: it turned ${d.steps.join(", ")} red in the full check's ${d.part} run, and its revert ${short(d.revert)}${span ? ` covering ${span}` : ""} no longer applies on main ${short(d.main)} (${d.why}), so it is withdrawn.`;
 }
 
 /** gh in the repository at `root`: its arguments, and what to read on stdin. */
@@ -281,13 +301,24 @@ export function reopenIssue(gh: Gh, n: number, comment: string): { ok: boolean; 
   return { ok: true, line: `issue #${n} is open again, with the red steps, their logs and the revert` };
 }
 
-export type Reverted = { commit: string } | { conflict: string };
+export type Reverted = { commit: string; span?: readonly string[] } | { conflict: string };
 
 /** The revert of the culprit on top of `main`, or why it cannot be made there. */
-export function makeRevert(git: Git, main: string, finding: Finding): Reverted {
+export function makeRevert(git: Git, main: string, finding: Finding,
+  landedSpan?: (culprit: string) => readonly string[] | undefined): Reverted {
   const records = finding.records;
   if (records && "hold" in records) return { conflict: `records revert held: ${records.hold} (proof ${finding.run})` };
   const paths = records && "rows" in records ? [...records.rows.keys()] : undefined;
-  const made = composeReverts(git, main, [finding.culprit], () => revertMessage(finding, main), () => paths);
-  return paths && "conflict" in made ? {conflict: `${made.conflict} (proof ${finding.run})`} : made;
+  const { culprit } = finding;
+  const message = (_culprit: string, commits: readonly string[], range: RevertRange) => revertMessage(finding, main, commits, range);
+  const made = composeReverts(git, main, [culprit], message, () => paths);
+  if ("commit" in made) return { commit: made.commit };
+  if (paths) return { conflict: `${made.conflict} (proof ${finding.run})` };
+  if (!made.mergeConflict) return made;
+  const span = landedSpan?.(culprit);
+  if (!span || span.length < 2 || span[0] !== culprit) return made;
+  const parent = git.firstParent(culprit);
+  if (!parent) return made;
+  const expanded = composeReverts(git, main, [culprit], message, undefined, new Map([[culprit, { parent, tip: span.at(-1)!, commits: span }]]));
+  return "commit" in expanded ? { commit: expanded.commit, span } : expanded;
 }

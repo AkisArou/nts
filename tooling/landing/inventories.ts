@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { Git as FullCheckGit, matchesLandedRevertSpan, recordedRevertSpan, type RevertRange } from "../full-check/git.ts";
 import { checkedInventoryOutput, inventoryDigest, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
 import { TYPE_PROJECTS, typeProjectName } from "../gate/tooling-type-projects.ts";
 import { parseDiagnosticRecord, serializeDiagnosticRecord } from "../gate/tooling-type-records.ts";
@@ -15,7 +16,7 @@ const typesPath = INVENTORY_PATHS["tooling-types"];
 const typesAt = (git: Git, commit: string) => committedInventory(git, commit, typesPath);
 function typesRecord(text: string) { return parseDiagnosticRecord(JSON.parse(text)); }
 
-/** Restore only allowances that fell between the culprit and its own parent. */
+/** Restore only allowances that fell across the whole inverse. */
 function revertAllowances(baseline: string, before: string, after: string): string {
   const currentTypes = typesRecord(baseline), afterTypes = typesRecord(after);
   for (const [name, prior] of Object.entries(typesRecord(before).projects)) {
@@ -62,17 +63,20 @@ export function ownedCulprit(git: Git, base: string, entry: Entry): string | und
 }
 
 export async function prepareInventoryPolicy(git: Git, base: string, entry: Entry,
-  observe: (parent: string, culprit: string) => Promise<{ before: string; after: string }>): Promise<InventoryPolicy> {
+  observe: (parent: string, tip: string) => Promise<{ before: string; after: string }>,
+  landedSpan?: (culprit: string) => readonly string[] | undefined): Promise<InventoryPolicy> {
   const policy = landingInventoryPolicy(git, base, entry);
   const culprit = ownedCulprit(git, base, entry);
   if (!culprit) return policy;
   const parent = revParse(git, culprit + "^");
-  const { before, after } = await observe(parent, culprit);
+  const span = recordedRevertSpan(commitMessage(git, entry.sha));
+  const tip = span && matchesLandedRevertSpan(new FullCheckGit(git.root, git.env), base, span, landedSpan?.(culprit)) ? span.tip : culprit;
+  const { before, after } = await observe(parent, tip);
   policy.baseline["tooling-types"] = revertAllowances(policy.baseline["tooling-types"]!, before, after);
   return policy;
 }
 
-export type InventoryPublication = { candidate: string; tip: string; digest: string; censusRevert?: string };
+export type InventoryPublication = { candidate: string; tip: string; digest: string; censusRevert?: string; censusRevertRange?: RevertRange };
 
 /** Also used on restart before a previously advanced tip is pushed. */
 export function assertInventoryPublication(git: Git, { candidate, tip, digest }: InventoryPublication): void {

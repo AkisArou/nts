@@ -245,10 +245,11 @@ test("verified replaces the supervisor after the controller closes, with its mea
   assert.equal(newerSupervisor(git, newer, [newer]), null);
 
   const {fx, move} = fixture();
+  move(newer, legacy);
   let childAlive = false, updated: string | null = null;
   const state = emptyState();
   const measurement = {...newMeasurement("owned-fixture-gate", installed.runs, new Date(0), {
-    commit: BAD, controller: boot, label: "core", steps: ["tests"], options: {rank: "full-check"},
+    commit: newer, controller: boot, label: "core", steps: ["tests"], options: {rank: "full-check"},
   }), owner: "core" as const};
   state.measurement = measurement;
   writeState(installed.state, state);
@@ -261,7 +262,7 @@ test("verified replaces the supervisor after the controller closes, with its mea
     const closed = new Promise<string>(resolve => { close = resolve; });
     return {closed, ready: () => 0, stop: () => assert.fail("handoff signalled the child"),
       handoff: async () => { childAlive = false; close("exit 0"); return true; },
-      poll: async () => { move(BAD, newer); return null; }};
+      poll: async () => { move(newer, newer); return null; }};
   };
   fx.update = commit => {
     assert.equal(childAlive, false);
