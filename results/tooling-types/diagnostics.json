@@ -662,6 +662,7 @@
         "tooling/differential/program-oracles.test.ts",
         "tooling/differential/program-oracles.ts",
         "tooling/differential/record-call-costs.ts",
+        "tooling/differential/record-oracles-admission.test.ts",
         "tooling/differential/record-oracles.test.ts",
         "tooling/differential/record-oracles.ts",
         "tooling/differential/runtime-paths/main.ts",
@@ -1582,7 +1583,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:a2960c47fda06772669d46c10bed316477805ebc1d1fcbfd7bccc4c8bc745f56"
+      "source": "sha256:e101d0bf7294ff59836d85d066c69de5f50a36cad7e087163d33e15cb5a85a1b"
     }
   }
 }
