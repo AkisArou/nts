@@ -1315,16 +1315,14 @@
       "source": "compiler/codegen/c/src/emit.rs",
       "declarations": {
         "imports": [],
-        "assets": [
-          {
-            "kind": "file",
-            "path": "../../../../runtime/c/nts_runtime.h"
-          },
-          {
-            "kind": "file",
-            "path": "../../../../runtime/c/nts_string_view.h"
-          }
-        ]
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/calls.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
       }
     },
     {
@@ -1336,6 +1334,20 @@
     },
     {
       "source": "compiler/codegen/c/src/emit/concat.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/context.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/descriptors.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -1370,6 +1382,27 @@
       }
     },
     {
+      "source": "compiler/codegen/c/src/emit/fields.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/functions.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/globals.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/src/emit/gobject.rs",
       "declarations": {
         "imports": [],
@@ -1378,6 +1411,41 @@
     },
     {
       "source": "compiler/codegen/c/src/emit/header.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/launcher.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/layouts.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/literals.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/memory.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/native.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -1419,6 +1487,20 @@
       }
     },
     {
+      "source": "compiler/codegen/c/src/emit/operations.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/operators.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/src/emit/optional.rs",
       "declarations": {
         "imports": [],
@@ -1426,7 +1508,35 @@
       }
     },
     {
+      "source": "compiler/codegen/c/src/emit/program.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/src/emit/regexp.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/support.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/tests.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/c/src/emit/types.rs",
       "declarations": {
         "imports": [],
         "assets": []

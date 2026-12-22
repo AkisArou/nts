@@ -32,30 +32,6 @@
       "count": 1
     },
     {
-      "file": "compiler/codegen/c/src/emit.rs",
-      "kind": "manifest-directory",
-      "expression": "std::path::Path::new(env ! (\"CARGO_MANIFEST_DIR\"))",
-      "count": 1
-    },
-    {
-      "file": "compiler/codegen/c/src/emit.rs",
-      "kind": "repository-path",
-      "expression": ".join(\"../../..\")",
-      "count": 1
-    },
-    {
-      "file": "compiler/codegen/c/src/emit.rs",
-      "kind": "repository-path",
-      "expression": ".join(\"runtime/c/nts_runtime.h\")",
-      "count": 1
-    },
-    {
-      "file": "compiler/codegen/c/src/emit.rs",
-      "kind": "repository-path",
-      "expression": ".join(\"runtime/c/nts_string_view.h\")",
-      "count": 1
-    },
-    {
       "file": "compiler/codegen/c/tests/bitwise.rs",
       "kind": "manifest-directory",
       "expression": "env ! (\"CARGO_MANIFEST_DIR\")",
