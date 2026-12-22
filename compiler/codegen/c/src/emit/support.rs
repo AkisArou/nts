@@ -7,6 +7,8 @@ use super::program::Emitted;
 use super::{normalize_tables, unicode_tables};
 use nts_core::hir::Program;
 
+pub(super) mod runtime_files;
+
 /// The C runtime, as source.
 ///
 /// Real C compiled as its own translation unit rather than text pasted into

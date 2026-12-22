@@ -1529,6 +1529,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/src/emit/support/runtime_files.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/src/emit/tests.rs",
       "declarations": {
         "imports": [],

@@ -29,11 +29,7 @@
 //!    hang. Counting `FAIL` lines misses two of those three, which is how the
 //!    strongest sabotage here once looked clean.
 
-use std::path::{Path, PathBuf};
-
-fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
+use nts_codegen_c::{RUNTIME_SOURCE, RUNTIME_SOURCE_NAME, Support, UnicodeNeeds, support_files};
 
 /// One way to break the runtime, and where.
 struct Sabotage {
@@ -107,28 +103,49 @@ const SABOTAGES: &[Sabotage] = &[
 /// Crude, and adequate because the runtime is formatted: what matters is that
 /// it is *bounded by the function*, so a pattern cannot be matched in a
 /// neighbour that happens to contain the same line.
-fn function_body(source: &str, name: &str) -> (usize, usize) {
-    let signature = format!("\n{name}(");
-    let at = source
-        .find(&signature)
-        .or_else(|| source.find(&format!(" {name}(")))
-        .unwrap_or_else(|| panic!("`{name}` is not in the runtime any more"));
-    let start = source[..at].rfind('\n').map_or(0, |n| n + 1);
-    let end = source[start..]
-        .find("\n}\n")
-        .unwrap_or_else(|| panic!("`{name}` has no closing brace"))
-        + start;
-    (start, end)
+fn function_body(source: &str, name: &str) -> Option<(usize, usize)> {
+    let signature = format!("{name}(");
+    for (at, _) in source.match_indices(&signature) {
+        let start = source[..at].rfind('\n').map_or(0, |n| n + 1);
+        let prefix = &source[start..at];
+        // A definition's name follows its return type on the same line, or
+        // starts the line.
+        let defines = prefix.is_empty()
+            || (prefix.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && prefix.ends_with(' ')
+                && !prefix.contains('('));
+        if !defines {
+            continue;
+        }
+        let brace = at + signature.len() + source[at + signature.len()..].find(['{', ';'])?;
+        if source.as_bytes()[brace] != b'{' {
+            continue;
+        }
+        let end = source[brace..]
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("`{name}` has no closing brace"))
+            + brace;
+        return Some((start, end));
+    }
+    None
 }
 
 /// Build `suite` against a runtime with one line changed, and report whether
 /// the suite noticed.
 fn survives(sabotage: &Sabotage) -> bool {
-    let root = repository();
-    let runtime = root.join("runtime/c");
-    let source = std::fs::read_to_string(runtime.join("nts_runtime.c")).expect("the runtime");
-
-    let (start, end) = function_body(&source, sabotage.function);
+    let runtime = crate::repo_input::directory("runtime/c");
+    let files = support_files(UnicodeNeeds::NONE);
+    let definitions: Vec<_> = files
+        .iter()
+        .filter_map(|file| function_body(file.contents, sabotage.function).map(|body| (file, body)))
+        .collect();
+    let [(file, (start, end))] = definitions[..] else {
+        panic!(
+            "`{}` must have one definition in the runtime",
+            sabotage.function
+        );
+    };
+    let source = file.contents;
     let body = &source[start..end];
     let hits = body.matches(sabotage.pattern).count();
     assert_eq!(
@@ -145,19 +162,30 @@ fn survives(sabotage: &Sabotage) -> bool {
         &source[end..]
     );
 
-    let out = crate::scratch::StdScratchDir::path_in_std_target(&format!(
+    let out = crate::scratch::StdScratchDir::in_std_target(&format!(
         "nts-sabotage-{}-{}",
         sabotage.suite, sabotage.function
     ));
-    std::fs::create_dir_all(&out).expect("a build directory");
-    let runtime_c = out.join("nts_runtime.c");
-    std::fs::write(&runtime_c, patched).expect("the patched runtime");
+    for support in &files {
+        let contents = if support.name == file.name {
+            &patched
+        } else {
+            support.contents
+        };
+        Support {
+            contents,
+            ..*support
+        }
+        .write(out.as_path())
+        .expect("stage runtime support");
+    }
+    let runtime_c = out.join(RUNTIME_SOURCE_NAME);
     let binary = out.join("suite");
 
     let compile = std::process::Command::new("clang")
         .args(["-std=c11", "-Wall", "-Wextra", "-O1", "-DNTS_PROVIDER_RC"])
         .arg("-I")
-        .arg(&runtime)
+        .arg(runtime.as_path())
         .arg("-o")
         .arg(&binary)
         .arg(runtime.join(format!("tests/{}.c", sabotage.suite)))
@@ -180,9 +208,93 @@ fn survives(sabotage: &Sabotage) -> bool {
     // an inconclusive one; only a pass is not.
     let run = crate::bounded_run::command(&binary, 60).run();
 
-    let _ = std::fs::remove_dir_all(&out);
     // Success means the suite passed against a runtime that is wrong.
     run.success()
+}
+
+#[test]
+fn runtime_bundle_contains_every_fragment_in_include_order() {
+    const PREFIX: &str = "nts_runtime_part_";
+    let is_fragment = |name: &str| {
+        name.starts_with(PREFIX)
+            && std::path::Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "h")
+    };
+    let includes: Vec<_> = RUNTIME_SOURCE
+        .lines()
+        .filter_map(|line| line.strip_prefix("#include \"")?.strip_suffix('"'))
+        .filter(|name| is_fragment(name))
+        .collect();
+    let files = support_files(UnicodeNeeds::NONE);
+    let fragments: Vec<_> = files.iter().filter(|file| is_fragment(file.name)).collect();
+    let catalog: Vec<_> = fragments.iter().map(|file| file.name).collect();
+    assert_eq!(includes, catalog, "every include must ship in root order");
+    let (_, symbol_region) = RUNTIME_SOURCE
+        .rsplit_once("\nNTS_RUNTIME_SYMBOLS_BEGIN\n")
+        .expect("runtime symbol region begins");
+    let (symbol_region, _) = symbol_region
+        .split_once("\nNTS_RUNTIME_SYMBOLS_END")
+        .expect("runtime symbol region ends");
+    let (_, rooted) = symbol_region
+        .split_once("#define NTS_RUNTIME_ROOT\n")
+        .expect("runtime root defines the include guard");
+    let (rooted, _) = rooted
+        .split_once("#undef NTS_RUNTIME_ROOT")
+        .expect("runtime root scopes the include guard");
+    for file in fragments {
+        assert!(rooted.contains(&format!("#include \"{}\"", file.name)));
+        assert!(!file.compiled, "{} is include-only", file.name);
+        assert!(
+            file.contents.lines().nth(1) == Some("#ifndef NTS_RUNTIME_ROOT"),
+            "{} needs the root guard",
+            file.name,
+        );
+    }
+    assert_eq!(
+        files
+            .iter()
+            .filter(|file| file.compiled)
+            .map(|file| file.name)
+            .collect::<Vec<_>>(),
+        [RUNTIME_SOURCE_NAME],
+    );
+
+    let runtime = crate::repo_input::directory("runtime/c");
+    let mut on_disk: Vec<_> = std::fs::read_dir(runtime.as_path())
+        .expect("read the runtime directory")
+        .map(|entry| {
+            entry
+                .expect("read a runtime directory entry")
+                .file_name()
+                .into_string()
+                .expect("runtime filenames are UTF-8")
+        })
+        .filter(|name| is_fragment(name))
+        .collect();
+    on_disk.sort_unstable();
+    let mut catalog = catalog;
+    catalog.sort_unstable();
+    assert_eq!(
+        on_disk, catalog,
+        "runtime fragments on disk must match the bundle"
+    );
+
+    // A test binary built before a fragment edit still embeds the old bytes,
+    // so names alone cannot say the bundle is the checkout's runtime.
+    for file in files
+        .iter()
+        .filter(|file| file.name == RUNTIME_SOURCE_NAME || is_fragment(file.name))
+    {
+        let checkout = std::fs::read_to_string(runtime.join(file.name))
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.name));
+        assert!(
+            file.contents == checkout,
+            "{} as emitted differs from runtime/c/{}",
+            file.name,
+            file.name,
+        );
+    }
 }
 
 #[test]

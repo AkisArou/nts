@@ -68,7 +68,13 @@ older CPU; a target with `cpu: "baseline"` builds for every x86-64 CPU.
 
 - `nts_runtime.h` and `nts_runtime.c`: allocation and counting, the cycle
   collector, strings, arrays, tables, promises and the microtask queue, the
-  uncaught-error path, and the helpers C interop calls;
+  uncaught-error path, and the helpers C interop calls. `nts_runtime.c` is a
+  short root that includes one private fragment per topic
+  (`nts_runtime_part_<topic>.h`, inside its symbol region and in declaration
+  order), so the runtime stays one translation unit while a change claims only
+  the topics it edits. The fragments are written out with the root, from the
+  one inventory in `compiler/codegen/c/src/emit/support/runtime_files.rs`, and
+  are never compiled on their own;
 - vendored zmij (number to text) and ffc (text to number), and the Unicode
   case tables, emitted only into programs that use them
   ([numbers](../foundations/numbers.md), [strings](../foundations/strings.md),

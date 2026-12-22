@@ -5148,6 +5148,10 @@ pub(super) fn reference_fields(func: &Func, layouts: &[Layout], value: ValueId) 
 }
 
 #[cfg(test)]
+#[path = "../../../codegen/c/src/emit/support/runtime_files.rs"]
+mod runtime_files;
+
+#[cfg(test)]
 mod tests {
     /// A string's length read before it is appended onto still lets the
     /// function take the string over: the string-limit check measures it
@@ -6303,7 +6307,14 @@ mod tests {
     #[test]
     fn every_helper_that_hands_back_an_argument_is_listed() {
         let source = include_str!("../../../../runtime/c/nts_runtime.c");
-        let found = handing_back(source);
+        let found: Vec<_> = std::iter::once(source)
+            .chain(
+                super::runtime_files::TOPICS
+                    .iter()
+                    .map(|&(_, source)| source),
+            )
+            .flat_map(handing_back)
+            .collect();
         assert!(
             found.iter().any(|name| name == "nts_array_sort_str"),
             "the scan finds nothing: {found:?}"

@@ -5,6 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { runtimeBundleSha256 } from "../../../tooling/chromium/archive.ts";
 import { chromiumSource } from "../../../tooling/chromium/checkout.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
@@ -65,7 +66,7 @@ for (const backend of ["c", "llvm"] as const) {
   const code = readFileSync(emission.programPath, "utf8");
   const nullDropWitness = code.split("\n").filter(line => backend === "c" ? line.includes("nts_promise_subscribe(") && line.includes("&managedAwait__resume, 0,") : /store ptr null, ptr .*\.drop/.test(line));
   lifetime.push({ backend, ...observed, expectedUnits, literalPreserved: JSON.stringify(observed.literalUnits) === JSON.stringify(expectedUnits),
-    nullDropWitness, logPath: emission.logPath, programSha256: hash(emission.programPath), runtimeSha256: hash(resolve(directory, "nts_runtime.c")) });
+    nullDropWitness, logPath: emission.logPath, programSha256: hash(emission.programPath), runtimeBundleSha256: runtimeBundleSha256(directory) });
   console.log(`${backend}: managed argument survives=${observed.counterSurvived}; lone-surrogate literal preserved=${JSON.stringify(observed.literalUnits) === JSON.stringify(expectedUnits)}; null await drops=${nullDropWitness.length}`);
 }
 const admissions = [];

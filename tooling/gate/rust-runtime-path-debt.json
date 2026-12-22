@@ -531,24 +531,6 @@
     },
     {
       "file": "compiler/codegen/c/tests/runtime_sabotage.rs",
-      "kind": "manifest-directory",
-      "expression": "Path::new(env ! (\"CARGO_MANIFEST_DIR\"))",
-      "count": 1
-    },
-    {
-      "file": "compiler/codegen/c/tests/runtime_sabotage.rs",
-      "kind": "repository-path",
-      "expression": ".join(\"../../..\")",
-      "count": 1
-    },
-    {
-      "file": "compiler/codegen/c/tests/runtime_sabotage.rs",
-      "kind": "repository-path",
-      "expression": ".join(\"runtime/c\")",
-      "count": 1
-    },
-    {
-      "file": "compiler/codegen/c/tests/runtime_sabotage.rs",
       "kind": "repository-path",
       "expression": ".join(format ! (\"tests/{}.c\" , sabotage . suite))",
       "count": 1

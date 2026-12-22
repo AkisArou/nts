@@ -327,15 +327,15 @@ fn counted_program(config: &str, closed: bool) -> Counted {
     let dir = crate::scratch::ScratchDir::in_target("minimum");
     std::fs::write(dir.join("program.c"), emitted.writer.text()).unwrap();
     let mut sources = vec![dir.join("program.c").into_std_path_buf()];
+    let mut definition_counts = [0; 3];
     for file in emitted.support_files() {
         let path = file.write(dir.as_std_path()).unwrap();
-        if path.file_name().is_some_and(|name| name == "nts_runtime.c") {
-            observe_effective_counts(&path);
-        }
+        observe_effective_counts(&path, file.contents, &mut definition_counts);
         if file.compiled {
             sources.push(path);
         }
     }
+    assert_eq!(definition_counts, [1; 3], "one definition per count hook");
     let harness = std::fs::read_to_string(root.join("tooling/memory/harness.c")).unwrap();
     let harness = harness.replace(
         "  nts_collect_cycles();\n  size_t after",
@@ -376,20 +376,41 @@ fn counted_program(config: &str, closed: bool) -> Counted {
     }
 }
 
-fn observe_effective_counts(path: &std::path::Path) {
+fn observe_effective_counts(
+    path: &std::path::Path,
+    source: &str,
+    definition_counts: &mut [usize; 3],
+) {
+    use std::borrow::Cow;
+
     // Test-only observation of effective changes, distinct from the
     // runtime's attempted-operation counters. Production is untouched.
-    let runtime = std::fs::read_to_string(path).unwrap();
     let release = "void nts_release(NtsHeader *object) {";
     let retain = "void nts_retain(NtsHeader *object) {";
     let reset = "void nts_counting_reset(void) {";
-    for definition in [release, retain, reset] {
-        assert_eq!(runtime.matches(definition).count(), 1);
+    let mut runtime = Cow::Borrowed(source);
+    for ((definition, instrumentation), count) in [
+        (release, " if(!object) towers_null_releases++; else if(object->reserved!=NTS_IMMORTAL && !(object->flags & NTS_DYING)) towers_effective++;"),
+        (retain, " if(!object) towers_null_retains++;"),
+        (reset, " towers_effective=0; towers_null_retains=0; towers_null_releases=0;"),
+    ]
+    .into_iter()
+    .zip(definition_counts)
+    {
+        let hits = source.matches(definition).count();
+        *count += hits;
+        if hits > 0 {
+            runtime = Cow::Owned(runtime.replace(definition, &format!("{definition}{instrumentation}")));
+        }
     }
-    let counters = "static unsigned long long towers_effective, towers_null_retains, towers_null_releases;\nunsigned long long towers_effective_count(void){return towers_effective;}\nunsigned long long towers_null_retain_count(void){return towers_null_retains;}\nunsigned long long towers_null_release_count(void){return towers_null_releases;}\n";
-    let runtime = runtime
-    .replace(release, &format!("{release} if(!object) towers_null_releases++; else if(object->reserved!=NTS_IMMORTAL && !(object->flags & NTS_DYING)) towers_effective++;"))
-    .replace(retain, &format!("{retain} if(!object) towers_null_retains++;"))
-    .replace(reset, &format!("{reset} towers_effective=0; towers_null_retains=0; towers_null_releases=0;"));
-    std::fs::write(path, format!("{counters}{runtime}")).unwrap();
+    if path
+        .file_name()
+        .is_some_and(|name| name == nts_codegen_c::RUNTIME_SOURCE_NAME)
+    {
+        let counters = "static unsigned long long towers_effective, towers_null_retains, towers_null_releases;\nunsigned long long towers_effective_count(void){return towers_effective;}\nunsigned long long towers_null_retain_count(void){return towers_null_retains;}\nunsigned long long towers_null_release_count(void){return towers_null_releases;}\n";
+        runtime = Cow::Owned(format!("{counters}{runtime}"));
+    }
+    if let Cow::Owned(patched) = runtime {
+        std::fs::write(path, patched).unwrap();
+    }
 }

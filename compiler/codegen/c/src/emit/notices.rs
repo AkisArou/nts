@@ -1,12 +1,13 @@
 //! Components carry their sources and full notices through one selection.
 //! Replacing an optional component replaces the whole group, including notices.
 //!
-//! One catalog names every file and says when it travels; a file's contents
-//! are rendered only for a program that reaches it. Generated Unicode tables
+//! The catalog selects components and ships the private runtime fragments
+//! from their inventory. A file's contents are rendered only for a program
+//! that reaches it. Generated Unicode tables
 //! run to hundreds of kilobytes, so asking which files exist (as a reused
 //! output's cleanup does) reads names alone.
 
-use super::{Support, UnicodeNeeds};
+use super::{Support, UnicodeNeeds, support::runtime_files};
 
 /// When a catalogued file travels with a program.
 #[derive(Clone, Copy)]
@@ -161,13 +162,25 @@ pub(super) fn support_files(needs: UnicodeNeeds) -> Vec<Support<'static>> {
             contents: (file.contents)(needs),
             compiled: file.compiled,
         })
+        .chain(
+            runtime_files::TOPICS
+                .iter()
+                .map(|&(name, contents)| Support {
+                    name,
+                    contents,
+                    compiled: false,
+                }),
+        )
         .collect()
 }
 
 /// Every catalogued file's name, whatever a program reaches, with no
 /// contents rendered.
 pub(super) fn every_name() -> impl Iterator<Item = &'static str> {
-    CATALOG.iter().map(|file| file.name)
+    CATALOG
+        .iter()
+        .map(|file| file.name)
+        .chain(runtime_files::TOPICS.iter().map(|&(name, _)| name))
 }
 
 #[cfg(test)]

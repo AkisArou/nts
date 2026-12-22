@@ -15,6 +15,9 @@
 
 use nts_core::hir::{HirType, runtime};
 
+#[path = "../../codegen/c/src/emit/support/runtime_files.rs"]
+mod runtime_files;
+
 /// What a C type name means as a representation, or `None` when it is not a
 /// scalar -- a pointer or an `NtsValue`, neither of which is converted.
 fn scalar(spelling: &str) -> Option<HirType> {
@@ -314,7 +317,6 @@ fn table_entry_readers_only_retain_their_result() {
 /// Not pure: each call makes a new string.
 #[test]
 fn a_leaf_string_maker_keeps_every_borrow_without_becoming_pure() {
-    let source = include_str!("../../../runtime/c/nts_runtime.c");
     for name in runtime::MAKES_A_LEAF_STRING {
         assert!(runtime::stores_nothing(name), "{name} keeps every borrow");
         assert!(!runtime::reads_only(name), "{name} makes a new string");
@@ -324,7 +326,9 @@ fn a_leaf_string_maker_keeps_every_borrow_without_becoming_pure() {
             "{name} is a runtime helper"
         );
         assert!(
-            source.contains(&format!("NtsString *{name}(")),
+            runtime_files::TOPICS
+                .iter()
+                .any(|&(_, source)| source.contains(&format!("NtsString *{name}("))),
             "{name} is defined in the C runtime"
         );
     }

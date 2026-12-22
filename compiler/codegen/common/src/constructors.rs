@@ -5,7 +5,8 @@
 //! rely on: constructors at one priority run in an order no object format
 //! promises (LLVM's `llvm.global_ctors` leaves it undefined). The runtime's
 //! own constructors come first: its CPU check at 101 and its process hash key
-//! at 102 (`runtime/c/nts_runtime.c`).
+//! at 102 (`runtime/c/nts_runtime_part_string_hash.h`, included by
+//! `nts_runtime.c`).
 //!
 //! A priority orders constructors only as far as the object format keeps it:
 //! ELF and COFF across a whole link, Mach-O only within one object, where a

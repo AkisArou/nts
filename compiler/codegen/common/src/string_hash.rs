@@ -15,7 +15,7 @@ const WIDTHS: [(&str, &str); 2] = [("narrow", "unsigned char"), ("wide", "uint16
 pub const BEGIN: &str = "/* BEGIN GENERATED NATIVE STRING HASH */";
 pub const END: &str = "/* END GENERATED NATIVE STRING HASH */";
 
-/// Generate the private C primitives embedded in `nts_runtime.c`.
+/// Generate the private C primitives included by `nts_runtime.c`.
 ///
 /// Run `cargo run -p nts-codegen-common --example string-hash-runtime` to update
 /// the marked block after changing this module's algorithm.
@@ -313,6 +313,10 @@ static inline __attribute__((always_inline)) uint64_t nts_keyed_hash_words(
 ";
 
 #[cfg(test)]
+#[path = "../../c/src/emit/support/runtime_files.rs"]
+mod runtime_files;
+
+#[cfg(test)]
 mod tests {
     use super::{BEGIN, END, STRING_TAG, candidate_source, runtime_source};
     use std::{fmt::Write, fs, path::Path, process::Command};
@@ -321,7 +325,14 @@ mod tests {
 
     #[test]
     fn runtime_source_is_current() {
-        let source = include_str!("../../../../runtime/c/nts_runtime.c");
+        let [source] = super::runtime_files::TOPICS
+            .iter()
+            .map(|&(_, source)| source)
+            .filter(|source| source.contains(BEGIN))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one runtime fragment must own the generated hash block");
+        };
         let begin = source.find(BEGIN).expect("generated hash block begins");
         let end = source.find(END).expect("generated hash block ends") + END.len();
         assert_eq!(

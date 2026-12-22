@@ -7,8 +7,9 @@
  * (app.ts).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { chromiumSource } from "./checkout.ts";
 
 export interface Toolchain {
@@ -47,6 +48,33 @@ export interface ArchiveRequest {
   includes?: string[];
   /** The archive to write; its objects go beside it. */
   archive: string;
+}
+
+/** Bind the emitted runtime root and its quoted includes in first-seen order.
+ * The receipt covers the source bundle for every preprocessor configuration. */
+export function runtimeBundleSha256(generated: string): string {
+  const root = realpathSync(generated);
+  const digest = createHash("sha256");
+  const seen = new Set<string>();
+
+  function visit(path: string): void {
+    const file = realpathSync(path);
+    const name = relative(root, file);
+    if (name === ".." || name.startsWith(`..${sep}`) || isAbsolute(name)) {
+      throw new Error(`Runtime include escapes the emitted directory: ${path}`);
+    }
+    if (seen.has(file)) return;
+    seen.add(file);
+
+    const contents = readFileSync(file);
+    digest.update(name).update("\0").update(String(contents.length)).update("\0").update(contents);
+    for (const include of contents.toString("utf8").matchAll(/^[ \t]*#[ \t]*include[ \t]*"([^"\r\n]+)"/gm)) {
+      visit(resolve(dirname(path), include[1]!));
+    }
+  }
+
+  visit(resolve(root, "nts_runtime.c"));
+  return digest.digest("hex");
 }
 
 export function archiveProgram(request: ArchiveRequest): void {

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { archiveProgram, chromiumToolchain, hostFlags } from "../../../../tooling/chromium/archive.ts";
+import { archiveProgram, chromiumToolchain, hostFlags, runtimeBundleSha256 } from "../../../../tooling/chromium/archive.ts";
 import { chromiumSource } from "../../../../tooling/chromium/checkout.ts";
 
 const root = resolve(import.meta.dirname, "../../../..");
@@ -56,7 +56,7 @@ for (const backend of ["c", "llvm"] as const) {
     assert.match(refusal.stderr, /nts_chromium_count(?:ing_reset|ed_allocations)/);
   }
   console.log(`${backend}: ${observed}`);
-  checks.push({ backend, observed, archive, archiveSha256: hash(archive), shimSha256: hash(resolve(root, "runtime/chromium/embedder/probe.c")), hostSha256: hash(resolve(lane, "host/host.c")), programSha256: hash(resolve(generated, backend === "c" ? "program.c" : "program.ll")), runtimeSha256: hash(resolve(generated, "nts_runtime.c")) });
+  checks.push({ backend, observed, archive, archiveSha256: hash(archive), shimSha256: hash(resolve(root, "runtime/chromium/embedder/probe.c")), hostSha256: hash(resolve(lane, "host/host.c")), programSha256: hash(resolve(generated, backend === "c" ? "program.c" : "program.ll")), runtimeBundleSha256: runtimeBundleSha256(generated) });
 }
 if (hash(nts) !== compilerSha256) throw new Error("The NTS compiler binary changed during this check; rerun with a fixed binary");
 writeFileSync(resolve(output, "check-result.json"), `${JSON.stringify({
