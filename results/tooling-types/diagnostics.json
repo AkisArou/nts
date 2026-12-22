@@ -1098,6 +1098,8 @@
         "tooling/gate/rust-test-execution.ts",
         "tooling/gate/rust-test-inputs.test.ts",
         "tooling/gate/rust-test-inputs.ts",
+        "tooling/gate/rust-test-instruments.test.ts",
+        "tooling/gate/rust-test-instruments.ts",
         "tooling/gate/rust-test-measurement.ts",
         "tooling/gate/rust-test-paths.test.ts",
         "tooling/gate/rust-test-paths.ts",
@@ -1582,7 +1584,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:ee8cd3ba8a1abe53cc9b0b4ebff284d351c60a663f02e656901e17014db3a741"
+      "source": "sha256:120a90d8f989457c5e6d9440279011f3758bb4a141712db32b1179dc4ab0c0cc"
     }
   }
 }
