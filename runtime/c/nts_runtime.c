@@ -3631,17 +3631,11 @@ static NTS_NOINLINE NtsString *nts_boxed_bigint_to_string(NtsValue value) {
       nts_bigint_unbox((const NtsBigIntBox *)nts_value_reference(value)));
 }
 
-/* `String(v)` where `v` carries its own tag. Primitives spell themselves;
- * objects ask their descriptor, whose selected printer can return a null
- * string placeholder with a language raise pending, or the refused string
- * where the text it builds would pass the limit. Forward both unchanged:
- * only the compiled conversion boundary takes and throws that payload, and
- * tests for the refusal.
- *
- * A successful result is owned. A string already in the value is retained
- * rather than copied, which makes `String(s)` free when s was already text. */
-NtsString *nts_value_to_string(NtsValue value) {
-  switch (nts_value_tag(value)) {
+/* The tag is selected by the caller. A string value already owns its text;
+ * retain it so the caller receives an owned result, like the other cases. */
+static inline __attribute__((always_inline)) NtsString *
+nts_primitive_to_string(NtsValue value, uint32_t tag) {
+  switch (tag) {
   case NTS_TAG_UNDEFINED:
     return nts_string_from_utf8("undefined", 9);
   case NTS_TAG_NULL:
@@ -3657,6 +3651,29 @@ NtsString *nts_value_to_string(NtsValue value) {
     nts_retain((NtsHeader *)text);
     return text;
   }
+  default:
+    abort();
+  }
+}
+
+/* `String(v)` where `v` carries its own tag. Primitives spell themselves;
+ * objects ask their descriptor, whose selected printer can return a null
+ * string placeholder with a language raise pending, or the refused string
+ * where the text it builds would pass the limit. Forward both unchanged:
+ * only the compiled conversion boundary takes and throws that payload, and
+ * tests for the refusal.
+ *
+ * A successful result is owned. */
+NtsString *nts_value_to_string(NtsValue value) {
+  uint32_t tag = nts_value_tag(value);
+  switch (tag) {
+  case NTS_TAG_UNDEFINED:
+  case NTS_TAG_NULL:
+  case NTS_TAG_BOOLEAN:
+  case NTS_TAG_NUMBER:
+  case NTS_TAG_BIGINT:
+  case NTS_TAG_STRING:
+    return nts_primitive_to_string(value, tag);
   /* `SymbolDescriptiveString` -- `"Symbol("`, the description, `")"`. The one
    * conversion the language allows *only* through `String`: `sym + ""` throws
    * a TypeError by 13.15.3, so no implicit coercion reaches here and this arm
@@ -3690,7 +3707,7 @@ NtsString *nts_value_to_string(NtsValue value) {
     fprintf(stderr,
             NTS_REFUSED "String() of tag %u, which the lowering should have "
                         "refused\n",
-            nts_value_tag(value));
+            tag);
     abort();
   }
 }
@@ -13341,14 +13358,15 @@ NtsString *nts_symbol_to_string(const NtsSymbol *symbol) {
 }
 
 NtsString *nts_access_key_description(NtsValue key) {
-  switch (nts_value_tag(key)) {
+  uint32_t tag = nts_value_tag(key);
+  switch (tag) {
   case NTS_TAG_UNDEFINED:
   case NTS_TAG_NULL:
   case NTS_TAG_BOOLEAN:
   case NTS_TAG_NUMBER:
   case NTS_TAG_BIGINT:
   case NTS_TAG_STRING:
-    return nts_value_to_string(key);
+    return nts_primitive_to_string(key, tag);
   case NTS_TAG_SYMBOL: {
     const NtsSymbol *symbol = (const NtsSymbol *)nts_value_reference(key);
     const NtsString *description = symbol ? symbol->description : NULL;

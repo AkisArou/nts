@@ -96,6 +96,24 @@ fn no_raise_contracts_cannot_reach_the_c_raise_producer() {
         graph.indirect.len() > 20,
         "indirect calls must be inspected"
     );
+    let key_description = "nts_access_key_description";
+    assert!(graph.defined.contains(key_description));
+    let reaching_to_string = graph.reaching(
+        graph
+            .indirect
+            .iter()
+            .filter(|(_, target)| target == "to_string")
+            .map(|(owner, _)| owner.as_str()),
+    );
+    assert!(
+        reaching_to_string.contains("nts_value_to_string"),
+        "generic conversion must still reach a to_string callback"
+    );
+    assert!(
+        !reaching_to_string.contains(key_description),
+        "{key_description} reaches a to_string callback"
+    );
+
     let mut roots = vec!["nts_raise"];
     let mut unknown = Vec::new();
     for (owner, target) in &graph.indirect {
@@ -110,6 +128,11 @@ fn no_raise_contracts_cannot_reach_the_c_raise_producer() {
         "indirect calls without effect contracts: {unknown:?}"
     );
     let raising = graph.reaching(roots);
+    assert!(
+        !raising.contains(key_description)
+            && !graph.reaching(["nts_uncaught"]).contains(key_description),
+        "{key_description} reaches a language-raising operation"
+    );
     for name in runtime::helper_names() {
         if runtime::raising(name) == Some(Raising::NoRaise) {
             assert!(
