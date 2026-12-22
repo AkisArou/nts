@@ -530,13 +530,15 @@ impl FuncBuilder<'_> {
             .iter()
             .map(|&node| self.spread_absence(node, element))
             .collect();
-        let first = absences[0];
         let origin = self.origin(call);
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        if absences.iter().all(|&absence| absence == first) {
+        let joined = absences[1..]
+            .iter()
+            .try_fold(absences[0], |joined, &absence| joined.join(absence));
+        if let Some(joined) = joined {
             let empty = self.new_rest_array(ty.clone(), zero, &origin);
             let copies = self.concat_onto(call, checked, element, ty, empty, sources)?;
-            return Ok((copies, first));
+            return Ok((copies, joined));
         }
         let packed = packed_arguments_type();
         let mut combined = self.new_rest_array(packed.clone(), zero, &origin);
@@ -571,7 +573,8 @@ impl FuncBuilder<'_> {
         match (null, undefined) {
             (true, true) => SpreadAbsence::Ambiguous,
             (true, false) => SpreadAbsence::Uniform(Absent::Null),
-            (false, _) => SpreadAbsence::Uniform(Absent::Undefined),
+            (false, true) => SpreadAbsence::Uniform(Absent::Undefined),
+            (false, false) => SpreadAbsence::Excluded,
         }
     }
 
