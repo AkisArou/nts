@@ -41,14 +41,18 @@ const PROGRAM_DISAGREEMENTS: Readonly<Record<string, ProgramDisagreement>> = Obj
 const backendDeclined = (code: string, message: string): AllowedFailure =>
   ["backend_declined", JSON.stringify(["backend", code, message])];
 
+/** The JVM's RegExp declines until #1541 for a program that only tests literals. */
+const jvmRegExpLiteralDeclines = (literals: readonly string[]): AllowedFailure[] =>
+  literals.map(name => backendDeclined("NTS4001",
+    `a compiled RegExp literal's matcher (\`RegExpMatcher\`), which only C and LLVM generate (in \`${name}\`)`));
+
 /**
  * The JVM's RegExp declines until #1541: `tested` calls `nts_regexp_test`,
  * and each of `literals` compiles a literal's matcher.
  */
 const jvmRegExpDeclines = (tested: string, literals: readonly string[]): AllowedFailure[] => [
   backendDeclined("NTS4001", `a call to \`nts_regexp_test\`, which this backend has no name for -- the helper may exist in \`runtime/jvm\` already and be missing from the tables \`external\` consults, which is how the coercions were refused and how the networking intrinsics were (in \`${tested}\`)`),
-  ...literals.map(name => backendDeclined("NTS4001",
-    `a compiled RegExp literal's matcher (\`RegExpMatcher\`), which only C and LLVM generate (in \`${name}\`)`)),
+  ...jvmRegExpLiteralDeclines(literals),
 ];
 
 const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
@@ -75,6 +79,13 @@ const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
     failures: jvmRegExpDeclines("matches", ["letters", "lettersControl", "negated", "aliases", "pairs",
       "pairsControl", "searches", "searchesControl", "sticky", "runs", "escapes", "escapesControl",
       "nothing", "nothingControl"]),
+  }),
+  "regexp-sticky-retry": Object.freeze({
+    reason: "NTS4001: RegExp literals are declined on the JVM until its generated matchers land (each literal's `RegExpMatcher`); owned by #1541",
+    failures: jvmRegExpLiteralDeclines(["stickyHit", "stickyAgain", "stickyMiss", "stickyUnicodeAtPair",
+      "stickyUnicodeInsidePair", "stickyUnicodeAfterPair", "slidingHit", "slidingUnicode", "slidingUnicodeSkip",
+      "emptySliding", "emptySticky", "emptyAlternatives", "emptyAlternativesSticky", "emptyFirstAlternative",
+      "emptyLastAlternative", "endSticky", "endStickyAtEnd"]),
   }),
 });
 

@@ -2324,6 +2324,14 @@
           {
             "kind": "project-choice",
             "role": "compiled-program",
+            "path": "../../../../tests/programs/regexp-sticky-retry/tsconfig.json",
+            "alternatives": [
+              "../../../compiler/core/tests/programs/regexp-sticky-retry/tsconfig.json"
+            ]
+          },
+          {
+            "kind": "project-choice",
+            "role": "compiled-program",
             "path": "../../../../tests/programs/standalone/tsconfig.json",
             "alternatives": [
               "../../../compiler/core/tests/programs/standalone/tsconfig.json"

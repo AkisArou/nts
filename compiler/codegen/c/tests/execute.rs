@@ -2268,3 +2268,57 @@ fn only_the_standalone_libuv_host_defers_its_default_loop() {
         assert!(main.contains(install), "{host:?}: {main}");
     }
 }
+
+#[test]
+fn a_regexp_matcher_writes_only_the_labels_it_jumps_to() {
+    // A sticky search never retries a later start, and a matcher with no
+    // failing step never backtracks or resumes a saved alternative; each
+    // matcher once wrote every label anyway, and every table of a set a step
+    // consumes, reached or not, which this file's -Werror rejects as unused.
+    // The expected values are node's.
+    let harness = format!(
+        r#"{CHECK}
+double stickyHit(void);
+double stickyAgain(void);
+double stickyMiss(void);
+double stickyUnicodeAtPair(void);
+double stickyUnicodeInsidePair(void);
+double stickyUnicodeAfterPair(void);
+double slidingHit(void);
+double slidingUnicode(void);
+double slidingUnicodeSkip(void);
+double emptySliding(void);
+double emptySticky(void);
+double emptyAlternatives(void);
+double emptyAlternativesSticky(void);
+double emptyFirstAlternative(void);
+double emptyLastAlternative(void);
+double endSticky(void);
+double endStickyAtEnd(void);
+int main(void) {{
+    check("stickyHit", stickyHit(), 1);
+    check("stickyAgain", stickyAgain(), -1);
+    check("stickyMiss", stickyMiss(), -1);
+    check("stickyUnicodeAtPair", stickyUnicodeAtPair(), -1);
+    check("stickyUnicodeInsidePair", stickyUnicodeInsidePair(), -1);
+    check("stickyUnicodeAfterPair", stickyUnicodeAfterPair(), 3);
+    check("slidingHit", slidingHit(), 2);
+    check("slidingUnicode", slidingUnicode(), 3);
+    check("slidingUnicodeSkip", slidingUnicodeSkip(), 4);
+    check("emptySliding", emptySliding(), 1);
+    check("emptySticky", emptySticky(), 2);
+    check("emptyAlternatives", emptyAlternatives(), 1);
+    check("emptyAlternativesSticky", emptyAlternativesSticky(), 2);
+    check("emptyFirstAlternative", emptyFirstAlternative(), 1);
+    check("emptyLastAlternative", emptyLastAlternative(), 1);
+    check("endSticky", endSticky(), -1);
+    check("endStickyAtEnd", endStickyAtEnd(), 2);
+    return failures ? 1 : 0;
+}}
+"#
+    );
+    let Some(output) = run("regexp-sticky-retry", &harness) else {
+        return;
+    };
+    assert!(!output.contains("FAIL"), "{output}");
+}

@@ -10,17 +10,55 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Continuations that can be restored by a backtracking choice.
 #[must_use]
 pub fn resume_points(matcher: &Matcher) -> BTreeSet<usize> {
-    matcher
-        .steps
-        .iter()
-        .filter_map(|step| match *step {
-            Step::Choice { second, .. } => Some(second),
-            Step::Repeat {
-                greedy, body, next, ..
-            } => Some(if greedy { next } else { body }),
-            _ => None,
-        })
-        .collect()
+    matcher.steps.iter().filter_map(Step::resume).collect()
+}
+
+/// What a search can reach from its entry: the continuations it runs, the
+/// saved ones a failure resumes, and whether any of them can fail. A saved
+/// continuation is resumed only after a failure, so a search none of whose
+/// reachable steps can fail never resumes one.
+#[derive(Debug)]
+pub struct Reach {
+    pub steps: BTreeSet<usize>,
+    pub resumes: BTreeSet<usize>,
+    pub fails: bool,
+}
+
+/// One walk over the steps, each visited once. The resume targets of the
+/// steps reached are kept as they are found; they join the walk when the
+/// first step that can fail is reached, and every one found after that joins
+/// it at once.
+#[must_use]
+pub fn reach(matcher: &Matcher) -> Reach {
+    let mut steps = BTreeSet::new();
+    let mut resumes = BTreeSet::new();
+    let mut fails = false;
+    let mut pending = vec![matcher.entry];
+    while let Some(index) = pending.pop() {
+        if !steps.insert(index) {
+            continue;
+        }
+        let step = &matcher.steps[index];
+        pending.extend(step.successors());
+        if let Some(target) = step.resume()
+            && resumes.insert(target)
+            && fails
+        {
+            pending.push(target);
+        }
+        if !fails && step.can_fail() {
+            fails = true;
+            pending.extend(resumes.iter().copied());
+        }
+    }
+    if !fails {
+        resumes.clear();
+    }
+    Reach {
+        steps,
+        resumes,
+        fails,
+    }
 }
 
 /// A set of this many ranges or fewer is tested inline, one compare a range.
@@ -102,14 +140,31 @@ impl Table {
 #[derive(Debug)]
 pub struct Pool<'a> {
     matchers: Vec<&'a Matcher>,
+    /// Each matcher's [`Reach`], by index, for a pool that emits only the
+    /// reached steps ([`Pool::reached`]); empty otherwise.
+    reaches: Vec<Reach>,
     indices: BTreeMap<(&'a JsText, u8), usize>,
     sets: BTreeMap<&'a CharacterSet, usize>,
     prefilters: BTreeSet<&'a CharacterSet>,
 }
 
 impl<'a> Pool<'a> {
+    /// A pool whose matchers are emitted whole: a table for every consumed
+    /// set of every step.
     #[must_use]
     pub fn new(program: &'a Program) -> Self {
+        Self::build(program, false)
+    }
+
+    /// A pool whose matchers are emitted as far as each search reaches
+    /// ([`reach`]): a table only for a set a reached step consumes, so the
+    /// tables and the steps that test them are decided by the same walk.
+    #[must_use]
+    pub fn reached(program: &'a Program) -> Self {
+        Self::build(program, true)
+    }
+
+    fn build(program: &'a Program, prune: bool) -> Self {
         let by_key: BTreeMap<_, _> = program
             .funcs
             .iter()
@@ -122,33 +177,52 @@ impl<'a> Pool<'a> {
             })
             .collect();
         let mut matchers = Vec::new();
+        let mut reaches = Vec::new();
         let mut indices = BTreeMap::new();
         let mut sets = BTreeMap::new();
         let mut prefilters = BTreeSet::new();
         for (key, matcher) in by_key {
             indices.insert(key, matchers.len());
             matchers.push(matcher);
-            if matcher.matches_nothing() {
-                // Its search reads nothing, so it tests no set.
-                continue;
+            let walk = prune.then(|| reach(matcher));
+            // A search that matches nothing reads nothing, so it tests no set.
+            if !matcher.matches_nothing() {
+                let reached_steps = walk
+                    .as_ref()
+                    .map(|walk| walk.steps.iter().map(|&index| &matcher.steps[index]));
+                let every_step = walk.is_none().then(|| matcher.steps.iter());
+                let emitted = reached_steps
+                    .into_iter()
+                    .flatten()
+                    .chain(every_step.into_iter().flatten());
+                let consumed = emitted.filter_map(|step| match step {
+                    Step::Consume { set, .. } if set.ranges().len() > INLINE_RANGES => Some(set),
+                    _ => None,
+                });
+                // A search scans for a prefilter set through its table at any
+                // size.
+                for set in consumed.chain(&matcher.first).chain(&matcher.required) {
+                    let next = sets.len();
+                    sets.entry(set).or_insert(next);
+                }
+                prefilters.extend(matcher.first.iter().chain(&matcher.required));
             }
-            let consumed = matcher.steps.iter().filter_map(|step| match step {
-                Step::Consume { set, .. } if set.ranges().len() > INLINE_RANGES => Some(set),
-                _ => None,
-            });
-            // A search scans for a prefilter set through its table at any size.
-            for set in consumed.chain(&matcher.first).chain(&matcher.required) {
-                let next = sets.len();
-                sets.entry(set).or_insert(next);
-            }
-            prefilters.extend(matcher.first.iter().chain(&matcher.required));
+            reaches.extend(walk);
         }
         Self {
             matchers,
+            reaches,
             indices,
             sets,
             prefilters,
         }
+    }
+
+    /// The [`Reach`] of the matcher of index `id`, in a pool built by
+    /// [`Pool::reached`].
+    #[must_use]
+    pub fn reach(&self, id: usize) -> &Reach {
+        &self.reaches[id]
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (usize, &'a Matcher)> + '_ {
@@ -201,8 +275,49 @@ impl<'a> Pool<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::Table;
-    use nts_core::hir::regexp::CharacterSet;
+    use super::{Table, reach};
+    use nts_core::hir::regexp::{CharacterSet, Matcher, Step, literal};
+    use nts_semantic_schema::JsText;
+
+    fn matcher(token: &str) -> Matcher {
+        literal(&JsText::from(token)).expect("a supported literal")
+    }
+
+    fn reached_consumes(matcher: &Matcher) -> usize {
+        reach(matcher)
+            .steps
+            .iter()
+            .filter(|&&index| matches!(matcher.steps[index], Step::Consume { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_saved_alternative_is_reached_only_where_a_reached_step_can_fail() {
+        // The empty first alternative accepts: nothing fails, so the saved
+        // second alternative and its set are never reached.
+        let first = matcher("/(?:|[acegi])/g");
+        let walk = reach(&first);
+        assert!(!walk.fails);
+        assert!(walk.resumes.is_empty());
+        assert_eq!(reached_consumes(&first), 0);
+        // Its control tries the set first, which can fail and so resumes the
+        // empty alternative.
+        let control = matcher("/(?:[acegi]|)/g");
+        let walk = reach(&control);
+        assert!(walk.fails);
+        assert_eq!(walk.resumes.len(), 1);
+        assert_eq!(reached_consumes(&control), 1);
+    }
+
+    #[test]
+    fn a_flat_disjunction_reaches_every_arm() {
+        let arms: Vec<String> = (0..64).map(|arm| format!("a{arm}")).collect();
+        let disjunction = matcher(&format!("/{}/", arms.join("|")));
+        let walk = reach(&disjunction);
+        assert!(walk.fails);
+        assert_eq!(walk.steps.len(), disjunction.steps.len());
+        assert_eq!(walk.resumes.len(), arms.len() - 1);
+    }
 
     #[test]
     fn a_table_shares_equal_pages_and_keeps_the_supplementary_ranges() {

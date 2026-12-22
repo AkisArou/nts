@@ -1,6 +1,6 @@
 //! Spell the literal continuation graph as C control flow.
 
-use nts_codegen_common::regexp::{Membership, Pool, Table, resume_points};
+use nts_codegen_common::regexp::{Membership, Pool, Table};
 use nts_core::hir::regexp::{Matcher, STICKY, Step};
 use std::fmt::Write as _;
 
@@ -109,6 +109,31 @@ fn emit_matcher(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher)
 fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) {
     let sticky = matcher.flags & STICKY != 0;
     let unicode = matcher.unicode();
+    let nothing = matcher.matches_nothing();
+    // Each label is written exactly when a jump to it is, decided by the same
+    // flag, so the two cannot drift: C rejects a jump to a missing label, and
+    // a strict build rejects a label no jump names.
+    //
+    // Only the continuations the search reaches are written: each is the
+    // target of the entry's jump, a reached step's jump or the resume switch.
+    // `backtrack` is reached only from a step that can fail, and the switch
+    // only through it. A sticky search never retries: it tries the one start
+    // it was given. Its unicode skip, which retries past a pair's trail,
+    // would be dead after the sticky `at != start` return, so it is written
+    // only for a search that slides.
+    let reach = pool.reach(id);
+    let fails = reach.fails;
+    let retries_skip = !sticky && unicode && matcher.first.is_some();
+    let retries_fail = !sticky && fails;
+    let reads_length = !nothing
+        && (unicode
+            || matcher.required.is_some()
+            || matcher.first.is_some()
+            || retries_fail
+            || reach
+                .steps
+                .iter()
+                .any(|&index| step_reads_length(&matcher.steps[index])));
     let _ = writeln!(
         out,
         "static uint64_t __nts_regexp_search_{id}(const void *data, uint32_t length, uint32_t wide, uint32_t from, NtsRegExpScratch *scratch) {{"
@@ -117,13 +142,11 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
     let _ = writeln!(out, "  const uint16_t *units = (const uint16_t *)data;");
     let _ = writeln!(
         out,
-        "  (void)data; (void)wide; (void)unit; (void)step; (void)units; (void)scratch;"
+        "  (void)data; (void)wide; (void)unit; (void)step; (void)units; (void)scratch;{}",
+        if reads_length { "" } else { " (void)length;" }
     );
-    if matcher.matches_nothing() {
-        let _ = writeln!(
-            out,
-            "  (void)length; (void)start; (void)at;\n  return UINT64_MAX;\n}}"
-        );
+    if nothing {
+        let _ = writeln!(out, "  (void)start; (void)at;\n  return UINT64_MAX;\n}}");
         return;
     }
     if unicode {
@@ -138,7 +161,9 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
             pool.table(set)
         );
     }
-    let _ = writeln!(out, "candidate:");
+    if retries_skip || retries_fail {
+        let _ = writeln!(out, "candidate:");
+    }
     if let Some(set) = &matcher.first {
         let _ = writeln!(
             out,
@@ -150,7 +175,7 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
             "  if (at == length{}) return UINT64_MAX;",
             if sticky { " || at != start" } else { "" }
         );
-        if unicode {
+        if retries_skip {
             // The first unit found is a trail whose lead is not a start:
             // no match starts inside the pair.
             let _ = writeln!(
@@ -164,36 +189,54 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
         let _ = writeln!(out, "  at = start;");
     }
     let _ = writeln!(out, "  goto rx{};", matcher.entry);
-    for (index, step) in matcher.steps.iter().enumerate() {
+    for &index in &reach.steps {
         let _ = writeln!(out, "rx{index}:");
-        emit_step(out, pool, matcher, step);
+        emit_step(out, pool, matcher, &matcher.steps[index]);
     }
-    let _ = writeln!(out, "backtrack:");
-    let resume = resume_points(matcher);
-    if !resume.is_empty() {
-        let _ = writeln!(out, "  {{ uint64_t pos = nts_regexp_backtrack(scratch);");
-        let _ = writeln!(out, "    at = (uint32_t)pos;");
-        let _ = writeln!(out, "    switch ((uint32_t)(pos >> 32)) {{");
-        for target in resume {
-            let _ = writeln!(out, "    case {target}: goto rx{target};");
+    // Every step ends in a jump or a return, so a matcher none of whose
+    // reachable steps can fail ends here: nothing reaches a backtrack, and no
+    // saved choice is ever resumed.
+    if fails {
+        let _ = writeln!(out, "backtrack:");
+        let resume = &reach.resumes;
+        if !resume.is_empty() {
+            let _ = writeln!(out, "  {{ uint64_t pos = nts_regexp_backtrack(scratch);");
+            let _ = writeln!(out, "    at = (uint32_t)pos;");
+            let _ = writeln!(out, "    switch ((uint32_t)(pos >> 32)) {{");
+            for target in resume {
+                let _ = writeln!(out, "    case {target}: goto rx{target};");
+            }
+            let _ = writeln!(out, "    default: break;");
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "  }}");
         }
-        let _ = writeln!(out, "    default: break;");
-        let _ = writeln!(out, "    }}");
-        let _ = writeln!(out, "  }}");
-    }
-    if !sticky {
-        if unicode {
-            // AdvanceStringIndex: past a whole surrogate pair.
-            let _ = writeln!(
-                out,
-                "  if (start < length) {{ start += 1 + (wide && start + 1 < length && (units[start] & 0xFC00u) == 0xD800u && (units[start + 1] & 0xFC00u) == 0xDC00u); goto candidate; }}"
-            );
-        } else {
-            let _ = writeln!(out, "  if (start < length) {{ ++start; goto candidate; }}");
+        if retries_fail {
+            if unicode {
+                // AdvanceStringIndex: past a whole surrogate pair.
+                let _ = writeln!(
+                    out,
+                    "  if (start < length) {{ start += 1 + (wide && start + 1 < length && (units[start] & 0xFC00u) == 0xD800u && (units[start + 1] & 0xFC00u) == 0xDC00u); goto candidate; }}"
+                );
+            } else {
+                let _ = writeln!(out, "  if (start < length) {{ ++start; goto candidate; }}");
+            }
         }
+        let _ = writeln!(out, "  return UINT64_MAX;");
     }
-    let _ = writeln!(out, "  return UINT64_MAX;");
     let _ = writeln!(out, "}}");
+}
+
+/// Whether `emit_step` spells `step` with a read of the subject's length.
+fn step_reads_length(step: &Step) -> bool {
+    match step {
+        Step::Consume { set, .. } => !set.ranges().is_empty(),
+        Step::Assert { end, .. } => *end,
+        Step::Accept
+        | Step::Choice { .. }
+        | Step::BeginRepeat { .. }
+        | Step::Repeat { .. }
+        | Step::AdvanceRepeat { .. } => false,
+    }
 }
 
 fn emit_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) {

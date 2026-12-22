@@ -69,7 +69,7 @@ impl<'a> Emission<'a> {
             source_symbols: std::rc::Rc::clone(&plan.source_symbols),
             helper_names,
             native_symbols: std::rc::Rc::clone(&plan.native_symbols),
-            regexps: nts_codegen_common::regexp::Pool::new(plan.program()),
+            regexps: nts_codegen_common::regexp::Pool::reached(plan.program()),
             census: None,
             declared_globals: declared_globals(plan.program()),
             product: Product::Program,

@@ -156,6 +156,53 @@ pub enum Step {
     },
 }
 
+impl Step {
+    /// Whether this step can reject the path that reached it, sending the
+    /// search back to its last saved choice. A matcher none of whose
+    /// reachable steps can fail accepts on its first path and never
+    /// backtracks.
+    #[must_use]
+    pub const fn can_fail(&self) -> bool {
+        match self {
+            Self::Consume { .. } | Self::Assert { .. } | Self::AdvanceRepeat { .. } => true,
+            Self::Accept | Self::Choice { .. } | Self::BeginRepeat { .. } | Self::Repeat { .. } => {
+                false
+            }
+        }
+    }
+
+    /// The continuations this step goes on to directly. A consume from the
+    /// empty set never goes on: it can only fail.
+    pub fn successors(&self) -> impl Iterator<Item = usize> {
+        let (first, second) = match *self {
+            Self::Accept => (None, None),
+            Self::Consume { ref set, next } => ((!set.ranges().is_empty()).then_some(next), None),
+            Self::Assert { next, .. }
+            | Self::BeginRepeat { next, .. }
+            | Self::AdvanceRepeat { next, .. } => (Some(next), None),
+            Self::Choice { first, .. } => (Some(first), None),
+            Self::Repeat { body, next, .. } => (Some(body), Some(next)),
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// The continuation this step saves for a later failure to resume.
+    #[must_use]
+    pub const fn resume(&self) -> Option<usize> {
+        match *self {
+            Self::Choice { second, .. } => Some(second),
+            Self::Repeat {
+                greedy, body, next, ..
+            } => Some(if greedy { next } else { body }),
+            Self::Accept
+            | Self::Consume { .. }
+            | Self::Assert { .. }
+            | Self::BeginRepeat { .. }
+            | Self::AdvanceRepeat { .. } => None,
+        }
+    }
+}
+
 /// A matcher and its immutable metadata. Literal evaluation itself is an
 /// allocation, even when two sites use the same matcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
