@@ -243,22 +243,14 @@ impl FuncBuilder<'_> {
                 "erased constructor spread elements in an unboxed array",
             ));
         }
-        let checked = self.snapshot.node_types.get(&inner).copied();
-        let copy = self.snapshot_constructor_array(
-            argument,
-            checked,
-            source,
-            source_ty,
-            &source_element,
-            origin,
-        )?;
+        let copy =
+            self.snapshot_constructor_array(argument, source, source_ty, &source_element, origin)?;
         Ok(vec![Part::Spread(inner, copy, source_element)])
     }
 
     fn snapshot_constructor_array(
         &mut self,
         argument: NodeId,
-        checked: Option<nts_semantic_schema::TypeId>,
         source: ValueId,
         source_ty: HirType,
         source_element: &HirType,
@@ -269,14 +261,12 @@ impl FuncBuilder<'_> {
             self.slice_helper(argument, source_element, "an Array constructor spread")
         {
             let zero = self.array_constructor_number(0, origin);
-            let copy = self.runtime_call(
+            self.runtime_call(
                 helper,
                 vec![source, zero, length],
                 source_ty.clone(),
                 origin.clone(),
-            );
-            self.iterated_copy(checked, copy, helper, origin);
-            copy
+            )
         } else {
             let copy = self.push(
                 OpKind::ArrayNew {
@@ -1511,15 +1501,12 @@ impl FuncBuilder<'_> {
         let helper = self.slice_helper(inner, &element, "a copy")?;
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
         let length = self.push(OpKind::Length(source), HirType::NUMBER, origin.clone());
-        let copy = self.runtime_call(
+        Ok(self.runtime_call(
             helper,
             vec![source, zero, length],
             ty.clone(),
             origin.clone(),
-        );
-        let checked = self.snapshot.node_types.get(&inner).copied();
-        self.iterated_copy(checked, copy, helper, origin);
-        Ok(copy)
+        ))
     }
 
     /// The runtime's slice of an array of `element`s: what a copy (`[...xs]`,

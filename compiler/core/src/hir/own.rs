@@ -4627,10 +4627,6 @@ fn once_on_every_path(func: &Func, reads: &[BlockId]) -> bool {
 const RUNTIME_HANDS_BACK: &[&str] = &[
     // A guard returns the original array without retaining it.
     "nts_array_writable",
-    // An element read from a holey array, handed back unless it was the hole
-    // (`hir::holes`): the sentinel is immortal and its `undefined` is null.
-    "nts_array_hole_checked",
-    "nts_array_hole_read",
     "nts_array_of_values",
     "nts_array_fill",
     "nts_array_fill_bool",

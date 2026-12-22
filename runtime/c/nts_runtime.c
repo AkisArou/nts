@@ -4027,13 +4027,31 @@ static double nts_array_offset(const NtsArray *a, double at) {
   return nts_relative_offset(at, a->header.length);
 }
 
-/* Move the elements to a block of `wanted` slots, `wanted` past the capacity.
- * The first growth moves the elements out of the block the array itself lives
- * in, and every one after reallocates -- but the array object stays where it
- * is, so nothing holding a reference to it notices. That is the whole reason
- * the elements are not inline. */
-static void nts_array_grow_to(NtsArray *a, uint32_t wanted) {
+/* Make room for one more element, whatever its width.
+ *
+ * Split out of `nts_array_push` so that an array of references grows the same
+ * way an array of numbers does. Nothing here reads an element: the size comes
+ * from the descriptor, which is why the split costs nothing. */
+/* Split in two, and the split is the point.
+ *
+ * The *check* belongs at the call site: `push` is inlined, and asking whether
+ * an array is full is a load and a compare that the caller can often fold away
+ * entirely. The *growth* does not: it is a `malloc`, a copy of everything and a
+ * free, it happens log n times, and inlining it puts the code for the one push
+ * that reallocates into all the ones that do not.
+ *
+ * Marking the whole of `nts_array_reserve` `noinline` was tried first and made
+ * `array-predicates` worse than leaving the compiler alone -- because that
+ * forced the *check* out of line too, and the check is what runs every time.
+ * One call per append, for a comparison. */
+static NTS_NOINLINE void nts_array_grow(NtsArray *a) {
   {
+    /* Doubling, so a loop of pushes is linear rather than quadratic. The first
+     * growth moves the elements out of the block the array itself lives in, and
+     * every one after reallocates -- but the array object stays where it is, so
+     * nothing holding a reference to it notices. That is the whole reason the
+     * elements are not inline. */
+    uint32_t wanted = a->capacity ? a->capacity * 2u : 4u;
     size_t bytes = (size_t)wanted * a->header.descriptor->size;
     /* Aligned as inline elements are (`nts_array_inline_elements`): `malloc`
      * promises 16. */
@@ -4078,29 +4096,6 @@ static void nts_array_grow_to(NtsArray *a, uint32_t wanted) {
     a->elements = moved;
     a->capacity = wanted;
   }
-}
-
-/* Make room for one more element, whatever its width.
- *
- * Split out of `nts_array_push` so that an array of references grows the same
- * way an array of numbers does. Nothing here reads an element: the size comes
- * from the descriptor, which is why the split costs nothing. */
-/* Split in two, and the split is the point.
- *
- * The *check* belongs at the call site: `push` is inlined, and asking whether
- * an array is full is a load and a compare that the caller can often fold away
- * entirely. The *growth* does not: it is a `malloc`, a copy of everything and a
- * free, it happens log n times, and inlining it puts the code for the one push
- * that reallocates into all the ones that do not.
- *
- * Marking the whole of `nts_array_reserve` `noinline` was tried first and made
- * `array-predicates` worse than leaving the compiler alone -- because that
- * forced the *check* out of line too, and the check is what runs every time.
- * One call per append, for a comparison.
- *
- * Doubling, so a loop of pushes is linear rather than quadratic. */
-static NTS_NOINLINE void nts_array_grow(NtsArray *a) {
-  nts_array_grow_to(a, a->capacity ? a->capacity * 2u : 4u);
 }
 
 static inline void nts_array_reserve(NtsArray *a) {
@@ -7469,12 +7464,11 @@ static NtsArray *nts_array_splice_at(NtsArray *a, double start, double count,
  * `throw` to raise from here.
  *
  * **Growing does not throw in JavaScript** -- `xs.length = 10` on three
- * elements is legal and produces seven holes. An array of references marks
- * them with `NTS_ARRAY_HOLE` (`nts_array_set_length_ref`). Every other element
- * kind refuses here: a double, a boolean or a tagged value has no hole in its
- * representation yet, so the honest answer is a refusal rather than seven
- * zeroes that read as elements. That is our limitation rather than the
- * language's, and it is worth the two being told apart. */
+ * elements is legal and produces seven holes. It refuses here because a hole is
+ * a shape this compiler has no representation for at all, so the honest answer
+ * is a refusal rather than seven zeroes that read as elements. That is our
+ * limitation rather than the language's, and it is worth the two being told
+ * apart: every one of the 62 sites in the corpus shrinks. */
 static void nts_array_set_length_at(NtsArray *a, double n, size_t width) {
   /* The bound is `ToUint32`, not whatever the cast below happens to saturate
    * at. `4294967295` is a length JavaScript accepts; `4294967296` is a
@@ -7502,28 +7496,6 @@ static void nts_array_set_length_at(NtsArray *a, double n, size_t width) {
   a->header.length = want;
 }
 
-/* Growing an array of references: the new slots are holes. Capacity first, at
- * least doubled so that growing one at a time stays linear, then every new
- * slot is the sentinel. The array's storage bound is the allocator's, which
- * refuses past `NTS_MAX_LENGTH` by name. */
-static void nts_array_grow_holes(NtsArray *a, uint32_t want) {
-  if (!(want <= (uint32_t)NTS_MAX_LENGTH)) {
-    fprintf(stderr, NTS_REFUSED "an array grown past its storage bound (%u)\n",
-            want);
-    abort();
-  }
-  if (want > a->capacity) {
-    uint32_t doubled = a->capacity * 2u;
-    nts_array_grow_to(a, doubled > want ? doubled : want);
-  }
-  void **items = NTS_ITEMS(a, void *);
-  for (uint32_t at = a->header.length; at < want; at++) {
-    items[at] = NTS_ARRAY_HOLE;
-  }
-  a->header.length = want;
-  a->header.flags |= NTS_ARRAY_HOLEY;
-}
-
 void nts_array_set_length(NtsArray *a, double n) {
   nts_array_set_length_at(a, n, sizeof(double));
 }
@@ -7543,72 +7515,7 @@ static inline void nts_array_set_length_counted(NtsArray *a, double n,
   }
 }
 void nts_array_set_length_ref(NtsArray *a, double n) {
-  if (n > (double)a->header.length && n == nts_to_integer(n) &&
-      n <= 4294967295.0) {
-    nts_array_grow_holes(a, (uint32_t)n);
-    return;
-  }
   nts_array_set_length_counted(a, n, nts_uncount_managed, false);
-}
-
-/* The immortal sentinel a hole in an array of references holds, and the three
- * questions compiled code asks of an element read from a holey array. Not
- * allocated, counted or a collector candidate: its black color is fixed, as
- * `nts_undefined_reference`'s is. */
-static const NtsDescriptor nts_desc_array_hole = {
-    .kind = NTS_KIND_OBJECT, .size = sizeof(NtsHeader), .name = "array-hole"};
-const NtsHeader nts_array_hole = {&nts_desc_array_hole, NTS_IMMORTAL, NTS_BLACK,
-                                  0u};
-
-bool nts_array_hole_is(const void *element) {
-  return element == (const void *)&nts_array_hole;
-}
-
-void *nts_array_hole_read(void *element) {
-  return element == (void *)&nts_array_hole ? NULL : element;
-}
-
-/* A read whose type excludes `undefined` found a hole. The compiler folded
- * that read's uses on the type's word, so answering `undefined` here would
- * reach a test already decided false or a field read through nothing: stopped
- * by name instead, as a read out of range is. */
-void *nts_array_hole_checked(void *element) {
-  if (element == (void *)&nts_array_hole) {
-    fprintf(stderr, NTS_REFUSED "a read of an array hole where the element "
-                                "type excludes `undefined`\n");
-    abort();
-  }
-  return element;
-}
-
-void nts_array_dense(const NtsArray *array) {
-  if (array != NULL && (array->header.flags & NTS_ARRAY_HOLEY) != 0u) {
-    fprintf(stderr, NTS_REFUSED "an array with holes reaching an operation "
-                                "that does not know them\n");
-    abort();
-  }
-}
-
-void nts_array_holes_carried(NtsArray *to, const NtsArray *from) {
-  if (to != NULL && from != NULL) {
-    to->header.flags |= from->header.flags & NTS_ARRAY_HOLEY;
-  }
-}
-
-/* A copy made by iterating (a spread, `Array.from`, a rest element) reads each
- * hole as `undefined`, which an element type that admits it holds as the null
- * pointer: the copy's holes become nulls, and the copy is packed. */
-void nts_array_holes_filled(NtsArray *array) {
-  if (array == NULL || (array->header.flags & NTS_ARRAY_HOLEY) == 0u) {
-    return;
-  }
-  void **items = NTS_ITEMS(array, void *);
-  for (uint32_t at = 0; at < array->header.length; at++) {
-    if (items[at] == NTS_ARRAY_HOLE) {
-      items[at] = NULL;
-    }
-  }
-  array->header.flags &= ~NTS_ARRAY_HOLEY;
 }
 void nts_array_set_length_foreign(NtsArray *a, double n) {
   nts_array_set_length_counted(a, n, nts_array_family(a)->release, true);

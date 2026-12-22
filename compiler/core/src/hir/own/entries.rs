@@ -203,7 +203,6 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         globals: _,
         provider: _,
         backend: _,
-        holey_elements: _,
         entry_unwind: _,
         can_overflow: _,
         targets: _,

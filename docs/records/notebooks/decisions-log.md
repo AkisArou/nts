@@ -6531,29 +6531,3 @@ The hourly count raises a named red line for a wait of at least 15 minutes and
 reports each issue whose measured scratch exceeds 40 GiB on a device used by
 the full check's tree or target. The budget authorizes no deletion and leaves
 admission to the existing disk floor. [Workflow](../../workflow.md#the-machine)
-
-## Holes in an array of references (12-21)
-
-For #1421 the coordinator approved V8's packed and holey elements kinds,
-chosen by proof rather than at run time. `a.length = n` growing an array of
-references fills the new slots with one immortal sentinel, `NTS_ARRAY_HOLE`,
-and sets `NTS_ARRAY_HOLEY` in the header. An element type is holey only where
-a growth by `length` not proved to shrink reaches an array of it; a packed type
-compiles as before. In a holey type, a read whose type admits `undefined`
-answers it, the skipping walks skip the sentinel, `slice` and `concat` carry
-the flag, and a read whose type excludes `undefined` or an operation that does
-not know holes stops by name. The coordinator chose that stop over widening
-the read after lowering, since the lowering has already folded its uses on
-the type; the read that may be undefined despite its type is its own task.
-Number, boolean and erased holes, nullable holes, `in` on arrays, delete,
-stores past the length, `new Array(n)` holes and the walks that read a hole remain follow-ups under #488 (#1742 to #1748).
-[Objects](../../foundations/objects.md#holes)
-
-Review of the first build found two gaps, both closed in the same change. A
-`Sub[]` passed where a `Base[]` is wanted kept its element type packed while
-the growth made `Base` holey, so its reads walked the sentinel: the element
-types every edge relates are now joined before the decision, rather than
-keyed alone. And a spread or `Array.from` copy, made with `slice`, kept the
-holes that iteration reads as `undefined`: a copy by iteration now fills them
-where its element type admits `undefined` and stops by name where it does
-not.

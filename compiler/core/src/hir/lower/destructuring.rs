@@ -1547,20 +1547,15 @@ impl FuncBuilder<'_> {
         let helper = self.slice_helper(element, items, "a rest element")?;
         let from = self.push(OpKind::ConstFloat(at), HirType::NUMBER, origin.clone());
         let to = self.push(OpKind::Length(value), HirType::NUMBER, origin.clone());
-        let tail = self.push(
+        Ok(self.push(
             OpKind::Call {
                 callee: Callee::External(helper.to_owned()),
                 args: vec![value, from, to],
                 frame: None,
             },
             ty,
-            origin.clone(),
-        );
-        let checked = self
-            .rest_target(element)
-            .and_then(|target| self.snapshot.node_types.get(&target).copied());
-        self.iterated_copy(checked, tail, helper, &origin);
-        Ok(tail)
+            origin,
+        ))
     }
 
     /// What a rest element binds: a name, or a pattern destructured again.

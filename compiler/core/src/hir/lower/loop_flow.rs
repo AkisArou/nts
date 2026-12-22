@@ -827,22 +827,6 @@ impl FuncBuilder<'_> {
     /// `continue` — begin the next iteration with what the body has reached.
     ///
     /// It looks past a `switch`, which is not a thing to continue.
-    /// End this iteration where `skip` holds, as a `continue` would, and go on
-    /// in a fresh block where it does not. What a walk that skips holes asks
-    /// before it binds an element (`hir::holes`).
-    pub(super) fn continue_if(&mut self, record: &Loop, skip: ValueId) {
-        let rest = self.new_block();
-        let args = self.carried_now(&record.carried);
-        self.terminate(Terminator::Branch {
-            cond: skip,
-            then_target: record.latch,
-            then_args: args,
-            else_target: rest,
-            else_args: Vec::new(),
-        });
-        self.switch_to(rest);
-    }
-
     pub(super) fn lower_continue(&mut self, id: NodeId) -> Result<(), Diagnostic> {
         let depth = self.enclosing(id, "continue", |it| it.latch.is_some())?;
         // The same as `break`: an iteration that ends early still leaves every

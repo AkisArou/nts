@@ -510,10 +510,7 @@ impl FuncBuilder<'_> {
             }
             // A later operand can mutate the array an earlier spread read.
             // Concatenation copies each source in evaluation order.
-            [_, ..] => {
-                let checked = self.parameter_type_id(call, at);
-                Some(self.combine_supplied_spreads(call, checked, &ty, element, &spread_nodes)?)
-            }
+            [_, ..] => Some(self.combine_supplied_spreads(call, &ty, element, &spread_nodes)?),
         };
         Ok(RestArguments { fixed, spread })
     }
@@ -521,7 +518,6 @@ impl FuncBuilder<'_> {
     fn combine_supplied_spreads(
         &mut self,
         call: NodeId,
-        checked: Option<TypeId>,
         ty: &HirType,
         element: &HirType,
         sources: &[NodeId],
@@ -530,15 +526,13 @@ impl FuncBuilder<'_> {
             .iter()
             .map(|&node| self.spread_absence(node, element))
             .collect();
+        let first = absences[0];
         let origin = self.origin(call);
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        let joined = absences[1..]
-            .iter()
-            .try_fold(absences[0], |joined, &absence| joined.join(absence));
-        if let Some(joined) = joined {
+        if absences.iter().all(|&absence| absence == first) {
             let empty = self.new_rest_array(ty.clone(), zero, &origin);
-            let copies = self.concat_onto(call, checked, element, ty, empty, sources)?;
-            return Ok((copies, joined));
+            let copies = self.concat_onto(call, element, ty, empty, sources)?;
+            return Ok((copies, first));
         }
         let packed = packed_arguments_type();
         let mut combined = self.new_rest_array(packed.clone(), zero, &origin);
@@ -573,8 +567,7 @@ impl FuncBuilder<'_> {
         match (null, undefined) {
             (true, true) => SpreadAbsence::Ambiguous,
             (true, false) => SpreadAbsence::Uniform(Absent::Null),
-            (false, true) => SpreadAbsence::Uniform(Absent::Undefined),
-            (false, false) => SpreadAbsence::Excluded,
+            (false, _) => SpreadAbsence::Uniform(Absent::Undefined),
         }
     }
 
@@ -658,8 +651,7 @@ impl FuncBuilder<'_> {
         if spreads.is_empty() {
             return Ok(array);
         }
-        let checked = self.parameter_type_id(call, at);
-        self.gather_rest_with_spreads(call, checked, element, &ty, array, &spreads)
+        self.gather_rest_with_spreads(call, element, &ty, array, &spreads)
     }
 
     /// Gather positional values that have already reached the rest element's
@@ -725,7 +717,6 @@ impl FuncBuilder<'_> {
     fn gather_rest_with_spreads(
         &mut self,
         call: NodeId,
-        checked: Option<TypeId>,
         element: &HirType,
         ty: &HirType,
         array: ValueId,
@@ -740,7 +731,7 @@ impl FuncBuilder<'_> {
                     .ok_or_else(|| self.unsupported(*spread, "a spread of nothing"))
             })
             .collect::<Result<_, _>>()?;
-        self.concat_onto(call, checked, element, ty, array, &sources)
+        self.concat_onto(call, element, ty, array, &sources)
     }
 
     /// Concatenate each source array onto `array`, at the parameter's element
@@ -749,14 +740,9 @@ impl FuncBuilder<'_> {
     /// Takes the *expressions* rather than the spread nodes around them, because
     /// `apply` supplies its array directly and a spread supplies one wrapped.
     /// One copy of the width rule, which is the part worth not having twice.
-    ///
-    /// A spread iterates its source, so the finished rest array is a copy by
-    /// iteration: marked as [`Self::iterated_copy`] says, by the rest
-    /// parameter's checker type `checked`.
     pub(super) fn concat_onto(
         &mut self,
         call: NodeId,
-        checked: Option<TypeId>,
         element: &HirType,
         ty: &HirType,
         mut array: ValueId,
@@ -797,8 +783,6 @@ impl FuncBuilder<'_> {
             let origin = self.origin(inner);
             array = self.append_rest_array(helper, ty, array, source, origin);
         }
-        let origin = self.origin(call);
-        self.iterated_copy(checked, array, helper, &origin);
         Ok(array)
     }
 

@@ -7573,20 +7573,6 @@
       }
     },
     {
-      "source": "compiler/core/src/hir/holes/holey.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
-      "source": "compiler/core/src/hir/holes/views.rs",
-      "declarations": {
-        "imports": [],
-        "assets": []
-      }
-    },
-    {
       "source": "compiler/core/src/hir/initialized.rs",
       "declarations": {
         "imports": [],
