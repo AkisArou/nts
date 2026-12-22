@@ -10,7 +10,88 @@
 //!
 //! The decision is made for one build mode: `Report::mode`.
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::{Home, Reason, Report, SiteId};
+use crate::hir::{Callee, OpKind, Program, ValueId, escape, undominated_names};
+
+/// The physical storage the lifetime proof can authorize at a live producer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameStorage {
+    Object,
+    String { units: u32 },
+}
+
+/// Indexed by function and value in the immutable revision that was solved.
+/// A missing entry grants no permission.
+#[derive(Default)]
+pub(in crate::hir) struct FramePlan(FxHashMap<(usize, ValueId), Option<FrameStorage>>);
+
+impl FramePlan {
+    pub(super) fn observe(
+        &mut self,
+        function: usize,
+        value: ValueId,
+        storage: Option<FrameStorage>,
+    ) {
+        self.0
+            .entry((function, value))
+            .and_modify(|previous| {
+                if *previous != storage {
+                    *previous = None;
+                }
+            })
+            .or_insert(storage);
+    }
+
+    pub(in crate::hir) fn apply(self, program: &mut Program) -> usize {
+        let mut placed = 0;
+        for ((function, value), storage) in self.0 {
+            let Some(storage) = storage else { continue };
+            let op = &mut program.funcs[function].values[value.0 as usize];
+            match (&mut op.kind, storage) {
+                (OpKind::ObjectNew { frame }, FrameStorage::Object) => *frame = true,
+                (OpKind::Call { frame, .. }, FrameStorage::String { units }) => {
+                    *frame = Some(units);
+                }
+                _ => unreachable!("frame plan applied to a different producer"),
+            }
+            placed += 1;
+        }
+        placed
+    }
+}
+
+/// RC must be able to name the header wherever it releases its fields.
+/// These are placement obligations because a rejected site can become a
+/// collector candidate and so invalidate other sites' frame proofs.
+pub(super) fn release_obligations(program: &Program) -> Vec<FxHashSet<ValueId>> {
+    let by_name: FxHashMap<_, _> = program
+        .funcs
+        .iter()
+        .map(|func| (func.name.as_str(), escape::stores_into(func)))
+        .collect();
+    let stores = |callee: &Callee| match callee {
+        Callee::Direct(name) => Some(by_name.get(name.as_str()).cloned().unwrap_or_default()),
+        _ => None,
+    };
+    program
+        .funcs
+        .iter()
+        .map(|func| {
+            if func
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .any(|&value| matches!(func.value(value).kind, OpKind::ObjectNew { .. }))
+            {
+                undominated_names(func, &program.layouts, &stores)
+            } else {
+                FxHashSet::default()
+            }
+        })
+        .collect()
+}
 
 /// A site's placement and the context that decided it.
 #[derive(Debug, Clone, PartialEq, Eq)]

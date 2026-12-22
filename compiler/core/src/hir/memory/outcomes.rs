@@ -77,13 +77,14 @@ impl<'p> DirectEffects<'p> {
 pub(in crate::hir) enum Exit {
     /// The host can resume or its contract is missing. Keep the transfer.
     Unknown,
-    /// Every entry is terminal: `nts_uncaught` ends the process, so no
-    /// surviving caller observes its payload or anything live at the call,
-    /// and nothing reenters through it (`regions::helper` reads it the same way).
+    /// The product installs no landing. A terminal `nts_uncaught` call never
+    /// returns, never jumps past its caller and keeps no payload beyond the
+    /// call. Placement, regions and verification read the same contract.
     ///
     /// No program code runs after it: `nts_uncaught` (`runtime/c/nts_runtime.c`)
-    /// jumps to a landing only where one is pushed, and only Node-API entries
-    /// push one (a resuming product); otherwise it reads the payload's message,
+    /// writes the payload into a `NtsLanding` and jumps there when one is
+    /// installed. Node-API entries install one and are resuming. Otherwise
+    /// the runtime reads the payload's message,
     /// prints and calls `exit(1)`. The opt-in census `atexit` hook writes
     /// allocator counters without running program code. Native products dispatch
     /// neither process exit listeners nor uncaught exception listeners
@@ -152,8 +153,12 @@ fn intrinsic(op: &Op, by_name: &BTreeMap<&str, usize>, exit: Exit) -> Outcome {
             callee: Callee::External(name),
             ..
         } => runtime::has_exceptional_outcome(name),
-        OpKind::Binary { .. } | OpKind::Unary { .. } => op.ty == HirType::BigInt,
-        OpKind::Param(_)
+        // BigInt's recoverable errors are explicit in HIR. An overflow
+        // of the native representation calls nts_bigint_overflow, which
+        // aborts through nts_refused even if a landing is installed.
+        OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Param(_)
         | OpKind::BlockParam(_)
         | OpKind::ConstInt(_)
         | OpKind::ConstFloat(_)
@@ -478,10 +483,10 @@ fn component_effects(
     Some(effects)
 }
 
-/// Use the report's solved aliases for the receiver's outside provenance.
-/// Erasure is tracked on the existing copy edges, including instantiated
-/// summaries and heap slots. Tainting object identities would also open
-/// independent typed aliases, including every static closure's shared object.
+/// Use the solved aliases to exclude outside receiver provenance. A
+/// virtual call on a typed object uses its concrete layout's slot even
+/// when a local union passed the object through an erased representation.
+/// A closure call through erasure still lacks that typed receiver contract.
 fn closed_receivers<'a>(
     program: &Program,
     graph: &mut Graph,
@@ -504,8 +509,19 @@ fn closed_receivers<'a>(
                 args,
                 ..
             } = &op.kind
+                && let Some(&receiver) = args.first()
             {
-                dispatches.push((function, id, args.first().and_then(|arg| values.get(arg))));
+                let typed_virtual = matches!(
+                    (&op.kind, &body.value(receiver).ty),
+                    (
+                        OpKind::Call {
+                            callee: Callee::Virtual { .. },
+                            ..
+                        },
+                        HirType::Managed(super::super::ManagedType::Object(_))
+                    )
+                );
+                dispatches.push((function, id, values.get(&receiver), typed_virtual));
             }
         }
     }
@@ -522,14 +538,14 @@ fn closed_receivers<'a>(
     }
     let mut closed = BTreeSet::new();
     let mut open = BTreeSet::new();
-    for (function, id, receiver) in dispatches {
+    for (function, id, receiver, typed_virtual) in dispatches {
         let objects = receiver.map_or(0, |node| graph.values[*node].objects.len());
         if !graph.charge_many(objects + 1) {
             return None;
         }
         let confined = receiver.is_some_and(|node| {
             objects != 0
-                && !erased.contains(node)
+                && (typed_virtual || !erased.contains(node))
                 && graph.values[*node].objects.iter().all(|&object| {
                     !graph.is_widened(object) && !graph.objects[graph.representative(object)].open
                 })

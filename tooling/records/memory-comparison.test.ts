@@ -26,7 +26,7 @@ test('the compiler contract validates, and every difference is located with its 
 
 test('a projection that contradicts itself or the wire is an instrument failure',()=>{
  const broken=(edit:(value:any)=>void)=>{const value=contract();edit(value);return ()=>validateComparison(value,RC);};
- assert.throws(broken(value=>{value.comparison.schema=1;}),/version/);
+ assert.throws(broken(value=>{value.comparison.schema=3;}),/foreign placement comparison version/);
  assert.throws(broken(value=>{value.comparison.string_storage[0].units=129;}),/at most 128/);
  assert.throws(()=>validateComparison(contract(),{backend:'llvm',provider:'rc'}),/preparation/);
  assert.throws(broken(value=>{value.comparison.agreeing=0;}),/every context that does not agree is listed/);

@@ -98,6 +98,19 @@ pub(super) fn reaches_site(
     walk_slots(graph, live, Seeds::Included, |info| info.site == Some(site))
 }
 
+/// Sites reachable from names live on a loop feedback edge.
+pub(super) fn held_sites(
+    graph: &mut Graph,
+    live: impl IntoIterator<Item = Node>,
+) -> Option<BTreeSet<usize>> {
+    let mut held = BTreeSet::new();
+    walk_slots(graph, live, Seeds::Included, |info| {
+        held.extend(info.site);
+        false
+    })?;
+    Some(held)
+}
+
 /// Sites of this context held through at least one slot of an incoming
 /// object. A borrowed argument itself is harmless. It still counts if the
 /// walk encounters it again through a slot, including on a cycle.

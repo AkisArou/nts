@@ -74,6 +74,10 @@ export function caught(x: number): number {
 "#;
 
 fn prepared(name: &str, backend: Backend) -> hir::Prepared {
+    prepared_with(name, backend, hir::EntryUnwind::Terminal)
+}
+
+fn prepared_with(name: &str, backend: Backend, entry: hir::EntryUnwind) -> hir::Prepared {
     let root = scratch::ScratchDir::in_target(&format!("cold-regions-{name}"));
     std::fs::create_dir_all(&root).expect("fixture directory");
     std::fs::write(root.join("main.ts"), SOURCE).expect("source");
@@ -88,7 +92,7 @@ fn prepared(name: &str, backend: Backend) -> hir::Prepared {
         .snapshot(&config)
         .expect("capture");
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
-    hir::prepare(&snapshot, backend, hir::EntryUnwind::Terminal).expect("valid HIR")
+    hir::prepare(&snapshot, backend, entry).expect("valid HIR")
 }
 
 fn calls(func: &hir::Func, wanted: impl Fn(&Callee) -> bool) -> usize {
@@ -208,8 +212,21 @@ fn the_jvm_keeps_its_functions_whole() {
 /// The outlined function may place storage in its own frame (the message's
 /// number text does), but nothing it throws may hold that storage.
 #[test]
-fn a_thrown_frame_object_is_invalid() {
-    let mut program = prepared("verify", Backend::C).program;
+fn a_thrown_frame_object_is_invalid_where_a_host_can_resume() {
+    // A terminal `nts_uncaught` never returns and keeps no payload, so only a
+    // resuming product makes a thrown frame object outlive its frame
+    // (memory.md, M9: the product's entry contract governs the lifetime of an
+    // uncaught payload).
+    for (entry, invalid) in [
+        (hir::EntryUnwind::Resuming, true),
+        (hir::EntryUnwind::Terminal, false),
+    ] {
+        thrown_frame_object(entry, invalid);
+    }
+}
+
+fn thrown_frame_object(entry: hir::EntryUnwind, invalid: bool) {
+    let mut program = prepared_with("verify", Backend::C, entry).program;
     assert!(
         hir::verify::verify(&program).is_ok(),
         "the outlined program verifies"
@@ -250,8 +267,9 @@ fn a_thrown_frame_object_is_invalid() {
         args[0] = object;
     }
     cold.blocks[block].ops.insert(at, object);
-    let problems = hir::verify::verify(&program).expect_err("a frame object thrown");
-    assert!(
+    let problems = hir::verify::verify(&program).err().unwrap_or_default();
+    assert_eq!(
+        invalid,
         problems.iter().any(|problem| matches!(
             problem,
             hir::verify::Invalid::OutlinedFrameStorage { func, value }

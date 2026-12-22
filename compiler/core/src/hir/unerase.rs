@@ -223,7 +223,7 @@ pub fn narrow_arrays(
             matches!(func.value(*value).kind, OpKind::ArrayNew { .. })
                 && func.value(*value).ty
                     == HirType::Managed(ManagedType::Array(Box::new(HirType::Erased)))
-                && escapes.is_frame_local(*value)
+                && escapes.is_confined(*value)
         })
         .collect();
     if candidates.is_empty() {

@@ -628,6 +628,10 @@ fn only_closed_roots_prune_a_new_borrowed_adapter_before_counting() {
     // storage proofs are the same kind of later cache.
     base.native_dispatch = None;
     base.inline_strings = hir::string_storage::Proofs::default();
+    let options = hir::PreparationOptions {
+        provider: hir::Memory::ReferenceCounting,
+        ..hir::PreparationOptions::new(hir::backend::Backend::C, hir::EntryUnwind::Terminal)
+    };
     let entries = vec!["direct".to_owned(), "module#init".to_owned()];
     for (label, roots) in [
         ("unknown", None),
@@ -640,12 +644,11 @@ fn only_closed_roots_prune_a_new_borrowed_adapter_before_counting() {
         let foreign_counts = hir::own::holds_foreign_counts(&program);
         let provided = hir::provide(
             &mut program,
-            hir::Memory::ReferenceCounting,
-            hir::backend::Backend::C,
-            true,
+            &options,
             false,
             foreign_counts,
             &mut Vec::new(),
+            None,
         )
         .expect("counting accepts the chosen root contract");
         program.provider = hir::Memory::ReferenceCounting;

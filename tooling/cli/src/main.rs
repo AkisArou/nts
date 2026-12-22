@@ -4515,12 +4515,12 @@ enum Shape {
 }
 
 impl Shape {
-    /// The product installs a surviving landing only for Node-API entries.
-    /// Open library roots and backend identity do not answer this question.
+    /// Node-API installs a surviving landing, and a native host can install
+    /// one before calling a library entry. A standalone executable has no host.
     fn entry_unwind(self) -> hir::EntryUnwind {
         match self {
-            Self::Executable | Self::Library => hir::EntryUnwind::Terminal,
-            Self::Addon => hir::EntryUnwind::Resuming,
+            Self::Executable => hir::EntryUnwind::Terminal,
+            Self::Addon | Self::Library => hir::EntryUnwind::Resuming,
         }
     }
 

@@ -430,7 +430,7 @@
         "object": "object 2"
       }
     ],
-    "schema": 3,
+    "schema": 4,
     "string_storage": [
       {
         "context": "root",

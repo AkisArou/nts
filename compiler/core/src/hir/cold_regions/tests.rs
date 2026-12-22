@@ -1,6 +1,7 @@
 //! The doomed-block fact and the structural rules, on hand-built functions.
 
 use super::{doomed_blocks, frame_leaks, outline_func};
+use crate::hir::memory::outcomes::Exit;
 use crate::hir::{
     Absent, Block, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Program, StringFormat,
     Terminator, ValueId,
@@ -367,7 +368,90 @@ fn a_region_placing_its_own_frame_storage_moves() {
         )),
         "the placement is the outlined function's"
     );
-    assert_eq!(frame_leaks(into), Vec::<ValueId>::new());
+    assert_eq!(frame_leaks(into, Exit::Unknown), Vec::<ValueId>::new());
+}
+
+#[test]
+fn an_outlined_payload_needs_storage_past_a_resuming_entry_only() {
+    let mut func = function("@cold:finish");
+    func.return_type = HirType::Void;
+    func.exported = false;
+    let error_type = crate::hir::TypeId(1);
+    let error = value(
+        &mut func,
+        OpKind::ObjectNew { frame: true },
+        HirType::Managed(ManagedType::Object(error_type)),
+    );
+    let tag = value(
+        &mut func,
+        OpKind::Erase {
+            value: error,
+            absent: Absent::Impossible,
+            slots: Absent::Impossible,
+        },
+        HirType::Erased,
+    );
+    let detail = value(
+        &mut func,
+        OpKind::ConstNull,
+        HirType::Managed(ManagedType::String),
+    );
+    let uncaught = call(&mut func, "nts_uncaught", vec![tag, detail]);
+    func.blocks.push(block(
+        vec![error, tag, detail, uncaught],
+        Terminator::Unreachable,
+    ));
+    let mut caller = function("finish");
+    caller.return_type = HirType::Void;
+    let invoke = value(
+        &mut caller,
+        OpKind::Call {
+            callee: Callee::Direct(func.name.clone()),
+            args: Vec::new(),
+            frame: None,
+        },
+        HirType::Void,
+    );
+    caller
+        .blocks
+        .push(block(vec![invoke], Terminator::Unreachable));
+    for (entry, expected) in [
+        (Some(crate::hir::EntryUnwind::Terminal), Vec::new()),
+        (Some(crate::hir::EntryUnwind::Resuming), vec![tag]),
+        (None, vec![tag]),
+    ] {
+        let program = Program {
+            entry_unwind: entry,
+            funcs: vec![caller.clone(), func.clone()],
+            layouts: vec![crate::hir::Layout {
+                types: vec![error_type],
+                name: "RangeError".to_owned(),
+                fields: Vec::new(),
+                methods: crate::hir::DispatchMethods::default(),
+                interfaces: Vec::new(),
+                base: None,
+            }],
+            outlined: [(func.name.clone(), caller.name.clone())]
+                .into_iter()
+                .collect(),
+            ..Program::default()
+        };
+        assert_eq!(frame_leaks(&func, Exit::of(&program)), expected);
+        let result = crate::hir::verify::verify(&program);
+        if expected.is_empty() {
+            result.expect("a terminal entry verifies");
+        } else {
+            let errors = result.expect_err("a resuming or unknown entry keeps the payload");
+            assert!(
+                errors.iter().any(|error| matches!(
+                    error,
+                    crate::hir::verify::Invalid::OutlinedFrameStorage { func: name, value }
+                        if name == &func.name && *value == tag
+                )),
+                "{errors:?}"
+            );
+        }
+    }
 }
 
 /// Whether `two_throws` with `kind` placed in its message building keeps its

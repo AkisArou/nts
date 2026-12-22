@@ -106,11 +106,14 @@ const MAP_HASH_TYPE: HirType = HirType::Int {
 
 /// Every helper, sorted by name so a lookup is a binary search.
 static SIGNATURES: &[Declared] = &[
+    // The C `nts_access_key_description` formats primitive and symbol keys
+    // and returns NULL for objects. It never runs user code, and allocation
+    // failure aborts. The caller implements the catchable TypeError.
     (
         "nts_access_key_description",
         Some(&[None]),
         None,
-        Raising::MayRaise,
+        Raising::NoRaise,
     ),
     (
         "nts_alloc",

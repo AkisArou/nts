@@ -7,6 +7,16 @@ use nts_frontend_ts::Frontend;
 
 use crate::scratch::ScratchDir;
 
+/// The contents proof's solves. Frame placement's own solve precedes them on
+/// every native preparation, so these tests count only what contents demand.
+fn counting_solves(prepared: &hir::Prepared) -> Vec<&hir::memory::Solve> {
+    prepared
+        .memory_solves
+        .iter()
+        .filter(|solve| solve.revision == SolveRevision::BeforeCounting)
+        .collect()
+}
+
 fn capture(source: &str) -> nts_semantic_schema::SemanticSnapshot {
     let scratch = ScratchDir::in_target("collection-contents");
     let manifest = Utf8Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -47,7 +57,11 @@ fn preparation_names_each_memory_solve_revision() {
             ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
         };
         let scalar = hir::prepare_with(&scalar, &options).expect("scalar prepares");
-        assert_eq!(scalar.memory_solves, []);
+        assert_eq!(scalar.memory_solves.len(), 1);
+        assert_eq!(
+            scalar.memory_solves[0].revision,
+            SolveRevision::BeforeFramePlacement
+        );
         let ordinary = hir::prepare_with(&map, &options).expect("Map prepares");
         let solves = |prepared: &hir::Prepared| {
             prepared
@@ -59,13 +73,19 @@ fn preparation_names_each_memory_solve_revision() {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(solves(&ordinary), [SolveRevision::BeforeCounting]);
+        assert_eq!(
+            solves(&ordinary),
+            [
+                SolveRevision::BeforeFramePlacement,
+                SolveRevision::BeforeCounting
+            ]
+        );
         let diagnostic = hir::RawProgram::lower(&map, options.entry_files, options.foreign)
             .into_unverified_with_memory(&hir::PreparationOptions::from(&options));
         assert_eq!(
             solves(&diagnostic),
             [
-                SolveRevision::BeforeLegacyPlacement,
+                SolveRevision::BeforeFramePlacement,
                 SolveRevision::BeforeCounting,
             ]
         );
@@ -148,11 +168,11 @@ fn a_global_record_read_needs_only_an_explicit_census() {
             if name == "nts_map_get"
             && matches!(lookup.value(args[0]).kind, OpKind::GlobalGet(_)))
     }));
-    assert_eq!(ordinary.memory_solves.len(), 0);
+    assert_eq!(counting_solves(&ordinary).len(), 0);
 
     let observed = hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
         .into_unverified_with_contents(&hir::PreparationOptions::from(&options));
-    let [solve] = observed.memory_solves.as_slice() else {
+    let [solve] = counting_solves(&observed)[..] else {
         panic!("the contents census requests exactly one solve");
     };
     assert_eq!(solve.revision, SolveRevision::BeforeCounting);
@@ -180,7 +200,7 @@ fn a_local_numeric_record_read_demands_cleanup_proof() {
         ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
     };
     let prepared = hir::prepare_with(&snapshot, &options).expect("local Record prepares");
-    assert_eq!(prepared.memory_solves.len(), 1);
+    assert_eq!(counting_solves(&prepared).len(), 1);
     assert!(
         prepared
             .contents
@@ -211,7 +231,7 @@ fn a_record_read_demands_numeric_proof_only_when_it_feeds_the_accumulator() {
             "
         ));
         let prepared = hir::prepare_with(&snapshot, &options).expect("Record prepares");
-        assert_eq!(prepared.memory_solves.len(), solves, "{addend}");
+        assert_eq!(counting_solves(&prepared).len(), solves, "{addend}");
     }
 }
 

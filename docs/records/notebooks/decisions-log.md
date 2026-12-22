@@ -6660,3 +6660,20 @@ replay receipt that validation holds to the raw. Validation reports are version
 7, without the index binding; version 6 reports still read. Reading reports
 back shares their parsed table values instead of copying each on every lookup.
 
+## Frame placement seals the collector descriptors (12-22)
+
+For #1045 the coordinator approved placing native frames from the shared
+memory analysis. The prepared program's cyclic layouts and buffered
+allocations must stay within the analysis's descriptor proof. Native
+preparation checks emission's descriptor answer and refuses growth. It
+replays late rewrites only on failure to name the first pass that grew the
+bound. Cold outlining reconstructs a terminal-only tag in the outlined body
+to keep the synthetic call within that bound. [Memory](../../foundations/memory.md#decisions)
+
+## Outlined payloads follow the product entry contract (12-22)
+
+For #1045 the coordinator approved sharing the product's exit contract
+between placement and verification of outlined bodies. A terminal
+`nts_uncaught` can read its payload in the outlined frame until exit.
+A library or Node addon can be called with a `NtsLanding`. It keeps the
+payload past the frame and must use heap storage. [Memory](../../foundations/memory.md#decisions)

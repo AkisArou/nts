@@ -38,7 +38,7 @@ fn report(prepared: &hir::Prepared, preparation: &str) -> Value {
         .iter()
         .map(|solve| {
             let revision = match solve.revision {
-                SolveRevision::BeforeLegacyPlacement => "before legacy placement",
+                SolveRevision::BeforeFramePlacement => "before frame placement",
                 SolveRevision::BeforeCounting => "before counting",
             };
             json!({"revision": revision, "work": solve.work})

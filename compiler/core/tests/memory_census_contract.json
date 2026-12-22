@@ -26,7 +26,7 @@
   ],
   "uncompiled_functions": 0,
   "census": {
-    "schema": 1,
+    "schema": 2,
     "failure": {
       "kind": "outside",
       "detail": "detail"
@@ -169,6 +169,10 @@
               {
                 "kind": "storage_bound_unproved",
                 "detail": null
+              },
+              {
+                "kind": "frame_release_unproved",
+                "detail": "detail"
               },
               {
                 "kind": "runtime_root_contract",
@@ -538,6 +542,11 @@
       },
       {
         "kind": "edge_budget",
+        "sites": 1,
+        "contexts": 1
+      },
+      {
+        "kind": "frame_release_unproved",
         "sites": 1,
         "contexts": 1
       },

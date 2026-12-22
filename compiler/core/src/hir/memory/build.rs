@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact};
 use super::super::{
-    BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator, UnOp,
-    ValueId, cfg, facts, liveness, own, reachable, regions, runtime, tables, verify,
+    BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator,
+    TypeId, UnOp, ValueId, cfg, facts, liveness, own, reachable, regions, runtime, tables, verify,
 };
 use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot, Watch};
 use super::lifetime::{self, Bound, Exposure};
@@ -1428,7 +1428,7 @@ mod tests {
         assert!(whole.failure.is_none(), "{:?}", whole.failure);
         let walk = stage(&whole, "collector-roots").expect("the roots stage");
         assert!(walk > 0, "{:?}", whole.stages);
-        let needed = whole.work - before;
+        let needed = whole.work - before - stage(&whole, "store-order").unwrap_or(0);
         let (_, exact) = run(Some(needed));
         assert!(exact.failure.is_none(), "{:?}", exact.stages);
         assert!(exact.sites.iter().any(|site| site.home == Home::Frame));
@@ -2789,7 +2789,7 @@ mod tests {
         build.body(context);
         build.graph.solve();
         // Enough to finish the merged chains, the frontiers and lifetime
-        // propagation, not the later event index.
+        // propagation, not the final proof inventory and collector walk.
         build.graph.work_limit = build.graph.work + 6;
         let report = build.finish(Memory::ReferenceCounting);
         println!(
@@ -2995,7 +2995,7 @@ struct Allocation {
     /// its CFG is unknown): one activation can run it more than once.
     cyclic_block: Option<BlockId>,
     /// A cyclic producer proved to have no live older instance at this op.
-    loop_nonoverlap: Option<BlockId>,
+    loop_nonoverlap: Option<LoopWitness>,
     /// Growth storage, reallocated as its owner grows.
     backing: bool,
     fallback: bool,
@@ -3033,10 +3033,27 @@ impl ContentsOpen {
 
 type FixedArrayArguments<'a> = dyn Fn(&Func, &Callee, &[ValueId]) -> Vec<usize> + 'a;
 
-// Successful construction enumerates the same contexts from the call index
-// on each solve. Use their identities, not their printed names.
-type LoopProofs = BTreeMap<usize, BTreeSet<(ValueId, Storage)>>;
+#[derive(Clone, Copy, Debug)]
+enum LoopWitness {
+    Producer(BlockId),
+    Feedback,
+}
+
 type ActivationProofs = BTreeSet<(usize, ValueId, Storage)>;
+
+fn runtime_call(kind: &OpKind) -> Option<&str> {
+    match kind {
+        OpKind::Call {
+            callee: Callee::External(name),
+            ..
+        } => Some(name),
+        OpKind::Call {
+            callee: Callee::Native(target),
+            ..
+        } => Some(&target.name),
+        _ => None,
+    }
+}
 
 struct LifetimeInputs {
     fences: outcomes::Fences,
@@ -3116,7 +3133,6 @@ struct Builder<'p> {
     foreign_counts: ForeignCounts,
     parameters: Vec<Vec<(ValueId, u32)>>,
     allocations: Vec<Allocation>,
-    loop_proofs: LoopProofs,
     roots: Vec<(Node, Exposure)>,
     outside_results: BTreeMap<Node, &'p HirType>,
     outside_inputs: BTreeMap<Node, (Object, Option<&'p HirType>)>,
@@ -3157,15 +3173,44 @@ pub(super) fn analyze(
     limits: Limits,
     foreign_counts: bool,
 ) -> Report {
-    solve(Builder::with_loop_proofs(
+    let cycles = (provider == Memory::ReferenceCounting)
+        .then(|| roots::descriptors(program))
+        .flatten();
+    let result = placement(
+        program,
+        provider,
+        limits,
+        foreign_counts,
+        cycles.as_ref(),
+        true,
+    );
+    let Some(report) = result.report else {
+        unreachable!("the report was requested");
+    };
+    report
+}
+
+pub(in crate::hir) struct Placement {
+    pub plan: super::placement::FramePlan,
+    pub work: usize,
+    pub report: Option<Report>,
+}
+
+pub(super) fn placement(
+    program: &Program,
+    provider: Memory,
+    limits: Limits,
+    foreign_counts: bool,
+    cycles: Option<&super::super::Cycles>,
+    observe: bool,
+) -> Placement {
+    solve(Builder::with_foreign_counts(
         program,
         limits,
         Purpose::MemoryReport,
         foreign_counts.into(),
-        LoopProofs::new(),
-        Vec::new(),
     ))
-    .finish(provider)
+    .finish_placement(provider, cycles, observe)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3191,13 +3236,11 @@ pub(super) fn contents(
     limits: Limits,
     foreign_counts: bool,
 ) -> ContentsProjection {
-    let mut build = solve(Builder::with_loop_proofs(
+    let mut build = solve(Builder::with_foreign_counts(
         program,
         limits,
         Purpose::Contents,
         foreign_counts.into(),
-        LoopProofs::new(),
-        Vec::new(),
     ));
     match build.project_contents() {
         Some(mut projection) => {
@@ -5413,23 +5456,19 @@ impl<'p> Builder<'p> {
     }
 
     fn new(program: &'p Program, limits: Limits, purpose: Purpose) -> Self {
-        Self::with_loop_proofs(
+        Self::with_foreign_counts(
             program,
             limits,
             purpose,
             own::holds_foreign_counts(program).into(),
-            LoopProofs::new(),
-            Vec::new(),
         )
     }
 
-    fn with_loop_proofs(
+    fn with_foreign_counts(
         program: &'p Program,
         limits: Limits,
         purpose: Purpose,
         foreign_counts: ForeignCounts,
-        loop_proofs: LoopProofs,
-        mut stages: Vec<(String, usize)>,
     ) -> Self {
         let index = FunctionIndex::of(program);
         let calls = CallGraph::of(program, purpose, foreign_counts.is_present());
@@ -5453,8 +5492,7 @@ impl<'p> Builder<'p> {
             input.saturating_mul(limits.edges_per_operation),
         );
         let index_work = calls.work.saturating_add(index.work);
-        let prior_work = stages.iter().map(|(_, work)| *work).sum::<usize>();
-        graph.work = prior_work.saturating_add(index_work);
+        graph.work = index_work;
         graph.failure = index.failure;
         if graph.work > graph.work_limit {
             graph.failure.get_or_insert(Reason::WorkBudget);
@@ -5462,7 +5500,7 @@ impl<'p> Builder<'p> {
         graph.alias_limit = limits.aliases_per_value;
         let globals = program.globals.iter().map(|_| graph.node()).collect();
         let parameters = parameters(program, &mut graph, &index.cycles);
-        stages.push(("call-and-cfg-index".to_owned(), index_work));
+        let stages = vec![("call-and-cfg-index".to_owned(), index_work)];
         let mut build = Self {
             program,
             limits,
@@ -5491,7 +5529,6 @@ impl<'p> Builder<'p> {
             foreign_counts,
             parameters,
             allocations: Vec::new(),
-            loop_proofs,
             roots: Vec::new(),
             outside_results: BTreeMap::new(),
             outside_inputs: BTreeMap::new(),
@@ -5845,12 +5882,7 @@ impl<'p> Builder<'p> {
             Some((block, true)) => Some(block),
             None => Some(BlockId(u32::MAX)),
         };
-        let loop_nonoverlap = cyclic_block.filter(|_| {
-            self.loop_proofs
-                .get(&context)
-                .is_some_and(|sites| sites.contains(&(id, storage)))
-        });
-        let older = (repeated && loop_nonoverlap.is_none()).then(|| {
+        let older = repeated.then(|| {
             let older_value = self.graph.node();
             let older = self.graph.object(
                 ObjectInfo {
@@ -5878,7 +5910,7 @@ impl<'p> Builder<'p> {
             older,
             repeated,
             cyclic_block,
-            loop_nonoverlap,
+            loop_nonoverlap: None,
             backing: false,
             fallback: self.contexts[context].fallback,
         });
@@ -5928,6 +5960,31 @@ impl<'p> Builder<'p> {
                 .push((layout, field));
         }
         true
+    }
+
+    /// Loads every arm's field of `object` into `into`. Outside array layout
+    /// selection, an arm the layouts cannot resolve makes the read opaque.
+    fn load_arms(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        object: ValueId,
+        arms: &[(TypeId, u32)],
+        into: Node,
+    ) {
+        let base = self.value(context, object);
+        let mut resolved = true;
+        for &(ty, field) in arms {
+            resolved &= self.load_field(
+                base,
+                &HirType::Managed(ManagedType::Object(ty)),
+                field,
+                into,
+            );
+        }
+        if !resolved && self.purpose != Purpose::ArrayLayout {
+            self.opaque(context, id, &[object], "unresolved field read");
+        }
     }
 
     fn opaque(&mut self, context: usize, id: ValueId, args: &[ValueId], label: &str) {
@@ -6398,37 +6455,41 @@ impl<'p> Builder<'p> {
                     self.opaque(context, id, &[*object, *value], "unresolved field write");
                 }
             }
-            OpKind::SharedFieldGet { value, arms, field }
-                if self.purpose == Purpose::ArrayLayout =>
-            {
-                for ty in arms {
-                    self.load_field(
-                        self.value(context, *value),
-                        &HirType::Managed(ManagedType::Object(*ty)),
-                        *field,
-                        into,
-                    );
-                }
+            // A union's field read or write over several layouts is each
+            // arm's own field access through the same erased value. Array
+            // layout selection only gathers the loads it can resolve.
+            OpKind::SharedFieldGet { value, arms, field } => {
+                let arms: Vec<_> = arms.iter().map(|ty| (*ty, *field)).collect();
+                self.load_arms(context, id, *value, &arms, into);
             }
-            OpKind::OpenFieldGet { object, arms } if self.purpose == Purpose::ArrayLayout => {
-                for arm in arms {
-                    self.load_field(
-                        self.value(context, *object),
-                        &HirType::Managed(ManagedType::Object(arm.ty)),
-                        arm.field,
-                        into,
-                    );
-                }
+            OpKind::OpenFieldGet { object, arms } => {
+                let arms: Vec<_> = arms.iter().map(|arm| (arm.ty, arm.field)).collect();
+                self.load_arms(context, id, *object, &arms, into);
             }
             OpKind::OpenFieldSet {
                 object,
                 arms,
                 value,
-            } if self.purpose == Purpose::ArrayLayout => {
-                for arm in arms {
-                    if let Some(slot) =
+            } => {
+                let slots: Vec<_> = arms
+                    .iter()
+                    .map(|arm| {
                         self.field(&HirType::Managed(ManagedType::Object(arm.ty)), arm.field)
+                    })
+                    .collect();
+                if self.purpose != Purpose::ArrayLayout && slots.iter().any(Option::is_none) {
+                    self.opaque(context, id, &[*object, *value], "unresolved field write");
+                } else {
+                    if self.purpose == Purpose::Contents
+                        && function.value(*value).ty == HirType::Erased
                     {
+                        self.open_contents(self.value(context, *value), ContentsOpen::ErasedField);
+                    }
+                    for slot in slots.into_iter().flatten() {
+                        self.contexts[context]
+                            .effects
+                            .writes
+                            .insert(format!("{slot:?}"));
                         self.graph.store(
                             self.value(context, *object),
                             slot,
@@ -8273,12 +8334,10 @@ impl<'p> Builder<'p> {
     fn collector_roots(
         &self,
         provider: Memory,
+        cycles: Option<&super::super::Cycles>,
         reasons: &[BTreeSet<Reason>],
         objects: &[Vec<Object>],
     ) -> (Vec<Option<roots::Held>>, roots::RootWork) {
-        let cycles = (provider == Memory::ReferenceCounting)
-            .then(|| roots::descriptors(self.program))
-            .flatten();
         let mut site_of: BTreeMap<&SiteId, usize> = BTreeMap::new();
         let mut candidates = Vec::with_capacity(self.allocations.len());
         for (index, allocation) in self.allocations.iter().enumerate() {
@@ -8289,12 +8348,7 @@ impl<'p> Builder<'p> {
             // collector buffers on its own.
             let buffered = self.graph.failure.is_none()
                 && allocation.id.storage != Storage::CallStorage
-                && roots::buffered(
-                    provider,
-                    cycles.as_ref(),
-                    function,
-                    ValueId(allocation.id.value),
-                );
+                && roots::buffered(provider, cycles, function, ValueId(allocation.id.value));
             candidates.push(roots::Candidate {
                 objects: &objects[index],
                 site,
@@ -8393,84 +8447,45 @@ impl<'p> Builder<'p> {
         }
     }
 
+    #[cfg(test)]
     fn finish(self, provider: Memory) -> Report {
-        let (build, inputs, activation) = self.refine_instances(provider);
-        build.report(provider, inputs, &activation)
+        let cycles = (provider == Memory::ReferenceCounting)
+            .then(|| roots::descriptors(self.program))
+            .flatten();
+        let Some(report) = self
+            .finish_placement(provider, cycles.as_ref(), true)
+            .report
+        else {
+            unreachable!("the report was requested");
+        };
+        report
     }
 
-    /// Certify on the conservative graph. A narrower solve cannot justify
-    /// removing an instance it never included in the first place.
-    fn refine_instances(mut self, provider: Memory) -> (Self, LifetimeInputs, ActivationProofs) {
-        let inputs = self.analyze_lifetimes();
-        let activation_start = self.graph.work;
-        let mut activation = self.prove_activation_instances(&inputs.lifetimes.bounds);
-        let activation_work = self.graph.work - activation_start;
-        self.stages
-            .push(("activation-instance-proof".to_owned(), activation_work));
-        let start = self.graph.work;
-        let mut proofs = self.prove_loop_instances(&inputs.lifetimes.bounds);
-        if provider == Memory::ReferenceCounting
-            && (!proofs.is_empty() || !activation.is_empty())
-            && self.graph.charge_many(
-                self.graph
-                    .objects
-                    .len()
-                    .saturating_add(self.allocations.len()),
-            )
-        {
-            // Buffered cycles can survive the last program read. Seal the
-            // proofs with the collector's reach on the graph that still has
-            // both instances and all the original placement obligations.
-            let sites = self.site_obligations(
-                &inputs.lifetimes.bounds,
-                &inputs.intervals,
-                &ActivationProofs::new(),
-            );
-            let (held, _) = self.collector_roots(provider, &sites.reasons, &sites.objects);
-            for (allocation, held) in self.allocations.iter().zip(held) {
-                if held.is_some() {
-                    if let Some(sites) = proofs.get_mut(&allocation.context) {
-                        sites.remove(&(ValueId(allocation.id.value), allocation.id.storage));
-                    }
-                    activation.remove(&allocation.activation_key());
-                }
-            }
-            proofs.retain(|_, sites| !sites.is_empty());
-        }
-        if proofs.is_empty() || self.graph.failure.is_some() {
-            self.stages
-                .push(("loop-instance-proof".to_owned(), self.graph.work - start));
-            return (self, inputs, activation);
-        }
-
-        let (program, limits, purpose, foreign_counts, prior_work) = (
-            self.program,
-            self.limits,
-            self.purpose,
-            self.foreign_counts,
-            self.graph.work,
-        );
-        drop(inputs);
-        drop(self);
-        // The entire conservative solve paid for refinement. Keep its
-        // activation walk visible without charging it again.
-        let prior_stages = vec![
-            ("activation-instance-proof".to_owned(), activation_work),
-            (
-                "loop-instance-proof".to_owned(),
-                prior_work - activation_work,
-            ),
-        ];
-        let mut refined = solve(Self::with_loop_proofs(
-            program,
-            limits,
-            purpose,
-            foreign_counts,
-            proofs,
-            prior_stages,
+    fn finish_placement(
+        self,
+        provider: Memory,
+        cycles: Option<&super::super::Cycles>,
+        observe: bool,
+    ) -> Placement {
+        let refused = if provider == Memory::ReferenceCounting && self.graph.failure.is_none() {
+            super::placement::release_obligations(self.program)
+        } else {
+            Vec::new()
+        };
+        let mut build = self;
+        let inputs = build.analyze_lifetimes();
+        let start = build.graph.work;
+        let activation = build.prove_activation_instances(&inputs.lifetimes.bounds);
+        build.stages.push((
+            "activation-instance-proof".to_owned(),
+            build.graph.work - start,
         ));
-        let inputs = refined.analyze_lifetimes();
-        (refined, inputs, activation)
+        let start = build.graph.work;
+        build.prove_loop_instances(&inputs.lifetimes.bounds, &activation);
+        build
+            .stages
+            .push(("loop-instance-proof".to_owned(), build.graph.work - start));
+        build.placement(provider, inputs, activation, cycles, &refused, observe)
     }
 
     fn prove_activation_instances(&mut self, bounds: &[Bound]) -> ActivationProofs {
@@ -8530,10 +8545,9 @@ impl<'p> Builder<'p> {
         proofs
     }
 
-    fn prove_loop_instances(&mut self, bounds: &[Bound]) -> LoopProofs {
-        let mut proofs = LoopProofs::new();
+    fn prove_loop_instances(&mut self, bounds: &[Bound], activation: &ActivationProofs) {
         if self.graph.failure.is_some() {
-            return proofs;
+            return;
         }
         let mut candidates = BTreeMap::<_, BTreeMap<_, BTreeMap<_, _>>>::new();
         for (site, allocation) in self.allocations.iter().enumerate() {
@@ -8541,9 +8555,9 @@ impl<'p> Builder<'p> {
                 continue;
             };
             let context = &self.contexts[allocation.context];
-            // External storage and an activation merged with its descendants
-            // can hold references outside this function's local live names.
-            if context.repeats.own
+            // Prove exclusions for overlapping activations and for another
+            // pass through the loop independently, on the same alias graph.
+            if (context.repeats.own && !activation.contains(&allocation.activation_key()))
                 || bounds[allocation.object] != Bound::Frame(allocation.context)
                 || bounds[older] != Bound::Frame(allocation.context)
                 || self.graph.is_widened(allocation.object)
@@ -8557,7 +8571,7 @@ impl<'p> Builder<'p> {
                 continue;
             }
             if !self.graph.charge() {
-                return proofs;
+                return;
             }
             candidates
                 .entry(context.function)
@@ -8575,30 +8589,50 @@ impl<'p> Builder<'p> {
                 Err(failure) => {
                     let _ = failure.for_optional();
                     self.graph.failure.get_or_insert(Reason::WorkBudget);
-                    return proofs;
+                    return;
                 }
             };
+            let mut feedback = BTreeMap::new();
             for ((context, block), sites) in blocks {
-                if !self.prove_loop_block(context, block, live.live_out(block), &sites, &mut proofs)
+                if !self.prove_loop_block(context, block, live.live_out(block), &sites) {
+                    return;
+                }
+                if self.contexts[context].effects.suspension
+                    || sites
+                        .values()
+                        .all(|&site| self.allocations[site].loop_nonoverlap.is_some())
                 {
-                    return proofs;
+                    continue;
+                }
+                let held = match feedback.entry(context) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let Some(held) = self.sites_on_loop_feedback(context, &live) else {
+                            return;
+                        };
+                        entry.insert(held)
+                    }
+                };
+                for &site in sites.values() {
+                    let witness = &mut self.allocations[site].loop_nonoverlap;
+                    if witness.is_none() && !held.contains(&site) {
+                        *witness = Some(LoopWitness::Feedback);
+                    }
                 }
             }
         }
-        proofs
     }
 
     fn prove_loop_block(
         &mut self,
         context_index: usize,
-        block: BlockId,
+        block_id: BlockId,
         live_out: &rustc_hash::FxHashSet<ValueId>,
         sites: &BTreeMap<ValueId, usize>,
-        proofs: &mut LoopProofs,
     ) -> bool {
         let context = &self.contexts[context_index];
         let function = &self.program.funcs[context.function];
-        let block = &function.blocks[block.0 as usize];
+        let block = &function.blocks[block_id.0 as usize];
         // The lowered raise test is an ordinary branch in this CFG. Its
         // exceptional continuation contributes live-out and edge operands.
         let operands = super::super::operands_of_terminator(&block.terminator);
@@ -8621,10 +8655,8 @@ impl<'p> Builder<'p> {
                 let roots = before.iter().map(|value| context.values[value]);
                 match lifetime::reaches_site(&mut self.graph, roots, site) {
                     Some(false) => {
-                        proofs
-                            .entry(context_index)
-                            .or_default()
-                            .insert((id, self.allocations[site].id.storage));
+                        self.allocations[site].loop_nonoverlap =
+                            Some(LoopWitness::Producer(block_id));
                     }
                     Some(true) => {}
                     None => return false,
@@ -8638,6 +8670,42 @@ impl<'p> Builder<'p> {
         true
     }
 
+    fn sites_on_loop_feedback(
+        &mut self,
+        at: usize,
+        live: &liveness::Liveness,
+    ) -> Option<BTreeSet<usize>> {
+        let context = &self.contexts[at];
+        let body = &self.program.funcs[context.function];
+        let cfg = self.cycles[context.function].as_ref().ok()?;
+        let mut roots = BTreeSet::new();
+        for (index, block) in body.blocks.iter().enumerate() {
+            let from = BlockId(u32::try_from(index).ok()?);
+            let successors = cfg.successors(from)?;
+            if !self.graph.charge_many(1 + successors.len()) {
+                return None;
+            }
+            // Removing edges that don't advance the block number leaves
+            // an acyclic CFG. Every path from one execution of a producer
+            // to its next execution crosses at least one of these edges.
+            if successors.iter().all(|target| target.0 > from.0) {
+                continue;
+            }
+            let operands = super::super::operands_of_terminator(&block.terminator);
+            let out = live.live_out(from);
+            if !self.graph.charge_many(out.len() + operands.len()) {
+                return None;
+            }
+            roots.extend(
+                out.iter()
+                    .copied()
+                    .chain(operands)
+                    .map(|id| context.values[&id]),
+            );
+        }
+        lifetime::held_sites(&mut self.graph, roots)
+    }
+
     fn one_instance(
         &self,
         allocation: &Allocation,
@@ -8645,20 +8713,21 @@ impl<'p> Builder<'p> {
         provider: Memory,
         activation_local: bool,
     ) -> Multiplicity {
-        let mut cause = allocation.loop_nonoverlap.map_or_else(
-            || "acyclic placed producer".to_owned(),
-            |block| {
-                let collector = if provider == Memory::ReferenceCounting {
-                    " and no buffered collector root reaches the site"
-                } else {
-                    ""
-                };
-                format!(
-                    "live-before values at the producer in bb{} reach no older instance through points-to or slots{collector}",
-                    block.0
-                )
-            },
-        );
+        let collector = if provider == Memory::ReferenceCounting {
+            " and no buffered collector root reaches the site"
+        } else {
+            ""
+        };
+        let mut cause = match allocation.loop_nonoverlap {
+            None => "acyclic placed producer".to_owned(),
+            Some(LoopWitness::Producer(block)) => format!(
+                "live-before values at the producer in bb{} reach no older instance through points-to or slots{collector}",
+                block.0
+            ),
+            Some(LoopWitness::Feedback) => format!(
+                "live values on loop feedback edges reach no older instance through points-to or slots{collector}"
+            ),
+        };
         if activation_local {
             cause.push_str(", no incoming object reaches an instance through a holding slot");
             if provider == Memory::ReferenceCounting {
@@ -8676,10 +8745,12 @@ impl<'p> Builder<'p> {
     /// The placement obligations that seed the collector's walk, shared by
     /// the conservative loop proof and the graph published in the report.
     fn site_obligations(
-        &self,
+        &mut self,
+        provider: Memory,
         bounds: &[Bound],
         intervals: &Intervals,
         activation: &ActivationProofs,
+        refused: &[rustc_hash::FxHashSet<ValueId>],
     ) -> SiteObligations {
         let mut reasons = vec![BTreeSet::new(); self.allocations.len()];
         let mut objects = vec![Vec::new(); self.allocations.len()];
@@ -8724,6 +8795,15 @@ impl<'p> Builder<'p> {
             if repetition.is_some() {
                 reasons.insert(Reason::RepeatedInstances);
             }
+            if allocation.id.storage == Storage::Object
+                && refused
+                    .get(self.contexts[allocation.context].function)
+                    .is_some_and(|values| values.contains(&ValueId(allocation.id.value)))
+            {
+                reasons.insert(Reason::FrameReleaseUnproved(
+                    "the allocation does not dominate every RC release name".to_owned(),
+                ));
+            }
             let units = if self.graph.failure.is_none() {
                 super::storage::string_frame_units(
                     &self.program.funcs[self.contexts[allocation.context].function],
@@ -8741,6 +8821,9 @@ impl<'p> Builder<'p> {
                 reasons.insert(Reason::ManualStorage);
             }
         }
+        if provider == Memory::ReferenceCounting && self.graph.failure.is_none() {
+            self.require_release_names(&mut reasons);
+        }
         SiteObligations {
             reasons,
             repetitions,
@@ -8749,16 +8832,119 @@ impl<'p> Builder<'p> {
         }
     }
 
+    /// External calls can store or project a reference without an edge in
+    /// RC's local name relation. Follow the actual store and result facts
+    /// from this solve. Any reachable object whose fields require cleanup
+    /// needs a heap header until RC can follow those names.
+    fn require_release_names(&mut self, reasons: &mut [BTreeSet<Reason>]) {
+        let counted_layouts: Vec<_> = self
+            .program
+            .layouts
+            .iter()
+            .map(|layout| layout.fields.iter().any(|field| field.ty.is_counted()))
+            .collect();
+        let needs_release = |site: usize| {
+            let allocation = &self.allocations[site];
+            let func = &self.program.funcs[self.contexts[allocation.context].function];
+            allocation.id.storage == Storage::Object
+                && matches!(&func.value(ValueId(allocation.id.value)).ty,
+                    HirType::Managed(ManagedType::Object(ty))
+                    if self.layouts.get(ty).is_some_and(|&layout| counted_layouts[layout]))
+        };
+        if !(0..reasons.len()).any(|site| reasons[site].is_empty() && needs_release(site)) {
+            return;
+        }
+        let mut sources = Vec::new();
+        for store in &self.graph.stores {
+            let func = &self.program.funcs[self.contexts[store.origin.context].function];
+            if runtime_call(&func.value(store.origin.value).kind).is_some() {
+                sources.push((store.version, store.origin));
+            }
+        }
+        for (index, context) in self.contexts.iter().enumerate() {
+            let func = &self.program.funcs[context.function];
+            for (&value, &node) in &context.values {
+                let op = func.value(value);
+                if op.ty.may_hold_a_reference() && runtime_call(&op.kind).is_some() {
+                    sources.push((
+                        node,
+                        super::events::Origin {
+                            context: index,
+                            value,
+                        },
+                    ));
+                }
+            }
+        }
+        let mut seen = vec![false; self.graph.objects.len()];
+        let mut pending = VecDeque::new();
+        for (node, origin) in sources {
+            if !self
+                .graph
+                .charge_many(1 + self.graph.values[node].objects.len())
+            {
+                return;
+            }
+            for &object in &self.graph.values[node].objects {
+                let info = &self.graph.objects[object];
+                // Creating a fresh container defines its first SSA name. Its
+                // later direct stores are already visible to RC.
+                if info.site.is_some_and(|site| {
+                    info.context == origin.context
+                        && self.allocations[site].id.value == origin.value.0
+                }) {
+                    continue;
+                }
+                pending.push_back((object, origin));
+            }
+        }
+        while let Some((object, origin)) = pending.pop_front() {
+            let class = self.graph.representative(object);
+            if std::mem::replace(&mut seen[class], true) {
+                continue;
+            }
+            let members = self.graph.class_members(class);
+            let children: Vec<_> = self
+                .graph
+                .slots
+                .range((class, Slot::Field(String::new()))..(class + 1, Slot::Field(String::new())))
+                .flat_map(|(_, node)| self.graph.values[*node].objects.iter().copied())
+                .collect();
+            if !self.graph.charge_many(1 + members.len() + children.len()) {
+                return;
+            }
+            for &member in self.graph.class_members(class) {
+                if let Some(site) = self.graph.objects[member].site
+                    && reasons[site].is_empty()
+                    && needs_release(site)
+                {
+                    let func = &self.program.funcs[self.contexts[origin.context].function];
+                    let Some(name) = runtime_call(&func.value(origin.value).kind) else {
+                        unreachable!("only runtime and native calls seed unnameable aliases");
+                    };
+                    reasons[site].insert(Reason::FrameReleaseUnproved(format!(
+                        "{name} at {}:%{}",
+                        func.name, origin.value.0
+                    )));
+                }
+            }
+            pending.extend(children.into_iter().map(|child| (child, origin)));
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one detachment of the solved graph into canonical diagnostic tables"
     )]
-    fn report(
+    fn placement(
         mut self,
         provider: Memory,
         inputs: LifetimeInputs,
-        activation: &ActivationProofs,
-    ) -> Report {
+        mut activation: ActivationProofs,
+        cycles: Option<&super::super::Cycles>,
+        refused: &[rustc_hash::FxHashSet<ValueId>],
+        observe: bool,
+    ) -> Placement {
         let LifetimeInputs {
             fences,
             outcomes,
@@ -8766,10 +8952,6 @@ impl<'p> Builder<'p> {
             intervals,
             mut lifetimes,
         } = inputs;
-        let start = self.graph.work;
-        let (mut captures, event_changes, memory_events) = self.store_order(&lifetimes, &fences);
-        self.stages
-            .push(("store-order".to_owned(), self.graph.work - start));
         // Charge optional detachment before cloning aliases and symbolic
         // rows. Top inventories remain mandatory after a failed analysis.
         let report_start = self.graph.work;
@@ -8810,28 +8992,90 @@ impl<'p> Builder<'p> {
         }
         self.stages
             .push(("collector-roots".to_owned(), self.graph.work - roots_start));
+        let SiteObligations {
+            reasons: mut site_reasons,
+            mut repetitions,
+            string_frame_units,
+            objects: site_objects,
+        } = self.site_obligations(
+            provider,
+            &lifetimes.bounds,
+            &intervals,
+            &activation,
+            refused,
+        );
         if let Some(reason) = &self.graph.failure {
             lifetimes = lifetime::failed(&self.graph, reason);
             for frontier in &mut frontiers {
                 frontier.ends = Err(format!("unknown: {reason:?}"));
                 frontier.interval = Err(format!("unknown: {reason:?}"));
             }
-            for capture in &mut captures {
-                capture.later_write = super::LaterWrite::Unknown(reason.clone());
+        }
+        let (held, root_work) =
+            self.collector_roots(provider, cycles, &site_reasons, &site_objects);
+        // The provisional frame set has no independent buffering root.
+        // If a real heap root reaches a site, every context of that site
+        // becomes heap. The collector worklist follows any new roots too,
+        // using the original graph which still contains both instances.
+        for (index, held) in held.iter().enumerate() {
+            if held.is_none() {
+                continue;
+            }
+            let allocation = &mut self.allocations[index];
+            allocation.loop_nonoverlap = None;
+            activation.remove(&allocation.activation_key());
+            let allocation = &self.allocations[index];
+            repetitions[index] =
+                self.repetition(allocation, &lifetimes.bounds[allocation.object], false);
+            let reasons = &mut site_reasons[index];
+            reasons.insert(Reason::RuntimeRootContract);
+            if repetitions[index].is_some() {
+                reasons.insert(Reason::RepeatedInstances);
             }
         }
-        let SiteObligations {
-            reasons: mut site_reasons,
-            repetitions,
-            string_frame_units,
-            objects: site_objects,
-        } = self.site_obligations(&lifetimes.bounds, &intervals, activation);
-        let (held, root_work) = self.collector_roots(provider, &site_reasons, &site_objects);
-        for (reasons, held) in site_reasons.iter_mut().zip(&held) {
-            if held.is_some() {
-                reasons.insert(Reason::RuntimeRootContract);
+        let mut plan = super::placement::FramePlan::default();
+        if self.graph.failure.is_none() {
+            use super::placement::FrameStorage;
+
+            for (index, allocation) in self.allocations.iter().enumerate() {
+                let storage = match allocation.id.storage {
+                    Storage::Object => Some(FrameStorage::Object),
+                    Storage::CallResult => {
+                        string_frame_units[index].map(|units| FrameStorage::String { units })
+                    }
+                    _ => continue,
+                };
+                plan.observe(
+                    self.contexts[allocation.context].function,
+                    ValueId(allocation.id.value),
+                    storage.filter(|_| site_reasons[index].is_empty()),
+                );
             }
         }
+        let work = self.graph.work;
+        if !observe {
+            return Placement {
+                plan,
+                work,
+                report: None,
+            };
+        }
+        // Store order is a diagnostic about later capture writes. Its work
+        // cannot change the already sealed home, even if its query exhausts
+        // the remaining observation budget.
+        let (captures, event_changes, memory_events) = if self.graph.failure.is_none() {
+            let (mut captures, changes, events) = self.store_order(&lifetimes, &fences);
+            self.stages
+                .push(("store-order".to_owned(), self.graph.work - work));
+            if let Some(reason) = self.graph.failure.take() {
+                for capture in &mut captures {
+                    capture.later_write = super::LaterWrite::Unknown(reason.clone());
+                }
+            }
+            (captures, changes, events)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
         let unknown = ValueFact::Unknown(Unknown::NotAnalysed);
         let payload = |node: Node| {
             if self.graph.failure.is_some() {
@@ -8863,7 +9107,17 @@ impl<'p> Builder<'p> {
             let mut aliases: Vec<_> = self.graph.values[node]
                 .objects
                 .iter()
-                .map(|object| self.graph.label(*object))
+                .map(|&object| {
+                    let info = &self.graph.objects[object];
+                    let canonical = info
+                        .site
+                        .filter(|&site| {
+                            info.instance == Instance::Summary
+                                && self.allocations[site].loop_nonoverlap.is_some()
+                        })
+                        .map_or(object, |site| self.allocations[site].object);
+                    self.graph.label(canonical)
+                })
                 .collect();
             aliases.sort();
             aliases.dedup();
@@ -9107,7 +9361,7 @@ impl<'p> Builder<'p> {
                 .collect(),
             complete: self.graph.failure.is_none(),
         };
-        Report {
+        let report = Report {
             mode: provider,
             root_work,
             comparison_inputs,
@@ -9149,6 +9403,11 @@ impl<'p> Builder<'p> {
                 .collect(),
             state_change_limit: self.graph.state_change_limit(),
             failure: self.graph.failure,
+        };
+        Placement {
+            plan,
+            work,
+            report: Some(report),
         }
     }
 }

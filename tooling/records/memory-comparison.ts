@@ -53,7 +53,7 @@ export const PREPARATIONS=[
  {backend:'c',provider:'nogc'},{backend:'c',provider:'rc'},{backend:'llvm',provider:'nogc'},{backend:'llvm',provider:'rc'},
 ] as const;
 export type Preparation=typeof PREPARATIONS[number];
-export const COMPARISON_VERSION=3;
+export const COMPARISON_VERSION=4;
 export const COMPARISON_WIRE_KINDS={
  agreement:['conservative','proved','unmapped'],
  edge:['scope','exposure','stored','joined'],

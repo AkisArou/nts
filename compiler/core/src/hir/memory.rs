@@ -1,7 +1,7 @@
-//! One pre-counting memory graph. Diagnostics and instrumented native emission
-//! read its report without changing placement or counting decisions. The graph
-//! separately supplies typed facts about the array layouts each storage position
-//! can hold.
+//! One pre-counting memory graph. Native frame placement reads its allocation
+//! proof, and diagnostic and instrumented emission read the same decisions.
+//! The graph also supplies typed facts about the array layouts each storage
+//! position can hold.
 //! The shared escaping-outcome primitive also seals entry conventions; that
 //! primitive computes neither memory homes nor per-value ownership.
 //!
@@ -48,6 +48,7 @@ pub(super) mod storage;
 mod summary;
 
 pub use super::regions::placement::Storage;
+pub(super) use build::Placement;
 pub use census::{Census, EmissionSites, SiteSlots};
 pub use comparison::{
     Comparison, ContextArrival, ContextId, ContextView, Variant as LegacyVariant,
@@ -58,6 +59,7 @@ pub use report::{
     CaptureWrite, Edge, Frontier, FunctionSummary, Hold, Holder, LegacyAgreement, Outcome, Proof,
     Reached, Report, RetainedBytes, Retention, Root, Site, SlotFact, StoreVersion, Value,
 };
+pub(super) use roots::CycleSeal;
 pub use roots::RootWork;
 
 type ValueSite = (usize, ValueId);
@@ -65,7 +67,7 @@ type ValueSite = (usize, ValueId);
 /// The immutable HIR revision a preparation asked the memory solver about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolveRevision {
-    BeforeLegacyPlacement,
+    BeforeFramePlacement,
     BeforeCounting,
 }
 
@@ -496,6 +498,7 @@ pub enum Reason {
     OutlivesFrame(String),
     RepeatedInstances,
     StorageBoundUnproved,
+    FrameReleaseUnproved(String),
     RuntimeRootContract,
     ManualStorage,
     ProducerUnproved,
@@ -507,6 +510,32 @@ pub enum Reason {
     MissingOutcome(String),
     InvalidControlFlow(String),
     UnsupportedPhase(String),
+}
+
+pub(super) fn frame_placement(
+    program: &Program,
+    provider: Memory,
+    foreign_counts: bool,
+    cycles: Option<&super::Cycles>,
+    observe: bool,
+) -> Placement {
+    trace_analysis(program);
+    build::placement(
+        program,
+        provider,
+        Limits::default(),
+        foreign_counts,
+        cycles,
+        observe,
+    )
+}
+
+fn trace_analysis(program: &Program) {
+    #[cfg(test)]
+    ANALYSIS_RUNS.with(|runs| runs.set(runs.get() + 1));
+    if std::env::var_os("NTS_MEMORY_SOLVER_TRACE").is_some() {
+        eprintln!("memory-solver-run\tfunctions={}", program.funcs.len());
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,13 +578,7 @@ impl<'p> Analysis<'p> {
         limits: Limits,
         foreign_counts: bool,
     ) -> Self {
-        #[cfg(test)]
-        ANALYSIS_RUNS.with(|runs| runs.set(runs.get() + 1));
-        // The observable count for a whole process: ordinary builds must
-        // never reach this, and a test of the CLI counts these lines.
-        if std::env::var_os("NTS_MEMORY_SOLVER_TRACE").is_some() {
-            eprintln!("memory-solver-run\tfunctions={}", program.funcs.len());
-        }
+        trace_analysis(program);
         Self {
             program,
             report: build::analyze(program, provider, limits, foreign_counts),
@@ -637,7 +660,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::expect_used)]
-    fn normal_preparation_does_not_run_the_memory_solver() {
+    fn native_preparation_and_observation_each_solve_frame_placement_once() {
         let snapshot = SemanticSnapshot::default();
         for (backend, provider) in [
             crate::hir::backend::Backend::C,
@@ -653,25 +676,25 @@ mod tests {
                 ..Options::new(backend, crate::hir::EntryUnwind::Terminal)
             };
             let before = analysis_runs();
+            let expected_runs = usize::from(provider != Memory::HostGc);
             let normal = hir::prepare_with(&snapshot, &options).expect("the control prepares");
             assert!(normal.memory.is_none());
             assert_eq!(
-                analysis_runs(),
-                before,
-                "ordinary preparation ran the solver"
+                analysis_runs() - before,
+                expected_runs,
+                "ordinary preparation must solve native frame placement once"
             );
 
             let observed = RawProgram::lower(&snapshot, options.entry_files, options.foreign)
                 .into_unverified_with_memory(&PreparationOptions::from(&options));
-            let expected_runs = usize::from(provider != Memory::HostGc);
-            assert_eq!(analysis_runs() - before, expected_runs);
+            assert_eq!(analysis_runs() - before, 2 * expected_runs);
             assert_eq!(observed.memory.is_some(), provider != Memory::HostGc);
             assert_eq!(
                 format!("{:?}", normal.program),
                 format!("{:?}", observed.program)
             );
             println!(
-                "memory-demand-control\tbackend={backend:?}\tprovider={provider:?}\tnormal=0\tdiagnostic={expected_runs}"
+                "memory-demand-control\tbackend={backend:?}\tprovider={provider:?}\tnormal={expected_runs}\tdiagnostic={expected_runs}"
             );
         }
     }

@@ -1,18 +1,11 @@
-//! Which references outlive the frame that made them.
+//! Confinement and parameter summaries for representation rewrites.
 //!
 //! # What it is for
 //!
-//! An object whose reference never leaves the function that allocated it does
-//! not need to be on the heap. It can live in the frame, which costs a stack
-//! pointer adjustment instead of a call to the allocator, needs no reference
-//! counting, and lets the C compiler see the whole object at once — at which
-//! point it usually stops being an object at all and becomes a few registers.
-//!
-//! The `objects` benchmark is what makes this concrete: a loop body of three
-//! arithmetic operations, wrapped in a malloc, a memset, a call and a free.
-//! clang deletes exactly this allocation in the hand-written C, and V8
-//! scalar-replaces it in the JavaScript. Both read the same fact off the same
-//! program, and it is the fact this module computes.
+//! Array representation narrowing and concatenation across a captured cell
+//! need to know whether the current value can be observed through a different
+//! activation or a previous loop iteration. Frame placement reads the
+//! allocation proof in [`super::memory`].
 //!
 //! # The rule
 //!
@@ -22,16 +15,14 @@
 //! - stored into a field or an element — the container outlives the store;
 //! - returned;
 //! - passed along an edge *only* where the parameter it lands in escapes, or
-//!   where the value was made inside a loop and that parameter is still live
-//!   where it is made -- one frame slot cannot hold two results anyone can
-//!   still read. This used to say "because a block parameter is a value this
-//!   analysis does not follow", and it followed nothing: see [`hand_on`];
+//!   where a loop can carry an older instance into the next creation. See
+//!   [`hand_on`];
 //! - passed to a call in a position that callee lets escape.
 //!
 //! Reading *through* a reference is not escaping. `o.x`, `xs[i]` and `xs.length`
 //! take the container as an operand and hand it to nobody, which is why a
 //! constructor writing its own fields and a method reading them both keep their
-//! receiver in the frame.
+//! receiver confined.
 //!
 //! # Why it needs a fixpoint
 //!
@@ -64,10 +55,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::liveness;
 use super::{BlockId, Callee, Func, HirType, ManagedType, OpKind, Program, Terminator, ValueId};
 
-/// Work per recursive component. Exhaustion loses placements, never lifetimes.
+/// Work per recursive component. An exhausted budget loses confinement facts.
 const SUMMARY_BUDGET: usize = 100_000;
 
-/// Alias-origin visits per function. Exhaustion puts repeated allocations on the heap.
+/// Alias-origin visits per function. Exhaustion loses confinement for repeated results.
 const CARRY_BUDGET: usize = 100_000;
 
 /// Values produced by an operation that can run more than once.
@@ -114,14 +105,9 @@ impl Escapes {
         self.values.contains(&value)
     }
 
-    /// Whether an allocation can live in the frame.
-    ///
-    /// An object holding references can, and it costs something: what those
-    /// slots hold has to be given up where the object's live range ends, which
-    /// is what the runtime does when it destroys a heap object and what the
-    /// compiler emits instead when there is no heap object to destroy.
+    /// Whether uses are confined to this activation and the current instance.
     #[must_use]
-    pub fn is_frame_local(&self, value: ValueId) -> bool {
+    pub fn is_confined(&self, value: ValueId) -> bool {
         !self.values.contains(&value)
     }
 }
@@ -432,45 +418,14 @@ fn escaped(escapes: &mut Escapes, func: &Func, value: ValueId) {
     escapes.values.extend(super::carried_values(func, value));
 }
 
-/// Whether the collector can buffer a container of this type as a cycle
-/// candidate -- and therefore whether what goes into it can live in a frame.
+/// Whether the collector's array descriptor can keep the array's contents
+/// observable beyond the container's last program use.
 ///
-/// `nts_release` on a *buffered* object whose count reaches zero does not free
-/// it. The candidate buffer is holding a pointer, so freeing there would leave
-/// that pointer dangling, and collection frees it later -- from `nts_destroy`
-/// at exit if nothing collects first.
-///
-/// That defers the container's death past the frame the release happened in. A
-/// frame-placed object stored inside it is dead stack by the time the collector
-/// walks the container looking for cycles. So being bufferable is a way of
-/// outliving a frame, and it is one reachability cannot see: the container
-/// really does die with the frame as far as any program-visible reference
-/// goes, and it is the collector's own bookkeeping that keeps it.
-///
-/// # Why only an array
-///
-/// Being *buffered* takes being *released*, and only a heap allocation is.
-/// `place_allocations` frames every `ObjectNew` that does not escape, and a
-/// frame allocation carries `NTS_IMMORTAL`, so its release returns immediately
-/// and it is never offered to the collector. An object that does escape takes
-/// what it holds with it through the fixpoint below. Either way the question
-/// does not arise for an object.
-///
-/// An array is never frame-placed -- `place_allocations` frames an `ObjectNew`
-/// and a string-returning `Call`, and nothing else -- so it is on the heap, it
-/// is released, and a release above zero asks the collector.
-///
-/// Answering `true` for an object as well was the first version of this, and
-/// `tests/memory/cycle` refuted it in one line: two objects that point
-/// at each other, both in the frame, both immortal, neither ever buffered --
-/// and eighteen heap allocations appeared where the case says zero.
-///
-/// The answer has to match the descriptor the backend emits or it is a guess.
-/// An array of references gets `nts_desc_ref`, whose `cyclic` is 1, unless
-/// [`super::Cycles::array`] proves its elements cannot lead back to it, when it
-/// gets `nts_desc_ref_acyclic` and is never buffered -- the question asked here,
-/// of the same `Cycles`. An array of scalars gets a descriptor with no
-/// reference fields, which the collector never asks about.
+/// Releasing a buffered array to zero leaves it for the collector, which
+/// can walk its slots after the releasing activation ends. Confinement
+/// therefore accounts for a collector read as well as ordinary aliases.
+/// [`super::Cycles::array`] gives the same answer the emitter uses to choose
+/// the descriptor for an array of references.
 fn buffers(ty: &HirType, of: &Summaries<'_>) -> bool {
     matches!(
         ty,
@@ -916,12 +871,9 @@ fn reads_from_containers(func: &Func) -> Vec<(ValueId, ValueId)> {
 ///
 /// # The one thing an edge does have to refuse
 ///
-/// A frame allocation is one slot. An allocation made *inside a loop* is that
-/// slot reused, and carrying it on an edge is what brings the previous result
-/// back to life -- iteration k's object read through a name that now points at
-/// iteration k+1's. Nothing else here refuses it: `repeats` is consulted for
-/// stores, and `place_allocations` asks only whether the value escapes. So
-/// the edge is where it has to be said.
+/// A back edge can keep an earlier result live alongside the next one.
+/// The edge records that loss of confinement so representation rewrites
+/// account for observers of both instances.
 ///
 /// `Return` is the real thing: the reference is the caller's now -- unless it
 /// is a parameter, which the caller was holding before the call. See
@@ -1212,13 +1164,8 @@ fn gone_into_the_unknown(escapes: &mut Escapes, func: &Func, callee: &Callee, ar
 
 /// Which argument slots a foreign call may keep, or `None` for "all of them".
 ///
-/// Separated from its one caller so the decision can be asked about directly.
-/// Its effect on placement is not observable -- `@ntsNoEscape` is accepted only
-/// on native pointer parameters, and those never reach `place_allocations`, so
-/// the two populations are disjoint by construction and no reachable allocation
-/// moves because of this. That is exactly why it needs a test of its own: a
-/// fact with no observable consequence is a fact nothing else will notice
-/// losing.
+/// Test the declaration directly. `@ntsNoEscape` applies to native pointer
+/// parameters, so a managed representation fixture would miss a lost contract.
 pub(crate) fn kept_slots(callee: &Callee) -> Option<Vec<usize>> {
     match callee {
         Callee::External(name) => super::runtime::keeps(name).map(<[usize]>::to_vec),
@@ -1502,7 +1449,7 @@ mod tests {
             assert!(
                 analyze_program(&control)
                     .iter()
-                    .all(|result| result.is_frame_local(ValueId(0)))
+                    .all(|result| result.is_confined(ValueId(0)))
             );
         }
     }
@@ -1620,7 +1567,7 @@ mod tests {
             );
             for at in [1, 2] {
                 assert!(
-                    answer[at].is_frame_local(ValueId(1)),
+                    answer[at].is_confined(ValueId(1)),
                     "{}, through_call={through_call}",
                     program.funcs[at].name
                 );
@@ -1692,7 +1639,7 @@ mod tests {
         // The sole difference is whether the holder receives this iteration's
         // object or last iteration's. The latter must survive slot reuse.
         assert!(answer[0].escapes(ValueId(3)), "prior instance");
-        assert!(answer[1].is_frame_local(ValueId(3)), "current instance");
+        assert!(answer[1].is_confined(ValueId(3)), "current instance");
     }
 
     fn carried_holder(prior: bool, alias: Option<OpKind>) -> Func {
@@ -1845,10 +1792,7 @@ mod tests {
         // The old holder dies in the header, but its field result is still
         // read after the item's allocation runs again in the next block.
         assert!(answer[0].escapes(ValueId(2)), "prior holder's item");
-        assert!(
-            answer[1].is_frame_local(ValueId(2)),
-            "caller's initial holder"
-        );
+        assert!(answer[1].is_confined(ValueId(2)), "caller's initial holder");
     }
 
     #[test]
@@ -1932,9 +1876,9 @@ mod tests {
             funcs: vec![body, identity_func()],
             ..Program::default()
         });
-        assert!(answer[0].is_frame_local(ValueId(0)));
+        assert!(answer[0].is_confined(ValueId(0)));
         assert!(
-            answer[0].is_frame_local(ValueId(5)),
+            answer[0].is_confined(ValueId(5)),
             "fresh cycle terminates without losing its frames"
         );
     }
@@ -1994,8 +1938,8 @@ mod tests {
             decisions.push([
                 answer[0].escapes(ValueId(2)),
                 answer[1].escapes(ValueId(2)),
-                answer[0].is_frame_local(ValueId(5)),
-                answer[1].is_frame_local(ValueId(5)),
+                answer[0].is_confined(ValueId(5)),
+                answer[1].is_confined(ValueId(5)),
             ]);
         }
         assert_eq!(
@@ -2025,13 +1969,13 @@ mod tests {
             &carried,
             CARRY_BUDGET,
         );
-        assert!(normal.is_frame_local(ValueId(2)));
+        assert!(normal.is_confined(ValueId(2)));
         for budget in [0, 1] {
             let mut answer = Escapes::default();
             escape_reused_instances(&mut answer, &body, &repeated, &live, [], &carried, budget);
             assert!(answer.escapes(ValueId(2)), "budget={budget}");
             assert!(answer.escapes(ValueId(5)), "budget={budget}");
-            assert!(answer.is_frame_local(initial), "budget={budget}");
+            assert!(answer.is_confined(initial), "budget={budget}");
         }
     }
 
@@ -2264,11 +2208,11 @@ mod tests {
         let escapes = analyze_program(&program);
         let caller = &escapes[2];
         // `a` is only ever read through, including inside `keeper`.
-        assert!(caller.is_frame_local(ValueId(0)));
+        assert!(caller.is_confined(ValueId(0)));
         // And `b` is inside `a`, which is a frame that outlives both of them.
         // It outlives the *call* that put it there, which is what this used to
         // ask and is not the question: nothing here outlives the frame.
-        assert!(caller.is_frame_local(ValueId(2)));
+        assert!(caller.is_confined(ValueId(2)));
         assert!(!caller.escapes(ValueId(2)));
     }
 
@@ -2360,7 +2304,7 @@ mod tests {
         let escapes = analyze_program(&program);
         let caller = &escapes[1];
         // The container is made once and holds everything, so it can stay.
-        assert!(caller.is_frame_local(ValueId(0)));
+        assert!(caller.is_confined(ValueId(0)));
         // What goes into it is made seventeen times and must not.
         assert!(caller.escapes(ValueId(1)));
     }
@@ -2438,7 +2382,7 @@ mod tests {
 
         let escapes = analyze_program(&program);
         assert!(escapes[1].escapes(ValueId(1)));
-        assert!(!escapes[1].is_frame_local(ValueId(1)));
+        assert!(!escapes[1].is_confined(ValueId(1)));
     }
 
     /// A global outlives every function, so what it holds cannot be in a frame.
@@ -2487,7 +2431,7 @@ mod tests {
             "the erasure is stored in a global"
         );
         assert!(stash.escapes(ValueId(0)), "and so is the object it carries");
-        assert!(!stash.is_frame_local(ValueId(0)));
+        assert!(!stash.is_confined(ValueId(0)));
     }
 
     /// The other direction of the same box: what an `Unerase` produces is the
@@ -2558,7 +2502,7 @@ mod tests {
             "the parameter is what was stored"
         );
         assert!(
-            !escapes[1].is_frame_local(ValueId(0)),
+            !escapes[1].is_confined(ValueId(0)),
             "so the caller's object is on the heap"
         );
     }
@@ -2655,12 +2599,12 @@ mod tests {
         let escapes = analyze_program(&program);
         let caller = &escapes[2];
         assert!(
-            !caller.is_frame_local(ValueId(1)),
+            !caller.is_confined(ValueId(1)),
             "what `keeper` keeps is on the heap"
         );
         // And the container is not: `keeper` reads through it and keeps nothing
         // of it but its contents, which is what `leaks_its_fields` is for.
-        assert!(caller.is_frame_local(ValueId(0)));
+        assert!(caller.is_confined(ValueId(0)));
     }
 
     /// An allocation nothing does anything with stays in the frame, which is
@@ -2683,7 +2627,7 @@ mod tests {
             ..Program::default()
         };
         let escapes = analyze_program(&program);
-        assert!(escapes[0].is_frame_local(ValueId(0)));
+        assert!(escapes[0].is_confined(ValueId(0)));
     }
 
     /// What a local container holds is reachable from that container and no
@@ -2719,8 +2663,8 @@ mod tests {
             ..Program::default()
         };
         let escapes = analyze_program(&program);
-        assert!(escapes[0].is_frame_local(ValueId(0)));
-        assert!(escapes[0].is_frame_local(ValueId(1)));
+        assert!(escapes[0].is_confined(ValueId(0)));
+        assert!(escapes[0].is_confined(ValueId(1)));
     }
 
     /// `const h = new H(); h.f = new X(); return h.f` -- what is read out of a
@@ -2763,10 +2707,10 @@ mod tests {
             ..Program::default()
         };
         let escapes = analyze_program(&make(true));
-        assert!(escapes[0].is_frame_local(ValueId(0)), "the holder stays");
+        assert!(escapes[0].is_confined(ValueId(0)), "the holder stays");
         assert!(escapes[0].escapes(ValueId(1)), "what it held is returned");
         let control = analyze_program(&make(false));
-        assert!(control[0].is_frame_local(ValueId(1)), "read and kept here");
+        assert!(control[0].is_confined(ValueId(1)), "read and kept here");
     }
 
     /// The same read one call away: `valueOf(o) { return o.f }`, and a caller
@@ -2835,13 +2779,10 @@ mod tests {
             !escapes[0].escapes(ValueId(0)),
             "`valueOf` keeps its receiver"
         );
-        assert!(escapes[1].is_frame_local(ValueId(0)), "the holder stays");
+        assert!(escapes[1].is_confined(ValueId(0)), "the holder stays");
         assert!(escapes[1].escapes(ValueId(1)), "what it held is returned");
         let control = analyze_program(&make(false));
-        assert!(
-            control[1].is_frame_local(ValueId(1)),
-            "the answer is dropped"
-        );
+        assert!(control[1].is_confined(ValueId(1)), "the answer is dropped");
     }
 
     /// ...but not when the collector can *buffer* the container.
@@ -2898,10 +2839,10 @@ mod tests {
         };
         let escapes = analyze_program(&program);
         // The array goes nowhere, and nothing here says otherwise.
-        assert!(escapes[0].is_frame_local(ValueId(1)));
+        assert!(escapes[0].is_confined(ValueId(1)));
         // What it holds cannot stay, though it is reachable from nothing else:
         // the collector can keep the array past this frame.
-        assert!(!escapes[0].is_frame_local(ValueId(2)));
+        assert!(!escapes[0].is_confined(ValueId(2)));
     }
 
     /// ...and when the container leaves, what it holds leaves with it. The
@@ -2987,11 +2928,8 @@ mod foreign_contracts {
     /// for something nothing was known about, and a refusal to read a
     /// declaration that says otherwise.
     ///
-    /// **This has no observable effect on placement**, and the test exists
-    /// because of that rather than despite it: `@ntsNoEscape` is accepted only
-    /// on native pointer parameters, which never reach `place_allocations`, so
-    /// the populations are disjoint by construction. Nothing downstream would
-    /// notice this fact being lost. Measured before claiming otherwise.
+    /// Read native pointer retention here, where the declaration supplies
+    /// the answer independently of any managed storage decision.
     #[test]
     fn a_declared_contract_is_read_and_unknown_is_not_a_contract() {
         // Every slot escapes: nothing was established about either.

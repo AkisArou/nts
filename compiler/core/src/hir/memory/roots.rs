@@ -33,7 +33,10 @@
 use std::collections::VecDeque;
 
 use super::graph::{Graph, Object, Slot};
-use crate::hir::{Cycles, Func, Memory, ValueId};
+use crate::hir::{
+    Callee, Cycles, Func, HirType, Memory, OpKind, Program, ValueId, runtime, verify,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// One analysed context of an allocation site, as the worklist reads it.
 pub(super) struct Candidate<'a> {
@@ -104,6 +107,202 @@ pub(super) fn descriptors(program: &crate::hir::Program) -> Option<Cycles> {
             })
         })
         .then(|| program.cycles())
+}
+
+/// Late native passes can remove descriptor sources and copy existing ones.
+/// A new buffered producer would make the earlier collector reach proof
+/// incomplete. The emission query must stay inside that proof's envelope.
+#[derive(Clone)]
+pub(in crate::hir) struct CycleSeal {
+    cycles: Cycles,
+    buffered: FxHashMap<String, FxHashSet<ValueId>>,
+    replay: Option<Replay>,
+}
+
+#[derive(Clone, Default)]
+struct Replay {
+    first_failure: Option<verify::Invalid>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHECKPOINT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn allocations(program: &Program) -> impl Iterator<Item = (&Func, ValueId)> {
+    program.funcs.iter().flat_map(|func| {
+        func.blocks
+            .iter()
+            .flat_map(|block| block.ops.iter().copied())
+            .filter(move |&value| {
+                let Some(op) = func.values.get(value.0 as usize) else {
+                    return false;
+                };
+                match &op.kind {
+                    OpKind::ObjectNew { .. } | OpKind::ArrayNew { .. } => true,
+                    OpKind::Call {
+                        callee: Callee::External(name),
+                        ..
+                    } => runtime::allocation_descriptor(name).is_some_and(|descriptor| {
+                        !matches!(
+                            descriptor,
+                            runtime::AllocationDescriptor::Unmanaged
+                                | runtime::AllocationDescriptor::FromPayload
+                        )
+                    }),
+                    _ => false,
+                }
+            })
+            .map(move |value| (func, value))
+    })
+}
+
+impl CycleSeal {
+    pub(in crate::hir) fn of(program: &Program) -> Option<Self> {
+        let cycles = descriptors(program)?;
+        let mut buffered: FxHashMap<String, FxHashSet<ValueId>> = FxHashMap::default();
+        for (func, value) in allocations(program) {
+            if cycles.buffers_allocation(func, value) {
+                if let Some(sites) = buffered.get_mut(&func.name) {
+                    sites.insert(value);
+                } else {
+                    buffered.insert(func.name.clone(), FxHashSet::from_iter([value]));
+                }
+            }
+        }
+        Some(Self {
+            cycles,
+            buffered,
+            replay: None,
+        })
+    }
+
+    pub(in crate::hir) const fn cycles(&self) -> &Cycles {
+        &self.cycles
+    }
+
+    /// An entry or region copy retains the source arena's value identities.
+    pub(in crate::hir) fn copy_body(&mut self, from: &str, into: &str) {
+        if from != into
+            && let Some(sites) = self.buffered.get(from)
+        {
+            self.buffered.insert(into.to_owned(), sites.clone());
+        }
+    }
+
+    /// A CFG rewrite publishes the old and new identity of each operation it
+    /// copied into an arena. A new identity inherits the original permission.
+    pub(in crate::hir) fn follow(
+        &mut self,
+        from: &str,
+        into: &str,
+        copied: impl IntoIterator<Item = (ValueId, ValueId)>,
+    ) {
+        let Some(sites) = self.buffered.get(from) else {
+            return;
+        };
+        let mapped: Vec<_> = copied
+            .into_iter()
+            .filter_map(|(old, new)| sites.contains(&old).then_some(new))
+            .collect();
+        if !mapped.is_empty() {
+            self.buffered
+                .entry(into.to_owned())
+                .or_default()
+                .extend(mapped);
+        }
+    }
+
+    /// Run one preparation on the live program. Keep the starting revision
+    /// only until the final emitter query answers. On failure, the same
+    /// rewrites name the first pass that exceeded the original proof.
+    pub(in crate::hir) fn prepare<T>(
+        mut seal: Option<Self>,
+        program: &mut Program,
+        mut late: impl FnMut(&mut Program, Option<&mut Self>, bool) -> T,
+    ) -> (T, Option<verify::Invalid>) {
+        const REPLAY_MISMATCH: &str = "expansion not reproduced on rerun";
+        let saved = seal.as_ref().map(|seal| (program.clone(), seal.clone()));
+        let result = late(program, seal.as_mut(), false);
+        let Some(failure) = seal.and_then(|seal| seal.check(program, REPLAY_MISMATCH)) else {
+            return (result, None);
+        };
+        let (mut original, mut replay) = saved.expect("the checked revision was saved");
+        replay.replay = Some(Replay::default());
+        late(&mut original, Some(&mut replay), true);
+        let attribution = (replay.check(&original, REPLAY_MISMATCH).as_ref() == Some(&failure))
+            .then(|| replay.replay.and_then(|replay| replay.first_failure))
+            .flatten();
+        (result, Some(attribution.unwrap_or(failure)))
+    }
+
+    pub(in crate::hir) fn checkpoint(&mut self, program: &Program, pass: &'static str) {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|replay| replay.first_failure.is_none())
+        {
+            #[cfg(test)]
+            CHECKPOINT_RUNS.set(CHECKPOINT_RUNS.get() + 1);
+            let first_failure = self.check(program, pass);
+            self.replay = Some(Replay { first_failure });
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::hir) fn checkpoint_runs() -> usize {
+        CHECKPOINT_RUNS.get()
+    }
+
+    pub(in crate::hir) fn check(
+        &self,
+        program: &Program,
+        pass: &'static str,
+    ) -> Option<verify::Invalid> {
+        let Some(emission) = descriptors(program) else {
+            return Some(verify::Invalid::CollectorDescriptorUnproved { pass });
+        };
+        for (index, layout) in program.layouts.iter().enumerate() {
+            if emission.cyclic[index]
+                && (!self.cycles.cyclic.get(index).copied().unwrap_or(false)
+                    || layout
+                        .types
+                        .iter()
+                        .any(|ty| self.cycles.layout_of.get(ty) != emission.layout_of.get(ty)))
+            {
+                let site = allocations(program).find_map(|(func, value)| {
+                    let HirType::Managed(crate::hir::ManagedType::Object(ty)) =
+                        &func.value(value).ty
+                    else {
+                        return None;
+                    };
+                    (emission.layout_of.get(ty) == Some(&index))
+                        .then(|| format!("{}:%{}", func.name, value.0))
+                });
+                return Some(verify::Invalid::CollectorDescriptorExpanded {
+                    pass,
+                    layout: layout.name.clone(),
+                    site,
+                });
+            }
+        }
+        for (func, value) in allocations(program) {
+            if emission.buffers_allocation(func, value)
+                && (!self.cycles.buffers_allocation(func, value)
+                    || !self
+                        .buffered
+                        .get(&func.name)
+                        .is_some_and(|sites| sites.contains(&value)))
+            {
+                return Some(verify::Invalid::CollectorDescriptorExpanded {
+                    pass,
+                    layout: format!("{:?}", func.value(value).ty),
+                    site: Some(format!("{}:%{}", func.name, value.0)),
+                });
+            }
+        }
+        None
+    }
 }
 
 /// Which candidates a collector root reaches, by index. `None` without a
@@ -282,6 +481,45 @@ mod tests {
         assert_eq!(work.turned, 1);
         let (none, _) = obligate(&graph, Memory::NoGc, &candidates);
         assert!(none.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_cycle_of_frame_candidates_only_buffers_if_a_heap_root_reaches_it() {
+        let mut graph = Graph::new(10_000, 1_000);
+        let (root_value, root) = object(&mut graph, 0);
+        let (left_value, left) = object(&mut graph, 1);
+        let (right_value, right) = object(&mut graph, 2);
+        let peer = Slot::Field("peer".to_owned());
+        graph.store(left_value, peer.clone(), right_value);
+        graph.store(right_value, peer.clone(), left_value);
+        graph.store(root_value, peer, left_value);
+        graph.solve();
+        let objects = [[root], [left], [right]];
+        let mut candidates: Vec<_> = objects
+            .iter()
+            .enumerate()
+            .map(|(site, objects)| Candidate {
+                objects,
+                site,
+                buffered: true,
+                heap: false,
+            })
+            .collect();
+        let (held, work) = obligate(&graph, Memory::ReferenceCounting, &candidates);
+        assert!(held.iter().all(Option::is_none));
+        assert_eq!(work.roots, 0);
+
+        candidates[0].heap = true;
+        let (held, work) = obligate(&graph, Memory::ReferenceCounting, &candidates);
+        assert_eq!(held[0], Some(Held::Root { reached: None }));
+        assert_eq!(
+            held[1..],
+            [
+                Some(Held::Root { reached: Some(0) }),
+                Some(Held::Root { reached: Some(0) })
+            ]
+        );
+        assert_eq!(work.turned, 2);
     }
 
     /// Placement is per site: a context proved frame is a heap object when

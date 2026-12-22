@@ -17,6 +17,24 @@ fn run(project: &str, flags: &[&str]) -> std::process::Output {
     run_command("contents-census", project, flags)
 }
 
+/// Frame placement solves once before the contents census's own solve.
+fn assert_solves(census: &serde_json::Value) {
+    let solves = census["memory_solves"].as_array().expect("solves");
+    let revisions: Vec<_> = solves
+        .iter()
+        .map(|solve| solve["revision"].as_str())
+        .collect();
+    assert_eq!(
+        revisions,
+        [Some("before frame placement"), Some("before counting")]
+    );
+    assert!(
+        solves
+            .iter()
+            .all(|solve| solve["work"].as_u64().is_some_and(|work| work > 0))
+    );
+}
+
 #[test]
 fn ordinary_hello_listing_keeps_its_output() {
     let project = "tests/programs/hello";
@@ -24,8 +42,7 @@ fn ordinary_hello_listing_keeps_its_output() {
     let observed = run(project, flags);
     assert!(observed.status.success());
     let census: serde_json::Value = serde_json::from_slice(&observed.stdout).expect("hello census");
-    assert_eq!(census["memory_solves"].as_array().map(Vec::len), Some(1));
-    assert_eq!(census["memory_solves"][0]["revision"], "before counting");
+    assert_solves(&census);
     assert_eq!(census["rows"].as_array().map(Vec::len), Some(0));
 
     let listing = run_command("hir", project, &["--prepared", "--rc", "--backend", "c"]);
@@ -136,13 +153,7 @@ fn real_writers_prove_payloads_through_wider_aliases() {
     );
 
     assert_eq!(value["schema"], 2);
-    assert_eq!(value["memory_solves"].as_array().map(Vec::len), Some(1));
-    assert_eq!(value["memory_solves"][0]["revision"], "before counting");
-    assert!(
-        value["memory_solves"][0]["work"]
-            .as_u64()
-            .is_some_and(|work| work > 0)
-    );
+    assert_solves(&value);
     assert_eq!(value["state"], "PASS");
 }
 

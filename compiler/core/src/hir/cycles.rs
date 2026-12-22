@@ -265,7 +265,7 @@ impl<'a> ErasedSources<'a> {
 /// takes one can store the value nowhere, so its type is no erased source, and
 /// a provided error's erased `cause` cannot make every container of erased
 /// values cyclic on its own.
-fn raised_only(func: &Func) -> FxHashSet<ValueId> {
+pub(super) fn raised_only(func: &Func) -> FxHashSet<ValueId> {
     let mut raised = FxHashSet::default();
     let mut used = FxHashSet::default();
     for op in &func.values {

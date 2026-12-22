@@ -150,7 +150,7 @@ that could prove.**
 | home | lifetime | cost per object | status |
 |---|---|---|---|
 | registers | no object at all | none | built |
-| stack frame | dies before its function returns | a store or two | built for objects and bounded strings |
+| stack frame | dies before its function returns | a store or two | the shared memory analysis places objects and bounded strings when their instances cannot overlap |
 | cohort region | survives exactly until a chosen reset in a caller | a pointer bump; nothing at death | built per call; per site is the next step |
 | counted heap | everything else | an allocation, counts, a free at zero | built |
 | immortal | the whole run (literals, constant data) | nothing | built |
@@ -232,17 +232,18 @@ outputs is not enough):
 It runs after the transformations that create closures and coroutine frames,
 and a later rewrite that changes them invalidates its facts.
 
-It lands without a flag day: computed but unused first, then compared with
-today's placement on every program, then read by frame placement, then by
-regions, then the duplicated logic is deleted. **The comparison is a
-migration check, not the definition of right:** today's placement has the
-defects above, so each difference is explained, and the new answer must stand
-on its own proof. `tooling/records/memory-comparison.ts` is that check: it
-lists every calling context whose site's placement differs from today's, over
-the registered corpora on C and LLVM, with and without counting, each with its
-witness, and groups them by cause; every later migration step reruns it.
-The first slice is narrow: a parser-shaped workload and an ordinary tree or
-list builder, end to end, before generalizing.
+Frame placement reads the proof before reference counts are inserted. The
+same alias graph proves that no older instance is reachable from live values
+before the producer or on the feedback edges that every repetition crosses.
+The collector walks the graph with both abstract instances. A cycle of frame
+objects has no buffered member. A buffered heap root that reaches a candidate
+keeps it on the heap and can make it a root in turn.
+
+The next consumer is per-site region placement. The migration comparison follows
+each site's contexts into the emitted variants and groups any differences by
+their witnesses. `tooling/records/memory-comparison.ts` runs it over the
+registered corpora on C and LLVM with both memory providers. Each placement
+stands on its own proof.
 
 **R4(b) is redirected into it:** its result types, report, budgets, fixtures and
 reset audits are kept; its analysis of already-counted code is not.
@@ -479,7 +480,7 @@ node and Bun in the same sitting.
 |---|---|---|
 | 0 | the three defects above (*fixed*); the runtime contract as a record (ownership of every edge kind: region to region, region to heap, heap to region; helpers that may return an argument; weak observation; collector-safe resets); a memory census (sites by home and reason, counts by site, allocation volume, peak live bytes, bytes held until reset, allocator-reserved bytes); land the six Are We Fast Yet ports; new rows (`tree-teardown`, `sort-objects`, `release-acyclic`, `immutable-update`, `array-copying-methods`, `cyclic-churn`); startup time, executable size and peak RSS rows against node and Bun; a macOS cycle test like `gtk-cycles`, recording today's behaviour (it runs when a Mac is available again; there is none now) | none: instruments and fixes |
 | 1 | release specialized by type; count-free sort; erased-value releases; one count per map key; anchors held only to the last borrow | `sort-objects` below node and Bun (the merge loop's counting is its cost); `release-acyclic` and `cyclic-churn` lose their generic-walker share; `map-entries-top-k` about −5% more; `awfy-towers` below Bun |
-| 2 | the one memory analysis, facts only, as formulated above; its first slice end to end (a parser-shaped workload and a tree or list builder) | none may move; each difference from today's placement explained |
+| 2 | the one memory analysis as formulated above, including the frame placement for objects and bounded strings | each placement difference has a proof or a named heap obligation |
 | 3 | per-site regions; the arena API lands; the JSON parser's `null` placeholders | json-parse below 1.0x node and about 0.75x Bun; `release-acyclic` below node and Bun; `json-build-append` must not regress |
 | 4 | borrowed region inputs | `record-word-counts` and `json-stringify-doc` a few percent |
 | 5 | reuse for arrays and objects | `immutable-update`, `array-copying-methods` below node and Bun; stop if they don't move |
@@ -521,6 +522,8 @@ never declared.
 | M5 | **No memory annotations in the language:** no user-visible arena, unique or acyclic markers | It extends decision 12. Go's explicit arenas stalled because they "do not compose well". |
 | M6 | **The cycle collector stays trial deletion for now.** Its next step is measurement only (per-phase counters, pause and retained-memory distributions, batch-size and candidate-filter controls); an exact tracing backstop waits until stages 2 and 3 have moved the allocation side | Even removing all collector work would leave the cycle-heavy row well behind node, because allocation and the program's own work remain. An exact tracing backstop needs precise roots for C and LLVM frames and a heap registry, the largest architecture change on offer. |
 | M7 | **A managed sort moves a permutation without counts when the target prefix still matches its snapshot; mutations use counted reconciliation.** `toSorted` permutes its private owner by cycles | Moving the same set of references creates no ownership. The snapshot keeps comparator arguments alive through mutations, collections and throws. See [arrays](objects.md#arrays) and the [decision log](../records/notebooks/decisions-log.md#adaptive-managed-sorting-11-19). |
+| M8 | **Emission's cyclic layouts and buffered allocation descriptors are bounded by the pre-placement `Cycles` proof.** Native preparation checks the completed program with the emitters' descriptor query and refuses growth. On failure it replays the late rewrites to name the first pass that grows the bound. | A newly buffered allocation could let the collector reach a frame object after its owner returned. Cold outlining rematerializes terminal-only tags from their payload so its synthetic call preserves the erased-source bound. |
+| M9 | **The product's entry contract governs the lifetime of an uncaught payload.** A terminal `nts_uncaught` never returns, never jumps past its caller and keeps no payload. Standalone executables are terminal. Libraries and Node addons are resuming because a host may hold a `NtsLanding`. | A resuming `nts_uncaught` hands the payload to the landing and unwinds the allocating frame. Placement and the cold-region verifier use the same product contract. |
 
 Incoming null-slot facts are contracts of an entry, rather than a promise
 shared by incompatible call shapes. The slot owner may give direct callers a

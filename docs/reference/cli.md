@@ -394,9 +394,10 @@ the others report what the frontend captured either way.
 | `receivers` | every field access, by what its receiver is typed as, per file; `--sites` lists each |
 
 `nts regions <project> --census --rc --backend c` observes the existing
-stage-2 report without changing preparation. Its `census.schema` versions the
-wire contract independently of the solver. A change of field meaning bumps
-that version. `sources` maps origin file indices to stable source URIs and
+stage-2 report without changing preparation. Its wire contract is
+`census.schema: 2`, independent of the solver. A change to a field's meaning
+or to a closed set of values for a field bumps that version. `sources` maps
+origin file indices to stable source URIs and
 content digests; origin spans are half-open UTF-16 offsets. Each site is keyed
 by `{function, value, storage}` (the graph's SiteId) together with its complete
 source origin, within one program and producer revision. All calling contexts
@@ -405,7 +406,10 @@ a context's numeric identity is local to this observation.
 
 Each context reports its stage-2 home, owner for a region, primary heap reason,
 all unsealed obligations, multiplicity and witness, retention frontier, and
-bytes held to it. Byte bounds are decimal strings, or `null` with an explicit
+bytes held to it. The `frame_release_unproved` reason identifies an allocation
+whose references cannot be released through proved RC names. A runtime helper
+case names the helper and the operation that stored or exposed the reference.
+Byte bounds are decimal strings, or `null` with an explicit
 unknown witness; they include backing storage and transitively held graphs.
 The analysis's failure remains explicit even when no sites exist. Refused
 functions are counted by `uncompiled_functions`: the census describes the
@@ -445,7 +449,7 @@ counted as unattributed.
 
 `nts regions <project> --compare [--rc] --backend c|llvm` projects the same
 report's comparison with today's placement, under the same envelope
-(`preparation`, `sources`, `uncompiled_functions`) and its own `schema`. Each
+(`preparation`, `sources`, `uncompiled_functions`) with `comparison.schema: 4`. Each
 calling context is judged by its site's placement, the one home emission
 applies to every context of the site: frame only if every context proves
 frame, otherwise the heap reason of the context that decided it. A context

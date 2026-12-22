@@ -1731,11 +1731,10 @@ pub enum OpKind {
         args: Vec<ValueId>,
         /// Storage for the result, in the frame, measured in code units.
         ///
-        /// Only for an external helper that returns a *fresh* string. Set by
-        /// [`place_allocations`] where two facts hold together: the result does
-        /// not escape ([`escape`]), and its length cannot exceed this capacity
-        /// ([`memory::storage::string_span`]). The helper then fills storage the caller
-        /// supplies instead of calling the allocator, and the result is
+        /// Only for an external helper that returns a *fresh* string. The
+        /// shared [`memory`] proof bounds its capacity, confines its uses to
+        /// this frame, and proves that two results never need the slot at once.
+        /// The helper fills storage supplied by the caller and marks the result
         /// `NTS_IMMORTAL`, so the release the counting pass emits is a no-op.
         ///
         /// This is [`OpKind::ObjectNew`]'s `frame` for a value whose size is not
@@ -6176,6 +6175,7 @@ pub fn operands_of_terminator(terminator: &Terminator) -> Vec<ValueId> {
 /// checked. Both have happened; neither is visible in the output.
 #[derive(Debug)]
 pub struct Prepared {
+    collector_descriptor_failure: Option<verify::Invalid>,
     /// Bounded copies that preserve incoming null-slot facts before counting.
     pub slot_versions: contents::Versioning,
     /// Decisions consumed by the borrowed-entry rewrite, for opt-in inspection.
@@ -6644,9 +6644,9 @@ pub enum Memory {
 
 /// What happens after an uncaught throw leaves this product's compiled entries.
 ///
-/// This is a product fact, independent of backend and reachability roots. A
-/// native shared library has open roots but installs no landing; a Node addon
-/// installs a landing and its host continues after delivery of the exception.
+/// This is a product fact, independent of backend and reachability roots.
+/// A standalone executable is Terminal. A library or Node addon is Resuming
+/// because its host can hold a landing across a published call.
 /// There is no default: every preparation must name its product's contract.
 ///
 /// ```compile_fail
@@ -6987,6 +6987,9 @@ impl Prepared {
         // A malformed program is named for its shape first: an untested
         // refusal in it may be a consequence.
         verify::verify(&self.program).map_err(Unprepared::Invalid)?;
+        if let Some(failure) = &self.collector_descriptor_failure {
+            return Err(Unprepared::Invalid(vec![failure.clone()]));
+        }
         if self.untested.is_empty() {
             Ok(())
         } else {
@@ -9075,15 +9078,18 @@ struct ProvidedMemory {
 
 fn optimize_contents(
     program: &mut Program,
-    provider: Memory,
-    backend: backend::Backend,
-    specialize_numbers: bool,
+    options: &PreparationOptions<'_>,
     observe_contents: bool,
     foreign_counts: bool,
     memory_solves: &mut Vec<memory::Solve>,
+    mut cycle_seal: Option<&mut memory::CycleSeal>,
 ) -> (accumulators::Report, contents::Inputs, bool) {
-    let native = matches!(backend, backend::Backend::C | backend::Backend::Llvm);
-    let candidates = if specialize_numbers {
+    let provider = options.provider;
+    let native = matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    );
+    let candidates = if options.specialize_numbers {
         accumulators::discover(program)
     } else {
         accumulators::Discovery::default()
@@ -9113,25 +9119,47 @@ fn optimize_contents(
     let numeric = candidates.plan(program, facts.as_ref());
     let changed_layouts = !layouts.is_empty();
     let accumulators = numeric.apply(program);
+    if let Some(seal) = cycle_seal.as_deref_mut() {
+        seal.checkpoint(program, "accumulators::Plan::apply");
+    }
     let rewritten = layouts.apply(program);
+    if let Some(seal) = cycle_seal {
+        seal.checkpoint(program, "tables::NativeLayouts::apply");
+    }
     if provider == Memory::ReferenceCounting {
         inputs.map_raw_reads(rewritten);
     }
     (accumulators, inputs, changed_layouts)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the ownership passes and their collector provenance are kept in execution order"
+)]
 fn provide(
     program: &mut Program,
-    provider: Memory,
-    backend: backend::Backend,
-    specialize_numbers: bool,
+    options: &PreparationOptions<'_>,
     observe_contents: bool,
     foreign_counts: bool,
     memory_solves: &mut Vec<memory::Solve>,
+    mut cycle_seal: Option<&mut memory::CycleSeal>,
 ) -> Result<ProvidedMemory, nts_diagnostics::Diagnostic> {
-    match provider {
+    macro_rules! checkpoint {
+        ($pass:literal) => {
+            if let Some(seal) = cycle_seal.as_deref_mut() {
+                seal.checkpoint(program, $pass);
+            }
+        };
+    }
+    match options.provider {
         Memory::ReferenceCounting => {
             let mut entry_decisions = own::entries::materialize(program);
+            if let Some(seal) = cycle_seal.as_deref_mut() {
+                for (original, body) in own::entries::implementations(&entry_decisions) {
+                    seal.copy_body(original, body);
+                }
+            }
+            checkpoint!("own::entries::materialize");
             // Materialization redirects direct callers to private bodies. A
             // borrowed source entry can now be unreachable under closed roots;
             // leaving its unknown arguments here would veto the surviving
@@ -9144,32 +9172,49 @@ fn provide(
                 && let Some(reachable::OwnedRoots::Entry(entries)) = program.roots.clone()
             {
                 reachable::prune(program, reachable::Roots::Entry(&entries));
+                checkpoint!("reachable::prune after entry materialization");
             }
             let mut summaries =
                 own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             let slot_versions = contents::slots::versioning::materialize(program, &summaries);
+            if let Some(seal) = cycle_seal.as_deref_mut() {
+                for copy in &slot_versions.lineage {
+                    seal.copy_body(&copy.source, &copy.function);
+                    seal.follow(
+                        &copy.source,
+                        &copy.function,
+                        copy.operations.iter().map(|(&new, &old)| (old, new)),
+                    );
+                }
+            }
+            checkpoint!("contents::slots::versioning::materialize");
             own::entries::record_slot_copies(&mut entry_decisions, &slot_versions.lineage);
             if !slot_versions.versions.is_empty()
                 && let Some(reachable::OwnedRoots::Entry(entries)) = program.roots.clone()
             {
                 reachable::prune(program, reachable::Roots::Entry(&entries));
+                checkpoint!("reachable::prune after slot versioning");
             }
             let (accumulators, inputs, changed_layouts) = optimize_contents(
                 program,
-                provider,
-                backend,
-                specialize_numbers,
+                options,
                 observe_contents,
                 foreign_counts,
                 memory_solves,
+                cycle_seal.as_deref_mut(),
             );
             if changed_layouts || !slot_versions.versions.is_empty() {
                 summaries =
                     own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             }
             let cleanup = inputs.prepare(program);
+            checkpoint!("contents::Inputs::prepare");
             let mut counted = rc::insert_summarized(program, &summaries)?;
+            checkpoint!("rc::insert_summarized");
             let contents = contents::elide(program, cleanup);
+            if let Some(seal) = cycle_seal {
+                seal.checkpoint(program, "contents::elide");
+            }
             counted.retains -= contents.inserted_retains_removed;
             counted.releases -= contents.inserted_releases_removed;
             Ok(ProvidedMemory {
@@ -9183,12 +9228,11 @@ fn provide(
         Memory::NoGc => {
             let (accumulators, _, _) = optimize_contents(
                 program,
-                provider,
-                backend,
-                specialize_numbers,
+                options,
                 observe_contents,
                 foreign_counts,
                 memory_solves,
+                None,
             );
             floating::sink(program);
             Ok(ProvidedMemory {
@@ -9199,12 +9243,11 @@ fn provide(
         Memory::HostGc => {
             let (accumulators, _, _) = optimize_contents(
                 program,
-                provider,
-                backend,
-                specialize_numbers,
+                options,
                 observe_contents,
                 foreign_counts,
                 memory_solves,
+                None,
             );
             // Lowering also records native frame lifetimes (`for await`).
             // Host references need no such ownership operations. Keep foreign
@@ -9389,7 +9432,7 @@ fn prepare_lowered(
         fields::devirtualize(&mut program, &held);
     }
     let (forwarded, orphaned) = forward_identities(&mut program, options.roots);
-    let mut pruned = pruned + dropped + orphaned;
+    let pruned = pruned + dropped + orphaned;
     let unions_split = split_unions(&mut program);
     interface_access::materialize(&mut program);
     // After the copies that give a call its class, so that only an access
@@ -9409,7 +9452,7 @@ fn prepare_lowered(
         reachable::prune(&mut program, options.roots);
     }
 
-    let (specialized, mut conversions, mut checks_removed) = if specialize_numbers {
+    let (specialized, mut conversions, checks_removed) = if specialize_numbers {
         specialize_numbers_of(&mut program, options.roots)
     } else {
         (0, 0, 0)
@@ -9563,56 +9606,141 @@ fn prepare_lowered(
         .map(dce::merge_straight_lines)
         .sum::<usize>();
 
-    // Stage 2 has diagnostic readers only. Pay for it on explicit demand,
-    // detaching the report before legacy placement mutates this revision.
-    let mut memory = (matches!(
-        observation,
-        MemoryObservation::Report | MemoryObservation::Emission
-    ) && options.provider != Memory::HostGc)
-        .then(|| {
-            memory::Analysis::with_foreign_counts(
-                &program,
-                options.provider,
-                memory::Limits::default(),
-                foreign_counts,
-            )
-            .into_report()
+    // Frame placement and the collector-root closure read one immutable
+    // revision, before cloning bodies and making their ownership explicit.
+    let cycle_seal = (options.provider == Memory::ReferenceCounting)
+        .then(|| memory::CycleSeal::of(&program))
+        .flatten();
+    let mut memory_solves = Vec::new();
+    let (framed, mut memory) = if options.provider == Memory::HostGc {
+        (0, None)
+    } else {
+        let observe = matches!(
+            observation,
+            MemoryObservation::Report | MemoryObservation::Emission
+        );
+        let placement = memory::frame_placement(
+            &program,
+            options.provider,
+            foreign_counts,
+            cycle_seal.as_ref().map(memory::CycleSeal::cycles),
+            observe,
+        );
+        memory_solves.push(memory::Solve {
+            revision: memory::SolveRevision::BeforeFramePlacement,
+            work: placement.work,
         });
-    let mut memory_solves: Vec<_> = memory
-        .iter()
-        .map(|report| memory::Solve {
-            revision: memory::SolveRevision::BeforeLegacyPlacement,
-            work: report.work,
-        })
-        .collect();
-
-    // Escape analysis before reference counting, because an object that stays
-    // in the frame should not be counted at all -- and after dead-code
-    // elimination, because an allocation nothing reads is not evidence of
-    // anything.
-    let framed = match options.provider {
-        Memory::NoGc | Memory::ReferenceCounting => place_allocations(&mut program),
-        Memory::HostGc => 0,
+        (placement.plan.apply(&mut program), placement.report)
     };
 
+    let (late, collector_descriptor_failure) =
+        memory::CycleSeal::prepare(cycle_seal, &mut program, |program, seal, replay| {
+            let mut replay_solves = Vec::new();
+            let (report, solves) = if replay {
+                (None, &mut replay_solves)
+            } else {
+                (memory.as_mut(), &mut memory_solves)
+            };
+            prepare_late(
+                program,
+                options,
+                observation,
+                foreign_counts,
+                report,
+                seal,
+                solves,
+            )
+        });
+    rejected.extend(late.rejected);
+    Prepared {
+        untested,
+        collector_descriptor_failure,
+        slot_versions: late.slot_versions,
+        entry_decisions: late.entry_decisions,
+        memory,
+        memory_solves,
+        memory_sites: late.memory_sites,
+        accumulators: late.accumulators,
+        contents: late.contents,
+        cloned,
+        copied,
+        devirtualized,
+        regions: late.regions,
+        program,
+        diagnostics: lowered.diagnostics,
+        rejected,
+        specialized,
+        conversions: conversions + late.conversions,
+        checks_removed: checks_removed + late.checks_removed,
+        erased_reads_answered,
+        checks_kept: late.checks_kept,
+        pruned: pruned + late.pruned,
+        counting: late.counting,
+        framed,
+        simplified: simplified + late.simplified,
+        narrowed,
+    }
+}
+
+struct LatePreparation {
+    slot_versions: contents::Versioning,
+    entry_decisions: Vec<own::EntryDecision>,
+    memory_sites: Option<Result<memory::EmissionSites, String>>,
+    accumulators: accumulators::Report,
+    contents: contents::Report,
+    regions: regions::Report,
+    rejected: Option<nts_diagnostics::Diagnostic>,
+    conversions: usize,
+    checks_removed: usize,
+    checks_kept: usize,
+    pruned: usize,
+    counting: rc::Report,
+    simplified: usize,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the final passes and their collector provenance are kept in execution order"
+)]
+fn prepare_late(
+    program: &mut Program,
+    options: &PreparationOptions<'_>,
+    observation: MemoryObservation,
+    foreign_counts: bool,
+    mut memory: Option<&mut memory::Report>,
+    mut cycle_seal: Option<&mut memory::CycleSeal>,
+    memory_solves: &mut Vec<memory::Solve>,
+) -> LatePreparation {
+    let specialize_numbers = options.specialize_numbers;
+    macro_rules! checkpoint {
+        ($pass:literal) => {
+            if let Some(seal) = cycle_seal.as_deref_mut() {
+                seal.checkpoint(program, $pass);
+            }
+        };
+    }
     // Calls a region serves (`regions`): everything one makes allocated in a
-    // region given back where its result is last read. After escape analysis,
+    // region given back where its result is last read. After frame placement,
     // which decides what lives in a frame, and before counting, which places
     // the reset (the region's handle dies after its last hold) and passes the
     // uncounted clones by.
     let mut region_lineage = rustc_hash::FxHashMap::default();
     let mut regions = if options.provider == Memory::ReferenceCounting {
-        let report =
-            regions::rewrite_observing(&mut program, foreign_counts, |original, variant| {
-                if memory.is_some() {
-                    region_lineage.insert(variant.to_owned(), original.to_owned());
-                }
-            });
+        let report = regions::rewrite_observing(program, foreign_counts, |original, variant| {
+            if let Some(seal) = cycle_seal.as_deref_mut() {
+                seal.copy_body(original, variant);
+            }
+            if memory.is_some() {
+                region_lineage.insert(variant.to_owned(), original.to_owned());
+            }
+        });
         // A function every call of which a region now serves is called only as
         // its clone, and a function nothing calls is a C `static` its compiler
         // warns about: `-Werror` refused json-parse's `ascendingByIndex`.
+        checkpoint!("regions::rewrite");
         if report.sites > 0 {
-            reachable::prune(&mut program, options.roots);
+            reachable::prune(program, options.roots);
+            checkpoint!("reachable::prune after regions");
         }
         report
     } else {
@@ -9622,6 +9750,7 @@ fn prepare_lowered(
     // Reference counting, after everything that could move or remove an
     // operation: a retain inserted before dead-code elimination would keep
     // alive exactly what that pass was about to drop.
+    let mut rejected = None;
     let ProvidedMemory {
         slot_versions,
         counting,
@@ -9629,16 +9758,15 @@ fn prepare_lowered(
         mut entry_decisions,
         accumulators,
     } = provide(
-        &mut program,
-        options.provider,
-        options.backend,
-        specialize_numbers,
+        program,
+        options,
         observation == MemoryObservation::Contents,
         foreign_counts,
-        &mut memory_solves,
+        memory_solves,
+        cycle_seal.as_deref_mut(),
     )
     .unwrap_or_else(|failure| {
-        rejected.push(failure);
+        rejected = Some(failure);
         ProvidedMemory::default()
     });
     // Recorded on the program rather than left in the options, because a
@@ -9648,13 +9776,16 @@ fn prepare_lowered(
     // Bounds checks last, once the facts are as sharp as they are going to get:
     // a check is removed only where the index was proven, and specialization
     // and folding are what sharpen the index.
+    let mut checks_removed = 0;
+    let mut conversions = 0;
     if specialize_numbers {
-        let analyses = interprocedural::analyze_program(&program, options.roots);
-        let lengths = bounds::ProgramLengths::of(&program, &analyses);
+        let analyses = interprocedural::analyze_program(program, options.roots);
+        let lengths = bounds::ProgramLengths::of(program, &analyses);
         for (func, analysis) in program.funcs.iter_mut().zip(&analyses) {
             checks_removed += bounds::eliminate_checks(func, analysis, &lengths);
             concat::format_int32_fragments(func, analysis);
         }
+        checkpoint!("bounds::eliminate_checks");
         // **This pass narrows, so something has to reconcile after it.**
         //
         // Removing a bounds check is not only removing a branch: an unchecked
@@ -9674,8 +9805,9 @@ fn prepare_lowered(
         //
         // Found by instrumenting each stage in turn: no mismatch existed after
         // the specialize loop, after `narrow_widths`, after `reconcile`, after
-        // `dce` or after `place_allocations` --- and one did after this.
-        conversions += reconcile(&mut program);
+        // `dce` or after frame placement --- and one did after this.
+        conversions = reconcile(program);
+        checkpoint!("reconcile after bounds");
     }
     // **What every pass above removed, collected once they are done.** The
     // prunes and collections earlier in preparation each run after the pass
@@ -9686,18 +9818,21 @@ fn prepare_lowered(
     // backend declares what the program keeps, so what is kept is what can
     // run. Rows stay whole (`reachable::prune_last`). Before the native
     // tables are projected, which read the rows this leaves.
-    pruned += reachable::prune_last(&mut program, options.roots);
-    collect_orphans(&mut program);
+    let pruned = reachable::prune_last(program, options.roots);
+    checkpoint!("reachable::prune_last");
+    collect_orphans(program);
+    checkpoint!("collect_orphans");
     // And the reads these passes and that prune took: a store is removed now
     // only where counting gave it no reference to hold.
-    simplified += drop_unread_global_stores(
-        &mut program,
+    let simplified = drop_unread_global_stores(
+        program,
         if options.provider == Memory::ReferenceCounting {
             StoreDuty::References
         } else {
             StoreDuty::None
         },
     );
+    checkpoint!("drop_unread_global_stores");
     let checks_kept = program
         .funcs
         .iter()
@@ -9710,21 +9845,24 @@ fn prepare_lowered(
         })
         .count();
 
-    native_dispatch::plan(&mut program);
+    native_dispatch::plan(program);
+    checkpoint!("native_dispatch::plan");
     if matches!(
         options.backend,
         backend::Backend::C | backend::Backend::Llvm
     ) {
-        program.inline_strings = string_storage::prepare(&mut program, own::eliding());
+        program.inline_strings = string_storage::prepare(program, own::eliding());
+        checkpoint!("string_storage::prepare");
     }
     if specialize_numbers {
         // After the final native continuation copies, so each arithmetic
         // operation has the proof for its own identity.
-        mark_exact(&mut program, options.roots);
+        mark_exact(program, options.roots);
+        checkpoint!("mark_exact");
     }
-    if let Some(memory) = &mut memory {
+    if let Some(memory) = memory.as_deref_mut() {
         memory.compare_legacy(
-            &program,
+            program,
             options.provider,
             &region_lineage,
             &entry_decisions,
@@ -9732,11 +9870,11 @@ fn prepare_lowered(
         );
     }
     let mut memory_sites = memory
-        .as_ref()
+        .as_deref()
         .filter(|_| observation == MemoryObservation::Emission)
         .map(|report| {
             report.emission_sites(
-                &program,
+                program,
                 &region_lineage,
                 &entry_decisions,
                 &slot_versions.lineage,
@@ -9751,7 +9889,17 @@ fn prepare_lowered(
         options.backend,
         backend::Backend::C | backend::Backend::Llvm
     ) {
-        let outlinings = cold_regions::outline(&mut program);
+        let outlinings = cold_regions::outline(program);
+        if let Some(seal) = cycle_seal.as_deref_mut() {
+            for outlining in &outlinings {
+                seal.follow(
+                    &outlining.from,
+                    &outlining.into,
+                    outlining.values.iter().copied(),
+                );
+            }
+        }
+        checkpoint!("cold_regions::outline");
         if let Some(Ok(sites)) = &mut memory_sites {
             sites.follow(&outlinings);
         }
@@ -9769,42 +9917,31 @@ fn prepare_lowered(
         options.backend,
         backend::Backend::C | backend::Backend::Llvm
     ) {
-        program.string_views = string_units::plan(&program, options.roots);
+        program.string_views = string_units::plan(program, options.roots);
+        checkpoint!("string_units::plan");
     }
 
     // Report against final value/function identities. This inventory only
     // records Unknown facts; it changes no operation or allocation decision.
     if options.provider == Memory::ReferenceCounting {
         regions.placement =
-            regions::placement::inventory_with_foreign_counts(&program, foreign_counts);
+            regions::placement::inventory_with_foreign_counts(program, foreign_counts);
     }
 
-    Prepared {
-        untested,
+    LatePreparation {
         slot_versions,
         entry_decisions,
-        memory,
-        memory_solves,
         memory_sites,
         accumulators,
         contents,
-        cloned,
-        copied,
-        devirtualized,
         regions,
-        program,
-        diagnostics: lowered.diagnostics,
         rejected,
-        specialized,
         conversions,
         checks_removed,
-        erased_reads_answered,
         checks_kept,
         pruned,
         counting,
-        framed,
         simplified,
-        narrowed,
     }
 }
 
@@ -9857,11 +9994,6 @@ fn narrow_erasure(program: &mut Program) -> usize {
     }
     narrowed
 }
-/// Move every allocation that can be in the frame into it.
-///
-/// Returns how many moved, which is worth reporting: it is the difference
-/// between a loop that calls the allocator and one that does not, and on the
-/// `objects` benchmark it is the entire gap to hand-written C.
 /// Settle what calls what, before anything reads a call.
 ///
 /// **Monomorphize** first, because a clone's parameter is a different type and
@@ -10136,44 +10268,6 @@ fn undominated_names(
         }
     }
     refused
-}
-
-fn place_allocations(program: &mut Program) -> usize {
-    let escapes = escape::analyze_program(program);
-    let layouts = program.layouts.clone();
-    let mut framed = 0;
-    // What each body stores of its parameters into the others, so a frame
-    // object passed to a call is named by the argument it goes into -- the
-    // same table `rc` reads (`own::Summaries::stores_of`).
-    let by_name: rustc_hash::FxHashMap<String, Vec<(u32, u32)>> = program
-        .funcs
-        .iter()
-        .map(|func| (func.name.clone(), escape::stores_into(func)))
-        .collect();
-    let stores = |callee: &Callee| match callee {
-        Callee::Direct(name) => Some(by_name.get(name).cloned().unwrap_or_default()),
-        _ => None,
-    };
-
-    for (func, escapes) in program.funcs.iter_mut().zip(&escapes) {
-        let refused = undominated_names(func, &layouts, &stores);
-        for index in 0..func.values.len() {
-            let value = ValueId(u32::try_from(index).unwrap_or(0));
-            if !escapes.is_frame_local(value) || refused.contains(&value) {
-                continue;
-            }
-            if matches!(func.values[index].kind, OpKind::ObjectNew { frame: false }) {
-                func.values[index].kind = OpKind::ObjectNew { frame: true };
-                framed += 1;
-            } else if let Some(units) = memory::storage::frame_capacity(func, value)
-                && let OpKind::Call { frame, .. } = &mut func.values[index].kind
-            {
-                *frame = Some(units);
-                framed += 1;
-            }
-        }
-    }
-    framed
 }
 
 #[cfg(test)]
@@ -11246,6 +11340,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used)]
     fn raw_map_helpers_keep_the_key_edges_and_the_descriptor_decisions() {
         let call = |name: &str, args: Vec<ValueId>| OpKind::Call {
             callee: Callee::External(name.to_owned()),
@@ -11296,6 +11391,7 @@ mod tests {
                 layout("Other", 2, vec![field("payload", HirType::Erased)]),
             ];
             let placement = program.cycles();
+            let seal = memory::CycleSeal::of(&program).expect("well-formed descriptor inputs");
             assert_eq!(placement.cyclic, [true, false]);
             assert!(placement.buffers(&map) && placement.array(&object(1)));
             let plan = tables::plan_native_layouts(&program, &memory::Contents::observe(&program));
@@ -11311,6 +11407,159 @@ mod tests {
             assert_eq!(placement.buffers(&map), emission.buffers(&map));
             assert_eq!(placement.array(&object(1)), emission.array(&object(1)));
             assert_eq!(placement.array(&object(2)), emission.array(&object(2)));
+            assert_eq!(seal.check(&program, "tables::NativeLayouts::apply"), None);
+        }
+    }
+
+    /// A terminal-only payload whose erased source is shared with the hot
+    /// block (`shared`) or packaged for the cold call alone.
+    fn terminal_erasure_program(shared: bool) -> Program {
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin(),
+        };
+        let call = |name: &str, args| OpKind::Call {
+            callee: Callee::External(name.to_owned()),
+            args,
+            frame: None,
+        };
+        let mut program = one_function(
+            vec![
+                op(OpKind::ObjectNew { frame: false }, object(1)),
+                op(
+                    OpKind::Erase {
+                        value: ValueId(0),
+                        absent: Absent::Impossible,
+                        slots: Absent::Impossible,
+                    },
+                    HirType::Erased,
+                ),
+                op(OpKind::ConstBool(true), HirType::Bool),
+                op(
+                    OpKind::ConstString("bad field".into()),
+                    HirType::Managed(ManagedType::String),
+                ),
+                op(call("nts_string_truthy", vec![ValueId(3)]), HirType::Bool),
+                op(
+                    call("nts_uncaught", vec![ValueId(1), ValueId(3)]),
+                    HirType::Void,
+                ),
+                op(
+                    OpKind::FieldSet {
+                        object: ValueId(0),
+                        field: 0,
+                        value: ValueId(1),
+                    },
+                    HirType::Void,
+                ),
+            ],
+            HirType::Void,
+        );
+        program.layouts = vec![layout(
+            "ErrorWithPayload",
+            1,
+            vec![field("payload", HirType::Erased)],
+        )];
+        let func = &mut program.funcs[0];
+        func.blocks[0].ops = (0..=2).map(ValueId).collect();
+        func.blocks[0].terminator = Terminator::Branch {
+            cond: ValueId(2),
+            then_target: BlockId(1),
+            then_args: Vec::new(),
+            else_target: BlockId(2),
+            else_args: Vec::new(),
+        };
+        if !shared {
+            // The arena is an input to Cycles as well as the placed operations.
+            func.values.pop();
+        }
+        func.blocks.extend([
+            Block {
+                params: Vec::new(),
+                ops: vec![ValueId(3), ValueId(4), ValueId(5)],
+                terminator: Terminator::Unreachable,
+            },
+            Block {
+                params: Vec::new(),
+                ops: if shared { vec![ValueId(6)] } else { Vec::new() },
+                terminator: Terminator::Return(None),
+            },
+        ]);
+        program
+    }
+
+    #[allow(clippy::expect_used)]
+    fn outline_terminal_erasure(shared: bool) -> Program {
+        let mut program = terminal_erasure_program(shared);
+        let seal = memory::CycleSeal::of(&program).expect("well-formed descriptor inputs");
+        assert_eq!(seal.cycles().cyclic, [shared]);
+        let before = memory::CycleSeal::checkpoint_runs();
+        let (outlined, failure) =
+            memory::CycleSeal::prepare(Some(seal), &mut program, |program, seal, _| {
+                let outlined = cold_regions::outline(program);
+                let seal = seal.expect("both runs have a sealed revision");
+                for outline in &outlined {
+                    seal.follow(&outline.from, &outline.into, outline.values.iter().copied());
+                }
+                seal.checkpoint(program, "cold_regions::outline");
+                outlined
+            });
+        assert_eq!(outlined.len(), 1);
+        assert_eq!(failure, None);
+        assert_eq!(memory::CycleSeal::checkpoint_runs(), before);
+        assert_eq!(program.cycles().cyclic, [shared]);
+        let cold = &program.funcs[1];
+        let expected = if shared { HirType::Erased } else { object(1) };
+        assert_eq!(cold.params[0].ty, expected);
+        assert_eq!(
+            cold.values
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Erase { .. })),
+            !shared,
+        );
+        assert_eq!(
+            program.funcs[0].blocks[0].ops.contains(&ValueId(1)),
+            shared,
+            "terminal-only packaging leaves the hot block",
+        );
+        program
+    }
+
+    #[test]
+    fn outlining_preserves_terminal_erasure_sources() {
+        for shared in [false, true] {
+            outline_terminal_erasure(shared);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn an_expansion_after_outlining_names_its_pass() {
+        let program = outline_terminal_erasure(false);
+        for (repeat, pass) in [
+            (true, "injected self-edge"),
+            (false, "expansion not reproduced on rerun"),
+        ] {
+            let mut subject = program.clone();
+            let seal = memory::CycleSeal::of(&subject).expect("well-formed descriptors");
+            let ((), failure) =
+                memory::CycleSeal::prepare(Some(seal), &mut subject, |program, seal, replay| {
+                    let seal = seal.expect("both runs have a sealed revision");
+                    seal.checkpoint(program, "before injection");
+                    if repeat || !replay {
+                        program.layouts[0].fields.push(field("self", object(1)));
+                    }
+                    seal.checkpoint(program, "injected self-edge");
+                });
+            assert!(matches!(
+                failure,
+                Some(verify::Invalid::CollectorDescriptorExpanded {
+                    pass: actual,
+                    layout,
+                    site: Some(_),
+                }) if actual == pass && layout == "ErrorWithPayload"
+            ));
         }
     }
 

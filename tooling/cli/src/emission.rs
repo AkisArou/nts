@@ -253,7 +253,7 @@ mod tests {
     fn open_roots_do_not_decide_whether_an_uncaught_throw_resumes() {
         for (shape, expected) in [
             (Shape::Executable, nts_core::hir::EntryUnwind::Terminal),
-            (Shape::Library, nts_core::hir::EntryUnwind::Terminal),
+            (Shape::Library, nts_core::hir::EntryUnwind::Resuming),
             (Shape::Addon, nts_core::hir::EntryUnwind::Resuming),
         ] {
             assert!(matches!(

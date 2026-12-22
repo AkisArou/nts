@@ -16,7 +16,7 @@ use super::super::census::{
 use super::super::report::{Edge, Hold, Holder, LegacyAgreement, Report, Root, Site};
 use super::super::{Decision, SiteId};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 wire_kinds! { AgreementKind {
     Conservative => "conservative",

@@ -1522,7 +1522,8 @@ fn without_reference_counting_the_same_program_leaks() {
     // and its result goes to a caller outside the program -- this one. No
     // analysis can put that object in a frame without being wrong, which is
     // what a control has to be made of. A control that measures zero either way
-    // would be worse than no control.
+    // would be worse than no control. It counts only the calls' own objects:
+    // whether `borrowChain` keeps a frame is #1767's fixture.
     let harness = format!(
         r#"{CHECK}
 #include "nts_runtime.h"
@@ -1530,6 +1531,7 @@ void *makeCounter(double step);
 double borrowChain(double step, double times);
 int main(void) {{
     check("borrowChain(3,4)", borrowChain(3, 4), 12);
+    size_t before = nts_live_count();
     for (int i = 0; i < 100; i++) {{
         if (!makeCounter(3)) {{
             printf("FAIL makeCounter returned nothing\n");
@@ -1537,7 +1539,7 @@ int main(void) {{
             break;
         }}
     }}
-    printf("live objects after 100 calls: %zu\n", nts_live_count());
+    printf("live objects after 100 calls: %zu\n", nts_live_count() - before);
     return failures ? 1 : 0;
 }}
 "#

@@ -1464,9 +1464,15 @@ export function work(depth: number): number {
     }
 }
 
+/// A recursive activation's self-cycle keeps one frame instance per
+/// activation under counting. Each activation's instance dies before it
+/// returns, and frame objects are immortal to the collector (memory.md: "A
+/// cycle of frame objects has no buffered member"). The control publishes
+/// the node to a module slot, which keeps it on the heap.
 #[test]
-fn a_recursive_cyclic_site_still_has_repeated_instances_under_counting() {
+fn a_recursive_cyclic_site_keeps_one_frame_per_activation_under_counting() {
     let source = r"
+let kept: Item | null = null;
 class Item {
     next: Item | null = null;
     value: number;
@@ -1475,61 +1481,68 @@ class Item {
 function walk(depth: number): number {
     const node = new Item(depth);
     node.next = node;
+    // publish
     const below = depth > 0 ? walk(depth - 1) : 0;
     return below + (node.next === null ? 0 : node.next.value);
 }
-export function work(depth: number): number { return walk(depth); }
+export function work(depth: number): number { return walk(depth) + (kept === null ? 0 : 1); }
 ";
-    for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
-        let prepared = inline_prepared(
-            "recursive-buffered-cycle",
-            source,
-            Memory::ReferenceCounting,
-            backend,
-        );
-        prepared.check().expect("the recursive cycle verifies");
-        let report = prepared.memory.unwrap();
-        assert!(
-            report.failure.is_none(),
-            "{backend:?}: {:?}",
-            report.failure
-        );
-        let census = serde_json::to_value(report.census()).unwrap();
-        for site in activation_sites(&report, source) {
-            let row = census["sites"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| {
-                    row["id"]["function"] == site.id.function
-                        && row["id"]["value"] == site.id.value
-                        && row["id"]["storage"] == "object"
-                })
-                .expect("the census includes the recursive producer");
-            let context = row["contexts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|context| context["context"] == site.context)
-                .expect("the census includes the allocation context");
-            assert_eq!(context["home"], "heap", "{backend:?}: {context}");
-            assert_eq!(
-                context["multiplicity"]["kind"], "unbounded",
-                "{backend:?}: {context}"
+    let published = source.replace("// publish", "kept = node;");
+    for (source, frame) in [(source, true), (published.as_str(), false)] {
+        for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+            let prepared = inline_prepared(
+                "recursive-buffered-cycle",
+                source,
+                Memory::ReferenceCounting,
+                backend,
             );
+            prepared.check().expect("the recursive cycle verifies");
+            let report = prepared.memory.unwrap();
             assert!(
-                context["multiplicity"]["limit"].is_null(),
-                "{backend:?}: {context}"
+                report.failure.is_none(),
+                "{backend:?}: {:?}",
+                report.failure
             );
-            for kind in ["repeated_instances", "runtime_root_contract"] {
-                assert!(
-                    context["obligations"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|reason| reason["kind"] == kind),
-                    "{backend:?}: {context}"
-                );
+            let census = serde_json::to_value(report.census()).unwrap();
+            for site in activation_sites(&report, source) {
+                let row = census["sites"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| {
+                        row["id"]["function"] == site.id.function
+                            && row["id"]["value"] == site.id.value
+                            && row["id"]["storage"] == "object"
+                    })
+                    .expect("the census includes the recursive producer");
+                let context = row["contexts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|context| context["context"] == site.context)
+                    .expect("the census includes the allocation context");
+                if frame {
+                    assert_eq!(context["home"], "frame", "{backend:?}: {context}");
+                    assert_eq!(
+                        context["multiplicity"]["kind"], "one",
+                        "{backend:?}: {context}"
+                    );
+                    assert_eq!(
+                        context["obligations"],
+                        serde_json::json!([]),
+                        "{backend:?}: {context}"
+                    );
+                } else {
+                    assert_eq!(context["home"], "heap", "{backend:?}: {context}");
+                    assert!(
+                        context["obligations"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|reason| reason["kind"] == "runtime_root_contract"),
+                        "{backend:?}: {context}"
+                    );
+                }
             }
         }
     }
@@ -2389,16 +2402,13 @@ mod sealed_outcomes {
         assert!(!effects.unknown_effects, "{effects:?}");
 
         // An unknown call on the scalar argument alone can reenter this
-        // activation, even though it never receives the object.
+        // function, even though it never receives the object. A reentry is
+        // another activation with its own frame instance, so instances
+        // cannot overlap (memory.md, the stack frame row of the homes).
         program.funcs[0].values.last_mut().unwrap().kind = presence("unknown_presence", 1, 1);
         let control = Analysis::of(&program, Memory::ReferenceCounting).into_report();
         assert!(control.failure.is_none(), "{:?}", control.failure);
-        assert_eq!(
-            control.sites[0].home,
-            Home::Heap(Reason::RepeatedInstances),
-            "{:?}",
-            control.sites
-        );
+        assert_eq!(control.sites[0].home, Home::Frame, "{:?}", control.sites);
         assert!(
             control.sites[0]
                 .obligations

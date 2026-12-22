@@ -1,0 +1,6 @@
+ideal 12
+allocated 9
+because The helper-stored objects retain their fields until the map reads them.
+because Compared with frame-array-fields, the push path allocates two counted
+because Named headers and one backing store. Ownership transfers account for
+because the same twelve count operations, and the live set stays constant.

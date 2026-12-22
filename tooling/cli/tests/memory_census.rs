@@ -32,7 +32,7 @@ fn census_is_json_and_host_gc_is_not_an_empty_graph() {
         String::from_utf8_lossy(&output.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["census"]["schema"], 1);
+    assert_eq!(json["census"]["schema"], 2);
     assert_ne!(
         json["census"]["sites"].as_array().unwrap().as_slice(),
         [] as [serde_json::Value; 0]
@@ -1008,11 +1008,11 @@ fn assert_buffered_tuple_instances(flags: &[&str]) {
     }
 }
 
-/// The board in `a-field-behind-an-assertion` still has a repetition
-/// obligation at its unknown frontier. The projection lists the placement
-/// difference with its witness, the same way each run.
+/// Emitted placement reads the proof, so the corpus comparison agrees: the
+/// board in `a-field-behind-an-assertion` keeps its frame now that its key
+/// description raises nothing, and the projection is the same each run.
 #[test]
-fn the_placement_comparison_lists_each_difference_with_its_witness() {
+fn the_placement_comparison_agrees_once_placement_reads_the_proof() {
     for flags in [
         &["--backend", "c"][..],
         &["--backend", "c", "--rc"],
@@ -1023,23 +1023,17 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         let output = succeeded(compare(&project, flags));
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let comparison = &json["comparison"];
-        assert_eq!(comparison["schema"], 3);
-        let differences = comparison["differences"].as_array().unwrap();
+        assert_eq!(comparison["schema"], 4);
+        assert_ne!(comparison["contexts"], 0, "{flags:?}");
         assert_eq!(
-            differences.len() as u64,
-            comparison["contexts"].as_u64().unwrap() - comparison["agreeing"].as_u64().unwrap()
+            comparison["agreeing"], comparison["contexts"],
+            "{flags:?}: {comparison}"
         );
-        let repeated = differences
-            .iter()
-            .find(|row| row["reason"]["kind"] == "repeated_instances")
-            .unwrap_or_else(|| panic!("{flags:?}: {comparison}"));
-        assert_eq!(repeated["agreement"], "conservative");
         assert_eq!(
-            repeated["placement"]["home"], "heap",
-            "{flags:?}: {repeated}"
+            comparison["differences"],
+            serde_json::json!([]),
+            "{flags:?}"
         );
-        assert_eq!(repeated["today"][0]["home"], "frame");
-        assert_eq!(repeated["witness"]["multiplicity"]["kind"], "unbounded");
         for _ in 0..2 {
             assert_eq!(
                 succeeded(compare(&project, flags)).stdout,
@@ -1065,27 +1059,13 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
         let tuples: serde_json::Value = serde_json::from_slice(&tuples.stdout).unwrap();
         let tuples = &tuples["comparison"];
         assert_ne!(tuples["contexts"], 0, "{flags:?}");
+        // Emission places from the proof, so the tuples agree too: buffered
+        // tuples stay on the heap under counting and frame without it. The
+        // wire's own fixtures cover each kind of listed difference.
+        assert_eq!(tuples["agreeing"], tuples["contexts"], "{flags:?}");
+        assert_eq!(tuples["differences"], serde_json::json!([]), "{flags:?}");
         if flags.contains(&"--rc") {
-            // Both placements keep the buffered tuples on the heap.
-            assert_eq!(tuples["agreeing"], tuples["contexts"], "{flags:?}");
-            assert_eq!(tuples["differences"], serde_json::json!([]), "{flags:?}");
-
             assert_buffered_tuple_instances(flags);
-        } else {
-            let differences = tuples["differences"].as_array().unwrap();
-            assert!(!differences.is_empty(), "{flags:?}");
-            for row in differences {
-                assert_eq!(row["agreement"], "proved", "{flags:?}: {row}");
-                let count = &row["witness"]["multiplicity"];
-                assert_eq!(count["kind"], "one", "{flags:?}: {row}");
-                assert!(
-                    count["witness"]
-                        .as_str()
-                        .unwrap()
-                        .contains("reach no older instance through points-to or slots"),
-                    "{flags:?}: {row}"
-                );
-            }
         }
     }
     let abstract_dispatch = repo_input::project("tests/memory/abstract-dispatch");
@@ -1101,11 +1081,9 @@ fn the_placement_comparison_lists_each_difference_with_its_witness() {
     assert!(String::from_utf8_lossy(&both.stderr).contains("two projections"));
 }
 
-/// Ordinary builds never run the stage-2 memory solver: the process-wide
-/// trace counts each run, and the comparison of the same project is the
-/// control that shows the trace fires.
+/// Observation and ordinary native builds each solve frame placement once.
 #[test]
-fn ordinary_builds_run_the_memory_solver_zero_times() {
+fn ordinary_builds_and_comparison_solve_frame_placement_once() {
     for (tool, flag) in [("node", "--version"), ("clang", "--version")] {
         if !Command::new(tool)
             .arg(flag)
@@ -1169,8 +1147,8 @@ fn ordinary_builds_run_the_memory_solver_zero_times() {
         let built = succeeded(nts(&["build", "--product", backend]));
         assert_eq!(
             runs(&built),
-            0,
-            "{backend}: an ordinary build ran the solver"
+            1,
+            "{backend}: an ordinary build must solve frame placement once"
         );
         let compared = succeeded(nts(&[
             "regions",

@@ -10,13 +10,13 @@ import {fileURLToPath} from 'node:url';
 import {fileInput} from '../gate/reader-inputs/main.ts';
 import {refreshLine,listedIn} from './pending.ts';
 import {testScratch} from '../gate/test-scratch.ts';
-import {censusCompiler,censusInventory,censusInputScope,acceptedCensusRecords,memoryPrograms,censusIdentities,censusRecord,checkMemoryCensuses,parseCensusRecord,validateCensus,censusSourceKey,CENSUS_RECORD_VERSION,CENSUS_STORE,CENSUS_WIRE_KINDS} from './memory-census.ts';
+import {censusCompiler,censusInventory,censusInputScope,acceptedCensusRecords,memoryPrograms,censusIdentities,censusRecord,checkMemoryCensuses,parseCensusRecord,validateCensus,censusSourceKey,CENSUS_RECORD_VERSION,CENSUS_STORE,CENSUS_VERSION,CENSUS_WIRE_KINDS} from './memory-census.ts';
 import {memoryCensusFamily} from './memory-census-record-family.ts';
 import {createRecorder} from './recorder-core.ts';
 import {projectInputOwner} from '../gate/project-inputs.ts';
 import {joinMeasuredCensus,validateMeasuredCensus} from '../bench/memory-census.ts';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const observation=()=>({preparation:'preparation: backend=c provider=ReferenceCounting',sources:[],uncompiled_functions:0,census:{schema:1,failure:null,sites:[],by_home:[],by_reason:[]}});
+const observation=()=>({preparation:'preparation: backend=c provider=ReferenceCounting',sources:[],uncompiled_functions:0,census:{schema:CENSUS_VERSION,failure:null,sites:[],by_home:[],by_reason:[]}});
 function fixture(t:Parameters<typeof testScratch>[0]){
  const root=testScratch(t,'memory-census');
  const put=(name:string,text:string)=>{const file=join(root,name);mkdirSync(dirname(file),{recursive:true});writeFileSync(file,text);};
@@ -57,7 +57,7 @@ test('one record per requested case, deterministic whole-file delta and apply re
 test('context rows retain all homes, overlapping reasons and exact byte bounds; inconsistent sites are rejected',()=>{
  const location={file:0,start:1,end:2},origin={location,scope:null,inline_chain:[],async_parent:null,generated:null};
  const context=(id:number,home:string)=>({id,context:'root-'+id,home,owner:home==='region'?'caller':null,reason:home==='heap'?{kind:'repeated_instances',detail:null}:null,obligations:home==='heap'?[{kind:'repeated_instances',detail:null},{kind:'storage_bound_unproved',detail:null}]:[],multiplicity:{kind:'one',limit:1,witness:'proof'},retention_frontier:'frame root',bytes_held_to_frontier:{kind:'unknown',bytes:null,witness:'unsealed'}});
- const value={...observation(),sources:[{id:0,uri:'nts-workspace:///fixture.ts',digest:Array(16).fill(0)}],census:{schema:1,failure:null,sites:[{id:{function:'fixture',value:0,storage:'object'},origin,contexts:[context(0,'frame'),context(1,'heap')]},{id:{function:'fixture',value:1,storage:'object'},origin,contexts:[{...context(0,'region'),multiplicity:{kind:'bounded',limit:3,witness:'proof'},bytes_held_to_frontier:{kind:'bound',bytes:'18446744073709551615',witness:'sealed'}}]},{id:{function:'fixture',value:2,storage:'string'},origin,contexts:[context(0,'immortal')]}],by_home:[{kind:'frame',sites:1,contexts:1},{kind:'heap',sites:1,contexts:1},{kind:'immortal',sites:1,contexts:1},{kind:'region',sites:1,contexts:1}],by_reason:[{kind:'repeated_instances',sites:1,contexts:1},{kind:'storage_bound_unproved',sites:1,contexts:1}]}};
+ const value={...observation(),sources:[{id:0,uri:'nts-workspace:///fixture.ts',digest:Array(16).fill(0)}],census:{schema:CENSUS_VERSION,failure:null,sites:[{id:{function:'fixture',value:0,storage:'object'},origin,contexts:[context(0,'frame'),context(1,'heap')]},{id:{function:'fixture',value:1,storage:'object'},origin,contexts:[{...context(0,'region'),multiplicity:{kind:'bounded',limit:3,witness:'proof'},bytes_held_to_frontier:{kind:'bound',bytes:'18446744073709551615',witness:'sealed'}}]},{id:{function:'fixture',value:2,storage:'string'},origin,contexts:[context(0,'immortal')]}],by_home:[{kind:'frame',sites:1,contexts:1},{kind:'heap',sites:1,contexts:1},{kind:'immortal',sites:1,contexts:1},{kind:'region',sites:1,contexts:1}],by_reason:[{kind:'repeated_instances',sites:1,contexts:1},{kind:'storage_bound_unproved',sites:1,contexts:1}]}};
  validateCensus(value);
  const duplicate=structuredClone(value);duplicate.census.sites.push(duplicate.census.sites[0]!);assert.throws(()=>validateCensus(duplicate),/duplicate census site/);
  const forged=structuredClone(value);forged.census.sites[0]!.contexts[1]!.home='frame';assert.throws(()=>validateCensus(forged));
@@ -196,8 +196,10 @@ test('compiler commit and binary provenance select no landing observation',t=>{
 
 
 test('every Rust wire kind and detail contract is covered by the TypeScript validator',()=>{
- const fixture=JSON.parse(readFileSync(fileURLToPath(fileInput(new URL('../../compiler/core/tests/memory_census_contract.json',import.meta.url))),'utf8')) as {census:{by_reason:{kind:string}[];sites:{id:{storage:string};contexts:{home:string;obligations:{kind:string;detail:string|null}[]}[]}[]}};
+ const fixture=JSON.parse(readFileSync(fileURLToPath(fileInput(new URL('../../compiler/core/tests/memory_census_contract.json',import.meta.url))),'utf8')) as {census:{schema:number;by_reason:{kind:string}[];sites:{id:{storage:string};contexts:{home:string;obligations:{kind:string;detail:string|null}[]}[]}[]}};
  validateCensus(fixture);
+ const old=structuredClone(fixture);old.census.schema=1;
+ assert.throws(()=>validateCensus(old),/foreign memory census version/);
  const sorted=(values:Iterable<string>)=>[...new Set(values)].sort();
  assert.deepEqual(sorted(CENSUS_WIRE_KINDS.reason),sorted(fixture.census.by_reason.map(row=>row.kind)));
  assert.deepEqual(sorted(CENSUS_WIRE_KINDS.storage),sorted(fixture.census.sites.map(row=>row.id.storage)));

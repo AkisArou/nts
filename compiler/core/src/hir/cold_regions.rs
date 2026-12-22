@@ -247,7 +247,7 @@ pub fn frame_storage(func: &Func) -> FxHashSet<ValueId> {
 ///
 /// [`verify`]: super::verify
 #[must_use]
-pub fn frame_leaks(func: &Func) -> Vec<ValueId> {
+pub(super) fn frame_leaks(func: &Func, exit: super::memory::outcomes::Exit) -> Vec<ValueId> {
     let placed = |value: ValueId| {
         super::carried_values(func, value).any(|at| {
             func.values
@@ -258,12 +258,13 @@ pub fn frame_leaks(func: &Func) -> Vec<ValueId> {
     let mut handed = Vec::new();
     for block in &func.blocks {
         for &value in &block.ops {
-            match &func.value(value).kind {
+            let kind = &func.value(value).kind;
+            match kind {
                 OpKind::Call {
                     callee: Callee::External(name),
                     args,
                     ..
-                } if name == "nts_uncaught" || name == "nts_raise" => {
+                } if (name == "nts_uncaught" || name == "nts_raise") && !exit.terminates(kind) => {
                     handed.extend(args.iter().copied());
                 }
                 OpKind::FieldSet { object, value, .. }
@@ -368,18 +369,19 @@ fn outline_func(func: &mut Func, taken: &mut FxHashSet<String>) -> Vec<(Func, Ou
         return Vec::new();
     }
     let frame = frame_storage(func);
+    let terminal_tags = super::cycles::raised_only(func);
     let mut made = Vec::new();
     let mut rematerialized = FxHashSet::default();
     for head in heads {
         let content = reached(func, head);
-        let Some(inputs) = eligible(func, &content, &frame) else {
+        let Some(inputs) = eligible(func, &content, &frame, &terminal_tags) else {
             continue;
         };
         let name = super::unclaimed_name(taken, format!("{PREFIX}{}", func.name));
         taken.insert(name.clone());
         let (into, values) = build(func, head, &content, &inputs, name);
         stub(func, head, &into, &inputs.live);
-        rematerialized.extend(inputs.fragments);
+        rematerialized.extend(inputs.rematerialized);
         made.push((
             Outlining {
                 from: func.name.clone(),
@@ -393,19 +395,16 @@ fn outline_func(func: &mut Func, taken: &mut FxHashSet<String>) -> Vec<(Func, Ou
         super::dce::prune_unreachable(func);
     }
     if !rematerialized.is_empty() {
-        // A shared block can still read its fragment in the caller. Keep the
-        // producer where a copy or length check still needs it.
-        for &id in func.blocks.iter().flat_map(|block| &block.ops) {
-            match &func.value(id).kind {
-                OpKind::ConcatParts(parts) => {
-                    for part in parts {
-                        rematerialized.remove(part);
-                    }
-                }
-                OpKind::Length(of) => {
-                    rematerialized.remove(of);
-                }
-                _ => {}
+        // A shared block can still use the original producer in the caller.
+        // This includes any ownership operation that was outside the region.
+        for block in &func.blocks {
+            for value in block
+                .ops
+                .iter()
+                .flat_map(|&id| operands_of(&func.value(id).kind))
+                .chain(operands_of_terminator(&block.terminator))
+            {
+                rematerialized.remove(&value);
             }
         }
         for block in &mut func.blocks {
@@ -459,12 +458,17 @@ fn reached(func: &Func, head: BlockId) -> Vec<BlockId> {
 #[derive(Default)]
 struct Inputs {
     live: Vec<ValueId>,
-    fragments: Vec<ValueId>,
+    rematerialized: Vec<ValueId>,
 }
 
 /// What a region needs from its caller, in value order. The stub passes the
 /// live-ins and then the head's parameters. Both obey the same boundary rules.
-fn eligible(func: &Func, content: &[BlockId], frame: &FxHashSet<ValueId>) -> Option<Inputs> {
+fn eligible(
+    func: &Func,
+    content: &[BlockId],
+    frame: &FxHashSet<ValueId>,
+    terminal_tags: &FxHashSet<ValueId>,
+) -> Option<Inputs> {
     let mut defined: FxHashSet<ValueId> = FxHashSet::default();
     let mut used: Vec<ValueId> = Vec::new();
     let mut work = 0usize;
@@ -489,17 +493,24 @@ fn eligible(func: &Func, content: &[BlockId], frame: &FxHashSet<ValueId>) -> Opt
     }
     let mut inputs = Inputs::default();
     for value in used.into_iter().filter(|v| !defined.contains(v)) {
-        if let OpKind::StringFragment { input, .. } = func.value(value).kind {
-            inputs.fragments.push(value);
-            inputs.live.push(input);
+        let payload = match func.value(value).kind {
+            OpKind::StringFragment { input, .. } => Some(input),
+            // Passing the tag through the synthetic call would turn it into
+            // an erased source outside the terminal raise (see Cycles).
+            OpKind::Erase { value: payload, .. } if terminal_tags.contains(&value) => Some(payload),
+            _ => None,
+        };
+        if let Some(payload) = payload {
+            inputs.rematerialized.push(value);
+            inputs.live.push(payload);
         } else {
             inputs.live.push(value);
         }
     }
     inputs.live.sort_unstable_by_key(|v| v.0);
     inputs.live.dedup();
-    inputs.fragments.sort_unstable_by_key(|v| v.0);
-    inputs.fragments.dedup();
+    inputs.rematerialized.sort_unstable_by_key(|v| v.0);
+    inputs.rematerialized.dedup();
     let head = &func.blocks[content[0].0 as usize];
     if inputs
         .live
@@ -674,11 +685,11 @@ fn build(
         }
     }
 
-    for &fragment in &inputs.fragments {
+    for &producer in &inputs.rematerialized {
         let id = next(&values);
-        values.push(func.value(fragment).clone());
-        map.insert(fragment, id);
-        order.push((fragment, id));
+        values.push(func.value(producer).clone());
+        map.insert(producer, id);
+        order.push((producer, id));
         entry_ops.push(id);
     }
 

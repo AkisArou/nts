@@ -9,7 +9,7 @@ use serde::Serialize;
 use super::super::{Func, ValueId};
 use super::{Home, Multiplicity, Reason, Report, RetainedBytes, SiteId, Storage};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 // The registry owns wire spellings and its complete contract-test population.
 // Conversions from analysis enums remain exhaustive; adding a wire kind also
@@ -43,6 +43,7 @@ wire_kinds! { CensusReasonKind {
     OutlivesFrame => "outlives_frame",
     RepeatedInstances => "repeated_instances",
     StorageBoundUnproved => "storage_bound_unproved",
+    FrameReleaseUnproved => "frame_release_unproved",
     RuntimeRootContract => "runtime_root_contract",
     ManualStorage => "manual_storage",
     ProducerUnproved => "producer_unproved",
@@ -239,6 +240,9 @@ impl From<&Reason> for CensusReason {
             Reason::OutlivesFrame(detail) => (CensusReasonKind::OutlivesFrame, Some(detail)),
             Reason::RepeatedInstances => (CensusReasonKind::RepeatedInstances, None),
             Reason::StorageBoundUnproved => (CensusReasonKind::StorageBoundUnproved, None),
+            Reason::FrameReleaseUnproved(detail) => {
+                (CensusReasonKind::FrameReleaseUnproved, Some(detail))
+            }
             Reason::RuntimeRootContract => (CensusReasonKind::RuntimeRootContract, None),
             Reason::ManualStorage => (CensusReasonKind::ManualStorage, None),
             Reason::ProducerUnproved => (CensusReasonKind::ProducerUnproved, None),
@@ -511,7 +515,7 @@ mod tests {
         );
         assert_eq!(census.failure.unwrap().kind, CensusReasonKind::WorkBudget);
         let rendered = serde_json::to_value(report.census()).unwrap();
-        assert_eq!(rendered["schema"], 1);
+        assert_eq!(rendered["schema"], 2);
         assert_eq!(
             rendered["sites"][2]["id"],
             serde_json::json!({"function":"fixture","value":2,"storage":"object"})
@@ -554,6 +558,9 @@ mod tests {
                 CensusReasonKind::OutlivesFrame => Reason::OutlivesFrame("detail".to_owned()),
                 CensusReasonKind::RepeatedInstances => Reason::RepeatedInstances,
                 CensusReasonKind::StorageBoundUnproved => Reason::StorageBoundUnproved,
+                CensusReasonKind::FrameReleaseUnproved => {
+                    Reason::FrameReleaseUnproved("detail".to_owned())
+                }
                 CensusReasonKind::RuntimeRootContract => Reason::RuntimeRootContract,
                 CensusReasonKind::ManualStorage => Reason::ManualStorage,
                 CensusReasonKind::ProducerUnproved => Reason::ProducerUnproved,

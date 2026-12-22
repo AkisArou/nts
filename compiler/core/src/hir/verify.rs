@@ -30,6 +30,14 @@ use super::{
 /// A way the IR was malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invalid {
+    /// An allocation descriptor could not be checked on the emission revision.
+    CollectorDescriptorUnproved { pass: &'static str },
+    /// A collector descriptor grew after the proof that grants frame storage.
+    CollectorDescriptorExpanded {
+        pass: &'static str,
+        layout: String,
+        site: Option<String>,
+    },
     /// An outlined function ([`Program::outlined`]) whose source is gone, or
     /// that is not in the program.
     OutlinedSource { func: String, source: String },
@@ -612,9 +620,10 @@ fn check_outlined(program: &Program, problems: &mut Vec<Invalid>) {
         func: func.name.clone(),
         value,
     };
+    let exit = super::memory::outcomes::Exit::of(program);
     for func in &program.funcs {
         if program.outlined.contains_key(&func.name) {
-            for value in super::cold_regions::frame_leaks(func) {
+            for value in super::cold_regions::frame_leaks(func, exit) {
                 problems.push(leak(func, value));
             }
         }

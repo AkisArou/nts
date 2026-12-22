@@ -37,7 +37,7 @@ export const CENSUS_RECIPE_INPUTS=[fileInput(new URL('./memory-census.ts',import
 const GENERATED_CONFIG=pathOf(fileInput(new URL('../../tsconfig.fixtures.json',import.meta.url)));
 export const CENSUS_RECORD_VERSION=2;
 const MEASURED_CENSUS_RECORD_VERSION=3;
-export const CENSUS_VERSION=1;
+export const CENSUS_VERSION=2;
 export const censusRecord=(name:string)=>{assert.match(name,/^[a-z0-9]+(?:-[a-z0-9]+)*$/);return `${CENSUS_STORE}/${name}.json`;};
 const sha=(text:string|Uint8Array)=>createHash('sha256').update(text).digest('hex');
 const hash=(value:unknown)=>sha(JSON.stringify(value));
@@ -97,8 +97,8 @@ function list(value:unknown):unknown[]{assert.ok(Array.isArray(value),'memory ce
 function text(value:unknown):string{assert.equal(typeof value,'string','memory census: expected string');return value as string;}
 function count(value:unknown):number{assert.ok(Number.isSafeInteger(value)&&Number(value)>=0,'memory census: expected nonnegative count');return Number(value);}
 export const CENSUS_WIRE_KINDS={
- reason:['work_budget','edge_budget','context_budget','outside','returned','outlives_frame','repeated_instances','storage_bound_unproved','runtime_root_contract','manual_storage','producer_unproved','weak_union_budget','store_order_budget','unsealed_writer','binding_identity_unproved','retained_environment','missing_outcome','invalid_control_flow','unsupported_phase'],
- detailedReason:['outside','returned','outlives_frame','unsealed_writer','binding_identity_unproved','retained_environment','missing_outcome','invalid_control_flow','unsupported_phase'],
+ reason:['work_budget','edge_budget','context_budget','outside','returned','outlives_frame','repeated_instances','storage_bound_unproved','frame_release_unproved','runtime_root_contract','manual_storage','producer_unproved','weak_union_budget','store_order_budget','unsealed_writer','binding_identity_unproved','retained_environment','missing_outcome','invalid_control_flow','unsupported_phase'],
+ detailedReason:['outside','returned','outlives_frame','frame_release_unproved','unsealed_writer','binding_identity_unproved','retained_environment','missing_outcome','invalid_control_flow','unsupported_phase'],
  storage:['object','array','string','native','call_result','call_storage'],
  home:['frame','region','heap','immortal'],
 };
