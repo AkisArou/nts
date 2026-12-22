@@ -29,7 +29,7 @@
 mod holey;
 mod views;
 
-pub(super) use holey::{DENSE, HOLE_IS, HOLE_READ, HOLES_FILLED, KEEPS_SLICE, settle};
+pub(super) use holey::{DENSE, HOLE_IS, HOLE_READ, HOLES_FILLED, KEEPS_HOLES, settle};
 
 use super::{
     ArrayFill, BinOp, BlockId, Callee, Func, HirType, ManagedType, OpKind, Terminator, ValueId,

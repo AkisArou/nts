@@ -488,8 +488,9 @@ impl FuncBuilder<'_> {
     }
 
     /// A copy made by iterating an array of references -- a spread, `Array.from`,
-    /// a rest element -- reads each hole as `undefined`, where the `slice` it is
-    /// made with keeps the hole. Marked after the copy (`hir::holes`): where the
+    /// a rest element, a rest parameter a call spreads into -- reads each hole
+    /// as `undefined`, where the `slice` or `concat` it is made with keeps the
+    /// hole. Marked after the copy (`hir::holes`): where the
     /// element type `checked` gives admits `undefined`, the copy's holes become
     /// it; where it does not, the copy stops by name if it holds one, as a read
     /// of one does. In a packed type the mark folds away.
@@ -500,7 +501,7 @@ impl FuncBuilder<'_> {
         helper: &str,
         origin: &Origin,
     ) {
-        if helper != crate::hir::holes::KEEPS_SLICE {
+        if !crate::hir::holes::KEEPS_HOLES.contains(&helper) {
             return;
         }
         let HirType::Managed(ManagedType::Array(element)) = self.values[copy.0 as usize].ty.clone()

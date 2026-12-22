@@ -63,9 +63,8 @@ const CARRIED: &str = "nts_array_holes_carried";
 /// The lowering's mark after a copy by iteration whose element type admits
 /// `undefined`: the copy's holes become it.
 pub(in crate::hir) const HOLES_FILLED: &str = "nts_array_holes_filled";
-/// The slice of an array of references, which keeps holes: the copy by
-/// iteration is made with it, and marked after.
-pub(in crate::hir) const KEEPS_SLICE: &str = "nts_array_slice_ref";
+/// The slice of an array of references, which keeps holes.
+const KEEPS_SLICE: &str = "nts_array_slice_ref";
 /// The one writer that makes a hole.
 const GROWS: &str = "nts_array_set_length_ref";
 
@@ -83,8 +82,9 @@ const KNOWS_HOLES: &[&str] = &[
 ];
 
 /// Copies that keep every hole where it was, as `slice` and `concat` do. A
-/// copy by iteration made with the slice is followed by its own mark.
-const KEEPS_HOLES: &[&str] = &[KEEPS_SLICE, "nts_array_concat_ref"];
+/// copy by iteration made with one (a spread, `Array.from`, a rest element or
+/// parameter) is followed by its own mark.
+pub(in crate::hir) const KEEPS_HOLES: &[&str] = &[KEEPS_SLICE, "nts_array_concat_ref"];
 
 /// Decide the holey element types, fold the marks of the packed ones, and
 /// place the holey ones' obligations.

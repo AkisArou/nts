@@ -5,9 +5,10 @@
 // (docs/foundations/objects.md#holes), so every function below sees the
 // hole, the stored `undefined` and the filled slots apart.
 //
-// A copy made by iterating (a spread, `Array.from`, a rest element) reads each
-// hole as `undefined`, so the copy holds `undefined` where `slice` would keep
-// the hole: `aCopyReadsTheHoles`, with `aCopyOfThePushed` as its control.
+// A copy made by iterating (a spread, `Array.from`, a rest element, a rest
+// parameter a call, a closure call or `apply` spreads into) reads each hole as `undefined`, so the copy
+// holds `undefined` where `slice` would keep the hole: `aCopyReadsTheHoles`,
+// with `aCopyOfThePushed` as its control.
 //
 // The control, `grownByPush`, writes the same slots with `push`, so it has no
 // hole and agrees before and after. `appendGrowsItsStorage` is Are We Fast
@@ -68,12 +69,37 @@ export function pushAfterTheHoles(n: number): string {
   return `${xs.length} ${visits} ${spell(xs[xs.length - 1])}`;
 }
 
+function gathered(...items: (string | undefined)[]): (string | undefined)[] {
+  return items;
+}
+
+function gatheredAfter(
+  _first: string,
+  ...items: (string | undefined)[]
+): (string | undefined)[] {
+  return items;
+}
+
+const gatheredByAClosure = (...items: (string | undefined)[]): (string | undefined)[] => items;
+
 function visitsOfCopies(xs: (string | undefined)[]): string {
   const counts: number[] = [];
   const spread = [...xs];
   const from = Array.from(xs);
   const [, ...rest] = xs;
-  for (const copy of [spread, from, rest]) {
+  const spreadIntoRest = gathered(...xs);
+  const spreadAfterAnArgument = gatheredAfter("z", ...xs);
+  const spreadIntoAClosure = gatheredByAClosure(...xs);
+  const applied = gathered.apply(undefined, xs);
+  for (const copy of [
+    spread,
+    from,
+    rest,
+    spreadIntoRest,
+    spreadAfterAnArgument,
+    spreadIntoAClosure,
+    applied,
+  ]) {
     let visits = 0;
     copy.forEach((x) => {
       visits += x === undefined ? 10 : 1;

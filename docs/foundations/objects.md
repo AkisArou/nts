@@ -243,7 +243,7 @@ types and what holding them cost.
 | any other element read | the read | stops by name on the sentinel |
 | `forEach`, `some`, `every`, `filter`, seeded `reduce` | every slot | the sentinel is skipped |
 | `slice`, `concat` | the copy | the copy carries `NTS_ARRAY_HOLEY` |
-| a spread, `Array.from`, a rest element | the copy | holes become `undefined` where the element type admits it; stops by name otherwise |
+| a spread, `Array.from`, a rest element, a rest parameter or argument a call spreads into | the copy, the argument | holes become `undefined` where the element type admits it; stops by name otherwise |
 | `push`, `length`, stores, identity | as written | as written |
 | any other operation | as written | stops by name where `NTS_ARRAY_HOLEY` is set |
 

@@ -551,7 +551,11 @@ impl FuncBuilder<'_> {
     }
 
     fn read_spread(&mut self, spread: &Spread, index: ValueId, origin: &Origin) -> ValueId {
-        let value = self.read_spread_payload(spread, index, origin);
+        let absent = match spread.absence {
+            SpreadAbsence::Uniform(absent) => absent,
+            SpreadAbsence::Ambiguous => Absent::Impossible,
+        };
+        let value = self.read_spread_payload(spread, index, absent, origin);
         if spread.absence == SpreadAbsence::Ambiguous {
             let null = self.push(OpKind::ConstNull, spread.element.clone(), origin.clone());
             let present = self.push(
@@ -573,13 +577,35 @@ impl FuncBuilder<'_> {
         value
     }
 
-    fn read_spread_payload(&mut self, spread: &Spread, index: ValueId, origin: &Origin) -> ValueId {
-        self.push(
+    /// A spread is read by iteration, so a hole in it is `undefined`. Where a
+    /// null pointer in the spread means `undefined` (`absent`), the read is
+    /// marked so a hole answers it (`hir::holes`); elsewhere a hole stops at
+    /// the read by name.
+    fn read_spread_payload(
+        &mut self,
+        spread: &Spread,
+        index: ValueId,
+        absent: Absent,
+        origin: &Origin,
+    ) -> ValueId {
+        let read = self.push(
             OpKind::ArrayGet {
                 array: spread.array,
                 index,
                 checked: true,
             },
+            spread.element.clone(),
+            origin.clone(),
+        );
+        if absent != Absent::Undefined
+            || !tags::payload_is_a_reference(&spread.element)
+            || spread.element.counting().is_some()
+        {
+            return read;
+        }
+        self.runtime_call(
+            crate::hir::holes::HOLE_READ,
+            vec![read],
             spread.element.clone(),
             origin.clone(),
         )
@@ -593,9 +619,10 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> ValueId {
         let (value, absence) = match (spread.absence, positional) {
-            (SpreadAbsence::Ambiguous, Some(absence)) | (SpreadAbsence::Uniform(absence), _) => {
-                (self.read_spread_payload(spread, offset, origin), absence)
-            }
+            (SpreadAbsence::Ambiguous, Some(absence)) | (SpreadAbsence::Uniform(absence), _) => (
+                self.read_spread_payload(spread, offset, absence, origin),
+                absence,
+            ),
             (SpreadAbsence::Ambiguous, None) => {
                 (self.read_spread(spread, offset, origin), Absent::Impossible)
             }
