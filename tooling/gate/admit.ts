@@ -61,7 +61,7 @@ import { LANDING_HOME } from "../landing/layout.ts";
 import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { describeLayer, landingProtectionLayers, userManagerShow, type ManagerShow, type ProtectionLayer } from "./landing-protection.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
-import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
+import { measurementAdmission, measurementWaiters, MeasurementBusy } from "./measurement-admission.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
 import { ancestorOoms, killCause, populated, waitForEmptyCgroup, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
@@ -297,8 +297,9 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   if (argv[0] === ENTER_RANK) return execInRank(argv.slice(1));
   const options = parse(argv);
   const file = locate(options.command);
-  const measurement = () => options.measurement && measurementAdmission({ ...options.measurement, priority: options.priority, report: say });
   const env = process.env, host = hostObservations(env), dir = lineDir(env);
+  const measurement = () => options.measurement && measurementAdmission({ ...options.measurement,
+    priority: options.priority, report: say, description: { what: options.what, wallNow: () => host.wallNow() } });
   const forecast = keyForecast(options.key, env);
   const parent = env[JOB_ENV];
   if (parent !== undefined) {
@@ -433,12 +434,13 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 9;
+const LINE_STATUS_VERSION = 10;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
   machine: { total_bytes: number; available_bytes: number };
   line: { id: string; what: string; rank: Priority; pid: number; waited_s: number }[];
+  measurement_waiting: { id: string; what: string; rank: Priority; pid: number; waited_s: number | null }[];
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
     sampled_peak_bytes: number | null; to_come_bytes: number; nested_excess_bytes: number;
     /** The keys whose peak came from another tree's history, by the histories it came from; null when every peak is its own. */
@@ -532,9 +534,14 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     holders = memoryHolders(host, jobs);
   } catch (error) { holders = { unavailable: error instanceof Error ? error.message : String(error) }; }
   const machine = host.memory();
+  const line = readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) }));
+  const memoryWaiters = new Set(line.map(waiter => waiter.pid));
   return { version: LINE_STATUS_VERSION, kind: "memory", at: new Date(now).toISOString(), line_dir: dir,
     machine: { total_bytes: machine.totalBytes, available_bytes: machine.availableBytes },
-    line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
+    line,
+    measurement_waiting: measurementWaiters(dir).filter(ticket => !memoryWaiters.has(ticket.owner.pid)).map(ticket => ({
+      id: ticket.id, what: ticket.what ?? "measurement", rank: ticket.priority, pid: ticket.owner.pid,
+      waited_s: ticket.arrived === undefined ? null : Math.max(0, (now - ticket.arrived) / 1000) })),
     started: started.map(({ job, charge }) => {
       const { bytes, excess } = effectiveJobGrowth(dir, job, host, charge ?? 0);
       return { id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
@@ -576,6 +583,8 @@ export function describeStatus(status: LineStatus): string {
     `  machine: ${gib(status.machine.total_bytes)}, ${gib(status.machine.available_bytes)} available`,
     `  waiting (${status.line.length})${status.line.length ? ":" : ": none"}`,
     ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
+    `  waiting for measurement CPUs (${status.measurement_waiting.length})${status.measurement_waiting.length ? ":" : ": none"}`,
+    ...status.measurement_waiting.map(waiter => `    ${waiter.rank.padEnd(RANK_WIDTH)} ${waiter.waited_s === null ? "" : `waited ${Math.round(waiter.waited_s)} s  `}pid ${waiter.pid}  ${waiter.what}`),
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
     ...status.started.flatMap(job => [`    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
       + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `

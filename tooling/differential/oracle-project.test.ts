@@ -8,15 +8,20 @@ import {fileURLToPath} from 'node:url';
 import {activeCommand} from '../gate/active-command.ts';
 import {oracleToolchainLocation} from '../gate/host-environment.ts';
 import {verifyToolchain} from './oracle-services.ts';
+import {projectConfig} from '../gate/reader-inputs/main.ts';
 
 import {setupOracleTestEnvironment} from './oracle-test-fixture.ts';
+
+// The check reads every file of the project's Program, so a change to any of
+// them owes this test.
+const PROJECT=projectConfig(new URL('./tsconfig.json',import.meta.url),'type-check');
 
 await setupOracleTestEnvironment();
 
 test('the differential oracle project has zero pinned TypeScript diagnostics',async t=>{
   const output=mkdtempSync(join(tmpdir(),'nts-oracle-project-'));
   t.after(()=>rmSync(output,{recursive:true,force:true}));
-  const project=fileURLToPath(new URL('./tsconfig.json',import.meta.url));
+  const project=fileURLToPath(PROJECT.url);
   const {compiler}=verifyToolchain(oracleToolchainLocation());
   const result=await activeCommand(compiler,['--project',project,'--noEmit',
     '--tsBuildInfoFile',join(output,'check.tsbuildinfo'),'--pretty','false'],

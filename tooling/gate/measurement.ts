@@ -10,16 +10,17 @@ type Ticks = Map<number, { total: number; idle: number; program: number }>;
 export function coreTicks(stat: string): Ticks {
   const result: Ticks = new Map();
   for (const line of stat.split("\n")) {
-    const match = /^cpu(\d+)\s+(.+)$/.exec(line);
-    if (!match || !MEASUREMENT_CPUS.includes(Number(match[1]))) continue;
-    const ticks = match[2].trim().split(/\s+/).map(Number);
+    const [, cpu, counters] = /^cpu(\d+)\s+(.+)$/.exec(line) ?? [];
+    if (cpu === undefined || counters === undefined || !MEASUREMENT_CPUS.includes(Number(cpu))) continue;
+    const ticks = counters.trim().split(/\s+/).map(Number);
+    const [user, nice, , idle, iowait] = ticks;
     if (ticks.length < 8 || ticks.some((n) => !Number.isFinite(n) || n < 0)) throw new Error("invalid /proc/stat CPU counters");
-    result.set(Number(match[1]), {
+    result.set(Number(cpu), {
       total: ticks.slice(0, 8).reduce((a, b) => a + b, 0),
-      idle: ticks[3] + ticks[4],
+      idle: idle! + iowait!,
       // `user` and `nice`: time a program ran there. The rest of the busy
       // time -- system, irq, softirq -- is the kernel's.
-      program: ticks[0] + ticks[1],
+      program: user! + nice!,
     });
   }
   if (result.size !== MEASUREMENT_CPUS.length) throw new Error("/proc/stat does not name reserved CPUs 4-5");
@@ -41,10 +42,12 @@ const BUSY_SHARE = 0.1;
 export class QuietWindow {
   private window: { at: number; ticks: Ticks }[] = [];
   sample(at: number, ticks: Ticks, quietMs = 45000): boolean {
-    if (!this.window.length || programRan(this.window.at(-1)!.ticks, ticks)) this.window = [{ at, ticks }];
+    const last = this.window.at(-1);
+    if (!last || programRan(last.ticks, ticks)) this.window = [{ at, ticks }];
     else this.window.push({ at, ticks });
-    while (this.window.length > 2 && at - this.window[1].at >= quietMs) this.window.shift();
-    return at - this.window[0].at >= quietMs && coreIsQuiet(this.window[0].ticks, ticks);
+    while (this.window.length > 2 && at - this.window[1]!.at >= quietMs) this.window.shift();
+    const first = this.window[0]!;
+    return at - first.at >= quietMs && coreIsQuiet(first.ticks, ticks);
   }
 }
 
