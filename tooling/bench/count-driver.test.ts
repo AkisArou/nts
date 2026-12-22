@@ -207,15 +207,15 @@ test('a JIT cell still tiering across its work windows is taken again larger unt
   // its warmup floor. Its probes size a count of 500 after a warmup of 5,500
   // and its priming window, which resolves, but its first work window runs
   // warm and its second 300 operations hot: 0.77 of the first.
-  // Taken again 16 times larger and warmed 16 times longer, both windows run
-  // hot and agree, and the count, warmed past the timed path's horizon,
-  // reads the settled 122k without a confirmation.
+  // Taken again 16 times larger and warmed to the timed path's horizon,
+  // both windows run hot and agree, and the count reads the settled 122k
+  // without a confirmation.
   const arms:string[]=[];
   const sample=jit({settle:6700,tiering:[0],settled:[0],warm:200_000,hot:122_000});
   const result=await netCount(async(n,warmup,arm,empties,works,primes)=>{arms.push(arm);return sample(n,warmup,arm,empties,works,primes);},JIT);
-  assert.deepEqual(arms,['probe-1','probe-16','count-500-5500','count-8000-88000']);
+  assert.deepEqual(arms,['probe-1','probe-16','count-500-5500','count-8000-20000']);
   assert.deepEqual(calibrated(result).counts,[{reps:500,warmup:5500,net:100_000_000,net_2:76_600_000,spread:0,reference:1},
-    {reps:8000,warmup:88000,net:976_000_000,net_2:976_000_000,spread:0,reference:1}]);
+    {reps:8000,warmup:20000,net:976_000_000,net_2:976_000_000,spread:0,reference:1}]);
   assert.equal(perOperation(result),122_000);assert.equal(result.drift,1);
   // Control: the same column counted as AOT is accepted at its first resolved count, still tiering.
   assert.equal(perOperation(await netCount(jit({settle:6700,tiering:[0],settled:[0],warm:200_000,hot:122_000}),AOT)),200_000);
@@ -229,7 +229,7 @@ test('a collection a JIT cell\'s warmup leaves due lands in its first work windo
   // 0.77, and 8000 read 0.98 and settle, with the lump a 54th of the count.
   const sample=jit({settle:0,tiering:[0],settled:[0],warm:200_000,hot:200_000,work:arm=>arm.startsWith('count-')&&arm.endsWith('/work-1')?30_000_000:0});
   const result=await netCount(sample,JIT);
-  assert.deepEqual(calibrated(result).counts.map(count=>[count.reps,count.warmup]),[[500,5500],[8000,88000]]);
+  assert.deepEqual(calibrated(result).counts.map(count=>[count.reps,count.warmup]),[[500,5500],[8000,20000]]);
   near(perOperation(result),200_000*(1+30_000_000/1_600_000_000),1e-6);
 });
 
@@ -326,6 +326,51 @@ test('a confirmation is clamped to the timed path\'s horizon, which never fails 
   assert.equal(calibrated(result).warmup,9472);
 });
 
+test('a regrown count that can reach the horizon within the cap is planned there, and needs no confirmation',async()=>{
+  // clbg-k-nucleotide's Java in the cost run at 9d2289f3, its windows as perf
+  // wrote them (~/.cache/nts-scratch/1703/cost-final9/out/count/
+  // clbg-k-nucleotide-Java/<arm>/perf.csv; count-16-7936's SHA-256 3a260913…):
+  // empty-1..3, then work-0..2 (a probe: empty-1, work-1). Its count at 7,936
+  // operations read 16.0M an operation in work-1 and 18.7M in work-2, a ratio
+  // of 1.1681 against its AOT reference's 0.9998, so it is grown. Planned to
+  // keep a sixteenfold confirmation inside the cap, its warmup could be at
+  // most 1,563, under the 7,936 it had, and it failed; at the horizon its
+  // warmup is 20,000 operations, 3.2e11 instructions, inside the cap.
+  const saved:Record<string,{empties:number[];works:number[];primes:number[]}>={
+    'probe-1':{empties:[3_498_150],primes:[],works:[132_986_086]},
+    'count-1-9':{empties:[11_669_987,63_068,93_047],primes:[40_226_321],works:[43_693_832,44_829_544]},
+    'count-16-16':{empties:[6_506_210,70_633,104_030],primes:[680_328_763],works:[581_203_381,508_418_454]},
+    'count-16-31':{empties:[15_550_717,262_079,573_468],primes:[592_642_873],works:[526_222_188,477_536_013]},
+    'count-16-496':{empties:[275_074,172_879,430_808],primes:[365_858_593],works:[446_948_170,412_977_013]},
+    'count-16-7936':{empties:[105_461,29_309,32_078],primes:[255_853_433],works:[255_837_787,298_831_366]},
+    // Not run: the count the horizon plan takes, settled at count-16-7936's work-1 operation.
+    'count-256-20000':{empties:[30_000,30_000,30_000],primes:[30_000+256*15_987_857],works:[30_000+256*15_987_857,30_000+256*15_987_857]},
+  };
+  // The row's AOT executable over the same operations, as its saved ratio files read.
+  const ratios:Record<string,number>={'31-16':1.0002020539166103,'496-16':1.0000128005346842,'7936-16':0.9997790427584371,'20000-256':0.9997790427584371};
+  const reference:Judging={kind:'jit',reference:async(warmup,reps)=>{
+    const ratio=ratios[`${warmup}-${reps}`];assert.ok(ratio!==undefined,`no AOT ratio over ${warmup}-${reps}`);return ratio;}};
+  const arms:string[]=[];
+  const result=await netCount(async(n,warmup,arm)=>{
+    arms.push(arm);const windows=saved[arm];assert.ok(windows,'unrecorded process '+arm);
+    return {value:value(n,warmup),...windows};
+  },reference,undefined,'clbg-k-nucleotide-java');
+  assert.deepEqual(arms,['probe-1','count-1-9','count-16-16','count-16-31','count-16-496','count-16-7936','count-256-20000']);
+  assert.deepEqual([calibrated(result).reps,calibrated(result).warmup],[256,HORIZON_OPS]);
+  near(perOperation(result),15_987_857,1e-6);
+  assert.ok(!calibrated(result).counts.at(-1)!.confirming,'accepted at the horizon with no confirmation');
+  // Control: a column at 25M an operation, still tiering in its first
+  // count's second window, cannot reach the horizon within the cap (5e11
+  // instructions): it is grown sixteenfold, a warmup whose confirmation fits
+  // the cap, and confirmed.
+  const far:string[]=[],tiering=jit({settle:0,tiering:[0],settled:[0],warm:25e6,hot:25e6,
+    work:(arm,n,done)=>arm.endsWith('/work-2')&&done<500?0.3*n*25e6:0});
+  assert.ok(HORIZON_OPS*25e6>SETTLE_CAP_INSTRUCTIONS);
+  const confirmed=await netCount(async(n,warmup,arm,empties,works,primes)=>{far.push(arm);return tiering(n,warmup,arm,empties,works,primes);},JIT);
+  assert.deepEqual(far,['probe-1','count-4-44','count-64-704','count-64-11264']);
+  assert.equal(perOperation(confirmed),25e6);
+});
+
 test('a confirmation is clamped to the cap, and one the cap leaves under half its factor fails by name with both counts',async()=>{
   // jetstream-esprima-next-wtb's node in the cost run of #1703: grown to a
   // warmup of 41 planned at 610M an operation, it read 750M there, whose
@@ -409,10 +454,9 @@ test('a stateful row\'s JIT cell settles against its AOT drift, and is grown onl
   // Control: the same row with its tier-up still running through the second
   // work window, past its warmup floor (its probes, all warm, size a count
   // of 667 after 7,334, whose work-2 runs 531 operations warm), drifts 1.13,
-  // so it is taken again 16 times larger and longer, past the horizon, and
-  // settles.
+  // so it is taken again 16 times larger, at the horizon, and settles.
   const tiering=await netCount(stateful(9200),reference);
-  assert.deepEqual(calibrated(tiering).counts.map(count=>[count.reps,count.warmup]),[[667,7334],[10672,117_344]]);
+  assert.deepEqual(calibrated(tiering).counts.map(count=>[count.reps,count.warmup]),[[667,7334],[10672,20_000]]);
   near(calibrated(tiering).counts[0]!.net_2/calibrated(tiering).counts[0]!.net,1.1320,1e-3);
   assert.equal(perOperation(tiering),100_000);assert.equal(tiering.drift,1.3);
   // With no AOT column to say the row drifts, plain agreement never settles
@@ -420,7 +464,7 @@ test('a stateful row\'s JIT cell settles against its AOT drift, and is grown onl
   // cap, the count fails by name, with both per-operation counts and the
   // ratio it was held to.
   await assert.rejects(netCount(stateful(0),JIT,undefined,'map-growing-node'),(error:unknown)=>error instanceof CountFailure&&
-    /^count driver: map-growing-node never settled: its count at 256000 repetitions \(warmup 250000\): work-1 100000\.0 and work-2 130000\.0 instructions an operation, a ratio of 1\.3000 against 1 \(the row counted no AOT column\), outside 1\/10 of it, and its warmup cannot grow and still be confirmed within 400000000000 instructions$/.test(error.message));
+    /^count driver: map-growing-node never settled: its count at 256000 repetitions \(warmup 256000\): work-1 100000\.0 and work-2 130000\.0 instructions an operation, a ratio of 1\.3000 against 1 \(the row counted no AOT column\), outside 1\/10 of it, and its warmup cannot grow and still be confirmed within 400000000000 instructions$/.test(error.message));
   await assert.rejects(netCount(stateful(0),heldTo(1.6),undefined,'map-growing-node'),
     /never settled: .* a ratio of 1\.3000 against the row's AOT ratio 1\.6000 over the same operations, outside 1\/10 of it/);
 });
@@ -449,7 +493,7 @@ test('a stateful row\'s JIT cell is held to its AOT executable over the same ope
   // misjudged by half and grown until its warmup can no longer be confirmed
   // within the cap.
   await assert.rejects(netCount(doubling,heldTo(native.drift),undefined,'doubling-node'),(error:unknown)=>error instanceof CountFailure&&
-    /^count driver: doubling-node never settled: its count at 16000 repetitions \(warmup 125000\): .*a ratio of 1\.0000 against the row's AOT ratio 1\.5000 over the same operations/.test(error.message));
+    /^count driver: doubling-node never settled: its count at 256000 repetitions \(warmup 256000\): .*a ratio of 1\.0000 against the row's AOT ratio 1\.5000 over the same operations/.test(error.message));
 });
 
 test('a second work window inside the noise is no agreement: the count grows its repetitions',async()=>{

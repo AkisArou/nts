@@ -52,9 +52,13 @@ const PROBE_GROWTH=16;
  * confirmation is warmed SETTLE_CONFIRMATION times its candidate's warmup,
  * clamped to HORIZON_OPS, the state the timed path measures, and to the
  * operations SETTLE_CAP_INSTRUCTIONS allows at the candidate's own
- * operation. A grown count's warmup is planned at most a
- * SETTLE_CONFIRMATION-th of the cap, from the operation its last count
- * measured, so that its own confirmation fits; a column whose operations cost
+ * operation. A grown count is planned at the horizon when its warmup fits
+ * the cap there, from the operation its last count measured, since a count
+ * at the horizon needs no confirmation: clbg-k-nucleotide's Java, unsettled
+ * at 16.0M an operation after 7,936, was planned a confirmable 1,563 instead
+ * of 20,000, under the warmup it had, and failed. One that cannot reach the
+ * horizon is planned at most a SETTLE_CONFIRMATION-th of the cap, so that
+ * its own confirmation fits; a column whose operations cost
  * more once warmer runs past that plan: jetstream-esprima-next-wtb's node,
  * planned at 610M instructions an operation to a warmup of 41, read 750M
  * there, whose sixteenfold confirmation would take 4.9e11. The cap's clamp
@@ -411,11 +415,14 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
         numbers('its count',count)+(dropped?'; '+numbers('the count it dropped from',dropped):''));
       candidate={count,calibration};warmup=confirming;continue;
     }
-    // Grown, its warmup is planned from this count's warm operations so that
-    // its confirmation still fits SETTLE_CAP_INSTRUCTIONS; one whose warmup
+    // Grown, a count whose warmup can reach the horizon within
+    // SETTLE_CAP_INSTRUCTIONS, at this count's warm operation, is planned
+    // there: settled, it is accepted with no confirmation. One that cannot is
+    // planned so that its confirmation still fits the cap; one whose warmup
     // is already there never settles.
-    const larger=Math.min(MAX_REPETITIONS,reps*PROBE_GROWTH),
-      longer=Math.min(Math.max(warmup*PROBE_GROWTH,larger),Math.floor(SETTLE_CAP_INSTRUCTIONS/(SETTLE_CONFIRMATION*warm)));
+    const larger=Math.min(MAX_REPETITIONS,reps*PROBE_GROWTH),horizon=Math.max(warmup,HORIZON_OPS,larger);
+    if(reps<MAX_REPETITIONS&&horizon*warm<=SETTLE_CAP_INSTRUCTIONS){reps=larger;warmup=horizon;continue;}
+    const longer=Math.min(Math.max(warmup*PROBE_GROWTH,larger),Math.floor(SETTLE_CAP_INSTRUCTIONS/(SETTLE_CONFIRMATION*warm)));
     if(reps>=MAX_REPETITIONS||longer<=warmup)throw new CountFailure(`count driver: ${name} never settled: `+
       `${drifted('its count',count,judging,ratio)}, and its warmup cannot grow and still be confirmed within ${SETTLE_CAP_INSTRUCTIONS} instructions`);
     reps=larger;warmup=longer;

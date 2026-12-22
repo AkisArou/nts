@@ -375,11 +375,14 @@ bound. A parked group, one past its budget and a command that could not be
 run are each a named count-driver failure of the instrument's, never the
 program's. A JIT count that resolves but
 whose windows have not settled is taken again in a new process with sixteen
-times the repetitions and sixteen times the warmup, or the repetitions if
-more, up to a sixteenth of that bound at its warm operation, so that its
-own confirmation fits: a longer warmup lets a tier-up finish, and a longer
+times the repetitions: a longer warmup lets a tier-up finish, and a longer
 window amortizes what no warmup removes, such as a collection the warmup
-left due to the first work window, which is steady-state work. These
+left due to the first work window, which is steady-state work. Its warmup
+is the horizon, or its repetitions if more, when that warmup fits the 4e11
+bound at its warm operation, since a count at the horizon is accepted when
+it settles, with no confirmation. Otherwise it is sixteen times the warmup,
+or the repetitions if more, up to a sixteenth of the bound, so that its own
+confirmation fits. These
 bounds hold the warmup as planned from the last count's operation, so a
 column whose operations cost more once warmer runs past them by that share:
 case-convert-unchanged's Bun JIT, planned at 88k instructions an operation,
