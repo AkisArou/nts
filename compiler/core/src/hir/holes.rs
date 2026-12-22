@@ -27,9 +27,9 @@
 //! completes the array ([`super::fills_every_slot`], [`super::sets_length`]).
 
 mod holey;
+mod views;
 
-pub use holey::holey_elements;
-pub(super) use holey::{HOLE_IS, HOLE_READ, settle};
+pub(super) use holey::{DENSE, HOLE_IS, HOLE_READ, HOLES_FILLED, KEEPS_SLICE, settle};
 
 use super::{
     ArrayFill, BinOp, BlockId, Callee, Func, HirType, ManagedType, OpKind, Terminator, ValueId,

@@ -42,7 +42,7 @@ function drive(f: (x: number) => number, times: number): number {
 ";
 
 /// The keys, in the order `nts stats` prints them without `--rc`.
-const KEYS: [&str; 33] = [
+const KEYS: [&str; 34] = [
     "verified",
     "functions",
     "layouts",
@@ -72,6 +72,7 @@ const KEYS: [&str; 33] = [
     "holes.checked_reads",
     "holes.dense_guards",
     "holes.carries",
+    "holes.fills",
     "accumulators.candidates",
     "accumulators.rewritten",
     "accumulators.visits",

@@ -225,9 +225,17 @@ other element kind still stops by name where it would grow by `length`.
 **Packed and holey, by proof** (`hir::holes::holey`). An element type is
 *holey* where a growth by `length` not proved to shrink (a constant 0 is
 proved) reaches an array of it, and *packed* otherwise; keyed by the element
-type, as [element kinds](#arrays) are. A packed type compiles as if holes did
-not exist. `nts stats` lists a program's holey element types and what holding
-them cost.
+type, as [element kinds](#arrays) are. An array of references is seen under
+more than one element type: a `Sub[]` passes where a `Base[]` is wanted with
+no conversion between. So the element types every such edge relates are
+joined first (`hir::holes::views`), and a growth makes its whole class holey:
+a call's arguments and its callees' parameters (every implementation of a
+virtual or closure slot), returns, block edges, field, global and element
+stores and loads, conversions, a runtime helper's arrays, and each erased type
+with each compatible unerased one. Positions are matched inside the two types:
+an array's element, a payload, an object's fields by index. A packed type
+compiles as if holes did not exist. `nts stats` lists a program's holey element
+types and what holding them cost.
 
 | Where | Packed type | Holey type |
 | --- | --- | --- |
@@ -235,6 +243,7 @@ them cost.
 | any other element read | the read | stops by name on the sentinel |
 | `forEach`, `some`, `every`, `filter`, seeded `reduce` | every slot | the sentinel is skipped |
 | `slice`, `concat` | the copy | the copy carries `NTS_ARRAY_HOLEY` |
+| a spread, `Array.from`, a rest element | the copy | holes become `undefined` where the element type admits it; stops by name otherwise |
 | `push`, `length`, stores, identity | as written | as written |
 | any other operation | as written | stops by name where `NTS_ARRAY_HOLEY` is set |
 
@@ -392,8 +401,8 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
   [ideas and census](../records/notebooks/bounds-check-placement.md)).
 - **Holes in an array of references are a sentinel, and holey by proof:** one
   immortal `NTS_ARRAY_HOLE` per slot kind, and an element type pays for holes
-  only where a growth by `length` reaches it, as V8's packed and holey
-  elements kinds ([Holes](#holes);
+  only where a growth by `length` reaches it or an element type an array of
+  it is seen as, as V8's packed and holey elements kinds ([Holes](#holes);
   [log](../records/notebooks/decisions-log.md#holes-in-an-array-of-references-12-21)).
 - **A typed-array subclass is its own class** with the view's
   representation: its own descriptor, a view test that reads the descriptor's

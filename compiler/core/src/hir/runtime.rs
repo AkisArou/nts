@@ -240,6 +240,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_holes_filled",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_includes",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
         Some(HirType::Bool),

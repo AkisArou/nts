@@ -487,6 +487,44 @@ impl FuncBuilder<'_> {
         )
     }
 
+    /// A copy made by iterating an array of references -- a spread, `Array.from`,
+    /// a rest element -- reads each hole as `undefined`, where the `slice` it is
+    /// made with keeps the hole. Marked after the copy (`hir::holes`): where the
+    /// element type `checked` gives admits `undefined`, the copy's holes become
+    /// it; where it does not, the copy stops by name if it holds one, as a read
+    /// of one does. In a packed type the mark folds away.
+    pub(super) fn iterated_copy(
+        &mut self,
+        checked: Option<nts_semantic_schema::TypeId>,
+        copy: ValueId,
+        helper: &str,
+        origin: &Origin,
+    ) {
+        if helper != crate::hir::holes::KEEPS_SLICE {
+            return;
+        }
+        let HirType::Managed(ManagedType::Array(element)) = self.values[copy.0 as usize].ty.clone()
+        else {
+            return;
+        };
+        let admits = checked
+            .and_then(
+                |array| match self.snapshot.types.get(array.0 as usize).map(|r| &r.kind) {
+                    Some(TypeKind::Array(element)) => Some(*element),
+                    _ => None,
+                },
+            )
+            .is_some_and(|checked| {
+                self.absence_of_type(checked, &element, false) == Absent::Undefined
+            });
+        let mark = if admits {
+            crate::hir::holes::HOLES_FILLED
+        } else {
+            crate::hir::holes::DENSE
+        };
+        self.runtime_call(mark, vec![copy], HirType::Void, origin.clone());
+    }
+
     /// The array and index of an `xs[i]`, lowered in source order.
     pub(super) fn element_access_parts(
         &mut self,

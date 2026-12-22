@@ -3187,9 +3187,10 @@ fn typechecked_snapshot(
 /// `nts stats`: see the command's comment in `main`.
 /// Which element types grew holes (`hir::holes::holey`), and what holding
 /// them to that cost: a checked read per element read, a guard per operation
-/// that does not know holes, a carry per copy that keeps them.
+/// that does not know holes, a carry per copy that keeps them, and a fill per
+/// copy by iteration.
 fn print_hole_stats(program: &hir::Program) {
-    let mut costs = [0usize; 3];
+    let mut costs = [0usize; 4];
     for func in &program.funcs {
         for id in func.blocks.iter().flat_map(|block| &block.ops) {
             if let OpKind::Call {
@@ -3201,12 +3202,14 @@ fn print_hole_stats(program: &hir::Program) {
                     "nts_array_hole_checked" => costs[0] += 1,
                     "nts_array_dense" => costs[1] += 1,
                     "nts_array_holes_carried" => costs[2] += 1,
+                    "nts_array_holes_filled" => costs[3] += 1,
                     _ => {}
                 }
             }
         }
     }
-    let mut elements: Vec<String> = hir::holes::holey_elements(program)
+    let mut elements: Vec<String> = program
+        .holey_elements
         .iter()
         .map(|element| format!("{element:?}").replace(' ', ""))
         .collect();
@@ -3218,6 +3221,7 @@ fn print_hole_stats(program: &hir::Program) {
     println!("holes.checked_reads {}", costs[0]);
     println!("holes.dense_guards {}", costs[1]);
     println!("holes.carries {}", costs[2]);
+    println!("holes.fills {}", costs[3]);
 }
 
 fn dump_stats(tsconfig: &CompilationProject) -> Result<()> {

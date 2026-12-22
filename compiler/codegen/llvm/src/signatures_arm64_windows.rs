@@ -261,6 +261,12 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_holes_filled",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_includes",
         returns: "i1",
         params: &["ptr", "double"],

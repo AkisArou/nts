@@ -290,6 +290,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_holes_filled",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_includes",
         returns: "zeroext i1",
         params: &["ptr", "double"],

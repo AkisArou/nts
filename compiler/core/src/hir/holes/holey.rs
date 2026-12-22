@@ -10,17 +10,26 @@
 //!
 //! An element type is **holey** where a growth by `length`
 //! (`nts_array_set_length_ref`) that is not proved to shrink reaches an array
-//! of it, and **packed** otherwise. Keyed by the element type, for the reason
-//! [`super::super::elements`] gives: any array of one element type can stand
-//! where another is expected. A packed type compiles exactly as it did before
-//! holes existed. The lowering leaves two marks where a hole changes the
-//! answer, and this pass folds both away for a packed type:
+//! of it, or of an element type it is seen as, and **packed** otherwise. Keyed
+//! by the element type, for the reason [`super::super::elements`] gives: any
+//! array of one element type can stand where another of it is expected. And
+//! an array of references is not confined to one element type: a `Sub[]`
+//! passes where a `Base[]` is wanted with no conversion between, so
+//! [`super::views`] joins the element types every such edge relates, and a
+//! growth makes its whole class holey. A packed type compiles exactly as it
+//! did before holes existed. The lowering leaves marks where a hole changes
+//! the answer, and this pass folds each away for a packed type:
 //!
 //! - `nts_array_hole_read`, after a read whose type admits `undefined`: a hole
 //!   reads as `undefined` (the null pointer). Folded to the read itself.
 //! - `nts_array_hole_is`, in the walks that skip holes (`forEach`, `some`,
 //!   `every`, `filter`, a seeded `reduce`): the walk skips the slot. Folded to
 //!   `false`.
+//! - after a copy made by iterating (a spread, `Array.from`, a rest element),
+//!   which reads a hole as `undefined` where the `slice` it is made with keeps
+//!   it: `nts_array_holes_filled` where the element type admits `undefined`,
+//!   which makes the copy's holes that, and `nts_array_dense` where it does
+//!   not, which stops by name as a read of one does. Folded to nothing.
 //!
 //! In a holey type, two more obligations are placed here:
 //!
@@ -46,8 +55,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub(in crate::hir) const HOLE_IS: &str = "nts_array_hole_is";
 pub(in crate::hir) const HOLE_READ: &str = "nts_array_hole_read";
 const HOLE_CHECKED: &str = "nts_array_hole_checked";
-const DENSE: &str = "nts_array_dense";
+/// The stop for an array that holds a hole, before an operation that does not
+/// know them; and the lowering's mark after a copy by iteration whose element
+/// type excludes `undefined`.
+pub(in crate::hir) const DENSE: &str = "nts_array_dense";
 const CARRIED: &str = "nts_array_holes_carried";
+/// The lowering's mark after a copy by iteration whose element type admits
+/// `undefined`: the copy's holes become it.
+pub(in crate::hir) const HOLES_FILLED: &str = "nts_array_holes_filled";
+/// The slice of an array of references, which keeps holes: the copy by
+/// iteration is made with it, and marked after.
+pub(in crate::hir) const KEEPS_SLICE: &str = "nts_array_slice_ref";
 /// The one writer that makes a hole.
 const GROWS: &str = "nts_array_set_length_ref";
 
@@ -61,10 +79,12 @@ const KNOWS_HOLES: &[&str] = &[
     HOLE_CHECKED,
     DENSE,
     CARRIED,
+    HOLES_FILLED,
 ];
 
-/// Copies that keep every hole where it was, as JavaScript's do.
-const KEEPS_HOLES: &[&str] = &["nts_array_slice_ref", "nts_array_concat_ref"];
+/// Copies that keep every hole where it was, as `slice` and `concat` do. A
+/// copy by iteration made with the slice is followed by its own mark.
+const KEEPS_HOLES: &[&str] = &[KEEPS_SLICE, "nts_array_concat_ref"];
 
 /// Decide the holey element types, fold the marks of the packed ones, and
 /// place the holey ones' obligations.
@@ -77,14 +97,15 @@ pub(in crate::hir) fn settle(program: &mut Program) {
             guard_uses(func, &holey);
         }
     }
+    program.holey_elements = holey;
 }
 
-/// The element types a growth by `length` may reach; none on the JVM.
-#[must_use]
-pub fn holey_elements(program: &Program) -> FxHashSet<HirType> {
-    let mut holey = FxHashSet::default();
+/// The element types a growth by `length` may reach, with every element type
+/// an array of one is seen as; none on the JVM.
+fn holey_elements(program: &Program) -> FxHashSet<HirType> {
+    let mut grown = FxHashSet::default();
     if program.backend == Some(Backend::Jvm) {
-        return holey;
+        return grown;
     }
     for func in &program.funcs {
         for block in &func.blocks {
@@ -101,12 +122,15 @@ pub fn holey_elements(program: &Program) -> FxHashSet<HirType> {
                     continue;
                 }
                 if let Some(element) = args.first().and_then(|array| element_of(func, *array)) {
-                    holey.insert(element.clone());
+                    grown.insert(element.clone());
                 }
             }
         }
     }
-    holey
+    if grown.is_empty() {
+        return grown;
+    }
+    super::views::Views::of(program).holding(&grown)
 }
 
 /// Whether a length store is proved not to grow: a constant 0.
@@ -134,7 +158,8 @@ fn external(op: &Op) -> Option<(&str, &[ValueId])> {
 }
 
 /// A packed type's marks answer as though there were no holes, which there
-/// are not: `hole_is` is `false` and `hole_read` is the read.
+/// are not: `hole_is` is `false`, `hole_read` is the read, and a copy by
+/// iteration has nothing to fill or stop for.
 fn fold_marks(func: &mut Func, holey: &FxHashSet<HirType>) {
     let mut same: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for block in 0..func.blocks.len() {
@@ -147,6 +172,9 @@ fn fold_marks(func: &mut Func, holey: &FxHashSet<HirType>) {
             };
             let read = args.first().copied();
             let packed = read.is_some_and(|read| !holey.contains(&func.value(read).ty));
+            let copy_packed = read.is_some_and(|copy| {
+                element_of(func, copy).is_some_and(|element| !holey.contains(element))
+            });
             match (name, read) {
                 (HOLE_IS, Some(_)) if packed => {
                     func.values[id.0 as usize].kind = OpKind::ConstBool(false);
@@ -155,6 +183,7 @@ fn fold_marks(func: &mut Func, holey: &FxHashSet<HirType>) {
                 (HOLE_READ, Some(read)) if packed => {
                     same.insert(id, read);
                 }
+                (HOLES_FILLED | DENSE, Some(_)) if copy_packed => {}
                 _ => kept.push(id),
             }
         }
@@ -261,7 +290,7 @@ fn guard_uses(func: &mut Func, holey: &FxHashSet<HirType>) {
                 continue;
             }
             let origin = func.value(id).origin.clone();
-            match knowledge(func, id, &arrays) {
+            match knowledge(func, id, holey) {
                 Knows::Holes => placed.push(id),
                 Knows::Keeps => {
                     placed.push(id);
@@ -310,7 +339,7 @@ enum Knows {
     Nothing,
 }
 
-fn knowledge(func: &Func, id: ValueId, arrays: &[ValueId]) -> Knows {
+fn knowledge(func: &Func, id: ValueId, holey: &FxHashSet<HirType>) -> Knows {
     let op = func.value(id);
     match &op.kind {
         OpKind::Call {
@@ -327,8 +356,9 @@ fn knowledge(func: &Func, id: ValueId, arrays: &[ValueId]) -> Knows {
         }
         // Its element reads are checked or marked; its stores and length are
         // the array's own. A program function's body is held to this same
-        // rule, by the type. Identity and presence see the array's pointer,
-        // never its slots.
+        // rule, by the type, since its parameter's element type is joined to
+        // the argument's (`views`). Identity and presence see the array's
+        // pointer, never its slots.
         OpKind::ArrayGet { .. }
         | OpKind::ArraySet { .. }
         | OpKind::Length(_)
@@ -345,9 +375,10 @@ fn knowledge(func: &Func, id: ValueId, arrays: &[ValueId]) -> Knows {
             op: UnOp::Truthy, ..
         }
         | OpKind::InstanceOf { .. } => Knows::Holes,
-        // Another name for the same array keeps its type and its rule.
+        // Another name for the same array, as an array of an element type
+        // `views` joined to its own, so holey too.
         OpKind::Convert(_) | OpKind::FieldView { .. }
-            if arrays.iter().all(|array| func.value(*array).ty == op.ty) =>
+            if element_of(func, id).is_some_and(|element| holey.contains(element)) =>
         {
             Knows::Holes
         }

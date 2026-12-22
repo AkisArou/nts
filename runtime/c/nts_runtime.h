@@ -3881,6 +3881,9 @@ void *nts_array_hole_checked(void *element);
 void nts_array_dense(const NtsArray *array);
 /* After a copy that keeps holes: `to` carries `from`'s `NTS_ARRAY_HOLEY`. */
 void nts_array_holes_carried(NtsArray *to, const NtsArray *from);
+/* After a copy made by iterating, whose element type admits `undefined`: each
+ * hole the copy kept becomes `undefined`, and the copy is packed. */
+void nts_array_holes_filled(NtsArray *array);
 
 /* `push` on an array whose **elements** are erased.
  *

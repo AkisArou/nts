@@ -7577,6 +7577,22 @@ void nts_array_holes_carried(NtsArray *to, const NtsArray *from) {
     to->header.flags |= from->header.flags & NTS_ARRAY_HOLEY;
   }
 }
+
+/* A copy made by iterating (a spread, `Array.from`, a rest element) reads each
+ * hole as `undefined`, which an element type that admits it holds as the null
+ * pointer: the copy's holes become nulls, and the copy is packed. */
+void nts_array_holes_filled(NtsArray *array) {
+  if (array == NULL || (array->header.flags & NTS_ARRAY_HOLEY) == 0u) {
+    return;
+  }
+  void **items = NTS_ITEMS(array, void *);
+  for (uint32_t at = 0; at < array->header.length; at++) {
+    if (items[at] == NTS_ARRAY_HOLE) {
+      items[at] = NULL;
+    }
+  }
+  array->header.flags &= ~NTS_ARRAY_HOLEY;
+}
 void nts_array_set_length_foreign(NtsArray *a, double n) {
   nts_array_set_length_counted(a, n, nts_array_family(a)->release, true);
 }

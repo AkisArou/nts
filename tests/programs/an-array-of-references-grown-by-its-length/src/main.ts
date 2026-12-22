@@ -5,6 +5,10 @@
 // (docs/foundations/objects.md#holes), so every function below sees the
 // hole, the stored `undefined` and the filled slots apart.
 //
+// A copy made by iterating (a spread, `Array.from`, a rest element) reads each
+// hole as `undefined`, so the copy holds `undefined` where `slice` would keep
+// the hole: `aCopyReadsTheHoles`, with `aCopyOfThePushed` as its control.
+//
 // The control, `grownByPush`, writes the same slots with `push`, so it has no
 // hole and agrees before and after. `appendGrowsItsStorage` is Are We Fast
 // Yet's `Vector#append`, which grows its storage by `slice` and `length` and
@@ -62,6 +66,34 @@ export function pushAfterTheHoles(n: number): string {
     visits += x === undefined ? 10 : 1;
   });
   return `${xs.length} ${visits} ${spell(xs[xs.length - 1])}`;
+}
+
+function visitsOfCopies(xs: (string | undefined)[]): string {
+  const counts: number[] = [];
+  const spread = [...xs];
+  const from = Array.from(xs);
+  const [, ...rest] = xs;
+  for (const copy of [spread, from, rest]) {
+    let visits = 0;
+    copy.forEach((x) => {
+      visits += x === undefined ? 10 : 1;
+    });
+    counts.push(visits);
+  }
+  return `${counts.join(",")} ${spell(spread[3])} ${spell(from[2])} ${spell(rest[2])}`;
+}
+
+export function aCopyReadsTheHoles(n: number): string {
+  return visitsOfCopies(grown(n));
+}
+
+export function aCopyOfThePushed(n: number): string {
+  const xs: (string | undefined)[] = ["a", "b", undefined];
+  for (let i = 3; i < 5 + (n & 3); i++) {
+    xs.push(undefined);
+  }
+  xs[4] = "e" + n;
+  return visitsOfCopies(xs);
 }
 
 export function grownByPush(n: number): string {

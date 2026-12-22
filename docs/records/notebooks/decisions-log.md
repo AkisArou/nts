@@ -6548,3 +6548,12 @@ the type; the read that may be undefined despite its type is its own task.
 Number, boolean and erased holes, nullable holes, `in` on arrays, delete,
 stores past the length, `new Array(n)` holes and the walks that read a hole remain follow-ups under #488 (#1742 to #1748).
 [Objects](../../foundations/objects.md#holes)
+
+Review of the first build found two gaps, both closed in the same change. A
+`Sub[]` passed where a `Base[]` is wanted kept its element type packed while
+the growth made `Base` holey, so its reads walked the sentinel: the element
+types every edge relates are now joined before the decision, rather than
+keyed alone. And a spread or `Array.from` copy, made with `slice`, kept the
+holes that iteration reads as `undefined`: a copy by iteration now fills them
+where its element type admits `undefined` and stops by name where it does
+not.

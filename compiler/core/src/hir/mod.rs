@@ -3756,6 +3756,9 @@ pub struct Program {
     pub provider: Memory,
     /// The backend being prepared for; absent on raw lowering.
     pub backend: Option<backend::Backend>,
+    /// The element types whose arrays may hold a hole, as preparation decided
+    /// them ([`holes`]); empty on raw lowering and on the JVM.
+    pub holey_elements: rustc_hash::FxHashSet<HirType>,
     /// The product's uncaught-exit contract; absent on raw lowering.
     /// A backend and open roots do not imply a surviving host landing.
     pub entry_unwind: Option<EntryUnwind>,
@@ -5418,14 +5421,16 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     // the string limit. No element is converted by program code or released.
     "nts_array_join_num_bounded",
     "nts_array_join_str_bounded",
-    // A hole's questions about one element, and the stops and the flag copy
-    // around them: they compare a pointer or read and set a header flag, and
-    // a stop ends the process rather than running program code.
+    // A hole's questions about one element, and the stops, the flag copy and
+    // the fill around them: they compare or null a pointer or read and set a
+    // header flag, and a stop ends the process rather than running program
+    // code.
     "nts_array_hole_is",
     "nts_array_hole_read",
     "nts_array_hole_checked",
     "nts_array_dense",
     "nts_array_holes_carried",
+    "nts_array_holes_filled",
     // Writes into the element storage of the array they are given, releasing
     // what they replace or remove.
     "nts_array_push",
@@ -10313,13 +10318,14 @@ mod tests {
             "nts_array_element",
             // Reads the actual storage count without resizing or allocating.
             "nts_array_length",
-            // A hole's questions and stops, and the holey flag copied to a
-            // copy: none resizes anything.
+            // A hole's questions and stops, the holey flag copied to a copy
+            // and a copy's holes filled: none resizes anything.
             "nts_array_hole_is",
             "nts_array_hole_read",
             "nts_array_hole_checked",
             "nts_array_dense",
             "nts_array_holes_carried",
+            "nts_array_holes_filled",
             "nts_array_index_of",
             "nts_array_index_of_ref",
             "nts_array_index_of_str",
