@@ -6,7 +6,7 @@ import {closeSync,existsSync,mkdirSync,openSync,readFileSync,rmSync} from 'node:
 import {basename,dirname,join} from 'node:path';
 import {durableRecord} from '../gate/durable-record.ts';
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
-import {runAsCommand} from '../differential/command-entry/main.ts';
+import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import {TIMED_WARMUP_CALLS} from '../../benchmarks/common/bench.mjs';
 import {activeCommand,COMMAND_ACTIVITY_POLL_MS} from '../gate/active-command.ts';
 
@@ -465,14 +465,31 @@ export const PARK_SECONDS=120;
 export const cpuBound=(planned:number|undefined)=>GUARD_BASE_SECONDS+Math.ceil((planned??0)/GUARD_FLOOR_RATE);
 /** How a counted process is run: the gate's command owner, activeCommand. */
 export type Supervise=typeof activeCommand;
+/** How a counted process's group joins the command's lifetime: registerCommandCloser. */
+export type Own=typeof registerCommandCloser;
 /**
  * Runs one counted process as a process group of its own under the gate's
  * command owner, bounded by CountGuard: the group's CPU time at
  * cpuBound(planned), and its CPU time standing still, with no output and no
  * busy thread, for PARK_SECONDS. Either bound is the instrument's failure.
+ * The group lives no longer than the command: a closer, registered before the
+ * group is spawned, aborts it when the command is interrupted (SIGINT,
+ * SIGTERM, SIGHUP) or ends, and the command's drain awaits the owner's
+ * settling, which follows the group's own empty, before the command exits.
+ * The owner kills the group through its own spawn handle at once: an
+ * interrupted count is discarded, so a gentler signal would save nothing,
+ * and a killed group can spend no more CPU time for a bound to police.
  */
-export async function guardedRun(command:readonly string[],cwd:string,env:NodeJS.ProcessEnv,planned:number|undefined,supervise:Supervise=activeCommand){
-  const result=await supervise(command[0]!,command.slice(1),{cwd,env,pollMs:COMMAND_ACTIVITY_POLL_MS,idleMs:PARK_SECONDS*1000,cpuBudgetSeconds:cpuBound(planned),reportLiveness:false});
+export async function guardedRun(command:readonly string[],cwd:string,env:NodeJS.ProcessEnv,planned:number|undefined,
+  supervise:Supervise=activeCommand,own:Own=registerCommandCloser){
+  const stop=new AbortController();
+  let settled!:()=>void;const drained=new Promise<void>(resolve=>{settled=resolve;});
+  const release=own(`counted process ${command[0]}`,{cancel:()=>stop.abort(),close:()=>stop.abort(),closed:()=>drained});
+  let result:Awaited<ReturnType<Supervise>>;
+  try{result=await supervise(command[0]!,command.slice(1),{cwd,env,signal:stop.signal,pollMs:COMMAND_ACTIVITY_POLL_MS,idleMs:PARK_SECONDS*1000,cpuBudgetSeconds:cpuBound(planned),reportLiveness:false});}
+  catch(error){if(stop.signal.aborted)throw new CountFailure('count driver: counted run interrupted before it started');throw error;}
+  finally{settled();release();}
+  if(stop.signal.aborted)throw new CountFailure('count driver: counted run interrupted: its process group was stopped and has drained');
   if(result.hung!==undefined)throw new CountFailure(`count driver: counted run parked: ${result.hung}`);
   if(result.runaway!==undefined)throw new CountFailure(`count driver: counted run passed its CPU bound: ${result.runaway}`);
   if(result.error!==undefined)throw new CountFailure(`count driver: counted run could not be run: ${result.error.message}`);

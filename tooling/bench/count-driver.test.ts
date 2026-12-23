@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,type CountCalibration,PRIME_WINDOWS,PROBE_RESOLUTION,
   WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
-  HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Supervise} from './count-driver.ts';
+  HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Own,type Supervise} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
 import {spawn,spawnSync} from 'node:child_process';
-import {readFileSync,writeFileSync} from 'node:fs';
+import {createReadStream,existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {testScratch} from '../gate/test-scratch.ts';
+import {waitFor} from '../gate/test-wait.ts';
+import {liveProcessStat,readProcessStat,unreadableIsAbsent} from '../differential/process-stat/main.ts';
 import {testEnvironment} from '../gate/test-environment.ts';
 import {cpuList,gateCpus,inheritedCpus} from '../gate/affinity.ts';
 
@@ -916,35 +918,140 @@ function supervisor(result:Partial<Awaited<ReturnType<Supervise>>>={}){
   };
   return {asked,supervise};
 }
+/** A command lifetime that records the closers lent to it and which are still held. */
+function lifetime(){
+  const held=new Map<number,{name:string;closer:Parameters<Own>[1]}>(),lent:string[]=[];let next=0;
+  const own:Own=(name,closer)=>{const id=++next;held.set(id,{name,closer});lent.push(name);return()=>{held.delete(id);};};
+  return {own,held,lent};
+}
 const guardEnv={PATH:'/usr/bin'};
 
 test('a counted process runs under the gate\'s command owner, its group\'s CPU budgeted from its plan and its stillness bounded',async()=>{
-  const {asked,supervise}=supervisor({stdout:'{"n":1}\n'});
-  const ran=await guardedRun(['perf','stat','--','prog'],'/work',guardEnv,4e11,supervise);
+  const {asked,supervise}=supervisor({stdout:'{"n":1}\n'}),{own,held,lent}=lifetime();
+  const ran=await guardedRun(['perf','stat','--','prog'],'/work',guardEnv,4e11,supervise,own);
   assert.deepEqual(ran,{command:['perf','stat','--','prog'],cwd:'/work',status:0,signal:null,stdout:'{"n":1}\n',stderr:''});
-  assert.deepEqual(asked,[{command:'perf',args:['stat','--','prog'],
-    options:{cwd:'/work',env:guardEnv,pollMs:5000,idleMs:120_000,cpuBudgetSeconds:GUARD_BASE_SECONDS+800,reportLiveness:false}}]);
+  // Its group is the command's while it runs, under a cancellation signal not raised, and released once it ends.
+  const {signal,...options}=asked[0]!.options;
+  assert.ok(signal instanceof AbortSignal&&!signal.aborted);
+  assert.deepEqual([asked.length,asked[0]!.command,asked[0]!.args,options],[1,'perf',['stat','--','prog'],
+    {cwd:'/work',env:guardEnv,pollMs:5000,idleMs:120_000,cpuBudgetSeconds:GUARD_BASE_SECONDS+800,reportLiveness:false}]);
+  assert.deepEqual([lent,held.size],[['counted process perf'],0]);
   assert.equal(cpuBound(4e11),920);assert.equal(PARK_SECONDS,120);
   // A program's own failure passes through to the caller's verdict.
-  const failed=await guardedRun(['perf'],'/work',guardEnv,undefined,supervisor({status:3,stderr:'boom'}).supervise);
+  const failed=await guardedRun(['perf'],'/work',guardEnv,undefined,supervisor({status:3,stderr:'boom'}).supervise,lifetime().own);
   assert.deepEqual([failed.status,failed.stderr],[3,'boom']);
   assert.equal(countedRunFailure(failed,'1,,work-1,1,100.00,,'),'program');
 });
 
 test('a counted process that parks is the instrument\'s failure, named',async()=>{
   const {supervise}=supervisor({status:null,signal:'SIGTERM',hung:'command NOT RUN (hung): perf; no output, process-group CPU activity or busy thread for 120000 ms'});
-  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise),(error:unknown)=>error instanceof CountFailure&&
+  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise,lifetime().own),(error:unknown)=>error instanceof CountFailure&&
     error.message==='count driver: counted run parked: command NOT RUN (hung): perf; no output, process-group CPU activity or busy thread for 120000 ms');
 });
 
 test('a counted process past its CPU budget is the instrument\'s failure, named',async()=>{
   const {supervise}=supervisor({status:null,signal:'SIGTERM',runaway:'command NOT RUN (runaway): perf; process-group user+sys CPU 920.000 s reached its 920 s budget'});
-  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise),(error:unknown)=>error instanceof CountFailure&&
+  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise,lifetime().own),(error:unknown)=>error instanceof CountFailure&&
     error.message==='count driver: counted run passed its CPU bound: command NOT RUN (runaway): perf; process-group user+sys CPU 920.000 s reached its 920 s budget');
 });
 
 test('a counted process that could not be run is the instrument\'s failure, named',async()=>{
   const {supervise}=supervisor({status:null,error:Error('spawn perf ENOENT')});
-  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise),(error:unknown)=>error instanceof CountFailure&&
+  await assert.rejects(guardedRun(['perf'],'/work',guardEnv,4e11,supervise,lifetime().own),(error:unknown)=>error instanceof CountFailure&&
     error.message==='count driver: counted run could not be run: spawn perf ENOENT');
+});
+
+test('an interrupted command stops its counted group through the owner and waits for it to drain',async()=>{
+  // The owner settles only once the group has drained; the command's drain waits for that settling.
+  let settle!:(result:Awaited<ReturnType<Supervise>>)=>void,seen:AbortSignal|undefined;
+  const supervise:Supervise=(_command,_args,options)=>{seen=options.signal;return new Promise(resolve=>{settle=resolve;});};
+  const {own,held}=lifetime();
+  const running=guardedRun(['perf'],'/work',guardEnv,4e11,supervise,own);
+  const closer=[...held.values()][0]!.closer;
+  assert.equal(seen?.aborted,false);
+  closer.cancel?.({kind:'signal',signal:'SIGINT'});
+  assert.equal(seen?.aborted,true);
+  let closed=false;const draining=closer.closed!().then(()=>{closed=true;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(closed,false,'the command waits until the owner reports its group drained');
+  settle({status:null,signal:'SIGKILL',out:'',stdout:'',stderr:'',elapsedMs:1});
+  await draining;
+  await assert.rejects(running,(error:unknown)=>error instanceof CountFailure&&
+    error.message==='count driver: counted run interrupted: its process group was stopped and has drained');
+  assert.equal(held.size,0);
+});
+
+/**
+ * Runs guardedRun in a command of its own, as nts-bench runs the driver: real
+ * perf stat over a node workload of forty fixed-size ticks (about two seconds
+ * here), which writes its pid, then each tick, then `done`, to a FIFO the test
+ * reads. With `interrupt`, the command gets SIGINT, as a terminal's Ctrl-C
+ * sends it, once the workload has written its twentieth tick, halfway. Returns the
+ * command's exit and output, whether the counted group's leader (perf) or the
+ * workload still lived at the moment the command exited, and everything the
+ * workload wrote, read to its end.
+ */
+async function countedWorkload(t:Parameters<typeof testScratch>[0],interrupt:boolean){
+  const folder=testScratch(t,'count-driver-interrupt'),fifo=join(folder,'ticks'),csv=join(folder,'perf.csv');
+  const cpu=cpuList(gateCpus(inheritedCpus()))[0]!,workload=join(folder,'workload.mjs'),entry=join(folder,'entry.mjs');
+  assert.equal(spawnSync('mkfifo',[fifo]).status,0);
+  writeFileSync(workload,`import {openSync,writeSync} from 'node:fs';
+const out=openSync(process.argv[2],'w');writeSync(out,'start '+process.pid+'\\n');
+let sink=0;
+for(let tick=1;tick<=40;tick++){for(let i=0;i<120_000_000;i++)sink+=i%7;writeSync(out,'tick '+tick+'\\n');}
+writeSync(out,'done '+sink+'\\n');
+`);
+  const event=cpu<16?'cpu_core/instructions/u':'instructions/u';
+  writeFileSync(entry,`import {guardedRun} from ${JSON.stringify(fileURLToPath(new URL('./count-driver.ts',import.meta.url)))};
+import {runAsCommand} from ${JSON.stringify(fileURLToPath(new URL('../differential/command-entry/main.ts',import.meta.url)))};
+runAsCommand(import.meta.url,async()=>{
+  const ran=await guardedRun(['perf','stat','-x,','-o',${JSON.stringify(csv)},'-e',${JSON.stringify(event)},'--','taskset','-c',${JSON.stringify(String(cpu))},
+    process.execPath,${JSON.stringify(workload)},${JSON.stringify(fifo)}],${JSON.stringify(folder)},process.env,4e9);
+  process.stdout.write(JSON.stringify({status:ran.status,signal:ran.signal})+'\\n');
+  return 0;
+});
+`);
+  let written='',ended=false;
+  const ticks=createReadStream(fifo,{encoding:'utf8'});
+  ticks.on('data',(part:string|Buffer)=>written+=part);ticks.on('end',()=>ended=true);
+  const command=spawn(process.execPath,[entry],{env:testEnvironment(),stdio:['ignore','pipe','pipe']});
+  let stdout='',stderr='',exit:{status:number|null;signal:NodeJS.Signals|null;alive:string[]}|undefined;
+  command.stdout.on('data',(part:Buffer)=>stdout+=part);command.stderr.on('data',(part:Buffer)=>stderr+=part);
+  // Who of the counted group lived when the command exited: its leader, perf,
+  // and the workload, each by the birth the test observed, through the process-stat owner.
+  const born:{name:string;pid:number;started:number}[]=[];
+  command.on('exit',(status,signal)=>{
+    const alive=born.filter(({pid,started})=>{const now=readProcessStat(pid,liveProcessStat,unreadableIsAbsent);return now?.live===true&&now.started===started;});
+    exit={status,signal,alive:alive.map(({name})=>name)};
+  });
+  const stopped=()=>exit===undefined?undefined:`the command exited ${exit.status??exit.signal}: ${stderr}`;
+  await waitFor('the counted workload to start',()=>/^start \d+$/m.test(written),{stopped});
+  const pid=Number(written.match(/^start (\d+)$/m)![1]),own=readProcessStat(pid,liveProcessStat,unreadableIsAbsent);
+  assert.ok(own?.live,'the workload was gone before the test could see it');
+  const leader=readProcessStat(own.group,liveProcessStat,unreadableIsAbsent);
+  assert.ok(leader?.live,'the counted group had no leader');
+  born.push({name:'perf',pid:own.group,started:leader.started},{name:'workload',pid,started:own.started});
+  if(interrupt){
+    await waitFor('the workload\'s twentieth tick',()=>/^tick 20$/m.test(written),{stopped});
+    command.kill('SIGINT');
+  }
+  await waitFor('the command to exit',()=>exit!==undefined);
+  await waitFor('the workload\'s output to end',()=>ended);
+  return {...exit!,stdout,stderr,written,csv:existsSync(csv)?readFileSync(csv,'utf8'):''};
+}
+
+test('an interrupted count leaves no counted process behind: the group drains before the command exits 130',async t=>{
+  const run=await countedWorkload(t,true);
+  assert.equal(run.status,130,run.stderr);
+  // Nothing of the group lived when the command exited, so nothing of it could write after.
+  assert.deepEqual(run.alive,[],'the counted group outlived the command');
+  assert.match(run.written,/^tick 20$/m);
+  assert.doesNotMatch(run.written,/^done/m,'the workload ran on to its end after the interrupt');
+  // The control: the same workload, uninterrupted, runs to its end and is counted.
+  const control=await countedWorkload(t,false);
+  assert.equal(control.status,0,control.stderr);
+  assert.deepEqual(JSON.parse(control.stdout.trim().split('\n').at(-1)!),{status:0,signal:null});
+  assert.deepEqual(control.alive,[]);
+  assert.match(control.written,/^tick 40\ndone \d+$/m);
+  assert.match(control.csv,/^\d+,,(cpu_core\/)?instructions/m,'perf counted the uninterrupted workload');
 });

@@ -387,7 +387,11 @@ parked. The gate's command owner
 (`tooling/gate/active-command.ts`) runs the group and ends it past either
 bound. A parked group, one past its budget and a command that could not be
 run are each a named count-driver failure of the instrument's, never the
-program's. A JIT count that resolves but
+program's. The group lives no longer than the driver's command: an
+interrupted command (SIGINT, SIGTERM, SIGHUP) has the owner kill the group
+through its own spawn handle and waits until the group has drained before
+it exits with the signal's status, so no counted process runs on unbounded.
+A JIT count that resolves but
 whose windows have not settled is taken again in a new process with sixteen
 times the repetitions: a longer warmup lets a tier-up finish, and a longer
 window amortizes what no warmup removes, such as a collection the warmup
