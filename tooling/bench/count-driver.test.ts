@@ -4,9 +4,9 @@ import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTR
   WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
   HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Own,type Supervise} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
-import {spawn,spawnSync} from 'node:child_process';
+import {type ChildProcess,spawn,spawnSync} from 'node:child_process';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
-import {createServer,type Socket} from 'node:net';
+import {createServer,type Server,type Socket} from 'node:net';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -995,10 +995,14 @@ test('an interrupted command stops its counted group through the owner and waits
  * before it starts the workload. Returns the command's exit and output,
  * whether the counted group's leader (perf) or the workload still lived at
  * the moment the command exited, and everything the workload wrote. The
- * socket and the command are owned by the test: its cleanup interrupts a
- * command still running, which drains its group, and closes the socket.
+ * socket and the command are owned by the test: its cleanup, registered
+ * before the socket listens and so before anything that can fail after it,
+ * interrupts a command still running, which drains its group, and closes the
+ * socket. `environment` is the command's environment (testEnvironment, or a
+ * stand-in that fails); `observe` is shown the socket server once it exists.
  */
-async function countedWorkload(t:Parameters<typeof testScratch>[0],mode:'interrupt'|'release'|'refuse'){
+async function countedWorkload(t:Parameters<typeof testScratch>[0],mode:'interrupt'|'release'|'refuse',
+  {environment=testEnvironment,observe=()=>{}}:{environment?:()=>NodeJS.ProcessEnv;observe?:(server:Server)=>void}={}){
   const folder=testScratch(t,'count-driver-interrupt'),csv=join(folder,'perf.csv');
   // Abstract, so the scratch path's length never limits it: the workload adds the leading NUL an argument cannot carry.
   const name='nts-count-driver-interrupt-'+randomUUID(),address='\0'+name;
@@ -1024,27 +1028,30 @@ runAsCommand(import.meta.url,async()=>{
   return 0;
 });
 `);
-  let written='',connected=0,ended=false,barrier:Socket|undefined;
+  let written='',connected=0,ended=false,barrier:Socket|undefined,command:ChildProcess|undefined;
+  let stdout='',stderr='',exit:{status:number|null;signal:NodeJS.Signals|null;alive:string[]}|undefined;
   const server=createServer(socket=>{
     connected++;barrier=socket;socket.setEncoding('utf8');
     socket.on('data',(part:string)=>written+=part);socket.on('end',()=>ended=true);socket.on('error',()=>{});
   });
+  observe(server);
+  // The socket's owner, before it listens: every later step that fails still ends here.
+  t.after(async()=>{
+    // A command still running is interrupted, which drains its counted group; then the socket closes,
+    // whether or not it ever listened.
+    if(command&&exit===undefined){command.kill('SIGINT');await waitFor('the interrupted command to exit',()=>exit!==undefined);}
+    barrier?.destroy();
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+  });
   await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(address,resolve);});
-  const command=spawn(process.execPath,[entry],{env:testEnvironment(),stdio:['ignore','pipe','pipe']});
-  let stdout='',stderr='',exit:{status:number|null;signal:NodeJS.Signals|null;alive:string[]}|undefined;
-  command.stdout.on('data',(part:Buffer)=>stdout+=part);command.stderr.on('data',(part:Buffer)=>stderr+=part);
+  command=spawn(process.execPath,[entry],{env:environment(),stdio:['ignore','pipe','pipe']});
+  command.stdout!.on('data',(part:Buffer)=>stdout+=part);command.stderr!.on('data',(part:Buffer)=>stderr+=part);
   // Who of the counted group lived when the command exited: its leader, perf,
   // and the workload, each by the birth the test observed, through the process-stat owner.
   const born:{name:string;pid:number;started:number}[]=[];
   command.on('exit',(status,signal)=>{
     const alive=born.filter(({pid,started})=>{const now=readProcessStat(pid,liveProcessStat,unreadableIsAbsent);return now?.live===true&&now.started===started;});
     exit={status,signal,alive:alive.map(({name})=>name)};
-  });
-  t.after(async()=>{
-    // A command still running is interrupted, which drains its counted group; then the socket closes.
-    if(exit===undefined){command.kill('SIGINT');await waitFor('the interrupted command to exit',()=>exit!==undefined);}
-    barrier?.destroy();
-    await new Promise<void>(resolve=>server.close(()=>resolve()));
   });
   const stopped=()=>exit===undefined?undefined:`the command exited ${exit.status??exit.signal}: ${stdout}${stderr}`;
   const result=()=>({...exit!,stdout,stderr,written,connected,csv:existsSync(csv)?readFileSync(csv,'utf8'):''});
@@ -1066,15 +1073,38 @@ runAsCommand(import.meta.url,async()=>{
   return result();
 }
 
+/**
+ * Certifies the fixture's socket once its own cleanup has run: hooks run in
+ * the order they are registered, so `certify`, called after countedWorkload
+ * settles, registers a check behind that cleanup. The server must have
+ * emitted 'close' and stopped listening. A server still listening is named,
+ * and closed here, so the file still finishes.
+ */
+function certifiedSocket(t:Parameters<typeof testScratch>[0]){
+  let server:Server|undefined,closed=false;
+  const observe=(owned:Server)=>{server=owned;owned.on('close',()=>{closed=true;});};
+  const certify=()=>t.after(()=>{
+    assert.ok(server,'the fixture never made its socket');
+    const listening=server.listening;
+    if(listening)server.close();
+    assert.equal(listening,false,'the fixture left its socket listening after its cleanup');
+    assert.equal(closed,true,'the fixture\'s socket never emitted close');
+  });
+  return {observe,certify,listening:()=>server?.listening===true};
+}
+
 test('an interrupted count leaves no counted process behind: the group drains before the command exits 130',async t=>{
-  const run=await countedWorkload(t,'interrupt');
+  const socket=certifiedSocket(t),controlSocket=certifiedSocket(t);
+  const run=await countedWorkload(t,'interrupt',{observe:socket.observe});
+  socket.certify();
   assert.equal(run.status,130,run.stderr);
   // Nothing of the group lived when the command exited, so nothing of it could write after.
   assert.deepEqual(run.alive,[],'the counted group outlived the command');
   assert.match(run.written,/^tick 20$/m);
   assert.doesNotMatch(run.written,/^tick 21$|^done/m,'the workload passed a barrier that was never released');
   // The control: the same workload, released at the same barrier, runs to its end and is counted.
-  const control=await countedWorkload(t,'release');
+  const control=await countedWorkload(t,'release',{observe:controlSocket.observe});
+  controlSocket.certify();
   assert.equal(control.status,0,control.stderr);
   assert.deepEqual(JSON.parse(control.stdout.trim().split('\n').at(-1)!).status,0);
   assert.deepEqual(control.alive,[]);
@@ -1086,18 +1116,30 @@ test('a counted launch perf refuses before its workload starts returns perf\'s s
   // The file's own handles (the runner's pipes) before the fixture opens any.
   const kinds=['FSReqCallback','PipeServerWrap','PipeWrap','ProcessWrap'];
   const open=()=>process.getActiveResourcesInfo().filter(kind=>kinds.includes(kind)).sort();
-  const before=open();
-  const run=await countedWorkload(t,'refuse');
+  const before=open(),socket=certifiedSocket(t);
+  const run=await countedWorkload(t,'refuse',{observe:socket.observe});
+  socket.certify();
   // The command completes; the counted run's receipt carries perf's refusal.
   assert.equal(run.status,0,run.stderr);
   const receipt=JSON.parse(run.stdout.trim().split('\n').at(-1)!) as {status:number;signal:null;stderr:string};
   assert.ok(receipt.status!==0&&receipt.signal===null,'perf accepted an event that does not exist: '+run.stdout);
   assert.match(receipt.stderr,/event syntax error/);
   assert.equal(run.connected,0,'the workload started though perf refused its event');
-  // Registered after the fixture's cleanup, so it runs once that has closed the socket.
-  // The runner's own pipes may close meanwhile; no kind may grow past what the file held before.
+  // Registered after the fixture's cleanup, so it runs once that has closed the socket, which
+  // certify checks directly. The runner's own pipes may close meanwhile; no kind may grow past
+  // what the file held before.
   t.after(()=>{
     const count=(list:string[],kind:string)=>list.filter(one=>one===kind).length,after=open();
     assert.deepEqual(kinds.filter(kind=>count(after,kind)>count(before,kind)),[],`the refused launch left a handle active: ${after} after ${before}`);
   });
+});
+
+test('a fixture whose own setup fails once its socket listens reports that failure by name and closes the socket',async t=>{
+  // The command's environment fails as testEnvironment does when the gate's temporary filesystem is full.
+  const full=Object.assign(Error('ENOSPC: no space left on device, mkdir (the fixture\'s environment)'),{code:'ENOSPC'});
+  const socket=certifiedSocket(t);let listeningAtFailure=false;
+  await assert.rejects(countedWorkload(t,'release',{observe:socket.observe,environment:()=>{listeningAtFailure=socket.listening();throw full;}}),
+    (error:unknown)=>error===full);
+  socket.certify();
+  assert.equal(listeningAtFailure,true,'the failure came before the socket listened, so it tests nothing');
 });
