@@ -19,9 +19,9 @@
 // .gitignore rules ignore are reported beside them: no commit changes them, so
 // they cannot be owed. A host's own excludes never widen that namespace.
 // The second form decides again from the validation reports of an earlier run.
-import {readFileSync,readdirSync,existsSync,mkdirSync,lstatSync} from 'node:fs';
+import {readFileSync,readdirSync,existsSync,mkdirSync,lstatSync,statSync} from 'node:fs';
 import {dirname,join,relative,isAbsolute,sep} from 'node:path';
-import {runAsCommand,exitCommand} from '../differential/command-entry/main.ts';
+import {runAsCommand,exitCommand,registerCommandCloser} from '../differential/command-entry/main.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {rustRuntimeInputGraph} from './rust-runtime-inputs.ts';
@@ -30,7 +30,9 @@ import {RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readDoctestCalls,testArtifactTargets,type RustTarget} from './rust-test-inputs.ts';
 import {retainedFileObserverReceipt} from './file-input-observer.ts';
-import {validateRustInputCapture,type RuntimeProbe,type RuntimeTargetInputs} from './rust-input-validation.ts';
+import type {RuntimeProbe,RuntimeTargetInputs} from './rust-input-validation.ts';
+import type {Worker} from 'node:worker_threads';
+import {validateCaptures,captureCost,capturePool,type CaptureJob,type CapturePool,type CommandRegistration} from './rust-input-coverage-pool.ts';
 import type {RustInputCapture} from './rust-input-authentication.ts';
 import {readRustInputValidation,decodeRustInputSubject} from './rust-input-report.ts';
 import {readRustTestExecution} from './rust-test-execution.ts';
@@ -249,18 +251,33 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
 }
 
 export type CoverageCapture={file:string;capture:RustInputCapture;execution?:{path:string;sha256:string;bytes:number}};
-/** Validate each capture against its target's declarations, then decide. */
-export async function coverageOfCaptures(options:{root:string;captures:readonly CoverageCapture[];reports:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;tracked:TrackedPaths;reach:TestReach}):Promise<CoverageResult>{
+/** Validate each capture against its target's declarations, then decide.
+ * The pool validates the captures at once (rust-input-coverage-pool.ts); once
+ * every one is validated, their reports are read in the captures' own order,
+ * so the result does not depend on the pool's width. Without a pool, one
+ * worker. A command passes `register` so its signal drains the pool first. */
+export async function coverageOfCaptures(options:{root:string;captures:readonly CoverageCapture[];reports:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;tracked:TrackedPaths;reach:TestReach;
+  pool?:CapturePool;create?:()=>Worker;register?:CommandRegistration}):Promise<CoverageResult>{
   mkdirSync(options.reports,{recursive:true});
+  const jobs:CaptureJob[]=options.captures.map(({file,capture,execution})=>({file,capture,targets:askable(capture,options.targets),
+    output:join(options.reports,file.replace(/\.raw\.gz$/,'')+'.validation.jsonl.gz'),...(execution?{execution}:{})}));
+  const checked=await validateCaptures({jobs,pool:options.pool??{width:1,memoryBytes:Number.POSITIVE_INFINITY},
+    cost:job=>captureCost(statSync(job.capture.raw).size),...(options.create?{create:options.create}:{}),...(options.register?{register:options.register}:{})});
   const found=new Map<string,CoverageCandidate>(),captures:CaptureReport[]=[];
-  for(const {file,capture,execution} of options.captures){
-    const output=join(options.reports,file.replace(/\.raw\.gz$/,'')+'.validation.jsonl.gz');
-    const checked=await validateRustInputCapture({capture,output,targets:options.targets,...(execution?{execution}:{})});
-    captures.push({file,target:capture.target?.source??null,repositoryCoverage:checked.repositoryCoverage,counts:{...checked.counts}});
-    await candidates(options.root,output,options.tracked,found);
+  for(const [index,job] of jobs.entries()){
+    const {repositoryCoverage,counts}=checked[index]!;
+    captures.push({file:job.file,target:job.capture.target?.source??null,repositoryCoverage,counts});
+    await candidates(options.root,job.output,options.tracked,found);
   }
   durableRecord(join(options.reports,'candidates.json'),{version:1,captures,candidates:sorted(found)});
   return {...decide(sorted(found),options.tracked,options.reach),captures};
+}
+/** The declared targets a capture's validation can ask for: a test binary's
+ * runtime is its own target's, Cargo's capture holds the doctests'. Asking
+ * for any other fails its validation, never narrows it. */
+function askable(capture:RustInputCapture,targets:ReadonlyMap<string,RuntimeTargetInputs>):ReadonlyMap<string,RuntimeTargetInputs>{
+  if(capture.target){const own=targets.get(capture.target.source);return new Map(own?[[capture.target.source,own]]:[]);}
+  return new Map([...targets].filter(([,inputs])=>inputs.target.doctests));
 }
 const sorted=(found:Map<string,CoverageCandidate>)=>[...found.values()].sort((a,b)=>a.path.localeCompare(b.path)||a.source.localeCompare(b.source)||a.phase.localeCompare(b.phase));
 
@@ -342,7 +359,7 @@ runAsCommand(import.meta.url,async()=>{
   }
   const root=git(process.cwd(),['rev-parse','--show-toplevel']).trim(),tracked=trackedPaths(root);
   const result=again?await coverageOfReports({root,reports,tracked,reach:testReach})
-    :await coverageOfCaptures({root,captures:traceCaptures(root,trace!),reports,targets:declaredRustInputs(root),tracked,reach:testReach});
+    :await coverageOfCaptures({root,captures:traceCaptures(root,trace!),reports,targets:declaredRustInputs(root),tracked,reach:testReach,pool:capturePool(),register:registerCommandCloser});
   durableRecord(join(reports,'coverage.json'),{version:2,...result});
   for(const line of describeCoverage(result))console.log(line);
   exitCommand(result.missed.length?1:0);

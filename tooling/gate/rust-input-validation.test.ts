@@ -262,6 +262,35 @@ test('authenticated execution diagnostics distinguish bindings, continued images
   assert.deepEqual(result.executionFacts.images.find(row=>row.path==='/second')?.argvSource,{kind:'request',attempt:'1',state:'observed'});
 });
 
+test('a request\'s environment is authenticated as written, then left behind; a tampered one fails',async t=>{
+  const root=testScratch(t,'runtime-exec-environment'),raw=join(root,'raw.gz'),index=join(root,'index.gz');
+  const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
+  const attempt=(id:number,image:string,exec?:{target:string})=>({
+    kind:'attempt',id:String(id),tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',syscall:exec?'execve':'openat',operation:exec?'exec':'open',
+    outcome:'unknown',canceled:false,factsComplete:true,args:['0','0','0','0','0','0'],cwd:bytes(root),image:bytes(image),argvRead:false,argv:bytes(''),paths:[],dirfds:[],
+    ...(exec?{exec:{source:'syscall-entry',target:bytes(exec.target),argv:bytes(exec.target+'\0'),environment:bytes('SECRET=written\0')}}:{})});
+  const rows=[attempt(1,'/first',{target:'/second'}),attempt(2,'/second')];
+  const native=[{kind:'start',version:3,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},...rows,
+    {kind:'root-exit',root:1,exit:0,signal:0},
+    {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:rows.length,errors:0,drainComplete:true,observerSignal:0}];
+  writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer:null};
+  await publishInputTrace({...capture,output:index,observer:undefined});
+  const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot([])}]]);
+  const result=await validateRustInputCapture({capture,output:join(root,'report.gz'),targets});
+  assert.deepEqual(result.executionFacts.requests.map(row=>Object.keys(row.entry).sort()),[['argv','target']],'only what is read later is kept');
+  // The control differs from the tampered index in one request's environment.
+  const tampered=join(root,'tampered.gz');
+  const text=gunzipSync(readFileSync(index)).toString('utf8'),written=bytes('SECRET=written\0').hex,changed=bytes('SECRET=changed\0').hex;
+  assert.ok(text.includes(written));
+  writeFileSync(tampered,gzipSync(text.replace(written,changed)));
+  await assert.rejects(validateRustInputCapture({capture:{...capture,index:tampered},output:join(root,'tampered-report.gz'),targets}),
+    /index differs from authoritative raw derivation/);
+  // A capture asks only for the targets it is given: any other fails by name.
+  await assert.rejects(validateRustInputCapture({capture,output:join(root,'unasked-report.gz'),targets:new Map()}),
+    /runtime source has no Cargo declaration: crate\/src\/lib\.rs/);
+});
+
 test('one normalized report preserves every claim and component while repeated syscalls reference it once',async t=>{
   const root=testScratch(t,'runtime-report-pool'),path=join(root,'report.gz'),rows:Record<string,unknown>[]=[];
   const claims:RuntimeInputClaim[]=Array.from({length:100},(_,index)=>({role:'bytes',reader:'reader-'+index,path:'input-'+index}));

@@ -368,6 +368,10 @@ export function stepForecast(history: CostHistory, step: string, shape: StepShap
 
 /** A block: the least runaway bound a measured step gets. */
 const RUNAWAY_BLOCK = 2 ** 30;
+/** How many times its forecast a step's runaway bound is: a tool sizing its
+ * workers by NTS_GATE_STEP_MEMORY_BYTES keeps within the forecast at this
+ * fraction of it (rust-input-coverage-pool.ts). */
+export const RUNAWAY_FACTOR = 2;
 
 /**
  * A step's runaway MemoryMax, in whole pages, of the `capacityBytes` the
@@ -376,7 +380,7 @@ const RUNAWAY_BLOCK = 2 ** 30;
  */
 export function runawayBound(forecast: number | undefined, capacityBytes: number): number {
   const pages = (bytes: number) => Math.ceil(bytes / 4096) * 4096;
-  return Math.min(pages(capacityBytes), forecast === undefined ? pages(unmeasuredLimit(capacityBytes)) : Math.max(RUNAWAY_BLOCK, pages(2 * forecast)));
+  return Math.min(pages(capacityBytes), forecast === undefined ? pages(unmeasuredLimit(capacityBytes)) : Math.max(RUNAWAY_BLOCK, pages(RUNAWAY_FACTOR * forecast)));
 }
 
 /** A job key's measured peak: the largest whole peak its last few runs held; undefined when never measured. */

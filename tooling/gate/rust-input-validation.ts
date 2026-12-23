@@ -96,7 +96,7 @@ export type RuntimeProbe={owner:'gnu-linker-library-option';
 type ProbeRequest=Omit<InputIndexExecRequest,'entry'>&{entry:Pick<InputIndexExecRequest['entry'],'target'|'argv'>};
 const taskIdentity=(pid:number,birth:string)=>pid+':'+birth;
 
-function requestArguments(request:InputIndexExecRequest){
+function requestArguments(request:ProbeRequest){
   const {argv}=request.entry;
   if(request.canceled||argv.error||argv.truncated||argv.null)return;
   let text:string;
@@ -105,7 +105,7 @@ function requestArguments(request:InputIndexExecRequest){
   return {attempt:request.attempt,args:text.slice(0,-1).split('\0')};
 }
 
-function invokedArguments(image:InputIndexExecution,requests:ReadonlyMap<string,InputIndexExecRequest>){
+function invokedArguments(image:InputIndexExecution,requests:ReadonlyMap<string,ProbeRequest>){
   const loader=image.imageLoader;
   const attempt=image.argvSource?.kind==='request'&&image.argvSource.state==='observed'?image.argvSource.attempt:
     loader?.namespaceStable&&loader.capture.state==='captured'?loader.capture.request:undefined;
@@ -115,7 +115,7 @@ function invokedArguments(image:InputIndexExecution,requests:ReadonlyMap<string,
 
 /** These lookups are derived from the exact invocation and observed pathname.
  * A matching present path still needs its own canonical claim. */
-function linkerProbes(root:string,requests:ReadonlyMap<string,InputIndexExecRequest>,recent:ReadonlyMap<string,string>){
+function linkerProbes(root:string,requests:ReadonlyMap<string,ProbeRequest>,recent:ReadonlyMap<string,string>){
   const invocations=new Map<number,ReturnType<typeof invokedArguments>>();
   const invoked=(image:InputIndexExecution)=>{
     if(!invocations.has(image.id))invocations.set(image.id,invokedArguments(image,requests));
@@ -175,7 +175,7 @@ function runtimeExecutionDiagnostics(){
 export async function validateRustInputCapture(options:{capture:RustInputCapture;output:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;execution?:CaptureArtifact&{path:string};build?:CaptureArtifact&{path:string};memoizeClaims?:boolean;provenanceBoundary?:CapturedBoundaryFactory}){
   const {capture}=options,validators=new Map<string,ReturnType<typeof runtimeSubjectValidator>>(),installed=new Map<string,ReturnType<typeof runtimeInstalledInputClassifier>>();
   const executions=runtimeExecutionDiagnostics();
-  const executionRequests:ProbeRequest[]=[],requestsByAttempt=new Map<string,InputIndexExecRequest>(),recentRequests=new Map<string,string>();
+  const executionRequests:ProbeRequest[]=[],requestsByAttempt=new Map<string,ProbeRequest>(),recentRequests=new Map<string,string>();
   const execution=options.execution?readRustTestExecution(options.execution):undefined,classifier=rustTestExecutionClassifier(execution,capture.root),images=new Map<number,InputIndexExecution>();
   const buildReference=options.build??(execution?.cargo.path?{...execution.cargo,path:execution.cargo.path}:undefined);
   const build=buildReference?readRustBuildProvenance(buildReference):{artifacts:[],outputDirectories:[]};
@@ -206,8 +206,10 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
     receipt=await authenticateRustInputTrace(capture,async row=>{
       executions.observe(row);
       if(row.kind==='exec-request'){
-        const {entry,...request}=row,retained={...request,entry:{target:{...entry.target},argv:{...entry.argv}}};
-        executionRequests.push(retained);requestsByAttempt.set(row.attempt,row);
+        // Only a request's target and argv are read later: its environment,
+        // most of a request's bytes, is never kept past this row.
+        const {entry,...request}=row,retained:ProbeRequest={...request,entry:{target:{...entry.target},argv:{...entry.argv}}};
+        executionRequests.push(retained);requestsByAttempt.set(row.attempt,retained);
         if(!row.canceled)recentRequests.set(taskIdentity(row.pid,row.birth),row.attempt);
         return;
       }

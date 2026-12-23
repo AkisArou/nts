@@ -3,7 +3,7 @@ import {cpSync,existsSync,readFileSync,symlinkSync,writeFileSync,mkdirSync} from
 import {dirname,join} from 'node:path';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
-import {gzipSync} from 'node:zlib';
+import {gzipSync,gunzipSync} from 'node:zlib';
 import type {FileObserverReceipt} from './file-input-observer.ts';
 import type {InputSnapshot} from './module-closure.ts';
 import {publishInputTrace} from './rust-test-inputs.ts';
@@ -13,7 +13,8 @@ import {rustRuntimeInputGraph} from './rust-runtime-inputs.ts';
 import {testScratch} from './test-scratch.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {coverageOfCaptures,coverageOfReports,decide,describeCoverage,trackedFrom,trackedPaths,committedIgnores,MEMBERSHIP_PROBE,type TestReach,type ReachChange} from './rust-input-coverage.ts';
-import {spawnTest} from './test-wait.ts';
+import {spawnTest,waitFor} from './test-wait.ts';
+import {standIns} from './rust-input-coverage-pool-fixture.ts';
 import {gitArguments} from './git-arguments/main.ts';
 
 const snapshot=(files:string[]):InputSnapshot=>({files,ownedFiles:files,moduleFiles:[],hostFiles:[],placingFiles:files,stagingFiles:files,directories:[],optionalFiles:[],memberships:[],projectMatches:[],observations:[]});
@@ -23,11 +24,21 @@ const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,trunc
  * those in `byChild` are opened only by a process the test binary started. */
 async function opened(t:Parameters<typeof testScratch>[0],name:string,declared:string[],reads:string[],byChild:readonly string[]=[]){
   const root=testScratch(t,name),trace=join(root,'.trace');mkdirSync(trace);
-  for(const file of [...declared,...reads]){
+  writeFiles(root,[...declared,...reads]);
+  const target={source:'crate/tests/integration.rs',name:'integration',kind:['test']};
+  const capture=await tracedBinary(root,trace,0,target,reads,byChild);
+  const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot(declared)}]]);
+  return {root,trace,capture,targets};
+}
+function writeFiles(root:string,files:readonly string[]){
+  for(const file of files){
     const path=join(root,file);
     mkdirSync(dirname(path),{recursive:true});
     writeFileSync(path,file);
   }
+}
+/** The published capture of test binary `index` of `target`, opening `reads`. */
+async function tracedBinary(root:string,trace:string,index:number,target:{source:string;name:string;kind:string[]},reads:readonly string[],byChild:readonly string[]=[]){
   const observer:FileObserverReceipt={version:1,observedPath:process.execPath,artifactPath:process.execPath,abi:'linux-x86_64-v1',
     sourceSha256:'1'.repeat(64),sha256:createHash('sha256').update(readFileSync(process.execPath)).digest('hex')};
   const attempts=reads.map((file,i)=>({kind:'attempt',id:String(i+1),...(byChild.includes(file)?{tid:2,tgid:2,ppid:1,birth:'2',parentBirth:'1'}:{tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0'}),
@@ -36,12 +47,11 @@ async function opened(t:Parameters<typeof testScratch>[0],name:string,declared:s
   const native=[{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},...attempts,
     {kind:'root-exit',root:1,exit:0,signal:0},
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:attempts.length,errors:0,drainComplete:true,observerSignal:0}];
-  const raw=join(trace,'binary-0.raw.gz'),index=join(trace,'binary-0.index.jsonl.gz');
+  const raw=join(trace,`binary-${index}.raw.gz`),index_=join(trace,`binary-${index}.index.jsonl.gz`);
   writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  const target={source:'crate/tests/integration.rs',name:'integration',kind:['test']},capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer};
-  await publishInputTrace({...capture,output:index});
-  const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot(declared)}]]);
-  return {root,trace,capture,targets};
+  const capture={raw,index:index_,cwd:root,root,target:{package:'fixture',...target},observer};
+  await publishInputTrace({...capture,output:index_});
+  return capture;
 }
 
 // Selection's answer, supplied: a change owes the tests only at these paths.
@@ -381,6 +391,68 @@ test('a listed directory is reached only when adding and removing its entries ow
   const stat=decide([candidate('cases',['metadata:stat'])],tracked,owing);
   assert.deepEqual(stat.reached.map(gap=>[gap.path,gap.via]),[['cases','cases/a/case.ts']]);
   assert.deepEqual(decide([candidate('cases/b',['metadata:stat'])],tracked,owing).missed.map(gap=>gap.path),['cases/b']);
+});
+
+/** Five test binaries of four targets, of different sizes, reading files
+ * some of which another binary reads too. */
+async function tracedRun(t:Parameters<typeof testScratch>[0],name:string){
+  const root=testScratch(t,name),trace=join(root,'.trace');mkdirSync(trace);
+  const many=Array.from({length:400},(_,i)=>`data/many-${i}.json`);
+  writeFiles(root,['shared.json','declared.json','a.json','b.json',...many]);
+  const target=(crate:string)=>({source:crate+'/tests/integration.rs',name:'integration',kind:['test']});
+  const binaries:[ReturnType<typeof target>,string[]][]=[
+    [target('alpha'),['shared.json','declared.json',...many]],[target('beta'),['shared.json','a.json']],
+    [target('gamma'),['b.json']],[target('alpha'),['a.json','shared.json']],[target('delta'),[...many.slice(0,50),'declared.json']]];
+  const captures=[];
+  for(const [index,[entry,reads]] of binaries.entries())captures.push({file:`binary-${index}.raw.gz`,capture:await tracedBinary(root,trace,index,entry,reads)});
+  const targets=new Map(binaries.map(([entry])=>[entry.source,{target:{...entry,unitTests:true,doctests:false},snapshot:snapshot(['declared.json'])}]));
+  const tracked=trackedFrom(['shared.json','declared.json','a.json','b.json',...many.slice(0,10)],none);
+  return {root,trace,captures,targets,tracked};
+}
+
+test('the captures validated at once decide exactly what they decide one at a time',async t=>{
+  const run=await tracedRun(t,'coverage-width');
+  const check=async(width:number)=>{
+    const reports=join(run.trace,'reports-'+width);
+    const result=await coverageOfCaptures({root:run.root,captures:run.captures,reports,targets:run.targets,tracked:run.tracked,reach:reachOf(['shared.json']),
+      pool:{width,memoryBytes:Number.POSITIVE_INFINITY}});
+    return {result:JSON.stringify(result),candidates:readFileSync(join(reports,'candidates.json'),'utf8'),
+      reports:run.captures.map(({file})=>readFileSync(join(reports,file.replace(/\.raw\.gz$/,'.validation.jsonl.gz'))))};
+  };
+  // The serial loop this replaced: every capture against every declared target.
+  const whole=join(run.trace,'reports-whole');mkdirSync(whole);
+  const counts=[];
+  for(const {file,capture} of run.captures){
+    const checked=await validateRustInputCapture({capture,output:join(whole,file.replace(/\.raw\.gz$/,'.validation.jsonl.gz')),targets:run.targets});
+    counts.push({file,target:capture.target.source,repositoryCoverage:checked.repositoryCoverage,counts:{...checked.counts}});
+  }
+  const reference=await coverageOfReports({root:run.root,reports:whole,tracked:run.tracked,reach:reachOf(['shared.json'])});
+  const serial=await check(1),parallel=await check(4);
+  assert.equal(parallel.result,serial.result);
+  assert.equal(parallel.candidates,serial.candidates);
+  assert.deepEqual(parallel.reports,serial.reports);
+  assert.equal(parallel.result,JSON.stringify({...reference,captures:counts}),'the narrowed targets decide what the whole map did');
+  assert.deepEqual(parallel.reports.map(report=>gunzipSync(report)),run.captures.map(({file})=>gunzipSync(readFileSync(join(whole,file.replace(/\.raw\.gz$/,'.validation.jsonl.gz'))))));
+  const result=JSON.parse(serial.result) as Awaited<ReturnType<typeof coverageOfCaptures>>;
+  assert.deepEqual(result.captures.map(row=>row.file),run.captures.map(row=>row.file));
+  assert.ok(result.missed.some(gap=>gap.path==='a.json')&&result.reached.some(gap=>gap.path==='shared.json'),'the fixture decides both ways');
+});
+
+test('the coverage of a traced run holds as many captures at once as its width; a worker killed mid-capture fails it by name',async t=>{
+  const run=await tracedRun(t,'coverage-at-once');
+  // Stand-in workers hold every capture, so what is in flight is decided by
+  // events: the real worker can finish a capture before its start is heard.
+  const pool=standIns({hold:true});
+  const coverage=coverageOfCaptures({root:run.root,captures:run.captures,reports:join(run.trace,'reports'),targets:run.targets,tracked:run.tracked,
+    reach:reachOf([]),pool:{width:4,memoryBytes:Number.POSITIVE_INFINITY},create:pool.create});
+  // A failed assertion still ends the stand-ins and settles the call.
+  t.after(async()=>{await pool.stop();await coverage.catch(()=>{});});
+  await waitFor('four captures in flight',()=>pool.started.length===4);
+  assert.equal(pool.held().length,4,'as many captures at once as the width');
+  const killed=pool.started[0]!;
+  pool.kill(killed);
+  await assert.rejects(coverage,new RegExp('rust-inputs coverage of '+killed.replace(/\./g,'\\.')+': its worker exited 1 before its result'));
+  assert.equal(pool.exited.length,pool.workers.length,'no worker outlives the coverage call');
 });
 
 test('an undeclared read of present untracked bytes is reported, never owed: no commit can change it',async t=>{

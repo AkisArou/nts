@@ -35,13 +35,18 @@ import {infrastructureProbe} from './infrastructure-probe.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {readFailedReplayTargets} from './rust-test-inputs.ts';
 import {failureIdentityFrame} from './failure-identity.ts';
+import {capturePool} from './rust-input-coverage-pool.ts';
 
 const TESTS=fileURLToPath(new URL('./tests.mjs',import.meta.url));
 const COVERAGE_ONLY='--coverage-after-replay';
 
 async function measureCoverage(trace:string,reports:string,record:string){
   const root=infrastructureProbe({purpose:'rust-inputs tree',command:'git',args:gitArguments(['rev-parse','--show-toplevel']),cwd:process.cwd()}).stdout.trim();
-  const result=await coverageOfCaptures({root,captures:traceCaptures(root,trace),reports,targets:declaredRustInputs(root),tracked:trackedPaths(root),reach:testReach});
+  const captures=traceCaptures(root,trace),targets=declaredRustInputs(root),tracked=trackedPaths(root);
+  // The step's slots, idle once its tests end, validate the captures at once.
+  // Registered after the capture's closer, the pool drains before the capture
+  // its workers read and write is removed.
+  const result=await coverageOfCaptures({root,captures,reports,targets,tracked,reach:testReach,pool:capturePool(),register:registerCommandCloser});
   durableRecord(record,{version:1,...result});
   return {lines:describeCoverage(result),missedPaths:[...new Set(result.missed.map(gap=>gap.path||'.'))].sort()};
 }
