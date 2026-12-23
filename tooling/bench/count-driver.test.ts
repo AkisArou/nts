@@ -5,7 +5,9 @@ import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTR
   HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Own,type Supervise} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
 import {spawn,spawnSync} from 'node:child_process';
-import {createReadStream,existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {createServer,type Socket} from 'node:net';
+import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {testScratch} from '../gate/test-scratch.ts';
@@ -983,37 +985,51 @@ test('an interrupted command stops its counted group through the owner and waits
 
 /**
  * Runs guardedRun in a command of its own, as nts-bench runs the driver: real
- * perf stat over a node workload of forty fixed-size ticks (about two seconds
- * here), which writes its pid, then each tick, then `done`, to a FIFO the test
- * reads. With `interrupt`, the command gets SIGINT, as a terminal's Ctrl-C
- * sends it, once the workload has written its twentieth tick, halfway. Returns the
- * command's exit and output, whether the counted group's leader (perf) or the
- * workload still lived at the moment the command exited, and everything the
- * workload wrote, read to its end.
+ * perf stat over a node workload that connects to a socket the test owns,
+ * writes its pid and twenty fixed-size ticks, then parks until the test
+ * releases it, and only then writes ticks 21 to 40 and `done`. The socket is
+ * the readiness channel and the barrier: the test acts only on what it has
+ * read, while the workload provably waits for it. `interrupt` sends the
+ * command SIGINT, as a terminal's Ctrl-C sends it, at the barrier and never
+ * releases it; `release` releases it; `refuse` names an event perf refuses
+ * before it starts the workload. Returns the command's exit and output,
+ * whether the counted group's leader (perf) or the workload still lived at
+ * the moment the command exited, and everything the workload wrote. The
+ * socket and the command are owned by the test: its cleanup interrupts a
+ * command still running, which drains its group, and closes the socket.
  */
-async function countedWorkload(t:Parameters<typeof testScratch>[0],interrupt:boolean){
-  const folder=testScratch(t,'count-driver-interrupt'),fifo=join(folder,'ticks'),csv=join(folder,'perf.csv');
+async function countedWorkload(t:Parameters<typeof testScratch>[0],mode:'interrupt'|'release'|'refuse'){
+  const folder=testScratch(t,'count-driver-interrupt'),csv=join(folder,'perf.csv');
+  // Abstract, so the scratch path's length never limits it: the workload adds the leading NUL an argument cannot carry.
+  const name='nts-count-driver-interrupt-'+randomUUID(),address='\0'+name;
   const cpu=cpuList(gateCpus(inheritedCpus()))[0]!,workload=join(folder,'workload.mjs'),entry=join(folder,'entry.mjs');
-  assert.equal(spawnSync('mkfifo',[fifo]).status,0);
-  writeFileSync(workload,`import {openSync,writeSync} from 'node:fs';
-const out=openSync(process.argv[2],'w');writeSync(out,'start '+process.pid+'\\n');
-let sink=0;
-for(let tick=1;tick<=40;tick++){for(let i=0;i<120_000_000;i++)sink+=i%7;writeSync(out,'tick '+tick+'\\n');}
-writeSync(out,'done '+sink+'\\n');
+  writeFileSync(workload,`import {connect} from 'node:net';
+const socket=connect('\\0'+process.argv[2]);socket.setEncoding('utf8');
+let sink=0,released=false;
+const work=()=>{let local=0;for(let i=0;i<60_000_000;i++)local+=i%7;return local;};
+const ticks=(from,to)=>{for(let tick=from;tick<=to;tick++){sink+=work();socket.write('tick '+tick+'\\n');}};
+socket.on('connect',()=>{socket.write('start '+process.pid+'\\n');ticks(1,20);});
+socket.on('data',text=>{if(released||!text.includes('release'))return;released=true;ticks(21,40);socket.end('done '+sink+'\\n');});
+// A closed barrier, never released, ends the workload: no fixture leaves it parked.
+socket.on('close',()=>{if(!released)process.exit(3);});
+socket.on('error',()=>process.exit(4));
 `);
-  const event=cpu<16?'cpu_core/instructions/u':'instructions/u';
+  const event=mode==='refuse'?'nts-no-such-event/u':cpu<16?'cpu_core/instructions/u':'instructions/u';
   writeFileSync(entry,`import {guardedRun} from ${JSON.stringify(fileURLToPath(new URL('./count-driver.ts',import.meta.url)))};
 import {runAsCommand} from ${JSON.stringify(fileURLToPath(new URL('../differential/command-entry/main.ts',import.meta.url)))};
 runAsCommand(import.meta.url,async()=>{
   const ran=await guardedRun(['perf','stat','-x,','-o',${JSON.stringify(csv)},'-e',${JSON.stringify(event)},'--','taskset','-c',${JSON.stringify(String(cpu))},
-    process.execPath,${JSON.stringify(workload)},${JSON.stringify(fifo)}],${JSON.stringify(folder)},process.env,4e9);
-  process.stdout.write(JSON.stringify({status:ran.status,signal:ran.signal})+'\\n');
+    process.execPath,${JSON.stringify(workload)},${JSON.stringify(name)}],${JSON.stringify(folder)},process.env,4e9);
+  process.stdout.write(JSON.stringify({status:ran.status,signal:ran.signal,stderr:ran.stderr})+'\\n');
   return 0;
 });
 `);
-  let written='',ended=false;
-  const ticks=createReadStream(fifo,{encoding:'utf8'});
-  ticks.on('data',(part:string|Buffer)=>written+=part);ticks.on('end',()=>ended=true);
+  let written='',connected=0,ended=false,barrier:Socket|undefined;
+  const server=createServer(socket=>{
+    connected++;barrier=socket;socket.setEncoding('utf8');
+    socket.on('data',(part:string)=>written+=part);socket.on('end',()=>ended=true);socket.on('error',()=>{});
+  });
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(address,resolve);});
   const command=spawn(process.execPath,[entry],{env:testEnvironment(),stdio:['ignore','pipe','pipe']});
   let stdout='',stderr='',exit:{status:number|null;signal:NodeJS.Signals|null;alive:string[]}|undefined;
   command.stdout.on('data',(part:Buffer)=>stdout+=part);command.stderr.on('data',(part:Buffer)=>stderr+=part);
@@ -1024,34 +1040,64 @@ runAsCommand(import.meta.url,async()=>{
     const alive=born.filter(({pid,started})=>{const now=readProcessStat(pid,liveProcessStat,unreadableIsAbsent);return now?.live===true&&now.started===started;});
     exit={status,signal,alive:alive.map(({name})=>name)};
   });
-  const stopped=()=>exit===undefined?undefined:`the command exited ${exit.status??exit.signal}: ${stderr}`;
-  await waitFor('the counted workload to start',()=>/^start \d+$/m.test(written),{stopped});
+  t.after(async()=>{
+    // A command still running is interrupted, which drains its counted group; then the socket closes.
+    if(exit===undefined){command.kill('SIGINT');await waitFor('the interrupted command to exit',()=>exit!==undefined);}
+    barrier?.destroy();
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+  });
+  const stopped=()=>exit===undefined?undefined:`the command exited ${exit.status??exit.signal}: ${stdout}${stderr}`;
+  const result=()=>({...exit!,stdout,stderr,written,connected,csv:existsSync(csv)?readFileSync(csv,'utf8'):''});
+  if(mode==='refuse'){
+    await waitFor('the refused command to exit',()=>exit!==undefined);
+    return result();
+  }
+  await waitFor('the workload to park at its barrier',()=>/^tick 20$/m.test(written),{stopped});
+  // Parked at the barrier, the workload and perf are alive until the test acts.
   const pid=Number(written.match(/^start (\d+)$/m)![1]),own=readProcessStat(pid,liveProcessStat,unreadableIsAbsent);
-  assert.ok(own?.live,'the workload was gone before the test could see it');
+  assert.ok(own?.live,'the parked workload was not alive');
   const leader=readProcessStat(own.group,liveProcessStat,unreadableIsAbsent);
   assert.ok(leader?.live,'the counted group had no leader');
   born.push({name:'perf',pid:own.group,started:leader.started},{name:'workload',pid,started:own.started});
-  if(interrupt){
-    await waitFor('the workload\'s twentieth tick',()=>/^tick 20$/m.test(written),{stopped});
-    command.kill('SIGINT');
-  }
+  if(mode==='interrupt')command.kill('SIGINT');
+  else barrier!.write('release\n');
   await waitFor('the command to exit',()=>exit!==undefined);
-  await waitFor('the workload\'s output to end',()=>ended);
-  return {...exit!,stdout,stderr,written,csv:existsSync(csv)?readFileSync(csv,'utf8'):''};
+  if(mode==='release')await waitFor('the workload\'s output to end',()=>ended);
+  return result();
 }
 
 test('an interrupted count leaves no counted process behind: the group drains before the command exits 130',async t=>{
-  const run=await countedWorkload(t,true);
+  const run=await countedWorkload(t,'interrupt');
   assert.equal(run.status,130,run.stderr);
   // Nothing of the group lived when the command exited, so nothing of it could write after.
   assert.deepEqual(run.alive,[],'the counted group outlived the command');
   assert.match(run.written,/^tick 20$/m);
-  assert.doesNotMatch(run.written,/^done/m,'the workload ran on to its end after the interrupt');
-  // The control: the same workload, uninterrupted, runs to its end and is counted.
-  const control=await countedWorkload(t,false);
+  assert.doesNotMatch(run.written,/^tick 21$|^done/m,'the workload passed a barrier that was never released');
+  // The control: the same workload, released at the same barrier, runs to its end and is counted.
+  const control=await countedWorkload(t,'release');
   assert.equal(control.status,0,control.stderr);
-  assert.deepEqual(JSON.parse(control.stdout.trim().split('\n').at(-1)!),{status:0,signal:null});
+  assert.deepEqual(JSON.parse(control.stdout.trim().split('\n').at(-1)!).status,0);
   assert.deepEqual(control.alive,[]);
-  assert.match(control.written,/^tick 40\ndone \d+$/m);
-  assert.match(control.csv,/^\d+,,(cpu_core\/)?instructions/m,'perf counted the uninterrupted workload');
+  assert.match(control.written,/^tick 21$/m);assert.match(control.written,/^tick 40\ndone \d+$/m);
+  assert.match(control.csv,/^\d+,,(cpu_core\/)?instructions/m,'perf counted the released workload');
+});
+
+test('a counted launch perf refuses before its workload starts returns perf\'s status and leaves no handle behind',async t=>{
+  // The file's own handles (the runner's pipes) before the fixture opens any.
+  const kinds=['FSReqCallback','PipeServerWrap','PipeWrap','ProcessWrap'];
+  const open=()=>process.getActiveResourcesInfo().filter(kind=>kinds.includes(kind)).sort();
+  const before=open();
+  const run=await countedWorkload(t,'refuse');
+  // The command completes; the counted run's receipt carries perf's refusal.
+  assert.equal(run.status,0,run.stderr);
+  const receipt=JSON.parse(run.stdout.trim().split('\n').at(-1)!) as {status:number;signal:null;stderr:string};
+  assert.ok(receipt.status!==0&&receipt.signal===null,'perf accepted an event that does not exist: '+run.stdout);
+  assert.match(receipt.stderr,/event syntax error/);
+  assert.equal(run.connected,0,'the workload started though perf refused its event');
+  // Registered after the fixture's cleanup, so it runs once that has closed the socket.
+  // The runner's own pipes may close meanwhile; no kind may grow past what the file held before.
+  t.after(()=>{
+    const count=(list:string[],kind:string)=>list.filter(one=>one===kind).length,after=open();
+    assert.deepEqual(kinds.filter(kind=>count(after,kind)>count(before,kind)),[],`the refused launch left a handle active: ${after} after ${before}`);
+  });
 });
