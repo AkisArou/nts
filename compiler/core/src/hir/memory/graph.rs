@@ -2,7 +2,7 @@
 //! loads/stores materialize only the slots they actually touch. No all-pairs
 //! closure and no iteration over hash tables determines a published answer.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::num::NonZeroUsize;
 
 use super::super::HirType;
@@ -668,6 +668,10 @@ impl Graph {
         self.inert == Some(node)
     }
 
+    pub(super) const fn records_payload_facts(&self) -> bool {
+        self.inert.is_none()
+    }
+
     /// The memory report needs activation-qualified slots and escapes. The
     /// array-layout consumer needs only the unqualified representation join.
     pub(super) fn preserve_lifetime_scopes(&mut self) {
@@ -735,8 +739,12 @@ impl Graph {
     }
 
     pub(super) fn node(&mut self) -> Node {
-        let id = self.values.len();
-        self.values.push(Value::default());
+        Self::push_node(&mut self.values)
+    }
+
+    fn push_node(values: &mut Vec<Value>) -> Node {
+        let id = values.len();
+        values.push(Value::default());
         id
     }
 
@@ -1119,7 +1127,7 @@ impl Graph {
 
     pub(super) fn load(&mut self, base: Node, slot: Slot, into: Node) {
         if !self.is_inert(into) {
-            self.watch(base, &Watch::Load { slot, into });
+            self.watch(base, Watch::Load { slot, into });
         }
     }
 
@@ -1147,22 +1155,33 @@ impl Graph {
         } else {
             from
         };
-        self.watch(base, &Watch::Store { slot, from });
+        self.watch(base, Watch::Store { slot, from });
     }
 
-    fn watch(&mut self, base: Node, watch: &Watch) {
+    fn watch(&mut self, base: Node, watch: Watch) {
         if self.is_inert(base) || !self.edge() {
             return;
         }
-        if let Some(index) = self.values[base].watches {
-            self.watches[index.get() - 1].push(watch.clone());
-        } else {
-            self.watches.push(vec![watch.clone()]);
-            self.values[base].watches = NonZeroUsize::new(self.watches.len());
-        }
         let objects = self.objects_for_new_edge(base).clone();
         for object in objects {
-            self.apply(object, watch);
+            self.apply(object, &watch);
+        }
+        if let Some(index) = self.values[base].watches {
+            self.watches[index.get() - 1].push(watch);
+        } else {
+            self.watches.push(vec![watch]);
+            self.values[base].watches = NonZeroUsize::new(self.watches.len());
+        }
+    }
+
+    fn slot_node(&mut self, object: Object, slot: &Slot) -> (Node, bool) {
+        match self.slots.entry((object, slot.clone())) {
+            Entry::Occupied(entry) => (*entry.get(), false),
+            Entry::Vacant(entry) => {
+                let node = Self::push_node(&mut self.values);
+                entry.insert(node);
+                (node, true)
+            }
         }
     }
 
@@ -1194,12 +1213,8 @@ impl Graph {
         let slot = match watch {
             Watch::Load { slot, .. } | Watch::Store { slot, .. } => slot,
         };
-        let key = (object, slot.clone());
-        let field = if let Some(field) = self.slots.get(&key) {
-            *field
-        } else {
-            let field = self.node();
-            self.slots.insert(key, field);
+        let (field, created) = self.slot_node(object, slot);
+        if created {
             if matches!(slot, Slot::Field(_)) {
                 // Heap fields are weak summaries until a singleton memory
                 // version proves initialization. A later store cannot erase
@@ -1210,14 +1225,7 @@ impl Graph {
                 .map(|twin| self.representative(twin))
                 .filter(|twin| *twin != object)
             {
-                let key = (twin, slot.clone());
-                let other = if let Some(other) = self.slots.get(&key) {
-                    *other
-                } else {
-                    let other = self.node();
-                    self.slots.insert(key, other);
-                    other
-                };
+                let (other, _) = self.slot_node(twin, slot);
                 self.copy(field, other);
                 self.copy(other, field);
             }
@@ -1227,8 +1235,7 @@ impl Graph {
                 self.payload(field, ValueFact::Unknown(Unknown::OpenWriterSet));
                 self.open(field);
             }
-            field
-        };
+        }
         match *watch {
             Watch::Load { into, .. } => self.copy(field, into),
             Watch::Store { from, .. } => self.copy(from, field),
@@ -1283,8 +1290,15 @@ impl Graph {
                     for into in copies {
                         self.insert(into, object);
                     }
-                    for watch in self.flow_from(value).1.to_vec() {
-                        self.apply(object, &watch);
+                    if let Some(index) = self.values[value].watches {
+                        let index = index.get() - 1;
+                        // Applying a watch adds slot and copy edges. It
+                        // never registers another watch.
+                        let watches = std::mem::take(&mut self.watches[index]);
+                        for watch in &watches {
+                            self.apply(object, watch);
+                        }
+                        self.watches[index] = watches;
                     }
                 }
                 Event::Payload(value) => {

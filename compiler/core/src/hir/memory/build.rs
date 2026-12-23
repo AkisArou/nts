@@ -5831,6 +5831,14 @@ impl<'p> Builder<'p> {
             })
     }
 
+    /// Placement reads each write's edges and its lifetime effects. Write
+    /// labels are only used by the detached report.
+    fn record_write(&mut self, context: usize, label: impl FnOnce() -> String) {
+        if self.graph.records_payload_facts() {
+            self.contexts[context].effects.writes.insert(label());
+        }
+    }
+
     fn outside(&mut self, context: usize, value: Node, label: String) {
         self.roots.push((value, Exposure::Outside(label.clone())));
         let object = self.graph.object(
@@ -6531,10 +6539,7 @@ impl<'p> Builder<'p> {
                     self.value(context, *value),
                     Exposure::Outside(format!("module slot {global}")),
                 ));
-                self.contexts[context]
-                    .effects
-                    .writes
-                    .insert(format!("global:{global}"));
+                self.record_write(context, || format!("global:{global}"));
             }
             OpKind::FieldGet { object, field } => {
                 if self.purpose == Purpose::Contents
@@ -6563,10 +6568,7 @@ impl<'p> Builder<'p> {
                         // Erased fields may expose aliases beyond the modeled array and Map slot flows.
                         self.open_contents(self.value(context, *value), ContentsOpen::ErasedField);
                     }
-                    self.contexts[context]
-                        .effects
-                        .writes
-                        .insert(format!("{slot:?}"));
+                    self.record_write(context, || format!("{slot:?}"));
                     self.graph.store(
                         self.value(context, *object),
                         slot,
@@ -6607,10 +6609,7 @@ impl<'p> Builder<'p> {
                         self.open_contents(self.value(context, *value), ContentsOpen::ErasedField);
                     }
                     for slot in slots.into_iter().flatten() {
-                        self.contexts[context]
-                            .effects
-                            .writes
-                            .insert(format!("{slot:?}"));
+                        self.record_write(context, || format!("{slot:?}"));
                         self.graph.store(
                             self.value(context, *object),
                             slot,
@@ -6638,10 +6637,7 @@ impl<'p> Builder<'p> {
                     Slot::Elements,
                     self.value(context, *value),
                 );
-                self.contexts[context]
-                    .effects
-                    .writes
-                    .insert("elements".to_owned());
+                self.record_write(context, || "elements".to_owned());
                 self.contexts[context].effects.length |=
                     super::super::array_write_may_grow(function, *array);
             }
@@ -7008,8 +7004,11 @@ impl<'p> Builder<'p> {
             .as_mut()
             .map(|index| &mut index.erased_summary_seeds);
         summary.instantiate(&mut self.graph, &args, into, erased_seeds);
-        for field in &summary.writes {
-            self.contexts[context].effects.writes.insert(field.clone());
+        if self.graph.records_payload_facts() {
+            self.contexts[context]
+                .effects
+                .writes
+                .extend(summary.writes.iter().cloned());
         }
     }
 
@@ -7042,10 +7041,7 @@ impl<'p> Builder<'p> {
                 // unwinds. The pending slot can carry it beyond any one caller.
                 self.roots
                     .push((payload, Exposure::Outside("pending exception".to_owned())));
-                self.contexts[context]
-                    .effects
-                    .writes
-                    .insert("runtime:raised".to_owned());
+                self.record_write(context, || "runtime:raised".to_owned());
                 return;
             }
             (Some(runtime::MemoryEffect::TakeRaise), []) => {
@@ -7054,10 +7050,7 @@ impl<'p> Builder<'p> {
                 let empty = self.graph.node();
                 self.graph.payload(empty, ValueFact::undefined());
                 self.graph.store(raised, Slot::Raised, empty);
-                self.contexts[context]
-                    .effects
-                    .writes
-                    .insert("runtime:raised".to_owned());
+                self.record_write(context, || "runtime:raised".to_owned());
                 // Native code can produce a payload without a placed raise.
                 // That opens the result's provenance, not any storage.
                 self.outside(
@@ -7096,10 +7089,7 @@ impl<'p> Builder<'p> {
         if self.purpose == Purpose::MemoryReport {
             match regions::presence_access(name, args.len(), &op.ty) {
                 Some(regions::PresenceAccess::Write) => {
-                    self.contexts[context]
-                        .effects
-                        .writes
-                        .insert("presence bits".to_owned());
+                    self.record_write(context, || "presence bits".to_owned());
                     return;
                 }
                 Some(regions::PresenceAccess::Read) => {
@@ -7218,10 +7208,7 @@ impl<'p> Builder<'p> {
                         );
                     }
                 }
-                self.contexts[context]
-                    .effects
-                    .writes
-                    .insert("elements".to_owned());
+                self.record_write(context, || "elements".to_owned());
                 self.contexts[context].effects.length = true;
                 self.backing(context, id, Some(base));
                 if op.ty.may_hold_a_reference() {
@@ -7233,10 +7220,7 @@ impl<'p> Builder<'p> {
             }
             Some(Helper::Grows { into: owner }) => {
                 self.contexts[context].effects.length = true;
-                self.contexts[context]
-                    .effects
-                    .writes
-                    .insert("length/backing".to_owned());
+                self.record_write(context, || "length/backing".to_owned());
                 if let Some(base) = argument(owner) {
                     if op.ty.may_hold_a_reference() {
                         self.graph.copy(self.value(context, base), into);
@@ -7288,10 +7272,7 @@ impl<'p> Builder<'p> {
         self.graph
             .payload(index, ValueFact::Unknown(Unknown::NotAnalysed));
         self.graph.store(order_node, Slot::Elements, index);
-        self.contexts[context]
-            .effects
-            .writes
-            .insert("elements".to_owned());
+        self.record_write(context, || "elements".to_owned());
         if super::super::call_may_grow(
             &self.program.funcs[self.contexts[context].function]
                 .value(id)
