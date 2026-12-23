@@ -10,13 +10,15 @@ class Names {
   constructor(readonly values: string[]) {}
 }
 
-function measure(x: unknown): number {
+function measure(x: unknown, grow: boolean): number {
   if (x instanceof Codes) {
     return x.values[0] + x.values[1];
   }
   if (x instanceof Names) {
-    x.values.push("", "d");
-    return x.values.length * 10 + x.values[3].length;
+    if (grow) {
+      x.values.push("", "d");
+    }
+    return x.values.length * 10 + (grow ? x.values[3].length : x.values[1].length);
   }
   return 0;
 }
@@ -24,5 +26,5 @@ function measure(x: unknown): number {
 export function readsBoth(n: number): string {
   const codes = new Codes([n, n + 1]);
   const names = new Names(["a", "b"]);
-  return `${measure(codes)} ${measure(names)} ${codes.values[0] * 2}`;
+  return `${measure(codes, false)} ${measure(names, (n & 1) === 1)} ${codes.values[0] * 2}`;
 }

@@ -9,6 +9,9 @@
 // `InspectColor` tuple) and 17 other runtime modules. A `number[]` is never
 // a `string[]`: an array's element width is its storage.
 //
+// It grows on odd inputs only: the JVM still refuses growth by `length`, and
+// the even cases are what it can compare. The defect was the compile.
+//
 // The control, an-array-of-numbers-beside-a-pushed-array-at-its-field-position,
 // grows the `string[]` with `push` instead, so nothing is holey.
 
@@ -20,14 +23,16 @@ class Names {
   constructor(readonly values: string[]) {}
 }
 
-function measure(x: unknown): number {
+function measure(x: unknown, grow: boolean): number {
   if (x instanceof Codes) {
     return x.values[0] + x.values[1];
   }
   if (x instanceof Names) {
-    x.values.length = 4;
-    x.values[3] = "d";
-    return x.values.length * 10 + x.values[3].length;
+    if (grow) {
+      x.values.length = 4;
+      x.values[3] = "d";
+    }
+    return x.values.length * 10 + (grow ? x.values[3].length : x.values[1].length);
   }
   return 0;
 }
@@ -35,5 +40,5 @@ function measure(x: unknown): number {
 export function readsBoth(n: number): string {
   const codes = new Codes([n, n + 1]);
   const names = new Names(["a", "b"]);
-  return `${measure(codes)} ${measure(names)} ${codes.values[0] * 2}`;
+  return `${measure(codes, false)} ${measure(names, (n & 1) === 1)} ${codes.values[0] * 2}`;
 }
