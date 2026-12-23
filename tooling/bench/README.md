@@ -513,17 +513,25 @@ identity, and the point is keyed on its SHA-256 over:
   workspace (its captured sources, generated entry, the timer projected from
   `benchmarks/common/bench.mjs`, and the configuration the engine reads) for
   node and Bun; the class directories (generated or hand-written classes,
-  `Bench`, the runtime jar, Are We Fast Yet's classes) and the JDK's `release`,
-  `lib/server/libjvm.so` and `lib/modules`, from the `java.home` its `java`
+  `Bench`, the runtime jar, Are We Fast Yet's classes) and the JDK's `release`
+  and whole `lib` directory (the VM, the class library image, the class-data
+  archive and the native libraries it loads), from the `java.home` its `java`
   reports, for Java and nts JVM;
+- the shared libraries (the C library, the C++ runtime, the loader) that
+  `ldd` resolves for the program and every declared shared object;
 - its arguments and working directory.
 
 The checkout, the build directory and every declared path are replaced by
 their names, in the arguments and in every hashed byte, so one content in
 another tree has one identity. A recorded point goes stale exactly when one
 of these changes: a new comparator or JDK build, a changed source, entry,
-harness or emitted class, a changed argument, another CPU model, or any edit
-to the count driver. A stale point is never read; its cell runs the full
+harness or emitted class, a changed argument, a C library or C++ runtime
+update, another CPU model, or any edit to the count driver. What a counted
+process also reads stays outside it: `/proc` and `/sys` (kernel state and
+its cgroup's bounds, which bound the work without being its input), the
+locale, time zone and name-service files the counted environment fixes and
+a process reads once at startup, and Bun's transpiler cache, derived from
+the hashed sources by the hashed engine. A stale point is never read; its cell runs the full
 protocol above and records the point it settles at.
 
 A count with a point counts once there: no probe and no confirmation. The

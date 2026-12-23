@@ -3724,28 +3724,25 @@ fn settle_store(out: &Utf8Path) -> Utf8PathBuf {
     out.join("count-settle")
 }
 
-/// The JDK files a JVM column's counted process runs on: its build's release
-/// record, its VM and its class library image, from the `java.home` the
-/// `java` it runs reports (a `java` on PATH may be a version manager's shim).
-/// Asked once a run.
+/// The JDK a JVM column's counted process runs on: its build's release
+/// record and its whole `lib` directory, which holds the VM, the class
+/// library image, the class-data archive and every native library the VM
+/// loads, from the `java.home` its `java` reports (a `java` on PATH may be a
+/// version manager's shim). Asked once a run.
 fn jdk_reads() -> Result<Vec<(String, Utf8PathBuf)>> {
     static HOME: std::sync::OnceLock<Result<Utf8PathBuf, String>> = std::sync::OnceLock::new();
     let home = HOME
         .get_or_init(|| java_home().map_err(|error| format!("{error:#}")))
         .clone()
         .map_err(anyhow::Error::msg)?;
-    [
-        ("jdk-release", "release"),
-        ("jdk-vm", "lib/server/libjvm.so"),
-        ("jdk-modules", "lib/modules"),
-    ]
-    .into_iter()
-    .map(|(name, path)| {
-        let path = home.join(path);
-        ensure!(path.is_file(), "the JDK at {home} has no {path}");
-        Ok((name.to_owned(), path))
-    })
-    .collect()
+    let release = home.join("release");
+    ensure!(release.is_file(), "the JDK at {home} has no release record");
+    let lib = home.join("lib");
+    ensure!(lib.is_dir(), "the JDK at {home} has no lib directory");
+    Ok(vec![
+        ("jdk-release".to_owned(), release),
+        ("jdk-lib".to_owned(), lib),
+    ])
 }
 
 /// The `java.home` of the `java` a JVM column runs.

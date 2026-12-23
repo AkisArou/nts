@@ -46,6 +46,14 @@ test('a changed engine, source, argument, column or count driver is another iden
   assert.notEqual(tree(t,'driver').identity(Buffer.concat([protocol,Buffer.from('\n')])).identity,base.identity);
 });
 
+test('a dynamic program\'s identity holds the libraries it links, outside its declared files',t=>{
+  const cell=tree(t,'libraries');
+  const linked=settleIdentity(cell.spec,process.execPath,cell.args,cell.workspace,{PATH:'/usr/bin'},protocol);
+  assert.ok(Object.keys(linked.parts.libraries).some(library=>/\/libc\.so\.6$/.test(library)),JSON.stringify(linked.parts.libraries));
+  assert.ok(Object.values(linked.parts.libraries).every(digest=>/^[a-f0-9]{64}$/.test(digest)));
+  assert.deepEqual(cell.identity().parts.libraries,{},'a script links nothing');
+});
+
 test('a JIT cell reads its own store first, then the committed table, and a count writes only its store',t=>{
   const cell=tree(t,'lookup'),{identity}=cell.identity(),table=join(cell.root,'table.json');
   assert.equal(recordedSettle(cell.spec,identity,table),undefined,'a miss');

@@ -5,10 +5,11 @@
 // runs the full confirmation and writes its point to the count's own store.
 // The committed table is written only by this module's --record, from a
 // store; a count never rewrites or deletes it.
+import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync,lstatSync,readdirSync,readFileSync,readlinkSync,realpathSync,statSync} from 'node:fs';
 import {cpus,hostname} from 'node:os';
-import {delimiter,isAbsolute,join,relative} from 'node:path';
+import {delimiter,isAbsolute,join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {durableRecord} from '../gate/durable-record.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
@@ -38,7 +39,8 @@ export type SettleSpec={store:string;row:string;column:string;files:Record<strin
 /** A JIT cell's settle point: the warmup and repetitions its confirmed count took, and that count's operation. */
 export type Settled={warmup:number;reps:number;per_operation_instructions:number};
 /** The identity's parts, each a digest or an abstracted text: what changed when a point goes stale. */
-export type IdentityParts={protocol:string;row:string;column:string;cpu:string;program:string;argv:string[];cwd:string;files:Record<string,string>};
+export type IdentityParts={protocol:string;row:string;column:string;cpu:string;program:string;argv:string[];cwd:string;files:Record<string,string>;
+  libraries:Record<string,string>};
 export type SettleIdentity={identity:string;parts:IdentityParts};
 /** One store file: a settle point and the identity it was confirmed for. */
 export type StoredSettle=Settled&{version:1;identity:string;parts:IdentityParts;row:string;column:string;measured_at:string};
@@ -116,21 +118,56 @@ function resolveProgram(program:string,cwd:string,environment:NodeJS.ProcessEnv)
   }
   return fail(`program ${program} is not on PATH`);
 }
+/**
+ * The shared libraries the dynamic loader maps for an ELF file, from ldd: the
+ * paths each needed library resolves to, and the loader itself. A file that
+ * is not dynamic needs none. A library ldd cannot find alone is one the
+ * process has already mapped when it loads the file (the JDK's own libraries
+ * name libjvm.so, which the launcher loads first from the hashed JDK).
+ */
+function linkedLibraries(file:string,environment:NodeJS.ProcessEnv):string[]{
+  const listed=spawnSync('ldd',[file],{encoding:'utf8',env:{PATH:environment.PATH??'/usr/bin',LC_ALL:'C'},timeout:60_000});
+  if(listed.status!==0){
+    if(/not a dynamic executable/.test(listed.stdout+listed.stderr))return [];
+    return fail(`ldd ${file} failed: ${listed.error?.message??listed.stderr}`);
+  }
+  return listed.stdout.split('\n').flatMap(line=>{
+    const target=/=>\s+(\/\S+)/.exec(line)?.[1]??/^\s*(\/\S+)\s+\(/.exec(line)?.[1];
+    return target?[realpathSync(target)]:[];
+  });
+}
+/** Every shared object file under a path, a file or a directory tree. */
+function sharedObjects(path:string):string[]{
+  const stat=lstatSync(path);
+  if(stat.isFile())return /\.so(\.\d+)*$/.test(path)?[path]:[];
+  if(!stat.isDirectory())return [];
+  return readdirSync(path).sort().flatMap(entry=>sharedObjects(join(path,entry)));
+}
 /** The CPU's model, which decides the code a JIT generates and so how its work counts. */
 export const cpuModel=()=>cpus()[0]?.model.trim()||fail('the host names no CPU model');
 
 /**
  * A JIT count cell's identity: one SHA-256 over the count instrument's bytes,
  * the row and column, the host CPU's model, the counted program's bytes, its
- * abstracted arguments and directory, and each declared file's content.
+ * abstracted arguments and directory, each declared file's content, and the
+ * shared libraries (the C library, the C++ runtime, the loader) that the
+ * program and every declared shared object link.
  */
 export function settleIdentity(spec:SettleSpec,program:string,args:readonly string[],cwd:string,environment:NodeJS.ProcessEnv,
   protocol:Buffer=readFileSync(SETTLE_PROTOCOL)):SettleIdentity{
-  const named=abstractions(spec,cwd);
+  const named=abstractions(spec,cwd),resolved=resolveProgram(program,cwd,environment);
+  // The libraries the program and every declared shared object link, outside
+  // the declared files, which hash their own.
+  const declared=Object.values(spec.files).map(path=>realpathSync(path));
+  const inside=(file:string)=>declared.some(root=>file===root||file.startsWith(root+sep));
+  const libraries=new Set<string>();
+  for(const file of [resolved,...declared.flatMap(sharedObjects)])
+    for(const library of linkedLibraries(file,environment))if(!inside(library))libraries.add(library);
   const parts:IdentityParts={protocol:sha256(protocol),row:spec.row,column:spec.column,cpu:cpuModel(),
-    program:contentDigest(resolveProgram(program,cwd,environment),named),argv:args.map(arg=>abstractText(arg,named)),
+    program:contentDigest(resolved,named),argv:args.map(arg=>abstractText(arg,named)),
     cwd:abstractText(cwd,named),
-    files:Object.fromEntries(Object.entries(spec.files).sort(([a],[b])=>a<b?-1:1).map(([key,path])=>[key,contentDigest(path,named)]))};
+    files:Object.fromEntries(Object.entries(spec.files).sort(([a],[b])=>a<b?-1:1).map(([key,path])=>[key,contentDigest(path,named)])),
+    libraries:Object.fromEntries([...libraries].sort().map(library=>[library,sha256(readFileSync(library))]))};
   return {identity:sha256(JSON.stringify(parts)),parts};
 }
 
