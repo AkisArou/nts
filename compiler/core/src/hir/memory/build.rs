@@ -3416,8 +3416,9 @@ impl Builder<'_> {
                 self.contexts[store.origin.context].function,
                 store.origin.value,
             );
-            let fact = self.graph.values[store.version]
-                .payload
+            let fact = self
+                .graph
+                .payload_fact(store.version)
                 .unwrap_or(ValueFact::Unknown(Unknown::RecursiveValue));
             let mut targets = CollectionAliases::default();
             self.collection_aliases(store.base, members, &mut targets)?;
@@ -3485,7 +3486,7 @@ impl Builder<'_> {
                     .graph
                     .slots
                     .get(&(representative, collection_slot(slot)))
-                    .and_then(|&node| self.graph.values[node].payload)
+                    .and_then(|&node| self.graph.payload_fact(node))
                     .unwrap_or_else(ValueFact::empty);
                 slots
                     .entry((site, slot))
@@ -4057,7 +4058,8 @@ fn array_fields(
                 receivers.extend(
                     build.graph.values[node]
                         .objects
-                        .intersection(&outside_receivers)
+                        .iter()
+                        .filter(|object| outside_receivers.contains(object))
                         .map(|&object| (layout, object)),
                 );
             }
@@ -9090,7 +9092,7 @@ impl<'p> Builder<'p> {
                     },
                 )
             } else {
-                self.graph.values[node].payload.unwrap_or(unknown)
+                self.graph.payload_fact(node).unwrap_or(unknown)
             }
         };
         let aliases = |node: Node| {

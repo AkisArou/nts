@@ -3,9 +3,11 @@
 //! closure and no iteration over hash tables determines a published answer.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::NonZeroUsize;
 
 use super::super::contents::{Tags, Unknown, ValueFact};
 use super::Reason;
+use super::id_set::IdSet;
 
 pub(super) type Node = usize;
 pub(super) type Object = usize;
@@ -60,9 +62,9 @@ mod tests {
         graph.copy(left, join);
         graph.copy(right, join);
         graph.solve();
-        assert_eq!(graph.values[left].objects, BTreeSet::from([a]));
-        assert_eq!(graph.values[right].objects, BTreeSet::from([b]));
-        assert_eq!(graph.values[join].objects, BTreeSet::from([a, b]));
+        assert_eq!(graph.values[left].objects, IdSet::from([a]));
+        assert_eq!(graph.values[right].objects, IdSet::from([b]));
+        assert_eq!(graph.values[join].objects, IdSet::from([a, b]));
     }
 
     /// Two sets that overflow separately but both may hold the universal
@@ -100,14 +102,14 @@ mod tests {
         graph.store(owner, Slot::Values, scalar);
         graph.solve();
         assert!(
-            graph.values[read]
-                .payload
+            graph
+                .payload_fact(read)
                 .is_some_and(|fact| fact.has_only(Tags::NUMBER))
         );
         graph.open(owner);
         graph.solve();
         assert_eq!(
-            graph.values[read].payload,
+            graph.payload_fact(read),
             Some(ValueFact::Unknown(Unknown::OpenWriterSet))
         );
     }
@@ -127,7 +129,7 @@ mod tests {
         graph.solve();
         assert_eq!(
             graph.values[read].objects,
-            BTreeSet::from([old_object, new_object])
+            IdSet::from([old_object, new_object])
         );
     }
 
@@ -158,12 +160,12 @@ mod tests {
                 .iter()
                 .all(|(_, object)| graph.representative(*object) == class)
         );
-        assert_eq!(graph.values[read].objects, BTreeSet::from([a, b]));
+        assert_eq!(graph.values[read].objects, IdSet::from([a, b]));
         assert_eq!(graph.members[class].len(), 3);
         graph.open(owners[1].0);
         graph.solve();
         assert_eq!(
-            graph.values[read].payload,
+            graph.payload_fact(read),
             Some(ValueFact::Unknown(Unknown::OpenWriterSet))
         );
     }
@@ -393,7 +395,7 @@ mod tests {
             if stored {
                 assert_eq!(
                     graph.values[loaded].objects,
-                    BTreeSet::from([graph.representative(child.1)]),
+                    IdSet::from([graph.representative(child.1)]),
                     "{case}"
                 );
             }
@@ -416,16 +418,16 @@ mod tests {
             }
             graph.solve();
             assert!(graph.failure.is_none());
-            assert!(graph.values.iter().all(|value| {
-                value
-                    .payload
+            assert!(nodes.iter().all(|&node| {
+                graph
+                    .payload_fact(node)
                     .is_some_and(|fact| fact.has_only(Tags::NUMBER))
             }));
             assert!(
                 graph
-                    .values
+                    .payloads
                     .iter()
-                    .all(|value| value.payload_changes <= graph.alias_limit + 4)
+                    .all(|payload| payload.changes <= graph.alias_limit + 4)
             );
             assert!(
                 graph.work <= 100 * nodes.len(),
@@ -500,11 +502,22 @@ impl Weak {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Value {
-    pub objects: BTreeSet<Object>,
-    pub payload: Option<ValueFact>,
+    pub objects: IdSet,
     pub changes: usize,
-    weak: Option<Weak>,
-    payload_changes: usize,
+    /// Out of line: few nodes ever widen.
+    weak: Option<Box<Weak>>,
+    copies: IdSet,
+    seen: IdSet,
+    watches: Option<NonZeroUsize>,
+    payload: Option<NonZeroUsize>,
+    opened: bool,
+}
+
+#[derive(Debug)]
+struct Payload {
+    fact: ValueFact,
+    changes: usize,
+    queued: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -529,6 +542,9 @@ pub(super) struct Graph {
     pub stores: Vec<super::events::Store>,
     pub unknown_events: BTreeMap<super::events::Origin, Reason>,
     pub values: Vec<Value>,
+    /// Only nodes with a slot watch or payload have a row in these arenas.
+    watches: Vec<Vec<Watch>>,
+    payloads: Vec<Payload>,
     pub objects: Vec<ObjectInfo>,
     twins: Vec<Option<Object>>,
     /// Summary objects that stand for unbounded storage (`outside:any-reference`
@@ -538,8 +554,7 @@ pub(super) struct Graph {
     sentinels: Vec<bool>,
     parents: Vec<Object>,
     members: Vec<Vec<Object>>,
-    users: Vec<BTreeSet<Node>>,
-    seen: Vec<BTreeSet<Object>>,
+    users: Vec<IdSet>,
     merging: bool,
     unions: Vec<(Object, Object)>,
     pub slots: BTreeMap<(Object, Slot), Node>,
@@ -547,14 +562,10 @@ pub(super) struct Graph {
     /// each is an outside root of the lifetime analysis.
     pub escapes: Vec<Node>,
     escaped: BTreeSet<Node>,
-    copies: Vec<BTreeSet<Node>>,
     /// Payload-only edges that keep the number a value can be: an unerasure
     /// to a double reads its source's numeric facts, whatever else the
     /// source could hold.
     number_views: BTreeMap<Node, BTreeSet<Node>>,
-    watches: Vec<Vec<Watch>>,
-    opened: Vec<bool>,
-    payload_queued: Vec<bool>,
     pending: VecDeque<Event>,
     pub work: usize,
     pub work_limit: usize,
@@ -569,8 +580,18 @@ pub(super) struct Graph {
 impl Graph {
     /// The solved constraints, also used to replay aliases arriving from a
     /// publication boundary. This reader cannot add edges or merge classes.
-    pub(super) fn flow_from(&self, node: Node) -> (&BTreeSet<Node>, &[Watch]) {
-        (&self.copies[node], &self.watches[node])
+    pub(super) fn flow_from(&self, node: Node) -> (&IdSet, &[Watch]) {
+        let value = &self.values[node];
+        let watches = value
+            .watches
+            .map_or(&[][..], |index| self.watches[index.get() - 1].as_slice());
+        (&value.copies, watches)
+    }
+
+    pub(super) fn payload_fact(&self, node: Node) -> Option<ValueFact> {
+        self.values[node]
+            .payload
+            .map(|index| self.payloads[index.get() - 1].fact)
     }
 
     pub(super) fn new(work_limit: usize, edge_limit: usize) -> Self {
@@ -579,6 +600,8 @@ impl Graph {
             stores: Vec::new(),
             unknown_events: BTreeMap::new(),
             values: Vec::new(),
+            watches: Vec::new(),
+            payloads: Vec::new(),
             objects: vec![ObjectInfo {
                 label: "outside:any-reference".to_owned(),
                 site: None,
@@ -590,18 +613,13 @@ impl Graph {
             sentinels: vec![true],
             parents: vec![0],
             members: vec![vec![0]],
-            users: vec![BTreeSet::new()],
-            seen: Vec::new(),
+            users: vec![IdSet::new()],
             merging: false,
             unions: Vec::new(),
             slots: BTreeMap::new(),
             escapes: Vec::new(),
             escaped: BTreeSet::new(),
-            copies: Vec::new(),
             number_views: BTreeMap::new(),
-            watches: Vec::new(),
-            opened: Vec::new(),
-            payload_queued: Vec::new(),
             pending: VecDeque::new(),
             work: 0,
             work_limit,
@@ -636,7 +654,7 @@ impl Graph {
         let partitions = self
             .values
             .iter()
-            .filter_map(|value| value.weak.as_ref().map(Weak::len))
+            .filter_map(|value| value.weak.as_deref().map(Weak::len))
             .max()
             .unwrap_or(1);
         self.alias_limit
@@ -683,11 +701,6 @@ impl Graph {
     pub(super) fn node(&mut self) -> Node {
         let id = self.values.len();
         self.values.push(Value::default());
-        self.copies.push(BTreeSet::new());
-        self.watches.push(Vec::new());
-        self.opened.push(false);
-        self.payload_queued.push(false);
-        self.seen.push(BTreeSet::new());
         id
     }
 
@@ -698,7 +711,7 @@ impl Graph {
         self.sentinels.push(false);
         self.parents.push(id);
         self.members.push(vec![id]);
-        self.users.push(BTreeSet::new());
+        self.users.push(IdSet::new());
         self.insert(value, id);
         id
     }
@@ -738,7 +751,7 @@ impl Graph {
                     .count()
                     >= self.alias_limit.max(1));
         self.values[value].objects.insert(object);
-        if self.opened[value] {
+        if self.values[value].opened {
             self.pending.push_back(Event::Open(object));
         }
         if weak {
@@ -756,7 +769,7 @@ impl Graph {
     fn changed(&mut self, value: Node, count: usize) {
         let state = &mut self.values[value];
         state.changes += count;
-        let partitions = state.weak.as_ref().map_or(1, Weak::len);
+        let partitions = state.weak.as_deref().map_or(1, Weak::len);
         debug_assert!(
             state.changes
                 <= self
@@ -795,7 +808,7 @@ impl Graph {
             }
         }
         let partitions = weak.len();
-        self.values[value].weak = Some(weak);
+        self.values[value].weak = Some(Box::new(weak));
         self.changed(value, partitions);
     }
 
@@ -807,10 +820,10 @@ impl Graph {
             self.values[value].objects.remove(&from);
             self.values[value].objects.insert(into);
             self.users[into].insert(value);
-            if self.seen[value].remove(&from) {
-                self.seen[value].insert(into);
+            if self.values[value].seen.remove(&from) {
+                self.values[value].seen.insert(into);
             }
-            if self.opened[value] {
+            if self.values[value].opened {
                 self.objects[into].open = true;
             }
             self.make_weak(value, into);
@@ -954,10 +967,10 @@ impl Graph {
     }
 
     pub(super) fn open(&mut self, value: Node) {
-        if !self.charge() || self.opened[value] {
+        if !self.charge() || self.values[value].opened {
             return;
         }
-        self.opened[value] = true;
+        self.values[value].opened = true;
         for &object in &self.values[value].objects {
             self.pending.push_back(Event::Open(object));
         }
@@ -975,21 +988,31 @@ impl Graph {
         if !self.charge() {
             return;
         }
-        let old = self.values[value].payload;
-        let mut joined = old.map_or(payload, |old| old.join(payload));
+        let Some(index) = self.values[value].payload else {
+            self.payloads.push(Payload {
+                fact: payload,
+                changes: 1,
+                queued: true,
+            });
+            self.values[value].payload = NonZeroUsize::new(self.payloads.len());
+            self.pending.push_back(Event::Payload(value));
+            return;
+        };
+        let state = &mut self.payloads[index.get() - 1];
+        let mut joined = state.fact.join(payload);
         // Numeric hulls otherwise have input-sized height on a scalar cycle.
         // Widen numbers independently; retain tags and their presence facts.
-        if self.values[value].payload_changes >= self.alias_limit.max(1)
+        if state.changes >= self.alias_limit.max(1)
             && let ValueFact::Known { tags, numbers } = &mut joined
             && tags.intersects(Tags::NUMBER)
         {
             *numbers = super::super::facts::Facts::TOP;
         }
-        if old != Some(joined) {
-            self.values[value].payload = Some(joined);
-            self.values[value].payload_changes += 1;
-            if !self.payload_queued[value] {
-                self.payload_queued[value] = true;
+        if state.fact != joined {
+            state.fact = joined;
+            state.changes += 1;
+            if !state.queued {
+                state.queued = true;
                 self.pending.push_back(Event::Payload(value));
             }
         }
@@ -1008,15 +1031,15 @@ impl Graph {
     }
 
     pub(super) fn copy(&mut self, from: Node, into: Node) {
-        if from == into || self.copies[from].contains(&into) || !self.edge() {
+        if from == into || self.values[from].copies.contains(&into) || !self.edge() {
             return;
         }
-        self.copies[from].insert(into);
-        let objects: Vec<_> = self.values[from].objects.iter().copied().collect();
+        self.values[from].copies.insert(into);
+        let objects = self.values[from].objects.clone();
         for object in objects {
             self.insert(into, object);
         }
-        if let Some(payload) = self.values[from].payload {
+        if let Some(payload) = self.payload_fact(from) {
             self.payload(into, payload);
         }
     }
@@ -1032,7 +1055,7 @@ impl Graph {
             return;
         }
         self.number_views.entry(from).or_default().insert(into);
-        if let Some(payload) = self.values[from].payload {
+        if let Some(payload) = self.payload_fact(from) {
             self.payload(into, payload.as_number());
         }
     }
@@ -1062,8 +1085,13 @@ impl Graph {
         if !self.edge() {
             return;
         }
-        self.watches[base].push(watch.clone());
-        let objects: Vec<_> = self.values[base].objects.iter().copied().collect();
+        if let Some(index) = self.values[base].watches {
+            self.watches[index.get() - 1].push(watch.clone());
+        } else {
+            self.watches.push(vec![watch.clone()]);
+            self.values[base].watches = NonZeroUsize::new(self.watches.len());
+        }
+        let objects = self.values[base].objects.clone();
         for object in objects {
             self.apply(object, watch);
         }
@@ -1144,6 +1172,9 @@ impl Graph {
             self.seal_collection_stores();
             self.propagate();
         }
+        // The worklist peaks while constraints are built; once drained, its
+        // capacity is only held memory for the readers that follow.
+        self.pending.shrink_to_fit();
     }
 
     pub(super) fn require_collection_payloads(&mut self) {
@@ -1176,34 +1207,35 @@ impl Graph {
             match event {
                 Event::Object(value, object) => {
                     let object = self.representative(object);
-                    if !self.seen[value].insert(object) {
+                    if !self.values[value].seen.insert(object) {
                         continue;
                     }
-                    let copies: Vec<_> = self.copies[value].iter().copied().collect();
+                    let copies = self.values[value].copies.clone();
                     for into in copies {
                         self.insert(into, object);
                     }
-                    for watch in self.watches[value].clone() {
+                    for watch in self.flow_from(value).1.to_vec() {
                         self.apply(object, &watch);
                     }
                 }
                 Event::Payload(value) => {
-                    self.payload_queued[value] = false;
-                    if let Some(payload) = self.values[value].payload {
-                        let copies: Vec<_> = self.copies[value].iter().copied().collect();
-                        for into in copies {
-                            self.payload(into, payload);
-                        }
-                        let views: Vec<_> = self
-                            .number_views
-                            .get(&value)
-                            .into_iter()
-                            .flatten()
-                            .copied()
-                            .collect();
-                        for into in views {
-                            self.payload(into, payload.as_number());
-                        }
+                    let index = self.values[value].payload.expect("queued payload");
+                    let state = &mut self.payloads[index.get() - 1];
+                    state.queued = false;
+                    let payload = state.fact;
+                    let copies = self.values[value].copies.clone();
+                    for into in copies {
+                        self.payload(into, payload);
+                    }
+                    let views: Vec<_> = self
+                        .number_views
+                        .get(&value)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    for into in views {
+                        self.payload(into, payload.as_number());
                     }
                 }
                 Event::Open(object) => {

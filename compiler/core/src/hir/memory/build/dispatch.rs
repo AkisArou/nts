@@ -505,7 +505,7 @@ mod tests {
     }
 
     fn objects(build: &Builder<'_>, node: usize) -> BTreeSet<usize> {
-        build.graph.values[node].objects.clone()
+        build.graph.values[node].objects.iter().copied().collect()
     }
 
     fn allocation(call: usize) -> ValueId {

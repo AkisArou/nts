@@ -38,6 +38,7 @@ mod census;
 mod comparison;
 mod events;
 mod graph;
+mod id_set;
 mod lifetime;
 pub(super) mod outcomes;
 mod placement;

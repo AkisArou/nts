@@ -264,11 +264,11 @@ mod tests {
         graph.solve();
         assert_eq!(
             graph.values[first].objects,
-            std::collections::BTreeSet::from([values[1].1])
+            crate::hir::memory::id_set::IdSet::from([values[1].1])
         );
         assert_eq!(
             graph.values[second].objects,
-            std::collections::BTreeSet::from([values[3].1])
+            crate::hir::memory::id_set::IdSet::from([values[3].1])
         );
     }
 }
