@@ -84,7 +84,7 @@ mod tests {
             graph.copy(second, join);
             graph.solve();
             assert!(graph.is_widened(a) && graph.is_widened(b));
-            assert!(graph.values[join].objects.contains(&0));
+            assert!(graph.values[join].objects.contains(0));
             classes.push(graph.representative(a));
         }
         assert!(!graph.is_widened(0));
@@ -245,7 +245,7 @@ mod tests {
                     .objects
                     .iter()
                     .all(|object| graph.representative(*object) == *object
-                        && graph.users[*object].contains(&node))
+                        && graph.users[*object].contains(node))
             );
         }
     }
@@ -777,7 +777,7 @@ impl Graph {
             self.unify(class, object);
             return;
         }
-        if self.values[value].objects.contains(&object) {
+        if self.values[value].objects.contains(object) {
             return;
         }
         let weak = !sentinel
@@ -856,10 +856,10 @@ impl Graph {
             if !self.charge() {
                 return false;
             }
-            self.values[value].objects.remove(&from);
+            self.values[value].objects.remove(from);
             self.values[value].objects.insert(into);
             self.users[into].insert(value);
-            if self.values[value].seen.remove(&from) {
+            if self.values[value].seen.remove(from) {
                 self.values[value].seen.insert(into);
             }
             if self.values[value].opened {
@@ -1073,7 +1073,7 @@ impl Graph {
         if from == into
             || self.is_inert(from)
             || self.is_inert(into)
-            || self.values[from].copies.contains(&into)
+            || self.values[from].copies.contains(into)
             || !self.edge()
         {
             return;

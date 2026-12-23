@@ -4461,7 +4461,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             }
         }
         for (index, &node) in build.globals.iter().enumerate() {
-            if walk.demanded.contains(&node) && graph.values[node].objects.contains(&OUTSIDE) {
+            if walk.demanded.contains(&node) && graph.values[node].objects.contains(OUTSIDE) {
                 let global = &build.program.globals[index];
                 walk.seed(node, global.exported.then_some(&global.ty))?;
             }
@@ -4539,7 +4539,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     }
                     Watch::Store { slot, from } => {
                         stores.entry(slot).or_default().push((node, *from));
-                        if escaping.contains(from) && graph.values[*from].objects.contains(&OUTSIDE)
+                        if escaping.contains(from) && graph.values[*from].objects.contains(OUTSIDE)
                         {
                             pending.extend([node, *from]);
                         }
@@ -4561,12 +4561,12 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         }
         pending.extend(self.build.outside_results.iter().filter_map(|(&node, ty)| {
             (matches!(Self::payload_type(ty), HirType::Erased)
-                || graph.values[node].objects.contains(&OUTSIDE))
+                || graph.values[node].objects.contains(OUTSIDE))
             .then_some(node)
         }));
         pending.extend(graph.slots.iter().filter_map(|((object, slot), &node)| {
             ((matches!(slot, Slot::Field(_)) || self.publications.contains(object))
-                && graph.values[node].objects.contains(&OUTSIDE))
+                && graph.values[node].objects.contains(OUTSIDE))
             .then_some(node)
         }));
         while let Some(node) = pending.pop() {
@@ -5024,7 +5024,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             for watch in watches {
                 if let Watch::Load { slot, into } = watch
                     && self.demanded.contains(into)
-                    && graph.values[*into].objects.contains(&OUTSIDE)
+                    && graph.values[*into].objects.contains(OUTSIDE)
                 {
                     self.seed_load(slot, *into)?;
                 }

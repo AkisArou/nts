@@ -209,9 +209,9 @@ mod tests {
         assert_eq!(erased.len(), 1);
         let copied = erased.pop_first().expect("the erased result is seeded");
         assert_ne!(copied, actual);
-        assert!(graph.flow_from(actual).0.contains(&copied));
-        assert!(graph.flow_from(copied).0.contains(&answer));
-        assert!(!graph.flow_from(copied).0.contains(&actual));
+        assert!(graph.flow_from(actual).0.contains(copied));
+        assert!(graph.flow_from(copied).0.contains(answer));
+        assert!(!graph.flow_from(copied).0.contains(actual));
     }
 
     #[test]

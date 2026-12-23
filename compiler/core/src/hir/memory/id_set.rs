@@ -72,39 +72,38 @@ impl IdSet {
     }
 
     /// Remove `member`; whether it was present.
-    pub(super) fn remove(&mut self, member: &usize) -> bool {
+    pub(super) fn remove(&mut self, member: usize) -> bool {
         match self {
-            Self::Empty => false,
-            Self::One(only) if only == member => {
+            Self::One(only) if *only == member => {
                 *self = Self::Empty;
                 true
             }
-            Self::One(_) => false,
+            Self::Empty | Self::One(_) => false,
             Self::Two(members) => {
-                let Ok(at) = members.binary_search(member) else {
+                let Ok(at) = members.binary_search(&member) else {
                     return false;
                 };
                 *self = Self::One(members[1 - at]);
                 true
             }
-            Self::Small(members) => match members.binary_search(member) {
+            Self::Small(members) => match members.binary_search(&member) {
                 Ok(at) => {
                     members.remove(at);
                     true
                 }
                 Err(_) => false,
             },
-            Self::Large(members) => members.remove(member),
+            Self::Large(members) => members.remove(&member),
         }
     }
 
-    pub(super) fn contains(&self, member: &usize) -> bool {
+    pub(super) fn contains(&self, member: usize) -> bool {
         match self {
             Self::Empty => false,
-            Self::One(only) => only == member,
-            Self::Two(members) => members.contains(member),
-            Self::Small(members) => members.binary_search(member).is_ok(),
-            Self::Large(members) => members.contains(member),
+            Self::One(only) => *only == member,
+            Self::Two(members) => members.contains(&member),
+            Self::Small(members) => members.binary_search(&member).is_ok(),
+            Self::Large(members) => members.contains(&member),
         }
     }
 
@@ -266,12 +265,12 @@ mod tests {
             if add {
                 assert_eq!(set.insert(member), model.insert(member));
             } else {
-                assert_eq!(set.remove(&member), model.remove(&member));
+                assert_eq!(set.remove(member), model.remove(&member));
             }
             assert_eq!(set.len(), model.len());
             assert!(set.iter().eq(model.iter()));
             assert!(set.iter().rev().eq(model.iter().rev()));
-            assert_eq!(set.contains(&member), model.contains(&member));
+            assert_eq!(set.contains(member), model.contains(&member));
         }
         assert!(matches!(set, IdSet::Large(_)));
         assert_eq!(format!("{set:?}"), format!("{model:?}"));
