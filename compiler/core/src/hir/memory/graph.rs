@@ -1069,6 +1069,18 @@ impl Graph {
         true
     }
 
+    /// A queued object event visits every edge present when it runs. The
+    /// placement solve can wait for that event. A new edge only has to
+    /// catch up with objects whose events already ran.
+    fn objects_for_new_edge(&self, node: Node) -> &IdSet {
+        let value = &self.values[node];
+        if self.inert.is_some() {
+            &value.seen
+        } else {
+            &value.objects
+        }
+    }
+
     pub(super) fn copy(&mut self, from: Node, into: Node) {
         if from == into
             || self.is_inert(from)
@@ -1079,7 +1091,7 @@ impl Graph {
             return;
         }
         self.values[from].copies.insert(into);
-        let objects = self.values[from].objects.clone();
+        let objects = self.objects_for_new_edge(from).clone();
         for object in objects {
             self.insert(into, object);
         }
@@ -1148,7 +1160,7 @@ impl Graph {
             self.watches.push(vec![watch.clone()]);
             self.values[base].watches = NonZeroUsize::new(self.watches.len());
         }
-        let objects = self.values[base].objects.clone();
+        let objects = self.objects_for_new_edge(base).clone();
         for object in objects {
             self.apply(object, watch);
         }
