@@ -1,0 +1,2656 @@
+{
+  "version": 1,
+  "protocol": "b9d4925d23260ba5231131b571ba4f99856d7ba5f2f973380317a26b2eee3044",
+  "provenance": {
+    "tool": "tooling/bench/count-settle.ts --record",
+    "recorded_at": "2026-12-23T19:12:37.364Z",
+    "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+    "store": "/home/akisarou/.cache/nts-scratch/1740/run1/out/count-settle",
+    "points": 264,
+    "promoted": 264,
+    "host": "arch-desktop",
+    "cpu_model": "Intel(R) Core(TM) i9-14900K"
+  },
+  "rows": [
+    {
+      "row": "absences",
+      "column": "Bun AOT",
+      "identity": "5e1ba53c7a8a8d844415b3a6040710a63b27dd61c4c2c02deba9d7d48890daf4",
+      "warmup": 57439,
+      "reps": 5222,
+      "per_operation_instructions": 19812.097663730372,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:22.843Z"
+    },
+    {
+      "row": "absences",
+      "column": "Bun JIT",
+      "identity": "e8d16e3ac5c211a28a8c832acc859e3f2d9931f636915df2dc86e0e05a139ff6",
+      "warmup": 49489,
+      "reps": 4949,
+      "per_operation_instructions": 22213.200848656295,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:22.051Z"
+    },
+    {
+      "row": "absences",
+      "column": "Java",
+      "identity": "cdd59145a898cb4c1a71b9e58e4fec8d956b24eda699705bae6cd50f6b99d36c",
+      "warmup": 75169,
+      "reps": 7517,
+      "per_operation_instructions": 14540.16801915658,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:19.416Z"
+    },
+    {
+      "row": "absences",
+      "column": "node",
+      "identity": "c17e5544ee583581432a5ddb04ddd8eeb3f05cedac63108490f80e064c868200",
+      "warmup": 46920,
+      "reps": 4692,
+      "per_operation_instructions": 23334.07693947144,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:21.410Z"
+    },
+    {
+      "row": "absences",
+      "column": "nts JVM",
+      "identity": "0f8f6afed17b3f436d3cc0669d01dbce53063ccbae5a92b6b5b7b1827cc756c6",
+      "warmup": 47763,
+      "reps": 4777,
+      "per_operation_instructions": 21805.28260414486,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:15.649Z"
+    },
+    {
+      "row": "accumulate",
+      "column": "Bun AOT",
+      "identity": "3243c927654f6aa95a6babc93e2c4b0e1193562761c36fbf312d83d75339dccb",
+      "warmup": 51588,
+      "reps": 4690,
+      "per_operation_instructions": 22121.59722814499,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:11:00.671Z"
+    },
+    {
+      "row": "accumulate",
+      "column": "Bun JIT",
+      "identity": "1c732d0ef59a0e4f4e7cbeb0bf0412c09f7c81c989f0b55ce3b5c0480b690ef6",
+      "warmup": 17900,
+      "reps": 1790,
+      "per_operation_instructions": 61453.482681564245,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:59.452Z"
+    },
+    {
+      "row": "accumulate",
+      "column": "Java",
+      "identity": "288c17b51739d7ccc63b5a60f08f84a49e36f881e26d48d5519247b0f26c671d",
+      "warmup": 36471,
+      "reps": 3648,
+      "per_operation_instructions": 30611.827850877195,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:55.889Z"
+    },
+    {
+      "row": "accumulate",
+      "column": "node",
+      "identity": "d0fa01a9b2a09e8bd1b64894b7853f2727dfe928d7be5d880ef650fdfc7a1bb9",
+      "warmup": 31151,
+      "reps": 3116,
+      "per_operation_instructions": 35144.981386392814,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:58.046Z"
+    },
+    {
+      "row": "accumulate",
+      "column": "nts JVM",
+      "identity": "eae9fda7bfa592e7029a568acc5e47e3401de04c8d16d7d0f5f235af97bd006a",
+      "warmup": 36431,
+      "reps": 3644,
+      "per_operation_instructions": 30203.00054884742,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:10:53.085Z"
+    },
+    {
+      "row": "array-copying-methods",
+      "column": "Bun AOT",
+      "identity": "a320761d68249c92e1e5e6a96eff7880aaf2354725832b5bf1a0bd493c6d6d86",
+      "warmup": 781,
+      "reps": 71,
+      "per_operation_instructions": 1418311.5633802817,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:11:52.152Z"
+    },
+    {
+      "row": "array-copying-methods",
+      "column": "Bun JIT",
+      "identity": "97f796da8b955536cf5f665b18fea38dbe62918210d4c5499d3cafc4c7df4eb2",
+      "warmup": 20000,
+      "reps": 1120,
+      "per_operation_instructions": 1360577.7598214287,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:11:49.482Z"
+    },
+    {
+      "row": "array-copying-methods",
+      "column": "Java",
+      "identity": "a4458ed1225dc2f7644f13761b34b9886e55bfa605761962faef274f1a0f9ee6",
+      "warmup": 4120,
+      "reps": 412,
+      "per_operation_instructions": 267119.77669902914,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:11:41.378Z"
+    },
+    {
+      "row": "array-copying-methods",
+      "column": "node",
+      "identity": "47ff36d4f3cea2ea8191fdbb2dbf2edb06b72b70d626ef8b327902ba9fecb6b1",
+      "warmup": 590,
+      "reps": 59,
+      "per_operation_instructions": 1857511.9830508474,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:11:45.239Z"
+    },
+    {
+      "row": "array-copying-methods",
+      "column": "nts JVM",
+      "identity": "d6c12365bbbc292d9bcdb9e61f931af2a4ecb6c270eda4c7a3ae93609d978f97",
+      "warmup": 20000,
+      "reps": 2048,
+      "per_operation_instructions": 690155.26171875,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:11:35.797Z"
+    },
+    {
+      "row": "array-methods",
+      "column": "Bun AOT",
+      "identity": "1f14040708a150693240de2dab5211acc6d9a4908708f107442be9a80ea29ada",
+      "warmup": 5909,
+      "reps": 538,
+      "per_operation_instructions": 198043.00557620818,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:12:30.255Z"
+    },
+    {
+      "row": "array-methods",
+      "column": "Bun JIT",
+      "identity": "470e56b9466fd540ebf551669e0d6131e5e639b84936ca46ffaf679383f0ea6f",
+      "warmup": 3929,
+      "reps": 393,
+      "per_operation_instructions": 279499.10178117047,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:12:28.949Z"
+    },
+    {
+      "row": "array-methods",
+      "column": "Java",
+      "identity": "b95fc5280f3a31721972e374ec8574947eda38a5420ae0b821a629733ffedb64",
+      "warmup": 26075,
+      "reps": 2608,
+      "per_operation_instructions": 42190.78374233129,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:12:25.274Z"
+    },
+    {
+      "row": "array-methods",
+      "column": "node",
+      "identity": "47d82c67cce8c5514bc64ac827b70fb25d98aebf4836987fa118f1c0e742441f",
+      "warmup": 5538,
+      "reps": 554,
+      "per_operation_instructions": 197714.4332129964,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:12:27.841Z"
+    },
+    {
+      "row": "array-methods",
+      "column": "nts JVM",
+      "identity": "d370b136ab654acf1ac0a90b48e5058a3aa444a192cb34b7a5bd9007773b94ed",
+      "warmup": 23854,
+      "reps": 14336,
+      "per_operation_instructions": 46114.19810267857,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:12:22.118Z"
+    },
+    {
+      "row": "awfy-cd",
+      "column": "Bun AOT",
+      "identity": "dac33750857d415e0ff919becc8902bb1c55a2a46a04e5b67026605a827456da",
+      "warmup": 1,
+      "reps": 1,
+      "per_operation_instructions": 1347656348,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:19:40.184Z"
+    },
+    {
+      "row": "awfy-cd",
+      "column": "Bun JIT",
+      "identity": "3c3e48bd303e9ab2220666e697d24a1165cfc6a1cd8b3ce78537ac30490d8568",
+      "warmup": 512,
+      "reps": 16,
+      "per_operation_instructions": 780582908.375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:19:33.768Z"
+    },
+    {
+      "row": "awfy-cd",
+      "column": "Java",
+      "identity": "cfc0953bef8d8da463d77e7ab35356df80683bb34890e3599b3c6e4443fe13ae",
+      "warmup": 941,
+      "reps": 16,
+      "per_operation_instructions": 436581908.625,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:14:49.231Z"
+    },
+    {
+      "row": "awfy-cd",
+      "column": "node",
+      "identity": "d06ea6a3264edbc1684d0bd24e140e4f335fd3cd6f3cfa0ac291fe9e9436faaa",
+      "warmup": 2,
+      "reps": 1,
+      "per_operation_instructions": 1008266187,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:15:02.617Z"
+    },
+    {
+      "row": "awfy-deltablue",
+      "column": "Bun AOT",
+      "identity": "8c2c23d432bac19c9977d2e89f3a71192be97d79c8aafc1b3864119da4f14321",
+      "warmup": 27,
+      "reps": 3,
+      "per_operation_instructions": 41698392,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:27:14.329Z"
+    },
+    {
+      "row": "awfy-deltablue",
+      "column": "Bun JIT",
+      "identity": "8912ecc52d4c084ccfe59b946cc7c40f657bb8d1c9f6b9de44a913361f4cf665",
+      "warmup": 10678,
+      "reps": 32,
+      "per_operation_instructions": 37637092.84375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:27:09.752Z"
+    },
+    {
+      "row": "awfy-deltablue",
+      "column": "Java",
+      "identity": "45a1a1e2f425bc88dd260cdc7c916f04be70e7ccf24dc503b9796009a747d8fd",
+      "warmup": 768,
+      "reps": 48,
+      "per_operation_instructions": 13013508.0625,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:21:05.393Z"
+    },
+    {
+      "row": "awfy-deltablue",
+      "column": "node",
+      "identity": "ce49debfd8e1300f020662fba33154404786cf3999b9ce0e3a4b9f953e9e2f6c",
+      "warmup": 14711,
+      "reps": 80,
+      "per_operation_instructions": 17993693.8375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:23:33.357Z"
+    },
+    {
+      "row": "awfy-nbody",
+      "column": "Bun AOT",
+      "identity": "c7527013d2ce36915ba94c1a20d6edf05e9a2d72f10601eea4cedaaa7813e0ff",
+      "warmup": 5,
+      "reps": 1,
+      "per_operation_instructions": 264748260,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:28:53.695Z"
+    },
+    {
+      "row": "awfy-nbody",
+      "column": "Bun JIT",
+      "identity": "f0ac3c6cb0d2fe788dee9e19c08f066fdf8c6fd02b0ec3941db6ac9407676968",
+      "warmup": 3,
+      "reps": 1,
+      "per_operation_instructions": 354183856,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:28:47.983Z"
+    },
+    {
+      "row": "awfy-nbody",
+      "column": "Java",
+      "identity": "05faaac376936bfcf07756b4e20abf33b5b5476d0add495b15553d7d52d60e94",
+      "warmup": 6,
+      "reps": 1,
+      "per_operation_instructions": 193140841,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:28:31.820Z"
+    },
+    {
+      "row": "awfy-nbody",
+      "column": "node",
+      "identity": "584144a24dd6d756c04546fddb0d768c49d169e7ae809d04fdaebf9681280dcf",
+      "warmup": 1,
+      "reps": 1,
+      "per_operation_instructions": 2169648165,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:28:42.964Z"
+    },
+    {
+      "row": "awfy-nbody",
+      "column": "nts JVM",
+      "identity": "e623bcd14e07858b9ab5c932234a791d09ec03141eb7d506562c6cf5a1007e9c",
+      "warmup": 6,
+      "reps": 1,
+      "per_operation_instructions": 192517957,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:28:21.390Z"
+    },
+    {
+      "row": "awfy-towers",
+      "column": "Bun AOT",
+      "identity": "1531fc73b573e2e512b48dbc5ddb77b6655ec491199a8b4198a2193545b48dfe",
+      "warmup": 1159,
+      "reps": 106,
+      "per_operation_instructions": 960866.7264150943,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:30:49.818Z"
+    },
+    {
+      "row": "awfy-towers",
+      "column": "Bun JIT",
+      "identity": "d4a08d124ac80d99ab58e8551a72d89d0ee4915c9d5584833305d9eb4b170e72",
+      "warmup": 1218,
+      "reps": 122,
+      "per_operation_instructions": 953928.8770491803,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:30:45.700Z"
+    },
+    {
+      "row": "awfy-towers",
+      "column": "Java",
+      "identity": "bff0f740d28a06217d2f5909c852001d77826b85de5f6a1835fc71584940f380",
+      "warmup": 1694,
+      "reps": 170,
+      "per_operation_instructions": 654050.4,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:30:36.073Z"
+    },
+    {
+      "row": "awfy-towers",
+      "column": "node",
+      "identity": "1a6343130ea714c1a89b66616bd051555d0e3036b812d9c1053cfa7cb88518e7",
+      "warmup": 963,
+      "reps": 97,
+      "per_operation_instructions": 1144900.4742268042,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:30:42.017Z"
+    },
+    {
+      "row": "awfy-towers",
+      "column": "nts JVM",
+      "identity": "37f05d16016ef41352b3e78909dfa1f3a80d47df7182b100dc517fd36ce7a40b",
+      "warmup": 1248,
+      "reps": 464,
+      "per_operation_instructions": 843941.7112068966,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:30:27.190Z"
+    },
+    {
+      "row": "bigint",
+      "column": "Bun AOT",
+      "identity": "a25f61b8e3a90a3f054a7904a36a28f696f1d64006ff510410e01e86a07a064b",
+      "warmup": 9650,
+      "reps": 878,
+      "per_operation_instructions": 114591.3451025057,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:32:26.018Z"
+    },
+    {
+      "row": "bigint",
+      "column": "Bun JIT",
+      "identity": "4ae8621cbd2710e47b7b70e004e28b1b96233febf0c658c4999176e5b6202618",
+      "warmup": 12145,
+      "reps": 1215,
+      "per_operation_instructions": 90538.02386831275,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:32:23.909Z"
+    },
+    {
+      "row": "bigint",
+      "column": "Java",
+      "identity": "6197803bf5dfb29b8cd93a9c20071f2496f720d36239c4f00c0992c7e2ae0460",
+      "warmup": 10072,
+      "reps": 7168,
+      "per_operation_instructions": 102711.3095703125,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:32:18.489Z"
+    },
+    {
+      "row": "bigint",
+      "column": "node",
+      "identity": "32da4e9b5c4accb67a8a4c5364bab29ab03ae0b2b9e479c74081fcf96d0afba8",
+      "warmup": 11906,
+      "reps": 1191,
+      "per_operation_instructions": 91479.54408060454,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:32:22.311Z"
+    },
+    {
+      "row": "bigint",
+      "column": "nts JVM",
+      "identity": "60c186bbae0e4b0d26598e9c312e5aba1d1f6456352086af7ea9284df3412220",
+      "warmup": 73631,
+      "reps": 10240,
+      "per_operation_instructions": 14800.3220703125,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:32:07.765Z"
+    },
+    {
+      "row": "case-convert-greek",
+      "column": "Bun AOT",
+      "identity": "af196c6b414ab4267128cf3f2f802d0654dcddde28498f6cb4d3180a4416238d",
+      "warmup": 1895,
+      "reps": 173,
+      "per_operation_instructions": 592519.6647398844,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:34:01.390Z"
+    },
+    {
+      "row": "case-convert-greek",
+      "column": "Bun JIT",
+      "identity": "b3a5d5985e370d1dcbb5d3ade6e7d9951230ad5b587bf232716bbc186933cfea",
+      "warmup": 1864,
+      "reps": 187,
+      "per_operation_instructions": 589369.026737968,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:33:58.522Z"
+    },
+    {
+      "row": "case-convert-greek",
+      "column": "Java",
+      "identity": "bb08e969ed4f6442d9fdeb29b7340a7a8b1101a30ebe0f5a919f24674e319523",
+      "warmup": 20000,
+      "reps": 204,
+      "per_operation_instructions": 541572.2156862745,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:33:51.389Z"
+    },
+    {
+      "row": "case-convert-greek",
+      "column": "node",
+      "identity": "3d85ec4c6620d5bc8183869ffc96eb7b4a58115abdd7e445f5fc35be67bb4611",
+      "warmup": 1838,
+      "reps": 184,
+      "per_operation_instructions": 598311.0869565217,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:33:55.884Z"
+    },
+    {
+      "row": "case-convert-greek",
+      "column": "nts JVM",
+      "identity": "f56357c7e7ec227d4eeb8181f583eb212c0872c82c9e8efcffa15130b2aa67de",
+      "warmup": 20000,
+      "reps": 1280,
+      "per_operation_instructions": 542610.90078125,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:33:36.451Z"
+    },
+    {
+      "row": "case-convert-late-change",
+      "column": "Bun AOT",
+      "identity": "377c66efaeaab0f368607dc8bb049aa8ea63213dbcff6159588c18fc4d2f30fa",
+      "warmup": 2065,
+      "reps": 188,
+      "per_operation_instructions": 542834.9361702128,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:35:21.852Z"
+    },
+    {
+      "row": "case-convert-late-change",
+      "column": "Bun JIT",
+      "identity": "041aa2eded059957d9b6578cd622f58c158b2347720903d88b798f1314c7553f",
+      "warmup": 2043,
+      "reps": 205,
+      "per_operation_instructions": 534095.2,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:35:18.890Z"
+    },
+    {
+      "row": "case-convert-late-change",
+      "column": "node",
+      "identity": "a727d6e17602c81c234f5dbf72fb522a6fcb17d023f1705bde8f413ea027c7b0",
+      "warmup": 2085,
+      "reps": 209,
+      "per_operation_instructions": 529236.038277512,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:35:16.008Z"
+    },
+    {
+      "row": "case-convert-late-change",
+      "column": "nts JVM",
+      "identity": "64ee4908a8b9aec6c73de55829644870b8043427f1a41cf21add4eb346c9d176",
+      "warmup": 20000,
+      "reps": 2160,
+      "per_operation_instructions": 466352.9435185185,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:35:10.401Z"
+    },
+    {
+      "row": "case-convert-unchanged",
+      "column": "Bun AOT",
+      "identity": "60905ea5868068839c711f1b3d5d4cffecb66dbbfa45d04d2e99181618be8137",
+      "warmup": 35188,
+      "reps": 3199,
+      "per_operation_instructions": 33311.60581431697,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:36:48.920Z"
+    },
+    {
+      "row": "case-convert-unchanged",
+      "column": "Bun JIT",
+      "identity": "0e129ee3198376e8b809d16b48dda5de63705902fb4201d0247fedf5977bcbb7",
+      "warmup": 20016,
+      "reps": 20016,
+      "per_operation_instructions": 108916.15677458033,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:36:47.470Z"
+    },
+    {
+      "row": "case-convert-unchanged",
+      "column": "Java",
+      "identity": "630f13e612cad241e3dafdd34a50d6eb04edbf9d255329d3d7d0270e3c064a50",
+      "warmup": 17241,
+      "reps": 11280,
+      "per_operation_instructions": 63804.64663120567,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:36:41.271Z"
+    },
+    {
+      "row": "case-convert-unchanged",
+      "column": "node",
+      "identity": "abc10172bd20c14151f3092715f2a5797cacdb632129dea572f7d5924ce62e6d",
+      "warmup": 14526,
+      "reps": 1453,
+      "per_operation_instructions": 73691.45285615967,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:36:45.279Z"
+    },
+    {
+      "row": "case-convert-unchanged",
+      "column": "nts JVM",
+      "identity": "3943b971fa4ee27c188afa6426d8452e68733e1e1596c000b230f87783b57f9f",
+      "warmup": 20000,
+      "reps": 1597,
+      "per_operation_instructions": 68233.35128365686,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:36:32.547Z"
+    },
+    {
+      "row": "clbg-k-nucleotide",
+      "column": "Bun AOT",
+      "identity": "87e7d726467babdc1d1c92da041213d01992ac53dd0ad8462c8fb9fa790c2d3b",
+      "warmup": 66,
+      "reps": 6,
+      "per_operation_instructions": 18028045.833333332,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:45:27.115Z"
+    },
+    {
+      "row": "clbg-k-nucleotide",
+      "column": "Bun JIT",
+      "identity": "32245727e84669a91d0ca6cc3c2c6f367ec8150730e6e8cdbbca7e3f61e1de3f",
+      "warmup": 38,
+      "reps": 4,
+      "per_operation_instructions": 29738742.5,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:45:18.088Z"
+    },
+    {
+      "row": "clbg-k-nucleotide",
+      "column": "Java",
+      "identity": "d7592738f353b3b711e2077d3202dc7af53cfd8078cd17a692040e8945b4b908",
+      "warmup": 11986,
+      "reps": 512,
+      "per_operation_instructions": 17725728.51953125,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:45:02.086Z"
+    },
+    {
+      "row": "clbg-k-nucleotide",
+      "column": "node",
+      "identity": "c29a30cce0aad0fec51e7b89ee72ddfd4dab221bb1e5768dba4aa1635ee25c09",
+      "warmup": 32,
+      "reps": 3,
+      "per_operation_instructions": 33999320,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:45:10.662Z"
+    },
+    {
+      "row": "clbg-k-nucleotide",
+      "column": "nts JVM",
+      "identity": "d8689783c40fe564cf1a32e6717f90725087dcbd8ccfc3bf6cc8fd42f8d546bf",
+      "warmup": 19838,
+      "reps": 48,
+      "per_operation_instructions": 21194339.083333332,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:41:04.374Z"
+    },
+    {
+      "row": "clbg-regex-redux",
+      "column": "Bun AOT",
+      "identity": "a04fc5d5d970861e5445c16e69a6da79bc4522d3008e64470757a81b308042fc",
+      "warmup": 83,
+      "reps": 8,
+      "per_operation_instructions": 13266611.5,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:46:17.659Z"
+    },
+    {
+      "row": "clbg-regex-redux",
+      "column": "Bun JIT",
+      "identity": "0203f687f30f4d0adfab9b9b0fd8da5957f075c1e1e555cc6a8ae966dc5f8f0d",
+      "warmup": 83,
+      "reps": 9,
+      "per_operation_instructions": 13496962.555555556,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:46:05.179Z"
+    },
+    {
+      "row": "clbg-regex-redux",
+      "column": "node",
+      "identity": "ec2a2cd486abadcf2d0cccd7c53785a78f2f5bd12c84b27e5574eb5b56f8046d",
+      "warmup": 73,
+      "reps": 8,
+      "per_operation_instructions": 15479553.5,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:45:52.252Z"
+    },
+    {
+      "row": "clbg-spectral-norm",
+      "column": "Bun AOT",
+      "identity": "5b07d6a1f0b982ab11d882f5d4db16cfee18ca97259336dc9b56d0416736aeb3",
+      "warmup": 102,
+      "reps": 10,
+      "per_operation_instructions": 11035952.5,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:51:29.353Z"
+    },
+    {
+      "row": "clbg-spectral-norm",
+      "column": "Bun JIT",
+      "identity": "59cbfec3d45a835a5d6369c455588e48b8529a168675a2a2d61b67769376ec81",
+      "warmup": 47,
+      "reps": 5,
+      "per_operation_instructions": 23622392,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:51:19.126Z"
+    },
+    {
+      "row": "clbg-spectral-norm",
+      "column": "Java",
+      "identity": "f11ef9093a07532a4dbf1f338431eaa21a8802b981c8e971b75dfa7c9f89f017",
+      "warmup": 117,
+      "reps": 12,
+      "per_operation_instructions": 9394840.416666666,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:51:03.847Z"
+    },
+    {
+      "row": "clbg-spectral-norm",
+      "column": "node",
+      "identity": "1c1ea235ce216dfc8ffa4ad2d81f4dacdc7af36a3e4483ba48c24e389844e92a",
+      "warmup": 79,
+      "reps": 8,
+      "per_operation_instructions": 14054044.875,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:51:13.858Z"
+    },
+    {
+      "row": "clbg-spectral-norm",
+      "column": "nts JVM",
+      "identity": "8b2f969a22dd7afd1465f15da8112ba837168700749dab7c46ed46b539e9753d",
+      "warmup": 20000,
+      "reps": 768,
+      "per_operation_instructions": 9250636.53515625,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:50:45.320Z"
+    },
+    {
+      "row": "closure-merge",
+      "column": "Bun AOT",
+      "identity": "274f5ca7f0f4f1752cfafd2849b589c4e3b1a645ca706ebb74171a6cb4742dbe",
+      "warmup": 19032,
+      "reps": 1731,
+      "per_operation_instructions": 58579.084344309646,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:15.996Z"
+    },
+    {
+      "row": "closure-merge",
+      "column": "Bun JIT",
+      "identity": "c6b67446e3ca7a8c9f27c8e9398d67807fe96c0d40cca5a7499e1d824cd6dbc1",
+      "warmup": 6763,
+      "reps": 677,
+      "per_operation_instructions": 162203.55982274743,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:14.468Z"
+    },
+    {
+      "row": "closure-merge",
+      "column": "Java",
+      "identity": "e580a763466213b8f6b1baab07f54cb96c74ae51b21bab4d81012c4e45dbb1b6",
+      "warmup": 17974,
+      "reps": 1798,
+      "per_operation_instructions": 62040.44215795328,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:07.846Z"
+    },
+    {
+      "row": "closure-merge",
+      "column": "node",
+      "identity": "416708571b8f5805b52d6945e13142d14f0dc8054b606312a4addd7250972826",
+      "warmup": 1522,
+      "reps": 153,
+      "per_operation_instructions": 722830.5620915033,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:12.756Z"
+    },
+    {
+      "row": "closure-merge",
+      "column": "nts JVM",
+      "identity": "b1227a5ff4c7fee2d727967756e28e9e2b2b65e40c39228fa97456a49f369a5b",
+      "warmup": 14886,
+      "reps": 1489,
+      "per_operation_instructions": 73808.13297515111,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:03.046Z"
+    },
+    {
+      "row": "closures",
+      "column": "Bun AOT",
+      "identity": "d337adaa0a50ab28b1154479d8a60c8557fc5b5d1be5eb9aae86eb13b9d66c78",
+      "warmup": 18352,
+      "reps": 1669,
+      "per_operation_instructions": 61032.31096464949,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:58.300Z"
+    },
+    {
+      "row": "closures",
+      "column": "Bun JIT",
+      "identity": "2a2a0e38acf473182171152f227f4920e0cd9d4fbae5aa439c6d9f2cc9f12330",
+      "warmup": 9534,
+      "reps": 954,
+      "per_operation_instructions": 114926.61844863731,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:56.934Z"
+    },
+    {
+      "row": "closures",
+      "column": "Java",
+      "identity": "03047d94703e2e9807391a07d51327b7df60771303014c81cea50b536405bd1c",
+      "warmup": 15655,
+      "reps": 1566,
+      "per_operation_instructions": 68577.74712643678,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:52.017Z"
+    },
+    {
+      "row": "closures",
+      "column": "node",
+      "identity": "416958222713dcf184d27be4dc78a55a45c3ec66ae75588b1fc83cb1c6004100",
+      "warmup": 14019,
+      "reps": 1402,
+      "per_operation_instructions": 78255.0634807418,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:55.539Z"
+    },
+    {
+      "row": "closures",
+      "column": "nts JVM",
+      "identity": "68b5ac04d6a8c88a6c6c961e2a2608c6296c3e6a45ce542699032e134e009952",
+      "warmup": 14935,
+      "reps": 1494,
+      "per_operation_instructions": 71753.96452476573,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:52:47.439Z"
+    },
+    {
+      "row": "cyclic-churn",
+      "column": "Bun AOT",
+      "identity": "f5d63eb4d2abe0ffd14f631ce4216d3fef82269f158a1d0a61ef7301ffd3e208",
+      "warmup": 5047,
+      "reps": 459,
+      "per_operation_instructions": 224940.7603485839,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:54:51.234Z"
+    },
+    {
+      "row": "cyclic-churn",
+      "column": "Bun JIT",
+      "identity": "b3d020ffddca453128efe2dbfe0de49777ddf43aee0b9221684e560676d2f625",
+      "warmup": 4774,
+      "reps": 478,
+      "per_operation_instructions": 234209.73849372385,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:54:37.004Z"
+    },
+    {
+      "row": "cyclic-churn",
+      "column": "Java",
+      "identity": "1515b6962ffd8e44a650b760892af1125fb1e810164a1b91735bc2439dbe8208",
+      "warmup": 20000,
+      "reps": 9392,
+      "per_operation_instructions": 204523.54631601364,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:54:10.657Z"
+    },
+    {
+      "row": "cyclic-churn",
+      "column": "node",
+      "identity": "93a7830ef979ed4fa3578c6f1cf8a91822c252e67ec97d97b0a963057fab20bd",
+      "warmup": 5301,
+      "reps": 531,
+      "per_operation_instructions": 203029.35593220338,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:54:24.602Z"
+    },
+    {
+      "row": "cyclic-churn",
+      "column": "nts JVM",
+      "identity": "7843a69b3be376d1ed9289ec63d4f3188154fe22cf001aac6a26ffe13f0c2b58",
+      "warmup": 20000,
+      "reps": 6752,
+      "per_operation_instructions": 286924.9475710901,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:53:47.941Z"
+    },
+    {
+      "row": "erasure-typed",
+      "column": "Bun AOT",
+      "identity": "75f9f6594f337079bc468355d8dba4faf846bbc0ad4b38f288883c8b50a721c7",
+      "warmup": 568,
+      "reps": 52,
+      "per_operation_instructions": 1950061.8076923077,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:58:29.487Z"
+    },
+    {
+      "row": "erasure-typed",
+      "column": "Bun JIT",
+      "identity": "e77f50ee58575dfe6116c0d28fb1e5bfe06fc2eecec99e9ca0a222a64082d15b",
+      "warmup": 608,
+      "reps": 56,
+      "per_operation_instructions": 1800719,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:57:31.784Z"
+    },
+    {
+      "row": "erasure-typed",
+      "column": "Java",
+      "identity": "acc1481372ed6b5e6ba0a162b41a0cc3b8dbe87d5437e4b82123daacddfa10a9",
+      "warmup": 1033,
+      "reps": 104,
+      "per_operation_instructions": 1037773.1730769231,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:57:06.819Z"
+    },
+    {
+      "row": "erasure-typed",
+      "column": "node",
+      "identity": "174a65ffd3bae6eaab07e5771fc4cb260cb03bc4886f8a36f5f4e3841006a085",
+      "warmup": 322,
+      "reps": 33,
+      "per_operation_instructions": 3409907.757575758,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:57:17.654Z"
+    },
+    {
+      "row": "erasure-typed",
+      "column": "nts JVM",
+      "identity": "0e03aa3b7dc6e40aabe6e080af2ed387a72b3a8892f663aa14c0e1240688c14a",
+      "warmup": 1275,
+      "reps": 128,
+      "per_operation_instructions": 862654.984375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T17:56:33.824Z"
+    },
+    {
+      "row": "event-loop-files",
+      "column": "Bun AOT",
+      "identity": "719d99d116f326cde6baf93231bacd22fe10a5a0b0d72d5cb1695e986745f254",
+      "warmup": 3339,
+      "reps": 334,
+      "per_operation_instructions": 328104.1017964072,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:05:19.065Z"
+    },
+    {
+      "row": "event-loop-files",
+      "column": "Bun JIT",
+      "identity": "f7721385d3967eddf2155627a1171fd6a593d38de18d60e5931ba67f49863812",
+      "warmup": 20000,
+      "reps": 5072,
+      "per_operation_instructions": 315106.2776025237,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:04:54.301Z"
+    },
+    {
+      "row": "event-loop-files",
+      "column": "node",
+      "identity": "e37486927966bb68294a2dd54dfbeff39f1d753d9f6dfcc95d85276a784e03f6",
+      "warmup": 20000,
+      "reps": 1888,
+      "per_operation_instructions": 796385.7293432204,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:03:35.506Z"
+    },
+    {
+      "row": "event-state",
+      "column": "Bun AOT",
+      "identity": "ed51abeccb185229873beb43d1c253bf3ef0c7b2ed3bb7aefad6592df348543d",
+      "warmup": 520523,
+      "reps": 47321,
+      "per_operation_instructions": 2227.6783035016165,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:06:17.830Z"
+    },
+    {
+      "row": "event-state",
+      "column": "Bun JIT",
+      "identity": "8aaa240e6fa5c4a1f10fe30aa1e72c7992a1240dc3bf76362fc8febee92528a9",
+      "warmup": 419648,
+      "reps": 419648,
+      "per_operation_instructions": 2856.8985292435564,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:06:16.496Z"
+    },
+    {
+      "row": "event-state",
+      "column": "Java",
+      "identity": "d81f61b56da564205f8f03845db49f85b6d94c65b04deecabbb912f587881dc0",
+      "warmup": 1978112,
+      "reps": 1978112,
+      "per_operation_instructions": 1159.4018938260322,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:06:10.316Z"
+    },
+    {
+      "row": "event-state",
+      "column": "node",
+      "identity": "b0b289fc7d52f6dd293ccafeae361e1572031a53cee05d746d9e0505af7e6b9d",
+      "warmup": 40172,
+      "reps": 3652,
+      "per_operation_instructions": 38376.59830230011,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:06:13.169Z"
+    },
+    {
+      "row": "event-state",
+      "column": "nts JVM",
+      "identity": "0406c2323438552a7adba5d131a783feb8f9fafe0595eba57b07a42e66f11d60",
+      "warmup": 649512,
+      "reps": 75680,
+      "per_operation_instructions": 1698.5336416490486,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:06:00.365Z"
+    },
+    {
+      "row": "face-fields",
+      "column": "Bun AOT",
+      "identity": "0cbcc6bee1324c165b40d1099c84e62c9796efd868ba5367d3904e64ba6d01c7",
+      "warmup": 12275,
+      "reps": 1116,
+      "per_operation_instructions": 90315.17741935483,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:07.891Z"
+    },
+    {
+      "row": "face-fields",
+      "column": "Bun JIT",
+      "identity": "89a995d9834cfa29f01ae84fc6be3c273020a50bde8002bc52d0f647964afc89",
+      "warmup": 6141,
+      "reps": 615,
+      "per_operation_instructions": 177805.0894308943,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:06.054Z"
+    },
+    {
+      "row": "face-fields",
+      "column": "Java",
+      "identity": "acd8cd96865180d544ded495f2f75e7cfb42e341e2bed7082a9e8ab7e36dcc15",
+      "warmup": 1586,
+      "reps": 159,
+      "per_operation_instructions": 695804.2327044025,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:06:58.840Z"
+    },
+    {
+      "row": "face-fields",
+      "column": "node",
+      "identity": "8c579f1e3377f4198ab6491477a7e59fc6df32946130ee03683621fd3799ed52",
+      "warmup": 4105,
+      "reps": 1392,
+      "per_operation_instructions": 267983.2191091954,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:03.642Z"
+    },
+    {
+      "row": "face-fields",
+      "column": "nts JVM",
+      "identity": "ed8e237257c1114a8c5fe95c880f158fbdf4d1229a501847fe9e28e35278d6c3",
+      "warmup": 4396,
+      "reps": 440,
+      "per_operation_instructions": 250271.75,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:06:52.469Z"
+    },
+    {
+      "row": "fib",
+      "column": "Bun AOT",
+      "identity": "bc5f6c87fcec82f5bd29d37a182fdf77f7229fc40ecede2473a7d475ced791f2",
+      "warmup": 107,
+      "reps": 10,
+      "per_operation_instructions": 10487924.9,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:55.129Z"
+    },
+    {
+      "row": "fib",
+      "column": "Bun JIT",
+      "identity": "432cd97e179ef8272083f30f3c2f65fb2f7a2f3db0ed276f1dd2ff1930e3f7eb",
+      "warmup": 43,
+      "reps": 4,
+      "per_operation_instructions": 25266545,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:50.849Z"
+    },
+    {
+      "row": "fib",
+      "column": "Java",
+      "identity": "d47602915077f38d78e6576e7d448b0577646a6f32669e7357579367af5d5eec",
+      "warmup": 138,
+      "reps": 14,
+      "per_operation_instructions": 7997962.357142857,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:45.016Z"
+    },
+    {
+      "row": "fib",
+      "column": "node",
+      "identity": "0537df17f6770bf8c71b31945816ebadcb26f198d8358755587a76874153644d",
+      "warmup": 26,
+      "reps": 3,
+      "per_operation_instructions": 43609065.333333336,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:48.463Z"
+    },
+    {
+      "row": "fib",
+      "column": "nts JVM",
+      "identity": "273e3854b7bd1b4c8c194d910e1b2ba34015e86c253eb0aa6bc3b0c250d3ad66",
+      "warmup": 133,
+      "reps": 13,
+      "per_operation_instructions": 8418651.76923077,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:07:39.013Z"
+    },
+    {
+      "row": "growth-grown",
+      "column": "Bun AOT",
+      "identity": "bb63a373d63dea4f81e1df354e5cd16c604ae038396ec1b3385eba50da19d243",
+      "warmup": 472,
+      "reps": 43,
+      "per_operation_instructions": 2342095.2093023257,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:09:14.009Z"
+    },
+    {
+      "row": "growth-grown",
+      "column": "Bun JIT",
+      "identity": "fa5e725610bbbc63a17698c773d9e8c35e6297e95814ef159017d3e68461afd4",
+      "warmup": 478,
+      "reps": 48,
+      "per_operation_instructions": 2301648.7291666665,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:09:06.897Z"
+    },
+    {
+      "row": "growth-grown",
+      "column": "Java",
+      "identity": "79eea7b15b0c24610b73213ae4722c66e19fc15789ecc8a73cd6db7f73e47e5d",
+      "warmup": 1821,
+      "reps": 183,
+      "per_operation_instructions": 611502.3715846995,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:08:49.673Z"
+    },
+    {
+      "row": "growth-grown",
+      "column": "node",
+      "identity": "82892f4f08e1a1e1131685eabcb7008de239bc8ec7054d6973ba9e8bc14274ad",
+      "warmup": 530,
+      "reps": 53,
+      "per_operation_instructions": 2045838.1698113207,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:08:59.888Z"
+    },
+    {
+      "row": "growth-grown",
+      "column": "nts JVM",
+      "identity": "41a6a8705c66eb898d0697ef349b114157bf14c179075f5d0b4f0b883a333d90",
+      "warmup": 1713,
+      "reps": 172,
+      "per_operation_instructions": 637465.6453488372,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:08:34.320Z"
+    },
+    {
+      "row": "in-narrowing",
+      "column": "Bun AOT",
+      "identity": "24a24a60aee6dbe8371afd1a80c033c305d1f562dec28db8c1642377e0c59bc5",
+      "warmup": 2787,
+      "reps": 254,
+      "per_operation_instructions": 400973.53543307085,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:10:13.374Z"
+    },
+    {
+      "row": "in-narrowing",
+      "column": "Bun JIT",
+      "identity": "2b40a6561b6dbae0f4bae11cb0ee956048d43c98b45c013a5b6946fbbc15a641",
+      "warmup": 5711,
+      "reps": 572,
+      "per_operation_instructions": 190361.37937062938,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:10:10.276Z"
+    },
+    {
+      "row": "in-narrowing",
+      "column": "Java",
+      "identity": "886f209ad2fc38966b9d60aa037d54f958b9f180269d2dbc5f92b7314a01121b",
+      "warmup": 21460,
+      "reps": 2146,
+      "per_operation_instructions": 51317.92218080149,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:10:03.841Z"
+    },
+    {
+      "row": "in-narrowing",
+      "column": "node",
+      "identity": "aeeea00b7f86b69af83dbe2e0066b067e170b274b942a5c85aa02b8cb593c93d",
+      "warmup": 3769,
+      "reps": 377,
+      "per_operation_instructions": 275632.7771883289,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:10:07.658Z"
+    },
+    {
+      "row": "in-narrowing",
+      "column": "nts JVM",
+      "identity": "15aec4ed4a44fdcf523f6a931ba74cff117da98d434ccb0a33b76735b4a929d2",
+      "warmup": 20938,
+      "reps": 2094,
+      "per_operation_instructions": 52480.022922636104,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:09:58.969Z"
+    },
+    {
+      "row": "jetstream-bigint-bigdenary",
+      "column": "Bun AOT",
+      "identity": "ba72bfc52c98e26e35953aa97f1ee91e3f50f26502834d43aaf2c4fa2b0aae7c",
+      "warmup": 5,
+      "reps": 1,
+      "per_operation_instructions": 222695433,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:12:23.446Z"
+    },
+    {
+      "row": "jetstream-bigint-bigdenary",
+      "column": "Bun JIT",
+      "identity": "f050b60a6b0e5c387471dc872b9b0c0c56a949b423b6aae2619772417cfba93d",
+      "warmup": 3421,
+      "reps": 16,
+      "per_operation_instructions": 117112119.9375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:12:20.138Z"
+    },
+    {
+      "row": "jetstream-bigint-bigdenary",
+      "column": "node",
+      "identity": "216fc7508aaa736bf1cb339f8e2c3457378d826730d506e489f8cc95dbedc119",
+      "warmup": 5,
+      "reps": 1,
+      "per_operation_instructions": 202947681,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:10:27.870Z"
+    },
+    {
+      "row": "jetstream-esprima-next-wtb",
+      "column": "Bun AOT",
+      "identity": "606832956f23b12d6124e15d94645d37b135cf7fcefe12fff6dbbe787cb87fd1",
+      "warmup": 2,
+      "reps": 1,
+      "per_operation_instructions": 694826328,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:16:56.605Z"
+    },
+    {
+      "row": "jetstream-esprima-next-wtb",
+      "column": "Bun JIT",
+      "identity": "df9b59fd45880d9332c0fcb8e4f08b278c5f15f76d0a7c58313822a269cbeef9",
+      "warmup": 817,
+      "reps": 16,
+      "per_operation_instructions": 504721405.0625,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:16:51.267Z"
+    },
+    {
+      "row": "jetstream-esprima-next-wtb",
+      "column": "node",
+      "identity": "c58b56aa3dce5988c49489c774fe3f2689121ac06c0b4e9e759392270409e18c",
+      "warmup": 643,
+      "reps": 16,
+      "per_operation_instructions": 746518856.1875,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:14:21.747Z"
+    },
+    {
+      "row": "jetstream-lazy-collections",
+      "column": "Bun AOT",
+      "identity": "a46df68d9f937103b8baa405b0cea94aa1f3f056f382ebe02955352b166a19c3",
+      "warmup": 11,
+      "reps": 1,
+      "per_operation_instructions": 108901213,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:18:26.941Z"
+    },
+    {
+      "row": "jetstream-lazy-collections",
+      "column": "Bun JIT",
+      "identity": "a1276d22465f70cdbc9e91817b067ecb7c8725be6f6dae896b5a12e485e19e1e",
+      "warmup": 2570,
+      "reps": 16,
+      "per_operation_instructions": 156278459.125,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:18:24.763Z"
+    },
+    {
+      "row": "jetstream-lazy-collections",
+      "column": "node",
+      "identity": "18896cde1479e2429c6bae59745577c6f77a1b5bea631f64190b2ee5422e1d3a",
+      "warmup": 4,
+      "reps": 1,
+      "per_operation_instructions": 272868058,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:17:11.054Z"
+    },
+    {
+      "row": "jetstream-numberformat-intl",
+      "column": "Bun AOT",
+      "identity": "0fd39ec8db82ad24ec932b21e9d8686c1ef3603b7f524d721cd74758d7e35faf",
+      "warmup": 9,
+      "reps": 1,
+      "per_operation_instructions": 126627470,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:18:40.865Z"
+    },
+    {
+      "row": "jetstream-numberformat-intl",
+      "column": "Bun JIT",
+      "identity": "cd953df9333696d96236dda84df062449199838731e4137c1557318618b998cc",
+      "warmup": 8,
+      "reps": 1,
+      "per_operation_instructions": 129051116,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:18:37.237Z"
+    },
+    {
+      "row": "jetstream-numberformat-intl",
+      "column": "node",
+      "identity": "29faeb4a34e2943af3892e842b49d1ca2f5128a594fc9b2747d90e66a576f52f",
+      "warmup": 7,
+      "reps": 1,
+      "per_operation_instructions": 165850269,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:18:34.047Z"
+    },
+    {
+      "row": "jetstream-raytrace-private-class-fields",
+      "column": "Bun AOT",
+      "identity": "559b009c9d4a2de2d8b2c145754f515b661ff15a4e1fba4acd7c6a3f45feee0a",
+      "warmup": 10,
+      "reps": 1,
+      "per_operation_instructions": 111335162,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:21:30.256Z"
+    },
+    {
+      "row": "jetstream-raytrace-private-class-fields",
+      "column": "node",
+      "identity": "c01847e1b27c5364b38c12b09cbe9a8133ff65b806c0ce0ddcb4d58ff26b277b",
+      "warmup": 128,
+      "reps": 1,
+      "per_operation_instructions": 123034830,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:19:21.901Z"
+    },
+    {
+      "row": "jetstream-stanford-crypto-pbkdf2",
+      "column": "Bun AOT",
+      "identity": "5513dedc92a4c384f3f09c68db8a5dac21e706180636a3e922e93486950438b8",
+      "warmup": 8,
+      "reps": 1,
+      "per_operation_instructions": 148529767,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:22:12.366Z"
+    },
+    {
+      "row": "jetstream-stanford-crypto-pbkdf2",
+      "column": "Bun JIT",
+      "identity": "94715f1398c295801d001ed4c064946354dc5de0ee37067bc4e7a4f27d2ee34a",
+      "warmup": 304,
+      "reps": 2,
+      "per_operation_instructions": 66334349,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:22:08.327Z"
+    },
+    {
+      "row": "jetstream-stanford-crypto-pbkdf2",
+      "column": "node",
+      "identity": "8d710f6da261e4260efee5b1577f754dac53145ab7b63bcdb39635df2274cb2f",
+      "warmup": 15,
+      "reps": 2,
+      "per_operation_instructions": 71038629,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:21:39.736Z"
+    },
+    {
+      "row": "jetstream-unipoker",
+      "column": "Bun AOT",
+      "identity": "59944c6e6fe110018ad0f550bf3648a06a293d05617863a5f47fefed80eb83e8",
+      "warmup": 17,
+      "reps": 2,
+      "per_operation_instructions": 69319158.5,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:22:28.228Z"
+    },
+    {
+      "row": "jetstream-unipoker",
+      "column": "Bun JIT",
+      "identity": "dd0fa9b72cde7a19ac0b4beb5c87b16040aa19e37e467ea231e97ff9dc66af14",
+      "warmup": 18,
+      "reps": 2,
+      "per_operation_instructions": 63371038,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:22:24.583Z"
+    },
+    {
+      "row": "jetstream-unipoker",
+      "column": "node",
+      "identity": "a47ef64674ec7dd49cc7bd57224d11f1547a45faa7fb676e0b2c2fe2a7f1155d",
+      "warmup": 12,
+      "reps": 2,
+      "per_operation_instructions": 84968133.5,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:22:20.737Z"
+    },
+    {
+      "row": "json-build-append",
+      "column": "Bun AOT",
+      "identity": "8daa1bdaf90d36d7466f49ca9beb90dbf6060aed5f9d107b57eda330c2b335e9",
+      "warmup": 2958,
+      "reps": 269,
+      "per_operation_instructions": 387836.5836431227,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:23:19.280Z"
+    },
+    {
+      "row": "json-build-append",
+      "column": "Bun JIT",
+      "identity": "d09494111c93a9139c73346129e4177c2a19c889d7e4abfd7931d8311a240c28",
+      "warmup": 20000,
+      "reps": 7968,
+      "per_operation_instructions": 178046.77434738955,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:23:16.557Z"
+    },
+    {
+      "row": "json-build-append",
+      "column": "node",
+      "identity": "01fe17807387bb2d9023afddf6ec7d867dbd04987edf61d5db44600f2fc255d7",
+      "warmup": 2710,
+      "reps": 271,
+      "per_operation_instructions": 383017.8118081181,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:23:12.139Z"
+    },
+    {
+      "row": "json-build-append",
+      "column": "nts JVM",
+      "identity": "207eb2b83d5867b79f84e1bec67cee2c1bcea932eb18d92f7435de7ef5ef5553",
+      "warmup": 2403,
+      "reps": 1776,
+      "per_operation_instructions": 424407.4588963964,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:23:07.615Z"
+    },
+    {
+      "row": "json-parse-typed",
+      "column": "Bun AOT",
+      "identity": "afa38e8f0a711d079c97de5a5c0c5143d4b028802ca4a85a81659bc6b6b17406",
+      "warmup": 10,
+      "reps": 1,
+      "per_operation_instructions": 114244144,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:26:13.721Z"
+    },
+    {
+      "row": "json-parse-typed",
+      "column": "Bun JIT",
+      "identity": "b4031655de7096ab20de79b04a940b48829f74a42576ccd41dfc82842add81f7",
+      "warmup": 4140,
+      "reps": 16,
+      "per_operation_instructions": 96847602.375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:26:11.086Z"
+    },
+    {
+      "row": "json-parse-typed",
+      "column": "node",
+      "identity": "b8588d76db17b7614a2c9ae6ff2fabd7d385b719af9de662e5f0a4c3b8915bef",
+      "warmup": 10,
+      "reps": 1,
+      "per_operation_instructions": 111817448,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:24:41.244Z"
+    },
+    {
+      "row": "json-parse-typed",
+      "column": "nts JVM",
+      "identity": "36b9e66dd35de4de88d9b8cfc117aa9f2987501e54e8a6cd89eba79e4770c90f",
+      "warmup": 128,
+      "reps": 2,
+      "per_operation_instructions": 67954666,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:24:34.716Z"
+    },
+    {
+      "row": "json-quote",
+      "column": "Bun AOT",
+      "identity": "e415981df0ceb46e1c590f43577b72939d95e2cdaa37019260e4f8d7fd5a465f",
+      "warmup": 12297,
+      "reps": 1118,
+      "per_operation_instructions": 91403.17441860466,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:27:21.929Z"
+    },
+    {
+      "row": "json-quote",
+      "column": "Bun JIT",
+      "identity": "760dd2810af5057559f1dba2d301c993c0135e43de3347adea748404eeb8afd6",
+      "warmup": 20000,
+      "reps": 9136,
+      "per_operation_instructions": 134324.80253940454,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:27:20.073Z"
+    },
+    {
+      "row": "json-quote",
+      "column": "node",
+      "identity": "bf80641fe368435bb57dd1e487b1489e8bce317fa0f57fe993af5a9c529416bb",
+      "warmup": 4834,
+      "reps": 484,
+      "per_operation_instructions": 221162.43595041323,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:27:17.550Z"
+    },
+    {
+      "row": "json-quote",
+      "column": "nts JVM",
+      "identity": "56c1de0a626fad535425abe93714da0a1f857f2ed1ccec112b22d3f0d5c958da",
+      "warmup": 20000,
+      "reps": 4864,
+      "per_operation_instructions": 97840.79461348684,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:27:13.751Z"
+    },
+    {
+      "row": "json-serialize",
+      "column": "Bun AOT",
+      "identity": "877df58e3b679eb668435b4ef875d8b757f0644c77a32f5fc1caf61f2556caad",
+      "warmup": 4937,
+      "reps": 449,
+      "per_operation_instructions": 243283.5144766147,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:28:20.911Z"
+    },
+    {
+      "row": "json-serialize",
+      "column": "Bun JIT",
+      "identity": "68a513358a0c0ad0bb0b84eb1e56d56833d923c16137c5c95372d23b74d75a65",
+      "warmup": 21504,
+      "reps": 21504,
+      "per_operation_instructions": 133084.68154761905,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:28:18.537Z"
+    },
+    {
+      "row": "json-serialize",
+      "column": "node",
+      "identity": "f38996afbad6423774ec00909ee4e38b681d4b2acfe3f314fb4b899a74c3a271",
+      "warmup": 4510,
+      "reps": 451,
+      "per_operation_instructions": 250333.14855875832,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:28:13.728Z"
+    },
+    {
+      "row": "json-serialize",
+      "column": "nts JVM",
+      "identity": "a6ce375583c05f656f97813b2caf5b92ad64be0b77adb2a1696868c54d9f2585",
+      "warmup": 20000,
+      "reps": 896,
+      "per_operation_instructions": 321494.3270089286,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:28:09.335Z"
+    },
+    {
+      "row": "json-stringify-fused",
+      "column": "Bun AOT",
+      "identity": "37c0af2628527fcef83819b1c8178cb7bf9d25876cef207e49d89026c3f2223b",
+      "warmup": 147,
+      "reps": 14,
+      "per_operation_instructions": 8359130.5,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:35:19.023Z"
+    },
+    {
+      "row": "json-stringify-fused",
+      "column": "Bun JIT",
+      "identity": "9d9e088e5535d9f0af88c21ac803b64edc5a888d47d4bcc951ab1f4448c8706d",
+      "warmup": 20000,
+      "reps": 1536,
+      "per_operation_instructions": 18451313.050130207,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:35:10.799Z"
+    },
+    {
+      "row": "json-stringify-fused",
+      "column": "node",
+      "identity": "a925c86174e9e7699394f960ee3605953f1cf3d9c5dc13104e928023a048b3be",
+      "warmup": 20000,
+      "reps": 96,
+      "per_operation_instructions": 15529656.791666666,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:31:21.216Z"
+    },
+    {
+      "row": "json-stringify-fused",
+      "column": "nts JVM",
+      "identity": "8be968f681ec815c3901b1abcb27a2335d212b4f66230db5b98c42eb771f93f8",
+      "warmup": 9751,
+      "reps": 256,
+      "per_operation_instructions": 15669177.49609375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:30:29.760Z"
+    },
+    {
+      "row": "logical-assignment",
+      "column": "Bun AOT",
+      "identity": "53c478fb0a6075b2902b34cfa6d7913b1f1e0f914c4ab11e23f232fa2296e200",
+      "warmup": 979,
+      "reps": 89,
+      "per_operation_instructions": 1124987.9101123596,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:36:34.301Z"
+    },
+    {
+      "row": "logical-assignment",
+      "column": "Bun JIT",
+      "identity": "f0fa94ce8366d94e2c1ffe50ea774d8f788cbd3f66797b6aebd14d8e5158bfb5",
+      "warmup": 658,
+      "reps": 60,
+      "per_operation_instructions": 1675716.8833333333,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:36:29.966Z"
+    },
+    {
+      "row": "logical-assignment",
+      "column": "Java",
+      "identity": "cf5cbdf0035c1a749bc2af56ff18bc99318922576023fbb55e607d652e4b6246",
+      "warmup": 1007,
+      "reps": 101,
+      "per_operation_instructions": 1024623.9900990099,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:36:16.601Z"
+    },
+    {
+      "row": "logical-assignment",
+      "column": "node",
+      "identity": "4ef4a1a380bdc8ce46f9e725f9971193ac268509d1309ac734f69a52e37c60fa",
+      "warmup": 6688,
+      "reps": 78,
+      "per_operation_instructions": 1398345.2692307692,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:36:26.522Z"
+    },
+    {
+      "row": "logical-assignment",
+      "column": "nts JVM",
+      "identity": "687bd12c4b146214161d72e5d0ac0478c398f6edcb488d37630c3c0d5cdbb433",
+      "warmup": 14208,
+      "reps": 108,
+      "per_operation_instructions": 1025555.6111111111,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:36:10.254Z"
+    },
+    {
+      "row": "map-entries-top-k",
+      "column": "Bun AOT",
+      "identity": "cbe0ec96625cf1b0652c926cf079a828b706fcbdcaf85fd690ae90357d22c6f7",
+      "warmup": 2529,
+      "reps": 253,
+      "per_operation_instructions": 434763.8972332016,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:37:40.283Z"
+    },
+    {
+      "row": "map-entries-top-k",
+      "column": "Bun JIT",
+      "identity": "dd39c477920e06465e84e0337ee557433d170133a368e36f30a777392a09b681",
+      "warmup": 1695,
+      "reps": 170,
+      "per_operation_instructions": 642875.4529411765,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:37:37.110Z"
+    },
+    {
+      "row": "map-entries-top-k",
+      "column": "Java",
+      "identity": "1f76b21bbf1ebf9bae66a0641c626d8989d33dae7d50e29a7fa770aacb57c782",
+      "warmup": 20000,
+      "reps": 4864,
+      "per_operation_instructions": 348342.42845394736,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:37:29.731Z"
+    },
+    {
+      "row": "map-entries-top-k",
+      "column": "node",
+      "identity": "4e09ef5a1b1f11dde022c52003683debafe6d954d709f8f7de0878df61a18cbe",
+      "warmup": 1586,
+      "reps": 159,
+      "per_operation_instructions": 671211.4528301887,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:37:34.167Z"
+    },
+    {
+      "row": "map-entries-top-k",
+      "column": "nts JVM",
+      "identity": "ff6b7fe5477f59645931b3ac905dece4c4a5328ff0814213f6471d8eb56df106",
+      "warmup": 20000,
+      "reps": 1440,
+      "per_operation_instructions": 427446.28472222225,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:37:22.682Z"
+    },
+    {
+      "row": "module-closures",
+      "column": "Bun AOT",
+      "identity": "cef445c666ed8fd789f7e0560cdde9d3312316c9f890c6c1135bd9cb76d892c2",
+      "warmup": 7412,
+      "reps": 674,
+      "per_operation_instructions": 149105.293768546,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:38:37.499Z"
+    },
+    {
+      "row": "module-closures",
+      "column": "Bun JIT",
+      "identity": "48803352780696053fe0fc6976ad3c79258b2d808503d645a1a63f191514e901",
+      "warmup": 6193,
+      "reps": 620,
+      "per_operation_instructions": 172703.05161290322,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:38:35.673Z"
+    },
+    {
+      "row": "module-closures",
+      "column": "Java",
+      "identity": "fbda866d7e26a2a441982361117e0dd429103d9317c19a55bb7ffb55379534be",
+      "warmup": 8583,
+      "reps": 859,
+      "per_operation_instructions": 131096.5611175786,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:38:30.557Z"
+    },
+    {
+      "row": "module-closures",
+      "column": "node",
+      "identity": "f279c7dca61ce7f025cd1f70e0fb5ceb2dcce642f6a156e5908020217362d08d",
+      "warmup": 7570,
+      "reps": 757,
+      "per_operation_instructions": 144728.642007926,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:38:34.024Z"
+    },
+    {
+      "row": "module-closures",
+      "column": "nts JVM",
+      "identity": "e1338f86bd18f713a25809d79d751ddee8563d73611e25884241adeeb16bddb0",
+      "warmup": 8157,
+      "reps": 816,
+      "per_operation_instructions": 134374.13970588235,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:38:25.405Z"
+    },
+    {
+      "row": "module-loop-retained",
+      "column": "Bun AOT",
+      "identity": "c674a856465a947d2121822f8544918b24d45195d6da26d5845b7ddac359a613",
+      "warmup": 13522,
+      "reps": 1230,
+      "per_operation_instructions": 82034.6,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:39:29.060Z"
+    },
+    {
+      "row": "module-loop-retained",
+      "column": "Bun JIT",
+      "identity": "a39aa47cc1365c22f69f56eae6e6bcd2a67a0a7fef579612492d2a87c8b528a5",
+      "warmup": 11908,
+      "reps": 1191,
+      "per_operation_instructions": 92335.54995801847,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:39:26.240Z"
+    },
+    {
+      "row": "module-loop-retained",
+      "column": "node",
+      "identity": "3e61fb7d432207c60231c3ca4fea1a09100c5a90c99f062a9aff268ad0183620",
+      "warmup": 7822,
+      "reps": 783,
+      "per_operation_instructions": 139751.29118773947,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:39:23.838Z"
+    },
+    {
+      "row": "module-loop-retained",
+      "column": "nts JVM",
+      "identity": "81a6f2adc60dc28c92f9cb87c0f08fabf685310d5d86d02d878c5c78c4f5a88c",
+      "warmup": 27999,
+      "reps": 2800,
+      "per_operation_instructions": 39189.96892857143,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:39:18.563Z"
+    },
+    {
+      "row": "node-buffer-alloc-small",
+      "column": "Bun AOT",
+      "identity": "e32c6267d8bd780eaa57edd1b6dc71744ad18bc1c7c6883ae9abef481b4de650",
+      "warmup": 47276,
+      "reps": 4298,
+      "per_operation_instructions": 23360.899488134015,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:39:45.210Z"
+    },
+    {
+      "row": "node-buffer-alloc-small",
+      "column": "Bun JIT",
+      "identity": "432c06f46d1a07ff69a34c45ce253b4efde068b1a2dbcd2bd9f4a84add17eb3a",
+      "warmup": 45531,
+      "reps": 4554,
+      "per_operation_instructions": 22878.08080808081,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:39:43.982Z"
+    },
+    {
+      "row": "node-buffer-alloc-small",
+      "column": "node",
+      "identity": "5b1c3d50152e8a3843b0828d15355bd6e5ef17a5bb62d1aa12ddf9c1f31efb36",
+      "warmup": 39947,
+      "reps": 3995,
+      "per_operation_instructions": 27196.621276595746,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:39:43.040Z"
+    },
+    {
+      "row": "normalize-latin1",
+      "column": "Bun AOT",
+      "identity": "7eb60b2c8fa30ead38aa09e4e848bfc8e45d5d197f369bf90afa4a7ea748e14f",
+      "warmup": 748,
+      "reps": 68,
+      "per_operation_instructions": 1481971.3823529412,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:40:58.336Z"
+    },
+    {
+      "row": "normalize-latin1",
+      "column": "Bun JIT",
+      "identity": "bef6ddc585d99983c8a65ffb9d3777fbdce079ee8f2b801c0f27fc279a7e0575",
+      "warmup": 738,
+      "reps": 74,
+      "per_operation_instructions": 1485150.7027027027,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:40:54.926Z"
+    },
+    {
+      "row": "normalize-latin1",
+      "column": "Java",
+      "identity": "259f79d7d477e105fef8fdd08bfdeeb1c8f53012d5c0e4370a23964d3d03eeb8",
+      "warmup": 3872,
+      "reps": 105,
+      "per_operation_instructions": 1058029.419047619,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:40:46.702Z"
+    },
+    {
+      "row": "normalize-latin1",
+      "column": "node",
+      "identity": "5532d9dafd8323f2d1e27d5d3bef4c4cb821238856bcdf9099e7d64ecb35809a",
+      "warmup": 1037,
+      "reps": 104,
+      "per_operation_instructions": 1007399.7788461539,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:40:51.734Z"
+    },
+    {
+      "row": "normalize-latin1",
+      "column": "nts JVM",
+      "identity": "dcf882163e0e651ada6db7c53e65adb81a7c84d989d6591d412cb4e651b2fc78",
+      "warmup": 20000,
+      "reps": 5120,
+      "per_operation_instructions": 899140.5482421875,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:40:34.965Z"
+    },
+    {
+      "row": "normalize-mixed",
+      "column": "Bun AOT",
+      "identity": "63a865d7963732a94d536b358d54bf4a0b20bb0d7cd9662db10b8ff0918bcc55",
+      "warmup": 404,
+      "reps": 37,
+      "per_operation_instructions": 2731073.972972973,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:42:10.564Z"
+    },
+    {
+      "row": "normalize-mixed",
+      "column": "Bun JIT",
+      "identity": "ad38d6a0b24d4de722c7a1685bb25675e4f3a984594b204ea176c186d8832a2a",
+      "warmup": 394,
+      "reps": 36,
+      "per_operation_instructions": 2809262.4444444445,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:42:07.291Z"
+    },
+    {
+      "row": "normalize-mixed",
+      "column": "Java",
+      "identity": "5945cd43276021272b6fcb32a9a8c23ebcb7d64a661445ff3a6c5c442a4dd45a",
+      "warmup": 20000,
+      "reps": 768,
+      "per_operation_instructions": 1835791.1432291667,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:41:56.726Z"
+    },
+    {
+      "row": "normalize-mixed",
+      "column": "node",
+      "identity": "ff921cdb6c76f9a411f83603d716dd8fbe88c0fee1781a5de0d2fa5e974be13c",
+      "warmup": 20000,
+      "reps": 1184,
+      "per_operation_instructions": 1460688.0236486488,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:42:04.378Z"
+    },
+    {
+      "row": "normalize-mixed",
+      "column": "nts JVM",
+      "identity": "6abbdf7df969a37bc62b4a3023988c9fa713e304555e8d77b66ae4c26bbc58ec",
+      "warmup": 20000,
+      "reps": 1024,
+      "per_operation_instructions": 1961881.490234375,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:41:45.004Z"
+    },
+    {
+      "row": "number-format",
+      "column": "Bun AOT",
+      "identity": "4abfbec817fe85d10436fc66949fc1795f3bba5d35389bcd65e5331e75ed1885",
+      "warmup": 52697,
+      "reps": 4791,
+      "per_operation_instructions": 21205.260905865165,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:43:01.392Z"
+    },
+    {
+      "row": "number-format",
+      "column": "Bun JIT",
+      "identity": "405a0a26b1408aa92184feeff1e983c909d730d0b1887e5d53203daef2064915",
+      "warmup": 44811,
+      "reps": 4482,
+      "per_operation_instructions": 24475.751227130746,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:43:00.354Z"
+    },
+    {
+      "row": "number-format",
+      "column": "Java",
+      "identity": "58e23555f92f3878862d04ca3c0bd505efa6a63792ea57a2f6d457d8bd280416",
+      "warmup": 32651,
+      "reps": 3266,
+      "per_operation_instructions": 33804.96631965708,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:42:56.609Z"
+    },
+    {
+      "row": "number-format",
+      "column": "node",
+      "identity": "f405ab0afd26f0ade151d1f2892590e82eb5586ae8b0e72faff9501eebc6c41d",
+      "warmup": 26255,
+      "reps": 2626,
+      "per_operation_instructions": 41865.91622239147,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:42:59.282Z"
+    },
+    {
+      "row": "number-format",
+      "column": "nts JVM",
+      "identity": "ea628479b4f3e0f5cf17477b204129980c3f11a330ee502818dde048a9611636",
+      "warmup": 32518,
+      "reps": 10032,
+      "per_operation_instructions": 33831.634768740034,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:42:52.647Z"
+    },
+    {
+      "row": "number-format-double",
+      "column": "Bun AOT",
+      "identity": "81af25056a3a7730416feb37a70df7fcf4aab2561b635962fc045d9f1d77c7c1",
+      "warmup": 12471,
+      "reps": 1134,
+      "per_operation_instructions": 99026.3253968254,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:43:51.756Z"
+    },
+    {
+      "row": "number-format-double",
+      "column": "Bun JIT",
+      "identity": "aa2087733df75d2dbe9f77e51d4ce0abfd08bd888a428bb317a9066bba20a269",
+      "warmup": 11584,
+      "reps": 1159,
+      "per_operation_instructions": 94802.15099223469,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:43:49.576Z"
+    },
+    {
+      "row": "number-format-double",
+      "column": "Java",
+      "identity": "e3312ea546a8e2c0281d312be622a01303ff94f1d315d39a08d8bebbb55a2176",
+      "warmup": 45824,
+      "reps": 45824,
+      "per_operation_instructions": 141858.30027932962,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:43:43.425Z"
+    },
+    {
+      "row": "number-format-double",
+      "column": "node",
+      "identity": "0bb9dd1eb26c75388b0ad79692d70a6c3269648d940e67282c7e1698217793c8",
+      "warmup": 20000,
+      "reps": 10656,
+      "per_operation_instructions": 176378.36477102104,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:43:47.530Z"
+    },
+    {
+      "row": "number-format-double",
+      "column": "nts JVM",
+      "identity": "5958e7eaf2a80a51015665c3f105445129c2d8c44d373a5085a3817d114e596d",
+      "warmup": 20000,
+      "reps": 2928,
+      "per_operation_instructions": 149183.46960382513,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:43:33.213Z"
+    },
+    {
+      "row": "number-format-significant",
+      "column": "Bun AOT",
+      "identity": "cedadb519aafc3202cc858dcd65e3b8a4a0761c5427858d4626122b3639fecc4",
+      "warmup": 4719,
+      "reps": 429,
+      "per_operation_instructions": 261685.72727272726,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:44:33.884Z"
+    },
+    {
+      "row": "number-format-significant",
+      "column": "Bun JIT",
+      "identity": "e5ce0fd088e07c4342dbedd2309badb5c8b3525b2017bbba0c43262968682928",
+      "warmup": 3383,
+      "reps": 339,
+      "per_operation_instructions": 323977.8377581121,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:44:31.670Z"
+    },
+    {
+      "row": "number-format-significant",
+      "column": "node",
+      "identity": "aa6e91134774f31f32496abc8248172040c4b5e32e17ff671097162b26ee2686",
+      "warmup": 3030,
+      "reps": 303,
+      "per_operation_instructions": 342216.41254125413,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:44:29.471Z"
+    },
+    {
+      "row": "number-format-significant",
+      "column": "nts JVM",
+      "identity": "c74378646577915d903bcf51999b563c1569fe2a9b501e44f2285d7f78a0051a",
+      "warmup": 20000,
+      "reps": 3072,
+      "per_operation_instructions": 286495.9925130208,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:44:26.331Z"
+    },
+    {
+      "row": "objects",
+      "column": "Bun AOT",
+      "identity": "1c6e489a8217a67c6899a7f4672bae95ec0818054ade924cbbd62fc0ef6688f2",
+      "warmup": 19584,
+      "reps": 1781,
+      "per_operation_instructions": 56951.58338012353,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:45:11.246Z"
+    },
+    {
+      "row": "objects",
+      "column": "Bun JIT",
+      "identity": "1019ba797a4e647655b6fa12280b9d4028e681079646fe353f8fde9e80bf523e",
+      "warmup": 19131,
+      "reps": 1914,
+      "per_operation_instructions": 57505.85736677116,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:45:10.057Z"
+    },
+    {
+      "row": "objects",
+      "column": "Java",
+      "identity": "4e96501f37f7257458eb48ada2ee60fbd06953a5a6f14b744f09af2819d9c50a",
+      "warmup": 40637,
+      "reps": 4064,
+      "per_operation_instructions": 26827.945866141734,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:45:06.365Z"
+    },
+    {
+      "row": "objects",
+      "column": "node",
+      "identity": "cdcf3a51e445b99a0effe3736ee7c787ab5472ab7bf917eadd9f046c6eed6327",
+      "warmup": 9516,
+      "reps": 952,
+      "per_operation_instructions": 115156.77626050421,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:45:09.030Z"
+    },
+    {
+      "row": "objects",
+      "column": "nts JVM",
+      "identity": "fc9887fc8c798f1ef00c0e2b8e8204516724aa8e856e6816b223e6e70db8de97",
+      "warmup": 41534,
+      "reps": 4154,
+      "per_operation_instructions": 26849.11169956668,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:45:03.767Z"
+    },
+    {
+      "row": "octane-box2d",
+      "column": "Bun AOT",
+      "identity": "6ada7f3a5a28cb226f31b5053e04d2e66928d50dc5142e46011e8f470ed952c3",
+      "warmup": 8,
+      "reps": 1,
+      "per_operation_instructions": 137399671,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:46:42.182Z"
+    },
+    {
+      "row": "octane-box2d",
+      "column": "Bun JIT",
+      "identity": "22119484f25220961fdbb3d886a207acac436b46b5a55a5618c6596e76acbea8",
+      "warmup": 11347,
+      "reps": 16,
+      "per_operation_instructions": 36682567.3125,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:46:39.239Z"
+    },
+    {
+      "row": "octane-box2d",
+      "column": "node",
+      "identity": "2fbec9af28b8b368119ff16ecd80e96d09906d3eb88539293af053c667768d20",
+      "warmup": 13993,
+      "reps": 32,
+      "per_operation_instructions": 28585270.90625,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:46:08.576Z"
+    },
+    {
+      "row": "octane-crypto",
+      "column": "Bun AOT",
+      "identity": "9a5bf7449b3d6e5699c86e4c7425e102dd429487a2277e7a88a6c1bd8bc529a5",
+      "warmup": 10,
+      "reps": 1,
+      "per_operation_instructions": 123853645,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:47:40.114Z"
+    },
+    {
+      "row": "octane-crypto",
+      "column": "Bun JIT",
+      "identity": "3621a70406bbb6ac723084b46d4e1ff5d2a08b0e65f8ec7e1c1420f4cad68d24",
+      "warmup": 10117,
+      "reps": 48,
+      "per_operation_instructions": 39560287.479166664,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:47:37.893Z"
+    },
+    {
+      "row": "octane-crypto",
+      "column": "node",
+      "identity": "32bbe0a56f59b5fb35c1fea6d0e1fcb828fda2a654e90e7045a6066124bc429e",
+      "warmup": 22,
+      "reps": 3,
+      "per_operation_instructions": 50386813,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:46:49.189Z"
+    },
+    {
+      "row": "optional-chain",
+      "column": "Bun AOT",
+      "identity": "03e29a3e4c93369b085ad2a5fb37e20a8d8355f3b6e15b0ffc1f873e4357c858",
+      "warmup": 204,
+      "reps": 19,
+      "per_operation_instructions": 5281441.105263158,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:29.557Z"
+    },
+    {
+      "row": "optional-chain",
+      "column": "Bun JIT",
+      "identity": "31eba6c5e460ec39bca7882c13bb68d3ba65e8f5e746ede785b037c8510ca691",
+      "warmup": 258,
+      "reps": 26,
+      "per_operation_instructions": 4218678.153846154,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:26.375Z"
+    },
+    {
+      "row": "optional-chain",
+      "column": "Java",
+      "identity": "b457bd710e4d2615b9ad4796a278e433b6066b91b4394adbd52b4149d37f7ade",
+      "warmup": 1128,
+      "reps": 304,
+      "per_operation_instructions": 975538.7730263158,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:19.205Z"
+    },
+    {
+      "row": "optional-chain",
+      "column": "node",
+      "identity": "648d7f19711d2b4f0d0ecf0c9cf9f7a667b7552a74f3564bc405fe7ac63f5e71",
+      "warmup": 127,
+      "reps": 12,
+      "per_operation_instructions": 8511006.166666666,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:22.602Z"
+    },
+    {
+      "row": "optional-chain",
+      "column": "nts JVM",
+      "identity": "56718292bea7e1025832f031a5f346936db77e7f1798efd23f456aefa880261c",
+      "warmup": 611,
+      "reps": 62,
+      "per_operation_instructions": 1800925.5161290322,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:07.742Z"
+    },
+    {
+      "row": "parse-int-runtime",
+      "column": "Bun AOT",
+      "identity": "9f58ffe0e9518824594fd5bbd39e39fcfeb635da7dde211a6386b40a2001300d",
+      "warmup": 34833,
+      "reps": 3167,
+      "per_operation_instructions": 32412.610356804547,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:58.367Z"
+    },
+    {
+      "row": "parse-int-runtime",
+      "column": "Bun JIT",
+      "identity": "050d199ce5ce933fce1e5b84adaef4f0666a0535fc12baa8331f73580834e8bb",
+      "warmup": 42704,
+      "reps": 42704,
+      "per_operation_instructions": 35534.49196796553,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:57.443Z"
+    },
+    {
+      "row": "parse-int-runtime",
+      "column": "node",
+      "identity": "d27e92e8ef6282dcff023184a571c1fbac15e263f7dd986f58ec39e76dd71604",
+      "warmup": 14178,
+      "reps": 1418,
+      "per_operation_instructions": 77269.70310296192,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:55.670Z"
+    },
+    {
+      "row": "parse-int-runtime",
+      "column": "nts JVM",
+      "identity": "64fd2fad236945e088f1f879ed48c65b8a5ca6ae02680fd93b0a827a596fbe66",
+      "warmup": 31394,
+      "reps": 3140,
+      "per_operation_instructions": 36196.37261146497,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:48:53.135Z"
+    },
+    {
+      "row": "record-word-counts",
+      "column": "Bun AOT",
+      "identity": "97962fbf22a54c12947f559edd42f65d27cc7ac44a684a86a8b3206f1865ed9e",
+      "warmup": 13632,
+      "reps": 1364,
+      "per_operation_instructions": 80656.32697947214,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:49:42.546Z"
+    },
+    {
+      "row": "record-word-counts",
+      "column": "Bun JIT",
+      "identity": "50e540226970d1b14016f5e615ff12d5cfe94a4fc94365062a34bd1e7e3b80c6",
+      "warmup": 9276,
+      "reps": 928,
+      "per_operation_instructions": 168788.51077586206,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:49:41.031Z"
+    },
+    {
+      "row": "record-word-counts",
+      "column": "Java",
+      "identity": "d56f15ca9216605cdebde9b0069e72d7180c628c0a2edcce2746dd54700ac12e",
+      "warmup": 11164,
+      "reps": 1117,
+      "per_operation_instructions": 96793.74932855864,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:49:36.587Z"
+    },
+    {
+      "row": "record-word-counts",
+      "column": "node",
+      "identity": "86e39d1853543e6b3e3f216f925b7ecc1b03351215691f7583f5340161d5a33c",
+      "warmup": 4290,
+      "reps": 429,
+      "per_operation_instructions": 256003.96503496505,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:49:39.584Z"
+    },
+    {
+      "row": "record-word-counts",
+      "column": "nts JVM",
+      "identity": "8633c2ba83fc71af6bed17436e041b16b6d0ff6392ac1d0a447c6ae96418a11c",
+      "warmup": 5386,
+      "reps": 539,
+      "per_operation_instructions": 195018.2857142857,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:49:32.545Z"
+    },
+    {
+      "row": "regexp-property-letters",
+      "column": "Bun AOT",
+      "identity": "e200c0c1a97d289b86df4572af48a4af74abea4c0a803d68ea0b255234bc9774",
+      "warmup": 1462,
+      "reps": 133,
+      "per_operation_instructions": 763533.030075188,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:50:14.152Z"
+    },
+    {
+      "row": "regexp-property-letters",
+      "column": "Bun JIT",
+      "identity": "19ce360f42e5e7e274c0d5f6c23958db92147ccc031ed39eba99cb4c8e111512",
+      "warmup": 1666,
+      "reps": 167,
+      "per_operation_instructions": 662210.7185628742,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:50:11.047Z"
+    },
+    {
+      "row": "regexp-property-letters",
+      "column": "node",
+      "identity": "5bdd9bb11a3398339d316aa61c1eecce793bd5d75c5af5ebe89d2b908d08fb47",
+      "warmup": 921,
+      "reps": 93,
+      "per_operation_instructions": 1174633.4516129033,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:50:08.196Z"
+    },
+    {
+      "row": "release-acyclic",
+      "column": "Bun AOT",
+      "identity": "3d6c7495d3f7024bce8f167ea8e30e1c201018f6d95f991651ed8b60ed0b69f6",
+      "warmup": 2195,
+      "reps": 220,
+      "per_operation_instructions": 502987.7227272727,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:51:14.642Z"
+    },
+    {
+      "row": "release-acyclic",
+      "column": "Bun JIT",
+      "identity": "a229ffbea4149f9a85c391281ebbb65716edc1525507fb5a1450c24413b5fc56",
+      "warmup": 2178,
+      "reps": 218,
+      "per_operation_instructions": 521388.04128440365,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:51:10.285Z"
+    },
+    {
+      "row": "release-acyclic",
+      "column": "Java",
+      "identity": "9656bab9ded10f77012c83077397545c875a92ae49a0975b98e99b9b2dce4433",
+      "warmup": 20000,
+      "reps": 5504,
+      "per_operation_instructions": 412246.9807412791,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:51:01.387Z"
+    },
+    {
+      "row": "release-acyclic",
+      "column": "node",
+      "identity": "936baee47951b2be5be08d0549ca87058c2328162862d01860d7ee2065fecd1e",
+      "warmup": 968,
+      "reps": 97,
+      "per_operation_instructions": 1043002.5360824743,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:51:06.124Z"
+    },
+    {
+      "row": "release-acyclic",
+      "column": "nts JVM",
+      "identity": "811bd6bf97b90815533eb567b61712f04208324a54f2987cf1963e1acbfa6716",
+      "warmup": 20000,
+      "reps": 3024,
+      "per_operation_instructions": 611291.4229497354,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:50:52.900Z"
+    },
+    {
+      "row": "sort-objects",
+      "column": "Bun AOT",
+      "identity": "3eee1390289587c3bf768befe58db1173f0f366fd412feec0db6a7ead8474a45",
+      "warmup": 1673,
+      "reps": 153,
+      "per_operation_instructions": 662212.0980392157,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:52:20.162Z"
+    },
+    {
+      "row": "sort-objects",
+      "column": "Bun JIT",
+      "identity": "15c2287848d5f7f6dc72cea3cb4bef18f0eee53fb2feb743826e8f8a73a0f862",
+      "warmup": 20000,
+      "reps": 1840,
+      "per_operation_instructions": 896587.6891304348,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:52:16.646Z"
+    },
+    {
+      "row": "sort-objects",
+      "column": "Java",
+      "identity": "a84dcea67248b4e0f52de7e974b98f69809ca26fe1f3312f3d2a3908cb7c36aa",
+      "warmup": 20000,
+      "reps": 10240,
+      "per_operation_instructions": 454979.9515625,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:52:06.783Z"
+    },
+    {
+      "row": "sort-objects",
+      "column": "node",
+      "identity": "ee6f6d58f6a718132f5aa686e6ab4d4ee28d929056bd5838f2b6effe02eac85a",
+      "warmup": 20000,
+      "reps": 1168,
+      "per_operation_instructions": 1479363.415239726,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:52:12.803Z"
+    },
+    {
+      "row": "sort-objects",
+      "column": "nts JVM",
+      "identity": "03d0bcf2d7d5bc677726745ad04446ee98d0d22b41cd265d6ad4db4303e3b9e3",
+      "warmup": 20000,
+      "reps": 2048,
+      "per_operation_instructions": 581585.5317382812,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:51:57.914Z"
+    },
+    {
+      "row": "str-index-of",
+      "column": "Bun AOT",
+      "identity": "3be8baaa3531f7705fd0076fd01e0ccfa01729e9a95f887095ab9a55a6cbc703",
+      "warmup": 9401,
+      "reps": 855,
+      "per_operation_instructions": 117951.23157894737,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:53:11.629Z"
+    },
+    {
+      "row": "str-index-of",
+      "column": "Bun JIT",
+      "identity": "c31379cdb0b0b26d6085d6f69125626f4271671bff308cefc6da0bbd65976174",
+      "warmup": 6578,
+      "reps": 658,
+      "per_operation_instructions": 163435.8829787234,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:53:09.021Z"
+    },
+    {
+      "row": "str-index-of",
+      "column": "node",
+      "identity": "7184226eeeaa69345a63393f27ae26c080c5e2f8e2c9111d0dcf2009dea1126f",
+      "warmup": 5069,
+      "reps": 507,
+      "per_operation_instructions": 217573.72386587772,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:53:06.985Z"
+    },
+    {
+      "row": "str-index-of",
+      "column": "nts JVM",
+      "identity": "6bd0cd6b83815fd2d5bb6eeba691d7edcbe55d60f2538756630804ea2b5a0816",
+      "warmup": 16587,
+      "reps": 1659,
+      "per_operation_instructions": 66409.78239903557,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:53:02.716Z"
+    },
+    {
+      "row": "str-slice-keep",
+      "column": "Bun AOT",
+      "identity": "6db797f9482102960532952dca13d7df729b1f027952b53c76d43344cc442794",
+      "warmup": 16211,
+      "reps": 1474,
+      "per_operation_instructions": 68047.83514246947,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:54:16.833Z"
+    },
+    {
+      "row": "str-slice-keep",
+      "column": "Bun JIT",
+      "identity": "0f4a4e2edf094e58ccb46e02c79c2ffeaaba29ca6812f26b28f9b7d4344530ea",
+      "warmup": 8524,
+      "reps": 853,
+      "per_operation_instructions": 129251.26494724501,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:54:14.917Z"
+    },
+    {
+      "row": "str-slice-keep",
+      "column": "node",
+      "identity": "4d25086ffa1f4cc6b3ab6cd56885ab0f73cfdf982c979721f2cf89d1372bebb6",
+      "warmup": 10641,
+      "reps": 1065,
+      "per_operation_instructions": 104145.63849765259,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:54:13.006Z"
+    },
+    {
+      "row": "str-slice-keep",
+      "column": "nts JVM",
+      "identity": "fbf93d2271692dc0c598c0a99dc19a679d4bf14fcbd245e6d7df04aa4c77a3e7",
+      "warmup": 7828,
+      "reps": 960,
+      "per_operation_instructions": 139364.73333333334,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:54:09.528Z"
+    },
+    {
+      "row": "str-template",
+      "column": "Bun AOT",
+      "identity": "9e1df40b1541a117f1f4c3747aead3c1ac6d8703fe4b4e72fd5c1bc7fc86be5a",
+      "warmup": 4971,
+      "reps": 452,
+      "per_operation_instructions": 255971.71017699115,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:55:59.505Z"
+    },
+    {
+      "row": "str-template",
+      "column": "Bun JIT",
+      "identity": "0d0a6b2f43ef4f608062816b83cfd5509dddd9ce6fc008c495e0fc259ed0d4d0",
+      "warmup": 1762,
+      "reps": 177,
+      "per_operation_instructions": 623531.3446327683,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:55:52.624Z"
+    },
+    {
+      "row": "str-template",
+      "column": "node",
+      "identity": "056b4636663a1f824ad37c18e32d6ee5704da0457e34acfd01ce84114d0a4151",
+      "warmup": 2242,
+      "reps": 225,
+      "per_operation_instructions": 520763.9911111111,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:55:41.730Z"
+    },
+    {
+      "row": "str-template",
+      "column": "nts JVM",
+      "identity": "117c0e55798bd9641817736d411efe379618c236286c80832e8bcb941e1de3e0",
+      "warmup": 20000,
+      "reps": 17920,
+      "per_operation_instructions": 245588.2486049107,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:55:24.425Z"
+    },
+    {
+      "row": "strings",
+      "column": "Bun AOT",
+      "identity": "48a0a13de332eb66c7e34d691e7811c271c5f6b6bf4813177bac72ef0362ec1b",
+      "warmup": 8464,
+      "reps": 770,
+      "per_operation_instructions": 130664.1909090909,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:59:15.893Z"
+    },
+    {
+      "row": "strings",
+      "column": "Bun JIT",
+      "identity": "5e4e30b6794fb4942b0791e3a48f9d5ede32d592599aba57de8f6d50ad73144d",
+      "warmup": 16361,
+      "reps": 1637,
+      "per_operation_instructions": 78120.9303604154,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:59:13.944Z"
+    },
+    {
+      "row": "strings",
+      "column": "Java",
+      "identity": "56fb092e89080c7e243ce72ea6110b1d4c9dc816f12dac5d068ee9becf07ce09",
+      "warmup": 34007,
+      "reps": 3401,
+      "per_operation_instructions": 32641.839164951485,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:59:08.168Z"
+    },
+    {
+      "row": "strings",
+      "column": "node",
+      "identity": "08c1ca4ce185b3c7c3b444d000c07fecd0abab896e25f77d46d7c8b27632462e",
+      "warmup": 8937,
+      "reps": 894,
+      "per_operation_instructions": 123076.14317673378,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:59:12.153Z"
+    },
+    {
+      "row": "strings",
+      "column": "nts JVM",
+      "identity": "6c7697629593dbf85b41577b6345f44fd198af977a8803e8b37900023ad7353f",
+      "warmup": 33187,
+      "reps": 3319,
+      "per_operation_instructions": 33375.50195842121,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:59:00.866Z"
+    },
+    {
+      "row": "upcast",
+      "column": "Bun AOT",
+      "identity": "12ac8c1a73ff357b61ef30651209814e0c9465a90ca97d05a0d3a8dbeb81ecb8",
+      "warmup": 4095,
+      "reps": 373,
+      "per_operation_instructions": 276324,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T19:00:13.663Z"
+    },
+    {
+      "row": "upcast",
+      "column": "Bun JIT",
+      "identity": "a18bbb85cb0abf819f358af001285eda9acb57aca528a427b5e674a026124233",
+      "warmup": 5485,
+      "reps": 549,
+      "per_operation_instructions": 204554.25318761385,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T19:00:11.202Z"
+    },
+    {
+      "row": "upcast",
+      "column": "Java",
+      "identity": "68802f8ada87360dc7bd67b28830679e4398820b1bbdd54fac2953e75187c88d",
+      "warmup": 5536,
+      "reps": 554,
+      "per_operation_instructions": 209083.06859205777,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T19:00:04.058Z"
+    },
+    {
+      "row": "upcast",
+      "column": "node",
+      "identity": "1fe6d105e46437b0fbfd939d7660645bde67804659f7b34cdb76034279cecc1a",
+      "warmup": 3539,
+      "reps": 354,
+      "per_operation_instructions": 311003.7570621469,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T19:00:08.934Z"
+    },
+    {
+      "row": "upcast",
+      "column": "nts JVM",
+      "identity": "3fdcc97a7300a93f0026eb1283f45cb360965ffbb95486d5c3aae88d644eb038",
+      "warmup": 20000,
+      "reps": 8208,
+      "per_operation_instructions": 237409.51803118907,
+      "commit": "3698ac232f620a9389d83394b8b6e32cc90128db",
+      "measured_at": "2026-12-23T18:59:57.944Z"
+    }
+  ]
+}
