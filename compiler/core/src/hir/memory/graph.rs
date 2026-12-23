@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 
+use super::super::HirType;
 use super::super::contents::{Tags, Unknown, ValueFact};
 use super::Reason;
 use super::id_set::IdSet;
@@ -575,6 +576,20 @@ pub(super) struct Graph {
     pub alias_limit: usize,
     lifetime_scopes: bool,
     seal_collection_payloads: bool,
+    /// One empty node shared by scalar HIR values when the consumer reads
+    /// only references. It has no facts, copies, watches or worklist events.
+    inert: Option<Node>,
+}
+
+/// Whether prepared HIR's backend representation can carry a reference the
+/// graph tracks. Erased values use the boxed representation even on a path
+/// that supplies a number. Native pointers also have allocation identities.
+fn reference_representation(ty: &HirType) -> bool {
+    match ty {
+        HirType::PossiblyUndefined(payload) => reference_representation(payload),
+        HirType::NativePointer(_) => true,
+        ty => ty.may_hold_a_reference(),
+    }
 }
 
 impl Graph {
@@ -629,7 +644,28 @@ impl Graph {
             alias_limit: 8,
             lifetime_scopes: false,
             seal_collection_payloads: false,
+            inert: None,
         }
+    }
+
+    /// The frame plan reads the graph's reference facts. Select that mode
+    /// before building any constraints. The report and contents consumers
+    /// retain distinct nodes and payload facts for every value.
+    pub(super) fn omit_scalar_payloads(&mut self) {
+        debug_assert!(self.inert.is_none() && self.payloads.is_empty());
+        debug_assert!(!self.seal_collection_payloads);
+        self.inert = Some(self.node());
+    }
+
+    pub(super) fn value_node(&mut self, ty: &HirType) -> Node {
+        match self.inert {
+            Some(inert) if !reference_representation(ty) => inert,
+            _ => self.node(),
+        }
+    }
+
+    pub(super) fn is_inert(&self, node: Node) -> bool {
+        self.inert == Some(node)
     }
 
     /// The memory report needs activation-qualified slots and escapes. The
@@ -725,6 +761,9 @@ impl Graph {
     }
 
     pub(super) fn insert(&mut self, value: Node, object: Object) {
+        if self.is_inert(value) {
+            return;
+        }
         let object = self.representative(object);
         if !self.charge() {
             return;
@@ -967,7 +1006,7 @@ impl Graph {
     }
 
     pub(super) fn open(&mut self, value: Node) {
-        if !self.charge() || self.values[value].opened {
+        if self.is_inert(value) || !self.charge() || self.values[value].opened {
             return;
         }
         self.values[value].opened = true;
@@ -985,7 +1024,7 @@ impl Graph {
     }
 
     pub(super) fn payload(&mut self, value: Node, payload: ValueFact) {
-        if !self.charge() {
+        if self.inert.is_some() || !self.charge() {
             return;
         }
         let Some(index) = self.values[value].payload else {
@@ -1031,7 +1070,12 @@ impl Graph {
     }
 
     pub(super) fn copy(&mut self, from: Node, into: Node) {
-        if from == into || self.values[from].copies.contains(&into) || !self.edge() {
+        if from == into
+            || self.is_inert(from)
+            || self.is_inert(into)
+            || self.values[from].copies.contains(&into)
+            || !self.edge()
+        {
             return;
         }
         self.values[from].copies.insert(into);
@@ -1046,10 +1090,11 @@ impl Graph {
 
     /// `into` holds the number `from` holds, as a double.
     pub(super) fn number_view(&mut self, from: Node, into: Node) {
-        if self
-            .number_views
-            .get(&from)
-            .is_some_and(|views| views.contains(&into))
+        if self.inert.is_some()
+            || self
+                .number_views
+                .get(&from)
+                .is_some_and(|views| views.contains(&into))
             || !self.edge()
         {
             return;
@@ -1066,8 +1111,15 @@ impl Graph {
 
     pub(super) fn store(&mut self, base: Node, slot: Slot, from: Node) {
         let from = if let Some(origin) = self.event {
-            let version = self.node();
-            self.copy(from, version);
+            // Scalar stores still contribute their write event and
+            // materialize a slot. Their version carries no reference.
+            let version = if self.is_inert(from) {
+                from
+            } else {
+                let version = self.node();
+                self.copy(from, version);
+                version
+            };
             self.stores.push(super::events::Store {
                 origin,
                 base,
@@ -1082,7 +1134,7 @@ impl Graph {
     }
 
     fn watch(&mut self, base: Node, watch: &Watch) {
-        if !self.edge() {
+        if self.is_inert(base) || !self.edge() {
             return;
         }
         if let Some(index) = self.values[base].watches {
@@ -1115,7 +1167,7 @@ impl Graph {
                 }
                 Watch::Store { from, .. } => {
                     self.open(from);
-                    if self.escaped.insert(from) {
+                    if !self.is_inert(from) && self.escaped.insert(from) {
                         self.escapes.push(from);
                     }
                 }

@@ -446,6 +446,112 @@ mod tests {
         );
     }
 
+    /// A number boxed into an erased value, stored into an object's field and
+    /// read back. Only the unboxed double lacks a reference.
+    fn boxed_number_program() -> Program {
+        let holder = HirType::Managed(ManagedType::Object(crate::hir::TypeId(0)));
+        let mut main = function(
+            "main".to_owned(),
+            vec![
+                OpKind::ConstFloat(2.0),
+                OpKind::Erase {
+                    value: ValueId(0),
+                    absent: Absent::Impossible,
+                    slots: Absent::Impossible,
+                },
+                OpKind::ObjectNew { frame: false },
+                OpKind::FieldSet {
+                    object: ValueId(2),
+                    field: 0,
+                    value: ValueId(1),
+                },
+                OpKind::FieldGet {
+                    object: ValueId(2),
+                    field: 0,
+                },
+            ],
+        );
+        main.values[0].ty = HirType::NUMBER;
+        main.values[1].ty = HirType::Erased;
+        main.values[2].ty = holder.clone();
+        main.values[4].ty = HirType::Erased;
+        main.return_type = holder;
+        main.blocks[0].terminator = Terminator::Return(Some(ValueId(2)));
+        main.exported = true;
+        Program {
+            layouts: vec![Layout {
+                types: vec![crate::hir::TypeId(0)],
+                name: "Holder".to_owned(),
+                fields: vec![crate::hir::Field {
+                    name: "value".into(),
+                    ty: HirType::Erased,
+                    written: None,
+                    declared_by: None,
+                    readonly: false,
+                }],
+                methods: BTreeMap::new(),
+                interfaces: Vec::new(),
+                base: None,
+            }],
+            funcs: vec![main],
+            ..Program::default()
+        }
+    }
+
+    #[test]
+    fn boxed_number_in_an_erased_slot_keeps_its_node() {
+        let program = boxed_number_program();
+        let build = solve_placement(&program, Limits::default(), false, false);
+        assert!(build.graph.failure.is_none());
+        let values = &build.contexts[0].values;
+        let boxed = values[&ValueId(1)];
+        let loaded = values[&ValueId(4)];
+        assert!(
+            !build.graph.is_inert(boxed),
+            "number boxed into an erased value"
+        );
+        assert!(
+            !build.graph.is_inert(loaded),
+            "number read from an erased slot"
+        );
+        assert_ne!(boxed, loaded);
+    }
+
+    #[test]
+    fn number_through_any_preserves_the_reference_store() {
+        let program = boxed_number_program();
+        let build = solve_placement(&program, Limits::default(), false, false);
+        assert!(build.graph.failure.is_none());
+        let values = &build.contexts[0].values;
+        let store = build
+            .graph
+            .stores
+            .iter()
+            .find(|store| store.origin.value == ValueId(3) && store.base == values[&ValueId(2)])
+            .expect("the erased field store");
+        assert!(
+            !build.graph.is_inert(store.version),
+            "the erased store's version"
+        );
+    }
+
+    #[test]
+    fn the_frame_plan_omits_a_plain_f64_but_the_report_reads_its_payload() {
+        let program = boxed_number_program();
+        let plain = ValueId(0);
+        let placement = solve_placement(&program, Limits::default(), false, false);
+        let node = placement.contexts[0].values[&plain];
+        assert!(placement.graph.is_inert(node));
+        assert!(placement.graph.payload_fact(node).is_none());
+        let report = solve_placement(&program, Limits::default(), false, true);
+        let node = report.contexts[0].values[&plain];
+        assert!(!report.graph.is_inert(node));
+        assert_eq!(
+            report.graph.payload_fact(node),
+            Some(ValueFact::number(facts::Facts::constant(2.0)))
+        );
+    }
+
     fn context(effects: Effects) -> Context {
         Context {
             function: 0,
@@ -3204,13 +3310,26 @@ pub(super) fn placement(
     cycles: Option<&super::super::Cycles>,
     observe: bool,
 ) -> Placement {
-    solve(Builder::with_foreign_counts(
+    solve_placement(program, limits, foreign_counts, observe)
+        .finish_placement(provider, cycles, observe)
+}
+
+fn solve_placement(
+    program: &Program,
+    limits: Limits,
+    foreign_counts: bool,
+    observe: bool,
+) -> Builder<'_> {
+    let mut build = Builder::with_foreign_counts(
         program,
         limits,
         Purpose::MemoryReport,
         foreign_counts.into(),
-    ))
-    .finish_placement(provider, cycles, observe)
+    );
+    if !observe {
+        build.graph.omit_scalar_payloads();
+    }
+    solve(build)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5585,10 +5704,10 @@ impl<'p> Builder<'p> {
             .chain(self.parameters[function].iter().map(|(id, _)| id))
             .copied()
             .collect();
-        let arena_len = self.program.funcs[function].values.len();
+        let func = &self.program.funcs[function];
         live.into_iter()
-            .filter(|id| (id.0 as usize) < arena_len)
-            .map(|id| (id, self.graph.node()))
+            .filter(|id| (id.0 as usize) < func.values.len())
+            .map(|id| (id, self.graph.value_node(&func.value(id).ty)))
             .collect()
     }
 
