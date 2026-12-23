@@ -528,13 +528,37 @@ their names, in the arguments and in every hashed byte, so one content in
 another tree has one identity. A recorded point goes stale exactly when one
 of these changes: a new comparator or JDK build, a changed source, entry,
 harness or emitted class, a changed argument, a C library or C++ runtime
-update, another CPU model, or any edit to the count driver. What a counted
-process also reads stays outside it: `/proc` and `/sys` (kernel state and
-its cgroup's bounds, which bound the work without being its input), the
-locale, time zone and name-service files the counted environment fixes and
-a process reads once at startup, and Bun's transpiler cache, derived from
-the hashed sources by the hashed engine. A stale point is never read; its cell runs the full
-protocol above and records the point it settles at.
+update, another CPU model, or any edit to the count driver. A stale point is
+never read; its cell runs the full protocol above and records the point it
+settles at.
+
+The count driver's bytes belong to the identity on purpose. The driver
+decides what a count is (its windows, its judgment, its marks), so a point
+recorded by one driver says nothing about another's. Every edit to
+`count-driver.ts` therefore makes every recorded point stale, and the table
+is recorded again from a full count at the new driver (about two hours of
+the machine's CPU for every row). That is the intended cost: never leave the
+driver out of the identity, nor hash only part of it, to keep points alive
+across an edit.
+
+A counted process also opens files outside the identity. Each class is
+listed here with why it is not an input to the counted work; a new
+dependency of a row (TLS, say, or a file a harness starts reading) appears
+as a change to this list:
+
+| Opened | Why it stays outside |
+| --- | --- |
+| `/proc`, `/sys` | kernel state and the cgroup's bounds, which bound the work without being its input |
+| locale archive and `C.utf8` files, `gconv-modules.cache`, `/etc/localtime` | the counted environment fixes `LANG`, `LC_ALL` and `TZ`; read once at startup |
+| `/etc/passwd`, `/etc/nsswitch.conf` | the JVM resolves `user.name` once at startup |
+| `/etc/ld.so.cache` | the loader's index; the libraries it names are hashed |
+| `/etc/ssl/openssl.cnf` | node initializes OpenSSL at startup; no row uses TLS |
+| `/dev/null` | a device |
+| `/` and `/tmp/` | directory lookups above the workspace, where Bun looks for configuration its flags pin to the workspace's |
+| Bun's transpiler cache (`~/.bun/install/cache/@t@/*.pile`) | Bun keys each entry by the module's content (one content at two paths reads one entry; a changed byte makes another), so an entry is derived from the hashed sources by the hashed engine |
+| the count's control and acknowledgement FIFOs | the count's own channel |
+
+The list was taken from `strace` of one row's count in every JIT column.
 
 A count with a point counts once there: no probe and no confirmation. The
 hit keeps the whole settle judgment: it must resolve, its windows must
@@ -544,6 +568,17 @@ point would. A hit that fails any of them stays in its calibration with the
 reason, and the full protocol runs after it. Its calibration's `recorded`
 says how the point fared (`hit`, `mismatch` with `why`, or `miss`), under
 which identity and from where.
+
+A count at an unchanged identity therefore spends one launch on each JIT cell
+whose point holds, and no confirmation. A cell whose point does not hold in
+the new process (its windows do not settle against the reference, or it
+reads more than a tenth over the recorded operation) is a mismatch: its
+calibration names why, and it pays for the full protocol, confirmations
+included. Reuse is judged over the hit cells alone, against a pair of full
+counts of the same rows at the same driver. In each column, the hits'
+median and 90th-percentile |Δ| per operation, taken against the count that
+recorded their points, are at most that pair's, plus two basis points. The
+hits' signed median Δ lies within the pair's median.
 
 A count looks in its own store first, `<out>/count-settle/<identity>.json`
 under its build directory, then in the committed table,
