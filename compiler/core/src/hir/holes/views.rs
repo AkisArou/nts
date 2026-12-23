@@ -10,7 +10,11 @@
 //! So every place a value meets a slot of another type joins the element types
 //! at matching positions inside the two (an array's element, a promise's or a
 //! collection's payload, an object's fields by position, which is how base-first
-//! layout reads them), and holes are decided for a joined class at once. An
+//! layout reads them), and holes are decided for a joined class at once. Two
+//! array element types join only where their arrays can be one object: both
+//! references, or the same type. Every other meeting of two arrays is a
+//! conversion, which a holey array reaches only through the stop before an
+//! operation that does not know holes (`nts_array_dense`). An
 //! erased value can come back as any type it is compatible with, so each type
 //! erased meets each compatible type unerased, the same way.
 //!
@@ -387,7 +391,9 @@ impl<'p> Views<'p> {
             (_, HirType::Erased) => self.erase(found),
             (HirType::Managed(found), HirType::Managed(want)) => match (found, want) {
                 (ManagedType::Array(one), ManagedType::Array(other)) => {
-                    self.union(one, other);
+                    if one_storage(one, other) {
+                        self.union(one, other);
+                    }
                     self.join(one, other);
                 }
                 (ManagedType::Promise(one), ManagedType::Promise(other))
@@ -502,6 +508,21 @@ fn shape(ty: &HirType) -> Option<std::mem::Discriminant<ManagedType>> {
         HirType::Managed(managed) => Some(std::mem::discriminant(managed)),
         _ => None,
     }
+}
+
+/// Whether arrays of these two element types can be one array. An array's
+/// element width is its storage (`verify::compatible`), so a `number[]` met
+/// where an `unknown[]` is wanted is converted, never aliased: two objects,
+/// and a hole in one is not in the other. Only references, whose slots are
+/// all one pointer whatever the type says, can stand for each other with
+/// nothing between. Joining across storages put `number[]` and `unknown[]` in
+/// a grown reference class, and their reads then took a reference's hole
+/// check, which C refused to compile.
+///
+/// A managed slot is one pointer, `undefined` beside a reference included (its
+/// null), which is the slot `nts_array_set_length_ref` grows with the hole.
+fn one_storage(one: &HirType, other: &HirType) -> bool {
+    one == other || (one.is_managed() && other.is_managed())
 }
 
 fn element(ty: &HirType) -> Option<&HirType> {

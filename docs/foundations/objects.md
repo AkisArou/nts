@@ -233,7 +233,12 @@ a call's arguments and its callees' parameters (every implementation of a
 virtual or closure slot), returns, block edges, field, global and element
 stores and loads, conversions, a runtime helper's arrays, and each erased type
 with each compatible unerased one. Positions are matched inside the two types:
-an array's element, a payload, an object's fields by index. A packed type
+an array's element, a payload, an object's fields by index. Two element types
+join only where their arrays can be one object: the same type, or two
+references, whose slots are one pointer whatever the type says. An array's
+element width is its storage, so a `number[]` or an `unknown[]` that meets a
+grown `string[]` (an erased object's fields matched by index, say) is another
+array, never holey with it. A packed type
 compiles as if holes did not exist. `nts stats` lists a program's holey element
 types and what holding them cost.
 
