@@ -486,6 +486,8 @@ fn run() -> Result<()> {
         let counting = Counting {
             cpu: execution::count_cpu()?,
             out: out.clone(),
+            root: root.clone(),
+            reads: Vec::new(),
             settling: Settling::Aot,
             driver: match args.count_driver.as_deref() {
                 Some(path) => Utf8Path::new(path)
@@ -699,8 +701,25 @@ fn print_count_header(root: &Utf8Path, counting: &Counting) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let record = root.join(SETTLE_RECORD);
+    let recorded = match std::fs::read_to_string(&record) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+            .with_context(|| format!("reading {record}"))?["rows"]
+            .as_array()
+            .with_context(|| format!("{record} has no rows"))?
+            .len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error).with_context(|| format!("reading {record}")),
+    };
+    println!(
+        "settle warmups: {recorded} recorded in {SETTLE_RECORD}; this run's in {} (count-settle.ts)",
+        settle_store(&counting.out)
+    );
     Ok(())
 }
+
+/// The committed table of JIT cells' settle warmups (count-settle.ts).
+const SETTLE_RECORD: &str = "results/benchmarks/count-settle-warmups.json";
 
 /// Count every selected case and print its row: fixed work per column,
 /// counted off the measurement CPUs with no lock and no run record. A
@@ -2316,7 +2335,11 @@ fn host_columns(
         command
             .env("NTS_BENCH_COUNT", "1")
             .env("NTS_BENCH_COUNT_CPU", counting.cpu.to_string())
-            .env("NTS_BENCH_COUNT_OUT", counting.out.as_str());
+            .env("NTS_BENCH_COUNT_OUT", counting.out.as_str())
+            .env(
+                "NTS_BENCH_COUNT_SETTLE_STORE",
+                settle_store(&counting.out).as_str(),
+            );
         if let Settling::Jit {
             reference: Some(path),
         } = &counting.settling
@@ -2967,6 +2990,10 @@ fn run_driver(
     }
 
     let java = java_tool("java");
+    let counting = counting
+        .map(|counting| counting.on_java(&[("classes", dir)]))
+        .transpose()?;
+    let counting = counting.as_ref();
     measure_or_count(
         nts_codegen_jvm::toolchain::command(java)
             // Explicit rather than ergonomic: the default collector changes with
@@ -3067,6 +3094,14 @@ fn handwritten_java(
         bail!("javac: {}", String::from_utf8_lossy(&compiled.stderr));
     }
 
+    let mut reads = vec![("classes", dir.as_path())];
+    if let Some(ref classes) = awfy {
+        reads.push(("awfy-classes", classes.as_path()));
+    }
+    let counting = counting
+        .map(|counting| counting.on_java(&reads))
+        .transpose()?;
+    let counting = counting.as_ref();
     measure_or_count(
         nts_codegen_jvm::toolchain::command(java_tool("java"))
             .args(["-XX:+UseG1GC", "-Xms512m", "-Xmx512m"])
@@ -3652,6 +3687,11 @@ struct Counting {
     out: Utf8PathBuf,
     driver: Utf8PathBuf,
     settling: Settling,
+    /// The checkout, abstracted from a JIT column's identity (count-settle.ts).
+    root: Utf8PathBuf,
+    /// What a JIT column's counted process reads beyond its program, by
+    /// name: each is hashed into its identity (count-settle.ts, `SettleSpec`).
+    reads: Vec<(String, Utf8PathBuf)>,
 }
 
 /// How the count driver accepts a column once its count resolves
@@ -3678,7 +3718,87 @@ impl Settling {
     }
 }
 
+/// The folder of a counting run's settle points (count-settle.ts), under its
+/// build directory, beside its count folders.
+fn settle_store(out: &Utf8Path) -> Utf8PathBuf {
+    out.join("count-settle")
+}
+
+/// The JDK files a JVM column's counted process runs on: its build's release
+/// record, its VM and its class library image, from the `java.home` the
+/// `java` it runs reports (a `java` on PATH may be a version manager's shim).
+/// Asked once a run.
+fn jdk_reads() -> Result<Vec<(String, Utf8PathBuf)>> {
+    static HOME: std::sync::OnceLock<Result<Utf8PathBuf, String>> = std::sync::OnceLock::new();
+    let home = HOME
+        .get_or_init(|| java_home().map_err(|error| format!("{error:#}")))
+        .clone()
+        .map_err(anyhow::Error::msg)?;
+    [
+        ("jdk-release", "release"),
+        ("jdk-vm", "lib/server/libjvm.so"),
+        ("jdk-modules", "lib/modules"),
+    ]
+    .into_iter()
+    .map(|(name, path)| {
+        let path = home.join(path);
+        ensure!(path.is_file(), "the JDK at {home} has no {path}");
+        Ok((name.to_owned(), path))
+    })
+    .collect()
+}
+
+/// The `java.home` of the `java` a JVM column runs.
+fn java_home() -> Result<Utf8PathBuf> {
+    let output = nts_codegen_jvm::toolchain::command(java_tool("java"))
+        .args(["-XshowSettings:properties", "-version"])
+        .output()
+        .context("asking java for its java.home")?;
+    ensure!(
+        output.status.success(),
+        "java -XshowSettings:properties failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stderr);
+    let home = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("java.home = "))
+        .context("java reported no java.home")?;
+    Ok(Utf8PathBuf::from(home.trim()))
+}
+
 impl Counting {
+    /// The same counting for a JVM column whose counted process also reads
+    /// `reads` (its class directories) and its JDK (`jdk_reads`).
+    fn on_java(&self, reads: &[(&str, &Utf8Path)]) -> Result<Counting> {
+        let mut counting = self.clone();
+        counting.reads = jdk_reads().context(CountInstrument)?;
+        counting.reads.extend(
+            reads
+                .iter()
+                .map(|(name, path)| ((*name).to_owned(), path.to_path_buf())),
+        );
+        Ok(counting)
+    }
+
+    /// A JIT column's identity declaration for the count driver
+    /// (count-settle.ts `SettleSpec`): its row and column, what it reads, and
+    /// the checkout and build directory, which are abstracted.
+    fn settle_spec(&self, row: &str, column: &str) -> serde_json::Value {
+        let files: serde_json::Map<String, serde_json::Value> = self
+            .reads
+            .iter()
+            .map(|(name, path)| (name.clone(), serde_json::Value::from(path.as_str())))
+            .collect();
+        serde_json::json!({
+            "store": settle_store(&self.out),
+            "row": row,
+            "column": column,
+            "files": files,
+            "paths": {"root": self.root, "out": self.out},
+        })
+    }
+
     /// The same counting for a JIT column, held to its row's AOT reference.
     fn jit(&self, reference: Option<Utf8PathBuf>) -> Counting {
         Counting {
@@ -3730,9 +3850,9 @@ fn count(
     command: &mut std::process::Command,
     counting: &Counting,
     name: &str,
-    column: &str,
+    (column, label): (&str, &str),
 ) -> Result<Measured> {
-    let label: String = column
+    let label: String = label
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
@@ -3757,6 +3877,14 @@ fn count(
     }
     if let Some(directory) = command.get_current_dir() {
         owner.current_dir(directory);
+    }
+    // A JIT column declares its identity, so the driver can count it at its
+    // recorded settle point (count-settle.ts).
+    if let Settling::Jit { .. } = counting.settling {
+        owner.env(
+            "NTS_BENCH_COUNT_SETTLE",
+            counting.settle_spec(name, column).to_string(),
+        );
     }
     let output = owner
         .output()
@@ -3826,7 +3954,9 @@ fn measure_or_count(
     command.env_remove("NTS_HASH_KEY");
     match counting {
         // Timed for the row's phase record, outside the counted bracket.
-        Some(counting) => builds.observe(column, "count", || count(command, counting, name, label)),
+        Some(counting) => builds.observe(column, "count", || {
+            count(command, counting, name, (column, label))
+        }),
         None => measure(command),
     }
 }
@@ -4462,12 +4592,14 @@ mod tests {
                 out: dir.join(format!("out-{code}")),
                 driver,
                 settling: super::Settling::Aot,
+                root: dir.to_path_buf(),
+                reads: Vec::new(),
             };
             let Err(error) = super::count(
                 &mut std::process::Command::new("true"),
                 &counting,
                 "row",
-                "nts C",
+                ("nts C", "nts C"),
             ) else {
                 panic!("a failed driver counts nothing");
             };
@@ -4502,7 +4634,7 @@ mod tests {
         std::fs::write(
             &driver,
             format!(
-                "process.stderr.write('settling ' + process.argv[4] + ' then ' + process.argv[5]); process.exit({});\n",
+                "process.stderr.write('settling ' + process.argv[4] + ' then ' + process.argv[5] + ' spec ' + (process.env.NTS_BENCH_COUNT_SETTLE ?? 'none')); process.exit({});\n",
                 super::COUNT_INSTRUMENT_EXIT
             ),
         )?;
@@ -4511,6 +4643,8 @@ mod tests {
             out: dir.join("out"),
             driver: driver.clone(),
             settling: Settling::Aot,
+            root: dir.to_path_buf(),
+            reads: Vec::new(),
         };
         let reference = aot.reference("row", &driver)?;
         assert_eq!(
@@ -4536,14 +4670,33 @@ mod tests {
                 &mut std::process::Command::new("true"),
                 &counting,
                 "row",
-                "node",
+                ("node", "node"),
             ) else {
                 panic!("the stand-in driver counts nothing");
             };
+            let error = format!("{error:#}");
             assert!(
-                format!("{error:#}").contains(&format!("settling {word} then --")),
-                "{error:#}"
+                error.contains(&format!("settling {word} then --")),
+                "{error}"
             );
+            // A JIT column declares its identity (count-settle.ts); an AOT
+            // column has no settle point and declares none.
+            let spec = error
+                .split(" spec ")
+                .nth(1)
+                .expect("the stand-in names the spec");
+            if counting.settling == Settling::Aot {
+                assert_eq!(spec, "none");
+            } else {
+                let spec: serde_json::Value = serde_json::from_str(spec)?;
+                assert_eq!(
+                    spec,
+                    serde_json::json!({
+                        "store": dir.join("out/count-settle"), "row": "row", "column": "node",
+                        "files": {}, "paths": {"root": dir.to_path_buf(), "out": dir.join("out")}
+                    })
+                );
+            }
         }
         Ok(())
     }

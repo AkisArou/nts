@@ -9,6 +9,7 @@ import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import {TIMED_WARMUP_CALLS} from '../../benchmarks/common/bench.mjs';
 import {activeCommand,COMMAND_ACTIVITY_POLL_MS} from '../gate/active-command.ts';
+import {parseSettleSpec,recordedSettle,SETTLE_SPEC_VARIABLE,settleIdentity,writeSettle,type Settled,type SettleSpec} from './count-settle.ts';
 
 export const COUNT_INSTRUMENT='instruction-calibrated-empty-subtracted-v1';
 // Count enough work to amortize residual counter resolution, without making
@@ -76,7 +77,18 @@ const PROBE_GROWTH=16;
  * at its reach if it is short of it; at its reach it is accepted marked
  * unsettled (Unsettled), with its windows and the ratio it was held to, and
  * is never a reference. A count that never resolves is a named failure.
- * Recorded settle warmups (#1740) are the route past the cap.
+ *
+ * A JIT cell whose settle point is recorded for its identity (count-settle.ts:
+ * the instrument's bytes, its row and column, the counted program's and every
+ * declared input's bytes, its arguments, the host CPU) counts once at that
+ * point's warmup and repetitions, with no probe and no confirmation. The
+ * point was confirmed for exactly what runs, so the confirmation would
+ * repeat a known measurement. The hit keeps the whole settle judgment: it
+ * must resolve, its windows must settle against the row's AOT reference, and
+ * its operation must not read more than 1/SETTLE_TOLERANCE above the
+ * recorded one, which a cold plateau at a stale point would. A hit that fails
+ * any of them is kept in the calibration with its reason, and the full
+ * protocol above runs after it.
  */
 export const SETTLE_TOLERANCE=10;
 export const SETTLE_CONFIRMATION=16;
@@ -307,11 +319,20 @@ const settlingRecord=(judging:Judging):SettlingRecord=>judging.kind==='aot'?judg
 /** One count process's size and nets, and for a JIT count the ratio it was held to. */
 export type CountTaken={reps:number;warmup:number;net:number;net_2:number;spread:number;reference?:number;
   /** Set on a count that confirms the candidate before it, at its confirmationWarmup. */
-  confirming?:true};
+  confirming?:true;
+  /** Set on a count taken at its recorded settle point. */
+  recorded?:true};
+/**
+ * How a JIT count met its recorded settle point (count-settle.ts): accepted
+ * at it (hit), counted at it and judged unsettled, unresolved or colder
+ * (mismatch, with why), or none was recorded (miss). countDriver adds the
+ * identity it was looked up under.
+ */
+export type RecordedSettle={outcome:'hit'|'mismatch'|'miss';why?:string;identity?:string;source?:'store'|'table';point?:Settled};
 /** How a count chose its size: replayed, or calibrated by its probe, with every count it took until one resolved and settled. */
 export type CountCalibration={reps:number;warmup:number;empty_brackets:number;settling:SettlingRecord;replay:true;reference?:number}|{reps:number;
   warmup:number;empty_brackets:number;settling:SettlingRecord;target_instructions:number;warmup_floor_instructions:number;probe_operations:number;
-  per_operation_instructions:number;counts:CountTaken[];reach_limited?:ReachLimited;unsettled?:Unsettled};
+  per_operation_instructions:number;counts:CountTaken[];reach_limited?:ReachLimited;unsettled?:Unsettled;recorded?:RecordedSettle};
 async function calibrate(take:Sample,name:string):Promise<Probe>{
   // The probe runs cold, one process a size: an empty window, then
   // 1, 16, 256, … operations, until their net is PROBE_RESOLUTION times that
@@ -329,7 +350,9 @@ async function calibrate(take:Sample,name:string):Promise<Probe>{
   }
 }
 
-export async function netCount(sample:Sample,judging:Judging,replay?:number,name='the counted program'){
+/** A recorded settle point and where it was read from, for netCount. */
+export type Recorded=Settled&{source:'store'|'table'};
+export async function netCount(sample:Sample,judging:Judging,replay?:number,name='the counted program',recorded?:Recorded){
   const processes:Record<string,Windows>={};
   let first:Value|undefined;
   const take=async(n:number,warmup:number,arm:string,empties:number,works:number,primes:number,planned?:number)=>{
@@ -344,8 +367,11 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
     if(first)assert.equal(windows.value.checksum,first.checksum,'count driver: checksums disagree');
     first??=windows.value;processes[arm]=windows;return windows;
   };
+  // How the recorded settle point fared, carried by whichever count is accepted.
+  let settleMark:RecordedSettle|undefined;
   const accept=(count:Sized,calibration:CountCalibration)=>{
     assert.ok(Number.isFinite(count.value.nsPerOp)&&count.value.nsPerOp>0,'count driver: invalid driver timing');
+    if(settleMark&&!('replay' in calibration))calibration={...calibration,recorded:settleMark};
     return {instrument:COUNT_INSTRUMENT,instructions:count.net,drift:count.drift,counted:count.value,calibration,brackets:processes};
   };
   // A count is one process: one warmup, then EMPTY_BRACKETS empty windows,
@@ -389,10 +415,38 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
   // WARMUP_FLOOR_INSTRUCTIONS of them is taken again sized to both, with a
   // tenth to spare (SIZING_SLACK) so that the next count's own estimate does
   // not ask for another. An AOT count is sized by its probe alone.
+  const counts:CountTaken[]=[];
+  // The limit mark of a count accepted at `warmup` whose operation is `warm`.
+  const limitOf=(warmup:number,warm:number)=>{
+    const reach=reachOf(warm);
+    return reach<HORIZON_OPS?{reach_limited:{warmup,reach,per_operation_instructions:warm,cap_instructions:SETTLE_CAP_INSTRUCTIONS}}:{};
+  };
+  if(recorded!==undefined&&judging.kind==='jit'){
+    // A recorded settle point: one count there, judged in full (above).
+    const {warmup,reps}=recorded,point={warmup,reps,per_operation_instructions:recorded.per_operation_instructions};
+    estimate=point.per_operation_instructions;
+    const count=await counted(fixedRepetitions(reps,'recorded repetitions'),positive(warmup,'recorded warmup'));
+    const taken:CountTaken={reps,warmup,net:count.net,net_2:count.net2,spread:count.spread,recorded:true};
+    counts.push(taken);
+    const warm=count.net/reps;
+    let why:string|undefined;
+    if(!resolved(count))why=`its nets ${count.net} and ${count.net2} are under the ${resolution(count)} its resolution needs`;
+    else if(!settles(count,taken.reference=await heldTo(judging,count)))
+      why=`its work windows drift ${count.drift} against the ${taken.reference} it is held to`;
+    else if(warm*SETTLE_TOLERANCE>point.per_operation_instructions*(SETTLE_TOLERANCE+1))
+      why=`its operation reads ${warm} instructions, past a tenth over the recorded ${point.per_operation_instructions}`;
+    if(why===undefined){
+      settleMark={outcome:'hit',source:recorded.source,point};
+      return accept(count,{reps,warmup,empty_brackets:EMPTY_BRACKETS,settling,target_instructions:COUNT_TARGET_INSTRUCTIONS,
+        warmup_floor_instructions:WARMUP_FLOOR_INSTRUCTIONS,probe_operations:0,per_operation_instructions:point.per_operation_instructions,
+        counts,...limitOf(warmup,warm)});
+    }
+    settleMark={outcome:'mismatch',why,source:recorded.source,point};
+    estimate=undefined;
+  }
   const probe=await calibrate(take,name);
   estimate=probe.perOperation;
   const floor=(perOperation:number)=>judging.kind==='jit'?Math.ceil(SIZING_SLACK*WARMUP_FLOOR_INSTRUCTIONS/perOperation):0;
-  const counts:CountTaken[]=[];
   // A candidate awaits its confirmation: the next count, at
   // its confirmationWarmup and the same repetitions.
   let candidate:{count:Sized;calibration:CountCalibration}|undefined;
@@ -429,7 +483,7 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
     taken.reference=ratio;
     const reach=reachOf(warm);
     // A count at its reach short of the horizon is marked reach-limited.
-    const limited=reach<HORIZON_OPS?{reach_limited:{warmup,reach,per_operation_instructions:warm,cap_instructions:SETTLE_CAP_INSTRUCTIONS}}:{};
+    const limited=limitOf(warmup,warm);
     if(settles(count,ratio)){
       if(warmup>=reach)return accept(count,{...calibration,...limited});
       const {confirming,least}=confirmationWarmup(warmup,warm);
@@ -556,16 +610,41 @@ export function aotReference(path:string,cpu:number,launcher:NodeJS.ProcessEnv):
     return count.drift;
   };
 }
+/**
+ * The settle point a JIT count writes to its store: the warmup, repetitions
+ * and operation it was accepted at, when its recorded point was missing or
+ * failed and it settled. A hit, a replay, an AOT count and a count marked
+ * unsettled write none.
+ */
+export function settlePointOf(result:{instructions:number;calibration:CountCalibration}):Settled|undefined{
+  const {calibration}=result;
+  if(!('counts' in calibration)||calibration.settling.kind!=='jit'||calibration.unsettled!==undefined||calibration.recorded?.outcome==='hit')return undefined;
+  return {warmup:calibration.warmup,reps:calibration.reps,per_operation_instructions:result.instructions/calibration.reps};
+}
+/**
+ * Counts one column. A JIT column that declares its identity (`settle`)
+ * looks up its recorded settle point, counts once there when it has one, and
+ * writes the point it settled at to its own store when it had none or its
+ * recorded one failed (count-settle.ts). An unsettled count writes nothing.
+ */
 export async function countDriver(options:{program:string;args:string[];cwd:string;folder:string;cpu:number;env:NodeJS.ProcessEnv;
-  settling:Settling;replay?:number}){
-  const {program,args,cwd,folder,cpu,settling,replay}=options;
+  settling:Settling;replay?:number;settle?:SettleSpec}){
+  const {program,args,cwd,folder,cpu,settling,replay,settle}=options;
   assert.ok(Number.isSafeInteger(cpu)&&cpu>=0&&![4,5].includes(cpu),'count driver: CPU must be outside 4-5');
   mkdirSync(folder,{recursive:true});
   const environment={...options.env};delete environment.NTS_BENCH_STARTUP;
   for(const name of Object.keys(environment))if(name.startsWith('NTS_BENCH_COUNT_'))delete environment[name];
   const judging:Judging=settling.kind==='aot'?settling:
     {kind:'jit',reference:settling.reference===null?null:aotReference(settling.reference,cpu,environment)};
-  const result=await netCount(perfSample(program,args,cwd,folder,cpu,environment),judging,replay,basename(folder));
+  const identity=settle&&settling.kind==='jit'&&replay===undefined?settleIdentity(settle,program,args,cwd,environment):undefined;
+  const recorded=identity&&recordedSettle(settle!,identity.identity);
+  const result=await netCount(perfSample(program,args,cwd,folder,cpu,environment),judging,replay,basename(folder),recorded);
+  const {calibration}=result;
+  if(identity&&'counts' in calibration){
+    calibration.recorded={...(calibration.recorded??{outcome:'miss'}),identity:identity.identity};
+    const point=settlePointOf(result);
+    if(point)writeSettle(settle!,identity,point);
+  }
   durableRecord(join(folder,'net-count.json'),result);return result;
 }
 
@@ -577,7 +656,8 @@ runAsCommand(import.meta.url,async()=>{
   try{
     const settling=parseSettling(word);
     const replay=replayRepetitions(process.env[COUNT_REPLAY_REQUEST],program);
-    console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env,settling,replay})));
+    const spec=process.env[SETTLE_SPEC_VARIABLE],settle=spec===undefined?undefined:parseSettleSpec(spec);
+    console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env,settling,replay,settle})));
     return 0;
   }
   catch(error){

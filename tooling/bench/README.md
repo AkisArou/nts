@@ -372,8 +372,7 @@ bound, not a confirmed one: its `net-count.json` calibration carries
 that operation and the bound), and the count table names it in a
 `reach-limited (cap-limited)` note beside its row. A count is planned at the
 reach of the count before it, so one whose operation reads dearer is accepted
-at or past its own reach, and its mark says both. Recorded
-settle warmups (#1740) are the route past it. Bun AOT is judged as a JIT column: `bun build
+at or past its own reach, and its mark says both. Bun AOT is judged as a JIT column: `bun build
 --compile` ships Bun's runtime, which still runs the program through
 JavaScriptCore's tiers.
 
@@ -496,6 +495,55 @@ none, and whether a
 failed row stopped in its own code or in the count instrument. The full
 check's `native-counts` step (`native-counts.ts`) reads them; its record and
 base rule are in docs/workflow.md, "After landing: the full check".
+
+## Recorded settle warmups
+
+A JIT column's settle point (the warmup and repetitions of the count it was
+accepted at, and that count's operation) is a measurement of exactly what
+the counted process runs, so it is recorded and reused rather than found
+again by every count (`count-settle.ts`). Each JIT column declares its
+identity, and the point is keyed on its SHA-256 over:
+
+- the count instrument: `count-driver.ts`'s own bytes;
+- the row and the column;
+- the host CPU's model, which decides the code a JIT generates;
+- the counted program's bytes: node's or Bun's executable, a Bun AOT
+  executable, or the `java` launcher;
+- every file the counted process loads beyond it: the row's comparator
+  workspace (its captured sources, generated entry, the timer projected from
+  `benchmarks/common/bench.mjs`, and the configuration the engine reads) for
+  node and Bun; the class directories (generated or hand-written classes,
+  `Bench`, the runtime jar, Are We Fast Yet's classes) and the JDK's `release`,
+  `lib/server/libjvm.so` and `lib/modules`, from the `java.home` its `java`
+  reports, for Java and nts JVM;
+- its arguments and working directory.
+
+The checkout, the build directory and every declared path are replaced by
+their names, in the arguments and in every hashed byte, so one content in
+another tree has one identity. A recorded point goes stale exactly when one
+of these changes: a new comparator or JDK build, a changed source, entry,
+harness or emitted class, a changed argument, another CPU model, or any edit
+to the count driver. A stale point is never read; its cell runs the full
+protocol above and records the point it settles at.
+
+A count with a point counts once there: no probe and no confirmation. The
+hit keeps the whole settle judgment: it must resolve, its windows must
+settle against the row's AOT reference, and its operation must not read
+more than a tenth above the recorded one, which a cold plateau at a stale
+point would. A hit that fails any of them stays in its calibration with the
+reason, and the full protocol runs after it. Its calibration's `recorded`
+says how the point fared (`hit`, `mismatch` with `why`, or `miss`), under
+which identity and from where.
+
+A count looks in its own store first, `<out>/count-settle/<identity>.json`
+under its build directory, then in the committed table,
+`results/benchmarks/count-settle-warmups.json`. A miss, or a mismatch that
+settles, writes its point to the store; a count never writes the table, and
+a count marked unsettled writes nothing.
+`node tooling/bench/count-settle.ts --record --from <store> --commit <sha>`
+is the table's only writer: it promotes the newest point of each row and
+column, keeps every other row, and refuses a point from another count
+driver. The count header names the table's rows and this run's store.
 
 # Optional C++ reference libraries
 

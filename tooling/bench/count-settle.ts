@@ -1,0 +1,227 @@
+// The settle warmups of JIT count cells (#1740): the warmup and repetitions a
+// cell's last confirmed count took, keyed on the complete identity of what
+// that count ran. A count with a recorded settle point counts once there and
+// keeps the full settle judgment (count-driver.ts, netCount); one without
+// runs the full confirmation and writes its point to the count's own store.
+// The committed table is written only by this module's --record, from a
+// store; a count never rewrites or deletes it.
+import {createHash} from 'node:crypto';
+import {existsSync,lstatSync,readdirSync,readFileSync,readlinkSync,realpathSync,statSync} from 'node:fs';
+import {cpus,hostname} from 'node:os';
+import {delimiter,isAbsolute,join,relative} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {durableRecord} from '../gate/durable-record.ts';
+import {runAsCommand} from '../differential/command-entry/main.ts';
+
+/** The committed table of settle warmups, one row per (row, column). */
+export const SETTLE_RECORD=fileURLToPath(new URL('../../results/benchmarks/count-settle-warmups.json',import.meta.url));
+/**
+ * The count instrument whose settle points these are: count-driver.ts's own
+ * bytes. Any edit to it (its windows, settle rules, cap, horizon, hash key or
+ * counted environment) leaves every recorded point stale, with no version to
+ * bump by hand.
+ */
+export const SETTLE_PROTOCOL=new URL('./count-driver.ts',import.meta.url);
+/** The environment variable that hands a count driver process its SettleSpec (JSON). */
+export const SETTLE_SPEC_VARIABLE='NTS_BENCH_COUNT_SETTLE';
+/**
+ * What a JIT count cell declares about itself. `files` are the paths whose
+ * bytes the counted process reads beyond its program (the row's comparator
+ * workspace, its class directories, the JDK's runtime): each is hashed, a
+ * directory as its whole tree. `paths` are only abstracted (the checkout, the
+ * build directory). Every declared path is replaced by its name wherever it
+ * occurs, in the arguments and in every hashed byte, so the same content in
+ * another tree or build directory has the same identity. `store` is the
+ * count's own folder of settle points, under its build directory.
+ */
+export type SettleSpec={store:string;row:string;column:string;files:Record<string,string>;paths:Record<string,string>};
+/** A JIT cell's settle point: the warmup and repetitions its confirmed count took, and that count's operation. */
+export type Settled={warmup:number;reps:number;per_operation_instructions:number};
+/** The identity's parts, each a digest or an abstracted text: what changed when a point goes stale. */
+export type IdentityParts={protocol:string;row:string;column:string;cpu:string;program:string;argv:string[];cwd:string;files:Record<string,string>};
+export type SettleIdentity={identity:string;parts:IdentityParts};
+/** One store file: a settle point and the identity it was confirmed for. */
+export type StoredSettle=Settled&{version:1;identity:string;parts:IdentityParts;row:string;column:string;measured_at:string};
+/** One committed row. */
+export type SettleRow=Settled&{row:string;column:string;identity:string;commit:string;measured_at:string};
+export type SettleTable={version:1;protocol:string;provenance:Record<string,unknown>;rows:SettleRow[]};
+
+function fail(what:string):never{throw Error('count settle: '+what);}
+const sha256=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
+const plain=(value:unknown):value is Record<string,unknown>=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+const name=(value:unknown,what:string)=>{if(typeof value!=='string'||!value.trim())fail(what+' is not a name');return value;};
+const absolute=(value:unknown,what:string)=>{if(typeof value!=='string'||!isAbsolute(value))fail(what+' is not an absolute path');return value;};
+const whole=(value:unknown,what:string)=>{if(typeof value!=='number'||!Number.isSafeInteger(value)||value<1)fail(what+' is not a positive whole number');return value;};
+const finite=(value:unknown,what:string)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<=0)fail(what+' is not a positive number');return value;};
+const digest=(value:unknown,what:string)=>{if(typeof value!=='string'||!/^[a-f0-9]{64}$/.test(value))fail(what+' is not a SHA-256');return value;};
+function paths(value:unknown,what:string):Record<string,string>{
+  if(!plain(value))fail(what+' is not an object');
+  return Object.fromEntries(Object.entries(value).map(([key,path])=>[name(key,what+' name'),absolute(path,`${what} ${key}`)]));
+}
+
+/** A SettleSpec from its JSON (SETTLE_SPEC_VARIABLE), validated whole. */
+export function parseSettleSpec(raw:string):SettleSpec{
+  const spec:unknown=JSON.parse(raw);
+  if(!plain(spec))fail('spec is not an object');
+  const files=paths(spec.files,'spec files'),abstracted=paths(spec.paths,'spec paths');
+  for(const key of Object.keys(files))if(key in abstracted)fail(`spec names ${key} twice`);
+  return {store:absolute(spec.store,'spec store'),row:name(spec.row,'spec row'),column:name(spec.column,'spec column'),files,paths:abstracted};
+}
+
+/** Every declared path, and its real path where that differs, longest first, with the name that replaces it. */
+function abstractions(spec:SettleSpec,cwd:string):[Buffer,string][]{
+  const named=[...Object.entries(spec.files),...Object.entries(spec.paths)];
+  const pairs=new Map<string,string>();
+  for(const [key,path] of named){
+    pairs.set(path,`<${key}>`);
+    if(existsSync(path)){const real=realpathSync(path);if(!pairs.has(real))pairs.set(real,`<${key}>`);}
+  }
+  if(!pairs.has(cwd))pairs.set(cwd,'<cwd>');
+  return [...pairs].sort((a,b)=>b[0].length-a[0].length).map(([path,label])=>[Buffer.from(path),label]);
+}
+function abstract(bytes:Buffer,named:[Buffer,string][]):Buffer{
+  for(const [path,label] of named){
+    if(bytes.indexOf(path)<0)continue;
+    const parts:Buffer[]=[],replacement=Buffer.from(label);
+    let from=0;
+    for(let at=bytes.indexOf(path);at>=0;at=bytes.indexOf(path,from)){parts.push(bytes.subarray(from,at),replacement);from=at+path.length;}
+    parts.push(bytes.subarray(from));bytes=Buffer.concat(parts);
+  }
+  return bytes;
+}
+const abstractText=(text:string,named:[Buffer,string][])=>abstract(Buffer.from(text),named).toString();
+/** A path's content digest: a file's abstracted bytes, a directory's sorted tree, a link's abstracted target (never followed). */
+function contentDigest(path:string,named:[Buffer,string][]):string{
+  const stat=lstatSync(path);
+  if(stat.isSymbolicLink())return sha256('link\0'+abstractText(readlinkSync(path),named));
+  if(stat.isFile())return sha256(abstract(readFileSync(path),named));
+  if(!stat.isDirectory())fail(path+' is neither a file, a directory nor a link');
+  const lines:string[]=[];
+  const walk=(directory:string)=>{
+    for(const entry of readdirSync(directory).sort()){
+      const full=join(directory,entry),kind=lstatSync(full);
+      if(kind.isDirectory()){lines.push(relative(path,full)+'\0dir');walk(full);}
+      else lines.push(relative(path,full)+'\0'+contentDigest(full,named));
+    }
+  };
+  walk(path);
+  return sha256('tree\0'+lines.join('\n'));
+}
+/** The program a command names, as the kernel would run it: an absolute path, or the first executable match on PATH. */
+function resolveProgram(program:string,cwd:string,environment:NodeJS.ProcessEnv):string{
+  if(program.includes('/'))return realpathSync(isAbsolute(program)?program:join(cwd,program));
+  for(const directory of (environment.PATH??'').split(delimiter).filter(Boolean)){
+    const candidate=join(directory,program);
+    if(existsSync(candidate)&&statSync(candidate).isFile())return realpathSync(candidate);
+  }
+  return fail(`program ${program} is not on PATH`);
+}
+/** The CPU's model, which decides the code a JIT generates and so how its work counts. */
+export const cpuModel=()=>cpus()[0]?.model.trim()||fail('the host names no CPU model');
+
+/**
+ * A JIT count cell's identity: one SHA-256 over the count instrument's bytes,
+ * the row and column, the host CPU's model, the counted program's bytes, its
+ * abstracted arguments and directory, and each declared file's content.
+ */
+export function settleIdentity(spec:SettleSpec,program:string,args:readonly string[],cwd:string,environment:NodeJS.ProcessEnv,
+  protocol:Buffer=readFileSync(SETTLE_PROTOCOL)):SettleIdentity{
+  const named=abstractions(spec,cwd);
+  const parts:IdentityParts={protocol:sha256(protocol),row:spec.row,column:spec.column,cpu:cpuModel(),
+    program:contentDigest(resolveProgram(program,cwd,environment),named),argv:args.map(arg=>abstractText(arg,named)),
+    cwd:abstractText(cwd,named),
+    files:Object.fromEntries(Object.entries(spec.files).sort(([a],[b])=>a<b?-1:1).map(([key,path])=>[key,contentDigest(path,named)]))};
+  return {identity:sha256(JSON.stringify(parts)),parts};
+}
+
+function settled(value:Record<string,unknown>,what:string):Settled{
+  return {warmup:whole(value.warmup,what+' warmup'),reps:whole(value.reps,what+' repetitions'),
+    per_operation_instructions:finite(value.per_operation_instructions,what+' operation')};
+}
+function storedSettle(value:unknown,what:string):StoredSettle{
+  if(!plain(value)||value.version!==1)return fail(what+' is not a version 1 settle point');
+  const parts=value.parts;
+  if(!plain(parts))return fail(what+' has no identity parts');
+  const identity=digest(value.identity,what+' identity');
+  if(sha256(JSON.stringify(parts))!==identity)fail(what+'\'s identity is not its parts\'');
+  return {version:1,identity,parts:parts as IdentityParts,row:name(value.row,what+' row'),column:name(value.column,what+' column'),
+    measured_at:name(value.measured_at,what+' time'),...settled(value,what)};
+}
+export function readSettleTable(path=SETTLE_RECORD):SettleTable|undefined{
+  if(!existsSync(path))return undefined;
+  const table:unknown=JSON.parse(readFileSync(path,'utf8'));
+  if(!plain(table)||table.version!==1||!Array.isArray(table.rows)||!plain(table.provenance))return fail(path+' is not a version 1 settle table');
+  const rows=table.rows.map((row:unknown,index)=>{
+    if(!plain(row))return fail(`${path} row ${index} is not an object`);
+    return {row:name(row.row,`row ${index}`),column:name(row.column,`row ${index} column`),identity:digest(row.identity,`row ${index} identity`),
+      commit:name(row.commit,`row ${index} commit`),measured_at:name(row.measured_at,`row ${index} time`),...settled(row,`row ${index}`)};
+  });
+  return {version:1,protocol:digest(table.protocol,'table protocol'),provenance:table.provenance,rows};
+}
+
+const storeFile=(spec:SettleSpec,identity:string)=>join(spec.store,identity+'.json');
+/** The settle point recorded for this identity: the count's own store first, then the committed table. */
+export function recordedSettle(spec:SettleSpec,identity:string,table=SETTLE_RECORD):(Settled&{source:'store'|'table'})|undefined{
+  const stored=storeFile(spec,identity);
+  if(existsSync(stored)){
+    const point=storedSettle(JSON.parse(readFileSync(stored,'utf8')),stored);
+    if(point.identity!==identity)fail(stored+' names another identity');
+    return {warmup:point.warmup,reps:point.reps,per_operation_instructions:point.per_operation_instructions,source:'store'};
+  }
+  const row=readSettleTable(table)?.rows.find(row=>row.identity===identity);
+  return row&&{warmup:row.warmup,reps:row.reps,per_operation_instructions:row.per_operation_instructions,source:'table'};
+}
+/** Writes a confirmed settle point to the count's own store, never to the committed table. */
+export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,point:Settled,now=new Date()):void{
+  const record:StoredSettle={version:1,identity,parts,row:spec.row,column:spec.column,measured_at:now.toISOString(),...point};
+  storedSettle(record,'the new settle point');
+  durableRecord(storeFile(spec,identity),record);
+}
+
+/**
+ * Promotes a store into the committed table: the newest point of each (row,
+ * column) replaces that pair's row, and every other row stays. Every point
+ * must be at the instrument's current protocol, so a store from another
+ * driver is refused rather than recorded stale.
+ */
+export function promote(store:string,commit:string,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date()):SettleTable{
+  if(!/^[a-f0-9]{40}$/.test(commit))fail('the commit is not a full SHA');
+  const current=sha256(protocol);
+  const points=readdirSync(store).filter(file=>file.endsWith('.json')).sort().map(file=>storedSettle(JSON.parse(readFileSync(join(store,file),'utf8')),join(store,file)));
+  if(!points.length)fail(store+' holds no settle points');
+  for(const point of points)if(point.parts.protocol!==current)fail(`${point.row} ${point.column}'s point is from another count driver (${point.parts.protocol})`);
+  const newest=new Map<string,StoredSettle>();
+  for(const point of points){
+    const key=point.row+'\0'+point.column,seen=newest.get(key);
+    if(!seen||seen.measured_at<point.measured_at)newest.set(key,point);
+  }
+  const previous=readSettleTable(output);
+  const rows=new Map((previous?.protocol===current?previous.rows:[]).map(row=>[row.row+'\0'+row.column,row]));
+  for(const [key,point] of newest)rows.set(key,{row:point.row,column:point.column,identity:point.identity,warmup:point.warmup,reps:point.reps,
+    per_operation_instructions:point.per_operation_instructions,commit,measured_at:point.measured_at});
+  const table:SettleTable={version:1,protocol:current,
+    provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commit,store,points:points.length,
+      promoted:newest.size,host:hostname(),cpu_model:cpuModel()},
+    rows:[...rows.values()].sort((a,b)=>a.row<b.row?-1:a.row>b.row?1:a.column<b.column?-1:a.column>b.column?1:0)};
+  durableRecord(output,table);
+  return table;
+}
+
+runAsCommand(import.meta.url,()=>{
+  try{
+    const values=new Map<string,string>();let record=false;
+    const args=process.argv.slice(2);
+    for(let at=0;at<args.length;at++){
+      const flag=args[at]!;
+      if(flag==='--record'){if(record)fail('duplicate --record');record=true;continue;}
+      if(!['--from','--commit','--out'].includes(flag))fail('unknown argument '+flag);
+      if(values.has(flag))fail('duplicate '+flag);
+      const value=args[++at];if(!value||value.startsWith('--'))fail(flag+' needs a value');values.set(flag,value);
+    }
+    if(!record||!values.has('--from')||!values.has('--commit'))fail('usage: count-settle.ts --record --from <store> --commit <sha the store was counted at> [--out <json>]');
+    const output=values.get('--out')??SETTLE_RECORD;
+    const table=promote(values.get('--from')!,values.get('--commit')!,output);
+    console.log(`count settle: ${table.provenance.promoted} points promoted; ${table.rows.length} rows written to ${output}`);
+    return 0;
+  }catch(error){console.error(String(error));return 2;}
+});
