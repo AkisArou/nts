@@ -100,10 +100,11 @@ pub(super) fn descriptors(program: &crate::hir::Program) -> Option<Cycles> {
         .funcs
         .iter()
         .all(|func| {
+            let limit = func.values.len();
             func.values.iter().all(|op| {
-                crate::hir::verify::operands(&op.kind)
-                    .iter()
-                    .all(|operand| (operand.0 as usize) < func.values.len())
+                let mut valid = true;
+                verify::reads(&op.kind).each(|operand| valid &= (operand.0 as usize) < limit);
+                valid
             })
         })
         .then(|| program.cycles())

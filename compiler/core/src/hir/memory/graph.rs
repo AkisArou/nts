@@ -1106,14 +1106,19 @@ impl Graph {
     }
 
     pub(super) fn load(&mut self, base: Node, slot: Slot, into: Node) {
-        self.watch(base, &Watch::Load { slot, into });
+        if !self.is_inert(into) {
+            self.watch(base, &Watch::Load { slot, into });
+        }
     }
 
     pub(super) fn store(&mut self, base: Node, slot: Slot, from: Node) {
+        if self.is_inert(from) {
+            return;
+        }
         let from = if let Some(origin) = self.event {
-            // Scalar stores still contribute their write event and
-            // materialize a slot. Their version carries no reference.
-            let version = if self.is_inert(from) {
+            // The placement solve only needs the reference and the store's
+            // origin. The other solves also read facts on the store version.
+            let version = if self.inert.is_some() {
                 from
             } else {
                 let version = self.node();
