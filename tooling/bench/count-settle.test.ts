@@ -58,11 +58,11 @@ test('a JIT cell reads its own store first, then the committed table, and a coun
   const cell=tree(t,'lookup'),{identity}=cell.identity(),table=join(cell.root,'table.json');
   assert.equal(recordedSettle(cell.spec,identity,table),undefined,'a miss');
   writeFileSync(table,JSON.stringify({version:1,protocol:'0'.repeat(64),provenance:{},rows:[
-    {row:'row',column:'node',identity,warmup:100,reps:10,per_operation_instructions:5,commit:'c'.repeat(40),measured_at:'2026-12-23T00:00:00.000Z'}]}));
+    {row:'row',column:'node',identity,warmup:100,reps:10,per_operation_instructions:5,reach_limited:false,commit:'c'.repeat(40),measured_at:'2026-12-23T00:00:00.000Z'}]}));
   const before=readFileSync(table,'utf8');
-  assert.deepEqual(recordedSettle(cell.spec,identity,table),{warmup:100,reps:10,per_operation_instructions:5,source:'table'});
-  writeSettle(cell.spec,cell.identity(),{warmup:200,reps:20,per_operation_instructions:6});
-  assert.deepEqual(recordedSettle(cell.spec,identity,table),{warmup:200,reps:20,per_operation_instructions:6,source:'store'});
+  assert.deepEqual(recordedSettle(cell.spec,identity,table),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false,source:'table'});
+  writeSettle(cell.spec,cell.identity(),{warmup:200,reps:20,per_operation_instructions:6,reach_limited:false});
+  assert.deepEqual(recordedSettle(cell.spec,identity,table),{warmup:200,reps:20,per_operation_instructions:6,reach_limited:false,source:'store'});
   assert.equal(readFileSync(table,'utf8'),before,'the committed table is untouched');
   const stored=join(cell.spec.store,identity+'.json'),point=JSON.parse(readFileSync(stored,'utf8'));
   writeFileSync(stored,JSON.stringify({...point,parts:{...point.parts,row:'other'}}));
@@ -72,13 +72,13 @@ test('a JIT cell reads its own store first, then the committed table, and a coun
 test('--record promotes the newest point of each row and column, keeps the rest, and refuses another driver\'s',t=>{
   const cell=tree(t,'promote'),other=tree(t,'promote-other'),output=join(cell.root,'record.json'),commit='a'.repeat(40);
   other.spec.row='other';other.spec.store=cell.spec.store;
-  writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5},new Date('2026-12-23T00:00:00Z'));
-  writeSettle(other.spec,other.identity(),{warmup:300,reps:30,per_operation_instructions:7},new Date('2026-12-23T00:00:00Z'));
+  writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
+  writeSettle(other.spec,other.identity(),{warmup:300,reps:30,per_operation_instructions:7,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
   const first=promote(cell.spec.store,commit,output);
   assert.deepEqual(first.rows.map(row=>[row.row,row.warmup]),[['other',300],['row',100]]);
   // A newer point for one cell, under a changed engine, replaces only its row.
   const changed=tree(t,'promote-engine','engine 2\n');changed.spec.store=join(cell.root,'second-store');
-  writeSettle(changed.spec,changed.identity(),{warmup:150,reps:10,per_operation_instructions:4},new Date('2026-12-24T00:00:00Z'));
+  writeSettle(changed.spec,changed.identity(),{warmup:150,reps:10,per_operation_instructions:4,reach_limited:false},new Date('2026-12-24T00:00:00Z'));
   const second=promote(changed.spec.store,'b'.repeat(40),output);
   assert.deepEqual(second.rows.map(row=>[row.row,row.warmup,row.commit[0]]),[['other',300,'a'],['row',150,'b']]);
   assert.deepEqual(readSettleTable(output),second);

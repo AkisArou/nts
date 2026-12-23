@@ -88,7 +88,9 @@ const PROBE_GROWTH=16;
  * its operation must not read more than 1/SETTLE_TOLERANCE above the
  * recorded one, which a cold plateau at a stale point would. A hit that fails
  * any of them is kept in the calibration with its reason, and the full
- * protocol above runs after it.
+ * protocol above runs after it. A hit is marked reach-limited exactly when
+ * the count its point records was: a point confirmed short of its reach is
+ * not at its reach, whatever the hit's own operation allows.
  */
 export const SETTLE_TOLERANCE=10;
 export const SETTLE_CONFIRMATION=16;
@@ -423,7 +425,7 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
   };
   if(recorded!==undefined&&judging.kind==='jit'){
     // A recorded settle point: one count there, judged in full (above).
-    const {warmup,reps}=recorded,point={warmup,reps,per_operation_instructions:recorded.per_operation_instructions};
+    const {warmup,reps}=recorded,point:Settled={warmup,reps,per_operation_instructions:recorded.per_operation_instructions,reach_limited:recorded.reach_limited};
     estimate=point.per_operation_instructions;
     const count=await counted(fixedRepetitions(reps,'recorded repetitions'),positive(warmup,'recorded warmup'));
     const taken:CountTaken={reps,warmup,net:count.net,net_2:count.net2,spread:count.spread,recorded:true};
@@ -439,7 +441,7 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
       settleMark={outcome:'hit',source:recorded.source,point};
       return accept(count,{reps,warmup,empty_brackets:EMPTY_BRACKETS,settling,target_instructions:COUNT_TARGET_INSTRUCTIONS,
         warmup_floor_instructions:WARMUP_FLOOR_INSTRUCTIONS,probe_operations:0,per_operation_instructions:point.per_operation_instructions,
-        counts,...limitOf(warmup,warm)});
+        counts,...(point.reach_limited?limitOf(warmup,warm):{})});
     }
     settleMark={outcome:'mismatch',why,source:recorded.source,point};
     estimate=undefined;
@@ -619,7 +621,8 @@ export function aotReference(path:string,cpu:number,launcher:NodeJS.ProcessEnv):
 export function settlePointOf(result:{instructions:number;calibration:CountCalibration}):Settled|undefined{
   const {calibration}=result;
   if(!('counts' in calibration)||calibration.settling.kind!=='jit'||calibration.unsettled!==undefined||calibration.recorded?.outcome==='hit')return undefined;
-  return {warmup:calibration.warmup,reps:calibration.reps,per_operation_instructions:result.instructions/calibration.reps};
+  return {warmup:calibration.warmup,reps:calibration.reps,per_operation_instructions:result.instructions/calibration.reps,
+    reach_limited:calibration.reach_limited!==undefined};
 }
 /**
  * Counts one column. A JIT column that declares its identity (`settle`)

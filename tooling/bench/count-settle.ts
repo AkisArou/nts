@@ -36,8 +36,13 @@ export const SETTLE_SPEC_VARIABLE='NTS_BENCH_COUNT_SETTLE';
  * count's own folder of settle points, under its build directory.
  */
 export type SettleSpec={store:string;row:string;column:string;files:Record<string,string>;paths:Record<string,string>};
-/** A JIT cell's settle point: the warmup and repetitions its confirmed count took, and that count's operation. */
-export type Settled={warmup:number;reps:number;per_operation_instructions:number};
+/**
+ * A JIT cell's settle point: the warmup and repetitions its confirmed count
+ * took, that count's operation, and whether it was accepted at its reach
+ * short of the horizon (count-driver.ts, ReachLimited), which a count at the
+ * point marks again.
+ */
+export type Settled={warmup:number;reps:number;per_operation_instructions:number;reach_limited:boolean};
 /** The identity's parts, each a digest or an abstracted text: what changed when a point goes stale. */
 export type IdentityParts={protocol:string;row:string;column:string;cpu:string;program:string;argv:string[];cwd:string;files:Record<string,string>;
   libraries:Record<string,string>};
@@ -173,7 +178,8 @@ export function settleIdentity(spec:SettleSpec,program:string,args:readonly stri
 
 function settled(value:Record<string,unknown>,what:string):Settled{
   return {warmup:whole(value.warmup,what+' warmup'),reps:whole(value.reps,what+' repetitions'),
-    per_operation_instructions:finite(value.per_operation_instructions,what+' operation')};
+    per_operation_instructions:finite(value.per_operation_instructions,what+' operation'),
+    reach_limited:typeof value.reach_limited==='boolean'?value.reach_limited:fail(what+' does not say whether it is reach-limited')};
 }
 function storedSettle(value:unknown,what:string):StoredSettle{
   if(!plain(value)||value.version!==1)return fail(what+' is not a version 1 settle point');
@@ -203,10 +209,10 @@ export function recordedSettle(spec:SettleSpec,identity:string,table=SETTLE_RECO
   if(existsSync(stored)){
     const point=storedSettle(JSON.parse(readFileSync(stored,'utf8')),stored);
     if(point.identity!==identity)fail(stored+' names another identity');
-    return {warmup:point.warmup,reps:point.reps,per_operation_instructions:point.per_operation_instructions,source:'store'};
+    return {warmup:point.warmup,reps:point.reps,per_operation_instructions:point.per_operation_instructions,reach_limited:point.reach_limited,source:'store'};
   }
   const row=readSettleTable(table)?.rows.find(row=>row.identity===identity);
-  return row&&{warmup:row.warmup,reps:row.reps,per_operation_instructions:row.per_operation_instructions,source:'table'};
+  return row&&{warmup:row.warmup,reps:row.reps,per_operation_instructions:row.per_operation_instructions,reach_limited:row.reach_limited,source:'table'};
 }
 /** Writes a confirmed settle point to the count's own store, never to the committed table. */
 export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,point:Settled,now=new Date()):void{
@@ -235,7 +241,7 @@ export function promote(store:string,commit:string,output=SETTLE_RECORD,protocol
   const previous=readSettleTable(output);
   const rows=new Map((previous?.protocol===current?previous.rows:[]).map(row=>[row.row+'\0'+row.column,row]));
   for(const [key,point] of newest)rows.set(key,{row:point.row,column:point.column,identity:point.identity,warmup:point.warmup,reps:point.reps,
-    per_operation_instructions:point.per_operation_instructions,commit,measured_at:point.measured_at});
+    per_operation_instructions:point.per_operation_instructions,reach_limited:point.reach_limited,commit,measured_at:point.measured_at});
   const table:SettleTable={version:1,protocol:current,
     provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commit,store,points:points.length,
       promoted:newest.size,host:hostname(),cpu_model:cpuModel()},

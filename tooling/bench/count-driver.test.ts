@@ -298,7 +298,7 @@ test('a JIT cell with its recorded settle point counts once there, with no probe
   // point its confirmation settled at; with that point it costs one.
   const unrecorded=await netCount(tracked(plateau(),[]),JIT);
   const point=settlePointOf(unrecorded)!;
-  assert.deepEqual(point,{warmup:4576,reps:372,per_operation_instructions:296_000});
+  assert.deepEqual(point,{warmup:4576,reps:372,per_operation_instructions:296_000,reach_limited:false});
   const arms:string[]=[];
   const result=await netCount(tracked(plateau(),arms),JIT,undefined,'number-format-significant-nts--jvm-',{...point,source:'table'});
   assert.deepEqual(arms,['count-372-4576']);
@@ -312,21 +312,21 @@ test('a recorded point too small for the engine falls back to the full protocol:
   // The record is stale but its identity collides: it says 296k after 286
   // operations, where this engine still reads 3.85M. Both windows agree at
   // the cold value, so only the operation's ceiling over the record shows it.
-  const arms:string[]=[],stale:Recorded={warmup:286,reps:26,per_operation_instructions:296_000,source:'store'};
+  const arms:string[]=[],stale:Recorded={warmup:286,reps:26,per_operation_instructions:296_000,reach_limited:false,source:'store'};
   const result=await netCount(tracked(plateau(),arms),JIT,undefined,'number-format-significant-nts--jvm-',stale);
   assert.deepEqual(arms,['count-26-286','probe-1','count-26-286','count-26-4576','count-372-4576','count-372-20000']);
   assert.equal(perOperation(result),296_000);
   const {recorded,counts}=calibrated(result);
   assert.equal(recorded!.outcome,'mismatch');assert.match(recorded!.why!,/operation reads 3850000 instructions, past a tenth over the recorded 296000/);
   assert.deepEqual(counts[0],{reps:26,warmup:286,net:100_100_000,net_2:100_100_000,spread:0,reference:1,recorded:true});
-  assert.deepEqual(settlePointOf(result),{warmup:4576,reps:372,per_operation_instructions:296_000},'the full protocol\'s point replaces it');
+  assert.deepEqual(settlePointOf(result),{warmup:4576,reps:372,per_operation_instructions:296_000,reach_limited:false},'the full protocol\'s point replaces it');
 });
 
 test('a recorded point too small for the engine falls back to the full protocol: windows still moving there do not settle',async()=>{
   // At the recorded point this engine still moves between its windows (its
   // second reads half again its first), at the recorded operation: only the
   // settle judgment shows it.
-  const arms:string[]=[],stale:Recorded={warmup:286,reps:26,per_operation_instructions:296_000,source:'table'};
+  const arms:string[]=[],stale:Recorded={warmup:286,reps:26,per_operation_instructions:296_000,reach_limited:false,source:'table'};
   const moving=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000,work:(arm,n)=>arm==='count-26-286/work-2'?0.5*n*296_000:0});
   const result=await netCount(tracked(moving,arms),JIT,undefined,'row',stale);
   assert.equal(arms[0],'count-26-286');assert.equal(arms[1],'probe-1','the full protocol runs after it');
@@ -340,21 +340,26 @@ test('a recorded point is judged against the row\'s AOT reference, as any count 
   // A stateful row whose work-2 reads 0.8 of work-1 settles when its AOT
   // reference drifts the same, and falls back when the reference says 1.
   const row=jit({settle:0,tiering:[0],settled:[0],warm:200_000,hot:200_000,work:(arm,n)=>arm.endsWith('/work-2')?-0.2*n*200_000:0});
-  const point:Recorded={warmup:5500,reps:550,per_operation_instructions:200_000,source:'store'};
+  const point:Recorded={warmup:5500,reps:550,per_operation_instructions:200_000,reach_limited:false,source:'store'};
   const held=await netCount(row,heldTo(0.8),undefined,'row',point);
   assert.equal(calibrated(held).recorded!.outcome,'hit');assert.equal(calibrated(held).counts.length,1);
   const unheld=await netCount(row,JIT,undefined,'row',point);
   assert.equal(calibrated(unheld).recorded!.outcome,'mismatch');
 });
 
-test('a recorded point at the reach short of the horizon keeps its reach-limited mark, and an unresolved one falls back',async()=>{
+test('a recorded point keeps its reach-limited mark exactly when its count had one, and an unresolved one falls back',async()=>{
   const dear=jit({settle:0,tiering:[0],settled:[0],warm:30e6,hot:30e6});
-  const result=await netCount(dear,JIT,undefined,'row',{warmup:13_333,reps:4,per_operation_instructions:30e6,source:'table'});
+  const result=await netCount(dear,JIT,undefined,'row',{warmup:13_333,reps:4,per_operation_instructions:30e6,reach_limited:true,source:'table'});
   assert.equal(calibrated(result).recorded!.outcome,'hit');
   assert.deepEqual(calibrated(result).reach_limited,{warmup:13_333,reach:13_333,per_operation_instructions:30e6,cap_instructions:SETTLE_CAP_INSTRUCTIONS});
+  // Control: a point confirmed at 800, short of its reach, whose reach is
+  // still short of the horizon: not at its reach, so not marked.
+  const short=await netCount(dear,JIT,undefined,'row',{warmup:800,reps:4,per_operation_instructions:30e6,reach_limited:false,source:'table'});
+  assert.equal(calibrated(short).recorded!.outcome,'hit');assert.ok(reachOf(30e6)<HORIZON_OPS);
+  assert.equal(calibrated(short).reach_limited,undefined);
   // One repetition of 1,000 instructions against empty windows that spread by 2,000 resolves nothing.
   const quiet=jit({settle:0,tiering:[0,2_000],settled:[0,2_000],warm:1_000,hot:1_000});
-  const unresolved=await netCount(quiet,JIT,undefined,'row',{warmup:2_000_000,reps:1,per_operation_instructions:1_000,source:'table'});
+  const unresolved=await netCount(quiet,JIT,undefined,'row',{warmup:2_000_000,reps:1,per_operation_instructions:1_000,reach_limited:false,source:'table'});
   assert.equal(calibrated(unresolved).recorded!.outcome,'mismatch');assert.match(calibrated(unresolved).recorded!.why!,/under the 20000 its resolution needs/);
 });
 
@@ -506,6 +511,7 @@ test('a count planned at its reach whose operation reads dearer there is accepte
   assert.ok(!calibration.counts.at(-1)!.confirming,'accepted at its reach with no confirmation');
   assert.deepEqual(calibration.reach_limited,{warmup:16_000,reach:15_384,per_operation_instructions:26e6,cap_instructions:SETTLE_CAP_INSTRUCTIONS});
   assert.equal(calibration.reach_limited!.warmup,calibration.warmup,'the mark names the warmup the count took');
+  assert.equal(settlePointOf(result)!.reach_limited,true,'and its settle point records it, for a count at the point to mark again');
 });
 
 test('a count that neither settles nor can reach the horizon within the cap is taken again at its reach, and accepted there marked',async()=>{

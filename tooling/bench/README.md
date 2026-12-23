@@ -499,7 +499,9 @@ base rule are in docs/workflow.md, "After landing: the full check".
 ## Recorded settle warmups
 
 A JIT column's settle point (the warmup and repetitions of the count it was
-accepted at, and that count's operation) is a measurement of exactly what
+accepted at, that count's operation, and whether it was accepted at its
+reach short of the horizon, which a count at the point marks again) is a
+measurement of exactly what
 the counted process runs, so it is recorded and reused rather than found
 again by every count (`count-settle.ts`). Each JIT column declares its
 identity, and the point is keyed on its SHA-256 over:
