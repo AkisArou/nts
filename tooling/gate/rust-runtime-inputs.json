@@ -9245,6 +9245,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/memory/id_set.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/memory/lifetime.rs",
       "declarations": {
         "imports": [],
