@@ -11,7 +11,7 @@ export function work(n: number): number {
   };
   self = literal;
   published = literal;
-  const answer = literal.read;
+  const answer = published === literal ? literal.read : -1;
   published = null;
   return answer;
 }

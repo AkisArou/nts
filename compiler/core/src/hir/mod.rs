@@ -9884,37 +9884,32 @@ enum StoreDuty {
 /// one (`const second = first`) is then unread in turn, so the removal runs
 /// until a round removes nothing.
 fn drop_unread_global_stores(program: &mut Program, duty: StoreDuty) -> usize {
-    // Removing a store adds no type or layout, so the proof is the same in
-    // every round.
     let inert = (duty == StoreDuty::InertOnly).then(|| program.inert_releases());
-    let owed = |ty: &HirType| match duty {
-        StoreDuty::None => false,
-        StoreDuty::InertOnly => !inert.as_ref().is_some_and(|inert| inert.proved(ty)),
-        StoreDuty::References => ty.is_counted(),
-    };
-    // A store both installs its value and displaces the global's occupant, so
-    // what it owes is decided by the global's type, which bounds both; the
-    // value's type is asked too, for a value wider than its slot says.
-    let owed_by_global: Vec<bool> = program
-        .globals
-        .iter()
-        .map(|global| owed(&global.ty))
-        .collect();
     let mut dropped = 0;
     loop {
-        let read = program.read_globals(&program.funcs);
+        let mut kept = program.read_globals(&program.funcs);
+        if let Some(inert) = &inert {
+            inert.keep_owed_global_stores(program, &mut kept);
+        } else if duty == StoreDuty::References {
+            for func in &program.funcs {
+                for op in func.blocks.iter().flat_map(|block| &block.ops) {
+                    if let OpKind::GlobalSet { global, value } = func.value(*op).kind
+                        && (program.globals[global as usize].ty.is_counted()
+                            || func.value(value).ty.is_counted())
+                    {
+                        kept.insert(global);
+                    }
+                }
+            }
+        }
         let mut round = 0;
         for func in &mut program.funcs {
             let Func { blocks, values, .. } = func;
             for block in blocks.iter_mut() {
                 let before = block.ops.len();
-                block.ops.retain(|at| match &values[at.0 as usize].kind {
-                    OpKind::GlobalSet { global, value } => {
-                        read.contains(global)
-                            || owed_by_global[*global as usize]
-                            || owed(&values[value.0 as usize].ty)
-                    }
-                    _ => true,
+                block.ops.retain(|at| {
+                    !matches!(values[at.0 as usize].kind, OpKind::GlobalSet { global, .. }
+                        if !kept.contains(&global))
                 });
                 round += before - block.ops.len();
             }

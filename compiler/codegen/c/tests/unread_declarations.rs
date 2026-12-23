@@ -84,6 +84,53 @@ export function readsTheArray(n: number): number {
 }
 ";
 
+// The seven strict-warning sites, reduced to their stores and an observable
+// entry. Each read control is added to the same module.
+const INERT_STORES: [(&str, &str, &str, &str); 7] = [
+    (
+        "tagged-undefined",
+        "held",
+        "const held = undefined;\nexport function probe(n: number): number { return held === undefined ? n + 1 : n; }",
+        "export function read(): unknown { return held; }",
+    ),
+    (
+        "asserted-object",
+        "held",
+        "const numeric = { valueOf(): number { return 3; } };\nconst held = numeric as unknown as number | undefined;",
+        "export function read(): unknown { return held; }",
+    ),
+    (
+        "asserted-primitive",
+        "held",
+        "const numberSource = 3;\nconst held = numberSource as unknown as number | undefined;",
+        "export function read(): unknown { return held; }",
+    ),
+    (
+        "null-field",
+        "held",
+        "const held = { attr: null };",
+        "export function read(): { attr: null } { return held; }",
+    ),
+    (
+        "owned-aggregate-errors",
+        "held",
+        "let hits = 0;\nconst held: unknown[] = [];\nclass Own { constructor() { hits += 1; } }\nconst C = Own as unknown as AggregateErrorConstructor;\nexport function make(): number { hits = 0; new C(held); return hits; }",
+        "export function read(): unknown[] { return held; }",
+    ),
+    (
+        "builtin-aggregate-errors",
+        "held",
+        "const held: unknown[] = [];\nconst C = AggregateError as unknown as AggregateErrorConstructor;\nexport function make(): number { new C(held); return 1; }",
+        "export function read(): unknown[] { return held; }",
+    ),
+    (
+        "static-erased-literal",
+        "Wide___marker",
+        "class Wide { static marker: number | string = 'wide'; }",
+        "export function read(): number | string { return Wide.marker; }",
+    ),
+];
+
 /// A host's object, rooted and unrooted with the binding's pair, as
 /// `HostClass` declares one.
 const HOST_BINDING: &str = r#"
@@ -179,6 +226,75 @@ export function read(): number {
   return held.n;
 }
 ";
+
+const ERASED_HOST_OVERWRITE: &str = r#"
+import { thing_new, thing_live, type Thing } from "c:counted";
+interface Box { thing: Thing }
+let held: unknown = undefined;
+
+export function probe(n: number): number {
+  const box: Box = { thing: thing_new() };
+  held = box;
+  const before = thing_live();
+  held = undefined;
+  return before * 10 + thing_live();
+}
+"#;
+
+fn array_host_overwrite(push: &str) -> String {
+    format!(
+        r#"
+import {{ thing_new, thing_live, type Thing }} from "c:counted";
+interface Box {{ thing: Thing }}
+let held: unknown[] = [];
+
+export function probe(n: number): number {{
+  const items: unknown[] = [];
+  held = items;
+  {push}
+  const before = thing_live();
+  held = [];
+  return before * 10 + thing_live();
+}}
+"#
+    )
+}
+
+const REPEATED_HOST_OVERWRITE_HARNESS: &str = r#"
+#include "counted.h"
+#include "nts_runtime.h"
+#include <assert.h>
+#include <stdio.h>
+
+struct Thing { int roots, retains, releases; };
+static struct Thing object;
+void *thing_ref(void *value) {
+    struct Thing *thing = value;
+    ++thing->roots;
+    ++thing->retains;
+    return thing;
+}
+void thing_unref(void *value) {
+    struct Thing *thing = value;
+    --thing->roots;
+    ++thing->releases;
+}
+struct Thing *thing_new(void) { return &object; }
+int thing_live(void) { return object.roots; }
+static void thing_keep(void *value) { (void)thing_ref(value); }
+void module__init(void);
+double probe(double n);
+int main(void) {
+    nts_handle_family_register(NTS_TAG_HANDLE_HOST, thing_keep, thing_unref, "Thing");
+    module__init();
+    double first = probe(7);
+    double second = probe(7);
+    assert(first == 10 && second == 10);
+    assert(object.roots == 0 && object.retains == 2 && object.releases == 2);
+    printf("%.0f\n", first * 100 + second);
+    return 0;
+}
+"#;
 
 /// The same host, also handing the program a handle inside a promise it
 /// fulfilled itself, and registering the family a promise's settled value
@@ -370,7 +486,7 @@ const BOXED_HARNESS: &str = "#include \"counted.h\"\n#include <stdio.h>\n#includ
 /// so giving it back is not proved to run nothing.
 const ERASED_FIELD: &str = r"
 interface Holder { value: unknown; }
-const held: Holder = { value: 1 };
+const held: Holder = { value: Promise.resolve(1) };
 export function probe(n: number): number {
   return held === undefined ? -1 : n;
 }
@@ -695,6 +811,68 @@ fn a_global_read_keeps_its_storage() {
     }
 }
 
+#[test]
+fn inert_global_stores_and_their_declarations_disappear_under_rc() {
+    require_clang();
+    let provider = hir::Memory::ReferenceCounting;
+    for (label, name, source, read) in INERT_STORES {
+        let source =
+            format!("{source}\nexport function entry(n: number): number {{ return n + 1; }}");
+        let symbol = format!("__nts_global_{name}_");
+        let text = strict_c(&source, provider, label);
+        assert!(
+            !text.contains(&symbol),
+            "{label}: {symbol} survived:\n{text}"
+        );
+        let text = strict_c(&format!("{source}\n{read}"), provider, label);
+        assert!(text.contains(&symbol), "{label}: {symbol} is read:\n{text}");
+    }
+}
+
+#[test]
+fn an_unread_erased_global_can_discard_a_computed_string() {
+    require_clang();
+    let source = r"
+class Wide { static marker: number | string = 'wide'; }
+export function write(n: number): number {
+  Wide.marker = 'value ' + n;
+  return n;
+}
+";
+    let text = strict_c(
+        source,
+        hir::Memory::ReferenceCounting,
+        "erased-computed-string",
+    );
+    assert!(
+        !text.contains("__nts_global_Wide___marker_"),
+        "both string stores and the slot disappear:\n{text}"
+    );
+}
+
+#[test]
+fn external_linkage_keeps_an_unread_global_and_its_inert_store() {
+    require_clang();
+    let source = r"
+export let held: unknown = undefined;
+export function probe(n: number): number { return n; }
+";
+    let text = strict_c(
+        source,
+        hir::Memory::ReferenceCounting,
+        "exported-inert-global",
+    );
+    assert!(
+        text.contains("NtsValue held"),
+        "the slot stays public:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.trim_start().starts_with("held =")),
+        "module initialization still writes the slot:\n{text}"
+    );
+}
+
 /// `o[second]` answers `second` as `"n"`, so its store goes, and with it the
 /// read of `first` that only computed the stored value: `first` is then
 /// unread in turn. Under `--rc` its store, a counted string, was kept once
@@ -842,6 +1020,47 @@ fn host_sees_held(source: &str, label: &str) -> usize {
     )
 }
 
+#[test]
+fn an_unread_erased_global_keeps_every_store_when_one_payload_is_unproved() {
+    require_clang();
+    check_repeated_host_overwrite(ERASED_HOST_OVERWRITE, "erased-host-overwrite");
+}
+
+#[test]
+fn an_unread_array_global_keeps_stores_when_its_empty_array_gains_a_host_reference() {
+    require_clang();
+    // Both arms publish the same fresh, empty unknown[] before the local
+    // alias mutates it. A Box exercises the typed release of a foreign field
+    // through an erased managed element. The bare handle uses the tagged
+    // family's hooks, which the host harness registers.
+    for (label, push) in [
+        (
+            "boxed-host-array-overwrite",
+            "const box: Box = { thing: thing_new() }; items.push(box);",
+        ),
+        ("direct-host-array-overwrite", "items.push(thing_new());"),
+    ] {
+        check_repeated_host_overwrite(&array_host_overwrite(push), label);
+    }
+}
+
+fn check_repeated_host_overwrite(source: &str, label: &str) {
+    let host = HostFlags::default();
+    let (dir, text) = strict_host_c(source, (HOST_BINDING, HOST_HEADER), &host, label);
+    let stores = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("__nts_global_held_"))
+        .count();
+    assert_eq!(
+        stores, 3,
+        "{label}: initialization and both writes stay:\n{text}"
+    );
+    assert_eq!(
+        run_after_init_with(&dir, REPEATED_HOST_OVERWRITE_HARNESS, &host),
+        1010
+    );
+}
+
 /// [`host_sees_held`], with a host that also settles promises.
 fn host_sees_promised(source: &str, label: &str) -> usize {
     host_answers(
@@ -859,6 +1078,16 @@ fn host_answers(
     host: &HostFlags,
     label: &str,
 ) -> usize {
+    let (dir, _) = strict_host_c(source, (binding, header), host, label);
+    run_after_init_with(&dir, harness, host)
+}
+
+fn strict_host_c(
+    source: &str,
+    (binding, header): (&str, &str),
+    host: &HostFlags,
+    label: &str,
+) -> (ScratchDir, String) {
     let (dir, text, complete) = emit_with(
         source,
         &[("binding.d.ts", binding), ("counted.h", header)],
@@ -872,7 +1101,7 @@ fn host_answers(
         "the emitted C compiles with every unused declaration an error:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    run_after_init_with(&dir, harness, host)
+    (dir, text)
 }
 
 /// A global holding a counted foreign handle is a root its host observes,
@@ -1139,9 +1368,9 @@ fn a_boxed_record_a_global_holds_and_a_body_reads_is_not_freed() {
     );
 }
 
-/// In a TypeScript-only program, a record with an erased field is not proved
-/// release-inert, so under counting its unread global keeps its store; the
-/// same record with a number field is, and its global goes.
+/// A record whose erased field holds a promise has no inert release proof,
+/// so counting keeps the store into its unread global. A record of numbers
+/// has that proof and its global goes.
 #[test]
 fn an_unread_record_global_keeps_its_store_only_when_its_release_is_not_proved_inert() {
     require_clang();
@@ -1152,7 +1381,7 @@ fn an_unread_record_global_keeps_its_store_only_when_its_release_is_not_proved_i
     );
     assert!(
         kept.contains("__nts_global_held"),
-        "an erased field's release is not proved inert:\n{kept}"
+        "the erased promise's release is not proved inert:\n{kept}"
     );
     for provider in LANES {
         let text = strict_c(NUMBER_FIELDS, provider, "unread-number-fields");

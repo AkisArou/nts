@@ -929,6 +929,97 @@ impl InertReleases {
             | HirType::NativePointer(_) => false,
         }
     }
+
+    /// Globals start with an inert scalar, null pointer or undefined tag.
+    /// Every other occupant comes from a placed store. One unproved value
+    /// keeps every store: even an inert write may displace that value after
+    /// another call, a loop iteration or re-entry.
+    pub(super) fn keep_owed_global_stores(&self, program: &Program, kept: &mut FxHashSet<u32>) {
+        for func in &program.funcs {
+            let private = std::cell::OnceCell::new();
+            for op in func.blocks.iter().flat_map(|block| &block.ops) {
+                if let OpKind::GlobalSet { global, value } = func.value(*op).kind
+                    && !kept.contains(&global)
+                    && !self.proved_value(func, value)
+                    && !(fresh_allocation(func, value)
+                        && private
+                            .get_or_init(|| self.private_allocations(func))
+                            .get(&value)
+                            == Some(&Some(global)))
+                {
+                    kept.insert(global);
+                }
+            }
+        }
+    }
+
+    fn proved_value(&self, func: &Func, value: ValueId) -> bool {
+        let op = func.value(value);
+        let payload = match op.kind {
+            OpKind::Erase { value, .. } => func.value(value),
+            _ => op,
+        };
+        matches!(payload.kind, OpKind::ConstNull | OpKind::ConstUndefined)
+            || self.proved(&payload.ty)
+    }
+
+    /// Fresh allocations used only to initialize their own inert fields and
+    /// to store into one global. The caller also proves that global unread.
+    /// Fresh record fields begin with inert zeroes, and a fresh empty array
+    /// has no elements to release. Any other use can expose or mutate their
+    /// contents. This fact should join #1045's shared pre-RC `FramePlan`:
+    /// placement sees every global write as publication, while this query
+    /// allows the one destination whose visibility the caller proves.
+    fn private_allocations(&self, func: &Func) -> FxHashMap<ValueId, Option<u32>> {
+        let mut private: FxHashMap<_, _> = func
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .copied()
+            .filter(|&value| fresh_allocation(func, value) && !self.proved_value(func, value))
+            .map(|value| (value, None))
+            .collect();
+        for block in &func.blocks {
+            for &at in &block.ops {
+                let kind = &func.value(at).kind;
+                super::verify::reads(kind).each(|operand| {
+                    let Some(destination) = private.get_mut(&operand) else {
+                        return;
+                    };
+                    match *kind {
+                        OpKind::FieldSet { object, value, .. }
+                            if object == operand
+                                && value != operand
+                                && matches!(func.value(object).kind, OpKind::ObjectNew { .. })
+                                && self.proved_value(func, value) => {}
+                        OpKind::GlobalSet { global, .. }
+                            if destination.is_none_or(|previous| previous == global) =>
+                        {
+                            *destination = Some(global);
+                        }
+                        _ => {
+                            private.remove(&operand);
+                        }
+                    }
+                });
+            }
+            for operand in super::verify::terminator_operands(&block.terminator) {
+                private.remove(&operand);
+            }
+        }
+        private
+    }
+}
+
+fn fresh_allocation(func: &Func, value: ValueId) -> bool {
+    let op = func.value(value);
+    match (&op.kind, &op.ty) {
+        (OpKind::ObjectNew { .. }, HirType::Managed(ManagedType::Object(_))) => true,
+        (OpKind::ArrayNew { length, .. }, HirType::Managed(ManagedType::Array(_))) => {
+            super::holes::constant_length(func, *length) == Some(0)
+        }
+        _ => false,
+    }
 }
 
 /// [`InertReleases::proved`] of a field's type before any edge to another
