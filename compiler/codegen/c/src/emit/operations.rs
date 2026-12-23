@@ -8,7 +8,7 @@ use super::layouts::instance_of;
 use super::literals::{float_literal, integer_literal, literal_name};
 use super::memory::memory_op;
 use super::operators::{binary_text, erased_conversion, unary_text};
-use super::types::{c_type, c_type_of};
+use super::types::c_type_of;
 use super::{concat, objc, optional};
 use nts_codegen_common::CodeWriter;
 use nts_codegen_common::string_concat::ColdCopies;
@@ -442,25 +442,14 @@ pub(super) fn emit_op(
         OpKind::RefusedString => format!("{name} = NTS_REFUSED_STRING;"),
         // The string itself, as the opaque type C reads it through.
         OpKind::NativeStringView { string } => {
-            let target = match &op.ty {
-                HirType::NativePointer(pointee) => pointee.pointer_type(),
-                other => c_type(other, &op.origin)?.to_owned(),
-            };
+            let target = c_type_of(context.program, &op.ty, &op.origin)?;
             format!("{name} = ({target}){};", value_name(*string))
         }
         OpKind::Convert(operand) => {
             // A C cast. Between an integer and a double this is one instruction,
             // and every one is a place specialization decided two adjacent
             // values should live in different machine types.
-            //
-            // A native pointer is spelled from its pointee rather than through
-            // `c_type`: the spelling is built from a layout's own tag or a
-            // qualifier, so it is a `String` and not one of the fixed names
-            // that function can return.
-            let target = match &op.ty {
-                HirType::NativePointer(pointee) => pointee.pointer_type(),
-                other => c_type(other, &op.origin)?.to_owned(),
-            };
+            let target = c_type_of(context.program, &op.ty, &op.origin)?;
             let source = value_name(*operand);
             if matches!(
                 func.value(*operand).ty,
