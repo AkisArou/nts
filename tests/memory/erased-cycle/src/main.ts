@@ -8,6 +8,8 @@ class Box {
   value = 1;
 }
 
+let published: Box | null = null;
+
 function link(b: Box): void {
   b.data = b;
 }
@@ -17,7 +19,9 @@ export function work(count: number): number {
   for (let i = 0; i < 4 + count; i = i + 1) {
     const b = new Box();
     link(b);
-    made = made + b.value;
+    published = b;
+    made = made + published.value;
+    published = null;
   }
   return made;
 }

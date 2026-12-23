@@ -3752,9 +3752,9 @@ pub enum AllocationDescriptor {
 pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
     use AllocationDescriptor::{Acyclic, Cyclic, FirstArgument, FromPayload, PassedIn, Unmanaged};
     Some(match name {
-        // This getter can carry a concrete HIR array type, but returns the
-        // existing promise payload with the descriptor that payload had.
-        "nts_promise_reference" => FromPayload,
+        // These projections can have an array result. They return an
+        // existing header with its original descriptor.
+        "nts_promise_reference" | "nts_array_hole_read" | "nts_array_hole_checked" => FromPayload,
         "nts_alloc" | "nts_string_to_owned_cstring" | "nts_strings_to_cstrings" => Unmanaged,
         "nts_array_new"
         | "nts_array_new_uninitialized"

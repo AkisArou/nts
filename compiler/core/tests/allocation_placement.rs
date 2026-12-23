@@ -173,6 +173,43 @@ fn inline_memory(source: &str, provider: hir::Memory, entry: hir::EntryUnwind) -
 }
 
 #[test]
+fn nested_hole_reads_preserve_the_elements_descriptor() {
+    let prepared = inline_memory(
+        r"
+export function optional(n: number): number {
+    const values: (number[] | undefined)[] = [[n]];
+    values.length = 2;
+    const found = values[n & 1];
+    return found === undefined ? -1 : found.length;
+}
+
+export function checked(n: number): number {
+    const values: number[][] = [[n]];
+    values.length = 2;
+    return values[n & 1].length;
+}
+",
+        hir::Memory::ReferenceCounting,
+        hir::EntryUnwind::Terminal,
+    );
+    for (name, helper) in [
+        ("optional", "nts_array_hole_read"),
+        ("checked", "nts_array_hole_checked"),
+    ] {
+        let body = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == name)
+            .expect("live hole-reading export");
+        assert!(body.blocks.iter().flat_map(|block| &block.ops).any(|&id| {
+            matches!(&body.value(id).kind, OpKind::Call { callee: hir::Callee::External(callee), .. }
+                if callee == helper)
+        }), "{name} must exercise {helper}");
+    }
+}
+
+#[test]
 fn a_loop_can_reuse_the_frame_until_it_carries_the_older_instance() {
     let source = r"
 class Cell { constructor(public value: number) {} }

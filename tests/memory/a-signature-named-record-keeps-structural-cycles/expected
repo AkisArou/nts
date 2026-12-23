@@ -1,5 +1,7 @@
-ideal 3
+ideal 4
 allocated 1
 candidates 1
-because The generic call returns the same Box as the empty record type.
-because Its field owns that reference, so Box enters the cycle collector.
+because The generic call returns the same Box as the empty record type. The
+because field store retains that reference and releases its previous null.
+because Publishing transfers the Box to the module and releases the previous
+because slot value. Clearing the slot releases the Box to the collector.

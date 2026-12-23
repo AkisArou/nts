@@ -1,5 +1,6 @@
-ideal 1
-allocated 1
+ideal 3
+allocated 2
 candidates 0
-because Box stays in the frame. The empty record has no path back to it and
-because needs one allocation and one release.
+because The module owns the Box, which owns the empty record. Publishing and
+because clearing the slot each release its previous value. Giving up the Box
+because releases the empty record. Neither value reaches back to the Box.
