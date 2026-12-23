@@ -1,4 +1,65 @@
 {
   "version": 1,
-  "acceptances": []
+  "acceptances": [
+    {
+      "path": "benchmarks/cases/awfy-deltablue",
+      "backend": "c",
+      "perOp": 48961003,
+      "source": "d997a94d3a9398c69abbe2bc99f7ba5a97f5595502e0eaf7da6589edd8c7a211",
+      "driver": "a2c7ed6d20167bccf0fc427bdcd325a535f2cd0f0ba9df9da2b1130dd2ecb563",
+      "commit": "e31a4f2ad6b689bfc21bf9ef764d24f16ad97371",
+      "evidence": "~/.cache/nts-scratch/1045/evidence/count-rises-e31a4f2a.md",
+      "sha256": "18be97bfade34153fd7259ab2b53933fc46ae71a8edcf2eaca1b4a98d21a8a68",
+      "decision": "Owner accepted the DeltaBlue rises on #1045 (2026-12-23), scoped to #1777.",
+      "issue": 1045
+    },
+    {
+      "path": "benchmarks/cases/awfy-deltablue",
+      "backend": "llvm",
+      "perOp": 49015941,
+      "source": "d997a94d3a9398c69abbe2bc99f7ba5a97f5595502e0eaf7da6589edd8c7a211",
+      "driver": "a2c7ed6d20167bccf0fc427bdcd325a535f2cd0f0ba9df9da2b1130dd2ecb563",
+      "commit": "e31a4f2ad6b689bfc21bf9ef764d24f16ad97371",
+      "evidence": "~/.cache/nts-scratch/1045/evidence/count-rises-e31a4f2a.md",
+      "sha256": "18be97bfade34153fd7259ab2b53933fc46ae71a8edcf2eaca1b4a98d21a8a68",
+      "decision": "Owner accepted the DeltaBlue rises on #1045 (2026-12-23), scoped to #1777.",
+      "issue": 1045
+    },
+    {
+      "path": "benchmarks/cases/clbg-nbody",
+      "backend": "llvm",
+      "perOp": 465359,
+      "source": "0c9654cfba7bce5c31b50929134cfd77a8ceff9eea2d7bdc1119f0daba563f1a",
+      "driver": "a2c7ed6d20167bccf0fc427bdcd325a535f2cd0f0ba9df9da2b1130dd2ecb563",
+      "commit": "e31a4f2ad6b689bfc21bf9ef764d24f16ad97371",
+      "evidence": "~/.cache/nts-scratch/1045/evidence/count-rises-e31a4f2a.md",
+      "sha256": "18be97bfade34153fd7259ab2b53933fc46ae71a8edcf2eaca1b4a98d21a8a68",
+      "decision": "Owner accepted this rise on #1045 (2026-12-22). Confirmed with the new count driver on 2026-12-23. Follow-up #1767.",
+      "issue": 1045
+    },
+    {
+      "path": "benchmarks/cases/json-stringify-doc",
+      "backend": "c",
+      "perOp": 23336528,
+      "source": "356d733027cf61d0394c157180405c907d5570d36a9631bd6353729e330786ad",
+      "driver": "a2c7ed6d20167bccf0fc427bdcd325a535f2cd0f0ba9df9da2b1130dd2ecb563",
+      "commit": "e31a4f2ad6b689bfc21bf9ef764d24f16ad97371",
+      "evidence": "~/.cache/nts-scratch/1045/evidence/count-rises-e31a4f2a.md",
+      "sha256": "18be97bfade34153fd7259ab2b53933fc46ae71a8edcf2eaca1b4a98d21a8a68",
+      "decision": "Owner accepted this rise on #1045 (2026-12-22). Confirmed with the new count driver on 2026-12-23. Follow-up #1770.",
+      "issue": 1045
+    },
+    {
+      "path": "benchmarks/cases/json-stringify-doc",
+      "backend": "llvm",
+      "perOp": 23175860,
+      "source": "356d733027cf61d0394c157180405c907d5570d36a9631bd6353729e330786ad",
+      "driver": "a2c7ed6d20167bccf0fc427bdcd325a535f2cd0f0ba9df9da2b1130dd2ecb563",
+      "commit": "e31a4f2ad6b689bfc21bf9ef764d24f16ad97371",
+      "evidence": "~/.cache/nts-scratch/1045/evidence/count-rises-e31a4f2a.md",
+      "sha256": "18be97bfade34153fd7259ab2b53933fc46ae71a8edcf2eaca1b4a98d21a8a68",
+      "decision": "Owner accepted this rise on #1045 (2026-12-22). Confirmed with the new count driver on 2026-12-23. Follow-up #1770.",
+      "issue": 1045
+    }
+  ]
 }
