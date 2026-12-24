@@ -212,7 +212,7 @@ pub(crate) fn definitions(source: &str) -> BTreeSet<String> {
         }
         index = end;
     }
-    let code = expand(code, &macros, &mut Vec::new());
+    let code = expand(&code, &macros, &mut Vec::new());
     let mut depth = 0usize;
     for (index, token) in code.iter().enumerate() {
         if token == "{" {
@@ -233,7 +233,7 @@ pub(crate) fn definitions(source: &str) -> BTreeSet<String> {
 /// by its expansion, which is expanded in turn. `active` holds the macros
 /// being expanded, which C never expands again inside themselves.
 fn expand<'a>(
-    code: Vec<Cow<'a, str>>,
+    code: &[Cow<'a, str>],
     macros: &BTreeMap<&'a str, Macro<'a>>,
     active: &mut Vec<&'a str>,
 ) -> Vec<Cow<'a, str>> {
@@ -256,13 +256,13 @@ fn expand<'a>(
             index += 1;
             continue;
         };
-        let Some((arguments, after)) = arguments(&code, index + 1) else {
+        let Some((arguments, after)) = arguments(code, index + 1) else {
             result.push(code[index].clone());
             index += 1;
             continue;
         };
         active.push(name);
-        result.extend(expand(substitute(definition, &arguments), macros, active));
+        result.extend(expand(&substitute(definition, &arguments), macros, active));
         active.pop();
         index = after;
     }
