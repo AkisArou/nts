@@ -4,7 +4,7 @@ import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTR
   WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
   HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Own,type Supervise} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
-import {type ChildProcess,spawn,spawnSync} from 'node:child_process';
+import {ChildProcess,spawn,spawnSync,type SpawnOptions} from 'node:child_process';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {createServer,type Server,type Socket} from 'node:net';
 import {randomUUID} from 'node:crypto';
@@ -997,12 +997,16 @@ test('an interrupted command stops its counted group through the owner and waits
  * the moment the command exited, and everything the workload wrote. The
  * socket and the command are owned by the test: its cleanup, registered
  * before the socket listens and so before anything that can fail after it,
- * interrupts a command still running, which drains its group, and closes the
- * socket. `environment` is the command's environment (testEnvironment, or a
- * stand-in that fails); `observe` is shown the socket server once it exists.
+ * interrupts a launched command still running, which drains its group, and
+ * closes the socket even if the drain fails. `environment` and `launch` can
+ * inject setup and spawn failures; `observe` is shown the socket server once
+ * it exists.
  */
 async function countedWorkload(t:Parameters<typeof testScratch>[0],mode:'interrupt'|'release'|'refuse',
-  {environment=testEnvironment,observe=()=>{}}:{environment?:()=>NodeJS.ProcessEnv;observe?:(server:Server)=>void}={}){
+  {environment=testEnvironment,launch=spawn,observe=()=>{}}:{
+    environment?:()=>NodeJS.ProcessEnv;launch?:(command:string,args:string[],options:SpawnOptions)=>ChildProcess;
+    observe?:(server:Server)=>void;
+  }={}){
   const folder=testScratch(t,'count-driver-interrupt'),csv=join(folder,'perf.csv');
   // Abstract, so the scratch path's length never limits it: the workload adds the leading NUL an argument cannot carry.
   const name='nts-count-driver-interrupt-'+randomUUID(),address='\0'+name;
@@ -1029,6 +1033,7 @@ runAsCommand(import.meta.url,async()=>{
 });
 `);
   let written='',connected=0,ended=false,barrier:Socket|undefined,command:ChildProcess|undefined;
+  let spawned=false,closed=false,commandFailure:string|undefined;
   let stdout='',stderr='',exit:{status:number|null;signal:NodeJS.Signals|null;alive:string[]}|undefined;
   const server=createServer(socket=>{
     connected++;barrier=socket;socket.setEncoding('utf8');
@@ -1037,15 +1042,27 @@ runAsCommand(import.meta.url,async()=>{
   observe(server);
   // The socket's owner, before it listens: every later step that fails still ends here.
   t.after(async()=>{
-    // A command still running is interrupted, which drains its counted group; then the socket closes,
-    // whether or not it ever listened.
-    if(command&&exit===undefined){command.kill('SIGINT');await waitFor('the interrupted command to exit',()=>exit!==undefined);}
-    barrier?.destroy();
-    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    try{
+      if(command&&spawned&&!closed&&exit===undefined){
+        command.kill('SIGINT');
+        await waitFor('the interrupted count driver to end',()=>exit!==undefined||closed);
+      }
+    }finally{
+      barrier?.destroy();
+      await new Promise<void>(resolve=>server.close(()=>resolve()));
+    }
   });
   await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(address,resolve);});
-  command=spawn(process.execPath,[entry],{env:environment(),stdio:['ignore','pipe','pipe']});
-  command.stdout!.on('data',(part:Buffer)=>stdout+=part);command.stderr!.on('data',(part:Buffer)=>stderr+=part);
+  command=launch(process.execPath,[entry],{env:environment(),stdio:['ignore','pipe','pipe']});
+  command.once('spawn',()=>{spawned=true;});
+  command.on('error',(error:Error)=>{
+    commandFailure??=spawned?`count driver process error: ${error.message}`:`count driver failed to spawn: ${error.message}`;
+  });
+  command.once('close',()=>{
+    closed=true;
+    if(exit===undefined)commandFailure??='count driver closed without an exit event';
+  });
+  command.stdout?.on('data',(part:Buffer)=>stdout+=part);command.stderr?.on('data',(part:Buffer)=>stderr+=part);
   // Who of the counted group lived when the command exited: its leader, perf,
   // and the workload, each by the birth the test observed, through the process-stat owner.
   const born:{name:string;pid:number;started:number}[]=[];
@@ -1053,10 +1070,13 @@ runAsCommand(import.meta.url,async()=>{
     const alive=born.filter(({pid,started})=>{const now=readProcessStat(pid,liveProcessStat,unreadableIsAbsent);return now?.live===true&&now.started===started;});
     exit={status,signal,alive:alive.map(({name})=>name)};
   });
-  const stopped=()=>exit===undefined?undefined:`the command exited ${exit.status??exit.signal}: ${stdout}${stderr}`;
+  const failed=()=>commandFailure;
+  await waitFor('the count driver to spawn',()=>spawned,{stopped:failed});
+  const stopped=()=>commandFailure??(exit===undefined?undefined:`the command exited ${exit.status??exit.signal}: ${stdout}${stderr}`);
+  const finished=()=>closed&&exit!==undefined;
   const result=()=>({...exit!,stdout,stderr,written,connected,csv:existsSync(csv)?readFileSync(csv,'utf8'):''});
   if(mode==='refuse'){
-    await waitFor('the refused command to exit',()=>exit!==undefined);
+    await waitFor('the refused count driver to finish',finished,{stopped:failed});
     return result();
   }
   await waitFor('the workload to park at its barrier',()=>/^tick 20$/m.test(written),{stopped});
@@ -1068,15 +1088,15 @@ runAsCommand(import.meta.url,async()=>{
   born.push({name:'perf',pid:own.group,started:leader.started},{name:'workload',pid,started:own.started});
   if(mode==='interrupt')command.kill('SIGINT');
   else barrier!.write('release\n');
-  await waitFor('the command to exit',()=>exit!==undefined);
+  await waitFor('the count driver to finish',finished,{stopped:failed});
   if(mode==='release')await waitFor('the workload\'s output to end',()=>ended);
   return result();
 }
 
 /**
  * Certifies the fixture's socket once its own cleanup has run: hooks run in
- * the order they are registered, so `certify`, called after countedWorkload
- * settles, registers a check behind that cleanup. The server must have
+ * the order they are registered, so `certify` registers a check behind
+ * countedWorkload's cleanup. The server must have
  * emitted 'close' and stopped listening. A server still listening is named,
  * and closed here, so the file still finishes.
  */
@@ -1143,3 +1163,26 @@ test('a fixture whose own setup fails once its socket listens reports that failu
   socket.certify();
   assert.equal(listeningAtFailure,true,'the failure came before the socket listened, so it tests nothing');
 });
+
+const emfile=Object.assign(new Error('spawn EMFILE'),{code:'EMFILE'});
+for(const [name,error,expected] of [
+  ['fails to spawn with EMFILE',emfile,/count driver failed to spawn: spawn EMFILE/],
+  ['closes without exit',undefined,/count driver closed without an exit event/],
+] as const){
+  test(`a count driver that ${name} after listen reports the failure and closes the socket`,async t=>{
+    const socket=certifiedSocket(t);
+    const running=countedWorkload(t,'refuse',{observe:socket.observe,launch:()=>{
+      assert.equal(socket.listening(),true,'the driver launch must follow the socket listen');
+      const child=new ChildProcess();
+      // Like a failed spawn, the child has no stdio and will never emit exit.
+      process.nextTick(()=>{
+        if(error)child.emit('error',error);
+        else child.emit('spawn');
+        child.emit('close',1,null);
+      });
+      return child;
+    }});
+    socket.certify();
+    await assert.rejects(running,expected);
+  });
+}
