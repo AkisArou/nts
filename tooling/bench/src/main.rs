@@ -4626,14 +4626,12 @@ mod tests {
     /// and every other variable does.
     #[test]
     fn the_jdk_probe_drops_jvm_option_variables_and_keeps_the_rest() -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = super::scratch::ScratchDir::in_target("jdk-probe-options");
         let java = dir.join("java");
-        std::fs::write(
+        super::scratch::write_executable(
             &java,
             "#!/bin/sh\necho \"    java.home = /jdk/$KEPT${JDK_JAVA_OPTIONS}${JAVA_TOOL_OPTIONS}${_JAVA_OPTIONS}\" >&2\n",
         )?;
-        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755))?;
         let elsewhere = "-Djava.home=/usr/lib/jvm/elsewhere";
         let environment = [("KEPT", "kept")]
             .into_iter()
