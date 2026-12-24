@@ -13,9 +13,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, readUnmeasuredSubjects, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
+import { cachedCensusRevert, candidateDiskCapacity, measurementArguments, measurementUnit, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, readUnmeasuredSubjects, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
 import { aimedAt, type Probe } from "./culprit.ts";
-import { MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { assertReclaimHost,MACHINE_DISK_RECLAIM,MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine,gateRunEntry, leaveLine, LINE_ENV, readLine, startedGrowth, STARTED_VERSION, writeStarted, type AdmissionObservation, type StartedJob } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
 import { historyFile, stepsGrowth } from "../gate/step-scheduling.ts";
@@ -34,7 +34,8 @@ import { controllerRunReferences } from "./run-retention.ts";
 import { childSlice, unitComponent } from "../gate/tooling-slice.ts";
 import { OOM_SCORE, placeForOom, RANK_SLICES } from "../gate/ranks.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
-import {DiskCapacity,type TemporaryDiskWait} from "../gate/disk-capacity.ts";
+import {testScratch} from "../gate/test-scratch.ts";
+import {DiskCapacity,RECLAIM_AGAIN_MS,type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {repository as observedRepository} from "./repository-observations-fixture.ts";
@@ -281,7 +282,8 @@ test("the full check logs overlapping candidate disk waits and publishes the hou
   symlinkSync(process.execPath,node);
   const census:DiskCensus={version:2,at:observed,notes:[],pending:[],filesystems:[
     {device:"259:2",mount:"/",complete:true,holders:[{path:"/root/holder",state:"measured",size:{at:observed,bytes:500*GiB}}]},
-    {device:"259:3",mount:"/mnt/alias",complete:true,holders:[
+    // Measured in an earlier boot that numbered the data disk 259:8: the wait finds it by its floor anchor.
+    {device:"259:8",mount:"/mnt/nts-data",complete:true,holders:[
       {path:"/scratch",state:"measured",size:{at:observed,bytes:385*GiB}},
       {path:"/full-check/target",state:"measured",size:{at:observed,bytes:32*GiB}},
     ]},
@@ -411,6 +413,171 @@ if(result.verdict!=="green") throw Error(JSON.stringify(result));
     assert.equal(readMeasurementProgress(run)?.disk,null);
     assert.deepEqual(waits(),[]);
     assert.equal((await survey(threshold+60_000)).alarm,undefined);
+  }finally{
+    testUserManager("systemctl",["stop",unit+".service"],{env});
+    await child.ended;
+  }
+});
+
+test("the measurement worker reclaims only with a capability its controller names on its argv",t=>{
+  const root=testScratch(t,"measurement-argv"),runs=join(root,"runs");
+  const active=newMeasurement("nts-test-measurement",runs,new Date(0),{controller:"a".repeat(40),commit:COMMIT,steps:["build"],label:"core",options:{rank:"full-check"}});
+  mkdirSync(dirname(active.job.outcome),{recursive:true});
+  const file=join(dirname(active.job.outcome),"measurement.request.json");
+  const machine=measurementUnit(root,active,"/opt/node",MACHINE_DISK_RECLAIM).command;
+  assert.deepEqual(machine.slice(-2),["--disk-reclaim=machine",file]);
+  assert.deepEqual(measurementArguments(machine.slice(-2)),{file,diskReclaim:"machine"});
+  const none=measurementUnit(root,active,"/opt/node",null).command;
+  assert.ok(!none.some(argument=>argument.startsWith("--disk-reclaim")),none.join(" "));
+  assert.deepEqual(measurementArguments(none.slice(-1)),{file,diskReclaim:null});
+  assert.throws(()=>measurementArguments(["--disk-reclaim=",file]),/measure\.ts needs/);
+  assert.throws(()=>measurementArguments([]),/measure\.ts needs/);
+});
+
+test("the supervisor refuses the machine's pool under a fixture marker or supplied host observations, before observing anything",()=>{
+  const refused=/full check core: the machine's disk pool cannot be reclaimed under supplied host observations; name a capability/;
+  assert.throws(()=>assertReclaimHost(MACHINE_DISK_RECLAIM,{NTS_HOST_OBSERVATIONS:"/fixture/host.json"},"core"),refused);
+  assert.throws(()=>assertReclaimHost(MACHINE_DISK_RECLAIM,{NTS_TEST_ENVIRONMENT:"1"},"core"),refused);
+  assertReclaimHost(MACHINE_DISK_RECLAIM,{HOME:"/home/u"},"core");
+  assertReclaimHost("/private/disk-capacity.json",{NTS_HOST_OBSERVATIONS:"/fixture/host.json"},"core");
+  assertReclaimHost(undefined,{NTS_HOST_OBSERVATIONS:"/fixture/host.json"},"core");
+});
+
+for (const capability of ["pool","held","none"] as const) test(capability==="pool"
+  ? "a full-check wait on the data anchor has the supervisor reclaim inside the private pool it was named, again after RECLAIM_AGAIN_MS, and report it"
+  : capability==="held"
+  ? "the supervisor's reclamation keeps what its supplied unit view shows a unit owns, and its wait names the owner"
+  : "a measurement named no reclaim capability reclaims nothing while its candidate waits, and its wait says so",async t=>{
+  const repo=scratchRepo(t,"full-check-disk-reclaim-"+capability);
+  const paths={...layout(repo.dir),tree:repo.root};
+  const {slice}=fixtureToolingSlice(t);
+  const unit="nts-test-1786-"+capability+"-"+unitComponent("t");
+  const history=join(repo.dir,"observations");
+  const at="2026-12-24T07:56:57.000Z";
+  const space={freeBytes:36*GiB,freeInodes:2**20,mount:"/mnt/nts-data",
+    mountIdentity:{id:"2",device:"259:6",aliases:["/mnt/nts-data"],descendants:[]}};
+  // The controller's private pool: one free, clean checkout holding an obsolete Cargo profile.
+  const pool=join(repo.dir,"pool"),tree=join(pool,"1"),debug=join(tree,"target","debug");
+  // The supplied unit view: empty, or a unit building in the checkout's target, which the manager
+  // would report and the supervisor must honour without asking the account's manager.
+  const builder="nts-fixture-build.service";
+  const unitUsers={kind:"fixed" as const,units:capability==="held"?[{unit:builder,workingDirectory:join(tree,"target"),rootDirectory:"",commands:[]}]:[]};
+  const {NTS_DISK_CAPACITY:own,...owned}=ownMemory(history,{disk:space,unitUsers,clock:{kind:"fixed",now:0},wallClock:{kind:"fixed",now:Date.parse(at)}});
+  const policy=scratchRepo(t,"full-check-disk-reclaim-policy-"+capability);
+  policy.commit({".gitignore":"target/\n","Cargo.toml":"[workspace]\n[profile.nts-dev]\ndebug=0\n"},"build policy");
+  mkdirSync(pool);
+  policy.git(["worktree","add","-q","--detach",tree,"main"]);
+  const obsolete=()=>{
+    mkdirSync(debug,{recursive:true});
+    writeFileSync(join(tree,"target","CACHEDIR.TAG"),"Signature: 8a477f597d28d172789f06886806bc55\n");
+    writeFileSync(join(debug,"built"),"obsolete output");
+  };
+  obsolete();
+  writeFileSync(own!,JSON.stringify({version:1,pool:{dir:pool,root:policy.root}})+"\n");
+  const env:NodeJS.ProcessEnv={...repo.env,...owned,NTS_TOOLING_SLICE:slice};
+  const diskReclaim=capability==="none"?undefined:own!;
+  const reclaimLog=join(pool,".disk-reclaim.log");
+  const pin=process.versions.node,installations=join(repo.dir,"node"),node=join(installations,pin,"bin","node");
+  mkdirSync(dirname(node),{recursive:true});
+  symlinkSync(process.execPath,node);
+  mkdirSync(paths.home,{recursive:true});
+  writeFileSync(paths.diskCensus,JSON.stringify({version:2,at,notes:[],pending:[],filesystems:[
+    {device:"259:8",mount:"/mnt/nts-data",complete:true,holders:[{path:"/scratch",state:"measured",size:{at,bytes:385*GiB}}]}]}));
+  copyModuleClosure([fixtureInput(new URL("../gate/canonical-environment.ts",import.meta.url),{dataNamespaces:{}})],repo.root);
+  const commit=repo.commit({"tooling/gate/pinned.sh":`#!/bin/sh
+if [ "$NTS_GATE_SETUP_ONLY" = 1 ]; then
+  mkdir -p "$CARGO_TARGET_DIR"
+else
+  exec node "$NTS_GATE_TREE/disk-child.mjs"
+fi
+`},"disk reclaim candidate");
+  writeState(paths.state,{...emptyState(),now:{doing:"probe",commit,since:at}});
+  writeFileSync(join(repo.root,"disk-child.mjs"),generatedJavaScript(`
+import {join} from "node:path";
+import {DiskCapacity} from ${JSON.stringify(new URL("../gate/disk-capacity.ts",import.meta.url).href)};
+import {durableRecord} from ${JSON.stringify(new URL("../gate/durable-record.ts",import.meta.url).href)};
+await new DiskCapacity().admit(process.env.CARGO_TARGET_DIR,"the release build",{everyMs:25,report:()=>{}});
+durableRecord(join(process.env.NTS_GATE_RUN_DIR,"summary.json"),{
+  identities:{commit:${JSON.stringify(commit)}},environment:{canonical:true},steps:[{name:"build",verdict:"PASS"}],
+});
+`));
+  const driver=join(repo.dir,"driver.mjs");
+  writeFileSync(driver,generatedJavaScript(`
+import {pinnedGate} from ${JSON.stringify(new URL("./measure.ts",import.meta.url).href)};
+const paths=${JSON.stringify(paths)};
+const gate=pinnedGate(paths,paths.tree,console.log,{owned:${JSON.stringify({...owned,NTS_TOOLING_SLICE:slice})},
+  nodeInstallations:${JSON.stringify(installations)},pin:()=>${JSON.stringify(pin)},diskReclaim:${JSON.stringify(diskReclaim)}});
+const result=gate.run(${JSON.stringify(commit)},["build"],"wide-probe");
+if(result.verdict!=="green") throw Error(JSON.stringify(result));
+`));
+  const prefix=`wide-probe-${commit.slice(0,12)}-`;
+  const child=startTestUnit(["--pipe","--wait","--collect","--unit="+unit,"--",process.execPath,driver],{env,cwd:repo.root});
+  let run:string|undefined;
+  const stopped=()=>{
+    const stop=child.stopped();
+    const log=run&&join(run,"full-check.log");
+    return stop&&log&&existsSync(log)?stop+"\n"+readFileSync(log,"utf8"):stop;
+  };
+  try{
+    await waitFor("the wide probe to create its own run folder",()=>{
+      const name=existsSync(paths.runs)&&readdirSync(paths.runs).find(name=>name.startsWith(prefix));
+      if(name)run=join(paths.runs,name);
+      return !!run;
+    },{stopped});
+    assert.ok(run);
+    const log=join(run,"full-check.log");
+    const current=()=>liveMeasurement(paths.runs,commit);
+    const logged=()=>existsSync(log)?readFileSync(log,"utf8"):"";
+    await waitFor("the supervisor to observe the candidate's wait",()=>!!current()?.progress.disk,{stopped});
+    const first=current()!.progress.disk!;
+    assert.equal(first.anchor,"/mnt/nts-data");
+    assert.match(logged(),/full check disk wait: the release build waits for disk: 36\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:6; .*\/scratch 385\.0 GiB/);
+    if(capability==="none"){
+      assert.equal(first.reclamation,undefined);
+      assert.equal(first.unreclaimed,"no reclaim capability");
+      assert.match(logged(),/full check disk wait: the release build waits for disk: .*; no reclaim capability\n/);
+      assert.doesNotMatch(logged(),/full check disk reclamation/);
+      assert.ok(existsSync(join(debug,"built")),"a measurement without a capability reclaims nothing");
+      assert.equal(existsSync(reclaimLog),false);
+    }else if(capability==="held"){
+      // The supplied view decides: the unit's working directory keeps the profile and the rest of its tree.
+      assert.deepEqual(first.reclamation?.removed,[]);
+      const kept=first.reclamation?.kept.find(row=>row.root===debug);
+      assert.match(kept?.reason??"",new RegExp(`^unit ${builder.replace(/[.]/g,"\\.")} owns WorkingDirectory ${join(tree,"target")}`),JSON.stringify(first.reclamation));
+      assert.ok(existsSync(join(debug,"built")),"a unit-owned profile stays");
+      assert.match(logged(),new RegExp(`full check disk reclamation on /mnt/nts-data for the release build:\nDisk reclamation:\n(?:.*\n)*kept ${debug}: unit ${builder.replace(/[.]/g,"\\.")} owns WorkingDirectory`));
+      assert.match(logged(),new RegExp(`full check disk wait: .*; reclaimed 0\\.0 GiB in 0 removal\\(s\\) at ${at.replace(/[.]/g,"\\.")}, kept \\d+: .*unit ${builder.replace(/[.]/g,"\\.")} owns`));
+      assert.equal(existsSync(reclaimLog),false,"nothing was removed");
+    }else{
+      const removed=new RegExp(`full check disk reclamation on /mnt/nts-data for the release build:\nDisk reclamation:\nremoved ${debug}: obsolete-profile;`);
+      assert.match(logged(),removed);
+      assert.equal(existsSync(debug),false);
+      // The obsolete profile goes first; the emptied checkout's build output follows while free stays below the high watermark.
+      assert.deepEqual(first.reclamation?.removed[0] && [first.reclamation.removed[0].root,first.reclamation.removed[0].kind],[debug,"obsolete-profile"]);
+      assert.ok(first.reclamation?.removed.every(row=>row.root===tree||row.root.startsWith(tree+"/")),JSON.stringify(first.reclamation));
+      assert.equal(first.reclamation?.at,at);
+      assert.match(logged(),new RegExp(`full check disk wait: .*; reclaimed \\d+\\.\\d GiB in ${first.reclamation?.removed.length} removal\\(s\\) at ${at.replace(/[.]/g,"\\.")}`));
+      // Paced: new obsolete output stays until RECLAIM_AGAIN_MS has passed on the supervisor's clock.
+      obsolete();
+      const early=Date.parse(at)+6_000;
+      ownMemory(history,{clock:{kind:"fixed",now:6_000},wallClock:{kind:"fixed",now:early}});
+      await waitFor("the supervisor to sample at 6 s",()=>current()?.progress.updated_at===new Date(early).toISOString(),{stopped});
+      assert.ok(existsSync(join(debug,"built")),"no second reclamation within RECLAIM_AGAIN_MS");
+      assert.equal(current()?.progress.disk?.reclamation?.at,at);
+      const again=Date.parse(at)+RECLAIM_AGAIN_MS;
+      ownMemory(history,{clock:{kind:"fixed",now:RECLAIM_AGAIN_MS},wallClock:{kind:"fixed",now:again}});
+      await waitFor("the supervisor to reclaim again after RECLAIM_AGAIN_MS",()=>current()?.progress.disk?.reclamation?.at===new Date(again).toISOString(),{stopped});
+      assert.equal(existsSync(debug),false);
+      assert.equal(logged().match(/full check disk reclamation on \/mnt\/nts-data/g)?.length,2);
+      // Every removal it logged lies inside the private pool it was named.
+      const removals=readFileSync(reclaimLog,"utf8").trim().split("\n").map(line=>JSON.parse(line) as {root:string});
+      assert.ok(removals.every(row=>row.root===tree||row.root.startsWith(tree+"/")),JSON.stringify(removals));
+      assert.equal(removals.filter(row=>row.root===debug).length,2);
+    }
+    ownMemory(history,{disk:{...space,freeBytes:40*GiB}});
+    const result=await child.ended;
+    assert.equal(result.status,0,result.stderr+"\n"+logged());
+    assert.equal(readMeasurementProgress(run)?.disk,null);
   }finally{
     testUserManager("systemctl",["stop",unit+".service"],{env});
     await child.ended;

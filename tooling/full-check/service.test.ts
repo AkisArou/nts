@@ -81,7 +81,7 @@ import { scratchRepo } from "../landing/scratch-repo.ts";
 import { pinnedModuleChanges, readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { CPU_WEIGHT, OOM_SCORE, OOM_SCORES, PRIORITIES, rankOfSlice, readOomScore, type Priority } from "../gate/ranks.ts";
-import { MEASUREMENT_PROGRESS, readMeasurementProgress } from "./measure-command.ts";
+import { MACHINE_DISK_RECLAIM, MEASUREMENT_PROGRESS, readMeasurementProgress } from "./measure-command.ts";
 import {nativeCountsStatus,runCounts,snapshotOf} from './counts.ts';
 import {controllerRunReferences} from './run-retention.ts';
 import {count,readKeep,sweep,type CountInput} from './count.ts';
@@ -103,7 +103,7 @@ function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effect
   return {
     layout: repo.layout,
     git: repo.git,
-    ...controllerGates(repo.layout, repo.dir, line => lines.push(line), paths =>
+    ...controllerGates(repo.layout, repo.dir, line => lines.push(line), null, paths =>
       paths.tree === repo.layout.tree && paths.target === repo.layout.target ? gate : gate.forLayout(paths)),
     queue,
     landedTimes: options.landedTimes ?? (() => new Map()),
@@ -145,7 +145,7 @@ function commitAt(repo: Repository, at: string, subject: string): string {
 
 const TEST_MEASUREMENT = "nts-test-full-check-gate";
 function detached(fx: Harness, code: string): Harness {
-  fx.measurement = { unit: TEST_MEASUREMENT, code: () => code, source: () => fx.git.cwd, wait: () => new Promise(() => {}) };
+  fx.measurement = { unit: TEST_MEASUREMENT, code: () => code, source: () => fx.git.cwd, wait: () => new Promise(() => {}), diskReclaim: null };
   return fx;
 }
 
@@ -904,7 +904,7 @@ runAsCommand(import.meta.url, async () => {
     landedTimes: () => new Map([[p.candidate, "2026-11-29T04:00:00Z"]]),
     restartTarget: () => role === "restart" ? p.candidate : null, schedule: { nightly: "03:00" },
     push: () => ({ ok: true, line: "fixture push" }), log: console.log,
-    measurement: p.independent ? { unit: p.worker, code: () => p.code, source: () => git.cwd, wait: () => waitForControllerCycle(20) } : undefined,
+    measurement: p.independent ? { unit: p.worker, code: () => p.code, source: () => git.cwd, wait: () => waitForControllerCycle(20), diskReclaim: null } : undefined,
   };
   let did = await cycle(fx);
   if (role === "restart") {
@@ -10182,4 +10182,20 @@ test("a probe whose interop run skipped the target project proves nothing about 
   assert.deepEqual(state.culprits, [], "the child is not proved by a parent that never ran winui-hello");
   assert.deepEqual(fx.submitted, []);
   assert.ok(fx.lines.some(line => line.startsWith("TASK for an issue:") && line.includes(`One of ${a.slice(0, 12)}, ${b.slice(0, 12)} turned interop red`)), fx.lines.join("\n"));
+});
+
+test("the controller's gate and benchmark build supervisors each reclaim with the capability the controller names", () => {
+  const paths = fullCheckLayout("/home/u/.cache"), seen: [string, string | null | undefined][] = [];
+  const named = (diskReclaim: string | null) => {
+    seen.length = 0;
+    const gates = controllerGates(paths, "/controller", () => {}, diskReclaim, (gatePaths, _controller, _log, options) => {
+      seen.push([gatePaths.tree, options?.diskReclaim]);
+      return {} as ReturnType<typeof import("./measure.ts").pinnedGate>;
+    });
+    assert.ok(gates.gate && gates.buildBench);
+    return [...seen];
+  };
+  // The capability reaches the benchmark build's supervisor too, not only the measurement unit's.
+  assert.deepEqual(named(MACHINE_DISK_RECLAIM), [[paths.tree, MACHINE_DISK_RECLAIM], [paths.bench, MACHINE_DISK_RECLAIM]]);
+  assert.deepEqual(named(null), [[paths.tree, null], [paths.bench, null]]);
 });

@@ -12,7 +12,7 @@ import {availableParallelism,cpus,loadavg} from 'node:os';
 import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
 import {infrastructureProbe,type InfrastructureProbe} from './infrastructure-probe.ts';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
-import {observeTreeProcesses,type TreeProcessObservation,type TreeProcessScope} from '../landing/tree-users.ts';
+import {observeTreeProcesses,type TreeProcessObservation,type TreeProcessOptions,type TreeProcessScope} from '../landing/tree-users.ts';
 import {parseRunOwner,type RunOwner} from './scopes/run-owner.ts';
 
 export const HOST_OBSERVATIONS = 'NTS_HOST_OBSERVATIONS';
@@ -181,6 +181,8 @@ export type ScopeMemoryPeak = {readonly resettable:boolean;reset():void;read():n
  * fixed unit without one has no cgroup, as an inactive unit has none live. */
 export type UnitOwnershipReading={unit:string;workingDirectory:string;rootDirectory:string;controlGroup?:string;
   commands:{property:'ExecStartPre'|'ExecStart'|'ExecStartPost';path:string;args:string[]}[]};
+export type ProcessUsersOptions={ownPin?:TreeProcessOptions['ownPin'];includeSelf?:boolean};
+const observer=(options:ProcessUsersOptions={}):TreeProcessOptions=>({...(options.includeSelf?{}:{self:process.pid}),...(options.ownPin?{ownPin:options.ownPin}:{})});
 export type UnitOwnershipObservation={kind:'fixed';units:UnitOwnershipReading[]}|{kind:'live'};
 
 export type HostObservationFixture = {
@@ -254,7 +256,9 @@ export interface HostObservations {
   cgroupPressure(group:string):PressureReading;
   cgroupCpuSample(group:string,inode?:string):CgroupCpuSample;
   loopDelay():LoopDelayMeter;
-  processUsers(roots:readonly string[],scope?:TreeProcessScope):TreeProcessObservation;
+  /** Same-UID processes holding `roots`. The observing process is left out
+   * unless `includeSelf`; `ownPin`'s own pin process holds nothing. */
+  processUsers(roots:readonly string[],scope?:TreeProcessScope,options?:ProcessUsersOptions):TreeProcessObservation;
   /** The consumer applies its ownership guard to this explicit unit view. */
   unitUsers():UnitOwnershipObservation;
 }
@@ -648,9 +652,9 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       swap:()=>swap(read().memory.file),
       load:()=>read().load,
       paging:()=>paging(read().paging?.file??''),
-      processUsers:(roots,scope)=>{
+      processUsers:(roots,scope,options)=>{
         const value=read().processUsers;
-        try{return observeTreeProcesses(roots,{self:process.pid,...(value.kind==='proc'?{proc:value.root}:{pids:value.pids})},scope);}
+        try{return observeTreeProcesses(roots,{...observer(options),...(value.kind==='proc'?{proc:value.root}:{pids:value.pids})},scope);}
         catch(error){throw new HostObservationError('host observation processUsers failed: '+String(error));}
       },
       unitUsers:()=>read().unitUsers,
@@ -713,7 +717,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
   return {
     memory:()=>memory('/proc/meminfo'),
     paging:()=>paging('/proc/vmstat'),
-    processUsers:(roots,scope)=>observeTreeProcesses(roots,{self:process.pid},scope),
+    processUsers:(roots,scope,options)=>observeTreeProcesses(roots,observer(options),scope),
     unitUsers:()=>({kind:'live'}),
     swap:()=>swap('/proc/meminfo'),
     load:()=>loadavg() as [number,number,number],

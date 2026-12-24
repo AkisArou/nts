@@ -2,10 +2,10 @@ import {lstatSync,readFileSync,readdirSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,relative,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {DiskCapacity,describeDiskWait,type DiskFilesystem,type TemporaryDiskWait} from '../gate/disk-capacity.ts';
+import {DiskCapacity,RECLAIM_AGAIN_MS,describeDiskWait,type DiskFilesystem,type TemporaryDiskWait} from '../gate/disk-capacity.ts';
+import {describeReclamation} from '../gate/disk-reclamation.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import {diskDevice,type DiskSpace,type HostObservations} from '../gate/host-observations.ts';
-import { admitJob } from '../gate/job-admission.ts';
 import {assertStateVersion,assertWritableState} from '../gate/state-version.ts';
 import {sharedCheckout} from '../landing/git.ts';
 import {layout} from './layout.ts';
@@ -22,6 +22,9 @@ type PreviousCensus={version:1;at:string;filesystems:{device:string;mount:string
 type DiskObservations=Pick<HostObservations,'disk'|'censusAllocatedBytes'|'now'>;
 const VERSION=2;
 const WALK_BUDGET_MS=25*60_000;
+/** A census older than this has missed at least one daily run: its readers
+ * name it stale, with its age. */
+export const STALE_CENSUS_MS=26*3_600_000;
 const ISSUE_WALK_BUDGET_MS=5*60_000;
 const missing=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
 const message=(error:unknown)=>error instanceof Error?error.message:String(error);
@@ -69,13 +72,16 @@ function outermost(paths:Iterable<string>):string[]{
 }
 
 /** The outer census rotates holders. The scratch pass rotates an issue's
- * paths on one device together, because the budget needs their joint size. */
+ * paths on one device together, because the budget needs their joint size.
+ * A row is the filesystem of one DISK_FLOORS anchor (its `mount`): the
+ * device (st_dev) is this boot's observation, so earlier measurements carry
+ * over by anchor alone. */
 function measureHolders(paths:Iterable<string>,filesystems:readonly DiskFilesystem[],disk:(path:string)=>DiskSpace,
   allocated:(path:string)=>number,hasTime:()=>boolean,now:()=>Date,notes:Set<string>,previous?:Inventory,
   issueCache?:string):Inventory{
   const rows=new Map(filesystems.map(({device,mount})=>[device,{device,mount,holders:[] as Holder[],complete:true}]));
   const lastByDevice=new Map(filesystems.map(({device,mount})=>[device,new Map(previous?.filesystems
-    .find(row=>row.device===device&&row.mount===mount)?.holders.map(row=>[row.path,row]))]));
+    .find(row=>row.mount===mount)?.holders.map(row=>[row.path,row]))]));
   const last=new Map<string,number>();
   for(const holders of lastByDevice.values())for(const {path,size} of holders.values())if(size)last.set(path,Date.parse(size.at));
   const carried=new Map(previous?.pending.map((path,index)=>[path,index])),pending=new Set<string>();
@@ -213,31 +219,110 @@ export function readDiskCensus(file:string):DiskCensus|null{
     value.filesystems.every(row=>row&&typeof row.device==='string'&&path(row.mount)&&typeof row.complete==='boolean'&&Array.isArray(row.holders)&&
       row.holders.every(holder=>holder&&path(holder.path)&&['measured','incomplete','deferred'].includes(holder.state)&&
         (holder.size===null?holder.state!=='measured':holder.size&&bytes(holder.size.bytes)&&date(holder.size.at))));
+  const distinct=(value:Inventory)=>new Set(value.filesystems.map(row=>row.mount)).size===value.filesystems.length;
   if(!inventory(record)||record.issueScratch!==undefined&&!inventory(record.issueScratch))throw invalid();
+  // One row per anchor: two rows naming one filesystem would merge or shadow each other.
+  if(!distinct(record)||record.issueScratch!==undefined&&!distinct(record.issueScratch))throw invalid();
   return record;
 }
 
-type WaitCensus={at:string;complete:boolean;holders:{path:string;size:Measurement;state:Holder['state']}[]};
-export type ReportedDiskWait=TemporaryDiskWait&{census?:WaitCensus};
+/** A census's age in words: hours and minutes under a day, else days and hours. */
+export function censusAge(ms:number):string{
+  const minutes=Math.max(0,Math.floor(ms/60_000));
+  return minutes<1440?`${Math.floor(minutes/60)}h ${minutes%60}m`:`${Math.floor(minutes/1440)}d ${Math.floor(minutes/60)%24}h`;
+}
 
-/** Snapshot only the published holder measurements for this device. Bind
- * mounts can have different names for that device. */
-export function observedDiskWait(wait:TemporaryDiskWait,census:DiskCensus|null):ReportedDiskWait{
-  const filesystem=census?.filesystems.find(row=>row.device===wait.device);
-  if(!census||!filesystem)return wait;
+/** A measurement's version-1 disk receipt, which supervisors of other
+ * revisions write and read across a handoff: the census row of the wait's
+ * filesystem, its largest holders, with the census's date. Present only when
+ * the census has that row. Its shape never changes; additions go beside it. */
+type WaitCensus={at:string;complete:boolean;holders:{path:string;size:Measurement;state:Holder['state']}[]};
+/** Added beside it: the census the wait was observed against, whatever rows
+ * it has, and its age then. An older writer records none; its age is then
+ * the census's age when the wait began. */
+type WaitCensusSeen={at:string;ageMs?:number};
+/** What the supervisor's own reclamation on the wait's filesystem did. */
+export type WaitReclamation={at:string;removed:{root:string;kind:string;allocatedBytes:number}[];kept:{root:string;reason:string}[]};
+/** `census` is version 1's row evidence; `censusSeen` is set whenever a
+ * census exists. A wait whose filesystem names no declared anchor says why
+ * in `unplaced`. Every field after `census` is optional and additive. */
+export type ReportedDiskWait=TemporaryDiskWait&{census?:WaitCensus;censusSeen?:WaitCensusSeen;unplaced?:string;reclamation?:WaitReclamation;
+  /** Set when its supervisor was named no reclaim capability: nothing reclaims while it waits. */
+  unreclaimed?:'no reclaim capability'};
+
+/** The full check's reclamation while its candidate waits for disk: main's
+ * code reclaims the approved kinds on the wait's filesystem through
+ * `capacity` (the machine's pool), on that filesystem's first wait and at
+ * most every RECLAIM_AGAIN_MS after, as a waiting admission does. Held trees
+ * and current build output stay by reclamation's own guards. */
+export function waitReclaimer(capacity:()=>DiskCapacity,clock:Pick<HostObservations,'now'|'wallNow'>,log:(line:string)=>void){
+  const reclaimedAt=new Map<string,number>();
+  return (wait:TemporaryDiskWait,filesystem:string):WaitReclamation|undefined=>{
+    const last=reclaimedAt.get(filesystem);
+    if(last!==undefined&&clock.now()-last<RECLAIM_AGAIN_MS)return undefined;
+    reclaimedAt.set(filesystem,clock.now());
+    try{
+      const report=capacity().reclaim(wait.path);
+      if(!report)return undefined;
+      log(`full check disk reclamation on ${filesystem} for ${wait.what}:${describeReclamation(report)||' nothing to reclaim'}`);
+      return {at:new Date(clock.wallNow()).toISOString(),
+        removed:report.removed.map(({root,kind,allocatedBytes})=>({root,kind,allocatedBytes})),
+        kept:report.kept.map(({root,reason})=>({root,reason}))};
+    }catch(error){
+      log(`full check disk reclamation on ${filesystem} for ${wait.what} failed: ${message(error)}`);
+      return undefined;
+    }
+  };
+}
+
+/** The filesystem a wait waits on, by its DISK_FLOORS anchor: the one its
+ * writer recorded, else this boot's mapping of its device. A device no
+ * declared floor maps is named, never placed on '/'. */
+export function waitAnchor(wait:TemporaryDiskWait,anchorOf:(device:string)=>string|undefined):{anchor:string}|{unplaced:string}{
+  if(wait.anchor)return {anchor:wait.anchor};
+  if(wait.device===undefined)return {unplaced:'its writer recorded no device (historical)'};
+  const anchor=anchorOf(wait.device);
+  return anchor?{anchor}:{unplaced:`device ${wait.device} maps to no declared disk floor (DISK_FLOORS)`};
+}
+
+/** Snapshot only the published holder measurements for the wait's filesystem,
+ * matched by anchor: a reboot can renumber a device, and bind mounts give one
+ * device several names. */
+export function observedDiskWait(wait:TemporaryDiskWait,census:DiskCensus|null,
+  {anchorOf=()=>undefined,now}:{anchorOf?:(device:string)=>string|undefined;now?:number}={}):ReportedDiskWait{
+  const placed=waitAnchor(wait,anchorOf);
+  const seen=census?{censusSeen:{at:census.at,...(now!==undefined&&{ageMs:Math.max(0,now-Date.parse(census.at))})}}:{};
+  if('unplaced' in placed)return {...wait,...seen,unplaced:placed.unplaced};
+  const filesystem=census?.filesystems.find(row=>row.mount===placed.anchor);
+  if(!census||!filesystem)return {...wait,...seen};
   const holders=filesystem.holders.flatMap(({path,size,state})=>size?[{path,size,state}]:[])
     .sort((a,b)=>b.size.bytes-a.size.bytes||a.path.localeCompare(b.path)).slice(0,5);
-  return {...wait,census:{at:census.at,complete:filesystem.complete,holders}};
+  return {...wait,...seen,census:{at:census.at,complete:filesystem.complete,holders}};
 }
+
+const gibText=(bytes:number)=>(bytes/2**30).toFixed(1)+' GiB';
 
 export function describeFullCheckDiskWait(wait:ReportedDiskWait):string{
   const filesystem=`filesystem ${wait.mount??'unknown (historical)'}, device ${wait.device??'unknown (historical)'}`;
-  const census=wait.census;
-  const holders=census?.holders.map(({path,size,state})=>
-    `${path} ${(size.bytes/2**30).toFixed(1)} GiB (as of ${size.at}${state==='measured'?'':`, ${state}`})`).join(', ');
-  const report=holders?`largest measured holders ${holders}`:census?.complete?'no declared holders in the census':'largest holders unmeasured';
-  const coverage=census?census.complete?'':` (census incomplete at ${census.at})`:' (no census for this device)';
-  return `${describeDiskWait(wait)}; ${filesystem}; since ${wait.since}; ${report}${coverage}`;
+  const row=wait.census;
+  const holders=row?.holders.map(({path,size,state})=>
+    `${path} ${gibText(size.bytes)} (as of ${size.at}${state==='measured'?'':`, ${state}`})`).join(', ');
+  const report=holders?`largest measured holders ${holders}`:row?.complete?'no declared holders in the census':'largest holders unmeasured';
+  // The census's date, age and stale marker accompany every wait it saw, with or without a row for it.
+  // An older writer's receipt has only its row: the census's age is then its age when the wait began.
+  const seen=wait.censusSeen??(row&&{at:row.at});
+  const began=seen&&Date.parse(wait.since)-Date.parse(seen.at);
+  const ageMs=seen?.ageMs??(began!==undefined&&Number.isFinite(began)?Math.max(0,began):undefined);
+  const dated=seen&&`as of ${seen.at}${ageMs===undefined?'':`, ${censusAge(ageMs)} old${ageMs>STALE_CENSUS_MS?', stale':''}`}`;
+  const coverage=wait.unplaced?` (${wait.unplaced}${dated?`; census ${dated}`:''})`
+    : !dated?' (no census)'
+    : row?`${row.complete?'':' (census incomplete)'} (census ${dated})`
+    : ` (filesystem absent from the census ${dated})`;
+  const reclaimed=wait.reclamation;
+  const reclamation=reclaimed?`; reclaimed ${gibText(reclaimed.removed.reduce((sum,row)=>sum+row.allocatedBytes,0))} in ${reclaimed.removed.length} removal(s) at ${reclaimed.at}`
+    +`${reclaimed.kept.length?`, kept ${reclaimed.kept.length}: ${reclaimed.kept.slice(0,3).map(row=>`${row.root} (${row.reason})`).join(', ')}${reclaimed.kept.length>3?', ...':''}`:''}`
+    : wait.unreclaimed?`; ${wait.unreclaimed}`:'';
+  return `${describeDiskWait(wait)}; ${filesystem}; since ${wait.since}; ${report}${coverage}${reclamation}`;
 }
 
 export const ntsCacheName=(name:string)=>/^nts(?:[-_.]|$)/.test(name);
@@ -252,24 +337,24 @@ function issueScratchPaths(cache:string,roots:readonly string[]):string[]{
   return [...roots,...children].filter(path=>issueScratchNumber(relative(cache,path))!==null);
 }
 
+/** The daily census runs outside the machine's memory line, as the hourly
+ * survey does: a bounded `du` walk (its unit caps its memory and run time,
+ * unit.ts) must not starve behind the work whose disk it reports. Its walk
+ * budget starts when the walk does. */
 async function main(file:string):Promise<void>{
   const capacity=new DiskCapacity({pool:null});
-  const deadline=capacity.host.now()+WALK_BUDGET_MS;
-  const job=await admitJob({key:'disk-census',what:'daily disk census'},{report:console.log});
-  try{
-    const cache=join(homedir(),'.cache'),repo=process.cwd();
-    const paths=[sharedCheckout(repo),...readdirSync(cache).filter(ntsCacheName).map(name=>join(cache,name))];
-    assertWritableState(file,VERSION);
-    let previous:DiskCensus|null=null;
-    try{previous=readDiskCensus(file);}
-    catch(error){console.log(`disk census previous record unavailable: ${message(error)}`);}
-    const record=measureDiskCensus(paths,capacity.filesystems(),capacity.host,{deadline,previous,
-      issueScratch:{cache,paths:issueScratchPaths(cache,paths)}});
-    assertWritableState(file,VERSION);
-    durableRecord(file,record);
-    console.log(`disk census ${record.at}: ${record.filesystems.length} filesystem(s), ${record.notes.length} observation note(s)`);
-    for(const note of record.notes)console.log(note);
-  }finally{job.release();await job.closed;}
+  const cache=join(homedir(),'.cache'),repo=process.cwd();
+  const paths=[sharedCheckout(repo),...readdirSync(cache).filter(ntsCacheName).map(name=>join(cache,name))];
+  assertWritableState(file,VERSION);
+  let previous:DiskCensus|null=null;
+  try{previous=readDiskCensus(file);}
+  catch(error){console.log(`disk census previous record unavailable: ${message(error)}`);}
+  const record=measureDiskCensus(paths,capacity.filesystems(),capacity.host,{previous,
+    issueScratch:{cache,paths:issueScratchPaths(cache,paths)}});
+  assertWritableState(file,VERSION);
+  durableRecord(file,record);
+  console.log(`disk census ${record.at}: ${record.filesystems.length} filesystem(s), ${record.notes.length} observation note(s)`);
+  for(const note of record.notes)console.log(note);
 }
 
 async function cli():Promise<void>{

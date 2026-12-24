@@ -13,7 +13,7 @@ import {ToolingInstrumentError} from '../differential/command-entry/instrument.t
 import {basename,dirname,join,resolve,sep} from 'node:path';
 import {userInfo} from 'node:os';
 import {worktrees,type Git} from '../landing/git.ts';
-import {assertNoProcessUsers} from '../landing/tree-users.ts';
+import {assertNoObservedProcessUsers,assertNoProcessUsers} from '../landing/tree-users.ts';
 import {GateResource} from './gate-resource.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
@@ -230,6 +230,17 @@ export function assertNoUnitUsers(roots:readonly string[],ownedUnits?:readonly s
 export const liveReclaimOwnership:ReclaimOwnership=(tree,target,ownPin)=>{
   assertNoUnitUsers([tree,target]);return assertNoProcessUsers([tree,target],{ownPin});
 };
+/** The same guard over a supplied host's unit view and process observation:
+ * a fixed unit view is judged as the manager's would be, and the observing
+ * process counts, as it does live. A live view queries the manager. */
+export function observedReclaimOwnership(host:Pick<HostObservations,'unitUsers'|'processUsers'>):ReclaimOwnership{
+  return (tree,target,ownPin)=>{
+    const roots=[tree,target],units=host.unitUsers();
+    if(units.kind==='live')assertNoUnitUsers(roots);
+    else for(const unit of units.units)assertUnitTreeUnused(roots,unit);
+    return assertNoObservedProcessUsers(host.processUsers(roots,undefined,{ownPin,includeSelf:true}));
+  };
+}
 
 const scratchPolicy=()=>targetScratch();
 function scratchKind(policy:ReturnType<typeof scratchPolicy>,name:string):'test-scratch'|'legacy-scratch'|null{

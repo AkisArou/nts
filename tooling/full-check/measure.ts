@@ -528,7 +528,18 @@ export function newMeasurement(unit: string, runs: string, at: Date, { lastGreen
   return { job: newJob(unit, join(run, OUTCOME), at), request: { version: 1, id, ...work, ...(lastGreen ? { lastGreen } : {}) } };
 }
 
-export function measurementUnit(controller: string, active: MeasurementJob, node: string): UnitSpec {
+/** The measurement worker's arguments: an optional named reclaim capability, then its request file. */
+export function measurementArguments(argv: readonly string[]): { file: string; diskReclaim: string | null } {
+  const rest = [...argv];
+  const diskReclaim = rest[0]?.startsWith("--disk-reclaim=") ? rest.shift()!.slice("--disk-reclaim=".length) : null;
+  const [file, ...extra] = rest;
+  if (!file || extra.length || diskReclaim === "") throw Error("measure.ts needs [--disk-reclaim=<capability>] and its measurement request file");
+  return { file, diskReclaim };
+}
+
+/** The measurement worker's unit. `diskReclaim` is the capability its supervisor reclaims with while a
+ * candidate waits for disk (the production controller names the machine's pool), or null for none. */
+export function measurementUnit(controller: string, active: MeasurementJob, node: string, diskReclaim: string | null): UnitSpec {
   const dir = dirname(active.job.outcome), file = join(dir, REQUEST);
   versionedRecord(file, 1, active.request);
   return {
@@ -536,7 +547,8 @@ export function measurementUnit(controller: string, active: MeasurementJob, node
     rank: active.request.options.rank,
     cwd: controller,
     command: [hostTool("flock", process.env), "--shared", "--no-fork", `${controller}.lock`,
-      node, join(controller, relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(WORKER))), file],
+      node, join(controller, relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(WORKER))),
+      ...(diskReclaim === null ? [] : [`--disk-reclaim=${diskReclaim}`]), file],
     log: join(dir, "measurement.unit.log"),
   };
 }
@@ -716,6 +728,10 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
   nodeInstallations?:string;env?:NodeJS.ProcessEnv;owned?:Readonly<Record<string,string>>;landingHome?:string;
   verdictStore?: Pick<VerdictStore, "read">;
   host?:HostObservations;pin?:typeof nodePin;
+  /** The capability the supervisor reclaims with while its candidate waits for disk: the machine's pool
+   * (MACHINE_DISK_RECLAIM) from the production controller, a private pool's capability file from a test,
+   * absent for none (measure-command.ts). */
+  diskReclaim?:string|null;
 }={}): Gate {
   const pinned = join(controller, "tooling/gate/pinned.sh");
   const host=()=>options.host??hostObservations({...options.env??process.env,...options.owned});
@@ -847,6 +863,8 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         inventoryEnvironment[INVENTORY_POLICY] = policy;
       }
       const measure = fileURLToPath(new URL("./measure-command.ts", import.meta.url));
+      // Reclamation is a deletion capability: only one the caller names, never one inferred from absence.
+      const reclaim = options.diskReclaim ?? null;
       log(`full check run bounds: stalled ${bounds.stall_s} s, ${bounds.lifecycle_s === null ? "no lifecycle bound (the runner publishes none)" : `no step progress ${bounds.lifecycle_s} s`}, `
         + `${bounds.cpu_s === null ? "no CPU bound (no measured basis)" : `CPU ${bounds.cpu_s} cpu-s`}; at the ${placed} rank; logs ${run}`);
       const countArguments = countMode?.kind === "probe" ? ["--count-probe", join(controller, COUNT_PROBE_ENTRY), countMode.snapshot]
@@ -874,7 +892,8 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         command: ['sh', pinned, '--environment-ready', ...countArguments, commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label), `--history=${history}`,
-        `--observations=${JSON.stringify(observations)}`, `--disk-census=${layout.diskCensus}`] });
+        `--observations=${JSON.stringify(observations)}`, `--disk-census=${layout.diskCensus}`,
+        ...(reclaim === null ? [] : [`--disk-reclaim=${reclaim}`])] });
       });
     } finally {
       // After the run, still under the gate-tree lock its builds ran in:
@@ -1005,8 +1024,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
 }
 
 runAsCommand(import.meta.url, () => {
-  const [file, ...extra] = process.argv.slice(2);
-  if (!file || extra.length) throw Error("measure.ts needs its measurement request file");
+  const { file, diskReclaim } = measurementArguments(process.argv.slice(2));
   const request = JSON.parse(readFileSync(file, "utf8")) as MeasurementRequest;
   const job = newJob("", join(dirname(file), OUTCOME), new Date());
   completeMeasurementJob({ job, request }, () => {
@@ -1014,6 +1032,6 @@ runAsCommand(import.meta.url, () => {
       throw Error(`invalid measurement request ${file}`);
     }
     const controller = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-    return measureRequest(request, new Git(controller).commit("HEAD"), pinnedGate(defaultLayout(), controller, console.log));
+    return measureRequest(request, new Git(controller).commit("HEAD"), pinnedGate(defaultLayout(), controller, console.log, { diskReclaim }));
   });
 });

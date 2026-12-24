@@ -7,7 +7,7 @@ export {readKeep,declaredTargets,KEEP_FILE,type Keep,type DeclaredTarget} from '
 import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile} from '../gate/disk-reclamation.ts';
 import {DiskCapacity,type DiskFilesystem} from '../gate/disk-capacity.ts';
 import {durableRecord} from '../gate/durable-record.ts';
-import {describeFullCheckDiskWait,ntsCacheName,readDiskCensus,type DiskCensus,type ReportedDiskWait} from './disk-census.ts';
+import {censusAge,describeFullCheckDiskWait,ntsCacheName,readDiskCensus,STALE_CENSUS_MS,type DiskCensus,type ReportedDiskWait} from './disk-census.ts';
 import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
 import {listedCgroupPopulated} from '../gate/host-observations.ts';
@@ -619,9 +619,8 @@ function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[]
 }
 
 function censusTime(at:string,now:number):string {
-  const date=new Date(at), minutes=Math.max(0,Math.floor((now-date.getTime())/60_000));
-  const age=minutes<1440 ? `${Math.floor(minutes/60)}h ${minutes%60}m` : `${Math.floor(minutes/1440)}d ${Math.floor(minutes/60)%24}h`;
-  return `as of ${date.toISOString().slice(0,16).replace('T',' ')} UTC (${age} old)`;
+  const date=new Date(at);
+  return `as of ${date.toISOString().slice(0,16).replace('T',' ')} UTC (${censusAge(now-date.getTime())} old)`;
 }
 
 /** The hourly display is bounded. The census retains every entry for rotation and inspection. */
@@ -645,7 +644,8 @@ function holderLines(holders:DiskCensus['filesystems'][number]['holders'],census
 }
 
 /** The hourly count reads live free space and the daily census's published
- * observation. Holder sizes are historical and the device must still match. */
+ * observation. Holder sizes are historical; a census row is the filesystem of
+ * its DISK_FLOORS anchor, whatever device number this boot gives it. */
 function diskLines(disk: CountDisk, censusFile:string, cache:string, now:number, red:string[], notes: string[], notices: string[]): void {
   let census:DiskCensus|null=null;
   try {
@@ -655,17 +655,18 @@ function diskLines(disk: CountDisk, censusFile:string, cache:string, now:number,
   catch (error) { notes.push(`disk census unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   const observed=census&&censusTime(census.at,now);
   const attemptLabel=census?.at.slice(0,10)===new Date(now).toISOString().slice(0,10)?'incomplete today':'incomplete in latest census';
+  if(census&&now-Date.parse(census.at)>STALE_CENSUS_MS)notes.push(`disk census stale: ${observed}; check ${DISK_CENSUS_UNIT}.service`);
   if(census?.notes.length)notes.push(`disk census has ${census.notes.length} observation note(s) (${observed}). See ${censusFile}`);
   if(census?.issueScratch)issueScratchBudget(census.issueScratch,census.at,cache,red,notes);
   for (const row of disk.filesystems()) {
-    const measured=census?.filesystems.find(one=>one.device===row.device&&one.mount===row.mount);
+    const measured=census?.filesystems.find(one=>one.mount===row.mount);
     notices.push(`disk ${row.mount} (${row.device}): ${gib(row.freeBytes)} GiB free, ${gib(row.floorBytes)} GiB floor, `+
       `${gib(row.lowBytes)}/${gib(row.highBytes)} GiB low/high watermarks, 0 promised`);
     if(measured&&measured.complete!==true)notices.push(`  holder census incomplete (${observed})`);
     if(measured?.holders.length)notices.push(...holderLines(measured.holders,censusFile,now,attemptLabel));
     else{
       if(measured?.complete===true)notices.push(`  no declared holders (${observed})`);
-      else if(census&&!measured)notices.push(`  largest holders unmeasured (device absent from census ${observed})`);
+      else if(census&&!measured)notices.push(`  largest holders unmeasured (filesystem absent from census ${observed})`);
       else notices.push('  largest holders unmeasured');
     }
   }

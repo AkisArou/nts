@@ -15,7 +15,10 @@ import {CARGO_PROFILE_LOCKS,retainIncremental} from '../gate/incremental-retenti
 import { count, countSurvey, declaredTargets, targetInventory, poolWorktree, populated, parseWorktrees, planNames, readKeep, stopSlices, sweep, writerNames, type CountInput, type Keep, type Slice } from "./count.ts";
 import {declaredRunRoots,scratchRecordCitations} from './keep.ts';
 import {costLedger} from './cost-retention.ts';
-import { waitFor } from "../gate/test-wait.ts";
+import { spawnTest, waitFor } from "../gate/test-wait.ts";
+import {gitArguments} from "../gate/git-arguments/main.ts";
+import {copyModuleClosure} from "../gate/module-closure-fixture.ts";
+import {generatedJavaScript} from "../gate/generated-javascript.ts";
 import { removeTestScratch, testScratch } from "../gate/test-scratch.ts";
 import { removable as makeRemovable } from "../gate/removable-tree.ts";
 import { settled, UnreadableEntry } from "./settled.ts";
@@ -30,7 +33,7 @@ import {readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
 import {CgroupObservations,CgroupDeparted,HostObservationError,diskMount,hostObservations,type CgroupFiles} from '../gate/host-observations.ts';
 import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {ownMemory} from '../gate/test-memory.ts';
-import {measureDiskCensus,readDiskCensus,type DiskCensus} from './disk-census.ts';
+import {describeFullCheckDiskWait,measureDiskCensus,observedDiskWait,readDiskCensus,type DiskCensus,type ReportedDiskWait} from './disk-census.ts';
 import {DEBUG_PROFILE_REASON,DISK_TRASH} from '../gate/disk-reclamation.ts';
 import {workerPresenceFile,writeWorkerPresence} from '../landing/pool-presence.ts';
 import {completeBuild} from '../gate/build-completion.ts';
@@ -937,7 +940,7 @@ test('the daily census ranks outer holders by each device share and the hourly c
   assert.ok(empty.includes(`  no declared holders (${time})`));
   assert.equal(empty.filter(line=>line.includes('largest holders unmeasured')).length,1,'only the incomplete root device is unmeasured');
   writeFileSync(file,JSON.stringify({...census,filesystems:census.filesystems.slice(0,1)}));
-  assert.ok(run().notices?.includes(`  largest holders unmeasured (device absent from census ${time})`));
+  assert.ok(run().notices?.includes(`  largest holders unmeasured (filesystem absent from census ${time})`));
   writeFileSync(file,JSON.stringify({version:1,at,notes:[],filesystems:[
     {device:'8:1',mount:'/',complete:true,holders:[{path:mixed,bytes:5*GiB}]},
     {device:'8:2',mount:data,complete:true,holders:[]},
@@ -1032,6 +1035,156 @@ test('the hourly report shows five measured holders per device and summarizes th
   assert.deepEqual(result.notes.filter(line=>line.startsWith('disk census has')),[`disk census has 2 observation note(s) (as of 2026-11-06 03:10 UTC (8h 50m old)). See ${file}`]);
   assert.ok(!result.notes.some(line=>line.includes('detailed')));
   assert.deepEqual(readDiskCensus(file),census,'the bounded display keeps the full record for rotation');
+});
+
+test('a census row follows its floor anchor across a reboot that renumbers the device, and an old census is named stale',t=>{
+  const cache=cacheFixture(t),file=fullCheckLayout(cache).diskCensus,GiB=2**30;
+  const at='2026-11-06T03:10:00.000Z',hour=3_600_000;
+  // The census ran in the previous boot: the data disk was 259:8 then and is 259:6 now.
+  const census:DiskCensus={version:2,at,pending:[],notes:[],filesystems:[
+    {mount:'/',device:'259:2',complete:true,holders:[{path:join(cache,'nts-pool'),state:'measured',size:{bytes:160*GiB,at}}]},
+    {mount:'/mnt/nts-data',device:'259:8',complete:true,holders:[
+      {path:join(cache,'nts-scratch'),state:'measured',size:{bytes:385*GiB,at}},
+      {path:join(cache,'nts-full-check'),state:'measured',size:{bytes:36*GiB,at}},
+    ]},
+  ]};
+  writeFileSync(file,JSON.stringify(census));
+  const disks=[['/','259:2',58],['/mnt/nts-data','259:6',36]].map(([mount,device,free])=>
+    ({mount:mount as string,device:device as string,freeBytes:(free as number)*GiB,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const run=(age:number)=>count(input(t,{cache,now:Date.parse(at)+age,disk:{filesystems:()=>disks,census:()=>readDiskCensus(file)}}),KEEP);
+  const stale=run(3*24*hour+5*hour),notices=stale.notices??[];
+  const old='as of 2026-11-06 03:10 UTC (3d 5h old)';
+  const dataAt=notices.indexOf(`disk /mnt/nts-data (259:6): 36.00 GiB free, 40.00 GiB floor, 52.00/64.00 GiB low/high watermarks, 0 promised`);
+  assert.ok(dataAt>0,notices.join('\n'));
+  assert.deepEqual(notices.slice(dataAt+1,dataAt+3),[`  385.00 GiB ${join(cache,'nts-scratch')} (${old})`,`  36.00 GiB ${join(cache,'nts-full-check')} (${old})`]);
+  assert.ok(!notices.some(line=>line.includes('largest holders unmeasured')),notices.join('\n'));
+  // Control: '/' kept its device number and reads as before.
+  const rootAt=notices.indexOf(`disk / (259:2): 58.00 GiB free, 40.00 GiB floor, 52.00/64.00 GiB low/high watermarks, 0 promised`);
+  assert.equal(notices[rootAt+1],`  160.00 GiB ${join(cache,'nts-pool')} (${old})`);
+  assert.deepEqual(stale.notes.filter(line=>line.startsWith('disk census stale')),[`disk census stale: ${old}; check nts-full-check-disk-census.service`]);
+  const fresh=run(2*hour);
+  assert.deepEqual(fresh.notes.filter(line=>line.startsWith('disk census stale')),[],'a census from this morning is current');
+  // Two rows for one anchor would merge or shadow each other: the record is refused.
+  writeFileSync(file,JSON.stringify({...census,filesystems:[...census.filesystems,{...census.filesystems[1]!,device:'259:6'}]}));
+  assert.throws(()=>readDiskCensus(file),/invalid disk census/);
+});
+
+test('the census carries a holder\'s last size over by anchor when a reboot renumbers its device, and its walk budget starts with the walk',t=>{
+  const cache=cacheFixture(t),GiB=2**30,holder=join(cache,'nts-scratch');
+  mkdirSync(holder);
+  const at='2026-11-06T03:10:00.000Z';
+  const previous:DiskCensus={version:2,at,pending:[],notes:[],filesystems:[
+    {mount:'/',device:'259:2',complete:true,holders:[]},
+    {mount:'/mnt/nts-data',device:'259:8',complete:true,holders:[{path:holder,state:'measured',size:{bytes:385*GiB,at}}]},
+  ]};
+  const filesystems=[['/','259:2'],['/mnt/nts-data','259:6']].map(([mount,device])=>({mount:mount!,device:device!,freeBytes:36*GiB,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const disk=()=>({mount:'/mnt/nts-data',freeBytes:36*GiB,freeInodes:10,mountIdentity:{id:'9',device:'259:6',aliases:['/mnt/nts-data'],descendants:[]}});
+  // Time before the census starts is not its walk's: the default budget is 25 minutes from the call.
+  let clock=7*3_600_000;
+  const budgets:number[]=[];
+  const host={disk,now:()=>clock,censusAllocatedBytes:(_path:string,remaining:number)=>{budgets.push(remaining);clock+=remaining;throw Error('fixture walk bound');}};
+  const record=measureDiskCensus([holder],filesystems,host,{previous,now:()=>new Date(at)});
+  assert.deepEqual(budgets,[25*60_000]);
+  const data=record.filesystems.find(row=>row.mount==='/mnt/nts-data');
+  assert.equal(data?.device,'259:6');
+  assert.deepEqual(data?.holders,[{path:holder,state:'incomplete',size:{bytes:385*GiB,at}}],JSON.stringify(record));
+  assert.deepEqual(record.filesystems.find(row=>row.mount==='/')?.holders,[],'the root anchor takes nothing of the data anchor\'s rows');
+});
+
+test('a disk wait names its filesystem\'s holders from the census by floor anchor, with the census age, and names a device no floor maps',()=>{
+  const GiB=2**30,at='2026-12-21T02:20:00.000Z',hour=3_600_000;
+  const census:DiskCensus={version:2,at,pending:[],notes:[],filesystems:[
+    {mount:'/',device:'259:2',complete:true,holders:[{path:'/home/u/.cache/nts-pool',state:'measured',size:{bytes:160*GiB,at}}]},
+    {mount:'/mnt/nts-data',device:'259:8',complete:true,holders:[{path:'/home/u/.cache/nts-scratch',state:'measured',size:{bytes:385*GiB,at}}]},
+  ]};
+  const wait=(fields:Partial<ReportedDiskWait>):ReportedDiskWait=>({id:'w',pid:1,identity:'1',cgroup:'/run',path:'/home/u/.cache/nts-full-check/target',bytes:0,
+    what:'the release build',since:'2026-12-24T07:56:57.917Z',freeBytes:36.3*GiB,floorBytes:40*GiB,holders:[],
+    mount:'/home/u/.cache/nts-full-check/target',device:'259:6',...fields});
+  const now=Date.parse(at)+3*24*hour+5*hour;
+  const live=new Map([['259:2','/'],['259:6','/mnt/nts-data']]);
+  // The wait recorded its anchor; this boot numbers the disk 259:6, the census 259:8.
+  const anchored=describeFullCheckDiskWait(observedDiskWait(wait({anchor:'/mnt/nts-data'}),census,{now}));
+  assert.match(anchored,/largest measured holders \/home\/u\/\.cache\/nts-scratch 385\.0 GiB \(as of 2026-12-21T02:20:00\.000Z\) \(census as of 2026-12-21T02:20:00\.000Z, 3d 5h old, stale\)$/);
+  // An older writer recorded no anchor: this boot's mapping places it.
+  assert.equal(describeFullCheckDiskWait(observedDiskWait(wait({}),census,{now,anchorOf:device=>live.get(device)})),anchored);
+  // Control: a wait on / reads the root row, and a fresh census is not stale.
+  const root=describeFullCheckDiskWait(observedDiskWait(wait({anchor:'/',device:'259:2',mount:'/'}),census,{now:Date.parse(at)+2*hour}));
+  assert.match(root,/filesystem \/, device 259:2; .*nts-pool 160\.0 GiB .*\(census as of 2026-12-21T02:20:00\.000Z, 2h 0m old\)$/);
+  assert.doesNotMatch(root,/nts-scratch|stale/);
+  // A device no declared floor maps is named, never placed on '/', and the census it was seen against keeps its date and age.
+  const unplaced=describeFullCheckDiskWait(observedDiskWait(wait({device:'259:9'}),census,{now,anchorOf:device=>live.get(device)}));
+  assert.match(unplaced,/largest holders unmeasured \(device 259:9 maps to no declared disk floor \(DISK_FLOORS\); census as of 2026-12-21T02:20:00\.000Z, 3d 5h old, stale\)$/);
+  assert.doesNotMatch(unplaced,/nts-pool/);
+  assert.match(describeFullCheckDiskWait(observedDiskWait(wait({device:'259:9'}),census,{now:Date.parse(at)+2*hour,anchorOf:device=>live.get(device)})),
+    /\(device 259:9 maps to no declared disk floor \(DISK_FLOORS\); census as of 2026-12-21T02:20:00\.000Z, 2h 0m old\)$/);
+  assert.match(describeFullCheckDiskWait(observedDiskWait(wait({device:'259:9'}),null,{now,anchorOf:device=>live.get(device)})),
+    /\(device 259:9 maps to no declared disk floor \(DISK_FLOORS\)\)$/);
+  // A root-only census (the data mount absent when it ran), then a data wait at 36 GiB 77 hours later:
+  // the census's date, age and stale marker are its own, not its missing row's.
+  const rootOnly=describeFullCheckDiskWait(observedDiskWait(wait({anchor:'/mnt/nts-data',freeBytes:36*GiB}),{...census,filesystems:census.filesystems.slice(0,1)},{now}));
+  assert.match(rootOnly,/^the release build waits for disk: 36\.0 GiB free, below the 40\.0 GiB floor; filesystem .*; largest holders unmeasured \(filesystem absent from the census as of 2026-12-21T02:20:00\.000Z, 3d 5h old, stale\)$/);
+  assert.doesNotMatch(rootOnly,/nts-pool/);
+  assert.match(describeFullCheckDiskWait(observedDiskWait(wait({anchor:'/mnt/nts-data'}),{...census,filesystems:census.filesystems.slice(0,1)},{now:Date.parse(at)+2*hour})),
+    /\(filesystem absent from the census as of 2026-12-21T02:20:00\.000Z, 2h 0m old\)$/);
+  assert.match(describeFullCheckDiskWait(observedDiskWait(wait({anchor:'/mnt/nts-data'}),null,{now})),/largest holders unmeasured \(no census\)$/);
+});
+
+/** The last main whose supervisor writes, and whose formatter reads, only
+ * the version-1 disk receipt: a measurement started there can hand off to
+ * this revision's supervisor, and the installed checkout can read this
+ * revision's receipts while verified holds it back. */
+const INSTALLED_RECEIPT_REVISION='932ee0dd64ce0716cd62b5dcf69a71bee80b0732';
+
+test('a version-1 disk receipt reads the same across a handoff: the installed and current writers and formatters, in all four pairings',t=>{
+  const repo=scratchRepo(t,'disk-receipt-revisions');
+  const historical=join(repo.dir,'installed'),staged=join(repo.dir,'staged'),archive=join(repo.dir,'installed.tar');
+  mkdirSync(historical);mkdirSync(staged);
+  // The installed side is that revision's own code, staged from its tree, never an imitation.
+  const exported=spawnTest('git',gitArguments(['archive','--output='+archive,INSTALLED_RECEIPT_REVISION,'--','tooling','results/gate']),
+    {cwd:fileURLToPath(new URL('../..',import.meta.url)),env:repo.env,encoding:'utf8'});
+  assert.equal(exported.status,0,exported.stderr);
+  const extracted=spawnTest('tar',['-xf',archive,'-C',historical],{env:repo.env,encoding:'utf8'});
+  assert.equal(extracted.status,0,extracted.stderr);
+  copyModuleClosure(['tooling/full-check/disk-census.ts'],staged,{sourceRoot:historical});
+  const script=join(staged,'receipt.mjs');
+  writeFileSync(script,generatedJavaScript(`
+import {describeFullCheckDiskWait,observedDiskWait} from './tooling/full-check/disk-census.ts';
+const input=JSON.parse(process.argv[2]);
+console.log(JSON.stringify(input.census?observedDiskWait(input.wait,input.census):describeFullCheckDiskWait(input.wait)));
+`));
+  const installed=(input:{wait:ReportedDiskWait;census?:DiskCensus}):unknown=>{
+    const ran=spawnTest(process.execPath,[script,JSON.stringify(input)],{cwd:staged,env:repo.env,encoding:'utf8'});
+    assert.equal(ran.status,0,ran.stderr);
+    return JSON.parse(ran.stdout);
+  };
+  // The reviewer's input: the published root census (259:2), and a release build waiting there at 36 GiB.
+  const GiB=2**30,at='2026-12-21T02:20:00.000Z',since='2026-12-24T07:56:57.917Z';
+  const census:DiskCensus={version:2,at,pending:[],notes:[],filesystems:[
+    {mount:'/',device:'259:2',complete:true,holders:[
+      {path:'/home/u/.cache/nts-pool',state:'measured',size:{bytes:Math.round(162.6*GiB),at}},
+      {path:'/home/u/.cache/nts-landing',state:'measured',size:{bytes:31*GiB,at}}]},
+    {mount:'/mnt/nts-data',device:'259:8',complete:true,holders:[{path:'/home/u/.cache/nts-scratch',state:'measured',size:{bytes:385*GiB,at}}]},
+  ]};
+  const wait:ReportedDiskWait={id:'w',pid:1,identity:'1',cgroup:'/run',path:'/home/u/.cache/nts-full-check/bench-target',bytes:0,
+    what:'the release build',since,freeBytes:36*GiB,floorBytes:40*GiB,holders:[],mount:'/',device:'259:2'};
+  // Each receipt crosses the handoff as the progress file carries it: JSON.
+  const older=installed({wait,census}) as ReportedDiskWait;
+  const newer=JSON.parse(JSON.stringify(observedDiskWait({...wait,anchor:'/'},census,{now:Date.parse(since)}))) as ReportedDiskWait;
+  // Additive: the version-1 row evidence is byte-for-byte what the installed writer records.
+  assert.deepEqual(newer.census,older.census);
+  assert.equal(older.censusSeen,undefined);
+  const pairs:[string,string][]=[
+    ['installed writer, installed formatter',installed({wait:older}) as string],
+    ['installed writer, current formatter',describeFullCheckDiskWait(older)],
+    ['current writer, installed formatter',installed({wait:newer}) as string],
+    ['current writer, current formatter',describeFullCheckDiskWait(newer)],
+  ];
+  for(const [pair,text] of pairs)
+    assert.match(text,/^the release build waits for disk: 36\.0 GiB free, below the 40\.0 GiB floor; filesystem \/, device 259:2; .*largest measured holders \/home\/u\/\.cache\/nts-pool 162\.6 GiB \(as of 2026-12-21T02:20:00\.000Z\), \/home\/u\/\.cache\/nts-landing 31\.0 GiB/,pair);
+  // The current formatter gives either writer's receipt the census's date, age and stale marker;
+  // an installed receipt's age is the census's age when the wait began.
+  for(const [pair,text] of pairs.filter(([pair])=>pair.endsWith('current formatter')))
+    assert.match(text,/ \(census as of 2026-12-21T02:20:00\.000Z, 3d 5h old, stale\)$/,pair);
 });
 
 test('service and pin targets report their obsolete profiles in red',t=>{

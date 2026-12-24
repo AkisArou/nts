@@ -10,10 +10,11 @@ import {scratchRepo} from '../landing/scratch-repo.ts';
 import {diskMount,hostObservations} from './host-observations.ts';
 import {ownMemory} from './test-memory.ts';
 import {buildGeneration,completeBuild} from './build-completion.ts';
-import {DiskCapacity} from './disk-capacity.ts';
+import {DiskCapacity,RECLAIM_AGAIN_MS,type TemporaryDiskWait} from './disk-capacity.ts';
+import {describeFullCheckDiskWait,waitReclaimer} from '../full-check/disk-census.ts';
 import {TemporaryAdmission} from './admission.ts';
 import {COST_HISTORY_NAME,writeCostHistory} from './step-scheduling.ts';
-import {reclaimDisk,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';
+import {reclaimDisk,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,observedReclaimOwnership,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';
 import {GateResource} from './gate-resource.ts';
 import {acquire,processIdentity,withLock} from '../landing/lock.ts';
 import {assertNoProcessUsers,observeTreeProcesses,processCgroup} from '../landing/tree-users.ts';
@@ -423,6 +424,52 @@ test('upkeep discovers an isolated short device and recovers its mounted pool ou
   dataFree=90*GiB;
   assert.deepEqual(capacity.reclaim(data)!.removed.map(row=>row.root),[dataOutput]);
   assert.deepEqual(capacity.trash(),[],'the original device recovers its own detached payload');
+});
+
+test('a full-check wait on the second device has main reclaim that device\'s declared service target, paced, and a wait on / reclaims only /',t=>{
+  // On /mnt/nts-data the approved kind is an obsolete profile in a keep.json-declared service target (the full check's).
+  const f=fixture(t),data=join(f.s.dir,'data'),dataTarget=join(data,'nts-full-check','target'),rootTarget=join(f.s.dir,'nts-landing','target');
+  const services:ReclaimTarget[]=[rootTarget,dataTarget].map(target=>({tree:f.s.root,target,service:true}));
+  const obsolete=(target:string)=>{
+    const debug=join(target,'debug');
+    mkdirSync(debug,{recursive:true});writeFileSync(join(debug,'built'),'obsolete output');f.outputs.set(debug,4*GiB);
+    return debug;
+  };
+  const rootDebug=obsolete(rootTarget),dataDebug=obsolete(dataTarget);
+  const mounts=`1 0 8:1 / / rw - ext4 root rw\n2 1 8:6 / ${data} rw - ext4 data rw`;
+  const under=(path:string,root:string)=>path===root||path.startsWith(root+'/');
+  let rootFree=58*GiB,dataFree=36*GiB,now=0;
+  const disk=(path:string)=>{
+    const onData=under(path,data);
+    return {...diskMount(path,onData?'8:6':'8:1',mounts),freeBytes:onData?dataFree:rootFree,freeInodes:1000};
+  };
+  const host={...f.host,disk,now:()=>now};
+  const floors=['/',data].map(mount=>({mount,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const capacity=new DiskCapacity({pool:f.options.pool,host,floors,reclamation:{services,ownership:()=>{}}});
+  const lines:string[]=[];
+  const reclaim=waitReclaimer(()=>capacity,host,line=>lines.push(line));
+  const wait=(path:string,anchor:string):TemporaryDiskWait=>({id:randomUUID(),pid:1,identity:'1',cgroup:'/run',path,bytes:0,what:'the release build',
+    since:new Date(0).toISOString(),freeBytes:0,floorBytes:40*GiB,holders:[],anchor,device:anchor===data?'8:6':'8:1',mount:anchor});
+  const onData=wait(join(dataTarget,'release'),data);
+  // The anchor the wait names is the one the capacity reads for its path.
+  assert.equal(capacity.reading(onData.path).anchor,data);
+  const first=reclaim(onData,data);
+  assert.deepEqual(first?.removed.map(row=>[row.root,row.kind]),[[dataDebug,'obsolete-profile']],JSON.stringify(first));
+  assert.ok(existsSync(rootDebug),'a wait on the data device leaves / alone');
+  assert.match(lines.join('\n'),new RegExp(`full check disk reclamation on ${data} for the release build:\nDisk reclamation:\nremoved ${dataDebug}: obsolete-profile; `));
+  assert.match(describeFullCheckDiskWait({...onData,reclamation:first}),/; reclaimed 4\.0 GiB in 1 removal\(s\) at /);
+  // Paced: the same filesystem reclaims again only after RECLAIM_AGAIN_MS.
+  obsolete(dataTarget);
+  assert.equal(reclaim(onData,data),undefined);
+  assert.ok(existsSync(dataDebug));
+  now+=RECLAIM_AGAIN_MS;
+  assert.deepEqual(reclaim(onData,data)?.removed.map(row=>row.root),[dataDebug]);
+  // Control: a wait on / reclaims / as today, and nothing of the data device.
+  rootFree=36*GiB;
+  const kept=obsolete(dataTarget);
+  const control=reclaim(wait(join(rootTarget,'release'),'/'),'/');
+  assert.deepEqual(control?.removed.map(row=>[row.root,row.kind]),[[rootDebug,'obsolete-profile']],JSON.stringify(control));
+  assert.ok(existsSync(kept));
 });
 
 test('a second process completes admission before the reclaimer leaves its ownership barrier',t=>{
@@ -1503,4 +1550,21 @@ test('Cargo target/tmp is metadata and cannot keep the legacy scratch migration 
   const report=reclaimDisk(f.options);
   assert.ok(!report.removed.some(row=>row.kind==='legacy-scratch'));
   assert.ok(existsSync(path),'warm target retains Cargo metadata');
+});
+
+test("reclamation's ownership guard reads the supplied host's unit view and processes, never the account's manager",t=>{
+  const s=scratchRepo(t,'disk-reclamation-observed-ownership');
+  const tree=join(s.dir,'tree'),target=join(tree,'target','debug');mkdirSync(target,{recursive:true});
+  const view=(units:UnitTreeOwnership[],users:ReturnType<typeof observeTreeProcesses>['users']=[])=>observedReclaimOwnership({
+    unitUsers:()=>({kind:'fixed',units}),
+    processUsers:(roots,scope,options)=>{
+      assert.deepEqual([roots,scope,options?.includeSelf],[[tree,target],undefined,true]);
+      return {users,ignored:[],unreadable:[]};
+    },
+  });
+  assert.deepEqual(view([])(tree,target),[]);
+  assert.deepEqual(view([{unit:'elsewhere.service',workingDirectory:s.dir,rootDirectory:'',commands:[]}])(tree,target),[]);
+  assert.throws(()=>view([{unit:'build.service',workingDirectory:join(tree,'target'),rootDirectory:'',commands:[]}])(tree,target),
+    /^Error: unit build\.service owns WorkingDirectory /);
+  assert.throws(()=>view([],[{pid:41,command:'cargo',where:'its working directory',link:'cwd',path:target}])(tree,target),/^Error: process 41 owns cwd in /);
 });

@@ -40,7 +40,7 @@ import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, RevertExecutionError, revertedBy, revertsIn, type RevertSpan } from "./git.ts";
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
-import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
+import { MACHINE_DISK_RECLAIM, measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeFullCheckDiskWait } from "./disk-census.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
 import { describeStartFailure, LANDING_HOME, Queue, readLandedSpan, type StartFailure } from "../landing/queue.ts";
@@ -94,7 +94,9 @@ export type Effects = {
   /** Request a stop by name for an owned benchmark measurement past its budget. */
   stopBenchmarkUnit?: (unit: string) => void;
   /** The production gate's independent worker. In-process gates supply their own results. */
-  measurement?: { unit: string; code: () => string; source: (commit: string) => string; wait: () => Promise<void> };
+  measurement?: { unit: string; code: () => string; source: (commit: string) => string; wait: () => Promise<void>;
+    /** The capability its supervisor reclaims with while a candidate waits for disk (measurementUnit), or null for none. */
+    diskReclaim: string | null };
   /** Approval evidence bytes, read from issue scratch by the record owner in production. */
   readCountEvidence?: (path: string) => Uint8Array;
   /** The Node a tree's own code runs on: the one its .tool-versions pins. */
@@ -529,7 +531,7 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   const active = { ...newMeasurement(worker.unit, fx.layout.runs, new Date(at), { ...work, controller: worker.code() }), owner };
   const source = worker.source(active.request.controller), node = fx.node(source);
   beforeRun(fx);
-  const spec = measurementUnit(source, active, node);
+  const spec = measurementUnit(source, active, node, worker.diskReclaim);
   const error = start(fx.units, spec, active.job, () => {
     saveWideTurn();
     state.measurement = active;
@@ -3647,11 +3649,12 @@ export function rangeReachEach(git: Git, base: string, tip: string, commits: str
   });
 }
 
-/** Both gate checkouts own their targets. The benchmark build uses the session's checkout. */
-export function controllerGates(layout: Layout, controller: string, log: Effects["log"],
+/** Both gate checkouts own their targets. The benchmark build uses the session's checkout.
+ * Each supervisor reclaims with `diskReclaim` while its candidate waits for disk (measure.ts's pinnedGate). */
+export function controllerGates(layout: Layout, controller: string, log: Effects["log"], diskReclaim: string | null,
   create: typeof pinnedGate = pinnedGate): Pick<Effects, "gate" | "buildBench"> {
-  const gate = create(layout, controller, log);
-  const bench = create({ ...layout, tree: layout.bench, target: layout.benchTarget }, controller, log);
+  const gate = create(layout, controller, log, { diskReclaim });
+  const bench = create({ ...layout, tree: layout.bench, target: layout.benchTarget }, controller, log, { diskReclaim });
   return { gate, buildBench: commit => bench.run(commit, ["build"], "bench-build") };
 }
 
@@ -3662,7 +3665,7 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
   let measurementCode: string | undefined;
   return {
     layout, git,
-    ...controllerGates(layout, ROOT, stamp),
+    ...controllerGates(layout, ROOT, stamp, MACHINE_DISK_RECLAIM),
     queue: landingQueue(),
     landedTimes,
     landedSpan: readLandedSpan,
@@ -3685,6 +3688,8 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
         return tree;
       },
       wait: () => waitForControllerCycle(5_000, undefined, handoff),
+      // The production controller names the machine's pool: main's code reclaims there while a candidate waits for disk.
+      diskReclaim: MACHINE_DISK_RECLAIM,
     },
     node: tree => nodeToolchain(nodePin(tree), launcherEnvironment(process.env)).node,
     checkout: (tree, commit) => prepareTree(sharedCheckout(ROOT), tree, commit),

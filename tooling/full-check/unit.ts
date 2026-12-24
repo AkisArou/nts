@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
-import { CPU_WEIGHT, oomScoreProperty, PRIORITY_ENV, RANK_SLICES, type OomHolder, type Priority } from "../gate/ranks.ts";
+import { CPU_WEIGHT, oomScoreProperty, RANK_SLICES, type OomHolder, type Priority } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
@@ -101,19 +101,22 @@ export function unitText(options: UnitOptions): string {
 
 type TimedServiceOptions = Pick<UnitOptions, "node" | "layout" | "env"> & { flock: string };
 
-type TimedServiceSettings = { limits: readonly string[]; unit?: readonly string[]; workingDirectory?: string };
+/** `tree` holds the entry: the supervisor's checkout by default, which
+ * advances with verified; the controller lock, held shared, keeps both trees
+ * at their commits for the run. */
+type TimedServiceSettings = { limits: readonly string[]; unit?: readonly string[]; tree?: string; workingDirectory?: string; type?: "oneshot" | "exec" };
 
 function timedServiceText(options: TimedServiceOptions, description: string, entry: string, args: string[],
-  { limits, unit = [], workingDirectory = options.layout.controller }: TimedServiceSettings): string {
+  { limits, unit = [], tree = options.layout.controller, workingDirectory = tree, type = "oneshot" }: TimedServiceSettings): string {
   const { layout } = options;
-  const exec = [executable("flock", options.flock), "--shared", layout.controllerLock, executable("node", options.node), join(layout.controller, "tooling/full-check", entry), ...args];
+  const exec = [executable("flock", options.flock), "--shared", layout.controllerLock, executable("node", options.node), join(tree, "tooling/full-check", entry), ...args];
   return [
     "[Unit]",
     `Description=nts full check: ${description}`,
     ...unit,
     "",
     "[Service]",
-    "Type=oneshot",
+    `Type=${type}`,
     `WorkingDirectory=${workingDirectory.replaceAll("%", "%%")}`,
     `ExecStart=${exec.map(argument).join(" ")}`,
     UNIT_SLICE,
@@ -160,9 +163,19 @@ export function countMaintenanceServiceText(options: TimedServiceOptions): strin
   ].join("\n");
 }
 
+/** The daily census runs outside the machine's memory line, like the hourly
+ * survey: a `du` walk at idle I/O whose memory (measured peak 172 MiB) and run
+ * time (a 25-minute walk budget from its start, disk-census.ts) its own unit
+ * bounds. In the line it starved behind agents' work until its start timed out.
+ * It runs the controller's own revision, from the controller's run tree, which
+ * follows main: the census the controller and the count read is written by the
+ * same code, and a fix to it applies while a stalled `verified` holds the
+ * supervisor's checkout back. */
 export function diskCensusServiceText(options:TimedServiceOptions):string {
   return timedServiceText(options, "daily disk holder census", "disk-census.ts", [options.layout.diskCensus], {
-    limits: ["TimeoutStartSec=30min", "IOSchedulingClass=idle", "IOAccounting=yes", `Environment=${PRIORITY_ENV}=full-check`],
+    tree: options.layout.controllerRun,
+    type: "exec",
+    limits: ["RuntimeMaxSec=40min", "MemoryMax=1G", "IOSchedulingClass=idle", "IOAccounting=yes"],
   });
 }
 

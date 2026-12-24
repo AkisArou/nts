@@ -2018,14 +2018,38 @@ the tooling strict checker owns the source's type checking.
   `build.ts`, Clippy, test profiles, the inner loop) and run temporaries
   (`TemporaryAdmission`) admit the same way. A waiting request publishes one
   record in the capacity's waits file, with its owner's birth identity and
-  cgroup, actual mount and device, free bytes, floor and start time. The
+  cgroup, actual mount and device, its floor's anchor (the `DISK_FLOORS`
+  mount), free bytes, floor and start time. A device number (`st_dev`) holds
+  only within one boot; the anchor names the filesystem across boots. The
   full-check supervisor reads the candidate's own wait namespace and matches
   the owner to the run's cgroup. The run log names each owned wait when it is
   first seen, including when several waits overlap. Status and the hourly
-  alarm use the oldest wait's receipt, whose largest measured
-  holders come from the published census for that device and carry their
-  observation dates. Historical waits with missing filesystem identity are
-  labeled unknown. Admission reports once when first refused, naming what
+  alarm use the oldest wait's receipt, whose largest measured holders come
+  from the published census row of the wait's anchor and carry their
+  observation dates. The census's own date and age, and `stale` past 26
+  hours, accompany every wait reported while a census exists, whether it
+  has a row for the wait's filesystem or not, and whether the wait is
+  placed or not. The receipt's version-1 census evidence (the row's date,
+  completeness and holders) keeps its shape; the census's own date and age
+  are optional fields beside it, so a receipt crosses a handoff between
+  supervisor revisions and either reads it, and a receipt without them takes
+  the census's age when the wait began. A wait whose writer recorded no anchor is placed by this boot's
+  device mapping; a device no floor maps is named, never placed on `/`.
+  Historical waits with missing filesystem identity are labeled unknown.
+  While a full-check candidate waits, the supervisor, which is main's code,
+  reclaims on that filesystem with the capability its caller names (the
+  candidate's own capability names none): the approved kinds only, under
+  reclamation's own guards, on the filesystem's first wait and at most every
+  `RECLAIM_AGAIN_MS` after. The production controller names the machine's
+  pool for each supervisor it starts: the measurement unit's arguments, and
+  the gate and benchmark build it runs itself. A test names a private pool.
+  Reclamation reads unit and process ownership from the capacity's host
+  observations, so a supplied unit view keeps what it shows a unit owns. A
+  capability is never inferred from an absence: with none named nothing
+  reclaims and the wait says "no reclaim capability", and the machine's pool
+  under a fixture marker or supplied host observations is refused by name.
+  The run log names each removal and retention, and the wait's report sums
+  them. Admission reports once when first refused, naming what
   reclamation kept and why, and once when admitted. The record ends in every
   exit path and expires with its owner. Fixtures carry a private
   `NTS_DISK_CAPACITY` namespace with their resource capability; an absent
@@ -2387,7 +2411,17 @@ the tooling strict checker owns the source's type checking.
   path, or `~/.cache` holds an nts folder that `tooling/full-check/keep.json`
   does not name with its reason. Issue-named scratch (`nts-scratch/<N>` and
   `nts-<N>-scratch`) needs no per-issue row: the sweep below keeps or removes
-  it. The disk census measures both forms on the devices holding the full
+  it. The daily disk census (`tooling/full-check/disk-census.ts`, its own
+  timer) measures the largest holders of every filesystem a floor guards, one
+  row per `DISK_FLOORS` anchor; earlier measurements carry over by anchor,
+  whatever device number the boot gives it. It runs outside the machine
+  line, as the survey does: idle I/O, its unit's memory and run-time bounds,
+  and a walk budget that starts with the walk. Its unit runs the controller's
+  revision from the controller's run tree, under the controller lock, so a
+  landed census change applies while `verified`, and with it the supervisor's
+  checkout, is held back. The count names a census older
+  than 26 hours stale, with its age. The census measures issue scratch in
+  both forms on the devices holding the full
   check's tree and target, within its bounded walk. The count reports a red
   line for each issue measured above 40 GiB on one of those devices,
   naming its paths, allocated sizes and census date so the worker can release

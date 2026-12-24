@@ -22,7 +22,7 @@ import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
 import {diskDevice,hostObservations,type DiskSpace,type HostObservations} from './host-observations.ts';
 import {assertStateVersion,assertWritableState} from './state-version.ts';
 import {durableRecord} from './durable-record.ts';
-import {describeReclamation,diskTrash,poolReclaimTargets,reclaimDisk,liveReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
+import {describeReclamation,diskTrash,poolReclaimTargets,reclaimDisk,observedReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
 import {declaredTargets,readKeep} from '../full-check/keep.ts';
 import {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 
@@ -31,17 +31,20 @@ const GiB=2**30;
 
 export {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 
-/** One statfs reading of the filesystem holding `path`, against its floor. */
-export type DiskReading=DiskFilesystem&{path:string;admitted:boolean};
+/** One statfs reading of the filesystem holding `path`, against its floor.
+ * `mount` is the mount actually used; `anchor` is the floor row's stable
+ * mount (DISK_FLOORS), which names the filesystem across boots. */
+export type DiskReading=DiskFilesystem&{path:string;admitted:boolean;anchor:string};
 export type DiskFilesystem=DiskFloor&{device:string;freeBytes:number};
 
 /** A request that waits for disk: its owner by birth identity and cgroup,
  * what it is, since when, and the reading it last saw. A record whose owner
  * is gone has expired. Admission reserves no bytes, so the version-1
- * `holders` field stays empty. Older owners omitted the mount and device. */
+ * `holders` field stays empty. Older owners omitted the mount and device,
+ * and the floor's anchor; the device (st_dev) holds only within one boot. */
 export type TemporaryDiskWait={id:string;pid:number;identity:string;cgroup:string;path:string;bytes:number;what:string;since:string;
-  freeBytes:number;floorBytes:number;holders:never[];mount?:string;device?:string};
-type DiskWaitReading=Pick<TemporaryDiskWait,'freeBytes'|'floorBytes'|'mount'|'device'>;
+  freeBytes:number;floorBytes:number;holders:never[];mount?:string;device?:string;anchor?:string};
+type DiskWaitReading=Pick<TemporaryDiskWait,'freeBytes'|'floorBytes'|'mount'|'device'|'anchor'>;
 type TemporaryDiskWaits={version:1;waits:TemporaryDiskWait[]};
 /** The live record of one waiting request; `end` removes it, once. */
 export type DiskWaitRecord={readonly id:string;update(reading:DiskReading):void;end():void};
@@ -103,7 +106,9 @@ export class DiskCapacity {
     const services=this.pool?.dir===join(homedir(),'.cache/nts-pool')&&env[FIXTURE_ENVIRONMENT]===undefined
       ? declaredTargets(join(homedir(),'.cache'),Object.fromEntries(Object.entries(readKeep()).filter(([,rule])=>rule.kind!=='pool')))
         .map(row=>({...row,service:true})):[];
-    this.reclamation=options.reclamation??{services,ownership:liveReclaimOwnership};
+    // Ownership is read from this capacity's host: a supplied host's unit view
+    // and processes, never the account's manager behind a fixture's back.
+    this.reclamation=options.reclamation??{services,ownership:observedReclaimOwnership(this.host)};
     this.transactions=new DiskTransactions(join(this.pool?.dir??home,this.pool?'.lock':'.disk-lock'),this.host,options.observeTransaction,options.transactionOwner);
     this.state=new DiskState(this.transactions);
   }
@@ -112,7 +117,7 @@ export class DiskCapacity {
     path=resolve(path);
     const disk=this.observeDisk(path);
     const floor=diskFloor(disk,this.floors);
-    return {...floor,path,mount:disk.mount,device:diskDevice(disk),freeBytes:disk.freeBytes,admitted:disk.freeBytes>=floor.floorBytes};
+    return {...floor,path,anchor:floor.mount,mount:disk.mount,device:diskDevice(disk),freeBytes:disk.freeBytes,admitted:disk.freeBytes>=floor.floorBytes};
   }
   private observeDisk(path:string):DiskSpace{
     const disk=this.host.disk(resolve(path));
@@ -209,7 +214,8 @@ export class DiskCapacity {
         ||typeof wait.cgroup!=='string'||!wait.cgroup.startsWith('/')||typeof wait.path!=='string'||resolve(wait.path)!==wait.path||!bytes(wait.bytes)
         ||typeof wait.what!=='string'||!wait.what||!Number.isFinite(Date.parse(wait.since))||!bytes(wait.freeBytes)||!bytes(wait.floorBytes)||!Array.isArray(wait.holders)
         ||wait.mount!==undefined&&(typeof wait.mount!=='string'||!isAbsolute(wait.mount))
-        ||wait.device!==undefined&&(typeof wait.device!=='string'||!wait.device))
+        ||wait.device!==undefined&&(typeof wait.device!=='string'||!wait.device)
+        ||wait.anchor!==undefined&&(typeof wait.anchor!=='string'||!isAbsolute(wait.anchor)))
         throw Error('invalid temporary disk wait: '+this.waitStateFile);
     }
     return row.waits.filter(wait=>wait.identity===processIdentity(wait.pid));
@@ -222,7 +228,7 @@ export class DiskCapacity {
     if(!identity)throw Error('disk waiter has no process birth identity');
     const cgroup=processCgroup(pid).split('\n').find(line=>line.startsWith('0::'))?.slice(3);
     if(!cgroup)throw Error('disk waiter has no unified cgroup');
-    const of=({freeBytes,floorBytes,mount,device}:DiskWaitReading):TemporaryDiskWait=>({id,pid,identity,cgroup,path:resolve(path),bytes,what,since,freeBytes,floorBytes,mount,device,holders:[]});
+    const of=({freeBytes,floorBytes,mount,device,anchor}:DiskWaitReading):TemporaryDiskWait=>({id,pid,identity,cgroup,path:resolve(path),bytes,what,since,freeBytes,floorBytes,mount,device,anchor,holders:[]});
     // Expired records are dropped with every write.
     const store=(next:TemporaryDiskWait|null)=>{
       const waits=this.diskWaits().filter(wait=>wait.id!==id);

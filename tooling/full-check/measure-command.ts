@@ -19,8 +19,11 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // that waits for disk (admission.ts's TemporaryAdmission.acquire) is recorded
 // in the disk capacity's waits; the bound reads the record whose owner runs in
 // the run's slice, keeps it in the receipt, and a held reason says how much of
-// the stall it took and which holders the last disk census measured. The
-// space may never return on its own, so the wait spends the stall bound.
+// the stall it took and which holders the last disk census measured for the
+// wait's filesystem, matched by its floor anchor. Meanwhile main's code here
+// reclaims the approved kinds on that filesystem with the machine's pool, and
+// the wait's report names what it removed and kept. The space may never
+// return on its own, so the wait spends the stall bound.
 //
 // **The bound starts when the run's command is in its slice.** The run's
 // scope says so with a byte on READY_FD, written just before it execs the
@@ -76,11 +79,22 @@ import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
-import { DiskCapacity, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
-import { describeFullCheckDiskWait, observedDiskWait, readDiskCensus, type DiskCensus, type ReportedDiskWait } from "./disk-census.ts";
+import { DISK_CAPACITY, DiskCapacity, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
+import { describeFullCheckDiskWait, observedDiskWait, readDiskCensus, waitAnchor, waitReclaimer, type DiskCensus, type ReportedDiskWait } from "./disk-census.ts";
 
 
 export const MEASUREMENT_HOLD = "measurement-hold.txt";
+/** `--disk-reclaim=` value naming the machine's own pool; only the production controller passes it (service.ts). */
+export const MACHINE_DISK_RECLAIM = "machine";
+
+/** The machine's pool is reclaimed only by readings of the machine's own disks:
+ * under a fixture marker or supplied host observations it is refused by name,
+ * before the supervisor observes or removes anything. */
+export function assertReclaimHost(reclaimCapability: string | undefined, env: NodeJS.ProcessEnv, key: string): void {
+  if (reclaimCapability === MACHINE_DISK_RECLAIM && (env[FIXTURE_ENVIRONMENT] !== undefined || env[HOST_OBSERVATIONS] !== undefined)) {
+    throw new Error(`full check ${key}: the machine's disk pool cannot be reclaimed under supplied host observations; name a capability`);
+  }
+}
 export const MEASUREMENT_INTERRUPTION = "measurement-interruption.txt";
 export const MEASUREMENT_INTERRUPTED_STATUS = 125;
 export const MEASUREMENT_PROGRESS = "measurement-progress.json";
@@ -278,7 +292,7 @@ export const runKey = (label: string): string => {
 };
 
 async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, key: string, history: string,
-  observations: NodeJS.ProcessEnv, censusFile: string | undefined, command: string[]): Promise<number> {
+  observations: NodeJS.ProcessEnv, censusFile: string | undefined, reclaimCapability: string | undefined, command: string[]): Promise<number> {
   if (!toolingSlice({ NTS_TOOLING_SLICE: slice }) || !isAbsolute(run) || !validBounds(bounds) || !PRIORITIES.includes(rank) || !KEY.test(key) || !command.length) {
     throw new Error("a full-check measurement needs a run, its own slice, positive bounds, a rank and a key");
   }
@@ -290,6 +304,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     throw new Error(`fixture line capability missing: ${LINE_ENV}`);
   }
   const line = ownedLine ?? LINE_DIR, own = ownedLine ?? runLedger(run);
+  assertReclaimHost(reclaimCapability, env, key);
   // Keep the supervisor's grants out of the candidate's launcher environment.
   // The run's history is named in the line it is admitted in: the candidate's
   // own code waits in a line of its own, so what its steps measured reaches
@@ -363,7 +378,18 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   };
   let capacity: DiskCapacity | undefined, diskFailure: string | undefined;
   let reportedDisk: ReportedDiskWait | null = null;
-  const holderEvidence = new Map<string, ReportedDiskWait["census"]>();
+  type WaitEvidence = Pick<ReportedDiskWait, "census" | "censusSeen" | "unplaced" | "reclamation" | "unreclaimed">;
+  const holderEvidence = new Map<string, WaitEvidence>();
+  // While its candidate waits for disk, main's code here reclaims the approved
+  // kinds on that filesystem with the capability its caller named: the
+  // production controller names the machine's pool (MACHINE_DISK_RECLAIM);
+  // the candidate's own capability names none (measure.ts's
+  // candidateDiskCapacity). With none named, nothing reclaims, and the wait
+  // says so.
+  let machineDisk: DiskCapacity | undefined;
+  const reclaimer = reclaimCapability === undefined ? undefined : waitReclaimer(() => machineDisk ??= new DiskCapacity({ host,
+    env: { ...env, [DISK_CAPACITY]: reclaimCapability === MACHINE_DISK_RECLAIM ? undefined : reclaimCapability } }), host, line => console.error(line));
+  const reclaim = (wait: TemporaryDiskWait, filesystem: string) => reclaimer?.(wait, filesystem);
   // Log every owned wait when it first appears. The oldest one supplies the
   // status line and the bound's current disk wait.
   const diskWait = (): ReportedDiskWait | null => {
@@ -380,19 +406,39 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
       return null;
     }
     let census: DiskCensus | null | undefined;
+    let anchors: Map<string, string> | undefined;
+    // This boot's device-to-anchor mapping places a wait whose writer
+    // predates recorded anchors; an unreadable mapping places none.
+    const anchorOf = (device: string) => {
+      if (!anchors) {
+        anchors = new Map();
+        try { for (const row of capacity!.filesystems()) anchors.set(row.device, row.mount); }
+        catch (error) { console.error(`full check disk wait cannot map devices to disk floors: ${String(error)}`); }
+      }
+      return anchors.get(device);
+    };
     for (const wait of found) {
-      if (holderEvidence.has(wait.id)) continue;
+      const placed = waitAnchor(wait, anchorOf);
+      const filesystem = "anchor" in placed ? placed.anchor : wait.device ?? wait.path;
+      const seen = holderEvidence.get(wait.id);
+      const reclamation = reclaim(wait, filesystem);
+      if (seen) {
+        if (reclamation) seen.reclamation = reclamation;
+        continue;
+      }
       if (census === undefined) {
         census = null;
         try { if (censusFile) census = readDiskCensus(censusFile); }
         catch (error) { console.error(`full check disk wait cannot read its holder census: ${String(error)}`); }
       }
-      const observed = observedDiskWait(wait, census);
-      holderEvidence.set(wait.id, observed.census);
-      console.error(`full check disk wait: ${describeFullCheckDiskWait(observed)}`);
+      const { census: row, censusSeen, unplaced } = observedDiskWait(wait, census, { anchorOf, now: host.wallNow() });
+      const evidence: WaitEvidence = { census: row, censusSeen, unplaced, reclamation,
+        ...(reclaimCapability === undefined ? { unreclaimed: "no reclaim capability" as const } : {}) };
+      holderEvidence.set(wait.id, evidence);
+      console.error(`full check disk wait: ${describeFullCheckDiskWait({ ...wait, ...evidence })}`);
     }
     const oldest = found[0];
-    return oldest ? { ...oldest, census: holderEvidence.get(oldest.id) } : null;
+    return oldest ? { ...oldest, ...holderEvidence.get(oldest.id) } : null;
   };
   // Before its runner publishes a lifecycle, no step has run: setup counts.
   const steps = (): StepLifecycle | undefined => {
@@ -576,8 +622,12 @@ runAsCommand(import.meta.url,async()=>{
       ? JSON.parse(command.shift()!.slice("--observations=".length)) as NodeJS.ProcessEnv : {};
     const censusFile = command[0]?.startsWith("--disk-census=") ? command.shift()!.slice("--disk-census=".length) : undefined;
     if (censusFile !== undefined && !isAbsolute(censusFile)) throw Error(`full check ${key}: invalid disk census path`);
+    const reclaimCapability = command[0]?.startsWith("--disk-reclaim=") ? command.shift()!.slice("--disk-reclaim=".length) : undefined;
+    if (reclaimCapability !== undefined && reclaimCapability !== MACHINE_DISK_RECLAIM && !isAbsolute(reclaimCapability)) {
+      throw Error(`full check ${key}: invalid disk reclaim capability`);
+    }
     process.exitCode = await measure({ stall_s: Number(stall), lifecycle_s: optional(lifecycle), cpu_s: optional(cpu) },
-      run!, slice!, rank as Priority, key!, history, observations, censusFile, command);
+      run!, slice!, rank as Priority, key!, history, observations, censusFile, reclaimCapability, command);
   }
   catch (error) { console.error(error); process.exitCode = 1; }
 });
