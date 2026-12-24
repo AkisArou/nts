@@ -675,7 +675,7 @@ runAsCommand(import.meta.url,async()=>{
     const settling=parseSettling(word);
     const replay=replayRepetitions(process.env[COUNT_REPLAY_REQUEST],program);
     const spec=process.env[SETTLE_SPEC_VARIABLE],settle=spec===undefined?undefined:{spec:parseSettleSpec(spec),host:hostObservations()};
-    console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env:process.env,settling,replay,settle})));
+    console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env:hostEnvironment(process.env),settling,replay,settle})));
     return 0;
   }
   catch(error){
