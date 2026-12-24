@@ -20,7 +20,9 @@ const NOT_THE_PRODUCER = {
 };
 
 test("the compile key moves with the compile producer and nothing else", t => {
-  assert.deepEqual([...COMPILE_KEY_INPUTS], ["tooling/bench/compile-producer.ts", "tooling/conformance/compile-diagnostics.ts"]);
+  assert.deepEqual([...COMPILE_KEY_INPUTS], [
+    "tooling/bench/compile-producer.ts", "tooling/conformance/compile-diagnostics.ts", "tooling/differential/src/c-warning-flags.txt",
+  ]);
   const root = testScratch(t, "compile-key-tree");
   for (const path of [...COMPILE_KEY_INPUTS, ...Object.values(NOT_THE_PRODUCER)]) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
