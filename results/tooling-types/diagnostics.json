@@ -1051,6 +1051,12 @@
         "tooling/gate/rust-input-authentication.ts",
         "tooling/gate/rust-input-claims.test.ts",
         "tooling/gate/rust-input-claims.ts",
+        "tooling/gate/rust-input-coverage-command-fixture.ts",
+        "tooling/gate/rust-input-coverage-pool-fixture.ts",
+        "tooling/gate/rust-input-coverage-pool.test.ts",
+        "tooling/gate/rust-input-coverage-pool.ts",
+        "tooling/gate/rust-input-coverage-worker-fixture.ts",
+        "tooling/gate/rust-input-coverage-worker.ts",
         "tooling/gate/rust-input-coverage.test.ts",
         "tooling/gate/rust-input-coverage.ts",
         "tooling/gate/rust-input-operations.test.ts",
@@ -1586,7 +1592,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:6d6e197f27e69f2a1271e438e15e530d88719e35fbd7cb5307198b70f67289b3"
+      "source": "sha256:48a53208c27230c7ff240c8238a7b65c5c7864dfc02caff3f049ed6cd1f4a723"
     }
   }
 }
