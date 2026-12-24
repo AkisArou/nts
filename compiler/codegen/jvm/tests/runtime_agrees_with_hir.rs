@@ -327,6 +327,7 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
     }
     let uncounted: Vec<&&str> = NATIVE_COLUMN_HELPERS
         .iter()
+        .chain(&NATIVE_SUBSTRING_KEY_HELPERS)
         .chain(&NATIVE_CONCAT_ABI_HELPERS)
         .chain(&NATIVE_INLINE_STRING_HELPERS)
         .chain(&NATIVE_STRING_VIEW_HELPERS)
@@ -522,7 +523,22 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 173 for NATIVE_INLINE_STRING_HELPERS, below: the nine with parameter records.
 // 178 for NATIVE_STRING_VIEW_HELPERS, below: the five with parameter records.
 // 183 for NATIVE_ARRAY_HOLE_HELPERS, below: the five hole helpers.
-const REFUSED_FLOOR: usize = 184;
+// 194 includes the prepared substring range and hash.
+const REFUSED_FLOOR: usize = 194;
+
+/// Only C and LLVM replace substring keys with borrowed ranges.
+const NATIVE_SUBSTRING_KEY_HELPERS: [&str; 10] = [
+    "nts_map_entry_get_substring",
+    "nts_map_entry_get_substring_f64",
+    "nts_map_entry_set_substring",
+    "nts_map_entry_set_substring_f64",
+    "nts_map_entry_substring",
+    "nts_map_get_substring",
+    "nts_map_get_substring_f64",
+    "nts_map_has_substring",
+    "nts_str_substring_hash",
+    "nts_str_substring_range",
+];
 
 const NATIVE_CONCAT_ABI_HELPERS: [&str; 2] = ["nts_str_bigint_fragment", "nts_str_concat_alloc"];
 

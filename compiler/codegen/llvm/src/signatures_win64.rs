@@ -1825,6 +1825,32 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_entry_get_substring",
+        returns: "void",
+        params: &[
+            "ptr dead_on_unwind writable sret({ i32, i64 }) align 8",
+            "ptr",
+            "i64",
+            "ptr",
+            "i64",
+            "i32",
+        ],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_entry_get_substring_f64",
+        returns: "void",
+        params: &[
+            "ptr dead_on_unwind writable sret([16 x i8]) align 8",
+            "ptr",
+            "i64",
+            "ptr",
+            "i64",
+            "i32",
+        ],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_entry_set",
         returns: "ptr",
         params: &[
@@ -1840,6 +1866,31 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_map_entry_set_f64",
         returns: "ptr",
         params: &["ptr", "i64", "ptr align 8 dead_on_return", "double", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_entry_set_substring",
+        returns: "ptr",
+        params: &[
+            "ptr",
+            "i64",
+            "ptr",
+            "i64",
+            "ptr align 8 dead_on_return",
+            "i32",
+        ],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_entry_set_substring_f64",
+        returns: "ptr",
+        params: &["ptr", "i64", "ptr", "i64", "double", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_entry_substring",
+        returns: "i64",
+        params: &["ptr", "ptr", "i64", "i32"],
         attributes: &[],
     },
     Signature {
@@ -1871,9 +1922,37 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_map_get_substring",
+        returns: "void",
+        params: &[
+            "ptr dead_on_unwind writable sret({ i32, i64 }) align 8",
+            "ptr",
+            "ptr",
+            "i64",
+        ],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_get_substring_f64",
+        returns: "void",
+        params: &[
+            "ptr dead_on_unwind writable sret([16 x i8]) align 8",
+            "ptr",
+            "ptr",
+            "i64",
+        ],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_map_has",
         returns: "zeroext i1",
         params: &["ptr", "ptr align 8 dead_on_return", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_map_has_substring",
+        returns: "zeroext i1",
+        params: &["ptr", "ptr", "i64"],
         attributes: &[],
     },
     Signature {
@@ -3114,9 +3193,21 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_str_substring_hash",
+        returns: "i32",
+        params: &["ptr", "i64"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_str_substring_into_fn",
         returns: "ptr",
         params: &["ptr", "ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_substring_range",
+        returns: "i64",
+        params: &["ptr", "double", "double"],
         attributes: &[],
     },
     Signature {

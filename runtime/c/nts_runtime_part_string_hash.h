@@ -549,15 +549,22 @@ nts_hash_scalar(uint64_t tag, uint64_t bits) {
 
 /* Hash code units rather than storage bytes, so narrow and wide equal strings
  * have equal hashes. */
-static uint32_t nts_hash_units(const NtsString *s) {
+static inline NTS_MAP_HASH_TYPE nts_hash_text(NtsUnits text) {
   const NtsHashKey *key = nts_process_key();
   const uint64_t hash =
-      (s->flags & NTS_TWO_BYTE)
-          ? nts_keyed_hash_wide(NTS_TAG_STRING, NTS_ELEMENTS(s, uint16_t),
-                                s->length, key)
-          : nts_keyed_hash_narrow(
-                NTS_TAG_STRING, NTS_ELEMENTS(s, unsigned char), s->length, key);
-  return (uint32_t)hash | NTS_STRING_HASH_KEPT;
+      text.wide
+          ? nts_keyed_hash_wide(NTS_TAG_STRING, text.data, text.length, key)
+          : nts_keyed_hash_narrow(NTS_TAG_STRING, text.data, text.length, key);
+  return (NTS_MAP_HASH_TYPE)hash | NTS_STRING_HASH_KEPT;
+}
+
+__attribute__((always_inline)) NTS_MAP_HASH_TYPE
+nts_str_substring_hash(const NtsString *source, uint64_t range) {
+  return nts_hash_text(nts_substring_units(source, range));
+}
+
+static uint32_t nts_hash_units(const NtsString *s) {
+  return nts_hash_text(nts_units(s));
 }
 
 /* The static-string hash table (`nts_program_start`): the runtime's own words
@@ -646,19 +653,12 @@ nts_static_hash_word(const NtsString *s) {
   return &nts_static_hashes[index];
 }
 
-/* A string's first hash: a static string's, kept in its table word, or a
- * dynamic string's, which settles it. Out of line, so that what
- * `nts_hash_string` inlines wherever a key is looked up is only the kept
- * hash's read: inlined whole, the computation made the inliner's answer turn
- * on the hash function's size, and a control that changed only the hash
- * function lost the inlining and paid a call on every lookup. */
-static __attribute__((noinline)) uint32_t
-nts_hash_string_first(const NtsString *s) {
-  const uint32_t flags = s->flags;
-  const uint32_t hash = nts_hash_units(s);
+/* Settle a string with a hash already computed over its units. */
+static inline void nts_hash_string_remember(const NtsString *s, uint32_t flags,
+                                            uint32_t hash) {
   if ((flags & NTS_STRING_STATIC) != 0) {
     nts_hash_word_store(nts_static_hash_word(s), hash);
-    return hash;
+    return;
   }
   if (s->reserved != NTS_IMMORTAL) {
     NtsString *kept = (NtsString *)s;
@@ -676,6 +676,19 @@ nts_hash_string_first(const NtsString *s) {
     nts_str_set_word(kept, hash);
     kept->flags = settled | NTS_HASHED;
   }
+}
+
+/* A string's first hash: a static string's, kept in its table word, or a
+ * dynamic string's, which settles it. Out of line, so that what
+ * `nts_hash_string` inlines wherever a key is looked up is only the kept
+ * hash's read: inlined whole, the computation made the inliner's answer turn
+ * on the hash function's size, and a control that changed only the hash
+ * function lost the inlining and paid a call on every lookup. */
+static __attribute__((noinline)) uint32_t
+nts_hash_string_first(const NtsString *s) {
+  const uint32_t flags = s->flags;
+  const uint32_t hash = nts_hash_units(s);
+  nts_hash_string_remember(s, flags, hash);
   return hash;
 }
 

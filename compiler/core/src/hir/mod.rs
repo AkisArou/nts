@@ -9422,6 +9422,16 @@ fn prepare_lowered(
     // which leaves the reads and writes the program keeps; before escape and
     // counting, which have to see the calls that replace them.
     entries::share_with_foreign_counts(&mut program, options.table_entries(), foreign_counts);
+    if matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    ) {
+        simplified += program
+            .funcs
+            .iter_mut()
+            .map(substring::elide_borrowing_calls)
+            .sum::<usize>();
+    }
 
     // A scalar survives erasure only when optimization could not recover its
     // concrete representation. Materialize its owned payload now, as ordinary

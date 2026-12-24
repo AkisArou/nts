@@ -76,7 +76,10 @@ pub(in crate::hir) fn verify(
                     _ => None,
                 }
             };
-            let reason = boundary_error(func, op).or(reason);
+            let reason = boundary_error(op, |value| {
+                matches!(func.value(value).ty, HirType::PossiblyUndefined(_))
+            })
+            .or(reason);
             if let Some(reason) = reason {
                 problems.push(Invalid::OptionalValue {
                     func: func.name.clone(),
@@ -113,8 +116,7 @@ pub(in crate::hir) fn verify(
 
 /// The store's value travels as a pair; its receiver/index does not. Foreign
 /// ABI tables currently describe ordinary payloads, never the coupled carrier.
-fn boundary_error(func: &Func, op: &Op) -> Option<&'static str> {
-    let optional = |value: ValueId| matches!(func.value(value).ty, HirType::PossiblyUndefined(_));
+fn boundary_error(op: &Op, optional: impl Fn(ValueId) -> bool) -> Option<&'static str> {
     match &op.kind {
         OpKind::FieldSet { object, .. } if optional(*object) => {
             Some("an optional field receiver needs a proved payload projection")
@@ -142,10 +144,8 @@ fn boundary_error(func: &Func, op: &Op) -> Option<&'static str> {
             callee: Callee::External(name),
             args,
             ..
-        } if matches!(
-            name.as_str(),
-            crate::hir::tables::GET_F64 | crate::hir::tables::ENTRY_GET_F64
-        ) && op.ty == HirType::PossiblyUndefined(Box::new(HirType::NUMBER))
+        } if crate::hir::tables::returns_optional_f64(name)
+            && op.ty == HirType::PossiblyUndefined(Box::new(HirType::NUMBER))
             && !args.iter().any(|value| optional(*value)) =>
         {
             None
@@ -267,4 +267,38 @@ fn uses_optional(func: &Func) -> bool {
                 OpKind::OptionalDefined(_) | OpKind::OptionalPayload(_) | OpKind::Optional { .. }
             )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nts_diagnostics::{Location, SourceId, Span};
+    use nts_semantic_schema::Origin;
+
+    #[test]
+    fn only_a_declared_raw_get_can_return_the_coupled_f64() {
+        let call = |name: &str| Op {
+            kind: OpKind::Call {
+                callee: Callee::External(name.to_owned()),
+                args: Vec::new(),
+                frame: None,
+            },
+            ty: HirType::PossiblyUndefined(Box::new(HirType::NUMBER)),
+            origin: Origin::source(Location {
+                file: SourceId(0),
+                span: Span::new(0, 1),
+            }),
+        };
+        assert_eq!(
+            boundary_error(&call("nts_map_get_substring_f64"), |_| false),
+            None
+        );
+        for name in ["nts_map_get_substring", "unregistered_optional_get"] {
+            assert_eq!(
+                boundary_error(&call(name), |_| false),
+                Some("a foreign call has no declared coupled optional ABI"),
+                "{name}"
+            );
+        }
+    }
 }

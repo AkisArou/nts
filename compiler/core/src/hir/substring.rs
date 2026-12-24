@@ -62,19 +62,124 @@
 //! runs after specialization precisely so that the common case has integers and
 //! this one can be declined.
 //!
-//! **Any use that is not a length or a character.** A substring that is
-//! returned, stored, compared or concatenated is read as a string, and one of
-//! those sinks it.
+//! A returned, stored or otherwise unrecognized substring still takes the
+//! ordinary string path. Native preparation also recognizes the map calls
+//! listed in `BORROWING_CALLS`. Those calls read the source's range directly;
+//! an entry set builds an owned key when it must store one.
 
 use rustc_hash::FxHashMap;
 
-use super::{BinOp, Callee, Func, HirType, ManagedType, Op, OpKind, ValueId};
+use super::{Absent, BinOp, Callee, Func, HirType, ManagedType, Op, OpKind, ValueId};
 
 /// The runtime helper a `substring` lowers to.
 const SUBSTRING: &str = "nts_str_substring";
+pub(super) const PREPARE_RANGE: &str = "nts_str_substring_range";
+pub(super) const HASH_RANGE: &str = "nts_str_substring_hash";
+pub(super) const RANGE_TYPE: HirType = HirType::Int {
+    bits: 64,
+    signed: false,
+};
+
+pub(super) const MAP_ENTRY: &str = "nts_map_entry_substring";
+pub(super) const MAP_ENTRY_GET: &str = "nts_map_entry_get_substring";
+pub(super) const MAP_ENTRY_GET_F64: &str = "nts_map_entry_get_substring_f64";
+pub(super) const MAP_ENTRY_SET: &str = "nts_map_entry_set_substring";
+pub(super) const MAP_ENTRY_SET_F64: &str = "nts_map_entry_set_substring_f64";
+pub(super) const MAP_GET: &str = "nts_map_get_substring";
+pub(super) const MAP_GET_F64: &str = "nts_map_get_substring_f64";
+pub(super) const MAP_HAS: &str = "nts_map_has_substring";
+
+struct BorrowingCall {
+    original: &'static str,
+    borrowed: &'static str,
+    operand: usize,
+    arity: usize,
+    map_key: bool,
+    prehashed: bool,
+}
+
+const fn map_key(
+    original: &'static str,
+    borrowed: &'static str,
+    operand: usize,
+    arity: usize,
+    prehashed: bool,
+) -> BorrowingCall {
+    BorrowingCall {
+        original,
+        borrowed,
+        operand,
+        arity,
+        map_key: true,
+        prehashed,
+    }
+}
+
+/// Declare range-reading calls here. A borrowed form splices the source and
+/// normalized range in place of its substring operand. Map calls also drop
+/// their trailing kind because the borrowed key is statically a string. The
+/// entry pass has proved that a paired set shares its lookup. Entry readers
+/// append the same precomputed hash after any existing value operand, so a
+/// write can copy the key only on insert.
+const BORROWING_CALLS: &[BorrowingCall] = &[
+    map_key("nts_map_get", MAP_GET, 1, 3, false),
+    map_key("nts_map_has", MAP_HAS, 1, 3, false),
+    map_key(super::entries::ENTRY, MAP_ENTRY, 1, 3, true),
+    map_key(super::entries::ENTRY_GET, MAP_ENTRY_GET, 2, 4, true),
+    map_key(super::entries::ENTRY_SET, MAP_ENTRY_SET, 2, 5, true),
+];
+
+fn borrowing_call(func: &Func, call: ValueId, input: ValueId) -> Option<&'static BorrowingCall> {
+    let OpKind::Call {
+        callee: Callee::External(name),
+        args,
+        frame: None,
+    } = &func.value(call).kind
+    else {
+        return None;
+    };
+    let reader = BORROWING_CALLS
+        .iter()
+        .find(|reader| reader.original == name)?;
+    if args.len() != reader.arity
+        || args[reader.operand] != input
+        || args
+            .iter()
+            .enumerate()
+            .any(|(at, &arg)| at != reader.operand && arg == input)
+        || (reader.map_key
+            && !matches!(
+                func.value(args[0]).ty,
+                HirType::Managed(ManagedType::Map(..))
+            ))
+    {
+        return None;
+    }
+    Some(reader)
+}
+
+/// All uses of a substring, including its transparent key erasures. One
+/// unrecognized reader or terminator use requires a real string.
+#[derive(Default)]
+struct Readers {
+    units: Vec<ValueId>,
+    calls: Vec<(ValueId, &'static BorrowingCall)>,
+    erasures: Vec<ValueId>,
+}
 
 /// Replace every substring nothing reads as a string. Reports how many.
 pub fn elide(func: &mut Func) -> usize {
+    elide_with_borrowing_calls(func, false)
+}
+
+/// The native preparation runs this after table entry sharing so the proof
+/// sees the final set consumers. Every replacement takes the source itself
+/// as a managed operand, keeping it live until the last borrow.
+pub(super) fn elide_borrowing_calls(func: &mut Func) -> usize {
+    elide_with_borrowing_calls(func, true)
+}
+
+fn elide_with_borrowing_calls(func: &mut Func, calls: bool) -> usize {
     let candidates: Vec<ValueId> = (0..func.values.len())
         .map(|index| ValueId(u32::try_from(index).unwrap_or(0)))
         .filter(|value| is_substring(func, *value))
@@ -85,7 +190,7 @@ pub fn elide(func: &mut Func) -> usize {
 
     let mut done = 0;
     for value in candidates {
-        if rewrite(func, value).is_some() {
+        if rewrite(func, value, calls).is_some() {
             done += 1;
         }
     }
@@ -129,23 +234,38 @@ fn integer_under(func: &Func, value: ValueId) -> Option<(ValueId, HirType)> {
 ///
 /// A terminator counts. A substring returned from a block is read as a string
 /// by whoever receives it, and missing that would be the same hole `split` had.
-fn uses(func: &Func, value: ValueId) -> Option<Vec<ValueId>> {
-    let mut readers = Vec::new();
-    for index in 0..func.values.len() {
-        let id = ValueId(u32::try_from(index).unwrap_or(0));
-        let reads = super::operands_of(&func.values[index].kind);
-        if !reads.contains(&value) {
-            continue;
-        }
-        match &func.values[index].kind {
-            OpKind::Length(of) if *of == value => readers.push(id),
-            OpKind::StringUnitAt { string, .. } if *string == value => readers.push(id),
-            _ => return None,
-        }
-    }
-    for block in &func.blocks {
-        if super::operands_of_terminator(&block.terminator).contains(&value) {
-            return None;
+fn uses(func: &Func, value: ValueId, calls: bool) -> Option<Readers> {
+    let mut readers = Readers::default();
+    let mut pending = vec![value];
+    while let Some(input) = pending.pop() {
+        for block in &func.blocks {
+            if super::operands_of_terminator(&block.terminator).contains(&input) {
+                return None;
+            }
+            for &id in &block.ops {
+                let kind = &func.value(id).kind;
+                if !super::operands_of(kind).contains(&input) {
+                    continue;
+                }
+                match kind {
+                    OpKind::Length(of) if *of == value => readers.units.push(id),
+                    OpKind::StringUnitAt { string, index, .. }
+                        if *string == value && *index != value =>
+                    {
+                        readers.units.push(id);
+                    }
+                    OpKind::Erase {
+                        value: source,
+                        absent: Absent::Impossible,
+                        ..
+                    } if calls && *source == value => {
+                        readers.erasures.push(id);
+                        pending.push(id);
+                    }
+                    _ if calls => readers.calls.push((id, borrowing_call(func, id, input)?)),
+                    _ => return None,
+                }
+            }
         }
     }
     Some(readers)
@@ -161,18 +281,84 @@ fn site(func: &Func, value: ValueId) -> Option<(usize, usize)> {
     None
 }
 
-fn rewrite(func: &mut Func, value: ValueId) -> Option<()> {
+fn rewrite(func: &mut Func, value: ValueId, calls: bool) -> Option<()> {
     let OpKind::Call { args, .. } = func.value(value).kind.clone() else {
         return None;
     };
     let (source, from, to) = (args[0], args[1], args[2]);
+    let readers = uses(func, value, calls)?;
+    if calls {
+        // The earlier unit-only transform handles length and indexed reads.
+        // Its integer bounds are independent of this ABI's packed range.
+        if readers.calls.is_empty() || !readers.units.is_empty() {
+            return None;
+        }
+        let (block, at) = site(func, value)?;
+        let origin = func.value(value).origin.clone();
+        let prepare = |name: &str, args: Vec<ValueId>| Op {
+            kind: OpKind::Call {
+                callee: Callee::External(name.to_owned()),
+                args,
+                frame: None,
+            },
+            ty: super::runtime::result(name)
+                .expect("a range helper returns a scalar")
+                .clone(),
+            origin: origin.clone(),
+        };
+        func.values[value.0 as usize] = prepare(PREPARE_RANGE, vec![source, from, to]);
+        let hash = readers
+            .calls
+            .iter()
+            .any(|(_, read)| read.prehashed)
+            .then(|| {
+                let id = ValueId(u32::try_from(func.values.len()).unwrap_or(0));
+                func.values.push(prepare(HASH_RANGE, vec![source, value]));
+                func.blocks[block].ops.insert(at + 1, id);
+                id
+            });
+        for (id, read) in readers.calls {
+            let OpKind::Call { callee, args, .. } = &mut func.values[id.0 as usize].kind else {
+                unreachable!("the borrowing readers were calls");
+            };
+            args.truncate(args.len() - usize::from(read.map_key));
+            args.splice(read.operand..=read.operand, [source, value]);
+            if read.prehashed {
+                args.push(hash.expect("an entry reader needs the range hash"));
+            }
+            *callee = Callee::External(read.borrowed.to_owned());
+        }
+    } else {
+        if readers.units.is_empty() {
+            return None;
+        }
+        rewrite_units(func, value, source, from, to, readers.units)?;
+        remove(func, value);
+    }
+    for erased in readers.erasures {
+        remove(func, erased);
+    }
+    Some(())
+}
+
+fn remove(func: &mut Func, value: ValueId) {
+    if let Some((block, at)) = site(func, value) {
+        func.blocks[block].ops.remove(at);
+    }
+    func.values[value.0 as usize].kind = OpKind::ConstNull;
+}
+
+fn rewrite_units(
+    func: &mut Func,
+    value: ValueId,
+    source: ValueId,
+    from: ValueId,
+    to: ValueId,
+    readers: Vec<ValueId>,
+) -> Option<()> {
     let (from, ty) = integer_under(func, from)?;
     let (to, other) = integer_under(func, to)?;
     if other != ty {
-        return None;
-    }
-    let readers = uses(func, value)?;
-    if readers.is_empty() {
         return None;
     }
     let (block, at) = site(func, value)?;
@@ -269,9 +455,7 @@ fn rewrite(func: &mut Func, value: ValueId) -> Option<()> {
     //
     // Nothing reads the value and no block defines it, so what it says is only
     // ever going to be read by a scan like those two.
-    func.values[value.0 as usize].kind = OpKind::ConstNull;
     let ops = &mut func.blocks[block].ops;
-    ops.remove(at);
     for (offset, id) in made.into_iter().enumerate() {
         ops.insert(at + offset, id);
     }

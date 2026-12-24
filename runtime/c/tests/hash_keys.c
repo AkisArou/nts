@@ -47,10 +47,10 @@ static NtsValue string_value(NtsString *s) {
 }
 
 /* The hash a fresh table keeps for `key`, by the kind it is written with. */
-static uint32_t stored_hash(NtsValue key, uint32_t kind) {
+static NTS_MAP_HASH_TYPE stored_hash(NtsValue key, uint32_t kind) {
   NtsMap *map = nts_map_new(kind);
   map = nts_map_set(map, key, nts_value_of_undefined(), kind);
-  const uint32_t hash = map->hashes[map->used - 1u];
+  const NTS_MAP_HASH_TYPE hash = map->hashes[map->used - 1u];
   nts_release(&map->header);
   return hash;
 }
@@ -124,6 +124,129 @@ static void both_widths_hash_alike(void) {
   nts_release(wide_source);
   nts_release(narrow);
   nts_release(other);
+}
+
+static void check_substring_key(const char *label, NtsString *source,
+                                double from, double to, NtsString *expected) {
+  NtsString *made = nts_str_substring(source, from, to);
+  NtsMap *map = nts_map_new(NTS_KEY_ERASED);
+  nts_map_set(map, string_value(expected), nts_value_of_number(19),
+              NTS_KEY_ERASED);
+  const uint64_t range = nts_str_substring_range(source, from, to);
+  const NTS_MAP_HASH_TYPE hash = nts_str_substring_hash(source, range);
+  /* The string hash already has the high bit set, so the hash column holds
+   * exactly what nts_hash_string returned for the independently built key. */
+  const NTS_MAP_HASH_TYPE materialized_hash =
+      stored_hash(string_value(made), NTS_KEY_STRING);
+  const size_t before = nts_counted_allocations();
+  const bool matches = nts_map_has_substring(map, source, range);
+  const NtsValue result = nts_map_get_substring(map, source, range);
+  assert(nts_counted_allocations() == before);
+  NtsMap *copy = nts_map_new(NTS_KEY_STRING);
+  const uint64_t miss = nts_map_entry_substring(copy, source, range, hash);
+  nts_map_entry_set_substring(copy, miss, source, range, result, hash);
+  NtsString *key = (NtsString *)nts_value_reference(copy->keys[0]);
+  ok(label, matches && nts_string_eq(made, expected) &&
+                nts_string_eq(key, made) && hash == materialized_hash &&
+                hash == stored_hash(string_value(key), NTS_KEY_STRING) &&
+                hash == map->hashes[0] && hash == copy->hashes[0] &&
+                nts_value_tag(result) == NTS_TAG_NUMBER &&
+                nts_value_number(result) == 19);
+  nts_release(&copy->header);
+  nts_release(&map->header);
+  nts_release(made);
+}
+
+static void substring_keys_use_the_string_hash(void) {
+  NtsString *narrow = text("!a key long enough to slice?");
+  NtsString *wide = text("!a key long enough to slice\xe4\xb8\x96");
+  NtsString *narrow_key = text("a key long enough to slice");
+  NtsString *wide_key = nts_str_substring(wide, 1, 27);
+  assert((wide_key->flags & NTS_TWO_BYTE) != 0);
+  assert((narrow_key->flags & NTS_TWO_BYTE) == 0);
+  check_substring_key("narrow range, wide key", narrow, 1, 27, wide_key);
+  check_substring_key("wide range, narrow key", wide, 27, 1, narrow_key);
+  NtsString *latin = text("!\xc3\xa9?");
+  NtsString *accent = text("\xc3\xa9");
+  check_substring_key("one-byte non-ASCII range", latin, 1.9, 2.1, accent);
+  NtsString *astral = text("A\xf0\x9f\x98\x80Z");
+  NtsString *high = nts_string_from_char_code_into(NULL, 0xD83D);
+  NtsString *low = nts_string_from_char_code_into(NULL, 0xDE00);
+  NtsString *empty = text("");
+  check_substring_key("range ending inside a surrogate pair", astral, 1, 2,
+                      high);
+  check_substring_key("range starting inside a surrogate pair", astral, 2, 3,
+                      low);
+  check_substring_key("empty wide range", astral, 2, 2, empty);
+  check_substring_key("empty narrow range", latin, -9, 0, empty);
+  check_substring_key("whole wide range", astral, 0, astral->length, astral);
+  check_substring_key("whole Latin-1 range", latin, 0, latin->length, latin);
+  nts_release(empty);
+  nts_release(low);
+  nts_release(high);
+  nts_release(astral);
+  nts_release(accent);
+  nts_release(latin);
+  nts_release(wide_key);
+  nts_release(narrow_key);
+  nts_release(wide);
+  nts_release(narrow);
+}
+
+static void substring_entries_keep_owned_keys(void) {
+  NtsString *source = text("!a key long enough to slice?");
+  NtsString *same_key = text("a key long enough to slice");
+  NtsString *other = text("different key");
+  const uint64_t range = nts_str_substring_range(source, 1, 27);
+  const NTS_MAP_HASH_TYPE hash = nts_str_substring_hash(source, range);
+  NtsMap *map = nts_map_new_f64(NTS_KEY_STRING);
+  nts_map_set_f64(map, string_value(other), 1, NTS_KEY_STRING);
+  for (uint32_t i = 0; map->used < map->capacity; i++) {
+    NtsString *filler = nts_string_from_char_code_into(NULL, i);
+    nts_map_set_f64(map, string_value(filler), 0, NTS_KEY_STRING);
+    nts_release(filler);
+  }
+  const uint32_t capacity = map->capacity;
+  const uint64_t miss = nts_map_entry_substring(map, source, range, hash);
+  assert(
+      !nts_map_entry_get_substring_f64(map, miss, source, range, hash).defined);
+  nts_map_entry_set_substring_f64(map, miss, source, range, 21, hash);
+  const uint64_t hit = nts_map_entry_substring(map, source, range, hash);
+  NtsOptionalF64 found =
+      nts_map_entry_get_substring_f64(map, hit, source, range, hash);
+  ok("a range miss finds an insertion slot after growth",
+     map->capacity > capacity && found.defined && found.payload == 21 &&
+         map->hashes[capacity] == hash);
+  const NtsOptionalF64 stale =
+      nts_map_entry_get_substring_f64(map, miss, source, range, hash);
+  ok("a stale range read agrees with a current entry",
+     stale.defined == found.defined && stale.payload == found.payload);
+  const void *stored = nts_value_reference(map->keys[capacity]);
+  size_t before = nts_counted_allocations();
+  nts_map_entry_set_substring_f64(map, miss, source, range, 22, hash);
+  found = nts_map_entry_get_substring_f64(map, hit, source, range, hash);
+  ok("a stale range write to a present key allocates nothing",
+     found.defined && found.payload == 22 &&
+         stored == nts_value_reference(map->keys[capacity]) &&
+         nts_counted_allocations() == before);
+  assert(nts_map_delete(map, string_value(same_key), NTS_KEY_STRING));
+  const uint64_t stale_miss = nts_map_entry_substring(map, source, range, hash);
+  NtsString *intervening = text("intervening key");
+  nts_map_set_f64(map, string_value(intervening), 1, NTS_KEY_STRING);
+  nts_release(intervening);
+  before = nts_counted_allocations();
+  nts_map_entry_set_substring_f64(map, stale_miss, source, range, 23, hash);
+  assert(nts_counted_allocations() == before + 1);
+  /* An owned key's units are still present after the source is poisoned and
+   * released. This source is mutable storage local to this control. */
+  memset(NTS_ELEMENTS(source, unsigned char), 0xA5, source->length);
+  nts_release(source);
+  found = nts_map_get_f64(map, string_value(same_key), NTS_KEY_STRING);
+  ok("a stale range miss inserts a key with independent units",
+     found.defined && found.payload == 23);
+  nts_release(other);
+  nts_release(same_key);
+  nts_release(&map->header);
 }
 
 static void a_literal_hashes_lazily_into_its_table_word(void) {
@@ -435,6 +558,8 @@ int main(int argc, char **argv) {
     return 0;
   }
   both_widths_hash_alike();
+  substring_keys_use_the_string_hash();
+  substring_entries_keep_owned_keys();
   a_literal_hashes_lazily_into_its_table_word();
   typed_and_erased_tables_agree();
   a_bigint_hashes_in_order();

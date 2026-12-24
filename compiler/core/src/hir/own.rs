@@ -4665,6 +4665,8 @@ const RUNTIME_HANDS_BACK: &[&str] = &[
     // `set` through an entry (`hir::entries`), which answers what `set` does.
     "nts_map_entry_set",
     super::tables::ENTRY_SET_F64,
+    super::substring::MAP_ENTRY_SET,
+    super::substring::MAP_ENTRY_SET_F64,
     "nts_set_add",
     super::tables::SET_ADD_F64,
 ];

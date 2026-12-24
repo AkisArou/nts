@@ -1201,18 +1201,71 @@ NtsString *nts_str_slice(const NtsString *s, double from, double to) {
   return nts_str_slice_into(NULL, s, from, to);
 }
 
-NtsString *nts_str_substring_general(NtsHeader *into, const NtsString *s,
-                                     double from, double to) {
+static inline void nts_substring_bounds(const NtsString *s, double from,
+                                        double to, uint32_t *start,
+                                        uint32_t *end) {
   NTS_NOT_REFUSED(s);
   /* Negative clamps to zero and the two ends swap if they are out of order,
    * which is what distinguishes `substring` from `slice`. */
-  uint32_t start = nts_str_clamp(from, s->length, 0);
-  uint32_t end = nts_str_clamp(to, s->length, 0);
-  if (start > end) {
-    uint32_t swap = start;
-    start = end;
-    end = swap;
+  const uint32_t a = nts_str_clamp(from, s->length, 0);
+  const uint32_t b = nts_str_clamp(to, s->length, 0);
+  *start = a < b ? a : b;
+  *end = a < b ? b : a;
+}
+
+_Static_assert(NTS_STRING_LIMIT <= UINT32_MAX,
+               "a substring range uses u32 start and length");
+
+__attribute__((always_inline)) uint64_t
+nts_str_substring_range(const NtsString *source, double from, double to) {
+  uint32_t start, end;
+  nts_substring_bounds(source, from, to, &start, &end);
+  return ((uint64_t)start << 32) | (end - start);
+}
+
+static inline uint32_t nts_substring_start(uint64_t range) {
+  return (uint32_t)(range >> 32);
+}
+
+static inline uint32_t nts_substring_length(uint64_t range) {
+  return (uint32_t)range;
+}
+
+static inline NtsUnits nts_substring_units(const NtsString *source,
+                                           uint64_t range) {
+  NtsUnits text = nts_units(source);
+  text.data = (const unsigned char *)text.data +
+              (size_t)nts_substring_start(range) * (text.wide ? 2u : 1u);
+  text.length = nts_substring_length(range);
+  return text;
+}
+
+/* A stored Map key owns its text, so a short key never holds the source. */
+static NtsString *nts_substring_copy(const NtsString *source, uint64_t range) {
+  const uint32_t start = nts_substring_start(range);
+  const uint32_t length = nts_substring_length(range);
+  if (length == 0) {
+    return (NtsString *)(void *)&nts_empty_string;
   }
+  if (length == 1) {
+    const uint16_t unit = nts_unit(source, start);
+    if (unit <= 0xFFu) {
+      return (NtsString *)(void *)&nts_unit_strings[unit];
+    }
+  }
+  const uint32_t end = start + length;
+  const uint32_t facts = nts_str_range_facts(source, start, end);
+  if ((source->flags & NTS_TWO_BYTE) == 0 &&
+      length < NTS_STRING_SLICE_CLASS - NTS_STRING_UNITS) {
+    return nts_str_copy_short(source, start, length, facts);
+  }
+  return nts_str_copy_range(NULL, source, start, end, facts);
+}
+
+NtsString *nts_str_substring_general(NtsHeader *into, const NtsString *s,
+                                     double from, double to) {
+  uint32_t start, end;
+  nts_substring_bounds(s, from, to, &start, &end);
   return nts_str_range(into, s, start, end);
 }
 

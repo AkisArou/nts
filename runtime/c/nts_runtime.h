@@ -27,6 +27,10 @@
 #include <stdint.h>
 #include <string.h>
 
+/* The Map hash column and the borrowed-key ABI use the same word. The HIR
+ * runtime signature table reads this definition for its scalar type. */
+#define NTS_MAP_HASH_TYPE uint32_t
+
 /* Every managed object references an immutable descriptor, which
  * describes the shape rather than the contents -- so there is one per element
  * type, not one per object. */
@@ -1187,7 +1191,7 @@ typedef struct NtsMap {
    * these without hashing a key again, and a hole is a 0 here as well as,
    * in a tagged key column, a hole tag in `keys`. A raw key column has no tag,
    * so its holes are only these zeros. */
-  uint32_t *hashes;
+  NTS_MAP_HASH_TYPE *hashes;
 } NtsMap;
 
 /* How to hash and compare this map's keys, decided from the static key type.
@@ -2617,6 +2621,37 @@ NtsOptionalF64 nts_map_entry_get_f64(const NtsMap *map, uint64_t entry,
                                      NtsValue key, uint32_t kind);
 NtsMap *nts_map_entry_set_f64(NtsMap *map, uint64_t entry, NtsValue key,
                               double value, uint32_t kind);
+/* Pack the normalized start and length of source.substring(from, to). The
+ * paired entry keeps its hash alongside the slot token. A paired set copies
+ * the units into an owned string only when it inserts a key. */
+uint64_t nts_str_substring_range(const NtsString *source, double from,
+                                 double to);
+NTS_MAP_HASH_TYPE nts_str_substring_hash(const NtsString *source,
+                                         uint64_t range);
+NtsValue nts_map_get_substring(const NtsMap *map, const NtsString *source,
+                               uint64_t range);
+NtsOptionalF64 nts_map_get_substring_f64(const NtsMap *map,
+                                         const NtsString *source,
+                                         uint64_t range);
+bool nts_map_has_substring(const NtsMap *map, const NtsString *source,
+                           uint64_t range);
+uint64_t nts_map_entry_substring(const NtsMap *map, const NtsString *source,
+                                 uint64_t range, NTS_MAP_HASH_TYPE hash);
+NtsValue nts_map_entry_get_substring(const NtsMap *map, uint64_t entry,
+                                     const NtsString *source, uint64_t range,
+                                     NTS_MAP_HASH_TYPE hash);
+NtsOptionalF64 nts_map_entry_get_substring_f64(const NtsMap *map,
+                                               uint64_t entry,
+                                               const NtsString *source,
+                                               uint64_t range,
+                                               NTS_MAP_HASH_TYPE hash);
+/* Keep the hash last so a SysV tagged value still fits in registers. */
+NtsMap *nts_map_entry_set_substring(NtsMap *map, uint64_t entry,
+                                    const NtsString *source, uint64_t range,
+                                    NtsValue value, NTS_MAP_HASH_TYPE hash);
+NtsMap *nts_map_entry_set_substring_f64(NtsMap *map, uint64_t entry,
+                                        const NtsString *source, uint64_t range,
+                                        double value, NTS_MAP_HASH_TYPE hash);
 bool nts_map_delete(NtsMap *map, NtsValue key, uint32_t kind);
 void nts_map_clear(NtsMap *map);
 

@@ -75,10 +75,10 @@ impl Collection {
 pub(in crate::hir) enum ColumnAccess {
     /// Makes the table; the column's layout is fixed here for its lifetime.
     Allocation,
-    /// Stores a key at `key_at` and, for a table with values, a value at
-    /// `value_at`.
+    /// Stores an operand at `key_at` or materializes a string key inside the
+    /// helper. A table with values also stores the operand at `value_at`.
     Write {
-        key_at: usize,
+        key_at: Option<usize>,
         value_at: Option<usize>,
     },
     /// Reads one entry of the column; `optional` when a miss answers
@@ -100,7 +100,7 @@ impl ColumnUse {
     /// The operand a write stores into this use's column.
     pub(in crate::hir) fn stored_at(self) -> Option<usize> {
         match (self.access, self.column) {
-            (ColumnAccess::Write { key_at, .. }, CollectionSlot::Key) => Some(key_at),
+            (ColumnAccess::Write { key_at, .. }, CollectionSlot::Key) => key_at,
             (ColumnAccess::Write { value_at, .. }, CollectionSlot::Value) => value_at,
             _ => None,
         }
@@ -163,6 +163,16 @@ const COLUMN_HELPERS: &[ColumnHelper] = &[
         ColumnAccess::Read { optional: true },
     ),
     value(
+        super::super::substring::MAP_GET,
+        super::super::substring::MAP_GET_F64,
+        ColumnAccess::Read { optional: true },
+    ),
+    value(
+        super::super::substring::MAP_ENTRY_GET,
+        super::super::substring::MAP_ENTRY_GET_F64,
+        ColumnAccess::Read { optional: true },
+    ),
+    value(
         "nts_map_value_at",
         VALUE_AT_F64,
         ColumnAccess::Read { optional: false },
@@ -171,7 +181,7 @@ const COLUMN_HELPERS: &[ColumnHelper] = &[
         "nts_map_set",
         SET_F64,
         ColumnAccess::Write {
-            key_at: 1,
+            key_at: Some(1),
             value_at: Some(2),
         },
     ),
@@ -179,8 +189,16 @@ const COLUMN_HELPERS: &[ColumnHelper] = &[
         super::super::entries::ENTRY_SET,
         ENTRY_SET_F64,
         ColumnAccess::Write {
-            key_at: 2,
+            key_at: Some(2),
             value_at: Some(3),
+        },
+    ),
+    value(
+        super::super::substring::MAP_ENTRY_SET,
+        super::super::substring::MAP_ENTRY_SET_F64,
+        ColumnAccess::Write {
+            key_at: None,
+            value_at: Some(4),
         },
     ),
     element("nts_set_new", SET_NEW_F64, ColumnAccess::Allocation),
@@ -188,7 +206,7 @@ const COLUMN_HELPERS: &[ColumnHelper] = &[
         "nts_set_add",
         SET_ADD_F64,
         ColumnAccess::Write {
-            key_at: 1,
+            key_at: Some(1),
             value_at: None,
         },
     ),
@@ -259,6 +277,15 @@ pub(in crate::hir) fn column_use(name: &str) -> Option<ColumnUse> {
 /// What `name` does, whichever column it touches.
 pub(in crate::hir) fn column_access(name: &str) -> Option<ColumnAccess> {
     column_use(name).map(|use_| use_.access)
+}
+
+/// A raw value getter returns its f64 and presence bit together.
+pub(in crate::hir) fn returns_optional_f64(name: &str) -> bool {
+    column_helper(name).is_some_and(|helper| {
+        helper.raw == name
+            && helper.use_.column == CollectionSlot::Value
+            && helper.use_.access == ColumnAccess::Read { optional: true }
+    })
 }
 
 /// Whether a bulk copy's destination array can take a raw column: the runtime

@@ -223,12 +223,12 @@ const READS_ONLY_SOURCES: [&str; 4] = [
 const OUTSIDE_THE_GRAPH: [&str; 1] = ["nts_gobject_is_boxed"];
 
 /// The readers that memoize into a string's header: the content facts and
-/// proved prefix, the hash (computed and kept by `nts_hash_string_first`, which
-/// `nts_hash_string` calls on a first hash), and the terminator. The check must
+/// proved prefix, the hash (`nts_hash_string_first` computes it and calls
+/// `nts_hash_string_remember` to store it), and the terminator. The check must
 /// find each of them by both of its signals, or it is no longer looking.
 const STRING_HEADER_MEMOS: [&str; 3] = [
     "nts_str_scan_facts",
-    "nts_hash_string_first",
+    "nts_hash_string_remember",
     "nts_str_terminate",
 ];
 
@@ -329,6 +329,12 @@ fn reads_only_helpers_write_no_runtime_object() {
          names though it does: {unplaced:?}"
     );
     let writes = graph.writes();
+    assert_eq!(
+        writes
+            .get("nts_hash_string_first")
+            .and_then(|effect| effect.anywhere.as_deref()),
+        Some("calls nts_hash_string_remember")
+    );
     let writing: Vec<_> = runtime::READS_ONLY
         .iter()
         .filter(|name| writes.get(**name).is_some_and(graph::Writes::any))

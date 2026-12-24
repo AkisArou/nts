@@ -74,6 +74,36 @@ pub(super) const STRING_JOIN_LIMIT_TYPE: HirType = HirType::Int {
 const BOUNDED_JOIN_PARAMETERS: Option<&[Option<HirType>]> =
     Some(&[None, None, Some(STRING_JOIN_LIMIT_TYPE)]);
 
+/// Read the hash word's C spelling from the Map column's declaration owner.
+const fn map_hash_bits() -> u8 {
+    let header = include_bytes!("../../../../runtime/c/nts_runtime.h");
+    let prefix = b"#define NTS_MAP_HASH_TYPE uint";
+    let mut at = 0;
+    while at + prefix.len() < header.len() {
+        let mut matched = 0;
+        while matched < prefix.len() && header[at + matched] == prefix[matched] {
+            matched += 1;
+        }
+        if matched == prefix.len() {
+            at += matched;
+            let mut width = 0;
+            while header[at].is_ascii_digit() {
+                width = width * 10 + (header[at] - b'0');
+                at += 1;
+            }
+            assert!(width > 0 && header[at] == b'_' && header[at + 1] == b't');
+            return width;
+        }
+        at += 1;
+    }
+    panic!("nts_runtime.h does not define the Map hash type");
+}
+
+const MAP_HASH_TYPE: HirType = HirType::Int {
+    bits: map_hash_bits(),
+    signed: false,
+};
+
 /// Every helper, sorted by name so a lookup is a binary search.
 static SIGNATURES: &[Declared] = &[
     (
@@ -1455,6 +1485,30 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        super::substring::MAP_ENTRY_GET,
+        Some(&[
+            None,
+            Some(super::entries::ENTRY_TYPE),
+            None,
+            Some(super::substring::RANGE_TYPE),
+            Some(MAP_HASH_TYPE),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        super::substring::MAP_ENTRY_GET_F64,
+        Some(&[
+            None,
+            Some(super::entries::ENTRY_TYPE),
+            None,
+            Some(super::substring::RANGE_TYPE),
+            Some(MAP_HASH_TYPE),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_map_entry_set",
         Some(&[
             None,
@@ -1484,6 +1538,43 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    (
+        super::substring::MAP_ENTRY_SET,
+        Some(&[
+            None,
+            Some(super::entries::ENTRY_TYPE),
+            None,
+            Some(super::substring::RANGE_TYPE),
+            None,
+            Some(MAP_HASH_TYPE),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        super::substring::MAP_ENTRY_SET_F64,
+        Some(&[
+            None,
+            Some(super::entries::ENTRY_TYPE),
+            None,
+            Some(super::substring::RANGE_TYPE),
+            Some(HirType::NUMBER),
+            Some(MAP_HASH_TYPE),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        super::substring::MAP_ENTRY,
+        Some(&[
+            None,
+            None,
+            Some(super::substring::RANGE_TYPE),
+            Some(MAP_HASH_TYPE),
+        ]),
+        Some(super::entries::ENTRY_TYPE),
+        Raising::NoRaise,
+    ),
     ("nts_map_extend", None, None, Raising::NoRaise),
     (
         "nts_map_get",
@@ -1498,8 +1589,26 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        super::substring::MAP_GET,
+        Some(&[None, None, Some(super::substring::RANGE_TYPE)]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        super::substring::MAP_GET_F64,
+        Some(&[None, None, Some(super::substring::RANGE_TYPE)]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_map_has",
         Some(&[None, None, Some(super::tables::KIND_TYPE)]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        super::substring::MAP_HAS,
+        Some(&[None, None, Some(super::substring::RANGE_TYPE)]),
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
@@ -2647,6 +2756,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        super::substring::HASH_RANGE,
+        Some(&[None, Some(super::substring::RANGE_TYPE)]),
+        Some(MAP_HASH_TYPE),
+        Raising::NoRaise,
+    ),
+    (
         "nts_str_substring_into",
         Some(&[
             None,
@@ -2666,6 +2781,12 @@ static SIGNATURES: &[Declared] = &[
             Some(HirType::Float { bits: 64 }),
         ]),
         None,
+        Raising::NoRaise,
+    ),
+    (
+        super::substring::PREPARE_RANGE,
+        Some(&[None, Some(HirType::NUMBER), Some(HirType::NUMBER)]),
+        Some(super::substring::RANGE_TYPE),
         Raising::NoRaise,
     ),
     ("nts_str_terminate", None, None, Raising::NoRaise),
@@ -3548,7 +3669,9 @@ const ERASED_ANSWERS: &[(&str, ErasedArrays)] = &[
     // An unhandled rejection's reason lands here too (`nts_promise_reason`).
     ("nts_landing_thrown", ErasedArrays::MayMake),
     ("nts_map_entry_get", ErasedArrays::NeverMakes),
+    (super::substring::MAP_ENTRY_GET, ErasedArrays::NeverMakes),
     ("nts_map_get", ErasedArrays::NeverMakes),
+    (super::substring::MAP_GET, ErasedArrays::NeverMakes),
     ("nts_map_key_at", ErasedArrays::NeverMakes),
     ("nts_map_value_at", ErasedArrays::NeverMakes),
     // A rejection's reason may be any value a host or a combinator rejects with.
@@ -3934,7 +4057,17 @@ pub fn keeps(name: &str) -> Option<&'static [usize]> {
         | "nts_str_ends_with"
         | "nts_str_ends_with_at"
         | "nts_map_keys_into"
-        | "nts_map_values_into" => Some(&[]),
+        | "nts_map_values_into"
+        | super::substring::MAP_ENTRY
+        | super::substring::MAP_ENTRY_GET
+        | super::substring::MAP_ENTRY_GET_F64
+        | super::substring::MAP_GET
+        | super::substring::MAP_GET_F64
+        | super::substring::MAP_HAS
+        | super::substring::MAP_ENTRY_SET_F64
+        | super::substring::HASH_RANGE
+        | super::substring::PREPARE_RANGE => Some(&[]),
+        super::substring::MAP_ENTRY_SET => Some(&[4]),
         // The left is consumed and the result may *be* it, so it is kept; the
         // right is only read. The same for the appends that write a number, a
         // unit, a slice or a string's quoted form without making a string of
@@ -4142,8 +4275,13 @@ pub fn reads_only(name: &str) -> bool {
 /// result, which is counting to do, so a function calling one is not inert.
 /// `nts_array_at_ref` was on `READS_ONLY` until 2026-10-14, and that second half
 /// is the leak it caused: `return xs.find(...)` never released what it found.
-pub const RETAINS_ONLY_ITS_RESULT: &[&str] =
-    &["nts_array_at_ref", "nts_map_key_at", "nts_map_value_at"];
+pub const RETAINS_ONLY_ITS_RESULT: &[&str] = &[
+    "nts_array_at_ref",
+    super::substring::MAP_ENTRY_GET,
+    super::substring::MAP_GET,
+    "nts_map_key_at",
+    "nts_map_value_at",
+];
 
 /// Whether a helper only records string header facts. A slot borrow survives
 /// these stores, and the caller must keep the call visible to C and LLVM.
@@ -4244,7 +4382,13 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         | "nts_to_uint16"
         | "nts_to_uint16_fn"
         | "nts_to_uint32"
-        | "nts_to_uint32_fn" => MemoryEffect::ScalarRead,
+        | "nts_to_uint32_fn"
+        | super::substring::MAP_ENTRY
+        | super::substring::MAP_ENTRY_GET_F64
+        | super::substring::MAP_GET_F64
+        | super::substring::MAP_HAS
+        | super::substring::HASH_RANGE
+        | super::substring::PREPARE_RANGE => MemoryEffect::ScalarRead,
         "nts_bigint_to_string"
         | "nts_map_new"
         | "nts_map_new_f64"
@@ -4433,6 +4577,8 @@ pub const WRITES_ONLY_ITS_TABLE: &[&str] = &[
     "nts_map_delete",
     "nts_map_entry_set",
     "nts_map_entry_set_f64",
+    super::substring::MAP_ENTRY_SET,
+    super::substring::MAP_ENTRY_SET_F64,
     "nts_map_set",
     "nts_map_set_f64",
     "nts_set_add",

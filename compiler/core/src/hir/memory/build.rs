@@ -6763,11 +6763,12 @@ impl<'p> Builder<'p> {
             }
             SlotRole::Write { key, value }
                 if let Some(receiver) = receiver
-                    && let Some(&key) = args.get(key)
+                    && key.is_none_or(|key| args.get(key).is_some())
                     && value.is_none_or(|value| args.get(value).is_some()) =>
             {
-                self.graph
-                    .store(receiver, Slot::Keys, self.value(context, key));
+                let key =
+                    self.table_written_key(context, key.and_then(|key| args.get(key).copied()));
+                self.graph.store(receiver, Slot::Keys, key);
                 if let Some(&value) = value.and_then(|value| args.get(value)) {
                     self.graph
                         .store(receiver, Slot::Values, self.value(context, value));
@@ -6798,6 +6799,23 @@ impl<'p> Builder<'p> {
             _ => self.opaque(context, id, args, "collection helper arity"),
         }
         true
+    }
+
+    fn table_written_key(&mut self, context: usize, operand: Option<ValueId>) -> Node {
+        if let Some(operand) = operand {
+            return self.value(context, operand);
+        }
+        // A paired substring set can create a string key from the source's
+        // borrowed units. Its key column receives that generated value.
+        let key = self.graph.node();
+        self.graph.payload(
+            key,
+            ValueFact::Known {
+                tags: Tags::STRING,
+                numbers: facts::Facts::BOTTOM,
+            },
+        );
+        key
     }
 
     fn apply_summary(&mut self, context: usize, id: ValueId, args: &[ValueId], summary: &Summary) {
@@ -6997,14 +7015,11 @@ impl<'p> Builder<'p> {
                     return;
                 };
                 if let Some(tables::ColumnAccess::Write { key_at, value_at }) = table_access
-                    && let Some(key) = argument(key_at)
+                    && key_at.is_none_or(|at| argument(at).is_some())
                     && value_at.is_none_or(|at| argument(at).is_some())
                 {
-                    self.graph.store(
-                        self.value(context, base),
-                        Slot::Keys,
-                        self.value(context, key),
-                    );
+                    let key = self.table_written_key(context, key_at.and_then(argument));
+                    self.graph.store(self.value(context, base), Slot::Keys, key);
                     if let Some(value) = value_at.and_then(argument) {
                         self.graph.store(
                             self.value(context, base),

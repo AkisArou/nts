@@ -55,7 +55,7 @@ static inline uint32_t nts_hash_symbol(NtsValue key) {
  * hash apart, and a typed table's hash is the erased table's for the same key,
  * which is what lets a table widen without hashing anything again. The kind
  * only lets a typed call skip the tag's dispatch. */
-static inline __attribute__((always_inline)) uint32_t
+static inline __attribute__((always_inline)) NTS_MAP_HASH_TYPE
 nts_hash_key(NtsValue key, uint32_t kind) {
   switch (kind) {
   case NTS_KEY_STRING:
@@ -108,6 +108,26 @@ nts_hash_key(NtsValue key, uint32_t kind) {
  * itself and which a Map treats as one key. */
 static bool nts_same_value_zero(double a, double b) {
   return a == b || (a != a && b != b);
+}
+
+/* A borrowed key has code units and no string header. The stored key can
+ * use either width, including a wide slice whose units all fit in Latin-1. */
+static inline bool nts_key_eq_text(NtsValue stored, NtsUnits text,
+                                   uint32_t kind) {
+  if (kind != NTS_KEY_STRING && nts_value_tag(stored) != NTS_TAG_STRING) {
+    return false;
+  }
+  const NtsUnits key =
+      nts_units((const NtsString *)nts_value_reference(stored));
+  if (key.length != text.length) {
+    return false;
+  }
+  if (key.wide == text.wide) {
+    return memcmp(key.data, text.data,
+                  (size_t)key.length * (key.wide ? 2u : 1u)) == 0;
+  }
+  return nts_string_eq_mixed(key.wide ? text.data : key.data,
+                             key.wide ? key.data : text.data, key.length);
 }
 
 static inline __attribute__((always_inline)) bool
