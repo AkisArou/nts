@@ -6353,12 +6353,14 @@ mod tests {
 
     /// The scan over the runtime itself: a helper a macro generates
     /// (`nts_dataview_get_uint8`), one a function-like macro is
-    /// (`nts_storage_alloc`) and one written out are found; a value an
+    /// (`nts_storage_alloc`), one returning a function pointer
+    /// (`nts_closure_notify`) and one written out are found; a value an
     /// object-like macro names (`nts_string_refused`) is not.
     #[test]
     fn the_runtime_scan_finds_generated_helpers_and_no_values() {
         let defined = runtime_definitions();
         for name in [
+            "nts_closure_notify",
             "nts_dataview_get_uint8",
             "nts_storage_alloc",
             "nts_uncaught",
@@ -6373,9 +6375,10 @@ mod tests {
 
     /// The definition scan reads every shape the runtime defines a helper in,
     /// and nothing that is not one: an attribute or `_Noreturn` before the
-    /// name, the result type on the line above, a function-like macro, and a
-    /// definition a macro generates by pasting; not an object-like macro, a
-    /// declaration, or a call.
+    /// name, the result type on the line above, a function pointer as the
+    /// result (once or nested), a name in parentheses, a function-like macro,
+    /// and a definition a macro generates by pasting; not an object-like
+    /// macro, a declaration, a call, or a table of function pointers.
     #[test]
     fn the_definition_scan_reads_every_shape_a_helper_is_defined_in() {
         let source = r"
@@ -6389,6 +6392,10 @@ extern const int value_alias;
 int declared(int x);
 __attribute__((always_inline)) char *inlined(char *a) { return declared(1) ? a : 0; }
 _Noreturn void stops(int code) { for (;;) {} }
+void (*notifier(void))(void *) { return 0; }
+int (*(*deeper(int x))(void))(char) { return 0; }
+int (plain)(int x) { return x; }
+static void (*const handlers[])(void *) = { 0 };
 char *
 split(char *a) {
   return a;
@@ -6403,10 +6410,13 @@ MAKE_BOTH(pair)
                 "MAKE_BOTH",
                 "MAKE_GET",
                 "call_like",
+                "deeper",
                 "get_pair_a",
                 "get_pair_b",
                 "get_uint8",
                 "inlined",
+                "notifier",
+                "plain",
                 "split",
                 "stops",
             ]

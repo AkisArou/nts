@@ -94,24 +94,53 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
     result
 }
 
-/// The function a file-scope `{` opens: the name before the parameter list
-/// that closes just before it.
+/// The function a file-scope `{` opens: the identifier its declarator
+/// declares, read back from the parameter list that closes just before the
+/// `{`. A declarator in parentheses before that list, as in a function that
+/// returns a function pointer (`void (*name(void))(void *)`), holds the name:
+/// it is read the same way inside the parentheses.
 fn function_before<T: AsRef<str>>(tokens: &[T]) -> Option<&str> {
+    let open = group_opening(tokens)?;
+    let declarator = &tokens[..open];
+    let before = declarator.last()?.as_ref();
+    if before == ")" {
+        let inner = &declarator[group_opening(declarator)? + 1..declarator.len() - 1];
+        return if inner.last()?.as_ref() == ")" {
+            function_before(inner)
+        } else {
+            identifier(inner.last()?.as_ref())
+        };
+    }
+    identifier(before)
+}
+
+/// The index of the `(` that the `)` ending `tokens` closes.
+fn group_opening<T: AsRef<str>>(tokens: &[T]) -> Option<usize> {
     if tokens.last()?.as_ref() != ")" {
         return None;
     }
-    let mut depth = 0;
+    let mut depth = 0usize;
     for (index, token) in tokens.iter().enumerate().rev() {
         if token.as_ref() == ")" {
             depth += 1;
         } else if token.as_ref() == "(" {
             depth -= 1;
             if depth == 0 {
-                return Some(tokens.get(index.checked_sub(1)?)?.as_ref());
+                return Some(index);
             }
         }
     }
     None
+}
+
+/// `text` when it is a C identifier, which is all a declarator can name.
+fn identifier(text: &str) -> Option<&str> {
+    let mut bytes = text.bytes();
+    let first = bytes.next()?;
+    (!first.is_ascii_digit()
+        && (first == b'_' || first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric()))
+    .then_some(text)
 }
 
 /// C splices physical lines before recognizing comments or identifiers.
