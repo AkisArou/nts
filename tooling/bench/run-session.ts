@@ -75,6 +75,27 @@ function cleanSources(root: string): void {
     "benchmark source tree is dirty: " + paths.filter((p) => !p.startsWith("results/")).join(", "),
   );
 }
+/** The commit a count's settle points are of (count-settle.ts), or why it has none. */
+export type CountedAt = { commit: string } | { commit: null; why: string };
+/**
+ * Where a count ran: HEAD, when the checkout outside results/ holds exactly
+ * HEAD's files (tracked and untracked) and nts-bench was built from HEAD's
+ * sources; otherwise none, and why. A count runs on any tree, but only a
+ * point counted at a commit can be recorded as that commit's.
+ */
+export function countedAt(root: string, sourceDigest: string): CountedAt {
+  assert.match(sourceDigest, /^[a-f0-9]{64}$/, "nts-bench names no source digest; rebuild it");
+  const commit = command("git", gitArguments(["rev-parse", "HEAD"]), root);
+  const changed = [
+    ...command("git", gitArguments(["diff", "HEAD", "--name-only"]), root).split("\n"),
+    ...command("git", gitArguments(["ls-files", "--others", "--exclude-standard"]), root).split("\n"),
+  ].filter((path) => path && !path.startsWith("results/"));
+  if (changed.length)
+    return { commit: null, why: `the checkout differs from ${commit.slice(0, 12)} at ${changed.slice(0, 5).join(", ")}${changed.length > 5 ? ` and ${changed.length - 5} more` : ""}` };
+  try { requireSourceDigest(root, commit, "nts-bench", sourceDigest, "nts-bench"); }
+  catch (error) { return { commit: null, why: error instanceof Error ? error.message : String(error) }; }
+  return { commit };
+}
 export function begin(root: string, binary: string, sourceDigest: string): Metadata {
   cleanSources(root);
   const pins = pinnedComparators(root),
@@ -234,6 +255,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const run = fromNts({ ...raw.metadata, complete: false }, raw, {}, hosts);
     console.log(consoleRow(run.rows[0]));
   } else if (mode === "begin") console.log(JSON.stringify(begin(root, args[0], args[1])));
+  else if (mode === "counted-at") {
+    const [digest, ...extra] = args;
+    if (typeof digest !== "string" || extra.length) throw new Error("counted-at requires exactly nts-bench's source digest");
+    console.log(JSON.stringify(countedAt(root, digest)));
+  }
   else if (mode === "finish") {
     assert.ok(args.length === 1 || args.length === 2, "finish needs raw JSON and optional sitting directory");
     console.log(finish(root, args[0], args[1]));

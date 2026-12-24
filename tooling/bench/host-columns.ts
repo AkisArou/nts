@@ -2,7 +2,7 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { countDriver, parseSettling, type Settling } from "./count-driver.ts";
-import type { SettleHost, SettleSpec } from "./count-settle.ts";
+import { COUNTED_AT_VARIABLE, parseCountedAt, type CountedAt, type SettleHost, type SettleSpec } from "./count-settle.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import {activeCommand, COMMAND_IDLE_GUARD_MS, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
 import {ToolingInstrumentError, publishToolingFailure} from "../gate/step-result.ts";
@@ -265,12 +265,14 @@ const COUNT_REFERENCE = process.env.NTS_BENCH_COUNT_REFERENCE;
  * store is the folder nts-bench names under its build directory; the entry
  * builds the host once and hands it here, so an import reads no machine.
  */
-export type CountSettle = { store: string; host: SettleHost };
+export type CountSettle = { store: string; host: SettleHost; counted_at: CountedAt };
 export function countSettle(host: SettleHost, env: NodeJS.ProcessEnv = process.env): CountSettle | undefined {
   const store = env.NTS_BENCH_COUNT_SETTLE_STORE;
   if (store === undefined) return undefined;
   outsideWorkspace(store, "the settle store");
-  return { store, host };
+  const countedAt = env[COUNTED_AT_VARIABLE];
+  if (countedAt === undefined) throw new Error(`a count with a settle store names the commit it ran at in ${COUNTED_AT_VARIABLE}`);
+  return { store, host, counted_at: parseCountedAt(countedAt) };
 }
 /**
  * A JIT host column's identity beyond its program's bytes: the row's whole
@@ -280,7 +282,7 @@ export function countSettle(host: SettleHost, env: NodeJS.ProcessEnv = process.e
  */
 export type HostIdentity = { row: string; column: Comparator; root: string };
 function settleOf(identity: HostIdentity, cwd: string, settle: CountSettle): { spec: SettleSpec; host: SettleHost } {
-  return { spec: { store: settle.store, row: identity.row, column: identity.column, files: { workspace: cwd }, paths: { root: identity.root, out: COUNT_OUT } }, host: settle.host };
+  return { spec: { store: settle.store, row: identity.row, column: identity.column, files: { workspace: cwd }, paths: { root: identity.root, out: COUNT_OUT }, counted_at: settle.counted_at }, host: settle.host };
 }
 type Engine = "jit" | "aot";
 const settlingOf = (engine: Engine): Settling =>

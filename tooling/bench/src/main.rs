@@ -488,6 +488,7 @@ fn run() -> Result<()> {
             out: out.clone(),
             root: root.clone(),
             reads: Vec::new(),
+            counted_at: results::counted_at(&root)?,
             settling: Settling::Aot,
             driver: match args.count_driver.as_deref() {
                 Some(path) => Utf8Path::new(path)
@@ -2339,6 +2340,10 @@ fn host_columns(
             .env(
                 "NTS_BENCH_COUNT_SETTLE_STORE",
                 settle_store(&counting.out).as_str(),
+            )
+            .env(
+                "NTS_BENCH_COUNT_COUNTED_AT",
+                counting.counted_at.to_string(),
             );
         if let Settling::Jit {
             reference: Some(path),
@@ -3699,6 +3704,10 @@ struct Counting {
     /// What a JIT column's counted process reads beyond its program, by
     /// name: each is hashed into its identity (count-settle.ts, `SettleSpec`).
     reads: Vec<(String, Utf8PathBuf)>,
+    /// The commit this count is of, or why it has none (results.rs
+    /// `counted_at`): each settle point it confirms keeps it, and only a
+    /// point with a commit is recorded (count-settle.ts `--record`).
+    counted_at: serde_json::Value,
 }
 
 /// How the count driver accepts a column once its count resolves
@@ -3766,9 +3775,29 @@ fn jdk_reads() -> Result<Vec<(String, Utf8PathBuf)>> {
     ])
 }
 
+/// The variables the `java` launcher and HotSpot read options from: a
+/// `-Djava.home=` in any of them makes `java` report a JDK other than the
+/// one it is (`java_home_of`).
+const JVM_OPTION_VARIABLES: [&str; 3] = ["JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"];
+
 /// The `java.home` of the `java` a JVM column runs.
 fn java_home() -> Result<Utf8PathBuf> {
-    let output = nts_codegen_jvm::toolchain::command(java_tool("java"))
+    java_home_of(&java_tool("java"), std::env::vars_os())
+}
+
+/// The `java.home` `java` reports when launched from `environment` less its
+/// JVM option variables, so that only `java` itself says which JDK it is.
+fn java_home_of(
+    java: &Utf8Path,
+    environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<Utf8PathBuf> {
+    let output = nts_codegen_jvm::toolchain::command(java)
+        .env_clear()
+        .envs(environment.into_iter().filter(|(name, _)| {
+            !JVM_OPTION_VARIABLES
+                .iter()
+                .any(|option| name.as_os_str() == *option)
+        }))
         .args(["-XshowSettings:properties", "-version"])
         .output()
         .context("asking java for its java.home")?;
@@ -3814,6 +3843,7 @@ impl Counting {
             "column": column,
             "files": files,
             "paths": {"root": self.root, "out": self.out},
+            "counted_at": self.counted_at,
         })
     }
 
@@ -4591,6 +4621,28 @@ mod tests {
         Ok(())
     }
 
+    /// A JVM column's JDK is the one its `java` is: a `-Djava.home=` in a JVM
+    /// option variable of the launching environment never reaches the probe,
+    /// and every other variable does.
+    #[test]
+    fn the_jdk_probe_drops_jvm_option_variables_and_keeps_the_rest() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::scratch::ScratchDir::in_target("jdk-probe-options");
+        let java = dir.join("java");
+        std::fs::write(
+            &java,
+            "#!/bin/sh\necho \"    java.home = /jdk/$KEPT${JDK_JAVA_OPTIONS}${JAVA_TOOL_OPTIONS}${_JAVA_OPTIONS}\" >&2\n",
+        )?;
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755))?;
+        let elsewhere = "-Djava.home=/usr/lib/jvm/elsewhere";
+        let environment = [("KEPT", "kept")]
+            .into_iter()
+            .chain(super::JVM_OPTION_VARIABLES.map(|name| (name, elsewhere)))
+            .map(|(name, value)| (name.into(), value.into()));
+        assert_eq!(super::java_home_of(&java, environment)?, "/jdk/kept");
+        Ok(())
+    }
+
     /// The count driver's exit decides whose failure a column's is: its
     /// instrument status (count-driver.ts `COUNT_INSTRUMENT_EXIT`) is the
     /// instrument's, which the full check holds; any other failure is the
@@ -4612,6 +4664,7 @@ mod tests {
                 settling: super::Settling::Aot,
                 root: dir.to_path_buf(),
                 reads: Vec::new(),
+                counted_at: serde_json::json!({"commit": null, "why": "a test"}),
             };
             let Err(error) = super::count(
                 &mut std::process::Command::new("true"),
@@ -4663,6 +4716,7 @@ mod tests {
             settling: Settling::Aot,
             root: dir.to_path_buf(),
             reads: Vec::new(),
+            counted_at: serde_json::json!({"commit": "0123456789abcdef0123456789abcdef01234567"}),
         };
         let reference = aot.reference("row", &driver)?;
         assert_eq!(
@@ -4711,7 +4765,8 @@ mod tests {
                     spec,
                     serde_json::json!({
                         "store": dir.join("out/count-settle"), "row": "row", "column": "node",
-                        "files": {}, "paths": {"root": dir.to_path_buf(), "out": dir.join("out")}
+                        "files": {}, "paths": {"root": dir.to_path_buf(), "out": dir.join("out")},
+                        "counted_at": {"commit": "0123456789abcdef0123456789abcdef01234567"}
                     })
                 );
             }

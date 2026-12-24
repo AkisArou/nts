@@ -520,7 +520,9 @@ identity, and the point is keyed on its SHA-256 over:
   `Bench`, the runtime jar, Are We Fast Yet's classes) and the JDK's `release`
   and whole `lib` directory (the VM, the class library image, the class-data
   archive and the native libraries it loads), from the `java.home` its `java`
-  reports, for Java and nts JVM;
+  reports, for Java and nts JVM. The probe runs without the JVM's option
+  variables (`JDK_JAVA_OPTIONS`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`), whose
+  `-Djava.home=` would name another JDK than the one `java` is;
 - the shared libraries (the C library, the C++ runtime, the loader) that
   `ldd` resolves for the program and every declared shared object;
 - its arguments and working directory.
@@ -594,15 +596,21 @@ under its build directory, then in the committed table,
 `results/benchmarks/count-settle-warmups.json`. A miss, or a mismatch that
 settles, writes its point to the store; a count never writes the table, and
 a count marked unsettled writes nothing.
-`node tooling/bench/count-settle.ts --record --from <store> --commit <sha>`
-is the table's only writer: it promotes the newest point of each row and
-column at the current count driver and keeps every other row. A build
-directory's store outlives a driver edit, so it may hold an earlier driver's
-points beside the current ones: those are left and counted in the table's
-provenance (`other_drivers`), and a store with no point at the current driver
-is refused. Every point must be its identity's own: its file is named for
-its identity, and its row and column are the identity's. The count header
-names the table's rows and this run's store.
+Each point keeps the commit its count ran at: HEAD, when the checkout outside
+`results/` holds exactly HEAD's files and nts-bench was built from HEAD's
+sources (`run-session.ts` `countedAt`); otherwise none, and why.
+`node tooling/bench/count-settle.ts --record --from <store>` is the table's
+only writer: it promotes the newest point of each row and column at the
+current count driver and keeps every other row. Each row names its own
+point's commit, never one the recorder supplies, and `--record` keeps every
+commit its rows name reachable through `refs/cited/<sha>`. A build
+directory's store outlives a driver edit and a commit, so it may hold an
+earlier driver's points beside the current ones, and points counted at no
+commit: both are left and counted in the table's provenance
+(`other_drivers`, `uncommitted`), and a store with no point at the current
+driver and a commit is refused. Every point must be its identity's own: its
+file is named for its identity, and its row and column are the identity's.
+The count header names the table's rows and this run's store.
 
 # Optional C++ reference libraries
 

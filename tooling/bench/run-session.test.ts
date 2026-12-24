@@ -12,6 +12,7 @@ import { LAUNCHED_ROW_CONTRACTS, THROUGHPUT_CONTRACT } from "./run-session.ts";
 import { unsharedLaunches } from "../jvm/launcher-audit.ts";
 import { newTestScratch, testScratch } from "../gate/test-scratch.ts";
 import { readJournal } from "./run-journal.ts";
+import { sourceDigest } from "./source-identity.ts";
 import {fromNts,type Metadata} from './run-producers.ts';
 import {createRequire} from 'node:module';
 import {SourceFacts} from '../gate/source-facts.ts';
@@ -135,7 +136,7 @@ test('session Git commands are visible to the command-first audit and use its ar
   };
   try{
     const current=inspect(source);assert.deepEqual(current.forwarders,[]);
-    assert.equal(current.git.length,3);assert.ok(current.git.every(row=>row.protected));
+    assert.equal(current.git.length,6);assert.ok(current.git.every(row=>row.protected));
     const changed=source.replace('gitArguments(["diff", "HEAD", "--name-only"])','["diff", "HEAD", "--name-only"]')
       .replace('gitArguments(["rev-parse", "HEAD"])','["rev-parse", "HEAD"]');
     assert.notEqual(changed,source);assert.equal(inspect(changed).git.filter(row=>!row.protected).length,2);
@@ -162,6 +163,33 @@ function git(root: string, args: string[]): string {
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
+
+test("a count is at HEAD only when the checkout outside results/ is HEAD's and nts-bench was built from it", t => {
+  const root = testScratch(t, "bench-counted-at");
+  git(root, ["init", "-q"]); git(root, ["config", "user.name", "Count control"]);
+  git(root, ["config", "user.email", "control@example.invalid"]);
+  mkdirSync(join(root, "tooling/cli"), { recursive: true }); mkdirSync(join(root, "src"));
+  writeFileSync(join(root, "tooling/cli/source-roots.txt"), "nts-bench: src tooling/cli/source-roots.txt\n");
+  writeFileSync(join(root, "src/main.rs"), "fn main() {}\n");
+  git(root, ["add", "."]); git(root, ["commit", "-qm", "counted"]);
+  const head = git(root, ["rev-parse", "HEAD"]), digest = sourceDigest(root, head, "nts-bench");
+  const countedAt = (named: string) => {
+    const result = spawnSync(process.execPath, [script, "counted-at", root, named], { env: testEnvironment(), encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout) as { commit: string | null; why?: string };
+  };
+  assert.deepEqual(countedAt(digest), { commit: head });
+  // A table written under results/ is not a source of the count.
+  mkdirSync(join(root, "results")); writeFileSync(join(root, "results/table.json"), "{}\n");
+  assert.deepEqual(countedAt(digest), { commit: head });
+  const other = countedAt("b".repeat(64));
+  assert.equal(other.commit, null); assert.match(other.why!, /nts-bench was not built from [0-9a-f]{12}'s sources/);
+  writeFileSync(join(root, "src/extra.rs"), "\n");
+  const untracked = countedAt(digest);
+  assert.equal(untracked.commit, null); assert.match(untracked.why!, /the checkout differs from [0-9a-f]{12} at src\/extra\.rs/);
+  rmSync(join(root, "src/extra.rs")); writeFileSync(join(root, "src/main.rs"), "fn main() { }\n");
+  assert.match(countedAt(digest).why!, /differs from [0-9a-f]{12} at src\/main\.rs/);
+});
 
 test("session sitting seals and renders its partial row without changing Git or published results", t => {
   const scratch = testScratch(t, "bench-sitting"), root = join(scratch, "tree"), destination = join(scratch, "sitting");

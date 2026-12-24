@@ -4,7 +4,8 @@
 // keeps the full settle judgment (count-driver.ts, netCount); one without
 // runs the full confirmation and writes its point to the count's own store.
 // The committed table is written only by this module's --record, from a
-// store; a count never rewrites or deletes it.
+// store; a count never rewrites or deletes it. Each row names the commit its
+// point was counted at, which --record keeps reachable (refs/cited/<sha>).
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync,lstatSync,readdirSync,readFileSync,readlinkSync,realpathSync,statSync} from 'node:fs';
@@ -12,6 +13,7 @@ import {hostname} from 'node:os';
 import {delimiter,isAbsolute,join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {durableRecord} from '../gate/durable-record.ts';
+import {gitArguments} from '../gate/git-arguments/main.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
 
@@ -34,9 +36,13 @@ export const SETTLE_SPEC_VARIABLE='NTS_BENCH_COUNT_SETTLE';
  * build directory). Every declared path is replaced by its name wherever it
  * occurs, in the arguments and in every hashed byte, so the same content in
  * another tree or build directory has the same identity. `store` is the
- * count's own folder of settle points, under its build directory.
+ * count's own folder of settle points, under its build directory. `counted_at` is
+ * the commit the count is of, or why it has none (run-session.ts
+ * countedAt): provenance, never identity.
  */
-export type SettleSpec={store:string;row:string;column:string;files:Record<string,string>;paths:Record<string,string>};
+export type SettleSpec={store:string;row:string;column:string;files:Record<string,string>;paths:Record<string,string>;counted_at:CountedAt};
+/** The commit a count ran at, with nts-bench built from its sources, or why it ran at none. */
+export type CountedAt={commit:string}|{commit:null;why:string};
 /**
  * A JIT cell's settle point: the warmup and repetitions its confirmed count
  * took, that count's operation, and whether it was accepted at its reach
@@ -48,8 +54,8 @@ export type Settled={warmup:number;reps:number;per_operation_instructions:number
 export type IdentityParts={protocol:string;row:string;column:string;cpu:string;program:string;argv:string[];cwd:string;files:Record<string,string>;
   libraries:Record<string,string>};
 export type SettleIdentity={identity:string;parts:IdentityParts};
-/** One store file: a settle point and the identity it was confirmed for. */
-export type StoredSettle=Settled&{version:1;identity:string;parts:IdentityParts;row:string;column:string;measured_at:string};
+/** One store file: a settle point, the identity it was confirmed for, and the commit its count ran at. */
+export type StoredSettle=Settled&{version:1;identity:string;parts:IdentityParts;row:string;column:string;measured_at:string;counted_at:CountedAt};
 /** One committed row. */
 export type SettleRow=Settled&{row:string;column:string;identity:string;commit:string;measured_at:string};
 export type SettleTable={version:1;protocol:string;provenance:Record<string,unknown>;rows:SettleRow[]};
@@ -62,18 +68,28 @@ const absolute=(value:unknown,what:string)=>{if(typeof value!=='string'||!isAbso
 const whole=(value:unknown,what:string)=>{if(typeof value!=='number'||!Number.isSafeInteger(value)||value<1)fail(what+' is not a positive whole number');return value;};
 const finite=(value:unknown,what:string)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<=0)fail(what+' is not a positive number');return value;};
 const digest=(value:unknown,what:string)=>{if(typeof value!=='string'||!/^[a-f0-9]{64}$/.test(value))fail(what+' is not a SHA-256');return value;};
+const commitOf=(value:unknown,what:string)=>{if(typeof value!=='string'||!/^[a-f0-9]{40}$/.test(value))fail(what+' is not a full commit SHA');return value;};
+function countedAt(value:unknown,what:string):CountedAt{
+  if(!plain(value))return fail(what+' is not an object');
+  return value.commit===null?{commit:null,why:name(value.why,what+' reason')}:{commit:commitOf(value.commit,what+' commit')};
+}
 function paths(value:unknown,what:string):Record<string,string>{
   if(!plain(value))fail(what+' is not an object');
   return Object.fromEntries(Object.entries(value).map(([key,path])=>[name(key,what+' name'),absolute(path,`${what} ${key}`)]));
 }
 
+/** The variable that hands host columns the commit their count ran at (CountedAt, JSON), beside their store. */
+export const COUNTED_AT_VARIABLE='NTS_BENCH_COUNT_COUNTED_AT';
+/** A CountedAt from its JSON (COUNTED_AT_VARIABLE), validated whole. */
+export function parseCountedAt(raw:string):CountedAt{return countedAt(JSON.parse(raw),'the count\'s counted_at');}
 /** A SettleSpec from its JSON (SETTLE_SPEC_VARIABLE), validated whole. */
 export function parseSettleSpec(raw:string):SettleSpec{
   const spec:unknown=JSON.parse(raw);
   if(!plain(spec))fail('spec is not an object');
   const files=paths(spec.files,'spec files'),abstracted=paths(spec.paths,'spec paths');
   for(const key of Object.keys(files))if(key in abstracted)fail(`spec names ${key} twice`);
-  return {store:absolute(spec.store,'spec store'),row:name(spec.row,'spec row'),column:name(spec.column,'spec column'),files,paths:abstracted};
+  return {store:absolute(spec.store,'spec store'),row:name(spec.row,'spec row'),column:name(spec.column,'spec column'),files,paths:abstracted,
+    counted_at:countedAt(spec.counted_at,'spec counted_at')};
 }
 
 /** Every declared path, and its real path where that differs, longest first, with the name that replaces it. */
@@ -191,7 +207,8 @@ function storedSettle(value:unknown,what:string):StoredSettle{
   // The row and column a point is promoted under are its identity's own.
   const row=name(value.row,what+' row'),column=name(value.column,what+' column');
   if(row!==parts.row||column!==parts.column)fail(`${what} names ${row} ${column}, and its identity ${parts.row} ${parts.column}`);
-  return {version:1,identity,parts:parts as IdentityParts,row,column,measured_at:name(value.measured_at,what+' time'),...settled(value,what)};
+  return {version:1,identity,parts:parts as IdentityParts,row,column,measured_at:name(value.measured_at,what+' time'),
+    counted_at:countedAt(value.counted_at,what+' counted_at'),...settled(value,what)};
 }
 export function readSettleTable(path=SETTLE_RECORD):SettleTable|undefined{
   if(!existsSync(path))return undefined;
@@ -200,7 +217,7 @@ export function readSettleTable(path=SETTLE_RECORD):SettleTable|undefined{
   const rows=table.rows.map((row:unknown,index)=>{
     if(!plain(row))return fail(`${path} row ${index} is not an object`);
     return {row:name(row.row,`row ${index}`),column:name(row.column,`row ${index} column`),identity:digest(row.identity,`row ${index} identity`),
-      commit:name(row.commit,`row ${index} commit`),measured_at:name(row.measured_at,`row ${index} time`),...settled(row,`row ${index}`)};
+      commit:commitOf(row.commit,`row ${index} commit`),measured_at:name(row.measured_at,`row ${index} time`),...settled(row,`row ${index}`)};
   });
   return {version:1,protocol:digest(table.protocol,'table protocol'),provenance:table.provenance,rows};
 }
@@ -219,7 +236,7 @@ export function recordedSettle(spec:SettleSpec,identity:string,table=SETTLE_RECO
 }
 /** Writes a confirmed settle point to the count's own store, never to the committed table. */
 export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,point:Settled,now=new Date()):void{
-  const record:StoredSettle={version:1,identity,parts,row:spec.row,column:spec.column,measured_at:now.toISOString(),...point};
+  const record:StoredSettle={version:1,identity,parts,row:spec.row,column:spec.column,measured_at:now.toISOString(),counted_at:spec.counted_at,...point};
   storedSettle(record,'the new settle point');
   durableRecord(storeFile(spec,identity),record);
 }
@@ -227,14 +244,16 @@ export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,poin
 /**
  * Promotes a store into the committed table: the newest point of each (row,
  * column) at the instrument's current protocol replaces that pair's row, and
- * every other row stays. A store keeps the points of every driver it was
- * counted with (a build directory's store outlives a count-driver.ts edit):
- * only the current protocol's are promoted, the others are named and left,
- * and a store with none at it is refused rather than recorded stale. Each
- * file is named for the identity it holds.
+ * every other row stays. A store keeps the points of every driver and every
+ * tree it was counted with (a build directory's store outlives a
+ * count-driver.ts edit or a commit): only the current protocol's points
+ * counted at a commit are promoted, each row naming its own point's commit,
+ * and the others are named and left. A store with none is refused rather
+ * than recorded stale or unattributed. Each file is named for the identity
+ * it holds.
  */
-export function promote(store:string,commit:string,host:SettleHost,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date()):SettleTable{
-  if(!/^[a-f0-9]{40}$/.test(commit))fail('the commit is not a full SHA');
+type Committed=StoredSettle&{counted_at:{commit:string}};
+export function promote(store:string,host:SettleHost,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date()):SettleTable{
   const current=sha256(protocol);
   const stored=readdirSync(store).filter(file=>file.endsWith('.json')).sort().map(file=>{
     const path=join(store,file),point=storedSettle(JSON.parse(readFileSync(path,'utf8')),path);
@@ -242,9 +261,13 @@ export function promote(store:string,commit:string,host:SettleHost,output=SETTLE
     return point;
   });
   if(!stored.length)fail(store+' holds no settle points');
-  const points=stored.filter(point=>point.parts.protocol===current),stale=stored.length-points.length;
-  if(!points.length)fail(`${store} holds no settle point from this count driver (${current}): its ${stale} are from another`);
-  const newest=new Map<string,StoredSettle>();
+  const driven=stored.filter(point=>point.parts.protocol===current),stale=stored.length-driven.length;
+  if(!driven.length)fail(`${store} holds no settle point from this count driver (${current}): its ${stale} are from another`);
+  const points=driven.filter((point):point is Committed=>point.counted_at.commit!==null);
+  const uncommitted=driven.flatMap(point=>point.counted_at.commit===null?[point]:[]);
+  if(!points.length)fail(`${store} holds no settle point counted at a commit: ${uncommitted.length} from this driver were counted where `+
+    (uncommitted[0]!.counted_at as {why:string}).why);
+  const newest=new Map<string,Committed>();
   for(const point of points){
     const key=point.row+'\0'+point.column,seen=newest.get(key);
     if(!seen||seen.measured_at<point.measured_at)newest.set(key,point);
@@ -252,13 +275,33 @@ export function promote(store:string,commit:string,host:SettleHost,output=SETTLE
   const previous=readSettleTable(output);
   const rows=new Map((previous?.protocol===current?previous.rows:[]).map(row=>[row.row+'\0'+row.column,row]));
   for(const [key,point] of newest)rows.set(key,{row:point.row,column:point.column,identity:point.identity,warmup:point.warmup,reps:point.reps,
-    per_operation_instructions:point.per_operation_instructions,reach_limited:point.reach_limited,commit,measured_at:point.measured_at});
+    per_operation_instructions:point.per_operation_instructions,reach_limited:point.reach_limited,commit:point.counted_at.commit,measured_at:point.measured_at});
+  const commits=[...new Set([...newest.values()].map(point=>point.counted_at.commit))].sort();
   const table:SettleTable={version:1,protocol:current,
-    provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commit,store,points:points.length,
-      promoted:newest.size,other_drivers:stale,host:hostname(),cpu_model:host.cpuModel()},
+    provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commits,store,points:points.length,
+      promoted:newest.size,other_drivers:stale,uncommitted:uncommitted.length,host:hostname(),cpu_model:host.cpuModel()},
     rows:[...rows.values()].sort((a,b)=>a.row<b.row?-1:a.row>b.row?1:a.column<b.column?-1:a.column>b.column?1:0)};
   durableRecord(output,table);
   return table;
+}
+
+const SOURCE=fileURLToPath(new URL('../..',import.meta.url));
+/**
+ * Keeps every commit a table's rows name reachable after its branch goes:
+ * refs/cited/<sha>, a pointer at that commit alone (docs/workflow.md), made
+ * where missing. Returns the commits, each once.
+ */
+export function citeCommits(root:string,commits:readonly string[],env?:NodeJS.ProcessEnv):string[]{
+  const unique=[...new Set(commits)].sort();
+  const git=(args:string[])=>spawnSync('git',gitArguments(args),{cwd:root,encoding:'utf8',env});
+  for(const commit of unique){
+    commitOf(commit,'a cited commit');
+    if(git(['cat-file','-e',commit+'^{commit}']).status!==0)fail(`the table cites ${commit}, which this repository does not hold`);
+    const made=git(['update-ref',`refs/cited/${commit}`,commit,'']);
+    if(made.status!==0&&git(['rev-parse','--verify','--quiet',`refs/cited/${commit}`]).stdout.trim()!==commit)
+      fail(`refs/cited/${commit} cannot be made: ${made.stderr.trim()}`);
+  }
+  return unique;
 }
 
 runAsCommand(import.meta.url,()=>{
@@ -268,15 +311,16 @@ runAsCommand(import.meta.url,()=>{
     for(let at=0;at<args.length;at++){
       const flag=args[at]!;
       if(flag==='--record'){if(record)fail('duplicate --record');record=true;continue;}
-      if(!['--from','--commit','--out'].includes(flag))fail('unknown argument '+flag);
+      if(!['--from','--out'].includes(flag))fail('unknown argument '+flag);
       if(values.has(flag))fail('duplicate '+flag);
       const value=args[++at];if(!value||value.startsWith('--'))fail(flag+' needs a value');values.set(flag,value);
     }
-    if(!record||!values.has('--from')||!values.has('--commit'))fail('usage: count-settle.ts --record --from <store> --commit <sha the store was counted at> [--out <json>]');
+    if(!record||!values.has('--from'))fail('usage: count-settle.ts --record --from <store> [--out <json>]');
     const output=values.get('--out')??SETTLE_RECORD;
-    const table=promote(values.get('--from')!,values.get('--commit')!,hostObservations(),output);
-    console.log(`count settle: ${table.provenance.promoted} points promoted, ${table.provenance.other_drivers} from other drivers left; `+
-      `${table.rows.length} rows written to ${output}`);
+    const table=promote(values.get('--from')!,hostObservations(),output);
+    const cited=citeCommits(SOURCE,table.rows.map(row=>row.commit));
+    console.log(`count settle: ${table.provenance.promoted} points promoted, ${table.provenance.other_drivers} from other drivers and `+
+      `${table.provenance.uncommitted} counted at no commit left; ${table.rows.length} rows written to ${output}; cited ${cited.join(', ')}`);
     return 0;
   }catch(error){console.error(String(error));return 2;}
 });

@@ -313,8 +313,12 @@ test("the node oracle is the uncounted first call of the same entry and input", 
 test("a count's settle configuration pairs the named store with the host its entry built, and is absent without a store", () => {
   const host = { cpuModel: () => "Test CPU @ 1.00GHz" };
   assert.equal(countSettle(host, {}), undefined);
-  assert.deepEqual(countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "/out/count-settle" }), { store: "/out/count-settle", host });
-  assert.throws(() => countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "out/count-settle" }), /the settle store must be absolute/);
+  const commit = { commit: "a".repeat(40) }, counted_at = JSON.stringify(commit);
+  assert.deepEqual(countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "/out/count-settle", NTS_BENCH_COUNT_COUNTED_AT: counted_at }),
+    { store: "/out/count-settle", host, counted_at: commit });
+  assert.throws(() => countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "out/count-settle", NTS_BENCH_COUNT_COUNTED_AT: counted_at }), /the settle store must be absolute/);
+  assert.throws(() => countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "/out/count-settle" }), /names the commit it ran at in NTS_BENCH_COUNT_COUNTED_AT/);
+  assert.throws(() => countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "/out/count-settle", NTS_BENCH_COUNT_COUNTED_AT: '{"commit":"HEAD"}' }), /counted_at commit is not a full commit SHA/);
 });
 
 test("host columns refuse a relative output directory, which a comparator's workspace cwd would resolve elsewhere", async () => {

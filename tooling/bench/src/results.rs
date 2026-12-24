@@ -55,6 +55,14 @@ pub(super) fn group_cases(root: &Utf8Path, name: &str) -> Result<Vec<String>> {
     serde_json::from_str(&command(root, "group", &[name])?).context("invalid benchmark group rows")
 }
 
+/// The commit a count's settle points are of, or why it has none
+/// (run-session.ts `countedAt`): HEAD, when the checkout is HEAD's and this
+/// binary was built from HEAD's sources.
+pub(super) fn counted_at(root: &Utf8Path) -> Result<serde_json::Value> {
+    let text = command(root, "counted-at", &[env!("NTS_BENCH_SOURCE_DIGEST")])?;
+    serde_json::from_str(&text).context("invalid count commit")
+}
+
 pub(super) fn begin(root: &Utf8Path) -> Result<serde_json::Value> {
     // The record authority holds this digest to the measured commit's sources.
     let binary = std::env::current_exe().context("benchmark executable path")?;
