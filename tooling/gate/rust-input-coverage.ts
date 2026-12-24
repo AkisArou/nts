@@ -38,7 +38,8 @@ import {readRustInputValidation,decodeRustInputSubject} from './rust-input-repor
 import {readRustTestExecution} from './rust-test-execution.ts';
 import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {durableRecord} from './durable-record.ts';
-import {owingRulesByReach,targetsOwing} from './owed.mjs';
+import {owingRulesByReach,selectorObservations,targetsOwing} from './owed.mjs';
+import {withCoverageSelector} from './owed-range.ts';
 
 /** One repository path a test opened without a claim of its target. */
 export type CoverageCandidate={path:string;tracked:'file'|'directory'|null;kind:'endpoint'|'component';source:string;phase:string;requirements:string[];reason:string|null;
@@ -53,7 +54,8 @@ export type CaptureReport={file:string;target:string|null;repositoryCoverage:str
  * on the way to another path. None is a commit's input. */
 export type UntrackedCandidate=CoverageCandidate&{state:'ignored'|'untracked'|'absent-ignored'|'absent-component'};
 export type ExplainedCandidate=CoverageCandidate&{probe:RuntimeProbe};
-export type CoverageResult={missed:CoverageDecision[];reached:CoverageDecision[];untracked:UntrackedCandidate[];explained:ExplainedCandidate[];captures:CaptureReport[]};
+type Decisions={missed:CoverageDecision[];reached:CoverageDecision[];untracked:UntrackedCandidate[];explained:ExplainedCandidate[]};
+export type CoverageResult=Decisions&{captures:CaptureReport[];acceptedRevision?:string};
 /** The rules a change owes the Rust tests by: owed.mjs's reach, in production. */
 export type ReachChange={path:string;added:boolean;deleted?:boolean;sameMode?:boolean;least?:boolean};
 /** The rules a commit holding these changes owes the Rust tests by; with a
@@ -182,7 +184,7 @@ function entries(directory:string,tracked:TrackedPaths):Map<string,string[]>{
 }
 
 /** Ask selection whether a change to each tracked candidate owes the tests. */
-export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPaths,reach:TestReach):Omit<CoverageResult,'captures'>{
+export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPaths,reach:TestReach):Decisions{
   const memo=new Map<string,string|null>();
   // The target whose test opened the candidate: a test-runtime open is
   // reached only by a change that owes that target, never the step alone.
@@ -256,7 +258,7 @@ export type CoverageCapture={file:string;capture:RustInputCapture;execution?:{pa
  * every one is validated, their reports are read in the captures' own order,
  * so the result does not depend on the pool's width. Without a pool, one
  * worker. A command passes `register` so its signal drains the pool first. */
-export async function coverageOfCaptures(options:{root:string;captures:readonly CoverageCapture[];reports:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;tracked:TrackedPaths;reach:TestReach;
+export async function coverageOfCaptures(options:{root:string;captures:readonly CoverageCapture[];reports:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;tracked:TrackedPaths;reach?:TestReach;
   pool?:CapturePool;create?:()=>Worker;register?:CommandRegistration}):Promise<CoverageResult>{
   mkdirSync(options.reports,{recursive:true});
   const jobs:CaptureJob[]=options.captures.map(({file,capture,execution})=>({file,capture,targets:askable(capture,options.targets),
@@ -269,8 +271,10 @@ export async function coverageOfCaptures(options:{root:string;captures:readonly 
     captures.push({file:job.file,target:job.capture.target?.source??null,repositoryCoverage,counts});
     await candidates(options.root,job.output,options.tracked,found);
   }
-  durableRecord(join(options.reports,'candidates.json'),{version:1,captures,candidates:sorted(found)});
-  return {...decide(sorted(found),options.tracked,options.reach),captures};
+  const candidates_=sorted(found);
+  const result=options.reach?decide(candidates_,options.tracked,options.reach):decideCoverage(options.root,candidates_,options.tracked);
+  durableRecord(join(options.reports,'candidates.json'),{version:1,captures,candidates:candidates_});
+  return {...result,captures};
 }
 /** The declared targets a capture's validation can ask for: a test binary's
  * runtime is its own target's, Cargo's capture holds the doctests'. Asking
@@ -282,13 +286,15 @@ function askable(capture:RustInputCapture,targets:ReadonlyMap<string,RuntimeTarg
 const sorted=(found:Map<string,CoverageCandidate>)=>[...found.values()].sort((a,b)=>a.path.localeCompare(b.path)||a.source.localeCompare(b.source)||a.phase.localeCompare(b.phase));
 
 /** Decide again from an earlier run's validation reports. */
-export async function coverageOfReports(options:{root:string;reports:string;tracked:TrackedPaths;reach:TestReach}):Promise<CoverageResult>{
+export async function coverageOfReports(options:{root:string;reports:string;tracked:TrackedPaths;reach?:TestReach}):Promise<CoverageResult>{
   const found=new Map<string,CoverageCandidate>();
   const files=readdirSync(options.reports).filter(name=>name.endsWith('.validation.jsonl.gz')).sort();
   if(!files.length)throw Error('Rust input coverage: no validation reports in '+options.reports);
   for(const file of files)await candidates(options.root,join(options.reports,file),options.tracked,found);
   const prior=existsSync(join(options.reports,'candidates.json'))?(JSON.parse(readFileSync(join(options.reports,'candidates.json'),'utf8')) as {captures:CaptureReport[]}).captures:[];
-  return {...decide(sorted(found),options.tracked,options.reach),captures:prior};
+  const ordered=sorted(found);
+  const result=options.reach?decide(ordered,options.tracked,options.reach):decideCoverage(options.root,ordered,options.tracked);
+  return {...result,captures:prior};
 }
 
 /** Every capture of one traced run, bound to its Cargo target by its receipt. */
@@ -327,14 +333,21 @@ export function declaredRustInputs(root:string):Map<string,RuntimeTargetInputs>{
   return targets;
 }
 
-/** Selection's own answer: the rules other than the every-change policy. */
-const selected=new Map<string,ReturnType<typeof owingRulesByReach>>();
-/** Each change is selected once, whichever targets ask about it. */
-export const testReach:TestReach=(changes,target)=>{
-  const key=JSON.stringify(changes);let rules=selected.get(key);
-  if(!rules){rules=owingRulesByReach(changes,'tests');selected.set(key,rules);}
-  return targetsOwing(rules,'tests',target);
-};
+/** Keep the selector and its answers for one decision, after report collection. */
+export function decideCoverage(root:string,candidates:readonly CoverageCandidate[],tracked:TrackedPaths):Decisions&{acceptedRevision:string}{
+  return withCoverageSelector(root,(trust,acceptedRevision)=>{
+    const observations=selectorObservations(trust);
+    const selected=new Map<string,ReturnType<typeof owingRulesByReach>>();
+    // Each change is selected once, whichever targets ask about it.
+    const reach:TestReach=(changes,target)=>{
+      const key=JSON.stringify(changes);
+      let rules=selected.get(key);
+      if(!rules){rules=owingRulesByReach(changes,'tests',trust,observations);selected.set(key,rules);}
+      return targetsOwing(rules,'tests',target);
+    };
+    return {...decide(candidates,tracked,reach),acceptedRevision};
+  });
+}
 
 export function describeCoverage(result:CoverageResult,limit=40):string[]{
   const line=(gap:CoverageDecision)=>`    ${gap.path||'(the repository root)'} (${gap.tracked??'absent'}, ${gap.requirements.join('+')}, ${gap.phase} of ${gap.source}${gap.reason?': '+gap.reason:''}${gap.removal?'; removing '+gap.removal+' owes nothing':''})`;
@@ -342,6 +355,7 @@ export function describeCoverage(result:CoverageResult,limit=40):string[]{
   const owners=new Map<string,number>();for(const {probe} of result.explained)owners.set(probe.owner,(owners.get(probe.owner)??0)+1);
   const lines=[`  ${result.captures.length} captures; ${result.reached.length+result.missed.length} candidate(s) a commit can change: ${result.reached.length} reached by selection, ${result.missed.length} missed;`
     +` ${result.untracked.length} outside every commit (${[...states].map(([state,count])=>count+' '+state).join(', ')||'none'})`];
+  if(result.acceptedRevision)lines.unshift('  Rust selector accepted main at '+result.acceptedRevision);
   if(owners.size)lines.push(`  ${result.explained.length} explained absences (${[...owners].map(([owner,count])=>`${count} ${owner}`).join(', ')})`);
   if(result.missed.length){
     lines.push('  missing Rust test input coverage (declare the inputs in '+RUST_RUNTIME_DECLARATIONS+'):');
@@ -358,8 +372,8 @@ runAsCommand(import.meta.url,async()=>{
     console.error('usage: rust-input-coverage.ts <absolute trace directory> <absolute report directory> | --reports <absolute report directory>');exitCommand(2);return;
   }
   const root=git(process.cwd(),['rev-parse','--show-toplevel']).trim(),tracked=trackedPaths(root);
-  const result=again?await coverageOfReports({root,reports,tracked,reach:testReach})
-    :await coverageOfCaptures({root,captures:traceCaptures(root,trace!),reports,targets:declaredRustInputs(root),tracked,reach:testReach,pool:capturePool(),register:registerCommandCloser});
+  const result=again?await coverageOfReports({root,reports,tracked})
+    :await coverageOfCaptures({root,captures:traceCaptures(root,trace!),reports,targets:declaredRustInputs(root),tracked,pool:capturePool(),register:registerCommandCloser});
   durableRecord(join(reports,'coverage.json'),{version:2,...result});
   for(const line of describeCoverage(result))console.log(line);
   exitCommand(result.missed.length?1:0);

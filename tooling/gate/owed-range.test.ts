@@ -4,7 +4,7 @@ import {assignTestValues,fixtureEnvironment} from "./test-environment.ts";
 import {oracleWorkspaceEnvironment,privateDependencyCache} from "../differential/oracle-workspace-fixture.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { readProcessStat } from "../differential/process-stat/main.ts";
@@ -24,6 +24,72 @@ import {ownMemory} from "./test-memory.ts";
 import {toolingSliceArgs} from "./tooling-slice.ts";
 import {ownedProcessGroup} from "./process-group.ts";
 import {smallSelectorRepository as fixtureRepository} from "./selector-repository-fixture.ts";
+import {RUST_SELECTOR_RECORD} from "./rust-selector-record.ts";
+import {testScratch} from "./test-scratch.ts";
+
+test('coverage selector keeps its accepted revision and record when main moves',t=>{
+  const repo=testScratch(t,'coverage-selector'),env=fixtureEnvironment(t);
+  const git=(...args:string[])=>execFileSync('git',gitArguments(args),{cwd:repo,env,encoding:'utf8'}).trim();
+  git('init','-q','-b','main');
+  mkdirSync(dirname(join(repo,RUST_SELECTOR_RECORD)),{recursive:true});
+  writeFileSync(join(repo,RUST_SELECTOR_RECORD),'first record\n');
+  git('add','--',RUST_SELECTOR_RECORD);git('commit','-qm','first record');
+  const accepted=git('rev-parse','HEAD'),blob=git('rev-parse','HEAD:'+RUST_SELECTOR_RECORD);
+  const digest=createHash('sha256').update('first record\n').digest('hex');
+  const same=git('commit-tree',git('write-tree'),'-p',accepted,'-m','same record at a new revision');
+  assert.equal(git('rev-parse',same+':'+RUST_SELECTOR_RECORD),blob);
+  writeFileSync(join(repo,RUST_SELECTOR_RECORD),'second record\n');
+  git('add','--',RUST_SELECTOR_RECORD);
+  const changed=git('commit-tree',git('write-tree'),'-p',accepted,'-m','new record at a new revision');
+  assert.notEqual(git('rev-parse',changed+':'+RUST_SELECTOR_RECORD),blob);
+  git('switch','-qc','coverage');
+  const script=`
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {existsSync,readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {withCoverageSelector} from ${JSON.stringify(new URL('./owed-range.ts',import.meta.url).href)};
+import {rustSelectorRecordAtBlob} from ${JSON.stringify(new URL('./rust-selector.ts',import.meta.url).href)};
+import {describeCoverage} from ${JSON.stringify(new URL('./rust-input-coverage.ts',import.meta.url).href)};
+const root=process.cwd();
+const next=process.argv[1];
+let tree;
+const result=withCoverageSelector(root,(trust,acceptedRevision)=>{
+  assert.equal(trust.acceptedRustRecordBlob,${JSON.stringify(blob)});
+  assert.equal(trust.projectBase.revision,${JSON.stringify(accepted)});
+  tree=trust.projectBase.tree;
+  if(next)execFileSync('git',['--no-optional-locks','update-ref','refs/heads/main',next]);
+  const record=rustSelectorRecordAtBlob(root,trust);
+  assert.equal(record.blob,trust.acceptedRustRecordBlob);
+  assert.equal(record.sha256,${JSON.stringify(digest)});
+  assert.equal(readFileSync(join(tree,${JSON.stringify(RUST_SELECTOR_RECORD)}),'utf8'),'first record\\n');
+  return {acceptedRevision,captures:[],missed:[],reached:[],untracked:[],explained:[]};
+});
+assert.equal(existsSync(tree),false);
+process.stdout.write(JSON.stringify({acceptedRevision:result.acceptedRevision,line:describeCoverage(result)[0]}));
+`;
+  const run=(next='')=>spawnSync(process.execPath,['--input-type=module','-e',script,next],{cwd:repo,env,encoding:'utf8'});
+  for(const next of ['',same,changed]){
+    const decision=run(next);
+    assert.equal(decision.status,0,decision.stderr);
+    assert.deepEqual(JSON.parse(decision.stdout),{acceptedRevision:accepted,line:'  Rust selector accepted main at '+accepted});
+    assert.equal(git('rev-parse','refs/heads/main'),next||accepted);
+    assert.equal(git('for-each-ref','--format=%(refname)','refs/nts-selector/'),'');
+    if(next)git('update-ref','refs/heads/main',accepted,next);
+  }
+  git('update-ref','-d','refs/heads/main',accepted);
+  const missing=run();
+  assert.equal(missing.status,1,missing.stderr);
+  assert.match(missing.stderr,/accepted revision refs\/heads\/main is unavailable/);
+  assert.equal(missing.stdout,'');
+  git('update-ref','refs/heads/main',accepted);
+  // Keep the accepted tree readable while making its immutable record unavailable.
+  renameSync(join(repo,'.git/objects',blob.slice(0,2),blob.slice(2)),join(repo,'saved-blob'));
+  const unreadable=run();
+  assert.equal(unreadable.status,1,unreadable.stderr);
+  assert.match(unreadable.stderr,new RegExp('accepted record blob '+blob+' at '+accepted+' is unavailable'));
+  assert.equal(unreadable.stdout,'');
+});
 
 test('selector questions retain the infrastructure owner bound and classify ordinary exits separately',()=>{
   const requests:{command:string;args:readonly string[]}[]=[];

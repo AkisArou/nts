@@ -21,10 +21,11 @@ const RECORD_COMMAND=relative(ROOT,fileURLToPath(new URL('./rust-selector-write.
 type Fixture=Parameters<typeof oracleWorkspaceFixture>[0];
 
 /** The real selector and installer, with one independent Rust input owner. */
-export function smallSelectorRepository(t:Fixture,repo:string,env:NodeJS.ProcessEnv,options:{ignoredRuntimeInput?:string}={}){
+export function smallSelectorRepository(t:Fixture,repo:string,env:NodeJS.ProcessEnv,options:{ignoredRuntimeInput?:string;coverage?:boolean}={}){
   mkdirSync(repo,{recursive:true});
   const entries:InputEntry[]=[fixtureInput(new URL('./owed.mjs',import.meta.url),{dataNamespaces:{}}),...LINKER_INPUTS.map(url=>relative(ROOT,fileURLToPath(url))),
     ...SELECTOR_POLICY_DATA.map(path=>({kind:'file' as const,url:fileInput(pathToFileURL(join(ROOT,path)))}))];
+  if(options.coverage)entries.push(fixtureInput(new URL('./rust-input-coverage.ts',import.meta.url),{dataNamespaces:{}}));
   const copied=copyModuleClosure(entries,repo);
   const {cache}=oracleWorkspaceFixture(t,repo,{source:ROOT,mode:'private',coldInstall:true});
   corporaFixture(join(repo,'third_party','fixture-corpora'),repo,[repo],env);
@@ -48,18 +49,29 @@ ${names.map(name=>'step "'+name+'" '+(commands[name]??'true')).join('\n')}
 `);
   put('tooling/gate/run.mjs','');put('tooling/gate/tooling-test-exclusions.json','[]');
   put('tooling/control.test.ts',"import {test} from 'node:test';test('owned selector fixture',()=>{});\n");
-  put('Cargo.toml','[package]\nname="selector-range-control"\nversion="0.0.0"\nedition="2021"\n[workspace]\n');
+  const harnessManifest=options.coverage?'autotests = false\n[[test]]\nname = "integration"\npath = "tests/integration.rs"\n':'';
+  put('Cargo.toml','[package]\nname="selector-range-control"\nversion="0.0.0"\nedition="2021"\n'+harnessManifest+'[workspace]\n');
   put('src/lib.rs','');put('docs/runtime-input.txt','one runtime input\n');
-  const inventory=cargoRuntimeTargets(repo);assert.equal(inventory.length,1);assert.equal(inventory[0]!.source,'src/lib.rs');
-  const {source,name,kind}=inventory[0]!;
-  put(RUST_RUNTIME_DECLARATIONS,JSON.stringify({version:1,targets:[{target:{source,name,kind},declarations:{imports:[],assets:[{kind:'file',path:'../docs/runtime-input.txt'},
-    ...(options.ignoredRuntimeInput?[{kind:'optional-file',path:'../'+options.ignoredRuntimeInput}]:[])]}}]}));
+  const coverageInput='data/runtime-input.txt';
+  if(options.coverage){
+    put('tests/integration.rs','#[path = "reader.rs"]\nmod reader;\n');
+    put('tests/reader.rs','#[test]\nfn reads_input() { std::fs::read("data/runtime-input.txt").unwrap(); }\n');
+    put(coverageInput,'input read by the integration test\n');
+  }
+  const inventory=cargoRuntimeTargets(repo);
+  assert.deepEqual(inventory.map(row=>row.source).sort(),options.coverage?['src/lib.rs','tests/integration.rs']:['src/lib.rs']);
+  const assets=[{kind:'file',path:'../docs/runtime-input.txt'},
+    ...(options.ignoredRuntimeInput?[{kind:'optional-file',path:'../'+options.ignoredRuntimeInput}]:[])];
+  const targets=inventory.map(({source,name,kind})=>({target:{source,name,kind},declarations:{imports:[],assets:source==='src/lib.rs'?assets:[]}}));
+  const readers=options.coverage?[{source:'tests/reader.rs',declarations:{imports:[],assets:[{kind:'file',path:'../'+coverageInput}]}}]:undefined;
+  put(RUST_RUNTIME_DECLARATIONS,JSON.stringify({version:1,targets,readers}));
   rmSync(join(repo,RUST_SELECTOR_RECORD),{force:true});
   // The staging owner supplies membership, including protected recipe code.
   // Private overrides are committed after that copy, never reconstructed from
   // a second handwritten module list or the source tree's index blobs.
   git('add','-f','--',...copied.filter(path=>path!==RUST_SELECTOR_RECORD&&existsSync(join(repo,path))),
-    ...['.gitignore','Cargo.toml','Cargo.lock','src/lib.rs','docs/runtime-input.txt','tooling/control.test.ts',RUST_RUNTIME_DECLARATIONS].filter(path=>existsSync(join(repo,path))));
+    ...['.gitignore','Cargo.toml','Cargo.lock','src/lib.rs','docs/runtime-input.txt','tooling/control.test.ts',RUST_RUNTIME_DECLARATIONS,
+      'tests/integration.rs','tests/reader.rs',coverageInput].filter(path=>existsSync(join(repo,path))));
   git('commit','-qm','one-crate selector source and actual policy');
   // The records run's own command, in the fixture's installation environment.
   execFileSync(process.execPath,[RECORD_COMMAND,'--write'],{cwd:repo,env:launch,stdio:['ignore','pipe','pipe']});

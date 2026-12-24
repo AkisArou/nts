@@ -16,6 +16,9 @@ import {coverageOfCaptures,coverageOfReports,decide,describeCoverage,trackedFrom
 import {spawnTest,waitFor} from './test-wait.ts';
 import {standIns} from './rust-input-coverage-pool-fixture.ts';
 import {gitArguments} from './git-arguments/main.ts';
+import {copyModuleClosure} from './module-closure-fixture.ts';
+import {fixtureInput} from './reader-inputs/main.ts';
+import {generatedJavaScript} from './generated-javascript.ts';
 
 const snapshot=(files:string[]):InputSnapshot=>({files,ownedFiles:files,moduleFiles:[],hostFiles:[],placingFiles:files,stagingFiles:files,directories:[],optionalFiles:[],memberships:[],projectMatches:[],observations:[]});
 const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
@@ -487,6 +490,66 @@ test('a listing of the repository root is decided like any listed directory',()=
   assert.deepEqual(asked,['+'+MEMBERSHIP_PROBE,'-top.md']);
   assert.deepEqual(result.missed.map(gap=>[gap.path,gap.removal]),[['','top.md']]);
   assert.match(describeCoverage({...result,captures:[]}).join('\n'),/\(the repository root\) \(directory, enumeration/);
+});
+
+test('one coverage decision shares observations, deletion source and rules across questions',t=>{
+  const root=testScratch(t,'coverage-session'),env=fixtureEnvironment(t);
+  const entry=new URL('./rust-input-coverage.ts',import.meta.url);
+  copyModuleClosure([fixtureInput(entry,{dataNamespaces:{}})],root);
+  // The range's real Git source owner and coverage logic remain in place.
+  // Mark the boundaries where the selector would derive and ask its graph.
+  writeFileSync(join(root,'tooling/gate/owed.mjs'),generatedJavaScript(`
+import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {join} from 'node:path';
+export const sessions=[];
+export function selectorObservations(trust){
+  const observed={trust,calls:[]};
+  sessions.push(observed);
+  return observed;
+}
+export function owingRulesByReach(changes,_step,trust,observed){
+  assert.equal(observed,sessions.at(-1));
+  assert.equal(observed.trust,trust);
+  for(const change of changes){
+    if(change.deleted)assert.ok(existsSync(join(trust.projectBase.tree,change.path)));
+    observed.calls.push(change);
+  }
+  return ['session '+sessions.length];
+}
+export function targetsOwing(rules){return rules;}
+`));
+  writeFiles(root,['cases/a','cases/b']);
+  const git=(...args:string[])=>{
+    const answer=spawnTest('git',gitArguments(args),{cwd:root,env,encoding:'utf8'});
+    assert.equal(answer.status,0,answer.stderr);return answer.stdout.trim();
+  };
+  git('init','-q','-b','main');
+  git('add','--','cases');git('commit','-qm','coverage deletion sources');
+  const revision=git('rev-parse','HEAD');
+  const result=spawnTest(process.execPath,['--input-type=module','-e',`
+import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {decideCoverage,describeCoverage,trackedFrom} from './tooling/gate/rust-input-coverage.ts';
+import {sessions} from './tooling/gate/owed.mjs';
+const tracked=trackedFrom(['cases/a','cases/b'],{present:()=>true,ignored:()=>new Set()});
+const candidates=['first.rs','second.rs'].map(source=>({
+  path:'cases',tracked:'directory',kind:'endpoint',source,phase:'test-runtime',requirements:['enumeration'],reason:null,
+}));
+for(const index of [1,2]){
+  const result=decideCoverage(process.cwd(),candidates,tracked);
+  assert.equal(result.acceptedRevision,${JSON.stringify(revision)});
+  assert.match(describeCoverage({...result,captures:[]}).join('\\n'),/accepted main at ${revision}/);
+  assert.deepEqual(result.reached.map(row=>row.reachedBy),['session '+index,'session '+index]);
+  assert.equal(sessions.length,index);
+  const {trust,calls}=sessions.at(-1);
+  assert.equal(trust.acceptedRustRecordBlob,null);
+  assert.equal(existsSync(trust.projectBase.tree),false);
+  assert.deepEqual(calls.map(change=>change.path),['cases/nts-rust-input-coverage-probe','cases/a','cases/b']);
+}
+assert.notEqual(sessions[0].trust.projectBase.tree,sessions[1].trust.projectBase.tree);
+`],{cwd:root,env,encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
 });
 
 test('a lookup of an absent path a commit could add owes the tests on that addition; an ignored one is reported',()=>{

@@ -17,17 +17,18 @@ const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const RECORD_INPUT=optionalFile(new URL('../../results/gate-inputs/rust-runtime.json',import.meta.url));
 const recordPath=(root:string)=>join(root,relative(fileURLToPath(new URL('../..',import.meta.url)),fileURLToPath(RECORD_INPUT)));
 type AcceptedRecordIdentity={revision:string;blob:string};
+type AcceptedRevision={revision:string;blob:string|null};
 const validObjectId=(value:string)=>/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 function recordGit(root:string,probe:InfrastructureProbe){
   return (args:string[],maxBuffer=4096)=>probe({purpose:'accepted Rust selector record',command:'git',args:gitArguments(args),cwd:root,maxBuffer,exits:'classify'});
 }
-function recordIdentity(root:string,reference:string,probe:InfrastructureProbe):AcceptedRecordIdentity|undefined{
+function recordIdentity(root:string,reference:string,probe:InfrastructureProbe):AcceptedRevision|undefined{
   const git=recordGit(root,probe),revision=git(['rev-parse','--verify','--quiet',reference]);
   if(revision.status===1)return undefined;
   if(revision.status!==0||!validObjectId(revision.stdout.trim()))throw Error('Rust selector accepted revision is unavailable: '+revision.stderr);
   const pinned=revision.stdout.trim(),entry=git(['ls-tree','-z',pinned,'--',RUST_SELECTOR_RECORD]);
-  if(entry.status!==0)throw Error('Rust selector accepted tree is unavailable: '+entry.stderr);
-  if(entry.stdout==='')return undefined;
+  if(entry.status!==0)throw Error('Rust selector accepted tree '+pinned+' is unavailable: '+entry.stderr);
+  if(entry.stdout==='')return {revision:pinned,blob:null};
   const row=/^100644 blob ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/.exec(entry.stdout);
   if(!row||row[2]!==RUST_SELECTOR_RECORD)throw Error('Rust selector accepted record is not one regular Git blob');
   return {revision:pinned,blob:row[1]!};
@@ -35,14 +36,24 @@ function recordIdentity(root:string,reference:string,probe:InfrastructureProbe):
 /** The source selection owner acquires this identity once, before creating
  * private endpoints. No candidate or environment supplies accepted authority. */
 export function acceptedRustSelectorIdentity(root:string,probe:InfrastructureProbe=infrastructureProbe):AcceptedRecordIdentity|undefined{
-  return recordIdentity(root,'refs/heads/main',probe);
+  const identity=recordIdentity(root,'refs/heads/main',probe);
+  return identity?.blob?{revision:identity.revision,blob:identity.blob}:undefined;
 }
 function recordBody(root:string,identity:AcceptedRecordIdentity,probe:InfrastructureProbe):TrustedRustSelectorRecord{
   const git=recordGit(root,probe),size=git(['cat-file','-s',identity.blob]);
-  if(size.status!==0||!/^\d+\n$/.test(size.stdout)||Number(size.stdout)>MAX_RUST_SELECTOR_RECORD_BYTES)throw Error('Rust selector accepted record exceeds its bounded blob contract');
+  if(size.status!==0)throw Error('Rust selector accepted record blob '+identity.blob+' at '+identity.revision+' is unavailable: '+size.stderr.trim());
+  if(!/^\d+\n$/.test(size.stdout)||Number(size.stdout)>MAX_RUST_SELECTOR_RECORD_BYTES)throw Error('Rust selector accepted record exceeds its bounded blob contract');
   const body=git(['cat-file','blob',identity.blob],MAX_RUST_SELECTOR_RECORD_BYTES+1);
-  if(body.status!==0||Buffer.byteLength(body.stdout)!==Number(size.stdout))throw Error('Rust selector accepted record blob is incomplete');
+  if(body.status!==0||Buffer.byteLength(body.stdout)!==Number(size.stdout))throw Error('Rust selector accepted record blob '+identity.blob+' at '+identity.revision+' is incomplete');
   return {...identity,sha256:hash(body.stdout)};
+}
+/** Coverage requires an accepted revision, including when it has no record.
+ * Verify any record by its immutable blob before the session can publish. */
+export function acceptedRustSelectorSnapshot(root:string):AcceptedRevision{
+  const identity=recordIdentity(root,'refs/heads/main',infrastructureProbe);
+  if(!identity)throw Error('Rust selector accepted revision refs/heads/main is unavailable');
+  if(identity.blob!==null)recordBody(root,{revision:identity.revision,blob:identity.blob},infrastructureProbe);
+  return identity;
 }
 export function acceptedRustSelectorRecord(root:string,probe:InfrastructureProbe=infrastructureProbe):TrustedRustSelectorRecord|undefined{
   const identity=acceptedRustSelectorIdentity(root,probe);return identity?recordBody(root,identity,probe):undefined;
@@ -55,7 +66,7 @@ export function rustSelectorRecordAtBlob(root:string,trust:RustSelectorTrust,pro
   if(blob===null)return undefined;
   if(!validObjectId(blob))throw Error('Rust selector accepted blob input is malformed');
   const identity=recordIdentity(root,'HEAD',probe);
-  return identity?.blob===blob?recordBody(root,identity,probe):undefined;
+  return identity?.blob===blob?recordBody(root,{revision:identity.revision,blob},probe):undefined;
 }
 
 type KeyOptions=Parameters<typeof validateRustSelectorKey>[1];

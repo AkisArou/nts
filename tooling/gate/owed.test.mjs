@@ -29,7 +29,7 @@ import {checkedInventoryOutput} from './landing-inventory-output.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 import {discoverToolingTests,validateToolingCompilerReads} from './tooling-discovery.ts';
 import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
-import {fullSelectorRepository} from './selector-repository-fixture.ts';
+import {fullSelectorRepository,smallSelectorRepository} from './selector-repository-fixture.ts';
 import {withCommittedSelectorSource} from './owed-range.ts';
 import {linkTree} from '../inputs/linker.ts';
 import {cargoBuildInputs,cargoCompileInventory,rustIncludes} from './rust-compile-inputs.ts';
@@ -1318,19 +1318,27 @@ test("Rust compile readers survive documentation, classification and result prec
   assert.ok(!gateSteps(owed([{path:'docs/unrelated.md',added:false}],undefined,observations)).includes('tests'));
 });
 
-test("rust-inputs' reach counts a test's open only for a change that owes that test's target",async()=>{
-  const {testReach}=await import("./rust-input-coverage.ts");
-  const root=fileURLToPath(new URL('../..',import.meta.url)),trust=rustSelectorTrust(root);
-  assert.equal(readDependencyCatalog(trust.dependencyCatalog??null,root).state,"current","the tree's installation catalog is current (node tooling/inputs/linker.ts work)");
-  const change=[{path:"compiler/core/tests/memory_analysis.rs",added:false}];
-  // The harness case owes its own harness: its tests' opens are reached.
-  assert.ok(policy.owingByReach(change,"tests",trust,"compiler/core/tests/integration_memory.rs").length>0);
-  // A target the change narrows out never vouches for a path its test opened.
-  assert.deepEqual(policy.owingByReach(change,"tests",trust,"compiler/codegen/c/tests/integration.rs"),[]);
-  assert.ok(policy.owingByReach(change,"tests",trust).length>0,"the step alone is owed");
-  // The production reach the coverage step uses gives the same answers.
-  assert.deepEqual(testReach(change,"compiler/codegen/c/tests/integration.rs"),[]);
-  assert.ok(testReach(change,"compiler/core/tests/integration_memory.rs").length>0);
+test("rust-inputs' reach counts a test's open only for a change that owes that test's target",t=>{
+  const root=testScratch(t,"coverage-targets");
+  const {env}=smallSelectorRepository(t,root,fixtureEnvironment(t),{coverage:true});
+  const script=`
+import assert from 'node:assert/strict';
+import {owingByReach} from './tooling/gate/owed.mjs';
+import {decideCoverage,trackedFrom} from './tooling/gate/rust-input-coverage.ts';
+const path='data/runtime-input.txt',change=[{path,added:false}];
+const reader='tests/integration.rs',unrelated='src/lib.rs';
+assert.ok(owingByReach(change,'tests',undefined,reader).length>0);
+assert.deepEqual(owingByReach(change,'tests',undefined,unrelated),[]);
+assert.ok(owingByReach(change,'tests').length>0);
+const tracked=trackedFrom([path],{present:()=>true,ignored:()=>new Set()});
+const result=decideCoverage(process.cwd(),[unrelated,reader].map(source=>({
+  path,source,tracked:'file',kind:'endpoint',phase:'test-runtime',requirements:['metadata:stat'],reason:null,
+})),tracked);
+assert.deepEqual(result.missed.map(row=>row.source),[unrelated]);
+assert.deepEqual(result.reached.map(row=>row.source),[reader]);
+`;
+  const run=spawnTest(process.execPath,['--input-type=module','-e',script],{cwd:root,env,encoding:'utf8'});
+  assert.equal(run.status,0,run.stdout+run.stderr);
 });
 
 test("every nested tooling test owes its recursive collector without an unknown-path full gate",()=>{

@@ -29,7 +29,7 @@ import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import type {Context} from './environment-types.ts';
 import {durableRecord} from './durable-record.ts';
 import {DIAGNOSTIC_ONLY_PREFIX,ToolingInstrumentError,diskFull,publishStepInstrument,publishToolingFailure} from './step-result.ts';
-import {coverageOfCaptures,traceCaptures,declaredRustInputs,trackedPaths,describeCoverage,testReach} from './rust-input-coverage.ts';
+import {coverageOfCaptures,traceCaptures,declaredRustInputs,trackedPaths,describeCoverage} from './rust-input-coverage.ts';
 import {withoutStepInstrument} from './canonical-environment.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
 import {gitArguments} from './git-arguments/main.ts';
@@ -46,7 +46,7 @@ async function measureCoverage(trace:string,reports:string,record:string){
   // The step's slots, idle once its tests end, validate the captures at once.
   // Registered after the capture's closer, the pool drains before the capture
   // its workers read and write is removed.
-  const result=await coverageOfCaptures({root,captures,reports,targets,tracked,reach:testReach,pool:capturePool(),register:registerCommandCloser});
+  const result=await coverageOfCaptures({root,captures,reports,targets,tracked,pool:capturePool(),register:registerCommandCloser});
   durableRecord(record,{version:1,...result});
   return {lines:describeCoverage(result),missedPaths:[...new Set(result.missed.map(gap=>gap.path||'.'))].sort()};
 }

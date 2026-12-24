@@ -2769,10 +2769,11 @@ export function owingByReach(changes, step, options, target) {
  * asking about many targets for one change selects once.
  * @param {readonly {path:string,added?:boolean,deleted?:boolean,sameMode?:boolean,least?:boolean}[]} changes
  * @param {string} step
- * @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options]
+ * @param {StepSelectorOptions} [options]
+ * @param {SelectorObservations} [observations]
  * @returns {{name:string,full?:boolean,steps:readonly string[],rust?:string[]|"all"}[]} */
-export function owingRulesByReach(changes, step, options) {
-  const rules = /** @type {{name:string,full?:boolean,steps:readonly string[],rust?:string[]|"all"}[]} */ (owed(changes, options));
+export function owingRulesByReach(changes, step, options, observations) {
+  const rules = /** @type {{name:string,full?:boolean,steps:readonly string[],rust?:string[]|"all"}[]} */ (owed(changes, options, observations));
   return rules.filter(rule => rule.name !== ALWAYS.name && !rule.name.startsWith('installation inputs unknown') && (rule.full || rule.steps.includes(step)));
 }
 

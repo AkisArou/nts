@@ -18,7 +18,8 @@ import {cargoWorkspace,resolveInCandidate,type AbsentFromCandidate} from "./cand
 import {committedChanges,type PathChange} from "./change-paths.ts";
 import {linkTree} from "../inputs/linker.ts";
 import {cargoConfigurationFailure,withCargoConfigurationSync} from './cargo.ts';
-import {acceptedRustSelectorIdentity,type RustSelectorTrust} from "./rust-selector.ts";
+import {acceptedRustSelectorIdentity,acceptedRustSelectorSnapshot,type RustSelectorTrust} from "./rust-selector.ts";
+import {selectorDependencyCatalog} from "./rust-selector-inputs.ts";
 import {readRustRecordDecision,type RustRecordDecision,type RustRecordDecisionAtRevision} from './rust-selector-decision.ts';
 import {installationCatalogTrust,installationCatalogPath,installationIdentityPath,installationPins} from '../inputs/dependency-inputs.ts';
 import {readDependencyCatalogTrust,InvalidInstallationCatalog} from '../inputs/dependency-catalog.ts';
@@ -340,6 +341,14 @@ export function withCommittedSelectorSource<T>(repo:string,operation:(source:Com
     const tree=sources.prepare(0),dependencyCatalog=infrastructure('selector committed installation catalog identity',()=>installationCatalogTrust(sources.shared,tree,installation));
     return operation({tree,revision,dependencyCatalog});
   },installation);
+}
+
+/** Coverage asks current-tree rules, with one committed HEAD for deletion
+ * comparisons and one accepted main snapshot for the decision. */
+export function withCoverageSelector<T>(repo:string,operation:(trust:EndpointTrust,acceptedRevision:string)=>T):T{
+  const accepted=infrastructure('coverage selector accepted record identity',()=>acceptedRustSelectorSnapshot(repo));
+  const dependencyCatalog=infrastructure('coverage selector installation catalog identity',()=>selectorDependencyCatalog(repo));
+  return withCommittedSelectorSource(repo,projectBase=>operation({acceptedRustRecordBlob:accepted.blob,dependencyCatalog,projectBase},accepted.revision));
 }
 
 /** One endpoint question for the fan-out: its tree, revision and stdin. */
