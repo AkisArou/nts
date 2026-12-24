@@ -3775,7 +3775,7 @@ fn jdk_reads() -> Result<Vec<(String, Utf8PathBuf)>> {
     ])
 }
 
-/// The variables the `java` launcher and HotSpot read options from: a
+/// The variables the `java` launcher and the JVM read options from: a
 /// `-Djava.home=` in any of them makes `java` report a JDK other than the
 /// one it is (`java_home_of`).
 const JVM_OPTION_VARIABLES: [&str; 3] = ["JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"];
