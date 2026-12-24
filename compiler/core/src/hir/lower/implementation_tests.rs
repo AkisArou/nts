@@ -561,12 +561,491 @@ fn constructorless_initialization_keeps_every_ancestor() {
     probe.hierarchy = &hierarchy;
     for depth in [8, 80] {
         assert_eq!(
-            probe.constructorless_ancestors(Some(TypeId(depth))),
+            probe.initialisers_this_site_owes(TypeId(depth), None),
             (0..=depth).map(TypeId).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            probe.initialisers_this_site_owes(TypeId(depth), Some(TypeId(0))),
+            (1..=depth).map(TypeId).collect::<Vec<_>>()
         );
         assert!(probe.extends(TypeId(depth), TypeId(0)));
     }
-    assert_eq!(probe.constructorless_ancestors(None), Vec::<TypeId>::new());
+}
+
+fn snapshot_class_project(
+    name: &str,
+    source: &str,
+) -> crate::scratch::ScratchValue<SemanticSnapshot> {
+    let dir = crate::scratch::ScratchDir::in_target(name);
+    let config = dir.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"files":["main.ts"],"compilerOptions":{"target":"ES2022","strict":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.ts"), source).unwrap();
+    let semantic = nts_frontend_ts::Frontend::new(dir.as_path())
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(&config)
+        .unwrap();
+    assert!(!semantic.has_errors(), "{:?}", semantic.diagnostics);
+    dir.map(|_| semantic)
+}
+
+#[test]
+fn super_through_an_implicit_middle_reaches_the_authored_raiser() {
+    let semantic = snapshot_class_project(
+        "implicit-super-raising",
+        "class Base { constructor(n: number) { if (n < 0) throw n; } }
+         class Middle extends Base { value = 1; }
+         const Parent: new (n: number) => Middle = Middle;
+         class Leaf extends Parent { constructor(n: number) { super(n); } }
+         export function make(n: number): number { return new Leaf(n).value; }
+         export function catchLeaf(n: number): number {
+             try { return new Leaf(n).value; } catch { return -1; }
+         }",
+    );
+    let snapshot = super::LoweringSnapshot::new(&semantic);
+    let foreign = crate::hir::runtime::ForeignTable::default();
+    let (qualified, _) = super::qualified_names(&snapshot);
+    let hierarchy = super::collect_hierarchy(&snapshot, &foreign, &[], &qualified);
+    let mut probe = FuncBuilder::probe(&snapshot);
+    probe.hierarchy = &hierarchy;
+    let throwing = super::throwing_symbols(&snapshot, &probe);
+    for name in ["Base", "Middle", "Leaf", "make"] {
+        let symbol = snapshot
+            .symbols
+            .iter()
+            .position(|record| record.name.public_name() == Some(name))
+            .unwrap();
+        assert!(
+            throwing.any.contains(&u32::try_from(symbol).unwrap()),
+            "{name} can raise"
+        );
+    }
+    let super_call = super_constructor_call(&probe);
+    let constructor =
+        super::raising_copies::a_raising_callee_of(&snapshot, &probe, super_call).unwrap();
+    let owner = probe.enclosing_class(constructor).unwrap();
+    assert_eq!(probe.class_name(owner).as_deref(), Some("Base"));
+
+    let lowered = super::lower(&semantic);
+    let leaf = lowered
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == "Leaf#constructor@raises")
+        .expect("Leaf must have a raising constructor");
+    assert!(calls_directly(leaf, "Base#constructor@raises"));
+
+    // Drop the offered copy from the verifier's view of this authored call.
+    // The presence of an implicit middle does not exempt the call to Base.
+    probe.raises = true;
+    probe.throwing = &throwing.any;
+    let refusal = refusal_for_unchecked_call(&probe, super_call);
+    assert!(refusal.message.contains("Base#constructor"));
+}
+
+#[test]
+fn super_without_an_authored_ancestor_carries_a_throwing_initializer() {
+    let semantic = snapshot_class_project(
+        "constructorless-super-raising",
+        "let input = 0;
+         function read(n: number): number {
+             if (n < 0) throw new RangeError('negative');
+             return n + 1;
+         }
+         class Root { value = read(input); }
+         class Middle extends Root {}
+         class Leaf extends Middle { constructor() { super(); } }
+         export function make(n: number): number {
+             input = n;
+             try { return new Leaf().value; } catch { return 100; }
+         }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered.program.funcs.iter().any(|func| func.name == "make"),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    let leaf = lowered
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == "Leaf#constructor@raises")
+        .expect("Leaf must have a raising constructor");
+    assert!(calls_directly(leaf, "read@raises"));
+
+    let snapshot = super::LoweringSnapshot::new(&semantic);
+    let (qualified, _) = super::qualified_names(&snapshot);
+    let hierarchy = super::collect_hierarchy(
+        &snapshot,
+        &crate::hir::runtime::ForeignTable::default(),
+        &[],
+        &qualified,
+    );
+    let mut probe = FuncBuilder::probe(&snapshot);
+    probe.hierarchy = &hierarchy;
+    let throwing = super::throwing_symbols(&snapshot, &probe);
+    probe.raises = true;
+    probe.throwing = &throwing.any;
+    probe
+        .a_raising_body_carries_this_call(super_constructor_call(&probe))
+        .unwrap();
+    let read = snapshot
+        .call_targets
+        .keys()
+        .copied()
+        .find(|call| {
+            super::raising_copies::a_raising_callee_of(&snapshot, &probe, *call)
+                .and_then(|callee| probe.declared_name(callee))
+                .as_deref()
+                == Some("read")
+        })
+        .unwrap();
+    refusal_for_unchecked_call(&probe, read);
+}
+
+fn super_constructor_call(probe: &FuncBuilder) -> NodeId {
+    probe
+        .snapshot
+        .call_targets
+        .keys()
+        .copied()
+        .find(|at| {
+            probe
+                .invocation(*at)
+                .is_some_and(|call| probe.kind_of(call.callee) == Some(syntax::SUPER_KEYWORD))
+        })
+        .unwrap()
+}
+
+fn refusal_for_unchecked_call(probe: &FuncBuilder, call: NodeId) -> super::Diagnostic {
+    let refusal = probe.a_raising_body_carries_this_call(call).unwrap_err();
+    assert_eq!(refusal.code, "NTS1001");
+    assert_eq!(refusal.primary, probe.location(call));
+    assert!(refusal.message.contains("callee cannot carry one"));
+    refusal
+}
+
+#[test]
+fn super_in_an_arrow_uses_the_field_initializers_home() {
+    let semantic = snapshot_class_project(
+        "arrow-super-in-field",
+        "class Base {
+             constructor(public value: number) {}
+             score(n: number): number { return this.value + n; }
+         }
+         class Middle extends Base {
+             valueFromSuper = (() => super.score(this.value))();
+             override score(n: number): number { return 100 + this.value + n; }
+         }
+         class Leaf extends Middle {
+             constructor(n: number) { super(n); }
+         }
+         export function make(n: number): number { return new Leaf(n).valueFromSuper; }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered.program.funcs.iter().any(|func| func.name == "make"),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    assert!(
+        lowered
+            .program
+            .funcs
+            .iter()
+            .any(|func| calls_directly(func, "Base#score")),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+}
+
+#[test]
+fn super_in_a_nested_class_expression_uses_the_inner_home() {
+    let semantic = snapshot_class_project(
+        "nested-class-expression-super",
+        "class OuterBase { score(n: number): number { return 100 + n; } }
+         class InnerBase { score(n: number): number { return 3 + n; } }
+         class Outer extends OuterBase {
+             override score(n: number): number {
+                 const Inner = class Local extends InnerBase {
+                     override score(n: number): number { return super.score(n); }
+                 };
+                 return new Inner().score(n);
+             }
+         }
+         export function make(n: number): number { return new Outer().score(n); }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered.program.funcs.iter().any(|func| func.name == "make"),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    assert!(
+        lowered
+            .program
+            .funcs
+            .iter()
+            .any(|func| calls_directly(func, "InnerBase#score")),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+}
+
+fn calls_directly(func: &super::Func, target: &str) -> bool {
+    func.values.iter().any(|op| {
+        matches!(&op.kind, super::OpKind::Call { callee: super::Callee::Direct(name), .. } if name == target)
+    })
+}
+
+#[test]
+fn super_field_accessors_carry_only_the_selected_raises() {
+    let semantic = snapshot_class_project(
+        "super-field-accessor-raises",
+        "class Base {
+             written = 0;
+             constructor(public n: number) {}
+             get x(): number { if (this.n < 0) throw this.n; return this.n; }
+             set x(v: number) { this.written = v; }
+             get y(): number { return this.written; }
+             set y(v: number) { if (v < 0) throw v; this.written = v; }
+         }
+         class Middle extends Base { read = super.x; write = (super.y = this.n); }
+         class Leaf extends Middle { constructor(n: number) { super(n); } }
+         export function make(n: number): number {
+             try { return new Leaf(n).written; } catch { return 100; }
+         }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered.program.uncompiled.is_empty(),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    let leaf = lowered
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == "Leaf#constructor@raises")
+        .expect("Leaf must have a raising constructor");
+    for (raising, ordinary) in [
+        ("Base#get x@raises", "Base#get x"),
+        ("Base#set y@raises", "Base#set y"),
+    ] {
+        assert!(calls_directly(leaf, raising), "{raising}");
+        assert!(!calls_directly(leaf, ordinary), "{ordinary}");
+        assert!(
+            leaf.blocks.iter().any(|block| {
+                block.ops.iter().enumerate().any(|(index, &op)| {
+                    matches!(&leaf.value(op).kind, super::OpKind::Call {
+                    callee: super::Callee::Direct(name), ..
+                } if name == raising)
+                        && super::raising_calls::raise_test(
+                            leaf,
+                            &block.ops[index..],
+                            &block.terminator,
+                        )
+                        .is_some()
+                })
+            }),
+            "{raising} must test for a raise before using its result"
+        );
+    }
+
+    let snapshot = super::LoweringSnapshot::new(&semantic);
+    let foreign = crate::hir::runtime::ForeignTable::default();
+    let (qualified, _) = super::qualified_names(&snapshot);
+    let hierarchy = super::collect_hierarchy(&snapshot, &foreign, &[], &qualified);
+    let mut probe = FuncBuilder::probe(&snapshot);
+    probe.hierarchy = &hierarchy;
+    let throwing = super::throwing_symbols(&snapshot, &probe);
+    probe.throwing = &throwing.any;
+    let mut refusals = Vec::new();
+    for index in 0..snapshot.nodes.len() {
+        let at = NodeId(u32::try_from(index).unwrap());
+        let mut handled = Vec::new();
+        if !probe.super_accessor_declarations(at).is_empty() {
+            let (_, refusal) = probe
+                .check_call_within(at, &mut handled, &mut None)
+                .unwrap();
+            refusals.push(refusal);
+        }
+    }
+    refusals.sort();
+    assert_eq!(
+        refusals,
+        [
+            "`Base#get x` has no raising copy",
+            "`Base#set y` has no raising copy"
+        ]
+    );
+}
+
+#[test]
+fn super_setter_uses_its_own_parameter_representation() {
+    let semantic = snapshot_class_project(
+        "super-setter-parameter",
+        "class Base {
+             constructor(public value: number) {}
+             get x(): unknown { return this.value; }
+             set x(n: number) { this.value = n; }
+         }
+         class Middle extends Base {
+             override get x(): number { return this.value; }
+             override set x(n: number) { super.x = n + 1; }
+         }
+         export function make(n: number): number {
+             const x = new Middle(n); x.x = n + 2; return x.value;
+         }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered.program.uncompiled.is_empty(),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    let setter = lowered
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == "Middle#set x")
+        .unwrap();
+    let args = setter
+        .values
+        .iter()
+        .find_map(|op| match &op.kind {
+            super::OpKind::Call {
+                callee: super::Callee::Direct(name),
+                args,
+                ..
+            } if name == "Base#set x" => Some(args),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        setter.values[args[1].0 as usize].ty,
+        super::HirType::Float { bits: 64 }
+    );
+}
+
+#[test]
+fn implicit_generic_fields_use_the_declaring_class_specialization() {
+    let semantic = snapshot_class_project(
+        "generic-implicit-super-fields",
+        "class Base<T> {
+             constructor(public value: T) {}
+             read(): T { return this.value; }
+             get x(): T { return this.value; }
+             set x(v: T) { this.value = v; }
+         }
+         class Middle<T> extends Base<T> { method = super.read(); getter = super.x; setter = (super.x = this.value); }
+         class Leaf extends Middle<number> { constructor(v: number) { super(v); } }
+         export function make(n: number): number {
+             const leaf = new Leaf(n);
+             return leaf.method + leaf.getter + leaf.setter;
+         }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered.program.uncompiled.is_empty(),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    let leaf = lowered
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == "Leaf#constructor")
+        .unwrap();
+    for (member, ty) in [
+        ("#read", super::HirType::Float { bits: 64 }),
+        ("#get x", super::HirType::Float { bits: 64 }),
+        ("#set x", super::HirType::Void),
+    ] {
+        assert!(
+            leaf.values.iter().any(|op| {
+                matches!(&op.kind, super::OpKind::Call { callee: super::Callee::Direct(name), .. }
+                if name.starts_with("Base<") && name.ends_with(member))
+                    && op.ty == ty
+            }),
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn generic_constructor_can_carry_a_constructor_free_chain() {
+    let semantic = snapshot_class_project(
+        "generic-constructor-free-super",
+        "let input = 0;
+         function read(n: number): number { if (n < 0) throw n; return n; }
+         class Base { value = read(input); }
+         class Middle extends Base {}
+         class Leaf<T> extends Middle { constructor(public t: T) { super(); } }
+         export function make(n: number): number {
+             input = n;
+             try { const x = new Leaf<number>(n); return x.value + x.t; } catch { return 100; }
+         }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered.program.uncompiled.is_empty(),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    let leaf = lowered
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name.starts_with("Leaf<") && func.name.ends_with("#constructor@raises"))
+        .expect("the concrete generic constructor must have a raising copy");
+    assert!(calls_directly(leaf, "read@raises"));
+}
+
+#[test]
+fn refusing_a_specialized_field_initializer_restores_the_caller_substitution() {
+    let semantic = snapshot_class_project(
+        "refused-specialized-field",
+        "class Base<T> { field = eval('1') as T; following = 'after' as unknown as T; }
+         export function make(): number { return new Base<number>().field; }",
+    );
+    let snapshot = super::LoweringSnapshot::new(&semantic);
+    let mut probe = FuncBuilder::probe(&snapshot);
+    let instance = crate::hir::generics::instantiations(&snapshot)
+        .into_values()
+        .flatten()
+        .next()
+        .unwrap();
+    let class = probe.class_declaration_at(instance.ty).unwrap();
+    let declared = super::instance_type_of(&snapshot, class).unwrap();
+    let param_ty = snapshot.type_arguments[&declared][0];
+    let initializers: Vec<_> = probe
+        .children(class)
+        .into_iter()
+        .filter_map(|member| super::class_members::instance_initializer(&probe, member))
+        .collect();
+    let [initializer, following] = initializers.as_slice() else {
+        panic!("expected both field initializers");
+    };
+    std::rc::Rc::make_mut(&mut probe.class_instances).insert(instance.ty, instance.substitution);
+    let caller_type = super::HirType::Managed(super::ManagedType::String);
+    probe.substitution.insert(param_ty, caller_type.clone());
+
+    let result = probe.with_class_substitution(instance.ty, |builder| {
+        assert_eq!(
+            builder.represent(param_ty),
+            Some(super::HirType::Float { bits: 64 })
+        );
+        builder.lower_expression(*initializer)
+    });
+    assert!(result.is_err(), "eval must be refused");
+    assert_eq!(probe.type_of(*following), Some(caller_type.clone()));
+    let value = probe.lower_expression(*following).unwrap();
+    assert_eq!(probe.values[value.0 as usize].ty, caller_type);
 }
 
 #[test]

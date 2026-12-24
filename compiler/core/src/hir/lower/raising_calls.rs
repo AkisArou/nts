@@ -267,6 +267,19 @@ impl FuncBuilder<'_> {
         // "laying `doubled` out as a field and emitting a load for `b.doubled`
         // would read whatever happens to sit at that offset". The guard made
         // the same mistake about control flow rather than about storage.
+        let direct_accessors = self.super_accessor_declarations(node);
+        if !direct_accessors.is_empty() {
+            for declaration in direct_accessors
+                .into_iter()
+                .filter(|declaration| self.super_accessor_can_raise(*declaration, self.throwing))
+            {
+                if !self.raising.contains(&declaration) {
+                    return Some((node, self.missing_super_accessor_copy(declaration)));
+                }
+                handled.push(node);
+            }
+            return self.check_child_calls(node, handled, deferred);
+        }
         if let Some(symbols) = self.accessor_symbols_run_by(node) {
             // **An accessor that cannot raise is nothing for this `try` to do**, and it
             // is not pushed: nothing to name and nothing to test, which is the same
@@ -458,8 +471,12 @@ impl FuncBuilder<'_> {
     /// have the same problem -- and the constants stay the single source of the
     /// sentence, which is the reason they exist.
     fn calls_a_closure(&self, call: NodeId) -> bool {
+        // A constructor reached by `super()` never dispatches at a closure
+        // slot, even if the checker supplied no declaration for the call.
         !erased_calls::inline_method(self, call)
-            && self.call_site(call).is_some()
+            && self
+                .call_site(call)
+                .is_some_and(|site| self.kind_of(site.callee) != Some(syntax::SUPER_KEYWORD))
             && self.reason_without_a_leaf(call).is_some_and(|why| {
                 why == THROUGH_A_FUNCTION_VALUE || why == A_FUNCTION_WRITTEN_AS_A_VALUE
             })
@@ -824,25 +841,55 @@ impl FuncBuilder<'_> {
         if !self.raises || self.tested_for_a_raise(id) || erased_calls::inline_method(self, id) {
             return Ok(());
         }
-        // **A call through a value is compiled code too, and `calls_compiled_code` is
-        // keyed on the callee's declaration, which a value has none of.** So a copy
-        // holding `const f = this.cb; f(n)` passed this check, dispatched at the
-        // *ordinary* uniform entry and lost the `throw`: 8 of 29 cases ending the
-        // program where node answers `-1`, pinned by
-        // `blockers/a-callback-held-in-a-field-with-the-raising-gate-off`, whose
-        // gate-on sibling in `tests/programs/` agrees with node instead.
-        //
-        // `a_copy_can_contain` predicts which bodies are safe to copy and this verifies
-        // it at the body, which is the division that matters here: the prediction is
-        // made before lowering and has to assume the raising uniform entry will take
-        // every such call, and `dispatches_to_a_raising_entry` is what actually decides
-        // that -- per call, with `calls_a_closure` as its third condition. Where the two
-        // part company the answer must be a **refusal**, and only the verifier can give
-        // one, because only it has the lowered call.
-        if !self.calls_compiled_code(id) && !a_value_held_call(self.snapshot, self, id) {
+        let construction = an_inlined_construction(self, id);
+        // A constructor-free chain only runs its arguments and field
+        // initializers. Their calls reach this check individually.
+        if construction
+            .as_ref()
+            .is_some_and(|site| site.constructor.is_none())
+        {
             return Ok(());
         }
-        let why = self.why_no_raising_copy(id);
+        let owner = construction
+            .and_then(|site| site.constructor)
+            .filter(|constructor| self.has_a_body(*constructor))
+            .and_then(|constructor| self.enclosing_class(constructor));
+        let why = if let Some(owner) = owner {
+            // A super site can be typed through a heritage alias. Look up the
+            // class owning the actual authored body for the throwing bit and
+            // the diagnostic.
+            if self
+                .hierarchy
+                .declaration_symbol(owner)
+                .is_some_and(|symbol| !self.throwing.contains(&symbol))
+            {
+                return Ok(());
+            }
+            self.class_name(owner).map_or_else(
+                || self.why_no_raising_copy(id),
+                |name| format!("`{name}#constructor` has no raising copy"),
+            )
+        } else {
+            // **A call through a value is compiled code too, and `calls_compiled_code` is
+            // keyed on the callee's declaration, which a value has none of.** So a copy
+            // holding `const f = this.cb; f(n)` passed this check, dispatched at the
+            // *ordinary* uniform entry and lost the `throw`: 8 of 29 cases ending the
+            // program where node answers `-1`, pinned by
+            // `blockers/a-callback-held-in-a-field-with-the-raising-gate-off`, whose
+            // gate-on sibling in `tests/programs/` agrees with node instead.
+            //
+            // `a_copy_can_contain` predicts which bodies are safe to copy and this verifies
+            // it at the body, which is the division that matters here: the prediction is
+            // made before lowering and has to assume the raising uniform entry will take
+            // every such call, and `dispatches_to_a_raising_entry` is what actually decides
+            // that -- per call, with `calls_a_closure` as its third condition. Where the two
+            // part company the answer must be a **refusal**, and only the verifier can give
+            // one, because only it has the lowered call.
+            if !self.calls_compiled_code(id) && !a_value_held_call(self.snapshot, self, id) {
+                return Ok(());
+            }
+            self.why_no_raising_copy(id)
+        };
         Err(self.unsupported(
             id,
             &format!(
@@ -1008,6 +1055,10 @@ impl FuncBuilder<'_> {
     /// to name it -- which is [`a_raising_callee_of`](super::raising_copies::a_raising_callee_of)'s sentence, one construct over.
     /// [`Self::reads_an_accessor`] is this asked as a question.
     pub(super) fn accessors_run_by(&self, node: NodeId) -> Vec<NodeId> {
+        let direct = self.super_accessor_declarations(node);
+        if !direct.is_empty() {
+            return direct;
+        }
         if self.hierarchy.access_families.at(node).next().is_some() {
             return self
                 .hierarchy
@@ -1031,6 +1082,15 @@ impl FuncBuilder<'_> {
     /// family whose suppliers have no symbol to ask about, which a caller answers
     /// "can raise", as it does an unresolved callee.
     pub(super) fn accessor_symbols_run_by(&self, node: NodeId) -> Option<Vec<u32>> {
+        let direct = self.super_accessor_declarations(node);
+        if !direct.is_empty() {
+            return Some(
+                direct
+                    .into_iter()
+                    .filter_map(|member| self.member_symbol(member))
+                    .collect(),
+            );
+        }
         if self.hierarchy.access_families.at(node).next().is_some() {
             let families = || self.hierarchy.access_families.at(node);
             return families()
@@ -1593,7 +1653,11 @@ impl FuncBuilder<'_> {
     /// flag set for this function's own caller to find. That is reachable only
     /// inside a raising copy, whose callers all test -- see [`Self::raises`].
     pub(super) fn test_for_a_raise(&mut self, id: NodeId) {
-        if self.tested_for_a_raise(id) {
+        self.test_after_call(id, self.tested_for_a_raise(id));
+    }
+
+    pub(super) fn test_after_call(&mut self, id: NodeId, raises: bool) {
+        if raises {
             let origin = self.origin(id);
             self.emit_the_raise_test(&origin);
         }

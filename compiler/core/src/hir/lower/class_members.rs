@@ -65,16 +65,32 @@ pub(super) struct InlinedConstruction {
     pub(super) constructor: Option<NodeId>,
 }
 
-/// [`InlinedConstruction`] for a `new`. `None` for anything else, for a class that
-/// declares its own constructor (whose body runs its initializers), and where the
-/// chain is ambient or leaves the program's classes.
+/// Initializers a `new` or `super()` runs inline after its constructor call.
 pub(super) fn an_inlined_construction(
     probe: &FuncBuilder,
     call: NodeId,
 ) -> Option<InlinedConstruction> {
-    let site = probe.invocation(call).filter(|site| site.construct)?;
-    let reference = probe.referenced_value(site.callee)?;
-    the_inlined_chain(probe, probe.referenced_declaration(reference.symbol)?)
+    let site = probe.invocation(call)?;
+    if site.construct {
+        let reference = probe.referenced_value(site.callee)?;
+        return the_inlined_chain(probe, probe.referenced_declaration(reference.symbol)?);
+    }
+    if probe.kind_of(site.callee) != Some(syntax::SUPER_KEYWORD) {
+        return None;
+    }
+    let base = probe.super_constructor_base(call)?;
+    let owner = probe.super_constructor_owner(base);
+    let constructor = owner.and_then(|owner| probe.constructor_declared_at(owner));
+    if owner.is_some() && constructor.is_none() {
+        // An unresolved authored constructor still has a call to account for.
+        return None;
+    }
+    let chain: Vec<_> = probe
+        .settled_ancestors(base)
+        .take_while(|ty| Some(*ty) != owner)
+        .filter_map(|ty| probe.class_declaration_at(ty))
+        .collect();
+    (!chain.is_empty()).then_some(InlinedConstruction { chain, constructor })
 }
 
 /// [`an_inlined_construction`], asked of the class.

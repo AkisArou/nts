@@ -10,7 +10,8 @@ use super::module_cut_writes::CutEffect;
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, TypeKind, ValueId,
     call_site::CallSite, class_symbol, const_alias_of, declaration_initializer, declares_a_class,
-    instance_type_of, names_a_class_element, syntax, the_constructor_declared_by,
+    instance_type_of, is_a_generic_declaration, names_a_class_element, syntax,
+    the_constructor_declared_by,
 };
 
 /// A subclass of a builtin with a class in its chain that is not that
@@ -1091,20 +1092,38 @@ impl FuncBuilder<'_> {
     /// extends Base` with `const Base: new (n: number) => Sized = Sized`, the
     /// checker resolves the call to the annotation's signature.
     pub(super) fn super_constructor(&self, call: NodeId) -> Option<NodeId> {
+        let owner = self.super_constructor_owner(self.super_constructor_base(call)?)?;
+        self.constructor_declared_at(owner)
+    }
+
+    pub(super) fn super_constructor_base(&self, call: NodeId) -> Option<TypeId> {
         let class = self.enclosing_class(call)?;
         let declared = instance_type_of(self.snapshot, class)?;
-        let Some(HirType::Managed(ManagedType::Object(type_id))) = self.represent(declared) else {
-            return None;
-        };
-        let base = self.hierarchy.base.get(&type_id).copied()?;
-        self.constructor_running(base)
+        if let Some(HirType::Managed(ManagedType::Object(ty))) = self.represent(declared)
+            && let Some(base) = self.hierarchy.base.get(&ty)
+        {
+            return Some(*base);
+        }
+        is_a_generic_declaration(self.snapshot, declared)
+            .then(|| self.class_base(declared))
+            .flatten()
+    }
+
+    pub(super) fn super_constructor_owner(&self, base: TypeId) -> Option<TypeId> {
+        self.settled_ancestors(base).find(|ty| {
+            self.hierarchy.constructs.contains(ty)
+                || (is_a_generic_declaration(self.snapshot, *ty)
+                    && self.constructor_declared_at(*ty).is_some())
+        })
     }
 
     /// The nearest constructor declared up `type_id`'s class chain.
     fn constructor_running(&self, type_id: TypeId) -> Option<NodeId> {
-        self.hierarchy
-            .constructor(type_id)
-            .and_then(|owner| class_symbol(self.snapshot, owner))
+        self.constructor_declared_at(self.hierarchy.constructor(type_id)?)
+    }
+
+    pub(super) fn constructor_declared_at(&self, owner: TypeId) -> Option<NodeId> {
+        class_symbol(self.snapshot, owner)
             .and_then(|symbol| self.snapshot.symbols.get(symbol as usize))
             .and_then(|record| {
                 record

@@ -652,6 +652,9 @@ pub(super) fn a_raising_callee_of(
     // silently an unsuffixed name rather than a refusal.
     let site = probe.invocation(call)?;
     if probe.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD) {
+        if let Some(constructor) = probe.super_constructor(call) {
+            return Some(constructor);
+        }
         return probe
             .enclosing_class(call)
             .and_then(|class| declared_base_class(snapshot, probe, class))

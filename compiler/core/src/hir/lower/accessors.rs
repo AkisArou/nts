@@ -3,9 +3,15 @@
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, MethodAccessor, NodeId,
     OpKind, Origin, Place, PropertyKey, RAISING_SUFFIX, TypeId, TypeKind, ValueId,
-    access_family_functions, calls_in_a_default, is_static_member_symbol, short, syntax,
-    via_callee,
+    access_family_functions, calls_in_a_default, is_static_member, is_static_member_symbol,
+    member_dispatch_key, names_a_raising_copy, short, syntax, via_callee,
 };
+
+struct SuperAccessor {
+    owner: TypeId,
+    declaration: NodeId,
+    key: MemberKey,
+}
 
 impl FuncBuilder<'_> {
     /// The emitted name of the class this identifier names, where it is
@@ -795,6 +801,11 @@ impl FuncBuilder<'_> {
         ty: HirType,
         origin: Origin,
     ) -> ValueId {
+        let raising = if self.super_access_key(site).is_some() {
+            names_a_raising_copy(&callee)
+        } else {
+            self.tested_for_a_raise(site)
+        };
         let answer = self.push(
             OpKind::Call {
                 callee,
@@ -804,7 +815,7 @@ impl FuncBuilder<'_> {
             ty,
             origin,
         );
-        self.test_for_a_raise(site);
+        self.test_after_call(site, raising);
         answer
     }
 
@@ -1014,22 +1025,16 @@ impl FuncBuilder<'_> {
         if self.kind_of(object) != Some(syntax::SUPER_KEYWORD) {
             return None;
         }
-        let (receiver, callee) = self.super_accessor(&MemberKey::get(self.access_key(id, "")?))?;
+        let receiver = self.this?;
+        let accessor = self.super_accessor(id, MemberKey::get(self.super_access_key(id)?))?;
         Some((|| {
+            let callee = self.super_accessor_callee(id, &accessor)?;
             self.evaluate_selected_member_key(id)?;
             let ty = self
                 .type_of(id)
                 .ok_or_else(|| self.unrepresentable(id, "a `super` getter"))?;
             let origin = self.origin(id);
-            Ok(self.push(
-                OpKind::Call {
-                    callee,
-                    args: vec![receiver],
-                    frame: None,
-                },
-                ty,
-                origin,
-            ))
+            Ok(self.push_an_accessor_call(id, callee, vec![receiver], ty, origin))
         })())
     }
 
@@ -1149,60 +1154,158 @@ impl FuncBuilder<'_> {
         if self.kind_of(object) != Some(syntax::SUPER_KEYWORD) {
             return None;
         }
-        let key = self.access_key(target, "")?;
-        let (receiver, callee) = self.super_accessor(&MemberKey::set(key.clone()))?;
-        let getter = self
-            .super_accessor(&MemberKey::get(key.clone()))
-            .map(|(_, callee)| callee);
-        let wants = match self.values[receiver.0 as usize].ty {
-            HirType::Managed(ManagedType::Object(ty)) => self
-                .declared_type_of(ty, &key)
-                .and_then(|declared| self.represent(declared)),
-            _ => None,
-        };
-        Some(
-            self.evaluate_selected_member_key(target)
-                .map(|()| Place::Setter {
-                    object: Some(receiver),
-                    callee,
-                    getter,
-                    wants,
-                    // `super.x = v` reaches the base's implementation by name, and
-                    // `super_accessor` built that name -- so the access node is only what the
-                    // raise is tested at. A raising copy is not named here: a `super` accessor
-                    // is the one shape where the implementation is chosen by the *base*, and
-                    // `call_within` refuses a `try` over it for want of a copy to name.
-                    at: target,
-                }),
-        )
+        let receiver = self.this?;
+        let key = self.super_access_key(target)?;
+        let setter = self.super_accessor(target, MemberKey::set(key.clone()))?;
+        Some((|| {
+            let callee = self.super_accessor_callee(target, &setter)?;
+            let wants = self
+                .with_class_substitution(setter.owner, |builder| {
+                    builder.accessor_parameter_type(setter.declaration)
+                })
+                .ok_or_else(|| self.unrepresentable(target, "a `super` setter parameter"))?;
+            let getter = if self.super_accessor_directions(target).0
+                && let Some(getter) = self.super_accessor(target, MemberKey::get(key))
+            {
+                let returns = self
+                    .declared_type_of(getter.owner, &getter.key.key)
+                    .and_then(|declared| self.represent(declared));
+                if returns.as_ref() != Some(&wants) {
+                    return Err(self.unsupported(
+                        target,
+                        "a compound assignment through a `super` accessor with different read and write representations",
+                    ));
+                }
+                Some(self.super_accessor_callee(target, &getter)?)
+            } else {
+                None
+            };
+            self.evaluate_selected_member_key(target)?;
+            Ok(Place::Setter {
+                object: Some(receiver),
+                callee,
+                getter,
+                wants: Some(wants),
+                at: target,
+            })
+        })())
     }
 
-    /// `super.x` as an accessor: the receiver, and the base's implementation.
-    ///
-    /// **One walk for both directions.** A read and a write of the same
-    /// `super.x` have to agree about which class it resolves to, and a
-    /// predicate beside an emitter is two chances to disagree -- so this
-    /// answers "is there one" and "which one" together, and both sites take
-    /// the pair or neither.
-    ///
-    /// `Callee::Direct` and never virtual: that *is* what `super` means. A
-    /// virtual dispatch would find the override, which for
-    /// `override get x() { return super.x + 1 }` is the function asking.
-    ///
-    /// `None` where the base declares no such accessor, which leaves
-    /// `super.field` -- storage the receiver already has -- on the path that
-    /// already answered it.
-    fn super_accessor(&self, key: &MemberKey) -> Option<(ValueId, Callee)> {
-        let receiver = self.this?;
-        let HirType::Managed(ManagedType::Object(ty)) = self.values[receiver.0 as usize].ty else {
+    fn super_access_key(&self, at: NodeId) -> Option<PropertyKey> {
+        let receiver = self.member_reference(at)?.receiver;
+        if self.kind_of(receiver) != Some(syntax::SUPER_KEYWORD) {
             return None;
+        }
+        self.access_key(at, "")
+    }
+
+    /// Select the same source declaration during analysis and emission. The
+    /// emitter also knows the concrete owner and can name its specialization.
+    fn super_accessor(&self, at: NodeId, key: MemberKey) -> Option<SuperAccessor> {
+        let base = self.lexical_superclass(at, self.this)?;
+        for owner in self.settled_ancestors(base) {
+            let Some(class) = self.class_declaration_at(owner) else {
+                continue;
+            };
+            if let Some(declaration) = self.children(class).into_iter().find(|member| {
+                !is_static_member(self.snapshot, *member)
+                    && member_dispatch_key(self, *member).as_ref() == Some(&key)
+            }) {
+                return Some(SuperAccessor {
+                    owner,
+                    declaration,
+                    key,
+                });
+            }
+        }
+        None
+    }
+
+    fn super_accessor_callee(
+        &self,
+        at: NodeId,
+        accessor: &SuperAccessor,
+    ) -> Result<Callee, Diagnostic> {
+        let owner = self
+            .hierarchy
+            .name
+            .get(&accessor.owner)
+            .ok_or_else(|| self.unrepresentable(at, "a `super` accessor's owner"))?;
+        let name = format!("{owner}#{}", accessor.key.emitted_name());
+        if (self.raises
+            || self.raising_calls.contains(&at)
+            || self.a_handler_in_this_function_would_catch())
+            && self.super_accessor_can_raise(accessor.declaration, self.throwing)
+        {
+            if !self.raising.contains(&accessor.declaration) {
+                return Err(self.unsupported(at, &format!("`{name}` has no raising copy")));
+            }
+            return Ok(Callee::Direct(format!("{name}{RAISING_SUFFIX}")));
+        }
+        Ok(Callee::Direct(name))
+    }
+
+    /// An ordinary read calls its getter. An assignment destination calls its
+    /// setter, and an update also reads that destination.
+    fn super_accessor_directions(&self, at: NodeId) -> (bool, bool) {
+        for parent in std::iter::successors(self.syntactic_parent(at), |node| {
+            self.syntactic_parent(*node)
+        }) {
+            let kind = self.kind_of(parent);
+            if super::binds_its_own_this(kind.unwrap_or_default())
+                || kind == Some(syntax::ARROW_FUNCTION)
+            {
+                break;
+            }
+            let target = match kind {
+                Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT) => {
+                    self.children(parent).first().copied()
+                }
+                _ => self.written_target(parent),
+            };
+            let Some(target) = target else { continue };
+            let mut writes = false;
+            self.visit_assignment_targets(target, &mut |destination| writes |= destination == at);
+            if writes {
+                let plain = self.assigned_value(target).is_some()
+                    || matches!(
+                        kind,
+                        Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT)
+                    );
+                return (!plain, true);
+            }
+        }
+        (true, false)
+    }
+
+    pub(super) fn super_accessor_declarations(&self, at: NodeId) -> Vec<NodeId> {
+        let Some(key) = self.super_access_key(at) else {
+            return Vec::new();
         };
-        let base = *self.hierarchy.base.get(&ty)?;
-        let declaring = self.hierarchy.declaring(base, key)?;
-        let owner = self.hierarchy.name.get(&declaring)?;
-        Some((
-            receiver,
-            Callee::Direct(format!("{owner}#{}", key.emitted_name())),
-        ))
+        let (reads, writes) = self.super_accessor_directions(at);
+        [
+            (reads, MemberKey::get(key.clone())),
+            (writes, MemberKey::set(key)),
+        ]
+        .into_iter()
+        .filter(|(runs, _)| *runs)
+        .filter_map(|(_, key)| {
+            self.super_accessor(at, key)
+                .map(|accessor| accessor.declaration)
+        })
+        .collect()
+    }
+
+    pub(super) fn missing_super_accessor_copy(&self, declaration: NodeId) -> String {
+        let class = self
+            .enclosing_class(declaration)
+            .and_then(|class| self.class_name(class));
+        let member = member_dispatch_key(self, declaration);
+        match (class, member) {
+            (Some(class), Some(member)) => {
+                format!("`{class}#{}` has no raising copy", member.emitted_name())
+            }
+            _ => "a `super` accessor without a raising copy".to_owned(),
+        }
     }
 }

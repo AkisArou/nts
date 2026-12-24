@@ -5,9 +5,9 @@ use super::{
     A_FUNCTION_WRITTEN_AS_A_VALUE, FuncBuilder, HirType, NodeId, NodeKind, SemanticSnapshot,
     a_parameter_pattern_can_throw, a_reaction_site, a_value_held_call, access_families,
     an_inlined_construction, calls_in_the_body_of, children_in_the_body_of, children_that_run,
-    const_function_aliases, copyable_symbols, declared_base_class, declares_a_class,
-    iterator_close, parameters_of, parse_bigint, raising_callees_of, syntax, taken_as_a_closure,
-    the_constructor_declared_by,
+    class_symbol, const_function_aliases, copyable_symbols, declared_base_class, declares_a_class,
+    instance_type_of, iterator_close, parameters_of, parse_bigint, raising_callees_of, syntax,
+    taken_as_a_closure, the_constructor_declared_by,
 };
 
 /// Every symbol whose function can raise a `throw`.
@@ -333,10 +333,20 @@ pub(super) fn walk_one_declaration(
     probe: &FuncBuilder,
     declaration: NodeId,
     symbol: u32,
-    base: Option<u32>,
     throws: &mut rustc_hash::FxHashSet<u32>,
     reached: &mut Vec<Reached>,
 ) {
+    // Follow the value of the extends operand. An alias can carry a construct
+    // signature while an authored constructor and its effects live further up.
+    let base = probe
+        .kind_of(declaration)
+        .filter(|kind| declares_a_class(*kind))
+        .and_then(|_| probe.extends_operand(declaration))
+        .and_then(|operand| probe.referenced_value(operand))
+        .and_then(|reference| probe.referenced_declaration(reference.symbol))
+        .and_then(|class| instance_type_of(snapshot, class))
+        .and_then(|ty| class_symbol(snapshot, ty))
+        .or_else(|| declared_base_class(snapshot, probe, declaration));
     // This declaration's own parameters, so a call to one is told apart
     // from a call to a field or a capture. See [`Reached::OwnCallback`].
     //
@@ -589,6 +599,41 @@ fn reach_argument_members(
     }
 }
 
+impl FuncBuilder<'_> {
+    /// A getter and a setter can share a symbol. For a direct super access
+    /// only the selected declaration executes, so ask that body separately
+    /// when the common symbol may raise from either direction.
+    pub(super) fn super_accessor_can_raise(
+        &self,
+        declaration: NodeId,
+        throwing: &rustc_hash::FxHashSet<u32>,
+    ) -> bool {
+        let Some(symbol) = self.member_symbol(declaration) else {
+            return true;
+        };
+        if !throwing.contains(&symbol) {
+            return false;
+        }
+        if self.snapshot.symbols[symbol as usize].declarations.len() == 1 {
+            return true;
+        }
+        let mut throws = rustc_hash::FxHashSet::default();
+        let mut reached = Vec::new();
+        walk_one_declaration(
+            self.snapshot,
+            self,
+            declaration,
+            symbol,
+            &mut throws,
+            &mut reached,
+        );
+        !throws.is_empty()
+            || reached
+                .into_iter()
+                .any(|edge| edge.body().is_none_or(|body| throwing.contains(&body)))
+    }
+}
+
 /// What each symbol's declarations write: whether one throws, and which
 /// symbols they call. One walk, because both are the same descent; the
 /// override edges of [`overriding_methods`] join the calls after it.
@@ -673,7 +718,6 @@ fn what_each_symbol_writes(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> 
                     probe,
                     *declaration,
                     symbol,
-                    declared_base_class(snapshot, probe, *declaration),
                     &mut rejected,
                     &mut reached,
                 );
@@ -682,13 +726,11 @@ fn what_each_symbol_writes(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> 
                 }
                 continue;
             }
-            let base = declared_base_class(snapshot, probe, *declaration);
             walk_one_declaration(
                 snapshot,
                 probe,
                 *declaration,
                 symbol,
-                base,
                 &mut throws,
                 &mut reached,
             );
@@ -978,6 +1020,12 @@ pub(super) fn a_copy_can_contain(
     value_held_is_carried: bool,
     call: NodeId,
 ) -> bool {
+    let direct = probe.super_accessor_declarations(call);
+    if !direct.is_empty() {
+        return direct.into_iter().all(|member| {
+            !probe.super_accessor_can_raise(member, &throwing.any) || eligible.contains(&member)
+        });
+    }
     // **An accessor is carried when its copy exists**, which it can now: `lower_class`
     // builds one for a `get` or a `set` exactly as it does for a method, and
     // `accessor_callee` names it. Until then this returned `false` outright, with the
@@ -1155,6 +1203,12 @@ pub(super) fn a_call_that_can_raise(
     // first child is, through [`FuncBuilder::accessor_symbols_run_by`]. See
     // [`FuncBuilder::an_accessor_that_can_raise`] -- the same question, asked where
     // the builder has the set rather than the caller.
+    let direct = probe.super_accessor_declarations(call);
+    if !direct.is_empty() {
+        return direct
+            .into_iter()
+            .any(|member| probe.super_accessor_can_raise(member, &throwing.any));
+    }
     if let Some(symbols) = probe.accessor_symbols_run_by(call) {
         return symbols.is_empty() || symbols.iter().any(|symbol| throwing.any.contains(symbol));
     }

@@ -2,8 +2,9 @@
 
 use super::{
     Callee, DeclarationModifiers, Diagnostic, FuncBuilder, HirType, Layout, ManagedType, MemberKey,
-    NodeId, OpKind, PRESENCE_INDEX, Place, TypeId, TypeKind, ValueId, class_symbol,
-    declares_a_class, is_static_member, provided, syntax,
+    NodeId, OpKind, PRESENCE_INDEX, Place, TypeId, TypeKind, ValueId, binds_its_own_this,
+    class_symbol, declares_a_class, instance_type_of, is_static_member, nominal_or_stand_in,
+    provided, syntax,
 };
 
 /// The member key a constructor is known by.
@@ -268,25 +269,6 @@ impl FuncBuilder<'_> {
         );
     }
 
-    /// Every class from `type_id` up to the root, base-first.
-    ///
-    /// The order construction runs in, and the order a layout lays its fields
-    /// out in -- which is why an index taken against one class's layout is
-    /// valid against any subclass's.
-    fn construction_chain(&self, type_id: TypeId) -> Vec<TypeId> {
-        let mut chain = vec![type_id];
-        let mut ty = type_id;
-        while let Some(base) = self.snapshot.base_types.get(&ty).and_then(|b| b.first()) {
-            if chain.contains(base) {
-                break;
-            }
-            chain.push(*base);
-            ty = *base;
-        }
-        chain.reverse();
-        chain
-    }
-
     /// Run the field initialisers `classes` declare, against an object of
     /// `type_id`.
     ///
@@ -299,10 +281,9 @@ impl FuncBuilder<'_> {
     /// field nobody had written yet: **28 of 29 cases against node**, answering
     /// `nan`.
     ///
-    /// So a class that declares a constructor initialises its own fields in it,
-    /// and the allocation site is left with the classes *below* the one whose
-    /// constructor it calls -- those declare none of their own, so nothing else
-    /// will run them, and after the call is where the language puts them.
+    /// A class with an authored constructor initializes its own fields there.
+    /// `new` and `super()` inline the initializers of any intervening implicit
+    /// constructors after the authored constructor returns.
     fn initialize_fields(
         &mut self,
         at: NodeId,
@@ -311,22 +292,24 @@ impl FuncBuilder<'_> {
         classes: &[TypeId],
     ) -> Result<(), Diagnostic> {
         let layout = self.layout_of(at, type_id)?;
-        // **Under the instance's substitution.** The initialisers are the
-        // class's, written in terms of `T`, and this runs at the `new` site in
-        // the caller's builder: `head: Link<T> | null = null` in
-        // `List<number>` read `Link<T>` as the *form* here, while the slot it
-        // fills is `Link<number>` -- a `Link` where a `Link` is wanted. The
-        // copy's own methods read `T` through their substitution; the
-        // initialisers get the same one for as long as they are lowered.
-        let outer = self
-            .class_instances
-            .get(&type_id)
-            .cloned()
-            .map(|substitution| std::mem::replace(&mut self.substitution, substitution));
-        let result = self.initialize_declared_fields(at, object, classes, &layout);
-        if let Some(outer) = outer {
-            self.substitution = outer;
-        }
+        self.initialize_declared_fields(at, object, classes, &layout)
+    }
+
+    /// Interpret a declaration under the specialization that owns it. A leaf
+    /// supplies storage for its inherited fields, but its parameters do not
+    /// bind the parameters of the class that wrote an initializer.
+    pub(super) fn with_class_substitution<T>(
+        &mut self,
+        class: TypeId,
+        lower: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(substitution) = self.class_instances.get(&class).cloned() else {
+            return lower(self);
+        };
+        let outer = self.substitution.clone();
+        self.substitution.absorb(substitution);
+        let result = lower(self);
+        self.substitution = outer;
         result
     }
 
@@ -441,8 +424,10 @@ impl FuncBuilder<'_> {
                 // want is already in hand here, and was being used only to
                 // coerce afterwards.
                 let want = layout.fields[field as usize].ty.clone();
-                let value = self.with_field_receiver(initializer, object, |builder| {
-                    builder.lower_expecting(initializer, &want)
+                let value = self.with_class_substitution(class, |builder| {
+                    builder.with_field_receiver(initializer, object, |builder| {
+                        builder.lower_expecting(initializer, &want)
+                    })
                 })?;
                 // The layouts the field's own type needs, which used to be
                 // somebody else's doing. An initialiser was lowered at the
@@ -524,7 +509,7 @@ impl FuncBuilder<'_> {
         })())
     }
 
-    /// Which classes' field initialisers the allocation site has to run.
+    /// Which classes' field initialisers a construction site has to run.
     ///
     /// The ones no constructor will. A class that declares a constructor
     /// initialises its own fields inside it -- at the top when it has no base,
@@ -534,18 +519,15 @@ impl FuncBuilder<'_> {
     /// `super(...args)` followed by this class's initialisers.
     ///
     /// Base-first, which is the order they run in.
-    fn initialisers_this_site_owes(&self, type_id: TypeId) -> Vec<TypeId> {
-        let chain = self.construction_chain(type_id);
-        let Some(declaring) = self.hierarchy.constructor(type_id) else {
-            // Nothing in the chain declares one, so no constructor runs at all
-            // and every class's initialisers are this site's.
-            return chain;
-        };
-        let mut owed: Vec<TypeId> = chain
-            .iter()
-            .rev()
-            .take_while(|class| **class != declaring)
-            .copied()
+    pub(super) fn initialisers_this_site_owes(
+        &self,
+        class: TypeId,
+        constructor_owner: Option<TypeId>,
+    ) -> Vec<TypeId> {
+        let mut owed: Vec<_> = self
+            .hierarchy
+            .ancestors(class)
+            .take_while(|class| Some(*class) != constructor_owner)
             .collect();
         owed.reverse();
         owed
@@ -690,9 +672,7 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         let object = self.push(OpKind::ObjectNew { frame: false }, ty, origin);
 
-        let owed = self.initialisers_this_site_owes(type_id);
-
-        self.run_the_constructor(id, object, type_id, callee, class, &owed)
+        self.run_the_constructor(id, object, type_id, callee, class)
     }
 
     /// Whether a `new` producing `type_id` has something to run: a class the program
@@ -769,16 +749,15 @@ impl FuncBuilder<'_> {
         type_id: TypeId,
         callee: NodeId,
         class: String,
-        owed: &[TypeId],
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
         // The nearest declared constructor, which may be a base's: a class
-        // that declares none has an implicit one that forwards, and forwarding
-        // to it directly is the same call with one frame fewer. A class with no
-        // constructor anywhere in its chain has only its field initializers to
-        // run, which the line above emitted.
+        // that declares none has an implicit one that forwards arguments and
+        // then runs its own initializers. This site inlines that sequence.
         let arguments = self.arguments_of(id);
-        let Some(declaring) = self.hierarchy.constructor(type_id) else {
+        let declaring = self.hierarchy.constructor(type_id);
+        let owed = self.initialisers_this_site_owes(type_id, declaring);
+        let Some(declaring) = declaring else {
             // A provided error class, or one descending from one and declaring
             // no constructor of its own. There is no function to call: this
             // compiler is the constructor, and it is emitted inline.
@@ -806,14 +785,14 @@ impl FuncBuilder<'_> {
                 // After the inline construction, because that is where the
                 // language puts a subclass's field initialisers: `super(...)`
                 // first, then its own.
-                self.initialize_fields(id, object, type_id, owed)?;
+                self.initialize_fields(id, object, type_id, &owed)?;
                 return Ok(object);
             }
             if !arguments.is_empty() {
                 return Err(self.unsupported(id, "a `new` with arguments and no constructor"));
             }
             // Nothing runs but this, so this site owes the whole chain.
-            self.initialize_fields(id, object, type_id, owed)?;
+            self.initialize_fields(id, object, type_id, &owed)?;
             return Ok(object);
         };
         // Past this point the construction is **class-specific**: a declared
@@ -879,7 +858,7 @@ impl FuncBuilder<'_> {
                     "a `super(...)` with arguments into a bound Java class, whose generated constructor takes none",
                 ));
             }
-            self.initialize_fields(id, object, type_id, owed)?;
+            self.initialize_fields(id, object, type_id, &owed)?;
             return Ok(object);
         }
         // **A `new` names its constructor directly, so its raising copy is reached by
@@ -909,7 +888,7 @@ impl FuncBuilder<'_> {
         // After the call, because an implicit constructor is `super(...args)`
         // followed by this class's initialisers -- so they see what the
         // constructor wrote, which is the whole point.
-        self.initialize_fields(id, object, type_id, owed)?;
+        self.initialize_fields(id, object, type_id, &owed)?;
         Ok(object)
     }
 
@@ -993,6 +972,81 @@ impl FuncBuilder<'_> {
         ))
     }
 
+    /// The superclass of the home that wrote an instance `super` access.
+    ///
+    /// An implicit constructor can run this field initializer against a leaf
+    /// receiver, and an arrow can carry it to another function body. Find the
+    /// home in the syntax. When that class is generic, use its specialization
+    /// in the receiver's chain to select the corresponding superclass.
+    pub(super) fn lexical_superclass(
+        &self,
+        at: NodeId,
+        receiver: Option<ValueId>,
+    ) -> Option<TypeId> {
+        let home = std::iter::successors(self.syntactic_parent(at), |node| {
+            self.syntactic_parent(*node)
+        })
+        .find(|node| {
+            self.kind_of(*node).is_some_and(|kind| {
+                (binds_its_own_this(kind) && !declares_a_class(kind))
+                    || matches!(
+                        kind,
+                        syntax::PROPERTY_DECLARATION | syntax::CLASS_STATIC_BLOCK
+                    )
+            })
+        })?;
+        if self.kind_of(home) == Some(syntax::CLASS_STATIC_BLOCK)
+            || is_static_member(self.snapshot, home)
+        {
+            return None;
+        }
+        // An object-literal method has its own home object, so it cannot use
+        // a class surrounding that literal.
+        let class = self.syntactic_parent(home)?;
+        if !self.kind_of(class).is_some_and(declares_a_class) {
+            return None;
+        }
+        let declared = instance_type_of(self.snapshot, class)?;
+        let symbol = class_symbol(self.snapshot, declared);
+        let instance = match receiver.map(|value| &self.values[value.0 as usize].ty) {
+            Some(HirType::Managed(ManagedType::Object(ty))) => {
+                self.hierarchy.ancestors(*ty).find(|ty| {
+                    *ty == declared
+                        || symbol.is_some() && class_symbol(self.snapshot, *ty) == symbol
+                })
+            }
+            _ => None,
+        };
+        instance
+            .and_then(|instance| self.class_base(instance))
+            .or_else(|| self.class_base(declared))
+    }
+
+    /// The settled class edge, including a generic declaration whose concrete
+    /// copies alone have entries in the layout hierarchy.
+    pub(super) fn class_base(&self, class: TypeId) -> Option<TypeId> {
+        self.hierarchy
+            .base
+            .get(&class)
+            .copied()
+            .or_else(|| self.snapshot.base_types.get(&class)?.first().copied())
+    }
+
+    pub(super) fn settled_ancestors(&self, class: TypeId) -> impl Iterator<Item = TypeId> + '_ {
+        let mut seen = rustc_hash::FxHashSet::default();
+        std::iter::successors(Some(class), |class| self.class_base(*class))
+            .take_while(move |class| seen.insert(*class))
+    }
+
+    pub(super) fn class_declaration_at(&self, ty: TypeId) -> Option<NodeId> {
+        let symbol = class_symbol(self.snapshot, ty)?;
+        self.snapshot.symbols[symbol as usize]
+            .declarations
+            .iter()
+            .copied()
+            .find(|at| self.kind_of(*at).is_some_and(declares_a_class))
+    }
+
     /// A call into the base class, with `this` as the receiver.
     pub(super) fn lower_super(
         &mut self,
@@ -1013,16 +1067,18 @@ impl FuncBuilder<'_> {
         if let Some(call) = self.com_super_call(id, member, arguments) {
             return call;
         }
-        let base = self
-            .base
-            .clone()
-            .ok_or_else(|| self.unsupported(id, "`super` outside a derived class"))?;
-        if self.this.is_none() {
-            return self.lower_static_super(id, &base, member, arguments);
+        // Constructor lowering uses the derived-class context set on the
+        // builder. Field initializers use their lexical home for member access.
+        if member == CONSTRUCTOR_KEY && self.base.is_none() {
+            return Err(self.unsupported(id, "`super` outside a derived class"));
         }
-        let receiver = self
-            .this
-            .ok_or_else(|| self.unsupported(id, "`super` outside a method"))?;
+        let Some(receiver) = self.this else {
+            let base = self
+                .base
+                .clone()
+                .ok_or_else(|| self.unsupported(id, "`super` outside a derived class"))?;
+            return self.lower_static_super(id, &base, member, arguments);
+        };
 
         // A superclass a binding declares, an Objective-C class: `[super m]`,
         // the message sent past this class's own implementation.
@@ -1057,13 +1113,14 @@ impl FuncBuilder<'_> {
             return self.lower_view_builtin(id, receiver, member, arguments);
         }
 
-        // Which class above this one actually has the thing being called. Not
-        // necessarily the immediate base: a method declared on a grandparent
-        // and inherited through the parent is the grandparent's function, and a
-        // constructor a base does not declare is one further up still.
-        let above = match self.values[receiver.0 as usize].ty {
-            HirType::Managed(ManagedType::Object(ty)) => self.hierarchy.base.get(&ty).copied(),
+        let class = match self.values[receiver.0 as usize].ty {
+            HirType::Managed(ManagedType::Object(ty)) => Some(ty),
             _ => None,
+        };
+        let above = if member == "constructor" {
+            class.and_then(|ty| self.hierarchy.base.get(&ty).copied())
+        } else {
+            self.lexical_superclass(id, Some(receiver))
         };
         let declaring = above.and_then(|base| {
             if member == "constructor" {
@@ -1074,56 +1131,17 @@ impl FuncBuilder<'_> {
         });
         let base = match declaring.and_then(|ty| self.hierarchy.name.get(&ty)) {
             Some(name) => name.clone(),
-            // Nothing above *declares* it, which is not the same as nothing
-            // above having anything to run. The receiver stands in as the
-            // expression's value, which no `super()` statement looks at.
-            //
-            // Except when the base is a class this compiler *provides*: there
-            // the constructor exists and is emitted inline. Before that it fell
-            // through here and did nothing, so the message a subclass passed up
-            // was silently dropped.
             None if member == "constructor" => {
-                let provided = match self.values[receiver.0 as usize].ty {
-                    HirType::Managed(ManagedType::Object(ty)) => self.provided_error_base(ty),
-                    _ => None,
-                };
-                if let Some(provided) = provided {
+                if let Some(provided) = class.and_then(|ty| self.provided_error_base(ty)) {
                     self.initialize_error(id, receiver, &provided, arguments)?;
                 }
-                // **A base with no constructor still has field initialisers,
-                // and they are what `super()` was supposed to run.** The
-                // comment here used to say "a base class with only methods has
-                // none, and `super()` in a derived one has nothing to run",
-                // which is true of a base with only methods and false of every
-                // base whose fields have defaults:
-                //
-                //     class Base { tag = 1 }
-                //     class Derived extends Base { constructor() { super() } }
-                //     new Derived().tag        // 1 in node, 0 here
-                //
-                // A **silent wrong answer**, on every backend, and only when the
-                // derived class writes a constructor: without one it gets a
-                // synthesised constructor that walks the whole chain, which is
-                // why `class Derived extends Base {}` was right and this was
-                // not. Giving the base an explicit constructor also hid it,
-                // because then `hierarchy.constructor` finds one and this arm is
-                // never reached.
-                //
-                // Every ancestor, base-first, because that is the order
-                // JavaScript runs them in and because *none* of them has a
-                // constructor — `hierarchy.constructor` walks up, so reaching
-                // here means the whole chain above is constructorless.
-                let ancestors = self.constructorless_ancestors(above);
-                if !ancestors.is_empty()
-                    && let HirType::Managed(ManagedType::Object(class)) =
-                        self.values[receiver.0 as usize].ty
-                {
-                    self.initialize_fields(id, receiver, class, &ancestors)?;
-                }
-                self.initialize_own_fields(id, receiver)?;
+                self.finish_super_initialization(id, receiver, above, None)?;
                 return Ok(receiver);
             }
-            None => base,
+            None => nominal_or_stand_in(
+                self.snapshot,
+                above.ok_or_else(|| self.unsupported(id, "`super` outside a derived class"))?,
+            ),
         };
 
         let mut args = vec![receiver];
@@ -1172,44 +1190,31 @@ impl FuncBuilder<'_> {
         // does not return.
         self.test_for_a_raise(id);
         if member == "constructor" {
-            self.initialize_own_fields(id, receiver)?;
+            self.finish_super_initialization(id, receiver, above, declaring)?;
         }
         Ok(call)
     }
 
-    /// A class's own field initialisers, inside its own constructor: at the top
-    /// when it has no base, and immediately after `super()` returns when it
-    /// does.
-    ///
-    /// Where JavaScript puts them, and the reason they are not at the
-    /// allocation site: `class D extends B { y = this.x + 10 }` reads the `x`
-    /// that `B`'s constructor wrote, and running every class's initialisers
-    /// before any constructor made that read find a field nobody had written --
-    /// **28 of 29 cases against node**, answering `nan`.
-    ///
-    /// The class comes from the **receiver's type** rather than from the
-    /// `instance` the caller passes, which is `None` for a constructor. Inside
-    /// a constructor that type is the class the constructor belongs to rather
-    /// than whatever subclass is being built, and that is what makes the field
-    /// index right: the index comes from this class's layout, and base-first
-    /// layout makes it the same index in every subclass's.
-    /// The classes above this one, outermost first, when none of them declares
-    /// a constructor.
-    ///
-    /// Only called from the arm that established that: `Hierarchy::constructor`
-    /// walks up, so a `None` from it means the whole chain is constructorless
-    /// and every one of their field initialisers is this `super()`'s to run.
-    ///
-    /// Outermost first because that is the order the constructors would have
-    /// run in, and a derived initialiser is allowed to read what a base one
-    /// stored.
-    pub(super) fn constructorless_ancestors(&self, base: Option<TypeId>) -> Vec<TypeId> {
-        let mut chain: Vec<_> = base
-            .into_iter()
-            .flat_map(|ty| self.hierarchy.ancestors(ty))
-            .collect();
-        chain.reverse();
-        chain
+    /// Finish the inlined superclass constructors, then initialize the class
+    /// that wrote `super()`. A derived initializer can read the previous
+    /// class's fields, so each superclass must finish before the next.
+    fn finish_super_initialization(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        base: Option<TypeId>,
+        constructor_owner: Option<TypeId>,
+    ) -> Result<(), Diagnostic> {
+        if let Some(base) = base
+            && let HirType::Managed(ManagedType::Object(class)) =
+                self.values[receiver.0 as usize].ty
+        {
+            let owed = self.initialisers_this_site_owes(base, constructor_owner);
+            if !owed.is_empty() {
+                self.initialize_fields(id, receiver, class, &owed)?;
+            }
+        }
+        self.initialize_own_fields(id, receiver)
     }
 
     /// A class's own fields, made where JavaScript makes them, and then the
