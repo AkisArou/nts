@@ -1,4 +1,4 @@
-import { testUserManager } from "../gate/test-unit.ts";
+import { testUnitPriority, testUserManager } from "../gate/test-unit.ts";
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import { COLUMNS, COMPARATORS, POLICY, parseRun, readRuns, renderFull, sealRun, type Cell } from "../bench/run-record.ts";
 import {pruneRawCosts} from './cost-retention.ts';
@@ -48,7 +48,7 @@ import {RECORD_FAMILIES, recordsCheckpoint} from "../records/record-pending.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, scopedRevertPaths, type Gh} from "./revert.ts";
 import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part, type State} from "./state.ts";
-import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
+import {BENCH_UNIT, lowPriority, recordsUnitName, UNIT_SLICE, unitText} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
 import {CENSUS_RETIREMENTS_TRAILER, rebaseOnto} from "../landing/git.ts";
@@ -71,7 +71,7 @@ import { Queue, SERVICE_UNIT, liveQueueEffects, readLandedSpan, type QueueEffect
 import {admitLive, enterLine, leaveLine, lineDir, readLine, waiterOrder, type Waiter} from '../gate/live-admission.ts';
 import {gateEnvironment} from "../gate/canonical-environment.ts";
 import {hostObservations} from "../gate/host-observations.ts";
-import { waitFor } from "../gate/test-wait.ts";
+import { waitFor, waitForPublishedFile } from "../gate/test-wait.ts";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
@@ -80,8 +80,8 @@ import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { pinnedModuleChanges, readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
-import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
-import { readMeasurementProgress } from "./measure-command.ts";
+import { CPU_WEIGHT, OOM_SCORE, OOM_SCORES, PRIORITIES, rankOfSlice, readOomScore, type Priority } from "../gate/ranks.ts";
+import { MEASUREMENT_PROGRESS, readMeasurementProgress } from "./measure-command.ts";
 import {nativeCountsStatus,runCounts,snapshotOf} from './counts.ts';
 import {controllerRunReferences} from './run-retention.ts';
 import {count,readKeep,sweep,type CountInput} from './count.ts';
@@ -756,6 +756,52 @@ test("a restarted controller consumes a tooling probe with malformed reuse evide
   assert.deepEqual(gate.measured, []);
 });
 
+test("the production controller and measurement units use low priority at their rank", () => {
+  const controller = unitText({
+    node: "/usr/bin/node", layout: fullCheckLayout("/fixture"), schedule: { nightly: "03:00" }, env: {},
+  }).split("\n");
+  assert.ok(controller.includes(UNIT_SLICE));
+  assert.deepEqual(controller.filter(property => /^(Nice|CPUWeight|OOMScoreAdjust)=/.test(property)), [
+    "Nice=19", "CPUWeight=10", `OOMScoreAdjust=${OOM_SCORES.controller}`,
+  ]);
+  for (const rank of ["full-check", "culprit-search"] as const) {
+    assert.deepEqual(lowPriority(undefined, rank).filter(property => /^(Nice|CPUWeight|OOMScoreAdjust)=/.test(property)), [
+      "Nice=19", `CPUWeight=${CPU_WEIGHT[rank]}`, `OOMScoreAdjust=${OOM_SCORE[rank]}`,
+    ]);
+  }
+});
+
+test("readiness published between arming the watch and checking the file is observed", async t => {
+  const dir = scratchRepo(t, "full-check-readiness").dir;
+  const file = join(dir, "ready.json");
+  const { watch, existsSync } = fs;
+  let checkedPublication = false;
+  const watched = t.mock.method(fs, "watch", (path: string) => {
+    assert.equal(path, dir);
+    assert.equal(existsSync(file), false);
+    // Arm the real watch without forwarding its notifications to the waiter.
+    const watcher = watch(path);
+    durableRecord(file, { ready: true });
+    return watcher;
+  });
+  const checked = t.mock.method(fs, "existsSync", (path: Parameters<typeof existsSync>[0]) => {
+    const exists = existsSync(path);
+    if (path === file && exists) checkedPublication = true;
+    return exists;
+  });
+  syncBuiltinESMExports();
+  try {
+    const waiting = waitForPublishedFile("the readiness record", file, { timeoutMs: 1_000 });
+    const checkedOnArm = checkedPublication;
+    await waiting;
+    assert.equal(checkedOnArm, true);
+  } finally {
+    watched.mock.restore();
+    checked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 for (const mode of ["adopt", "controller-owned", "external-stop"] as const) test({
   adopt: "a killed full-check controller leaves the promoted core running for its replacement to adopt",
   "controller-owned": "the old controller-owned measurement boundary loses the promoted core when the controller is killed",
@@ -772,30 +818,45 @@ for (const mode of ["adopt", "controller-owned", "external-stop"] as const) test
   const controller = `nts-test-1181-controller-${uid}`;
   const worker = `nts-test-1181-worker-${uid}`;
   const driver = join(repo.dir, "driver.mjs"), packet = join(repo.dir, "packet.json");
+  const payloadScript = join(repo.dir, "payload.mjs");
   const go = join(repo.dir, "go"), ready = join(repo.dir, "ready.json"), done = join(repo.dir, "measured");
   const adopted = join(repo.dir, "adopted"), applied = join(repo.dir, "applied");
   const log = join(repo.dir, "controller.log");
   const env = { ...repo.env, NTS_TOOLING_SLICE: slice };
-  const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank), env);
+  const nice = testUnitPriority([]).map(option => option.slice("--property=".length));
+  const affinity = gateCpus(inheritedCpus());
+  // The enclosing fixture slice supplies CPU weight for both services.
+  const fixtureUnitProperties = (rank: Priority) =>
+    [...lowPriority(affinity, rank).filter(property => !/^(Nice|CPUWeight)=/.test(property)), ...nice];
+  const properties = Object.fromEntries(PRIORITIES.map(rank => [rank, fixtureUnitProperties(rank)]));
+  const units = systemdUnits(fixtureUnitProperties, env);
   const ctl = (verb: string, ...args: string[]) => testUserManager("systemctl", [verb, ...args], { env });
   const stop = (unit: string) => { ctl("stop", unit + ".service"); };
   t.after(() => { stop(controller); stop(worker); });
   const memory = ownMemory(join(repo.dir, "observations"));
-  writeFileSync(packet, JSON.stringify({ go, ready, done, adopted, applied, log, layout, slice, code, candidate, worker, independent, mode, env, memory }));
+  writeFileSync(packet, JSON.stringify({ go, ready, done, adopted, applied, log, layout, slice, code, candidate, worker, independent, mode, env, memory, properties, payloadScript }));
+  writeFileSync(payloadScript, generatedJavaScript(`
+import { runAsCommand } from ${JSON.stringify(new URL("../differential/command-entry/main.ts", import.meta.url).href)};
+import { requireOwnUnit } from ${JSON.stringify(new URL("../gate/scopes/bound-slice.ts", import.meta.url).href)};
+import { durableBytes, durableRecord } from ${JSON.stringify(new URL("../gate/durable-record.ts", import.meta.url).href)};
+import { waitForPublishedFile } from ${JSON.stringify(new URL("../gate/test-wait.ts", import.meta.url).href)};
+runAsCommand(import.meta.url, async () => {
+  const [ready, go, done] = process.argv.slice(2);
+  durableRecord(ready, { scope: requireOwnUnit() });
+  await waitForPublishedFile("the fixture to release the measurement payload", go);
+  durableBytes(done, "done");
+});
+`));
   writeFileSync(driver, generatedJavaScript(`
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runAsCommand } from ${JSON.stringify(new URL("../differential/command-entry/main.ts", import.meta.url).href)};
-import { cycle, fullCheckStatus, statusText, waitForControllerCycle } from ${JSON.stringify(new URL("./service.ts", import.meta.url).href)};
 import { runMeasurementJob, readMeasuredRun } from ${JSON.stringify(new URL("./measure.ts", import.meta.url).href)};
 import { Git } from ${JSON.stringify(new URL("./git.ts", import.meta.url).href)};
 import { readState } from ${JSON.stringify(new URL("./state.ts", import.meta.url).href)};
 import { systemdUnits } from ${JSON.stringify(new URL("./background.ts", import.meta.url).href)};
-import { lowPriority } from ${JSON.stringify(new URL("./unit.ts", import.meta.url).href)};
-import { gateCpus, inheritedCpus } from ${JSON.stringify(new URL("../gate/affinity.ts", import.meta.url).href)};
-import { requireOwnUnit } from ${JSON.stringify(new URL("../gate/scopes/bound-slice.ts", import.meta.url).href)};
 import { newToolingSlice } from ${JSON.stringify(new URL("../gate/tooling-slice.ts", import.meta.url).href)};
 import { durableBytes, durableRecord } from ${JSON.stringify(new URL("../gate/durable-record.ts", import.meta.url).href)};
 runAsCommand(import.meta.url, async () => {
@@ -803,8 +864,6 @@ runAsCommand(import.meta.url, async () => {
   const p = JSON.parse(readFileSync(packet, "utf8"));
   const script = fileURLToPath(import.meta.url);
   const { layout } = p;
-  const git = new Git(process.cwd(), p.env);
-  const live = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank), p.env);
   const run = join(layout.runs, "fixture-verdict");
   const gate = {
     steps: () => ({ all: ["tests"], wide: [] }),
@@ -816,7 +875,7 @@ runAsCommand(import.meta.url, async () => {
       const invoked = spawnSync(process.execPath, [
         fileURLToPath(new URL(${JSON.stringify(new URL("./measure-command.ts", import.meta.url).href)})),
         "60", "none", "none", run, slice, options.rank, "full-check-" + label, "--history=" + p.memory.NTS_GATE_COSTS_DIR,
-        process.execPath, script, "payload", packet,
+        process.execPath, p.payloadScript, p.ready, p.go, p.done,
       ], { env: { ...p.env, ...p.memory }, stdio: "inherit" });
       if (invoked.status === 0) durableRecord(join(run, "summary.json"), {
         identities: { commit }, environment: { canonical: true }, steps: [{ name: "tests", verdict: "PASS" }],
@@ -824,17 +883,14 @@ runAsCommand(import.meta.url, async () => {
       return readMeasuredRun(run, commit, steps, invoked);
     },
   };
-  if (role === "payload") {
-    durableRecord(p.ready, { scope: requireOwnUnit() });
-    while (!existsSync(p.go)) await waitForControllerCycle(20);
-    durableBytes(p.done, "done");
-    return;
-  }
   if (role === "worker") {
     const { job } = readState(layout.state).measurement;
     runMeasurementJob({ job, request: JSON.parse(readFileSync(requestFile, "utf8")) }, p.code, gate);
     return;
   }
+  const { cycle, fullCheckStatus, statusText, waitForControllerCycle } = await import(${JSON.stringify(new URL("./service.ts", import.meta.url).href)});
+  const git = new Git(process.cwd(), p.env);
+  const live = systemdUnits(rank => p.properties[rank], p.env);
   const units = { ...live, start(spec) {
     if (spec.name !== p.worker) throw Error("unexpected start: " + spec.name);
     return live.start({ ...spec, properties: ["RuntimeMaxSec=90"], command: [
@@ -875,13 +931,15 @@ runAsCommand(import.meta.url, async () => {
       properties: ["RuntimeMaxSec=90", "KillMode=control-group"] });
     assert.equal(error, null);
   };
-  const until = (what: string, ready: () => boolean) =>
-    waitFor(what, ready, { timeoutMs: 30_000, stopped: () => units.running(controller) ? undefined : readFileSync(log, "utf8") });
+  const until = (what: string, file: string) =>
+    waitForPublishedFile(what, file, { timeoutMs: 30_000, stopped: () => units.running(controller) ? undefined : readFileSync(log, "utf8") });
   launch("initial");
-  await until("the core payload to reach its measurement scope", () => existsSync(ready));
+  await until("the core payload to reach its measurement scope", ready);
   const payload = JSON.parse(readFileSync(ready, "utf8")) as { scope: string };
-  const progress = () => readMeasurementProgress(join(layout.runs, "fixture-verdict"));
-  await until("the measurement supervisor to publish live progress", () => progress()?.live === true);
+  const run = join(layout.runs, "fixture-verdict");
+  const progress = () => readMeasurementProgress(run);
+  await until("the measurement supervisor to publish live progress", join(run, MEASUREMENT_PROGRESS));
+  assert.equal(progress()?.live, true);
   assert.equal(progress()?.rank, "culprit-search");
   const pidOf = (unit: string) => ctl("show", unit + ".service", "--property=MainPID", "--value").stdout.trim();
   const enclosing = rankOfSlice(slice);
@@ -936,7 +994,7 @@ runAsCommand(import.meta.url, async () => {
   }
   const newer = repo.commit({ "candidate.txt": "second\n" }, "new main during adopted core");
   launch("restart");
-  await until("the restarted controller to adopt the live unit", () => existsSync(adopted));
+  await until("the restarted controller to adopt the live unit", adopted);
   assert.deepEqual(JSON.parse(readFileSync(adopted, "utf8")), active);
   assert.equal(pid(), workerPid);
   assert.equal(repo.git(["rev-parse", "verified"]), code);

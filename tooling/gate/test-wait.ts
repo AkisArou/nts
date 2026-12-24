@@ -3,7 +3,8 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { setTimeout as poll } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { closeSync, rmSync } from "node:fs";
+import { closeSync, existsSync, rmSync, watch } from "node:fs";
+import { basename, dirname } from "node:path";
 import { openHostStateGrant, readUserManagerFault } from "../differential/command-entry/host-state-receipt.ts";
 import {testEnvironment} from './test-environment.ts';
 import {newTestScratch} from './test-scratch.ts';
@@ -35,6 +36,47 @@ export async function waitFor(
     if (stopped) throw new Error(`test fixture stopped while waiting for ${what}: ${stopped}`);
     if (performance.now() - started >= limit) throw new Error(`test hung waiting for ${what} (${guard})`);
     await poll(10);
+  }
+}
+
+/** Wait for an atomic publication in a fixture's existing directory. */
+export async function waitForPublishedFile(
+  what: string,
+  file: string,
+  { timeoutMs = TEST_HANG_MS, stopped }: { timeoutMs?: number; stopped?: () => string | undefined } = {},
+): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const checkReady = () => {
+    if (!existsSync(file)) return false;
+    resolve();
+    return true;
+  };
+  const name = basename(file);
+  const watcher = watch(dirname(file), (_event, entry) => {
+    if (entry === null || entry === name) checkReady();
+  });
+  watcher.once("error", reject);
+  const checkStopped = () => {
+    try {
+      if (checkReady()) return;
+      const reason = stopped?.();
+      if (reason !== undefined) reject(new Error(`test fixture stopped while waiting for ${what}: ${reason}`));
+    } catch (error) {
+      reject(error);
+    }
+  };
+  const guard = setTimeout(() => {
+    if (!checkReady()) reject(new Error(`test hung waiting for ${what} (${timeoutMs} ms hang guard)`));
+  }, timeoutMs);
+  const liveness = stopped ? setInterval(checkStopped, 1_000) : undefined;
+  try {
+    // Cover a publication before the watch was installed or before it reports its first event.
+    checkStopped();
+    await promise;
+  } finally {
+    clearInterval(liveness);
+    clearTimeout(guard);
+    watcher.close();
   }
 }
 
