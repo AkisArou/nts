@@ -598,12 +598,22 @@ settles, writes its point to the store; a count never writes the table, and
 a count marked unsettled writes nothing.
 Each point keeps the commit its count ran at: HEAD, when the checkout outside
 `results/` holds exactly HEAD's files and nts-bench was built from HEAD's
-sources (`run-session.ts` `countedAt`); otherwise none, and why.
+sources (`run-session.ts` `countedAt`); otherwise none, and why. Store points
+are version 2; a version 1 store predates `counted_at` and is refused by name
+(re-settle it).
 `node tooling/bench/count-settle.ts --record --from <store>` is the table's
 only writer: it promotes the newest point of each row and column at the
-current count driver and keeps every other row. Each row names its own
-point's commit, never one the recorder supplies, and `--record` keeps every
-commit its rows name reachable through `refs/cited/<sha>`. A build
+current count driver and keeps every other row. A point replaces its row
+only when it was measured later; an older one leaves the row and is named,
+whatever order stores are promoted in. Each row names its own point's
+commit, never one the recorder supplies. `--record` makes every commit its
+rows name reachable through `refs/cited/<sha>` before it writes anything,
+then replaces the table atomically, so a refused citation leaves the
+previous table as it was. The table cites its store by path and content
+digest (`store`, `store_sha256`), and
+`node tooling/bench/count-settle.ts --check --from <store>` regenerates the
+table from that store alone at its recorded provenance and compares it byte
+for byte; a table that kept rows of an earlier one says so. A build
 directory's store outlives a driver edit and a commit, so it may hold an
 earlier driver's points beside the current ones, and points counted at no
 commit: both are left and counted in the table's provenance
