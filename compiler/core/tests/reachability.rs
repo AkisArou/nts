@@ -74,6 +74,83 @@ fn pruning_happens_before_the_analysis_pays_for_it() {
     );
 }
 
+fn prune_methods(source: &str) -> hir::Program {
+    let root = crate::scratch::ScratchDir::in_target("method-reachability");
+    std::fs::write(root.join("main.ts"), source).unwrap();
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    let snapshot = Frontend::new(config.parent().unwrap())
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(&config)
+        .unwrap();
+    assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+    let mut program = hir::lower::lower(&snapshot).program;
+    hir::reachable::prune(&mut program, hir::reachable::Roots::EveryExport);
+    program
+}
+
+const VIRTUAL_METHODS: &str = r"
+    function baseAnswer(n: number): number { return n % 17 + 100; }
+    class Shape { area(n: number): number { return baseAnswer(n); } }
+    class Square extends Shape { override area(n: number): number { return n + 10; } }
+    class Circle extends Shape { override area(n: number): number { return n - 10; } }
+    function pick(n: number): Shape { return n > 0 ? new Square() : new Circle(); }
+    export function area(n: number): number { return pick(n).area(n); }
+";
+
+#[test]
+fn a_virtual_declaration_keeps_its_signature_without_its_callees() {
+    let program = prune_methods(VIRTUAL_METHODS);
+    let declaration = program
+        .funcs
+        .iter()
+        .find(|func| func.name == "Shape#area")
+        .unwrap();
+    assert!(program.is_signature_only(&declaration.name));
+    assert_eq!(declaration.params.len(), 2);
+    assert_eq!(declaration.values.len(), declaration.params.len());
+    assert!(matches!(
+        declaration.blocks[0].terminator,
+        hir::Terminator::Unreachable
+    ));
+    assert!(program.funcs.iter().all(|func| func.name != "baseAnswer"));
+    assert!(program.native_funcs().all(|func| func.name != "Shape#area"));
+}
+
+#[test]
+fn an_allocated_row_keeps_the_body_of_its_virtual_declaration() {
+    let source = VIRTUAL_METHODS.replace("new Square()", "new Shape()");
+    let program = prune_methods(&source);
+    assert!(program.native_funcs().any(|func| func.name == "Shape#area"));
+    assert!(program.funcs.iter().any(|func| func.name == "baseAnswer"));
+}
+
+#[test]
+fn an_extracted_method_keeps_its_body() {
+    let program = prune_methods(
+        r"
+        function baseAnswer(n: number): number { return n % 17 + 100; }
+        class Shape { area(n: number): number { return baseAnswer(n); } }
+        class Square extends Shape { override area(n: number): number { return n + 10; } }
+        export function extract(): (n: number) => number { return new Shape().area; }
+    ",
+    );
+    assert!(program.native_funcs().any(|func| func.name == "Shape#area"));
+    assert!(program.funcs.iter().any(|func| func.name == "baseAnswer"));
+}
+
+#[test]
+fn a_super_call_keeps_the_body_of_a_virtual_declaration() {
+    let source = VIRTUAL_METHODS.replace("return n + 10;", "return super.area(n) + 10;");
+    let program = prune_methods(&source);
+    assert!(program.native_funcs().any(|func| func.name == "Shape#area"));
+    assert!(program.funcs.iter().any(|func| func.name == "baseAnswer"));
+}
+
 fn callback_layout(name: &str, ty: TypeId, base: Option<TypeId>, methods: &[&str]) -> hir::Layout {
     hir::Layout {
         types: vec![ty],

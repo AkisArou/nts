@@ -161,6 +161,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
     let Program {
         funcs,
+        signature_only: _,
         interface_access,
         native_dispatch,
         inline_strings,

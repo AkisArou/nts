@@ -394,6 +394,8 @@ pub enum Invalid {
     /// provided `Error` emitted `E#toString` because nothing declared the
     /// method and the receiver's own type was used as a fallback.
     MissingCallee { func: String, callee: String },
+    /// An executable reference to a method retained for its virtual ABI.
+    SignatureOnlyCallee { callee: String },
     /// A promise reaction subscribed where its object has no `call` entry.
     ///
     /// The runtime calls `methods[slot]` with no check, so a subscription naming a
@@ -457,6 +459,13 @@ pub fn verify(program: &Program) -> Result<(), Vec<Invalid>> {
         verify_func(func, &mut problems);
     }
     check_calls(program, &mut problems);
+    problems.extend(
+        super::reachable::called_signatures(program)
+            .into_iter()
+            .map(|name| Invalid::SignatureOnlyCallee {
+                callee: name.to_owned(),
+            }),
+    );
     check_interface_access(program, &mut problems);
     check_native_calls(program, &mut problems);
     for (at, _, reason) in super::native_storage::check(program) {

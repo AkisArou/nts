@@ -354,7 +354,7 @@ fn emit_program(
         // `Param`" -- which is also exactly what a function that legitimately
         // cannot return looks like, and emitting nothing for one of those
         // would be a linkage error at the call site rather than dead bytes.
-        if func.abstract_declaration {
+        if func.abstract_declaration || program.is_signature_only(&func.name) {
             continue;
         }
         match render(package, program, func, &plan, &mut pool, templates) {
@@ -3784,45 +3784,51 @@ fn dispatch_forwarders(
         let code_locals = locals.clone();
         let slots: u16 = locals.iter().map(VType::slots).sum();
         let mut code = Code::new(locals, slots);
-        code.load(&origin, Kind::Ref, 0);
-        let mut at: u16 = 1;
-        for param in target.params.iter().skip(1) {
-            let Some(kind) = types::kind(&param.ty) else {
-                return Err(Diagnostic::error(
-                    "NTS4008",
-                    format!("`{func_name}` takes a parameter with no representation"),
-                    origin.location,
-                ));
-            };
-            code.load(&origin, kind, at);
-            at += kind.words();
-        }
-        if let Some(plain) = compatibility.as_ref()
-            && forwarded
-                .get(&(plain.clone(), descriptor.clone()))
-                .is_some_and(|owner| owner.name == target.name)
-        {
-            // The complete public ownership plan, before bridges, names this
-            // exact canonical target. Dispatch through that public method so
-            // an existing Java subclass's override still wins, even when this
-            // coherent target is a named stop. A different public owner keeps
-            // the direct body below: distinct refused slots remain distinct.
-            let owner = types::class_name(package, layout);
-            if builder.access & access::INTERFACE != 0 {
-                code.invoke_interface(&origin, pool, &owner, plain, &descriptor);
-            } else {
-                code.invoke_virtual(&origin, pool, &owner, plain, &descriptor);
-            }
+        if program.is_signature_only(func_name) {
+            // The virtual reference still resolves on its declared class.
+            // Reaching this entry would contradict the executable dispatch rows.
+            let error = "java/lang/AbstractMethodError";
+            code.new_object(&origin, pool, error);
+            code.dup(&origin);
+            code.invoke_special(&origin, pool, error, "<init>", "()V");
+            code.athrow(&origin);
         } else {
-            code.invoke_static(
-                &origin,
-                pool,
-                &body::program_class(package),
-                entry::implementation_name(program, target),
-                &full,
-            );
+            code.load(&origin, Kind::Ref, 0);
+            let mut at: u16 = 1;
+            for param in target.params.iter().skip(1) {
+                let Some(kind) = types::kind(&param.ty) else {
+                    return Err(Diagnostic::error(
+                        "NTS4008",
+                        format!("`{func_name}` takes a parameter with no representation"),
+                        origin.location,
+                    ));
+                };
+                code.load(&origin, kind, at);
+                at += kind.words();
+            }
+            if let Some(plain) = compatibility.as_ref()
+                && forwarded
+                    .get(&(plain.clone(), descriptor.clone()))
+                    .is_some_and(|owner| owner.name == target.name)
+            {
+                // The public method preserves an existing Java subclass's override.
+                let owner = types::class_name(package, layout);
+                if builder.access & access::INTERFACE != 0 {
+                    code.invoke_interface(&origin, pool, &owner, plain, &descriptor);
+                } else {
+                    code.invoke_virtual(&origin, pool, &owner, plain, &descriptor);
+                }
+            } else {
+                code.invoke_static(
+                    &origin,
+                    pool,
+                    &body::program_class(package),
+                    entry::implementation_name(program, target),
+                    &full,
+                );
+            }
+            code.ret(&origin, types::kind(&target.return_type));
         }
-        code.ret(&origin, types::kind(&target.return_type));
         let rendered = code.finish(pool).map_err(|error| {
             Diagnostic::error(
                 "NTS4008",
@@ -3920,7 +3926,7 @@ fn method_of<'a>(
     func: &nts_core::hir::Func,
 ) -> Option<(&'a nts_core::hir::Layout, String)> {
     use nts_core::hir::{HirType, ManagedType};
-    if !func.exported || func.abstract_declaration {
+    if !func.exported || func.abstract_declaration || program.is_signature_only(&func.name) {
         return None;
     }
     let receiver = func.params.first()?;

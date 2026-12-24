@@ -797,7 +797,13 @@ fn placed(func: &Func) -> impl Iterator<Item = &super::Op> {
         .map(|id| &func.values[id.0 as usize])
 }
 
-/// Every function the roots can reach, telling `edge` how each edge enters
+#[derive(Default)]
+struct Reached<'p> {
+    bodies: FxHashSet<&'p str>,
+    declarations: FxHashSet<&'p str>,
+}
+
+/// Every function the roots can reach, telling `edge` how each executable edge enters
 /// its target: `true` for a direct call written in the program, `false` for
 /// every other way in -- a root, a dispatch row, the runtime calling back, a
 /// bridge, an interface target. [`prune`] keeps what this reaches;
@@ -812,7 +818,7 @@ fn walk<'p>(
     roots: Roots<'_>,
     slots: dispatch::Slots,
     edge: &mut dyn FnMut(&'p str, bool),
-) -> FxHashSet<&'p str> {
+) -> Reached<'p> {
     // Both indexes read the program once for questions this walk asks per
     // name and per external call: which function answers to a name, and which
     // layouts a value's own can be at run time. Searched instead, each is a
@@ -826,7 +832,7 @@ fn walk<'p>(
     let hierarchy = Hierarchy::build(program);
     let mut dispatch = dispatch::Dispatch::build(program, slots);
     let mut printers = Printers::new(program, &hierarchy.layouts);
-    let mut reached: FxHashSet<&str> = FxHashSet::default();
+    let mut reached = Reached::default();
     let mut pending: Vec<&str> = walk_entries(program, roots, &by_name, &hierarchy.layouts);
     pending.extend(dispatch.held());
     // **And what the outside calls through a function it is handed.** A
@@ -841,7 +847,7 @@ fn walk<'p>(
     // than every closure: keeping every closure's entries in a library made
     // whatever they call reachable too, and with it refusals nothing could
     // reach before. An executable has no outside.
-    reached.extend(pending.iter().copied());
+    reached.bodies.extend(pending.iter().copied());
     for name in &pending {
         edge(name, false);
     }
@@ -888,7 +894,7 @@ fn walk<'p>(
                 ..
             } = &op.kind
             {
-                targets.push(declared);
+                reached.declarations.insert(declared.as_str());
                 // And the body it calls on a class with no row there.
                 targets.extend(program.interface_access.default_for(*slot));
             }
@@ -899,7 +905,7 @@ fn walk<'p>(
                 OpKind::Call {
                     callee: Callee::Direct(target),
                     ..
-                } => follow(target, true, &mut reached, &mut pending),
+                } => follow(target, true, &mut reached.bodies, &mut pending),
                 // What a bridge calls to convert an argument C passes.
                 OpKind::NativeBridge { bridging, .. } => {
                     targets.extend(
@@ -917,7 +923,7 @@ fn walk<'p>(
             }
         }
         for target in targets {
-            follow(target, false, &mut reached, &mut pending);
+            follow(target, false, &mut reached.bodies, &mut pending);
         }
     }
     reached
@@ -942,7 +948,10 @@ pub(super) fn entered_only_directly(program: &Program, roots: Roots<'_>) -> FxHa
             }
         },
     );
+    // A name used as a virtual ABI must also keep that ABI at its direct calls.
+    indirect.extend(reached.declarations);
     reached
+        .bodies
         .into_iter()
         .filter(|name| !indirect.contains(name))
         .map(str::to_owned)
@@ -951,11 +960,7 @@ pub(super) fn entered_only_directly(program: &Program, roots: Roots<'_>) -> FxHa
 
 /// Remove every function the roots cannot reach, and report how many.
 pub fn prune(program: &mut Program, roots: Roots<'_>) -> usize {
-    let keep: FxHashSet<String> = walk(program, roots, dispatch::Slots::Called, &mut |_, _| {})
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    retain(program, &keep)
+    prune_with_slots(program, roots, dispatch::Slots::Called)
 }
 
 /// Remove every function the roots cannot reach, after the passes that
@@ -967,16 +972,70 @@ pub fn prune(program: &mut Program, roots: Roots<'_>) -> usize {
 /// what only those reach. Clearing the entries of a slot devirtualization
 /// left uncalled is a further step this does not take.
 pub fn prune_last(program: &mut Program, roots: Roots<'_>) -> usize {
-    let keep: FxHashSet<String> = walk(program, roots, dispatch::Slots::Held, &mut |_, _| {})
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    prune_with_slots(program, roots, dispatch::Slots::Held)
+}
+
+fn prune_with_slots(program: &mut Program, roots: Roots<'_>, slots: dispatch::Slots) -> usize {
+    let Reached {
+        bodies,
+        declarations,
+    } = walk(program, roots, slots, &mut |_, _| {});
+    let mut signatures = FxHashSet::default();
+    let mut keep = FxHashSet::default();
+    for func in &program.funcs {
+        let body = bodies.contains(func.name.as_str());
+        if body || declarations.contains(func.name.as_str()) {
+            keep.insert(func.name.clone());
+            if program.is_signature_only(&func.name) || (!body && !func.abstract_declaration) {
+                signatures.insert(func.name.clone());
+            }
+        }
+    }
     debug_assert!(
-        dropped_references(program, &keep).is_empty(),
+        slots != dispatch::Slots::Held
+            || dropped_references(program, &keep, &signatures).is_empty(),
         "the last prune removed what kept code names: {:?}",
-        dropped_references(program, &keep)
+        dropped_references(program, &keep, &signatures)
     );
-    retain(program, &keep)
+    retain(program, &keep, signatures)
+}
+
+/// Executable references to discarded bodies, using the entries and dispatch
+/// rules of the last prune. The verifier calls this after rewrites.
+pub(super) fn called_signatures(program: &Program) -> Vec<&str> {
+    if program.signature_only.is_empty() {
+        return Vec::new();
+    }
+    let roots = program
+        .roots
+        .as_ref()
+        .map_or(Roots::EveryExport, OwnedRoots::as_roots);
+    let mut names = walk(program, roots, dispatch::Slots::Held, &mut |_, _| {}).bodies;
+    // A prepared body is eligible for emission even if a subsequent rewrite
+    // removed its last caller. Check its explicit symbol references as well.
+    for op in program.funcs.iter().flat_map(placed) {
+        match &op.kind {
+            OpKind::Call {
+                callee: Callee::Direct(name),
+                ..
+            } => {
+                names.insert(name);
+            }
+            OpKind::NativeBridge { bridging, .. } => {
+                names.extend(
+                    bridging
+                        .converted
+                        .iter()
+                        .map(|converted| converted.function.as_str()),
+                );
+            }
+            _ => {}
+        }
+    }
+    names
+        .into_iter()
+        .filter(|name| program.is_signature_only(name))
+        .collect()
 }
 
 /// What [`prune_last`] must never remove, that `keep` leaves out: what a
@@ -987,11 +1046,15 @@ pub fn prune_last(program: &mut Program, roots: Roots<'_>) -> usize {
 /// Always empty, by the walk's own edges; checked in every build with debug
 /// assertions, which every test and landing compiles, so an edge the walk
 /// someday misses is a named failure and not a link error.
-fn dropped_references<'p>(program: &'p Program, keep: &FxHashSet<String>) -> Vec<&'p str> {
+fn dropped_references<'p>(
+    program: &'p Program,
+    keep: &FxHashSet<String>,
+    signatures: &FxHashSet<String>,
+) -> Vec<&'p str> {
     let named = program
         .funcs
         .iter()
-        .filter(|func| keep.contains(&func.name))
+        .filter(|func| keep.contains(&func.name) && !signatures.contains(&func.name))
         .flat_map(|func| {
             placed(func).flat_map(|op| -> Vec<&str> {
                 match &op.kind {
@@ -1021,22 +1084,38 @@ fn dropped_references<'p>(program: &'p Program, keep: &FxHashSet<String>) -> Vec
         .collect()
 }
 
-fn retain(program: &mut Program, keep: &FxHashSet<String>) -> usize {
+fn retain(program: &mut Program, keep: &FxHashSet<String>, signatures: FxHashSet<String>) -> usize {
     let before = program.funcs.len();
     program.funcs.retain(|func| keep.contains(&func.name));
+    for func in &mut program.funcs {
+        if signatures.contains(&func.name) && !program.signature_only.contains(&func.name) {
+            func.values.truncate(func.params.len());
+            func.blocks = vec![super::Block {
+                params: Vec::new(),
+                ops: Vec::new(),
+                terminator: super::Terminator::Unreachable,
+            }];
+            func.async_result = None;
+            func.frame = None;
+            func.validation = None;
+            func.obligations.clear();
+            func.exact = super::ExactArithmetic::default();
+        }
+    }
+    let body = |name: &str| keep.contains(name) && !signatures.contains(name);
     // A proof can license bridge sharing only while both names remain live.
     // Inlining may leave the adapter alive after consuming its target.
     program
         .identity_projections
-        .retain(|adapter, target| keep.contains(adapter) && keep.contains(target));
+        .retain(|adapter, target| body(adapter) && body(target));
     program
         .interface_access
         .storage_bodies
-        .retain(|name, _| keep.contains(name));
+        .retain(|name, _| body(name));
     program
         .interface_access
         .default_bodies
-        .retain(|name, _| keep.contains(name));
+        .retain(|name, _| body(name));
     program
         .interface_access
         .retain_defaults(|name| keep.contains(name));
@@ -1049,6 +1128,7 @@ fn retain(program: &mut Program, keep: &FxHashSet<String>) -> usize {
     for layout in &mut program.layouts {
         layout.methods.retain(|_, name| keep.contains(name));
     }
+    program.signature_only = signatures;
     super::refused::retain_guarded(program);
     retain_printed(program, keep);
     before - program.funcs.len()
@@ -1062,7 +1142,9 @@ pub(super) fn retain_printed(program: &mut Program, keep: &FxHashSet<String>) {
         .values_mut()
         .flat_map(|classes| classes.values_mut());
     for printed in program.printed.values_mut().chain(classes) {
-        if matches!(printed, super::Printed::By(name) if !keep.contains(name)) {
+        if matches!(printed, super::Printed::By(name)
+            if !keep.contains(name) || program.signature_only.contains(name))
+        {
             *printed = super::Printed::Refused;
         }
     }

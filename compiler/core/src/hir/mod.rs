@@ -3419,6 +3419,9 @@ pub struct Program {
     /// Source identities published by the semantic member/site producers.
     pub member_origins: MemberOrigins,
     pub funcs: Vec<Func>,
+    /// Methods kept for a virtual call's ABI whose implementations cannot run.
+    /// Reachability retains their signatures in `funcs` and removes their CFGs.
+    pub signature_only: rustc_hash::FxHashSet<String>,
     pub interface_access: interface_access::Plan,
     /// Native table columns for the logical selectors that native code reads.
     /// Planned after preparation; logical tables and the JVM keep their IDs.
@@ -4002,6 +4005,12 @@ pub struct Global {
 }
 
 impl Program {
+    /// Whether only the ABI of this method survives reachability.
+    #[must_use]
+    pub fn is_signature_only(&self, name: &str) -> bool {
+        self.signature_only.contains(name)
+    }
+
     /// The globals something outside the compiled program can read: an
     /// export, and a name the public API or a public namespace publishes.
     /// Linkage is a reader no operation shows.

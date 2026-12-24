@@ -99,10 +99,11 @@ impl Program {
     /// or linking as an undefined symbol; it cannot silently call another body.
     pub fn native_funcs(&self) -> impl Iterator<Item = &Func> {
         self.funcs.iter().filter(|func| {
-            self.native_dispatch.as_ref().is_none_or(|table| {
-                !table.omitted_bodies.contains(&func.name)
-                    && !table.aliases.contains_key(&func.name)
-            })
+            !self.is_signature_only(&func.name)
+                && self.native_dispatch.as_ref().is_none_or(|table| {
+                    !table.omitted_bodies.contains(&func.name)
+                        && !table.aliases.contains_key(&func.name)
+                })
         })
     }
 
@@ -123,7 +124,9 @@ impl Program {
         let Some(table) = &self.native_dispatch else {
             let mut row = vec![None; layout.raw_method_span()];
             for (&slot, name) in &layout.methods {
-                row[slot as usize] = Some(name.as_str());
+                if !self.is_signature_only(name) {
+                    row[slot as usize] = Some(name.as_str());
+                }
             }
             return Ok(row);
         };
@@ -195,7 +198,9 @@ fn intern_rows(
                 row.resize(column as usize + 1, None);
             }
             let body = &layout.methods[&slot];
-            row[column as usize] = Some(table.aliases.get(body).unwrap_or(body).clone());
+            if !program.is_signature_only(body) {
+                row[column as usize] = Some(table.aliases.get(body).unwrap_or(body).clone());
+            }
         }
         incidence.observe(table, &mut row, &owners)?;
         distinct.insert(row.clone());
