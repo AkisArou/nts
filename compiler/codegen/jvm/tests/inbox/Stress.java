@@ -261,6 +261,18 @@ public final class Stress {
                     return;
                 }
             }
+            // Exercise a procfs sample after the drain, once the owner has
+            // parked on release. The finished latch alone allows it to exit.
+            Thread.State state = owner.getState();
+            while (state != Thread.State.WAITING && state != Thread.State.TERMINATED) {
+                Thread.sleep(1);
+                state = owner.getState();
+            }
+            if (state == Thread.State.TERMINATED) {
+                fail("the owner exited before its final CPU sample");
+            } else if (cpu.millis() < posted) {
+                fail("the owner's CPU time went backwards after the post");
+            }
             if (seen[0] != 1) { fail("the owner drained " + seen[0] + " of 1"); }
         } finally {
             release.countDown();
