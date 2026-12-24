@@ -6334,13 +6334,8 @@ mod tests {
         );
     }
 
-    /// Every runtime helper a table here names is defined in `runtime/c`. A
-    /// row naming nothing fails no other check: it stays an ownership contract
-    /// a later function of the same name would get unreviewed, as
-    /// `nts_resize_private_string` and `nts_str_reserve` stayed exempt here
-    /// after the runtime stopped defining them.
-    #[test]
-    fn every_runtime_helper_a_table_names_is_defined() {
+    /// What `runtime/c`'s own sources define, by `c_source::definitions`.
+    fn runtime_definitions() -> std::collections::BTreeSet<String> {
         let runtime = crate::repo_input::directory("runtime/c");
         let mut defined = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(runtime.as_path()).expect("the runtime's sources") {
@@ -6353,13 +6348,79 @@ mod tests {
                 defined.extend(crate::c_source::definitions(&source));
             }
         }
+        defined
+    }
+
+    /// The scan over the runtime itself: a helper a macro generates
+    /// (`nts_dataview_get_uint8`), one a function-like macro is
+    /// (`nts_storage_alloc`) and one written out are found; a value an
+    /// object-like macro names (`nts_string_refused`) is not.
+    #[test]
+    fn the_runtime_scan_finds_generated_helpers_and_no_values() {
+        let defined = runtime_definitions();
+        for name in [
+            "nts_dataview_get_uint8",
+            "nts_storage_alloc",
+            "nts_uncaught",
+        ] {
+            assert!(defined.contains(name), "{name} is defined in runtime/c");
+        }
         assert!(
-            ["nts_uncaught", "nts_set_add", "nts_array_push_ref"]
-                .iter()
-                .all(|name| defined.contains(*name)),
-            "the scan misses the runtime's definitions: {} found",
-            defined.len()
+            !defined.contains("nts_string_refused"),
+            "an object-like macro names no function"
         );
+    }
+
+    /// The definition scan reads every shape the runtime defines a helper in,
+    /// and nothing that is not one: an attribute or `_Noreturn` before the
+    /// name, the result type on the line above, a function-like macro, and a
+    /// definition a macro generates by pasting; not an object-like macro, a
+    /// declaration, or a call.
+    #[test]
+    fn the_definition_scan_reads_every_shape_a_helper_is_defined_in() {
+        let source = r"
+#define value_alias NTS_PASTE(value_, 1)
+#define call_like(bytes) malloc(bytes)
+#define spaced (x)
+#define MAKE_GET(NAME, TYPE) \
+  double get_##NAME(const void *at) { return (double)*(const TYPE *)at; }
+#define MAKE_BOTH(NAME) MAKE_GET(NAME##_a, int) MAKE_GET(NAME##_b, int)
+extern const int value_alias;
+int declared(int x);
+__attribute__((always_inline)) char *inlined(char *a) { return declared(1) ? a : 0; }
+_Noreturn void stops(int code) { for (;;) {} }
+char *
+split(char *a) {
+  return a;
+}
+MAKE_GET(uint8, unsigned char)
+MAKE_BOTH(pair)
+";
+        let found: Vec<String> = crate::c_source::definitions(source).into_iter().collect();
+        assert_eq!(
+            found,
+            [
+                "MAKE_BOTH",
+                "MAKE_GET",
+                "call_like",
+                "get_pair_a",
+                "get_pair_b",
+                "get_uint8",
+                "inlined",
+                "split",
+                "stops",
+            ]
+        );
+    }
+
+    /// Every runtime helper a table here names is defined in `runtime/c`. A
+    /// row naming nothing fails no other check: it stays an ownership contract
+    /// a later function of the same name would get unreviewed, as
+    /// `nts_resize_private_string` and `nts_str_reserve` stayed exempt here
+    /// after the runtime stopped defining them.
+    #[test]
+    fn every_runtime_helper_a_table_names_is_defined() {
+        let defined = runtime_definitions();
         let tables: [(&str, Vec<&str>); 6] = [
             ("RUNTIME_HANDS_BACK", super::RUNTIME_HANDS_BACK.to_vec()),
             ("RUNTIME_LENDS_A_SLOT", super::RUNTIME_LENDS_A_SLOT.to_vec()),
