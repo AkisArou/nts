@@ -2989,11 +2989,14 @@ fn run_driver(
         bail!("javac: {}", String::from_utf8_lossy(&built.stderr));
     }
 
-    let java = java_tool("java");
     let counting = counting
         .map(|counting| counting.on_java(&[("classes", dir)]))
         .transpose()?;
     let counting = counting.as_ref();
+    let java = match counting {
+        Some(_) => counted_java().context(CountInstrument)?,
+        None => java_tool("java"),
+    };
     measure_or_count(
         nts_codegen_jvm::toolchain::command(java)
             // Explicit rather than ergonomic: the default collector changes with
@@ -3102,8 +3105,12 @@ fn handwritten_java(
         .map(|counting| counting.on_java(&reads))
         .transpose()?;
     let counting = counting.as_ref();
+    let java = match counting {
+        Some(_) => counted_java().context(CountInstrument)?,
+        None => java_tool("java"),
+    };
     measure_or_count(
-        nts_codegen_jvm::toolchain::command(java_tool("java"))
+        nts_codegen_jvm::toolchain::command(java)
             .args(["-XX:+UseG1GC", "-Xms512m", "-Xmx512m"])
             .arg("-cp")
             .arg(&classpath)
@@ -3724,17 +3731,31 @@ fn settle_store(out: &Utf8Path) -> Utf8PathBuf {
     out.join("count-settle")
 }
 
-/// The JDK a JVM column's counted process runs on: its build's release
-/// record and its whole `lib` directory, which holds the VM, the class
-/// library image, the class-data archive and every native library the VM
-/// loads, from the `java.home` its `java` reports (a `java` on PATH may be a
-/// version manager's shim). Asked once a run.
-fn jdk_reads() -> Result<Vec<(String, Utf8PathBuf)>> {
+/// The JDK a JVM column counts on: the `java.home` its `java` reports (a
+/// `java` on PATH may be a version manager's shim). Asked once a run.
+fn jdk_home() -> Result<Utf8PathBuf> {
     static HOME: std::sync::OnceLock<Result<Utf8PathBuf, String>> = std::sync::OnceLock::new();
-    let home = HOME
-        .get_or_init(|| java_home().map_err(|error| format!("{error:#}")))
+    HOME.get_or_init(|| java_home().map_err(|error| format!("{error:#}")))
         .clone()
-        .map_err(anyhow::Error::msg)?;
+        .map_err(anyhow::Error::msg)
+}
+
+/// The launcher a counted JVM column runs: its JDK's own `bin/java`, the ELF
+/// its identity hashes as its program, never a shim, whose bytes say nothing
+/// of the JDK it chooses and which could choose another from the counted
+/// process's directory.
+fn counted_java() -> Result<Utf8PathBuf> {
+    let launcher = jdk_home()?.join("bin").join("java");
+    ensure!(launcher.is_file(), "the JDK has no launcher at {launcher}");
+    Ok(launcher)
+}
+
+/// What a JVM column's counted process reads of its JDK beyond its launcher:
+/// the build's release record and its whole `lib` directory, which holds the
+/// VM, the class library image, the class-data archive and every native
+/// library the VM loads.
+fn jdk_reads() -> Result<Vec<(String, Utf8PathBuf)>> {
+    let home = jdk_home()?;
     let release = home.join("release");
     ensure!(release.is_file(), "the JDK at {home} has no release record");
     let lib = home.join("lib");

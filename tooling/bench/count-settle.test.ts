@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {chmodSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {testScratch} from '../gate/test-scratch.ts';
 import {parseSettleSpec,promote,readSettleTable,recordedSettle,SETTLE_PROTOCOL,settleIdentity,writeSettle,type SettleSpec} from './count-settle.ts';
@@ -87,8 +87,36 @@ test('--record promotes the newest point of each row and column, keeps the rest,
   assert.deepEqual(second.rows.map(row=>[row.row,row.warmup,row.commit[0]]),[['other',300,'a'],['row',150,'b']]);
   assert.deepEqual(readSettleTable(output),second);
   assert.equal(second.provenance.tool,'tooling/bench/count-settle.ts --record');assert.equal(second.provenance.cpu_model,'Test CPU @ 1.00GHz');
-  assert.throws(()=>record(cell.spec.store,commit,Buffer.from('another driver')),/from another count driver/);
+  assert.throws(()=>record(cell.spec.store,commit,Buffer.from('another driver')),/holds no settle point from this count driver \([a-f0-9]{64}\): its 2 are from another/);
   assert.throws(()=>record(cell.spec.store,'HEAD'),/not a full SHA/);
+});
+
+test('--record promotes a reused store\'s points at the current driver and leaves an earlier driver\'s',t=>{
+  // A build directory's store outlives a count-driver.ts edit: the earlier
+  // driver's point of the same cell stays beside the current one.
+  const cell=tree(t,'reused'),output=join(cell.root,'record.json'),earlier=Buffer.from('the earlier count driver\n');
+  writeSettle(cell.spec,cell.identity(earlier),{warmup:900,reps:90,per_operation_instructions:9,reach_limited:true},new Date('2026-12-24T00:00:00Z'));
+  writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
+  const table=promote(cell.spec.store,'c'.repeat(40),host(),output,protocol,new Date('2026-12-25T00:00:00Z'));
+  assert.deepEqual(table.rows.map(row=>[row.row,row.warmup,row.identity]),[['row',100,cell.identity().identity]],'the newer point is the earlier driver\'s, and is left');
+  assert.equal(table.provenance.points,1);assert.equal(table.provenance.other_drivers,1);
+});
+
+test('--record refuses a point whose row, column or file name is not its identity\'s',t=>{
+  // fib's node point, its outer row changed to another row's: promoted, it
+  // would replace that row's entry with fib's identity.
+  const cell=tree(t,'malformed'),output=join(cell.root,'record.json'),{identity}=cell.identity();
+  writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false});
+  const stored=join(cell.spec.store,identity+'.json'),point=JSON.parse(readFileSync(stored,'utf8'));
+  const record=()=>promote(cell.spec.store,'d'.repeat(40),host(),output,protocol);
+  writeFileSync(stored,JSON.stringify({...point,row:'awfy-deltablue'}));
+  assert.throws(record,/names awfy-deltablue node, and its identity row node/);
+  writeFileSync(stored,JSON.stringify({...point,column:'Bun JIT'}));
+  assert.throws(record,/names row Bun JIT, and its identity row node/);
+  assert.throws(()=>recordedSettle(cell.spec,identity,join(cell.root,'none.json')),/names row Bun JIT, and its identity row node/,'a count refuses it too');
+  writeFileSync(stored,JSON.stringify(point));
+  renameSync(stored,join(cell.spec.store,'e'.repeat(64)+'.json'));
+  assert.throws(record,/holds the point of another identity/);
 });
 
 test('a spec is validated whole before any count uses it',()=>{

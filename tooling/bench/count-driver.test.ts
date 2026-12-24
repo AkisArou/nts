@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,type CountCalibration,PRIME_WINDOWS,PROBE_RESOLUTION,
   WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
-  HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,settlePointOf,type Recorded,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Own,type Supervise} from './count-driver.ts';
+  HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,settlePointOf,type Recorded,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Own,type Supervise,countDriver,CountedProgramFailed} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
 import {ChildProcess,spawn,spawnSync,type SpawnOptions} from 'node:child_process';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
@@ -301,7 +301,7 @@ test('a JIT cell with its recorded settle point counts once there, with no probe
   assert.deepEqual(point,{warmup:4576,reps:372,per_operation_instructions:296_000,reach_limited:false});
   const arms:string[]=[];
   const result=await netCount(tracked(plateau(),arms),JIT,undefined,'number-format-significant-nts--jvm-',{...point,source:'table'});
-  assert.deepEqual(arms,['count-372-4576']);
+  assert.deepEqual(arms,['recorded-372-4576']);
   assert.equal(perOperation(result),296_000);
   assert.deepEqual(calibrated(result).counts,[{reps:372,warmup:4576,net:110_112_000,net_2:110_112_000,spread:0,reference:1,recorded:true}]);
   assert.deepEqual(calibrated(result).recorded,{outcome:'hit',source:'table',point});
@@ -314,7 +314,10 @@ test('a recorded point too small for the engine falls back to the full protocol:
   // the cold value, so only the operation's ceiling over the record shows it.
   const arms:string[]=[],stale:Recorded={warmup:286,reps:26,per_operation_instructions:296_000,reach_limited:false,source:'store'};
   const result=await netCount(tracked(plateau(),arms),JIT,undefined,'number-format-significant-nts--jvm-',stale);
-  assert.deepEqual(arms,['count-26-286','probe-1','count-26-286','count-26-4576','count-372-4576','count-372-20000']);
+  assert.deepEqual(arms,['recorded-26-286','probe-1','count-26-286','count-26-4576','count-372-4576','count-372-20000']);
+  // The count at the recorded point and the fallback's first count at the
+  // same size are two processes, each with its own windows and receipt.
+  assert.deepEqual(Object.keys(result.brackets),arms);
   assert.equal(perOperation(result),296_000);
   const {recorded,counts}=calibrated(result);
   assert.equal(recorded!.outcome,'mismatch');assert.match(recorded!.why!,/operation reads 3850000 instructions, past a tenth over the recorded 296000/);
@@ -327,9 +330,9 @@ test('a recorded point too small for the engine falls back to the full protocol:
   // second reads half again its first), at the recorded operation: only the
   // settle judgment shows it.
   const arms:string[]=[],stale:Recorded={warmup:286,reps:26,per_operation_instructions:296_000,reach_limited:false,source:'table'};
-  const moving=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000,work:(arm,n)=>arm==='count-26-286/work-2'?0.5*n*296_000:0});
+  const moving=jit({settle:0,tiering:[0],settled:[0],warm:296_000,hot:296_000,work:(arm,n)=>arm==='recorded-26-286/work-2'?0.5*n*296_000:0});
   const result=await netCount(tracked(moving,arms),JIT,undefined,'row',stale);
-  assert.equal(arms[0],'count-26-286');assert.equal(arms[1],'probe-1','the full protocol runs after it');
+  assert.equal(arms[0],'recorded-26-286');assert.equal(arms[1],'probe-1','the full protocol runs after it');
   const {recorded}=calibrated(result);
   assert.equal(recorded!.outcome,'mismatch');assert.match(recorded!.why!,/work windows drift 1.5 against the 1 it is held to/);
   assert.equal(perOperation(result),296_000);
@@ -357,6 +360,14 @@ test('a recorded point keeps its reach-limited mark exactly when its count had o
   const short=await netCount(dear,JIT,undefined,'row',{warmup:800,reps:4,per_operation_instructions:30e6,reach_limited:false,source:'table'});
   assert.equal(calibrated(short).recorded!.outcome,'hit');assert.ok(reachOf(30e6)<HORIZON_OPS);
   assert.equal(calibrated(short).reach_limited,undefined);
+  // A point accepted at its reach, where this engine now reads a fifteenth
+  // cheaper: its reach is past the recorded warmup, so the count is not at
+  // it, and is not marked (awfy-deltablue's Bun JIT, accepted at 12,565
+  // against a reach of 13,378 in #1740's run 2).
+  const cheaper=await netCount(jit({settle:0,tiering:[0],settled:[0],warm:28e6,hot:28e6}),JIT,undefined,'row',
+    {warmup:13_333,reps:4,per_operation_instructions:30e6,reach_limited:true,source:'table'});
+  assert.equal(calibrated(cheaper).recorded!.outcome,'hit');assert.ok(reachOf(28e6)>13_333);
+  assert.equal(calibrated(cheaper).reach_limited,undefined);
   // One repetition of 1,000 instructions against empty windows that spread by 2,000 resolves nothing.
   const quiet=jit({settle:0,tiering:[0,2_000],settled:[0,2_000],warm:1_000,hot:1_000});
   const unresolved=await netCount(quiet,JIT,undefined,'row',{warmup:2_000_000,reps:1,per_operation_instructions:1_000,reach_limited:false,source:'table'});
@@ -949,6 +960,26 @@ test('a counted run that fails is the program\'s only when perf ran it to its en
 test('the counted environment holds the fixed hash key, whatever key its caller holds',()=>{
   for(const caller of [{NTS_HASH_KEY:'0123456789abcdef'},{}])
     assert.equal(countedEnvironment({PATH:'/usr/bin',...caller},'/count').NTS_HASH_KEY,COUNT_HASH_KEY);
+});
+
+// An engine reads its tiering flags from its environment (NODE_OPTIONS,
+// Bun's BUN_JSC_*, the JVM's JAVA_TOOL_OPTIONS), which a settle identity does
+// not hash: a count's program sees none of its caller's.
+const ENGINE_FLAGS={NODE_OPTIONS:'--jitless',BUN_JSC_useJIT:'0',JAVA_TOOL_OPTIONS:'-Xint',_JAVA_OPTIONS:'-Xint',JDK_JAVA_OPTIONS:'-Xint'};
+test('the counted environment holds no engine flag its caller holds',()=>{
+  const counted=countedEnvironment({PATH:'/usr/bin',...ENGINE_FLAGS},'/count');
+  for(const name of Object.keys(ENGINE_FLAGS))assert.equal(counted[name],undefined,name);
+});
+
+test('a count from its API, as host columns call it, closes its program\'s environment as the command does',async t=>{
+  const folder=testScratch(t,'count-driver-closed'),cpu=cpuList(gateCpus(inheritedCpus()))[0]!,report=join(folder,'flags');
+  // The program reports the engine flags it received and fails, which ends
+  // the count as the program's own outcome once perf has run it to its end.
+  const shown=Object.keys(ENGINE_FLAGS).map(name=>`\${${name}-absent}`).join(' ');
+  await assert.rejects(countDriver({program:'/bin/sh',args:['-c',`printf %s "${shown}" > "$1"; exit 7`,'sh',report],cwd:folder,
+    folder:join(folder,'count'),cpu,env:{...testEnvironment(),...ENGINE_FLAGS},settling:parseSettling('aot')}),
+  (error:unknown)=>error instanceof CountedProgramFailed&&/counted run failed \(status 7\)/.test(error.message));
+  assert.equal(readFileSync(report,'utf8'),Object.keys(ENGINE_FLAGS).map(()=>'absent').join(' '));
 });
 
 test('the counted program receives the fixed hash key through perf and taskset',t=>{

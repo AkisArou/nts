@@ -188,8 +188,10 @@ function storedSettle(value:unknown,what:string):StoredSettle{
   if(!plain(parts))return fail(what+' has no identity parts');
   const identity=digest(value.identity,what+' identity');
   if(sha256(JSON.stringify(parts))!==identity)fail(what+'\'s identity is not its parts\'');
-  return {version:1,identity,parts:parts as IdentityParts,row:name(value.row,what+' row'),column:name(value.column,what+' column'),
-    measured_at:name(value.measured_at,what+' time'),...settled(value,what)};
+  // The row and column a point is promoted under are its identity's own.
+  const row=name(value.row,what+' row'),column=name(value.column,what+' column');
+  if(row!==parts.row||column!==parts.column)fail(`${what} names ${row} ${column}, and its identity ${parts.row} ${parts.column}`);
+  return {version:1,identity,parts:parts as IdentityParts,row,column,measured_at:name(value.measured_at,what+' time'),...settled(value,what)};
 }
 export function readSettleTable(path=SETTLE_RECORD):SettleTable|undefined{
   if(!existsSync(path))return undefined;
@@ -224,16 +226,24 @@ export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,poin
 
 /**
  * Promotes a store into the committed table: the newest point of each (row,
- * column) replaces that pair's row, and every other row stays. Every point
- * must be at the instrument's current protocol, so a store from another
- * driver is refused rather than recorded stale.
+ * column) at the instrument's current protocol replaces that pair's row, and
+ * every other row stays. A store keeps the points of every driver it was
+ * counted with (a build directory's store outlives a count-driver.ts edit):
+ * only the current protocol's are promoted, the others are named and left,
+ * and a store with none at it is refused rather than recorded stale. Each
+ * file is named for the identity it holds.
  */
 export function promote(store:string,commit:string,host:SettleHost,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date()):SettleTable{
   if(!/^[a-f0-9]{40}$/.test(commit))fail('the commit is not a full SHA');
   const current=sha256(protocol);
-  const points=readdirSync(store).filter(file=>file.endsWith('.json')).sort().map(file=>storedSettle(JSON.parse(readFileSync(join(store,file),'utf8')),join(store,file)));
-  if(!points.length)fail(store+' holds no settle points');
-  for(const point of points)if(point.parts.protocol!==current)fail(`${point.row} ${point.column}'s point is from another count driver (${point.parts.protocol})`);
+  const stored=readdirSync(store).filter(file=>file.endsWith('.json')).sort().map(file=>{
+    const path=join(store,file),point=storedSettle(JSON.parse(readFileSync(path,'utf8')),path);
+    if(file!==point.identity+'.json')fail(path+' holds the point of another identity, '+point.identity);
+    return point;
+  });
+  if(!stored.length)fail(store+' holds no settle points');
+  const points=stored.filter(point=>point.parts.protocol===current),stale=stored.length-points.length;
+  if(!points.length)fail(`${store} holds no settle point from this count driver (${current}): its ${stale} are from another`);
   const newest=new Map<string,StoredSettle>();
   for(const point of points){
     const key=point.row+'\0'+point.column,seen=newest.get(key);
@@ -245,7 +255,7 @@ export function promote(store:string,commit:string,host:SettleHost,output=SETTLE
     per_operation_instructions:point.per_operation_instructions,reach_limited:point.reach_limited,commit,measured_at:point.measured_at});
   const table:SettleTable={version:1,protocol:current,
     provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commit,store,points:points.length,
-      promoted:newest.size,host:hostname(),cpu_model:host.cpuModel()},
+      promoted:newest.size,other_drivers:stale,host:hostname(),cpu_model:host.cpuModel()},
     rows:[...rows.values()].sort((a,b)=>a.row<b.row?-1:a.row>b.row?1:a.column<b.column?-1:a.column>b.column?1:0)};
   durableRecord(output,table);
   return table;
@@ -265,7 +275,8 @@ runAsCommand(import.meta.url,()=>{
     if(!record||!values.has('--from')||!values.has('--commit'))fail('usage: count-settle.ts --record --from <store> --commit <sha the store was counted at> [--out <json>]');
     const output=values.get('--out')??SETTLE_RECORD;
     const table=promote(values.get('--from')!,values.get('--commit')!,hostObservations(),output);
-    console.log(`count settle: ${table.provenance.promoted} points promoted; ${table.rows.length} rows written to ${output}`);
+    console.log(`count settle: ${table.provenance.promoted} points promoted, ${table.provenance.other_drivers} from other drivers left; `+
+      `${table.rows.length} rows written to ${output}`);
     return 0;
   }catch(error){console.error(String(error));return 2;}
 });

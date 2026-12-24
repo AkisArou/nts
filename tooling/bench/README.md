@@ -510,7 +510,9 @@ identity, and the point is keyed on its SHA-256 over:
 - the row and the column;
 - the host CPU's model, which decides the code a JIT generates;
 - the counted program's bytes: node's or Bun's executable, a Bun AOT
-  executable, or the `java` launcher;
+  executable, or the JDK's own `bin/java` launcher (a counted JVM column runs
+  `<java.home>/bin/java`, never a version manager's shim on `PATH`, whose
+  bytes say nothing of the JDK it runs);
 - every file the counted process loads beyond it: the row's comparator
   workspace (its captured sources, generated entry, the timer projected from
   `benchmarks/common/bench.mjs`, and the configuration the engine reads) for
@@ -522,6 +524,13 @@ identity, and the point is keyed on its SHA-256 over:
 - the shared libraries (the C library, the C++ runtime, the loader) that
   `ldd` resolves for the program and every declared shared object;
 - its arguments and working directory.
+
+The counted process's environment is closed, whoever starts the count
+(`countedEnvironment`): only the declared host tools, the fixed locale and
+time zone, the count's own temporary and its hash key reach it. An engine
+flag in the caller's environment (`NODE_OPTIONS`, Bun's `BUN_JSC_*`, the
+JVM's `JAVA_TOOL_OPTIONS`) never reaches a count, so the identity needs to
+hash none.
 
 The checkout, the build directory and every declared path are replaced by
 their names, in the arguments and in every hashed byte, so one content in
@@ -587,8 +596,13 @@ settles, writes its point to the store; a count never writes the table, and
 a count marked unsettled writes nothing.
 `node tooling/bench/count-settle.ts --record --from <store> --commit <sha>`
 is the table's only writer: it promotes the newest point of each row and
-column, keeps every other row, and refuses a point from another count
-driver. The count header names the table's rows and this run's store.
+column at the current count driver and keeps every other row. A build
+directory's store outlives a driver edit, so it may hold an earlier driver's
+points beside the current ones: those are left and counted in the table's
+provenance (`other_drivers`), and a store with no point at the current driver
+is refused. Every point must be its identity's own: its file is named for
+its identity, and its row and column are the identity's. The count header
+names the table's rows and this run's store.
 
 # Optional C++ reference libraries
 

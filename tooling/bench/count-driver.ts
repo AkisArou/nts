@@ -287,9 +287,14 @@ export function replayRepetitions(raw:string|undefined,program:string):number|un
   return reps.get(basename(program));
 }
 
-/** One count's process at `reps` repetitions after `warmup` operations, with `primes` priming windows (PRIME_WINDOWS). */
-const countProcess=(sample:Sample,reps:number,warmup:number,primes:number,perOperation?:number)=>
-  sample(reps,warmup,`count-${reps}-${warmup}`,EMPTY_BRACKETS,WORK_WINDOWS,primes,
+/**
+ * One count's process at `reps` repetitions after `warmup` operations, with
+ * `primes` priming windows (PRIME_WINDOWS). A count at a recorded settle
+ * point is its own arm, `recorded-…`, so a fallback count at the same size
+ * keeps its own folder and windows beside it.
+ */
+const countProcess=(sample:Sample,reps:number,warmup:number,primes:number,perOperation?:number,kind:'count'|'recorded'='count')=>
+  sample(reps,warmup,`${kind}-${reps}-${warmup}`,EMPTY_BRACKETS,WORK_WINDOWS,primes,
     perOperation===undefined?undefined:Math.ceil((1+warmup+(primes+WORK_WINDOWS)*reps)*perOperation));
 /** One count: its work windows and its empty windows, all in one process after one warmup. */
 type Sized={reps:number;warmup:number;value:Value;works:number[];empties:number[];empty:number;spread:number;
@@ -368,6 +373,8 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
     assert.equal(windows.value.warmup,warmup,'count driver: driver changed the requested warmup');
     assert.ok(typeof windows.value.checksum==='string'&&windows.value.checksum.length>0,'count driver: driver named no checksum');
     if(first)assert.equal(windows.value.checksum,first.checksum,'count driver: checksums disagree');
+    // Each process keeps its own windows and receipt: an arm is never taken twice.
+    assert.ok(!(arm in processes),`count driver: arm ${arm} taken twice`);
     first??=windows.value;processes[arm]=windows;return windows;
   };
   // How the recorded settle point fared, carried by whichever count is accepted.
@@ -392,7 +399,8 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
   // The last estimate of an operation's instructions, which plans each
   // count process's CPU bound: the probe's, then each resolved count's own.
   let estimate:number|undefined;
-  const counted=async(reps:number,warmup:number)=>measured(reps,warmup,await countProcess(take,reps,warmup,primes,estimate));
+  const counted=async(reps:number,warmup:number,kind:'count'|'recorded'='count')=>
+    measured(reps,warmup,await countProcess(take,reps,warmup,primes,estimate,kind));
   if(replay!==undefined){
     // A replay is a native count at its recorded size, warmed by its own
     // repetitions. It cannot grow, and only a net with no work fails it.
@@ -428,7 +436,7 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
     // A recorded settle point: one count there, judged in full (above).
     const {warmup,reps}=recorded,point:Settled={warmup,reps,per_operation_instructions:recorded.per_operation_instructions,reach_limited:recorded.reach_limited};
     estimate=point.per_operation_instructions;
-    const count=await counted(fixedRepetitions(reps,'recorded repetitions'),positive(warmup,'recorded warmup'));
+    const count=await counted(fixedRepetitions(reps,'recorded repetitions'),positive(warmup,'recorded warmup'),'recorded');
     const taken:CountTaken={reps,warmup,net:count.net,net_2:count.net2,spread:count.spread,recorded:true};
     counts.push(taken);
     const warm=count.net/reps;
@@ -439,10 +447,14 @@ export async function netCount(sample:Sample,judging:Judging,replay?:number,name
     else if(warm*SETTLE_TOLERANCE>point.per_operation_instructions*(SETTLE_TOLERANCE+1))
       why=`its operation reads ${warm} instructions, past a tenth over the recorded ${point.per_operation_instructions}`;
     if(why===undefined){
+      // Reach-limited, as the full protocol marks it, only at or past this
+      // count's own reach, and only where the recorded point was accepted so:
+      // a point confirmed short of its reach is never marked, and neither is
+      // one whose engine now reaches past it.
       settleMark={outcome:'hit',source:recorded.source,point};
       return accept(count,{reps,warmup,empty_brackets:EMPTY_BRACKETS,settling,target_instructions:COUNT_TARGET_INSTRUCTIONS,
         warmup_floor_instructions:WARMUP_FLOOR_INSTRUCTIONS,probe_operations:0,per_operation_instructions:point.per_operation_instructions,
-        counts,...(point.reach_limited?limitOf(warmup,warm):{})});
+        counts,...(point.reach_limited&&warmup>=reachOf(warm)?limitOf(warmup,warm):{})});
     }
     settleMark={outcome:'mismatch',why,source:recorded.source,point};
     estimate=undefined;
@@ -637,8 +649,10 @@ export async function countDriver(options:{program:string;args:string[];cwd:stri
   const {program,args,cwd,folder,cpu,settling,replay,settle}=options;
   assert.ok(Number.isSafeInteger(cpu)&&cpu>=0&&![4,5].includes(cpu),'count driver: CPU must be outside 4-5');
   mkdirSync(folder,{recursive:true});
-  const environment={...options.env};delete environment.NTS_BENCH_STARTUP;
-  for(const name of Object.keys(environment))if(name.startsWith('NTS_BENCH_COUNT_'))delete environment[name];
+  // The counted program's environment is closed (countedEnvironment), whoever
+  // calls: an engine flag a caller's shell holds (NODE_OPTIONS, BUN_JSC_*,
+  // JAVA_TOOL_OPTIONS) never reaches a count, nor so a settle identity.
+  const environment=countedEnvironment(options.env,folder);
   const judging:Judging=settling.kind==='aot'?settling:
     {kind:'jit',reference:settling.reference===null?null:aotReference(settling.reference,cpu,environment)};
   const identity=settle&&settling.kind==='jit'&&replay===undefined?settleIdentity(settle.spec,program,args,cwd,environment,settle.host):undefined;
@@ -657,12 +671,11 @@ runAsCommand(import.meta.url,async()=>{
   const [cpu,folder,word,separator,program,...args]=process.argv.slice(2);
   assert.ok(cpu&&/^\d+$/.test(cpu)&&folder&&separator==='--'&&program,
     'usage: count-driver.ts <cpu> <folder> <aot|jit|jit=reference> -- <program> [args...]');
-  const env=countedEnvironment(process.env,folder);
   try{
     const settling=parseSettling(word);
     const replay=replayRepetitions(process.env[COUNT_REPLAY_REQUEST],program);
     const spec=process.env[SETTLE_SPEC_VARIABLE],settle=spec===undefined?undefined:{spec:parseSettleSpec(spec),host:hostObservations()};
-    console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env,settling,replay,settle})));
+    console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env:process.env,settling,replay,settle})));
     return 0;
   }
   catch(error){
