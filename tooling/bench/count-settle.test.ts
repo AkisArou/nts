@@ -21,7 +21,7 @@ function tree(t:Parameters<typeof testScratch>[0],name:string,engine='engine 1.0
   const program=join(root,'engine');writeFileSync(program,engine);chmodSync(program,0o755);
   const spec:SettleSpec={store:join(out,'count-settle'),row:'row',column:'node',files:{workspace},paths:{root,out}};
   const args=['--flag',join(workspace,'entry.ts'),'42'];
-  return {root,out,workspace,program,spec,args,identity:(bytes=protocol,cpu=host())=>settleIdentity(spec,program,args,workspace,{PATH:'/usr/bin'},bytes,cpu)};
+  return {root,out,workspace,program,spec,args,identity:(bytes=protocol,cpu=host())=>settleIdentity(spec,program,args,workspace,{PATH:'/usr/bin'},cpu,bytes)};
 }
 
 test('one content at two paths is one identity: the checkout, build directory and workspace are abstracted',t=>{
@@ -51,7 +51,7 @@ test('a changed engine, source, argument, column, CPU model or count driver is a
 
 test('a dynamic program\'s identity holds the libraries it links, outside its declared files',t=>{
   const cell=tree(t,'libraries');
-  const linked=settleIdentity(cell.spec,process.execPath,cell.args,cell.workspace,{PATH:'/usr/bin'},protocol,host());
+  const linked=settleIdentity(cell.spec,process.execPath,cell.args,cell.workspace,{PATH:'/usr/bin'},host(),protocol);
   assert.ok(Object.keys(linked.parts.libraries).some(library=>/\/libc\.so\.6$/.test(library)),JSON.stringify(linked.parts.libraries));
   assert.ok(Object.values(linked.parts.libraries).every(digest=>/^[a-f0-9]{64}$/.test(digest)));
   assert.deepEqual(cell.identity().parts.libraries,{},'a script links nothing');
@@ -77,7 +77,7 @@ test('--record promotes the newest point of each row and column, keeps the rest,
   other.spec.row='other';other.spec.store=cell.spec.store;
   writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
   writeSettle(other.spec,other.identity(),{warmup:300,reps:30,per_operation_instructions:7,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
-  const record=(store:string,sha:string,driver=protocol)=>promote(store,sha,output,driver,new Date('2026-12-25T00:00:00Z'),host());
+  const record=(store:string,sha:string,driver=protocol)=>promote(store,sha,host(),output,driver,new Date('2026-12-25T00:00:00Z'));
   const first=record(cell.spec.store,commit);
   assert.deepEqual(first.rows.map(row=>[row.row,row.warmup]),[['other',300],['row',100]]);
   // A newer point for one cell, under a changed engine, replaces only its row.

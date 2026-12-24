@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { parse } from "acorn";
 import { typedTimer } from "./typed-timer.ts";
-import { parseMeasurement, buildCommand, buildFailure, coldStartup, countedCell, hostColumns, launchColumns, launchComparators, launchCpu, ntsIdentity, oracleRun, projectedTimer } from "./host-columns.ts";
+import { parseMeasurement, buildCommand, buildFailure, coldStartup, countedCell, countSettle, hostColumns, launchColumns, launchComparators, launchCpu, ntsIdentity, oracleRun, projectedTimer } from "./host-columns.ts";
 import { comparatorWorkspace, workspacePath } from "./comparator-workspace.ts";
 import { pinnedComparators } from "./comparator-pins.ts";
 import { netCount } from "./count-driver.ts";
@@ -310,9 +310,16 @@ test("the node oracle is the uncounted first call of the same entry and input", 
   assert.equal(crashed.checksum, null);
 });
 
+test("a count's settle configuration pairs the named store with the host its entry built, and is absent without a store", () => {
+  const host = { cpuModel: () => "Test CPU @ 1.00GHz" };
+  assert.equal(countSettle(host, {}), undefined);
+  assert.deepEqual(countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "/out/count-settle" }), { store: "/out/count-settle", host });
+  assert.throws(() => countSettle(host, { NTS_BENCH_COUNT_SETTLE_STORE: "out/count-settle" }), /the settle store must be absolute/);
+});
+
 test("host columns refuse a relative output directory, which a comparator's workspace cwd would resolve elsewhere", async () => {
   const root = fileURLToPath(new URL("../..", import.meta.url));
-  await assert.rejects(hostColumns(root, "fib", "bench.mjs", [], "target/bench", []), /the output directory must be absolute/);
+  await assert.rejects(hostColumns(root, "fib", "bench.mjs", [], "target/bench", [], undefined), /the output directory must be absolute/);
   await assert.rejects(launchColumns(root, "startup-hello", "target/bench", "nts", "HEAD", []), /the output directory must be absolute/);
 });
 

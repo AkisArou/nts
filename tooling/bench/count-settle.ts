@@ -159,8 +159,8 @@ export type SettleHost=Pick<HostObservations,'cpuModel'>;
  * shared libraries (the C library, the C++ runtime, the loader) that the
  * program and every declared shared object link.
  */
-export function settleIdentity(spec:SettleSpec,program:string,args:readonly string[],cwd:string,environment:NodeJS.ProcessEnv,
-  protocol:Buffer=readFileSync(SETTLE_PROTOCOL),host:SettleHost=hostObservations()):SettleIdentity{
+export function settleIdentity(spec:SettleSpec,program:string,args:readonly string[],cwd:string,environment:NodeJS.ProcessEnv,host:SettleHost,
+  protocol:Buffer=readFileSync(SETTLE_PROTOCOL)):SettleIdentity{
   const named=abstractions(spec,cwd),resolved=resolveProgram(program,cwd,environment);
   // The libraries the program and every declared shared object link, outside
   // the declared files, which hash their own.
@@ -228,8 +228,7 @@ export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,poin
  * must be at the instrument's current protocol, so a store from another
  * driver is refused rather than recorded stale.
  */
-export function promote(store:string,commit:string,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date(),
-  host:SettleHost=hostObservations()):SettleTable{
+export function promote(store:string,commit:string,host:SettleHost,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date()):SettleTable{
   if(!/^[a-f0-9]{40}$/.test(commit))fail('the commit is not a full SHA');
   const current=sha256(protocol);
   const points=readdirSync(store).filter(file=>file.endsWith('.json')).sort().map(file=>storedSettle(JSON.parse(readFileSync(join(store,file),'utf8')),join(store,file)));
@@ -265,7 +264,7 @@ runAsCommand(import.meta.url,()=>{
     }
     if(!record||!values.has('--from')||!values.has('--commit'))fail('usage: count-settle.ts --record --from <store> --commit <sha the store was counted at> [--out <json>]');
     const output=values.get('--out')??SETTLE_RECORD;
-    const table=promote(values.get('--from')!,values.get('--commit')!,output);
+    const table=promote(values.get('--from')!,values.get('--commit')!,hostObservations(),output);
     console.log(`count settle: ${table.provenance.promoted} points promoted; ${table.rows.length} rows written to ${output}`);
     return 0;
   }catch(error){console.error(String(error));return 2;}

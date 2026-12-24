@@ -9,7 +9,8 @@ import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import {TIMED_WARMUP_CALLS} from '../../benchmarks/common/bench.mjs';
 import {activeCommand,COMMAND_ACTIVITY_POLL_MS} from '../gate/active-command.ts';
-import {parseSettleSpec,recordedSettle,SETTLE_SPEC_VARIABLE,settleIdentity,writeSettle,type Settled,type SettleSpec} from './count-settle.ts';
+import {parseSettleSpec,recordedSettle,SETTLE_SPEC_VARIABLE,settleIdentity,writeSettle,type Settled,type SettleHost,type SettleSpec} from './count-settle.ts';
+import {hostObservations} from '../gate/host-observations.ts';
 
 export const COUNT_INSTRUMENT='instruction-calibrated-empty-subtracted-v1';
 // Count enough work to amortize residual counter resolution, without making
@@ -625,13 +626,14 @@ export function settlePointOf(result:{instructions:number;calibration:CountCalib
     reach_limited:calibration.reach_limited!==undefined};
 }
 /**
- * Counts one column. A JIT column that declares its identity (`settle`)
+ * Counts one column. A JIT column that declares its identity (`settle`: its
+ * spec, and the host capability its identity observes)
  * looks up its recorded settle point, counts once there when it has one, and
  * writes the point it settled at to its own store when it had none or its
  * recorded one failed (count-settle.ts). An unsettled count writes nothing.
  */
 export async function countDriver(options:{program:string;args:string[];cwd:string;folder:string;cpu:number;env:NodeJS.ProcessEnv;
-  settling:Settling;replay?:number;settle?:SettleSpec}){
+  settling:Settling;replay?:number;settle?:{spec:SettleSpec;host:SettleHost}}){
   const {program,args,cwd,folder,cpu,settling,replay,settle}=options;
   assert.ok(Number.isSafeInteger(cpu)&&cpu>=0&&![4,5].includes(cpu),'count driver: CPU must be outside 4-5');
   mkdirSync(folder,{recursive:true});
@@ -639,14 +641,14 @@ export async function countDriver(options:{program:string;args:string[];cwd:stri
   for(const name of Object.keys(environment))if(name.startsWith('NTS_BENCH_COUNT_'))delete environment[name];
   const judging:Judging=settling.kind==='aot'?settling:
     {kind:'jit',reference:settling.reference===null?null:aotReference(settling.reference,cpu,environment)};
-  const identity=settle&&settling.kind==='jit'&&replay===undefined?settleIdentity(settle,program,args,cwd,environment):undefined;
-  const recorded=identity&&recordedSettle(settle!,identity.identity);
+  const identity=settle&&settling.kind==='jit'&&replay===undefined?settleIdentity(settle.spec,program,args,cwd,environment,settle.host):undefined;
+  const recorded=identity&&recordedSettle(settle!.spec,identity.identity);
   const result=await netCount(perfSample(program,args,cwd,folder,cpu,environment),judging,replay,basename(folder),recorded);
   const {calibration}=result;
   if(identity&&'counts' in calibration){
     calibration.recorded={...(calibration.recorded??{outcome:'miss'}),identity:identity.identity};
     const point=settlePointOf(result);
-    if(point)writeSettle(settle!,identity,point);
+    if(point)writeSettle(settle!.spec,identity,point);
   }
   durableRecord(join(folder,'net-count.json'),result);return result;
 }
@@ -659,7 +661,7 @@ runAsCommand(import.meta.url,async()=>{
   try{
     const settling=parseSettling(word);
     const replay=replayRepetitions(process.env[COUNT_REPLAY_REQUEST],program);
-    const spec=process.env[SETTLE_SPEC_VARIABLE],settle=spec===undefined?undefined:parseSettleSpec(spec);
+    const spec=process.env[SETTLE_SPEC_VARIABLE],settle=spec===undefined?undefined:{spec:parseSettleSpec(spec),host:hostObservations()};
     console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env,settling,replay,settle})));
     return 0;
   }

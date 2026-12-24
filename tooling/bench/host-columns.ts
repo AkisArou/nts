@@ -2,7 +2,8 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { countDriver, parseSettling, type Settling } from "./count-driver.ts";
-import type { SettleSpec } from "./count-settle.ts";
+import type { SettleHost, SettleSpec } from "./count-settle.ts";
+import { hostObservations } from "../gate/host-observations.ts";
 import {activeCommand, COMMAND_IDLE_GUARD_MS, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
 import {ToolingInstrumentError, publishToolingFailure} from "../gate/step-result.ts";
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
@@ -259,10 +260,18 @@ const COUNT_OUT = process.env.NTS_BENCH_COUNT_OUT ?? "";
  */
 const COUNT_REFERENCE = process.env.NTS_BENCH_COUNT_REFERENCE;
 /**
- * The folder of this count's settle points (count-settle.ts), under its build
- * directory, which nts-bench names: a JIT column declares its identity there.
+ * Where a count's JIT columns keep their settle points (count-settle.ts),
+ * and the host capability their identities observe (its CPU model). The
+ * store is the folder nts-bench names under its build directory; the entry
+ * builds the host once and hands it here, so an import reads no machine.
  */
-const COUNT_SETTLE_STORE = process.env.NTS_BENCH_COUNT_SETTLE_STORE;
+export type CountSettle = { store: string; host: SettleHost };
+export function countSettle(host: SettleHost, env: NodeJS.ProcessEnv = process.env): CountSettle | undefined {
+  const store = env.NTS_BENCH_COUNT_SETTLE_STORE;
+  if (store === undefined) return undefined;
+  outsideWorkspace(store, "the settle store");
+  return { store, host };
+}
 /**
  * A JIT host column's identity beyond its program's bytes: the row's whole
  * comparator workspace, which holds every source, the generated entry, the
@@ -270,10 +279,8 @@ const COUNT_SETTLE_STORE = process.env.NTS_BENCH_COUNT_SETTLE_STORE;
  * and build directory abstracted.
  */
 export type HostIdentity = { row: string; column: Comparator; root: string };
-function settleSpec(identity: HostIdentity, cwd: string): SettleSpec | undefined {
-  if (COUNT_SETTLE_STORE === undefined) return undefined;
-  outsideWorkspace(COUNT_SETTLE_STORE, "the settle store");
-  return { store: COUNT_SETTLE_STORE, row: identity.row, column: identity.column, files: { workspace: cwd }, paths: { root: identity.root, out: COUNT_OUT } };
+function settleOf(identity: HostIdentity, cwd: string, settle: CountSettle): { spec: SettleSpec; host: SettleHost } {
+  return { spec: { store: settle.store, row: identity.row, column: identity.column, files: { workspace: cwd }, paths: { root: identity.root, out: COUNT_OUT } }, host: settle.host };
 }
 type Engine = "jit" | "aot";
 const settlingOf = (engine: Engine): Settling =>
@@ -282,12 +289,12 @@ const settlingOf = (engine: Engine): Settling =>
 function outsideWorkspace(path: string, what: string): void {
   assert.ok(isAbsolute(path), `${what} must be absolute, since comparators run from their workspace: ${path}`);
 }
-async function executeCounted(program:string,args:string[],cwd:string,label:string,engine:Engine,identity:HostIdentity|null){
+async function executeCounted(program:string,args:string[],cwd:string,label:string,engine:Engine,identity:HostIdentity|null,settled:CountSettle|undefined){
   assert.match(COUNT_CPU,/^\d+$/,"counted runs name their CPU");
   assert.ok(COUNT_OUT,"counted runs name their output directory");
   outsideWorkspace(COUNT_OUT,"the count output directory");
   assert.equal(identity === null, engine === "aot", "a JIT host column, and only one, declares its identity");
-  const settle = identity === null ? undefined : settleSpec(identity, cwd);
+  const settle = identity === null || settled === undefined ? undefined : settleOf(identity, cwd, settled);
   return countDriver({program,args,cwd,folder:join(COUNT_OUT,"count",label),cpu:Number(COUNT_CPU),env:process.env,settling:settlingOf(engine),settle});
 }
 async function measure(
@@ -300,10 +307,11 @@ async function measure(
   cold: Cold | null,
   engine: Engine,
   identity: HostIdentity | null,
+  settle: CountSettle | undefined,
 ): Promise<Cell> {
   if (COUNTING) {
     assert.ok(expected !== null, "a counted host column is held to the node oracle's checksum");
-    const outcome = await executeCounted(program, args, cwd, countedLabel, engine, identity)
+    const outcome = await executeCounted(program, args, cwd, countedLabel, engine, identity, settle)
       .catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
     return countedCell(outcome, expected, build);
   }
@@ -455,6 +463,7 @@ export async function hostColumns(
   input: string[],
   out: string,
   sources: readonly string[],
+  settle: CountSettle | undefined,
   scriptcDeclarations?: string,
 ): Promise<Hosts> {
   // Building and running a case's host columns: inside a reservation (a
@@ -467,13 +476,13 @@ export async function hostColumns(
   mkdirSync(directory, { recursive: true });
   const workspace = comparatorWorkspace(root, sources, workspacePath(out, name));
   try {
-    return await workspaceColumns(root, name, sourceHarness, input, pins, directory, workspace, scriptcDeclarations);
+    return await workspaceColumns(root, name, sourceHarness, input, pins, directory, workspace, settle, scriptcDeclarations);
   } finally {
     workspace.remove();
   }
 }
 async function workspaceColumns(root: string, name: string, sourceHarness: string, input: string[], pins: Pins,
-  directory: string, workspace: ComparatorWorkspace, scriptcDeclarations?: string): Promise<Hosts> {
+  directory: string, workspace: ComparatorWorkspace, settle: CountSettle | undefined, scriptcDeclarations?: string): Promise<Hosts> {
   const canonical = join(root, "benchmarks/common/bench.mjs");
   const timer = workspace.write("timer.ts", projectedTimer(readFileSync(canonical, "utf8")));
   let source = readFileSync(sourceHarness, "utf8");
@@ -511,15 +520,15 @@ async function workspaceColumns(root: string, name: string, sourceHarness: strin
   } else {
     cells.node = oracle && process.env.NTS_BENCH_LANES
       ? absent("NOT_RUN", "Filtered count: node ran only as the uncounted checksum oracle")
-      : await measure(process.execPath, [entry, ...input], cwd, oracle?.checksum ?? null, null, `${name}-node`, cold, "jit", { row: name, column: "node", root });
+      : await measure(process.execPath, [entry, ...input], cwd, oracle?.checksum ?? null, null, `${name}-node`, cold, "jit", { row: name, column: "node", root }, settle);
     const expected = oracle ? oracle.checksum : cells.node.status === "OK" ? cells.node.checksum : null;
     if (pins.bun && !process.env.NTS_BENCH_LANES) {
-      cells["Bun JIT"] = await measure(pins.bun, [...workspace.bunRun, entry, ...input], cwd, expected, null, `${name}-bun-jit`, cold, "jit", { row: name, column: "Bun JIT", root });
+      cells["Bun JIT"] = await measure(pins.bun, [...workspace.bunRun, entry, ...input], cwd, expected, null, `${name}-bun-jit`, cold, "jit", { row: name, column: "Bun JIT", root }, settle);
       const aot = await buildBunAot(workspace, pins.bun, entry, directory);
       // `bun build --compile` bundles the program with Bun's runtime, which
       // still runs it through JavaScriptCore's tiers: a JIT column, settled
       // and confirmed as one.
-      cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, cwd, expected, aot.build, `${name}-bun-aot`, cold, "jit", { row: name, column: "Bun AOT", root });
+      cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, cwd, expected, aot.build, `${name}-bun-aot`, cold, "jit", { row: name, column: "Bun AOT", root }, settle);
     }
     if (pins.scriptc && !process.env.NTS_BENCH_LANES) {
       // Only the counted build has the elapsed guard for this type check.
@@ -527,7 +536,7 @@ async function workspaceColumns(root: string, name: string, sourceHarness: strin
       if (COUNTING && scriptcDeclarations) workspace.stage(readComparatorSources(scriptcDeclarations));
       const scriptc = await buildScriptC(root, pins.scriptc, entry, workspace, directory);
       cells.ScriptC = "status" in scriptc ? scriptc
-        : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, cwd, expected, scriptc.build, `${name}-scriptc`, cold, "aot", null);
+        : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, cwd, expected, scriptc.build, `${name}-scriptc`, cold, "aot", null, undefined);
     }
   }
   const artifacts = [join(directory, "bun-aot"), join(directory, "scriptc-native")]
@@ -749,7 +758,7 @@ runAsCommand(import.meta.url,async()=>{
   const declarations = hasDeclarations ? args[1] : undefined;
   if (hasDeclarations) assert.ok(declarations, "--scriptc-declarations needs a manifest path");
   const input = hasDeclarations ? args.slice(2) : args;
-  try { console.log(JSON.stringify(await hostColumns(root, name, harness, input, out, readComparatorSources(sources), declarations))); }
+  try { console.log(JSON.stringify(await hostColumns(root, name, harness, input, out, readComparatorSources(sources), countSettle(hostObservations()), declarations))); }
   catch(error) {
     if(!(error instanceof ToolingInstrumentError))throw error;
     console.error(error.message);process.exitCode=2;
