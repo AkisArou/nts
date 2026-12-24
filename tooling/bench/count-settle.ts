@@ -14,11 +14,16 @@ import {delimiter,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {durableRecord} from '../gate/durable-record.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
+import {optionalFile} from '../gate/reader-inputs/main.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
 
-/** The committed table of settle warmups, one row per (row, column). */
-export const SETTLE_RECORD=fileURLToPath(new URL('../../results/benchmarks/count-settle-warmups.json',import.meta.url));
+/**
+ * The committed table of settle warmups, one row per (row, column). It is
+ * absent while a count-driver.ts edit's warmups are settled again, and a
+ * count then finds no recorded point.
+ */
+export const SETTLE_RECORD=fileURLToPath(optionalFile(new URL('../../results/benchmarks/count-settle-warmups.json',import.meta.url)));
 /**
  * The count instrument whose settle points these are: count-driver.ts's own
  * bytes. Any edit to it (its windows, settle rules, cap, horizon, hash key or
