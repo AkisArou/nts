@@ -188,7 +188,7 @@ fn unprovided_stops_the_build(prepared: &hir::Prepared, sources: &[SourceFile]) 
 
 #[derive(Debug)]
 pub(super) struct Input {
-    pub raw: hir::RawProgram,
+    pub raw: hir::RawProgram<'static>,
     pub metadata: Metadata,
 }
 
@@ -212,11 +212,12 @@ impl Input {
                 None => (tsconfig.entry_uris(&snapshot), false),
             };
         let foreign = foreign_tables(&snapshot)?;
-        let raw = hir::RawProgram::lower(&snapshot, &entry_files, &foreign);
+        let sources = snapshot.sources.clone();
+        let raw = hir::RawProgram::lower_owned(snapshot, entry_files, foreign);
         Ok(Self {
             raw,
             metadata: Metadata {
-                sources: snapshot.sources,
+                sources,
                 entry,
                 configured,
             },

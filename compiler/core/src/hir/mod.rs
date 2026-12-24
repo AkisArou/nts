@@ -114,6 +114,7 @@ mod refusal_spans;
 mod refused;
 pub mod regexp;
 pub mod regions;
+mod replay;
 pub mod runtime;
 pub mod scalarize;
 pub mod signatures;
@@ -982,7 +983,7 @@ pub struct Block {
 }
 
 /// How a block ends. Exactly one per block, and never in the middle.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub enum Terminator {
     Return(Option<ValueId>),
     Jump {
@@ -1281,7 +1282,7 @@ impl ArrayFill {
 }
 
 /// The pure source conversion a frame-backed string fragment performs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StringFormat {
     Number,
     /// A signed int32, formatted in decimal with no descriptor in memory:
@@ -2329,7 +2330,7 @@ pub struct Rejection {
 /// `+` is not one operator: on two numbers it is arithmetic, on two strings it is
 /// concatenation, and the two lower to nothing alike. Resolving that here means
 /// no backend has to ask again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -2378,7 +2379,7 @@ pub enum BinOp {
 /// function: IEEE says `0.0 - 0.0` is `+0.0`, while `-(0.0)` is `-0.0`. The two
 /// zeroes are distinguishable — `1/x` tells them apart — so lowering negation to
 /// a subtraction silently changes results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnOp {
     Neg,
     Not,
@@ -6833,15 +6834,64 @@ impl<'a> From<&Options<'a>> for PreparationOptions<'a> {
 /// The private state also keeps the foreign table paired with the lowering
 /// that consumed it. Single-backend callers consume this without cloning.
 #[derive(Debug, Clone)]
-pub struct RawProgram {
+pub struct RawProgram<'snapshot> {
     lowered: lower::Lowered,
-    foreign: rustc_hash::FxHashMap<String, runtime::ForeignCall>,
+    source: LoweringSource<'snapshot>,
 }
 
-impl RawProgram {
+#[derive(Debug, Clone)]
+enum CapturedSnapshot<'snapshot> {
+    Borrowed(&'snapshot SemanticSnapshot),
+    Owned(std::sync::Arc<SemanticSnapshot>),
+    /// HIR lowered by hand ([`RawProgram::from_lowered`]): nothing to replay.
+    Unavailable,
+}
+
+#[derive(Debug, Clone)]
+struct LoweringSource<'snapshot> {
+    snapshot: CapturedSnapshot<'snapshot>,
+    entry_files: Vec<String>,
+    foreign: runtime::ForeignTable,
+    limit: string_limit::StringLimit,
+}
+
+impl LoweringSource<'_> {
+    fn lower(&self) -> Option<lower::Lowered> {
+        let snapshot = match &self.snapshot {
+            CapturedSnapshot::Borrowed(snapshot) => snapshot,
+            CapturedSnapshot::Owned(snapshot) => snapshot.as_ref(),
+            CapturedSnapshot::Unavailable => return None,
+        };
+        Some(lower::lower_within(
+            snapshot,
+            &self.entry_files,
+            &self.foreign,
+            self.limit,
+        ))
+    }
+}
+
+impl RawProgram<'static> {
+    /// Transfer the captured frontend inputs to a CLI emission.
+    #[must_use]
+    pub fn lower_owned(
+        snapshot: SemanticSnapshot,
+        entry_files: Vec<String>,
+        foreign: runtime::ForeignTable,
+    ) -> Self {
+        Self::from_source(LoweringSource {
+            snapshot: CapturedSnapshot::Owned(std::sync::Arc::new(snapshot)),
+            entry_files,
+            foreign,
+            limit: string_limit::StringLimit::default(),
+        })
+    }
+}
+
+impl<'snapshot> RawProgram<'snapshot> {
     #[must_use]
     pub fn lower(
-        snapshot: &SemanticSnapshot,
+        snapshot: &'snapshot SemanticSnapshot,
         entry_files: &[String],
         foreign: &runtime::ForeignTable,
     ) -> Self {
@@ -6857,27 +6907,48 @@ impl RawProgram {
     /// ([`Options::string_limit`]).
     #[must_use]
     pub fn lower_within(
-        snapshot: &SemanticSnapshot,
+        snapshot: &'snapshot SemanticSnapshot,
         entry_files: &[String],
         foreign: &runtime::ForeignTable,
         limit: string_limit::StringLimit,
     ) -> Self {
-        Self::from_lowered(
-            lower::lower_within(snapshot, entry_files, foreign, limit),
-            foreign,
-        )
+        Self::from_source(LoweringSource {
+            snapshot: CapturedSnapshot::Borrowed(snapshot),
+            entry_files: entry_files.to_vec(),
+            foreign: foreign.clone(),
+            limit,
+        })
     }
 
-    /// Pair already lowered HIR with the foreign declarations it used.
+    /// Pair already lowered HIR with the foreign declarations it used. Such
+    /// a program has no lowering inputs, so a collector failure in it cannot
+    /// be replayed for attribution.
     #[must_use]
     pub fn from_lowered(lowered: lower::Lowered, foreign: &runtime::ForeignTable) -> Self {
         Self {
             lowered,
-            foreign: foreign
-                .values()
-                .map(|bound| (bound.key.clone(), bound.clone()))
-                .collect(),
+            source: LoweringSource {
+                snapshot: CapturedSnapshot::Unavailable,
+                entry_files: Vec::new(),
+                foreign: foreign.clone(),
+                limit: string_limit::StringLimit::default(),
+            },
         }
+    }
+
+    fn from_source(source: LoweringSource<'snapshot>) -> Self {
+        let lowered = source
+            .lower()
+            .expect("a source built from a snapshot lowers");
+        Self { lowered, source }
+    }
+
+    fn prepare_observing(
+        self,
+        options: &PreparationOptions<'_>,
+        observation: MemoryObservation,
+    ) -> Prepared {
+        prepare_lowered(self.lowered, self.source, options, observation)
     }
 
     /// The pkg-config packages of the binding modules the program holds a
@@ -6907,7 +6978,7 @@ impl RawProgram {
 
     #[must_use]
     pub fn into_unverified(self, options: &PreparationOptions<'_>) -> Prepared {
-        prepare_lowered(self.lowered, self.foreign, options, MemoryObservation::Off)
+        self.prepare_observing(options, MemoryObservation::Off)
     }
 
     /// Prepare with observational memory diagnostics for a reader or test.
@@ -6916,23 +6987,13 @@ impl RawProgram {
     /// Host-managed preparation has no native placement report.
     #[must_use]
     pub fn into_unverified_with_memory(self, options: &PreparationOptions<'_>) -> Prepared {
-        prepare_lowered(
-            self.lowered,
-            self.foreign,
-            options,
-            MemoryObservation::Report,
-        )
+        self.prepare_observing(options, MemoryObservation::Report)
     }
 
     /// Observe every collection allocation on the usual pre-counting revision.
     #[must_use]
     pub fn into_unverified_with_contents(self, options: &PreparationOptions<'_>) -> Prepared {
-        prepare_lowered(
-            self.lowered,
-            self.foreign,
-            options,
-            MemoryObservation::Contents,
-        )
+        self.prepare_observing(options, MemoryObservation::Contents)
     }
 
     /// Prepare a native census emission with the usual verification.
@@ -6943,12 +7004,7 @@ impl RawProgram {
         self,
         options: &PreparationOptions<'_>,
     ) -> Result<Prepared, Unprepared> {
-        finish_preparation(prepare_lowered(
-            self.lowered,
-            self.foreign,
-            options,
-            MemoryObservation::Emission,
-        ))
+        finish_preparation(self.prepare_observing(options, MemoryObservation::Emission))
     }
 }
 
@@ -9119,17 +9175,33 @@ fn optimize_contents(
     let numeric = candidates.plan(program, facts.as_ref());
     let changed_layouts = !layouts.is_empty();
     let accumulators = numeric.apply(program);
-    if let Some(seal) = cycle_seal.as_deref_mut() {
+    if accumulators.rewritten != 0
+        && let Some(seal) = cycle_seal.as_deref_mut()
+    {
         seal.checkpoint(program, "accumulators::Plan::apply");
     }
     let rewritten = layouts.apply(program);
-    if let Some(seal) = cycle_seal {
+    if changed_layouts && let Some(seal) = cycle_seal {
         seal.checkpoint(program, "tables::NativeLayouts::apply");
     }
     if provider == Memory::ReferenceCounting {
         inputs.map_raw_reads(rewritten);
     }
     (accumulators, inputs, changed_layouts)
+}
+
+fn elide_contents(
+    program: &mut Program,
+    cleanup: contents::CleanupPlan,
+    cycle_seal: Option<&mut memory::CycleSeal>,
+) -> contents::Report {
+    let report = contents::elide(program, cleanup);
+    if !report.elisions.is_empty()
+        && let Some(seal) = cycle_seal
+    {
+        seal.checkpoint(program, "contents::elide");
+    }
+    report
 }
 
 #[expect(
@@ -9154,21 +9226,22 @@ fn provide(
     match options.provider {
         Memory::ReferenceCounting => {
             let mut entry_decisions = own::entries::materialize(program);
-            if let Some(seal) = cycle_seal.as_deref_mut() {
+            let changed_entries = own::entries::implementations(&entry_decisions)
+                .next()
+                .is_some();
+            if changed_entries && let Some(seal) = cycle_seal.as_deref_mut() {
                 for (original, body) in own::entries::implementations(&entry_decisions) {
                     seal.copy_body(original, body);
                 }
+                seal.checkpoint(program, "own::entries::materialize");
             }
-            checkpoint!("own::entries::materialize");
             // Materialization redirects direct callers to private bodies. A
             // borrowed source entry can now be unreachable under closed roots;
             // leaving its unknown arguments here would veto the surviving
             // callers' slot contracts. Use the same reachability owner as the
             // later prune, before taking any ownership snapshot. Open roots
             // retain their borrowed entries; unknown roots grant no pruning.
-            if entry_decisions
-                .iter()
-                .any(|decision| decision.kind == own::EntryDecisionKind::Implementation)
+            if changed_entries
                 && let Some(reachable::OwnedRoots::Entry(entries)) = program.roots.clone()
             {
                 reachable::prune(program, reachable::Roots::Entry(&entries));
@@ -9177,7 +9250,9 @@ fn provide(
             let mut summaries =
                 own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             let slot_versions = contents::slots::versioning::materialize(program, &summaries);
-            if let Some(seal) = cycle_seal.as_deref_mut() {
+            if !slot_versions.lineage.is_empty()
+                && let Some(seal) = cycle_seal.as_deref_mut()
+            {
                 for copy in &slot_versions.lineage {
                     seal.copy_body(&copy.source, &copy.function);
                     seal.follow(
@@ -9186,8 +9261,8 @@ fn provide(
                         copy.operations.iter().map(|(&new, &old)| (old, new)),
                     );
                 }
+                seal.checkpoint(program, "contents::slots::versioning::materialize");
             }
-            checkpoint!("contents::slots::versioning::materialize");
             own::entries::record_slot_copies(&mut entry_decisions, &slot_versions.lineage);
             if !slot_versions.versions.is_empty()
                 && let Some(reachable::OwnedRoots::Entry(entries)) = program.roots.clone()
@@ -9208,13 +9283,9 @@ fn provide(
                     own::summarize_with_foreign_counts(program, &program.layouts, foreign_counts);
             }
             let cleanup = inputs.prepare(program);
-            checkpoint!("contents::Inputs::prepare");
             let mut counted = rc::insert_summarized(program, &summaries)?;
             checkpoint!("rc::insert_summarized");
-            let contents = contents::elide(program, cleanup);
-            if let Some(seal) = cycle_seal {
-                seal.checkpoint(program, "contents::elide");
-            }
+            let contents = elide_contents(program, cleanup, cycle_seal);
             counted.retains -= contents.inserted_retains_removed;
             counted.releases -= contents.inserted_releases_removed;
             Ok(ProvidedMemory {
@@ -9362,16 +9433,38 @@ enum MemoryObservation {
     Contents,
 }
 
+struct EarlyPreparation {
+    program: Program,
+    cycle_seal: Option<memory::CycleSeal>,
+    foreign_counts: bool,
+    memory: Option<memory::Report>,
+    memory_solves: Vec<memory::Solve>,
+    untested: Vec<verify::Invalid>,
+    rejected: Vec<nts_diagnostics::Diagnostic>,
+    diagnostics: Vec<nts_diagnostics::Diagnostic>,
+    cloned: usize,
+    copied: usize,
+    devirtualized: usize,
+    specialized: usize,
+    conversions: usize,
+    checks_removed: usize,
+    erased_reads_answered: usize,
+    pruned: usize,
+    framed: usize,
+    simplified: usize,
+    narrowed: usize,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the passes in their order, one statement each: split, the order is no longer in one place"
 )]
-fn prepare_lowered(
+fn prepare_early(
     mut lowered: lower::Lowered,
     foreign: rustc_hash::FxHashMap<String, runtime::ForeignCall>,
     options: &PreparationOptions<'_>,
     observation: MemoryObservation,
-) -> Prepared {
+) -> EarlyPreparation {
     let specialize_numbers = options.specialize_numbers;
     // First: whether this backend provides each helper a `typeof` asks about,
     // so that the comparison, its branch and the arm the backend cannot run
@@ -9398,8 +9491,6 @@ fn prepare_lowered(
     ));
     // Before `settle`, whose callback check reads it.
     lowered.program.callbacks_checkpoint = options.callbacks_checkpoint;
-    // Re-keyed by the foreign key as lowering finishes: same rows, indexed for
-    // the reader that comes next. See `Program::foreign`.
     lowered.program.foreign = foreign;
     stack_checks::prepare(&mut lowered.program, options.backend);
     // Before anything reads an element: a packed type's hole marks fold away
@@ -9612,7 +9703,7 @@ fn prepare_lowered(
         .then(|| memory::CycleSeal::of(&program))
         .flatten();
     let mut memory_solves = Vec::new();
-    let (framed, mut memory) = if options.provider == Memory::HostGc {
+    let (framed, memory) = if options.provider == Memory::HostGc {
         (0, None)
     } else {
         let observe = matches!(
@@ -9633,8 +9724,82 @@ fn prepare_lowered(
         (placement.plan.apply(&mut program), placement.report)
     };
 
-    let (late, collector_descriptor_failure) =
-        memory::CycleSeal::prepare(cycle_seal, &mut program, |program, seal, replay| {
+    EarlyPreparation {
+        program,
+        cycle_seal,
+        foreign_counts,
+        memory,
+        memory_solves,
+        untested,
+        rejected,
+        diagnostics: lowered.diagnostics,
+        cloned,
+        copied,
+        devirtualized,
+        specialized,
+        conversions,
+        checks_removed,
+        erased_reads_answered,
+        pruned,
+        framed,
+        simplified,
+        narrowed,
+    }
+}
+
+fn prepare_lowered(
+    lowered: lower::Lowered,
+    source: LoweringSource<'_>,
+    options: &PreparationOptions<'_>,
+    observation: MemoryObservation,
+) -> Prepared {
+    // Lowering indexes bindings by declaration. Preparation reads the same
+    // bindings by the foreign key each lowered call names.
+    fn rekey(
+        foreign: &runtime::ForeignTable,
+    ) -> rustc_hash::FxHashMap<String, runtime::ForeignCall> {
+        foreign
+            .values()
+            .map(|bound| (bound.key.clone(), bound.clone()))
+            .collect()
+    }
+    let foreign = rekey(&source.foreign);
+    let source = (options.provider == Memory::ReferenceCounting).then_some(source);
+    let EarlyPreparation {
+        mut program,
+        cycle_seal,
+        foreign_counts,
+        mut memory,
+        mut memory_solves,
+        untested,
+        mut rejected,
+        diagnostics,
+        cloned,
+        copied,
+        devirtualized,
+        specialized,
+        conversions,
+        checks_removed,
+        erased_reads_answered,
+        pruned,
+        framed,
+        simplified,
+        narrowed,
+    } = prepare_early(lowered, foreign, options, observation);
+    let (late, collector_descriptor_failure) = memory::CycleSeal::prepare(
+        cycle_seal,
+        &mut program,
+        || {
+            let source = source?;
+            let early = prepare_early(
+                source.lower()?,
+                rekey(&source.foreign),
+                options,
+                MemoryObservation::Off,
+            );
+            Some((early.program, early.cycle_seal))
+        },
+        |program, seal, replay| {
             let mut replay_solves = Vec::new();
             let (report, solves) = if replay {
                 (None, &mut replay_solves)
@@ -9650,7 +9815,8 @@ fn prepare_lowered(
                 seal,
                 solves,
             )
-        });
+        },
+    );
     rejected.extend(late.rejected);
     Prepared {
         untested,
@@ -9667,7 +9833,7 @@ fn prepare_lowered(
         devirtualized,
         regions: late.regions,
         program,
-        diagnostics: lowered.diagnostics,
+        diagnostics,
         rejected,
         specialized,
         conversions: conversions + late.conversions,
@@ -9737,8 +9903,8 @@ fn prepare_late(
         // A function every call of which a region now serves is called only as
         // its clone, and a function nothing calls is a C `static` its compiler
         // warns about: `-Werror` refused json-parse's `ascendingByIndex`.
-        checkpoint!("regions::rewrite");
         if report.sites > 0 {
+            checkpoint!("regions::rewrite");
             reachable::prune(program, options.roots);
             checkpoint!("reachable::prune after regions");
         }
@@ -9890,7 +10056,9 @@ fn prepare_late(
         backend::Backend::C | backend::Backend::Llvm
     ) {
         let outlinings = cold_regions::outline(program);
-        if let Some(seal) = cycle_seal.as_deref_mut() {
+        if !outlinings.is_empty()
+            && let Some(seal) = cycle_seal.as_deref_mut()
+        {
             for outlining in &outlinings {
                 seal.follow(
                     &outlining.from,
@@ -9898,8 +10066,8 @@ fn prepare_late(
                     outlining.values.iter().copied(),
                 );
             }
+            seal.checkpoint(program, "cold_regions::outline");
         }
-        checkpoint!("cold_regions::outline");
         if let Some(Ok(sites)) = &mut memory_sites {
             sites.follow(&outlinings);
         }
@@ -9918,7 +10086,6 @@ fn prepare_late(
         backend::Backend::C | backend::Backend::Llvm
     ) {
         program.string_views = string_units::plan(program, options.roots);
-        checkpoint!("string_units::plan");
     }
 
     // Report against final value/function identities. This inventory only
@@ -11489,24 +11656,52 @@ mod tests {
         program
     }
 
+    fn check_empty_terminal_contents(program: &mut Program, seal: &mut memory::CycleSeal) {
+        let options = PreparationOptions {
+            provider: Memory::ReferenceCounting,
+            ..PreparationOptions::new(backend::Backend::C, EntryUnwind::Terminal)
+        };
+        let before = memory::CycleSeal::checkpoint_runs();
+        let (accumulators, inputs, changed_layouts) =
+            optimize_contents(program, &options, false, false, &mut Vec::new(), Some(seal));
+        assert_eq!(accumulators.rewritten, 0);
+        assert!(!changed_layouts);
+        let cleanup = inputs.prepare(program);
+        let contents = elide_contents(program, cleanup, Some(seal));
+        assert!(contents.elisions.is_empty());
+        assert_eq!(memory::CycleSeal::checkpoint_runs(), before);
+    }
+
     #[allow(clippy::expect_used)]
     fn outline_terminal_erasure(shared: bool) -> Program {
         let mut program = terminal_erasure_program(shared);
         let seal = memory::CycleSeal::of(&program).expect("well-formed descriptor inputs");
         assert_eq!(seal.cycles().cyclic, [shared]);
         let before = memory::CycleSeal::checkpoint_runs();
-        let (outlined, failure) =
-            memory::CycleSeal::prepare(Some(seal), &mut program, |program, seal, _| {
-                let outlined = cold_regions::outline(program);
+        let mut replayed = false;
+        let (outlined, failure) = memory::CycleSeal::prepare(
+            Some(seal),
+            &mut program,
+            || {
+                replayed = true;
+                let original = terminal_erasure_program(shared);
+                let seal = memory::CycleSeal::of(&original);
+                Some((original, seal))
+            },
+            |program, seal, _| {
                 let seal = seal.expect("both runs have a sealed revision");
+                check_empty_terminal_contents(program, seal);
+                let outlined = cold_regions::outline(program);
                 for outline in &outlined {
                     seal.follow(&outline.from, &outline.into, outline.values.iter().copied());
                 }
                 seal.checkpoint(program, "cold_regions::outline");
                 outlined
-            });
+            },
+        );
         assert_eq!(outlined.len(), 1);
         assert_eq!(failure, None);
+        assert!(!replayed);
         assert_eq!(memory::CycleSeal::checkpoint_runs(), before);
         assert_eq!(program.cycles().cyclic, [shared]);
         let cold = &program.funcs[1];
@@ -11543,15 +11738,20 @@ mod tests {
         ] {
             let mut subject = program.clone();
             let seal = memory::CycleSeal::of(&subject).expect("well-formed descriptors");
-            let ((), failure) =
-                memory::CycleSeal::prepare(Some(seal), &mut subject, |program, seal, replay| {
+            let ((), failure) = memory::CycleSeal::prepare(
+                Some(seal),
+                &mut subject,
+                || Some((program.clone(), memory::CycleSeal::of(&program))),
+                |program, seal, replay| {
                     let seal = seal.expect("both runs have a sealed revision");
+                    check_empty_terminal_contents(program, seal);
                     seal.checkpoint(program, "before injection");
                     if repeat || !replay {
                         program.layouts[0].fields.push(field("self", object(1)));
                     }
                     seal.checkpoint(program, "injected self-edge");
-                });
+                },
+            );
             assert!(matches!(
                 failure,
                 Some(verify::Invalid::CollectorDescriptorExpanded {
@@ -11561,6 +11761,37 @@ mod tests {
                 }) if actual == pass && layout == "ErrorWithPayload"
             ));
         }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_different_pre_late_hir_stops_replay_before_attribution() {
+        let mut subject = terminal_erasure_program(false);
+        let seal = memory::CycleSeal::of(&subject).expect("well-formed descriptors");
+        let ((), failure) = memory::CycleSeal::prepare(
+            Some(seal),
+            &mut subject,
+            || {
+                let mut different = terminal_erasure_program(false);
+                // The change leaves the proof and the HIR's shape alone.
+                different.funcs[0].values[2].kind = OpKind::ConstBool(false);
+                let seal = memory::CycleSeal::of(&different);
+                Some((different, seal))
+            },
+            |program, _, replay| {
+                assert!(
+                    !replay,
+                    "the late passes must not run on a different revision"
+                );
+                program.layouts[0].fields.push(field("self", object(1)));
+            },
+        );
+        assert_eq!(
+            failure,
+            Some(verify::Invalid::CollectorDescriptorUnproved {
+                pass: "pre-late HIR differs on rerun",
+            })
+        );
     }
 
     #[test]

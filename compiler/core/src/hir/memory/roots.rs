@@ -113,14 +113,13 @@ pub(super) fn descriptors(program: &crate::hir::Program) -> Option<Cycles> {
 /// Late native passes can remove descriptor sources and copy existing ones.
 /// A new buffered producer would make the earlier collector reach proof
 /// incomplete. The emission query must stay inside that proof's envelope.
-#[derive(Clone)]
 pub(in crate::hir) struct CycleSeal {
     cycles: Cycles,
     buffered: FxHashMap<String, FxHashSet<ValueId>>,
     replay: Option<Replay>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Replay {
     first_failure: Option<verify::Invalid>,
 }
@@ -214,21 +213,37 @@ impl CycleSeal {
         }
     }
 
-    /// Run one preparation on the live program. Keep the starting revision
-    /// only until the final emitter query answers. On failure, the same
-    /// rewrites name the first pass that exceeded the original proof.
+    /// Rebuild the input to the late passes only when the emitter query fails.
+    /// Attribute the failure only when both the input HIR and the final
+    /// descriptor error are reproduced.
     pub(in crate::hir) fn prepare<T>(
         mut seal: Option<Self>,
         program: &mut Program,
+        rebuild: impl FnOnce() -> Option<(Program, Option<Self>)>,
         mut late: impl FnMut(&mut Program, Option<&mut Self>, bool) -> T,
     ) -> (T, Option<verify::Invalid>) {
         const REPLAY_MISMATCH: &str = "expansion not reproduced on rerun";
-        let saved = seal.as_ref().map(|seal| (program.clone(), seal.clone()));
+        let fingerprint = seal
+            .as_ref()
+            .map(|_| crate::hir::replay::fingerprint(program));
         let result = late(program, seal.as_mut(), false);
         let Some(failure) = seal.and_then(|seal| seal.check(program, REPLAY_MISMATCH)) else {
             return (result, None);
         };
-        let (mut original, mut replay) = saved.expect("the checked revision was saved");
+        let Some((mut original, replay)) = rebuild() else {
+            return (result, Some(failure));
+        };
+        if Some(crate::hir::replay::fingerprint(&mut original)) != fingerprint {
+            return (
+                result,
+                Some(verify::Invalid::CollectorDescriptorUnproved {
+                    pass: "pre-late HIR differs on rerun",
+                }),
+            );
+        }
+        let Some(mut replay) = replay else {
+            return (result, Some(failure));
+        };
         replay.replay = Some(Replay::default());
         late(&mut original, Some(&mut replay), true);
         let attribution = (replay.check(&original, REPLAY_MISMATCH).as_ref() == Some(&failure))

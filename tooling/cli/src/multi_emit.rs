@@ -91,7 +91,7 @@ fn settings<'a>(
 }
 
 fn prepare(
-    raw: &mut Option<hir::RawProgram>,
+    raw: &mut Option<hir::RawProgram<'_>>,
     metadata: &Metadata,
     backend: Backend,
     emission: Emission<'_>,

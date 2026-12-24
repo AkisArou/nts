@@ -9569,6 +9569,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/replay.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/runtime.rs",
       "declarations": {
         "imports": [],
