@@ -331,6 +331,130 @@ test('attempt facts follow the descriptor table at capture time',async t=>{
   }
 });
 
+const revocationSubject=String.raw`
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* The root's child makes one marked request; the test then has the root
+ * SIGKILL and reap that child (k) or leave it running (l). */
+int main(int argc, char **argv) {
+  if (argc != 4 || chdir(argv[2]))
+    return 10;
+  const char *mode = argv[1];
+  long marker = strtol(argv[3], NULL, 0);
+  char long_path[4097];
+  memset(long_path, 'x', sizeof(long_path) - 1);
+  long_path[sizeof(long_path) - 1] = 0;
+  pid_t child = fork();
+  if (child < 0)
+    return 11;
+  if (!child) {
+    const char *path = strstr(mode, "truncated") ? long_path : "value";
+    long result = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0, 0, marker);
+    if (result >= 0)
+      close((int)result);
+    if (!strcmp(mode, "answered"))
+      for (;;)
+        pause();
+    _exit(0);
+  }
+  char command;
+  if (read(5, &command, 1) != 1 || (command == 'k' && kill(child, SIGKILL)))
+    return 12;
+  int status;
+  if (waitpid(child, &status, 0) != child || write(6, "x", 1) != 1)
+    return 13;
+  return command == 'k' ? !(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+                        : !(WIFEXITED(status) && !WEXITSTATUS(status));
+}
+`;
+
+test('a revoked request is retired only when its task departed, never after its answer',async t=>{
+  const root=newTestScratch('file-observer-revocation');t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const env=fixtureEnvironment(t),program=join(root,'subject'),input=join(root,'subject.c');
+  writeFileSync(input,revocationSubject);writeFileSync(join(root,'value'),'value');
+  const product=spawnTest('cc',['-O1','-Wall','-Wextra','-Werror',input,'-o',program],{env,encoding:'utf8'});
+  assert.equal(product.status,0,product.stderr);
+  // Kernel-backed barriers: the observer holds the marked notification at one
+  // point of its capture while the root kills and reaps the requesting task.
+  // Only openat carries the marker: a later call can inherit its register.
+  const native=readFileSync(source,'utf8'),points={receipt:0,paths:1,descriptors:2,answered:3} as const;
+  const sites:[string,string,number][]=[
+    ['#include <zlib.h>\n','#include <zlib.h>\n'+String.raw`#define FIXTURE_BARRIER(point) do { if (request->data.nr == SYS_openat && request->data.args[5] == 0x17880 + (point)) { char release; \
+  if (write(3, "x", 1) != 1 || read(4, &release, 1) != 1) fatal("revocation barrier"); } } while (0)
+`,-1],
+    ['      attempt_json(listener, request);\n','',points.receipt],
+    ['  Bytes paths[2];\n','',points.paths],
+    ['  Bytes descriptors[2];\n','',points.descriptors],
+    ['        fatal("continue observed syscall");\n','',points.answered],
+  ];
+  let staged=native;
+  for(const [site,replacement,point] of sites){
+    assert.equal(staged.split(site).length,2,'one barrier site: '+site);
+    staged=staged.replace(site,point<0?replacement:point===points.answered?site+`      FIXTURE_BARRIER(${point});\n`:`  FIXTURE_BARRIER(${point});\n`+site);
+  }
+  const observer=join(root,'observer'),stagedSource=join(root,'observer.c');writeFileSync(stagedSource,staged);
+  const built=spawnTest('cc',[IMAGE_READER_COMPILER_DEFINITION,'-O1','-std=c11','-Wall','-Wextra','-Werror','-pthread',stagedSource,'-lz','-o',observer],{env,encoding:'utf8'});
+  assert.equal(built.status,0,built.stderr);
+  type Arm={point:keyof typeof points;kill:boolean;mode:string;verdict:'retired'|'recorded'|'truncated'};
+  const arms:Record<string,Arm>={
+    'revoked at receipt':{point:'receipt',kill:true,mode:'value',verdict:'retired'},
+    'revoked between identity and path reads':{point:'paths',kill:true,mode:'value',verdict:'retired'},
+    'revoked between path and descriptor reads':{point:'descriptors',kill:true,mode:'value',verdict:'retired'},
+    'live request':{point:'receipt',kill:false,mode:'value',verdict:'recorded'},
+    'task gone after its answer':{point:'answered',kill:true,mode:'answered',verdict:'recorded'},
+    'live truncated path':{point:'receipt',kill:false,mode:'truncated',verdict:'truncated'},
+    'revoked after a truncated path read':{point:'descriptors',kill:true,mode:'truncated',verdict:'truncated'},
+  };
+  for(const [name,arm] of Object.entries(arms)){
+    await t.test(name,async()=>{
+      const marker=0x17880+points[arm.point],record=join(root,name.replaceAll(' ','-')+'.raw.gz');
+      const child=spawn(observer,fileObserverArguments(record,program,[arm.mode,root,'0x'+marker.toString(16)]),{cwd:root,env,stdio:['ignore','pipe','pipe','pipe','pipe','pipe','pipe']});
+      let held='',reaped='',stderr='',closed=false;
+      child.stdout!.resume();child.stderr!.on('data',part=>stderr+=part);
+      const [notification,release,command,reapedNotice]=child.stdio.slice(3);
+      assert.ok(notification&&'on' in notification&&release&&'end' in release&&command&&'end' in command&&reapedNotice&&'on' in reapedNotice);
+      notification.on('data',part=>held+=part);reapedNotice.on('data',part=>reaped+=part);
+      const done=new Promise<number|null>((resolve,reject)=>{
+        child.on('error',reject);child.on('close',status=>{closed=true;resolve(status);});
+      });
+      try{
+        const stopped=()=>closed?stderr||'observer closed before its barrier':undefined;
+        await waitFor('held notification',()=>held==='x',{stopped});
+        command.end(arm.kill?'k':'l');
+        // A killed task is reaped before the observer reads anything more.
+        if(arm.kill)await waitFor('requesting task reaped',()=>reaped==='x',{stopped});
+        release.end('x');
+        const status=await done;
+        if(arm.verdict==='truncated'){
+          assert.equal(status,2,stderr);
+          assert.match(stderr,/^file input observer: incomplete census \(root \d+, 1 fact errors, drain complete, exec errno 0\)$/m);
+          await assert.rejects(readFileObservation(record,()=>{}),{message:'file input observer: unreadable or truncated attempt facts'});
+          return;
+        }
+        assert.equal(status,0,stderr);
+        const marked:InputAttempt[]=[];
+        const {terminal}=await readFileObservation(record,row=>{
+          if(row.kind==='attempt'&&row.args[5]===marker.toString(16))marked.push(row);
+        });
+        assert.equal(terminal.errors,0);
+        if(arm.verdict==='retired'){assert.deepEqual(marked,[]);return;}
+        assert.equal(marked.length,1);
+        const attempt=marked[0]!;
+        assert.equal(attempt.factsComplete,true);assert.equal(attempt.canceled,false);
+        assert.equal(byteFactText(attempt.paths[0]!.value,'requested path'),'value');
+      }finally{command.end();release.end();if(!closed)await done;}
+    });
+  }
+});
+
 test('pathname components are captured at the stopped attempt and survive later alias replacement',async t=>{
   const root=newTestScratch('file-input-resolution');t.after(()=>rmSync(root,{recursive:true,force:true}));
   const env=fixtureEnvironment(t),prepared=prepareFileObserver(root,env),program=join(root,'subject'),input=join(root,'subject.c');

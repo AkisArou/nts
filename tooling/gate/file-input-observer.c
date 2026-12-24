@@ -321,6 +321,12 @@ static Bytes remote_path(pid_t tid, uint64_t address,
   return remote_string(tid, address, data, PATH_BYTES);
 }
 static bool good(const Bytes *b) { return !b->error && !b->truncated; }
+/* A task that has exited no longer has procfs entries (ENOENT) or an address
+ * space (ESRCH). Only these failures can be explained by its departure. */
+static bool departed(int error) { return error == ENOENT || error == ESRCH; }
+static bool kept_or_departed(const Bytes *b) {
+  return good(b) || (!b->truncated && departed(b->error));
+}
 /* Exec vectors own only the bytes they have read. The caller shares the
  * kernel's combined budget between argv and envp and frees both after writing
  * the request. A failed read retains its error and cannot certify a loader. */
@@ -933,10 +939,13 @@ static void task_identity(pid_t tid, unsigned long *tgid, unsigned long *ppid,
   if (line)
     *ppid = strtoul(line + 6, NULL, 10);
 }
-static unsigned long long process_birth(unsigned long pid) {
+/* A zero birth is unavailable. Its error is the kernel's read failure, or
+ * EPROTO for a stat line this parser cannot read. */
+static unsigned long long process_birth(unsigned long pid, int *error) {
   char path[96], text[16385];
   snprintf(path, sizeof(path), "/proc/%lu/stat", pid);
   Bytes value = read_file(path, (unsigned char *)text, sizeof(text) - 1);
+  *error = value.error ? value.error : EPROTO;
   if (!good(&value))
     return 0;
   text[value.size] = 0;
@@ -946,7 +955,10 @@ static unsigned long long process_birth(unsigned long pid) {
   char *saved = NULL, *token = strtok_r(after + 2, " ", &saved);
   for (unsigned field = 3; token && field < 22; field++)
     token = strtok_r(NULL, " ", &saved);
-  return token ? strtoull(token, NULL, 10) : 0;
+  unsigned long long birth = token ? strtoull(token, NULL, 10) : 0;
+  if (birth)
+    *error = 0;
+  return birth;
 }
 static Bytes descriptor_target(pid_t tid, uint64_t raw,
                                unsigned char data[PATH_BYTES]) {
@@ -1152,9 +1164,16 @@ static void attempt_json(int listener, const struct seccomp_notif *request) {
   Bytes status, cwd = proc_link(request->pid, "cwd", cwd_data),
                 image = proc_link(request->pid, "exe", image_data);
   task_identity(request->pid, &tgid, &ppid, &status, status_data);
-  unsigned long long birth = process_birth(tgid),
-                     parent_birth = ppid ? process_birth(ppid) : 0;
+  int birth_error, parent_error;
+  unsigned long long birth = process_birth(tgid, &birth_error),
+                     parent_birth =
+                         ppid ? process_birth(ppid, &parent_error) : 0;
   bool complete = good(&cwd) && good(&image) && good(&status) && tgid && birth;
+  // Whether every required fact that is missing is one its task's exit
+  // removed. A status this parser cannot read is not such a fact.
+  bool departed_only = kept_or_departed(&cwd) && kept_or_departed(&image) &&
+                       kept_or_departed(&status) && (tgid || !good(&status)) &&
+                       (birth || departed(birth_error));
   Bytes argv = {0};
   bool argv_read = false;
   Bytes paths[2];
@@ -1162,6 +1181,7 @@ static void attempt_json(int listener, const struct seccomp_notif *request) {
     paths[i] = remote_path(request->pid, request->data.args[call->paths[i]],
                            path_data[i]);
     complete = complete && good(&paths[i]);
+    departed_only = departed_only && kept_or_departed(&paths[i]);
   }
   Bytes descriptors[2];
   bool descriptor_read[2] = {false};
@@ -1175,23 +1195,6 @@ static void attempt_json(int listener, const struct seccomp_notif *request) {
     descriptor_read[i] = true;
     descriptors[i] = descriptor_target(
         request->pid, request->data.args[call->dirfds[i]], descriptor_data[i]);
-  }
-  bool canceled =
-      ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &request->id) < 0;
-  if (canceled && errno != ENOENT) {
-    record_error("validate notification", errno);
-    complete = false;
-  }
-  for (unsigned i = 0; i < descriptor_slots; i++) {
-    if (!descriptor_read[i])
-      continue;
-    int fd = (int)request->data.args[call->dirfds[i]];
-    // A sibling can close or replace an fd while the notifying thread waits.
-    // ENOENT is a negative descriptor observation only when the notification
-    // is still valid after the read. Other failed required reads are incomplete.
-    bool absent = fd >= 0 && !canceled && descriptors[i].error == ENOENT;
-    if (fd >= 0 || fd == AT_FDCWD)
-      complete = complete && (good(&descriptors[i]) || absent);
   }
   bool is_exec =
       !strcmp(call->name, "execve") || !strcmp(call->name, "execveat");
@@ -1207,6 +1210,46 @@ static void attempt_json(int listener, const struct seccomp_notif *request) {
         remote_argv(request->pid, request->data.args[argument + 1],
                     EXEC_VECTOR_BYTES - requested_argv.size);
     environment = environment_vector.value;
+  }
+  // The lifetime fence. Every fact above was read from the task before this
+  // check, so a notification still valid here was pending throughout them.
+  int validation =
+      ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &request->id) < 0 ? errno
+                                                                      : 0;
+  bool canceled = validation != 0;
+  if (canceled && validation != ENOENT) {
+    record_error("validate notification", validation);
+    complete = false;
+  }
+  for (unsigned i = 0; i < descriptor_slots; i++) {
+    if (!descriptor_read[i])
+      continue;
+    int fd = (int)request->data.args[call->dirfds[i]];
+    // A sibling can close or replace an fd while the notifying thread waits.
+    // ENOENT is a negative descriptor observation only when the notification
+    // is still valid after the read. Other failed required reads are incomplete.
+    bool absent = fd >= 0 && !canceled && descriptors[i].error == ENOENT;
+    if (fd >= 0 || fd == AT_FDCWD) {
+      complete = complete && (good(&descriptors[i]) || absent);
+      departed_only = departed_only && kept_or_departed(&descriptors[i]);
+    }
+  }
+  /* Retirement. The kernel revokes a pending notification (ID_VALID fails
+   * with ENOENT) only when a signal interrupts its task before an answer: a
+   * fatal one ends the task, any other restarts the call as a new
+   * notification. Either way this request's syscall never ran, so it read no
+   * file input. This observer has not answered the request: CONTINUE is sent
+   * only after this function returns, and an answered notification is never
+   * retired, whatever happens to its task afterwards. A revoked request whose
+   * missing facts are all ones its task's departure removed is dropped before
+   * serialization or any image-helper effect. Every other incomplete request
+   * remains a fact error: a still-valid one, a truncated fact, or a failure
+   * the departure cannot explain. Lifetime requests keep their raw row. */
+  if (!complete && validation == ENOENT && departed_only &&
+      strcmp(call->operation, "lifetime")) {
+    free(argv_vector.value.data);
+    free(environment_vector.value.data);
+    return;
   }
   const char *loader_fact = NULL;
   bool namespace_stable = false;
@@ -1457,7 +1500,8 @@ int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--birth")) {
     char *end;
     unsigned long pid = strtoul(argv[2], &end, 10);
-    unsigned long long birth = !*end && pid ? process_birth(pid) : 0;
+    int error = 0;
+    unsigned long long birth = !*end && pid ? process_birth(pid, &error) : 0;
     if (!birth) {
       fputs("file input observer: recorder process identity is unavailable\n",
             stderr);
