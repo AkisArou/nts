@@ -8,11 +8,12 @@
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync,lstatSync,readdirSync,readFileSync,readlinkSync,realpathSync,statSync} from 'node:fs';
-import {cpus,hostname} from 'node:os';
+import {hostname} from 'node:os';
 import {delimiter,isAbsolute,join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {durableRecord} from '../gate/durable-record.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
+import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
 
 /** The committed table of settle warmups, one row per (row, column). */
 export const SETTLE_RECORD=fileURLToPath(new URL('../../results/benchmarks/count-settle-warmups.json',import.meta.url));
@@ -148,8 +149,8 @@ function sharedObjects(path:string):string[]{
   if(!stat.isDirectory())return [];
   return readdirSync(path).sort().flatMap(entry=>sharedObjects(join(path,entry)));
 }
-/** The CPU's model, which decides the code a JIT generates and so how its work counts. */
-export const cpuModel=()=>cpus()[0]?.model.trim()||fail('the host names no CPU model');
+/** What an identity observes of the host: the CPU's model, which decides the code a JIT generates and so how its work counts. */
+export type SettleHost=Pick<HostObservations,'cpuModel'>;
 
 /**
  * A JIT count cell's identity: one SHA-256 over the count instrument's bytes,
@@ -159,7 +160,7 @@ export const cpuModel=()=>cpus()[0]?.model.trim()||fail('the host names no CPU m
  * program and every declared shared object link.
  */
 export function settleIdentity(spec:SettleSpec,program:string,args:readonly string[],cwd:string,environment:NodeJS.ProcessEnv,
-  protocol:Buffer=readFileSync(SETTLE_PROTOCOL)):SettleIdentity{
+  protocol:Buffer=readFileSync(SETTLE_PROTOCOL),host:SettleHost=hostObservations()):SettleIdentity{
   const named=abstractions(spec,cwd),resolved=resolveProgram(program,cwd,environment);
   // The libraries the program and every declared shared object link, outside
   // the declared files, which hash their own.
@@ -168,7 +169,7 @@ export function settleIdentity(spec:SettleSpec,program:string,args:readonly stri
   const libraries=new Set<string>();
   for(const file of [resolved,...declared.flatMap(sharedObjects)])
     for(const library of linkedLibraries(file,environment))if(!inside(library))libraries.add(library);
-  const parts:IdentityParts={protocol:sha256(protocol),row:spec.row,column:spec.column,cpu:cpuModel(),
+  const parts:IdentityParts={protocol:sha256(protocol),row:spec.row,column:spec.column,cpu:host.cpuModel(),
     program:contentDigest(resolved,named),argv:args.map(arg=>abstractText(arg,named)),
     cwd:abstractText(cwd,named),
     files:Object.fromEntries(Object.entries(spec.files).sort(([a],[b])=>a<b?-1:1).map(([key,path])=>[key,contentDigest(path,named)])),
@@ -227,7 +228,8 @@ export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,poin
  * must be at the instrument's current protocol, so a store from another
  * driver is refused rather than recorded stale.
  */
-export function promote(store:string,commit:string,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date()):SettleTable{
+export function promote(store:string,commit:string,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),now=new Date(),
+  host:SettleHost=hostObservations()):SettleTable{
   if(!/^[a-f0-9]{40}$/.test(commit))fail('the commit is not a full SHA');
   const current=sha256(protocol);
   const points=readdirSync(store).filter(file=>file.endsWith('.json')).sort().map(file=>storedSettle(JSON.parse(readFileSync(join(store,file),'utf8')),join(store,file)));
@@ -244,7 +246,7 @@ export function promote(store:string,commit:string,output=SETTLE_RECORD,protocol
     per_operation_instructions:point.per_operation_instructions,reach_limited:point.reach_limited,commit,measured_at:point.measured_at});
   const table:SettleTable={version:1,protocol:current,
     provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commit,store,points:points.length,
-      promoted:newest.size,host:hostname(),cpu_model:cpuModel()},
+      promoted:newest.size,host:hostname(),cpu_model:host.cpuModel()},
     rows:[...rows.values()].sort((a,b)=>a.row<b.row?-1:a.row>b.row?1:a.column<b.column?-1:a.column>b.column?1:0)};
   durableRecord(output,table);
   return table;

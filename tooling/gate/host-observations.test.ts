@@ -75,6 +75,13 @@ test('launch acquisition binds the descriptor and view from the supplied packet 
  assert.deepEqual(hostObservations(ambient).processUsers([root]),{users:[],ignored:[],unreadable:[]});
 });
 
+test('the CPU model is the fixture\'s own, and a fixture without one fails by name',t=>{
+  const root=testScratch(t,'host-observations-cpu-model'),env=ownMemory(root);
+  assert.throws(()=>hostObservations(env).cpuModel(),/host observation cpuModel is missing or invalid/);
+  const data=JSON.parse(readFileSync(env.NTS_HOST_OBSERVATIONS,"utf8"));data.cpuModel='Fixture CPU @ 1.00GHz';writeFileSync(env.NTS_HOST_OBSERVATIONS,JSON.stringify(data));
+  assert.equal(hostObservations(env).cpuModel(),'Fixture CPU @ 1.00GHz');
+});
+
 test('one complete owned view supplies every resource, including child observations',t=>{
   const root=testScratch(t,'host-observations'),clock=join(root,'clock');
   writeFileSync(clock,'125');

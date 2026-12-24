@@ -11,6 +11,7 @@ const protocol=readFileSync(SETTLE_PROTOCOL);
  * workspace whose generated entry names its own absolute path, as
  * host-columns.ts's entry imports its timer.
  */
+const host=(model='Test CPU @ 1.00GHz')=>({cpuModel:()=>model});
 function tree(t:Parameters<typeof testScratch>[0],name:string,engine='engine 1.0\n',source='export const work = 1;\n'){
   const root=testScratch(t,'count-settle-'+name),out=join(root,'target/bench'),workspace=join(out,'row.workspace');
   mkdirSync(join(workspace,'src'),{recursive:true});
@@ -20,7 +21,7 @@ function tree(t:Parameters<typeof testScratch>[0],name:string,engine='engine 1.0
   const program=join(root,'engine');writeFileSync(program,engine);chmodSync(program,0o755);
   const spec:SettleSpec={store:join(out,'count-settle'),row:'row',column:'node',files:{workspace},paths:{root,out}};
   const args=['--flag',join(workspace,'entry.ts'),'42'];
-  return {root,out,workspace,program,spec,args,identity:(bytes=protocol)=>settleIdentity(spec,program,args,workspace,{PATH:'/usr/bin'},bytes)};
+  return {root,out,workspace,program,spec,args,identity:(bytes=protocol,cpu=host())=>settleIdentity(spec,program,args,workspace,{PATH:'/usr/bin'},bytes,cpu)};
 }
 
 test('one content at two paths is one identity: the checkout, build directory and workspace are abstracted',t=>{
@@ -31,7 +32,7 @@ test('one content at two paths is one identity: the checkout, build directory an
   assert.equal(a.identity().parts.cwd,'<workspace>');
 });
 
-test('a changed engine, source, argument, column or count driver is another identity, so its point goes stale',t=>{
+test('a changed engine, source, argument, column, CPU model or count driver is another identity, so its point goes stale',t=>{
   const base=tree(t,'base').identity();
   // The comparator-version control: only the engine's bytes differ.
   const engine=tree(t,'engine','engine 1.1\n').identity();
@@ -44,11 +45,13 @@ test('a changed engine, source, argument, column or count driver is another iden
   const column=tree(t,'column');column.spec.column='Bun JIT';
   assert.notEqual(column.identity().identity,base.identity);
   assert.notEqual(tree(t,'driver').identity(Buffer.concat([protocol,Buffer.from('\n')])).identity,base.identity);
+  const cpu=tree(t,'cpu').identity(protocol,host('Other CPU @ 2.00GHz'));
+  assert.notEqual(cpu.identity,base.identity);assert.equal(cpu.parts.cpu,'Other CPU @ 2.00GHz');
 });
 
 test('a dynamic program\'s identity holds the libraries it links, outside its declared files',t=>{
   const cell=tree(t,'libraries');
-  const linked=settleIdentity(cell.spec,process.execPath,cell.args,cell.workspace,{PATH:'/usr/bin'},protocol);
+  const linked=settleIdentity(cell.spec,process.execPath,cell.args,cell.workspace,{PATH:'/usr/bin'},protocol,host());
   assert.ok(Object.keys(linked.parts.libraries).some(library=>/\/libc\.so\.6$/.test(library)),JSON.stringify(linked.parts.libraries));
   assert.ok(Object.values(linked.parts.libraries).every(digest=>/^[a-f0-9]{64}$/.test(digest)));
   assert.deepEqual(cell.identity().parts.libraries,{},'a script links nothing');
@@ -74,17 +77,18 @@ test('--record promotes the newest point of each row and column, keeps the rest,
   other.spec.row='other';other.spec.store=cell.spec.store;
   writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
   writeSettle(other.spec,other.identity(),{warmup:300,reps:30,per_operation_instructions:7,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
-  const first=promote(cell.spec.store,commit,output);
+  const record=(store:string,sha:string,driver=protocol)=>promote(store,sha,output,driver,new Date('2026-12-25T00:00:00Z'),host());
+  const first=record(cell.spec.store,commit);
   assert.deepEqual(first.rows.map(row=>[row.row,row.warmup]),[['other',300],['row',100]]);
   // A newer point for one cell, under a changed engine, replaces only its row.
   const changed=tree(t,'promote-engine','engine 2\n');changed.spec.store=join(cell.root,'second-store');
   writeSettle(changed.spec,changed.identity(),{warmup:150,reps:10,per_operation_instructions:4,reach_limited:false},new Date('2026-12-24T00:00:00Z'));
-  const second=promote(changed.spec.store,'b'.repeat(40),output);
+  const second=record(changed.spec.store,'b'.repeat(40));
   assert.deepEqual(second.rows.map(row=>[row.row,row.warmup,row.commit[0]]),[['other',300,'a'],['row',150,'b']]);
   assert.deepEqual(readSettleTable(output),second);
-  assert.equal(second.provenance.tool,'tooling/bench/count-settle.ts --record');
-  assert.throws(()=>promote(cell.spec.store,commit,output,Buffer.from('another driver')),/from another count driver/);
-  assert.throws(()=>promote(cell.spec.store,'HEAD',output),/not a full SHA/);
+  assert.equal(second.provenance.tool,'tooling/bench/count-settle.ts --record');assert.equal(second.provenance.cpu_model,'Test CPU @ 1.00GHz');
+  assert.throws(()=>record(cell.spec.store,commit,Buffer.from('another driver')),/from another count driver/);
+  assert.throws(()=>record(cell.spec.store,'HEAD'),/not a full SHA/);
 });
 
 test('a spec is validated whole before any count uses it',()=>{

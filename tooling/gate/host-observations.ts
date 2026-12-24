@@ -215,6 +215,8 @@ export type HostObservationFixture = {
    * observation fails by name. */
   protection?:{default:number;cgroups?:Record<string,number>};
   landingChargeBytes?:number|null;
+  /** The host CPU's model name. Absent, the observation fails by name. */
+  cpuModel?:string;
 };
 
 export interface HostObservations {
@@ -248,6 +250,8 @@ export interface HostObservations {
   ownScopeMemoryPeak():ScopeMemoryPeak;
   scopeMemoryPeak(group:string):ScopeMemoryPeak;
   machineWidth():number;
+  /** The host CPU's model name, which decides the code a JIT generates. */
+  cpuModel():string;
   availableWidth():number;
   now():number;
   wallNow():number;
@@ -696,6 +700,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       ownScopeMemoryPeak:()=>scopePeak(),
       scopeMemoryPeak:group=>scopePeak(group),
       machineWidth:()=>number(read().width?.logical,'width.logical'),
+      cpuModel:()=>{const value=read().cpuModel;if(typeof value==='string'&&value.trim()!=='')return value;throw new HostObservationError('host observation cpuModel is missing or invalid');},
       availableWidth:()=>number(read().width?.available,'width.available'),
       now:()=>nowOf(read()),
       wallNow:()=>{const value=read().wallClock;return value.kind==='live'?Date.now():number(value.now,'wallClock.now');},
@@ -744,6 +749,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
     ownScopeMemoryPeak:()=>liveScopeMemoryPeak(cgroups),
     scopeMemoryPeak:group=>liveScopeMemoryPeak(cgroups,group),
     machineWidth:()=>cpus().length,
+    cpuModel:()=>{const value=cpus()[0]?.model.trim();if(value)return value;throw new HostObservationError('host observation cpuModel: the host names no CPU model');},
     availableWidth:()=>availableParallelism(),
     now:()=>performance.now(),
     wallNow:()=>Date.now(),
