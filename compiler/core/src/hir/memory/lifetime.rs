@@ -83,6 +83,8 @@ pub(super) enum Step {
 pub(super) struct Result {
     pub bounds: Vec<Bound>,
     pub witnesses: Vec<usize>,
+    /// Rendered only for a report. The witness IDs and typed steps also
+    /// account for the work of the production placement proof.
     pub proofs: Vec<Proof>,
     pub steps: Vec<Step>,
 }
@@ -253,7 +255,9 @@ fn spelling(bound: &Bound, contexts: &[Context<'_>]) -> String {
 
 struct State<'a> {
     contexts: &'a [Context<'a>],
+    roots: &'a [(Node, Exposure)],
     result: Result,
+    observe: bool,
     pending: VecDeque<Object>,
     queued: Vec<bool>,
 }
@@ -264,23 +268,39 @@ impl State<'_> {
         object: Object,
         incoming: &Bound,
         cause: Option<usize>,
-        (edge, step): (String, Step),
+        step: Step,
         graph: &Graph,
     ) {
         let object = graph.representative(object);
         let Some(bound) = joined(&self.result.bounds[object], incoming, self.contexts) else {
             return;
         };
-        let mut causes = vec![self.result.witnesses[object]];
-        causes.extend(cause);
-        let id = self.result.proofs.len();
-        self.result.proofs.push(Proof {
-            id,
-            object: graph.label(object),
-            bound: spelling(&bound, self.contexts),
-            causes,
-            edge,
-        });
+        let id = self.result.steps.len();
+        if self.observe {
+            let mut causes = vec![self.result.witnesses[object]];
+            causes.extend(cause);
+            let edge = match &step {
+                Step::Exposure(root) => {
+                    let exposure = &self.roots[*root].1;
+                    match (exposure, incoming) {
+                        (Exposure::Returned(at), Bound::Frame(_)) => format!(
+                            "{exposure:?}; interval refused: {}",
+                            self.contexts[*at].interval.err().unwrap_or_default()
+                        ),
+                        _ => format!("{exposure:?}"),
+                    }
+                }
+                Step::Stored { slot, .. } => format!("stored in {slot:?}"),
+                Step::Scope(_) | Step::Joined(_) => unreachable!("only edges raise a bound"),
+            };
+            self.result.proofs.push(Proof {
+                id,
+                object: graph.label(object),
+                bound: spelling(&bound, self.contexts),
+                causes,
+                edge,
+            });
+        }
         self.result.steps.push(step);
         self.result.bounds[object] = bound;
         self.result.witnesses[object] = id;
@@ -294,18 +314,19 @@ impl State<'_> {
 /// One failure authority for every published lifetime column. A partial
 /// positive lattice seed cannot serve as a final witness after invalidation.
 pub(super) fn failed(graph: &Graph, reason: &Reason) -> Result {
-    let proofs = graph
-        .objects
-        .iter()
-        .enumerate()
-        .map(|(id, _)| Proof {
-            id,
-            object: graph.label(id),
-            bound: format!("outside {reason:?}"),
-            causes: Vec::new(),
-            edge: "Unknown: a required memory dependency failed".to_owned(),
-        })
-        .collect();
+    let proofs = if graph.records_payload_facts() {
+        (0..graph.objects.len())
+            .map(|id| Proof {
+                id,
+                object: graph.label(id),
+                bound: format!("outside {reason:?}"),
+                causes: Vec::new(),
+                edge: "Unknown: a required memory dependency failed".to_owned(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Result {
         bounds: vec![Bound::Outside(reason.clone()); graph.objects.len()],
         witnesses: (0..graph.objects.len()).collect(),
@@ -315,7 +336,7 @@ pub(super) fn failed(graph: &Graph, reason: &Reason) -> Result {
 }
 
 impl<'a> State<'a> {
-    fn of(graph: &mut Graph, contexts: &'a [Context<'a>]) -> Self {
+    fn of(graph: &mut Graph, contexts: &'a [Context<'a>], roots: &'a [(Node, Exposure)]) -> Self {
         let bounds: Vec<_> = graph
             .objects
             .iter()
@@ -327,27 +348,32 @@ impl<'a> State<'a> {
                 }
             })
             .collect();
-        let proofs: Vec<_> = graph
-            .objects
-            .iter()
-            .zip(&bounds)
-            .enumerate()
-            .map(|(id, (_, bound))| Proof {
-                id,
-                object: graph.label(id),
-                bound: spelling(bound, contexts),
-                causes: Vec::new(),
-                edge: "allocation scope or external storage contract".to_owned(),
-            })
-            .collect();
+        let observe = graph.records_payload_facts();
+        let proofs = if observe {
+            bounds
+                .iter()
+                .enumerate()
+                .map(|(id, bound)| Proof {
+                    id,
+                    object: graph.label(id),
+                    bound: spelling(bound, contexts),
+                    causes: Vec::new(),
+                    edge: "allocation scope or external storage contract".to_owned(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut state = Self {
             contexts,
+            roots,
             result: Result {
                 bounds,
                 witnesses: (0..graph.objects.len()).collect(),
                 proofs,
                 steps: (0..graph.objects.len()).map(Step::Scope).collect(),
             },
+            observe,
             pending: (0..graph.objects.len())
                 .filter(|object| graph.representative(*object) == *object)
                 .collect(),
@@ -366,24 +392,32 @@ impl<'a> State<'a> {
             }
             let members = graph.class_members(class).to_vec();
             let mut bound = self.result.bounds[class].clone();
-            let mut causes = vec![self.result.witnesses[class]];
-            for member in members.into_iter().filter(|member| *member != class) {
+            for &member in members.iter().filter(|&&member| member != class) {
                 if !graph.charge() {
                     return;
                 }
                 if let Some(wider) = joined(&bound, &self.result.bounds[member], self.contexts) {
                     bound = wider;
                 }
-                causes.push(self.result.witnesses[member]);
             }
-            let id = self.result.proofs.len();
-            self.result.proofs.push(Proof {
-                id,
-                object: graph.label(class),
-                bound: spelling(&bound, self.contexts),
-                causes,
-                edge: "weak alias class: the join of its members' scopes".to_owned(),
-            });
+            let id = self.result.steps.len();
+            if self.observe {
+                let causes = std::iter::once(self.result.witnesses[class])
+                    .chain(
+                        members
+                            .into_iter()
+                            .filter(|&member| member != class)
+                            .map(|member| self.result.witnesses[member]),
+                    )
+                    .collect();
+                self.result.proofs.push(Proof {
+                    id,
+                    object: graph.label(class),
+                    bound: spelling(&bound, self.contexts),
+                    causes,
+                    edge: "weak alias class: the join of its members' scopes".to_owned(),
+                });
+            }
             self.result.steps.push(Step::Joined(class));
             self.result.bounds[class] = bound;
             self.result.witnesses[class] = id;
@@ -419,7 +453,7 @@ pub(super) fn analyze(
             steps: Vec::new(),
         };
     }
-    let mut state = State::of(graph, contexts);
+    let mut state = State::of(graph, contexts, roots);
     'roots: for (root, (node, exposure)) in roots.iter().enumerate() {
         let bound = match exposure {
             Exposure::Outside(why) => Bound::Outside(Reason::Outside(why.clone())),
@@ -433,25 +467,12 @@ pub(super) fn analyze(
                 (Some(parent), Err(_)) => Bound::Frame(parent),
             },
         };
-        let edge = match (exposure, bound.clone()) {
-            (Exposure::Returned(at), Bound::Frame(_)) => format!(
-                "{exposure:?}; interval refused: {}",
-                contexts[*at].interval.err().unwrap_or_default()
-            ),
-            _ => format!("{exposure:?}"),
-        };
         let objects: Vec<_> = graph.values[*node].objects.iter().copied().collect();
         for object in objects {
             if !graph.charge() {
                 break 'roots;
             }
-            state.raise(
-                object,
-                &bound,
-                None,
-                (edge.clone(), Step::Exposure(root)),
-                graph,
-            );
+            state.raise(object, &bound, None, Step::Exposure(root), graph);
         }
     }
     'work: while let Some(object) = state.pending.pop_front() {
@@ -480,13 +501,7 @@ pub(super) fn analyze(
                 child,
                 &bound,
                 Some(cause),
-                (
-                    format!("stored in {slot:?}"),
-                    Step::Stored {
-                        parent,
-                        slot: slot.clone(),
-                    },
-                ),
+                Step::Stored { parent, slot },
                 graph,
             );
         }
@@ -516,6 +531,38 @@ mod tests {
             node,
         );
         (node, object)
+    }
+
+    #[test]
+    fn placement_keeps_the_same_lifetime_witnesses_without_rendering_them() {
+        let contexts = [Context {
+            parent: None,
+            ancestors: &[],
+            key: "entry",
+            fallback: false,
+            interval: Err("test"),
+        }];
+        let solve = |observe: bool| {
+            let mut graph = Graph::new(10_000, 1_000);
+            if !observe {
+                graph.omit_scalar_payloads();
+            }
+            let (parent, _) = object(&mut graph, 0, 0);
+            let (child, _) = object(&mut graph, 0, 1);
+            graph.store(parent, Slot::Elements, child);
+            graph.solve();
+            let before = graph.work;
+            let result = analyze(&mut graph, &contexts, &[(parent, Exposure::Returned(0))]);
+            (result, graph.work - before)
+        };
+        let (report, report_work) = solve(true);
+        let (placement, placement_work) = solve(false);
+        assert_eq!(placement_work, report_work);
+        assert_eq!(placement.bounds, report.bounds);
+        assert_eq!(placement.witnesses, report.witnesses);
+        assert_eq!(placement.steps, report.steps);
+        assert_eq!(report.proofs.len(), report.steps.len());
+        assert!(placement.proofs.is_empty());
     }
 
     #[test]

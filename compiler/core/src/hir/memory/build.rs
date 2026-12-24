@@ -5839,6 +5839,14 @@ impl<'p> Builder<'p> {
         }
     }
 
+    fn object_label(&self, label: impl FnOnce() -> String) -> String {
+        if self.graph.records_payload_facts() {
+            label()
+        } else {
+            String::new()
+        }
+    }
+
     fn outside(&mut self, context: usize, value: Node, label: String) {
         self.roots.push((value, Exposure::Outside(label.clone())));
         let object = self.graph.object(
@@ -5993,11 +6001,16 @@ impl<'p> Builder<'p> {
     ) -> Object {
         let function = &self.program.funcs[self.contexts[context].function];
         let site = self.allocations.len();
-        let label = format!("{}:%{}:{storage:?}", self.contexts[context].key, id.0);
+        let recent_label = self.object_label(|| {
+            format!(
+                "{}:%{}:{storage:?}:recent",
+                self.contexts[context].key, id.0
+            )
+        });
         let value = self.value(context, id);
         let object = self.graph.object(
             ObjectInfo {
-                label: format!("{label}:recent"),
+                label: recent_label,
                 site: Some(site),
                 context,
                 instance: Instance::Recent,
@@ -6012,10 +6025,13 @@ impl<'p> Builder<'p> {
             None => Some(BlockId(u32::MAX)),
         };
         let older = repeated.then(|| {
+            let label = self.object_label(|| {
+                format!("{}:%{}:{storage:?}:older", self.contexts[context].key, id.0)
+            });
             let older_value = self.graph.node();
             let older = self.graph.object(
                 ObjectInfo {
-                    label: format!("{label}:older"),
+                    label,
                     site: Some(site),
                     context,
                     instance: Instance::Summary,
@@ -7476,9 +7492,11 @@ impl<'p> Builder<'p> {
     fn backing(&mut self, context: usize, id: ValueId, base: Option<ValueId>) {
         let storage = self.graph.node();
         let site = self.allocations.len();
+        let label =
+            self.object_label(|| format!("{}:%{}:backing", self.contexts[context].key, id.0));
         let object = self.graph.object(
             ObjectInfo {
-                label: format!("{}:%{}:backing", self.contexts[context].key, id.0),
+                label,
                 site: Some(site),
                 context,
                 instance: Instance::Summary,
@@ -8147,17 +8165,23 @@ impl<'p> Builder<'p> {
     /// `None` when the budget runs out naming a class's holders.
     fn held_longer(&mut self, lifetimes: &lifetime::Result, object: Object) -> Option<String> {
         let witness = lifetimes.witnesses[object];
+        let step = &lifetimes.steps[witness];
+        if matches!(step, lifetime::Step::Joined(_))
+            && !self.graph.charge_many(self.graph.slots.len())
+        {
+            return None;
+        }
+        if !self.graph.records_payload_facts() {
+            return Some(String::new());
+        }
         let proof = &lifetimes.proofs[witness];
-        let how = match &lifetimes.steps[witness] {
+        let how = match step {
             lifetime::Step::Stored { parent, slot } => {
                 format!("stored in {slot:?} of {}", self.graph.label(*parent))
             }
             // A class's bound joins its members': name every slot that holds
             // the class, as `Report::class_holders` does.
             lifetime::Step::Joined(_) => {
-                if !self.graph.charge_many(self.graph.slots.len()) {
-                    return None;
-                }
                 let holders: BTreeSet<String> = self
                     .graph
                     .slots
@@ -9079,7 +9103,7 @@ impl<'p> Builder<'p> {
                     .sum::<usize>(),
             )
             .saturating_add(self.graph.report_alias_cost())
-            .saturating_add(lifetimes.proofs.len())
+            .saturating_add(lifetimes.steps.len())
             .saturating_add(self.contexts.len())
             .saturating_add(self.calls.len());
         self.graph.charge_many(report_cost);
