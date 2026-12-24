@@ -358,6 +358,7 @@
         "tooling/census/worker-readiness.test.ts",
         "tooling/chromium/app-drive.ts",
         "tooling/chromium/app.ts",
+        "tooling/chromium/archive.test.ts",
         "tooling/chromium/archive.ts",
         "tooling/chromium/benchmark.ts",
         "tooling/chromium/browser-check.ts",
@@ -1585,7 +1586,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:b7fd2cd2cca69ef3cce265c52158fa5b127baeac97a1c44062dd05ac297384c0"
+      "source": "sha256:6d6e197f27e69f2a1271e438e15e530d88719e35fbd7cb5307198b70f67289b3"
     }
   }
 }
