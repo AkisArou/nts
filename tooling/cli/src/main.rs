@@ -46,6 +46,7 @@ use nts_frontend_tsrs::ProjectSpec;
 use nts_semantic_schema::SCHEMA_VERSION;
 
 /// The user-facing path and the effective native config of this command.
+#[derive(Debug)]
 struct CompilationProject {
     named: Utf8PathBuf,
     generated: Option<ProjectSpec>,
@@ -10485,7 +10486,7 @@ fn emit_c(
 
 /// An opened program, prepared for `emission`'s backend and written.
 fn emit_c_opened(
-    input: EmissionInput,
+    input: EmissionInput<'_>,
     out: Option<&Utf8Path>,
     emission: Emission,
     report: &mut EmissionReport,

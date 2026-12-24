@@ -186,15 +186,26 @@ fn unprovided_stops_the_build(prepared: &hir::Prepared, sources: &[SourceFile]) 
     )
 }
 
+impl hir::ReplayCapture for super::CompilationProject {
+    fn recapture(&self) -> Option<nts_semantic_schema::SemanticSnapshot> {
+        // This capture is for attribution only. The first capture already
+        // recorded the compilation's dependency resolution and diagnostics.
+        let mut frontend = frontend_for(self).ok()?;
+        let snapshot = frontend.snapshot_for_compilation(self).ok()?;
+        (!snapshot.has_errors() && hir::project_policy::strict_rejections(&snapshot).is_empty())
+            .then_some(snapshot)
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct Input {
-    pub raw: hir::RawProgram<'static>,
+pub(super) struct Input<'project> {
+    pub raw: hir::RawProgram<'project>,
     pub metadata: Metadata,
 }
 
-impl Input {
+impl<'project> Input<'project> {
     pub(super) fn open(
-        tsconfig: &super::CompilationProject,
+        tsconfig: &'project super::CompilationProject,
         emission: Emission<'_>,
         report: &mut Report,
     ) -> Result<Self> {
@@ -212,12 +223,11 @@ impl Input {
                 None => (tsconfig.entry_uris(&snapshot), false),
             };
         let foreign = foreign_tables(&snapshot)?;
-        let sources = snapshot.sources.clone();
-        let raw = hir::RawProgram::lower_owned(snapshot, entry_files, foreign);
+        let raw = hir::RawProgram::lower_with_capture(&snapshot, entry_files, foreign, tsconfig);
         Ok(Self {
             raw,
             metadata: Metadata {
-                sources,
+                sources: snapshot.sources,
                 entry,
                 configured,
             },

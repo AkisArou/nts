@@ -156,17 +156,24 @@ pub(super) fn command(args: &[String], emission: Emission<'_>) -> Result<()> {
         .collect();
     let last_viable = setups.iter().rposition(Result::is_ok);
     let mut shared = Report::default();
-    let input = last_viable.map(|_| {
-        project_to(args, &mut shared)
-            .and_then(|project| Input::open(&project, emission, &mut shared))
-    });
-    let (mut raw, metadata, shared_error) = match input {
-        Some(Ok(Input { raw, metadata })) => (Some(raw), Some(metadata), None),
-        Some(Err(error)) => {
+    let project = last_viable
+        .map(|_| project_to(args, &mut shared))
+        .transpose();
+    let input = match &project {
+        Ok(Some(project)) => Some(Input::open(project, emission, &mut shared)),
+        _ => None,
+    };
+    let shared_error = project
+        .as_ref()
+        .err()
+        .or_else(|| input.as_ref()?.as_ref().err())
+        .map(|error| {
             shared.err(format_args!("Error: {error:?}"));
-            (None, None, Some(error.to_string()))
-        }
-        None => (None, None, None),
+            error.to_string()
+        });
+    let (mut raw, metadata) = match input {
+        Some(Ok(Input { raw, metadata })) => (Some(raw), Some(metadata)),
+        _ => (None, None),
     };
     print_streams("frontend", &shared);
     let mut backends = serde_json::Map::new();

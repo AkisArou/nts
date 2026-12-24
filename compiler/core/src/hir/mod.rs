@@ -6839,52 +6839,41 @@ pub struct RawProgram<'snapshot> {
     source: LoweringSource<'snapshot>,
 }
 
+/// Frontend-owned inputs that can capture a fresh snapshot after a refusal.
+pub trait ReplayCapture: std::fmt::Debug + Sync {
+    /// Capture the project again using the original frontend configuration.
+    fn recapture(&self) -> Option<SemanticSnapshot>;
+}
+
 #[derive(Debug, Clone)]
-enum CapturedSnapshot<'snapshot> {
+enum ReplayInput<'snapshot> {
     Borrowed(&'snapshot SemanticSnapshot),
-    Owned(std::sync::Arc<SemanticSnapshot>),
+    Capture(&'snapshot dyn ReplayCapture),
     /// HIR lowered by hand ([`RawProgram::from_lowered`]): nothing to replay.
     Unavailable,
 }
 
 #[derive(Debug, Clone)]
 struct LoweringSource<'snapshot> {
-    snapshot: CapturedSnapshot<'snapshot>,
+    snapshot: ReplayInput<'snapshot>,
     entry_files: Vec<String>,
     foreign: runtime::ForeignTable,
     limit: string_limit::StringLimit,
 }
 
 impl LoweringSource<'_> {
-    fn lower(&self) -> Option<lower::Lowered> {
-        let snapshot = match &self.snapshot {
-            CapturedSnapshot::Borrowed(snapshot) => snapshot,
-            CapturedSnapshot::Owned(snapshot) => snapshot.as_ref(),
-            CapturedSnapshot::Unavailable => return None,
-        };
-        Some(lower::lower_within(
-            snapshot,
-            &self.entry_files,
-            &self.foreign,
-            self.limit,
-        ))
+    fn lower(&self, snapshot: &SemanticSnapshot) -> lower::Lowered {
+        lower::lower_within(snapshot, &self.entry_files, &self.foreign, self.limit)
     }
-}
 
-impl RawProgram<'static> {
-    /// Transfer the captured frontend inputs to a CLI emission.
-    #[must_use]
-    pub fn lower_owned(
-        snapshot: SemanticSnapshot,
-        entry_files: Vec<String>,
-        foreign: runtime::ForeignTable,
-    ) -> Self {
-        Self::from_source(LoweringSource {
-            snapshot: CapturedSnapshot::Owned(std::sync::Arc::new(snapshot)),
-            entry_files,
-            foreign,
-            limit: string_limit::StringLimit::default(),
-        })
+    fn relower(&self) -> Option<lower::Lowered> {
+        match self.snapshot {
+            ReplayInput::Borrowed(snapshot) => Some(self.lower(snapshot)),
+            ReplayInput::Capture(frontend) => {
+                frontend.recapture().map(|snapshot| self.lower(&snapshot))
+            }
+            ReplayInput::Unavailable => None,
+        }
     }
 }
 
@@ -6912,12 +6901,35 @@ impl<'snapshot> RawProgram<'snapshot> {
         foreign: &runtime::ForeignTable,
         limit: string_limit::StringLimit,
     ) -> Self {
-        Self::from_source(LoweringSource {
-            snapshot: CapturedSnapshot::Borrowed(snapshot),
-            entry_files: entry_files.to_vec(),
-            foreign: foreign.clone(),
-            limit,
-        })
+        Self::from_source(
+            snapshot,
+            LoweringSource {
+                snapshot: ReplayInput::Borrowed(snapshot),
+                entry_files: entry_files.to_vec(),
+                foreign: foreign.clone(),
+                limit,
+            },
+        )
+    }
+
+    /// Keep a frontend capture capability for attribution after a descriptor
+    /// refusal. The initial snapshot can be released as soon as lowering ends.
+    #[must_use]
+    pub fn lower_with_capture(
+        snapshot: &SemanticSnapshot,
+        entry_files: Vec<String>,
+        foreign: runtime::ForeignTable,
+        frontend: &'snapshot dyn ReplayCapture,
+    ) -> Self {
+        Self::from_source(
+            snapshot,
+            LoweringSource {
+                snapshot: ReplayInput::Capture(frontend),
+                entry_files,
+                foreign,
+                limit: string_limit::StringLimit::default(),
+            },
+        )
     }
 
     /// Pair already lowered HIR with the foreign declarations it used. Such
@@ -6928,7 +6940,7 @@ impl<'snapshot> RawProgram<'snapshot> {
         Self {
             lowered,
             source: LoweringSource {
-                snapshot: CapturedSnapshot::Unavailable,
+                snapshot: ReplayInput::Unavailable,
                 entry_files: Vec::new(),
                 foreign: foreign.clone(),
                 limit: string_limit::StringLimit::default(),
@@ -6936,10 +6948,8 @@ impl<'snapshot> RawProgram<'snapshot> {
         }
     }
 
-    fn from_source(source: LoweringSource<'snapshot>) -> Self {
-        let lowered = source
-            .lower()
-            .expect("a source built from a snapshot lowers");
+    fn from_source(snapshot: &SemanticSnapshot, source: LoweringSource<'snapshot>) -> Self {
+        let lowered = source.lower(snapshot);
         Self { lowered, source }
     }
 
@@ -9792,7 +9802,7 @@ fn prepare_lowered(
         || {
             let source = source?;
             let early = prepare_early(
-                source.lower()?,
+                source.relower()?,
                 rekey(&source.foreign),
                 options,
                 MemoryObservation::Off,
@@ -11792,6 +11802,134 @@ mod tests {
                 pass: "pre-late HIR differs on rerun",
             })
         );
+    }
+
+    use nts_frontend_ts::{
+        Frontend,
+        transform::{NodeTypes, SourceTransform, TransformInput},
+    };
+
+    #[derive(Debug)]
+    struct CaptureOverlay(&'static str);
+
+    impl SourceTransform for CaptureOverlay {
+        fn identity(&self) -> String {
+            self.0.to_owned()
+        }
+
+        fn transform(&mut self, file: &TransformInput<'_>, _: &NodeTypes<'_>) -> Option<String> {
+            (file.path.file_name() == Some("main.ts")).then(|| self.0.to_owned())
+        }
+
+        fn revise(&mut self, _: &camino::Utf8Path, _: &[(u32, u32)]) -> Option<String> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct OverlayProject<'a> {
+        directory: &'a camino::Utf8Path,
+        overlay: std::sync::Mutex<&'static str>,
+    }
+
+    #[allow(clippy::expect_used)]
+    impl ReplayCapture for OverlayProject<'_> {
+        fn recapture(&self) -> Option<SemanticSnapshot> {
+            let overlay = *self.overlay.lock().expect("private capture input");
+            let snapshot = Frontend::new(self.directory)
+                .with_checkers(std::num::NonZeroU16::MIN)
+                .with_transform(Box::new(CaptureOverlay(overlay)))
+                .snapshot_for_compilation(&self.directory.join("tsconfig.json"))
+                .expect("capture the project with its overlay");
+            assert!(!snapshot.has_errors());
+            Some(snapshot)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_changed_source_overlay_stops_collector_replay_by_name() {
+        const ORIGINAL: &str = "export function work(n: number): number { return n + 1; }";
+        const CHANGED: &str = "export function work(n: number): number { return n + 2; }";
+        let directory = crate::scratch::ScratchDir::in_target("collector-replay-overlay");
+        std::fs::write(
+            directory.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true,"types":[]},"files":["main.ts"]}"#,
+        )
+        .expect("write project configuration");
+        std::fs::write(
+            directory.join("main.ts"),
+            "export function work(n: number): number { return n + 0; }",
+        )
+        .expect("write source");
+        let input = OverlayProject {
+            directory: &directory,
+            overlay: std::sync::Mutex::new(ORIGINAL),
+        };
+        let options = PreparationOptions {
+            provider: Memory::ReferenceCounting,
+            ..PreparationOptions::new(backend::Backend::C, EntryUnwind::Terminal)
+        };
+        for (replacement, expected_pass) in [
+            (ORIGINAL, "injected unreadable operand"),
+            (CHANGED, "pre-late HIR differs on rerun"),
+        ] {
+            *input.overlay.lock().expect("private capture input") = ORIGINAL;
+            let snapshot = input.recapture().expect("the original snapshot");
+            let entries = nts_frontend_ts::entry_uris(&directory.join("tsconfig.json"), &snapshot);
+            let raw = RawProgram::lower_with_capture(
+                &snapshot,
+                entries,
+                runtime::ForeignTable::default(),
+                &input,
+            );
+            drop(snapshot);
+            let EarlyPreparation {
+                mut program,
+                cycle_seal,
+                ..
+            } = prepare_early(
+                raw.lowered,
+                rustc_hash::FxHashMap::default(),
+                &options,
+                MemoryObservation::Off,
+            );
+            *input.overlay.lock().expect("private capture input") = replacement;
+            let ((), failure) = memory::CycleSeal::prepare(
+                cycle_seal,
+                &mut program,
+                || {
+                    let recreated = prepare_early(
+                        raw.source.relower().expect("the replay snapshot"),
+                        rustc_hash::FxHashMap::default(),
+                        &options,
+                        MemoryObservation::Off,
+                    );
+                    Some((recreated.program, recreated.cycle_seal))
+                },
+                |program, seal, replay| {
+                    assert!(!replay || replacement == ORIGINAL);
+                    let func = program
+                        .funcs
+                        .iter_mut()
+                        .find(|func| func.name == "work")
+                        .expect("the overlay function survived preparation");
+                    func.values.push(Op {
+                        kind: OpKind::Convert(ValueId(u32::MAX)),
+                        ty: HirType::NUMBER,
+                        origin: func.origin.clone(),
+                    });
+                    seal.expect("the original input was readable")
+                        .checkpoint(program, "injected unreadable operand");
+                },
+            );
+            assert_eq!(
+                failure,
+                Some(verify::Invalid::CollectorDescriptorUnproved {
+                    pass: expected_pass
+                })
+            );
+        }
     }
 
     #[test]
