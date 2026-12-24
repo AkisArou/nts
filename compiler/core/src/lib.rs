@@ -46,3 +46,7 @@ mod repo_input;
 #[cfg(test)]
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
+
+#[cfg(test)]
+#[path = "../../test-support/c_source.rs"]
+mod c_source;

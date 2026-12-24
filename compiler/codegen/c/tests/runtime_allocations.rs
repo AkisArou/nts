@@ -1,8 +1,10 @@
 //! Raw allocator calls in the native runtime belong to a reviewed owner.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use crate::c_source::{Owner, walk};
 
 const RAW: &[&str] = &[
     "malloc",
@@ -16,7 +18,8 @@ const RAW: &[&str] = &[
 ];
 
 // Each count is a ceiling. Function keys include the allocator name so a
-// second raw operation cannot borrow an existing function's allowance.
+// second raw operation cannot borrow an existing function's allowance. Every
+// row must match a raw call, so none outlives the code it reviewed.
 const CORE: &[(&str, &str, &str, usize, &str)] = &[
     (
         "nts_runtime_part_allocation.h",
@@ -129,13 +132,6 @@ const CORE: &[(&str, &str, &str, usize, &str)] = &[
         "realloc",
         1,
         "accounts for standalone heap growth and relocation",
-    ),
-    (
-        "nts_runtime.c",
-        "nts_resize_private_string",
-        "realloc",
-        1,
-        "accounts for managed string growth and relocation",
     ),
     (
         "nts_runtime_storage.h",
@@ -253,118 +249,16 @@ const FILES: &[(&str, usize, &str)] = &[
     ),
 ];
 
-#[derive(Clone, Copy)]
-struct Token<'a> {
-    text: &'a str,
-    line: usize,
-}
-
-fn tokens(source: &str) -> Vec<Token<'_>> {
-    let mut result = Vec::new();
-    let mut line = 1;
-    let mut offset = 0;
-    let bytes = source.as_bytes();
-    while let Some(&byte) = bytes.get(offset) {
-        let rest = &bytes[offset..];
-        let begin = offset;
-        if byte.is_ascii_whitespace() {
-            line += usize::from(byte == b'\n');
-            offset += 1;
-        } else if rest.starts_with(b"//") {
-            offset += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-        } else if rest.starts_with(b"/*") {
-            let length = rest[2..]
-                .windows(2)
-                .position(|pair| pair == b"*/")
-                .map_or(rest.len(), |at| at + 4);
-            line += source[begin..begin + length].matches('\n').count();
-            offset += length;
-        } else if matches!(byte, b'\'' | b'"') {
-            offset += 1;
-            while let Some(&part) = bytes.get(offset) {
-                offset += 1;
-                if part == byte {
-                    break;
-                }
-                if part == b'\\' && offset < bytes.len() {
-                    line += usize::from(bytes[offset] == b'\n');
-                    offset += 1;
-                }
-            }
-        } else {
-            offset += if byte.is_ascii_alphanumeric() || byte == b'_' {
-                rest.iter()
-                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
-                    .count()
-            } else if rest.starts_with(b"->") {
-                2
-            } else {
-                source[offset..].chars().next().unwrap().len_utf8()
-            };
-            result.push(Token {
-                text: &source[begin..offset],
-                line,
-            });
-        }
-    }
-    result
-}
-
-fn function_before<'a>(tokens: &[Token<'a>]) -> Option<&'a str> {
-    if tokens.last()?.text != ")" {
-        return None;
-    }
-    let mut depth = 0;
-    for (index, token) in tokens.iter().enumerate().rev() {
-        if token.text == ")" {
-            depth += 1;
-        } else if token.text == "(" {
-            depth -= 1;
-            if depth == 0 {
-                return Some(tokens.get(index.checked_sub(1)?)?.text);
-            }
-        }
-    }
-    None
-}
-
 fn raw_calls(source: &str, mut record: impl FnMut(&str, &str, usize)) {
-    // C splices physical lines before recognizing comments or identifiers.
-    let source = source.replace("\\\r\n", "").replace("\\\n", "");
-    let tokens = tokens(&source);
-    let mut depth = 0usize;
-    let mut function = "<file scope>";
-    let mut directive = None;
-    for (index, token) in tokens.iter().enumerate() {
+    walk(source, |tokens, index, owner| {
+        let token = tokens[index];
         let before = index.checked_sub(1).map(|at| tokens[at]);
         let after = tokens.get(index + 1).map(|token| token.text);
-        let first = before.is_none_or(|before| before.line != token.line);
-        if first {
-            directive = (token.text == "#").then_some(
-                tokens
-                    .get(index + 1..index + 3)
-                    .filter(|parts| parts[0].text == "define")
-                    .map_or("<directive>", |parts| parts[1].text),
-            );
-        }
-        if directive.is_none() {
-            if token.text == "{" {
-                if depth == 0 {
-                    function = function_before(&tokens[..index]).unwrap_or("<file scope>");
-                }
-                depth += 1;
-            } else if token.text == "}" {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    function = "<file scope>";
-                }
-            }
-        }
         let direct = after == Some("(");
         let parenthesized = before.is_some_and(|before| before.text == "(")
             && after == Some(")")
             && tokens.get(index + 2).is_some_and(|token| token.text == "(");
-        let alias = directive.is_some()
+        let alias = matches!(owner, Owner::Macro(_) | Owner::Directive)
             && tokens
                 .get(index + 1)
                 .is_none_or(|next| next.line != token.line);
@@ -372,38 +266,55 @@ fn raw_calls(source: &str, mut record: impl FnMut(&str, &str, usize)) {
             && (direct || parenthesized || alias)
             && !before.is_some_and(|before| matches!(before.text, "." | "->"))
         {
-            record(directive.unwrap_or(function), token.text, token.line);
+            record(owner.name(), token.text, token.line);
         }
-    }
+    });
 }
 
-fn check_directory(root: &Path, directory: &Path, violations: &mut Vec<String>) {
+/// Which reviewed rows some raw call used. A row nothing uses is an allowance
+/// that outlived the code it reviewed, which a later function of the same name
+/// could take unreviewed: a ceiling alone never fails it.
+#[derive(Default)]
+struct Used {
+    core: BTreeSet<usize>,
+    files: BTreeSet<usize>,
+}
+
+fn check_directory(root: &Path, directory: &Path, used: &mut Used, violations: &mut Vec<String>) {
     for entry in std::fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            check_directory(root, &path, violations);
+            check_directory(root, &path, used, violations);
         } else if path
             .extension()
             .is_some_and(|kind| matches!(kind.to_str(), Some("c" | "h" | "inc" | "cc" | "cpp")))
         {
             let name = path.strip_prefix(root).unwrap().to_str().unwrap();
             let file = std::fs::read_to_string(&path).unwrap();
-            let mut used = BTreeMap::new();
+            let mut counts = BTreeMap::new();
             raw_calls(&file, |function, operation, line| {
                 let file_limit = FILES
                     .iter()
-                    .find(|&&(path, _, _)| path == name)
-                    .map(|&(_, limit, reason)| (("", ""), limit, reason));
+                    .position(|&(path, _, _)| path == name)
+                    .map(|row| {
+                        used.files.insert(row);
+                        let (_, limit, reason) = FILES[row];
+                        (("", ""), limit, reason)
+                    });
                 let limit = file_limit.or_else(|| {
                     CORE.iter()
-                        .find(|&&(path, owner, raw, _, _)| {
+                        .position(|&(path, owner, raw, _, _)| {
                             (path, owner, raw) == (name, function, operation)
                         })
-                        .map(|&(_, _, _, limit, reason)| ((function, operation), limit, reason))
+                        .map(|row| {
+                            used.core.insert(row);
+                            let (_, _, _, limit, reason) = CORE[row];
+                            ((function, operation), limit, reason)
+                        })
                 });
                 let (key, ceiling, reason) =
                     limit.unwrap_or(((function, operation), 0, "no reviewed owner"));
-                let count = used
+                let count = counts
                     .entry((key.0.to_owned(), key.1.to_owned()))
                     .or_insert(0);
                 *count += 1;
@@ -415,15 +326,37 @@ fn check_directory(root: &Path, directory: &Path, violations: &mut Vec<String>) 
     }
 }
 
+/// Every reviewed row no raw call used, named.
+fn unused_rows(used: &Used) -> Vec<String> {
+    let core = CORE
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| !used.core.contains(row))
+        .map(|(_, (path, owner, raw, _, reason))| {
+            format!("{path}: {owner}: {raw} (reviewed row \"{reason}\" matches no raw call)")
+        });
+    let files = FILES
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| !used.files.contains(row))
+        .map(|(_, (path, _, reason))| {
+            format!("{path} (reviewed file row \"{reason}\" matches no raw call)")
+        });
+    core.chain(files).collect()
+}
+
 #[test]
 fn raw_allocations_have_reviewed_owners() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../runtime/c");
+    let mut used = Used::default();
     let mut violations = Vec::new();
-    check_directory(&root, &root, &mut violations);
+    check_directory(&root, &root, &mut used, &mut violations);
     violations.sort();
+    violations.extend(unused_rows(&used));
     assert!(
         violations.is_empty(),
-        "raw allocations outside the census owners or above their reviewed count:\n{}",
+        "raw allocations outside the census owners or above their reviewed count, \
+         or reviewed rows no raw call uses:\n{}",
         violations.join("\n")
     );
 }

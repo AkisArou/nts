@@ -9420,7 +9420,12 @@
       "source": "compiler/core/src/hir/own.rs",
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "conservative",
+            "path": "../../../../runtime/c/"
+          }
+        ]
       }
     },
     {
@@ -14860,6 +14865,13 @@
     },
     {
       "source": "compiler/test-support/scratch.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/test-support/c_source.rs",
       "declarations": {
         "imports": [],
         "assets": []

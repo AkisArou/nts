@@ -3780,19 +3780,26 @@ fn initializing_only(
 /// in a `try`, a use after free under the address sanitizer on main and invisible
 /// without it, because the runtime pools freed objects (the JVM lane's
 /// raise-oops, 2026-10-14).
+const RUNTIME_CONSUMES: &[(&str, usize)] = &[
+    ("nts_array_push_ref", 1),
+    ("nts_array_unshift_ref", 1),
+    ("nts_array_push_value", 1),
+    ("nts_raise", 0),
+    ("nts_uncaught", 0),
+    ("nts_str_append_at", 0),
+    ("nts_str_append_char_at", 0),
+    ("nts_str_append_char_code", 0),
+    ("nts_str_append_json_quoted", 0),
+    ("nts_str_append_number", 0),
+    ("nts_str_append_slice", 0),
+];
+
+/// Which argument a runtime helper takes ownership of: [`RUNTIME_CONSUMES`].
 pub(super) fn consumes(name: &str) -> Option<usize> {
-    match name {
-        "nts_array_push_ref" | "nts_array_unshift_ref" | "nts_array_push_value" => Some(1),
-        "nts_raise"
-        | "nts_uncaught"
-        | "nts_str_append_at"
-        | "nts_str_append_char_at"
-        | "nts_str_append_char_code"
-        | "nts_str_append_json_quoted"
-        | "nts_str_append_number"
-        | "nts_str_append_slice" => Some(0),
-        _ => None,
-    }
+    RUNTIME_CONSUMES
+        .iter()
+        .find(|&&(helper, _)| helper == name)
+        .map(|&(_, slot)| slot)
 }
 
 /// The non-consuming twin of a runtime append that takes its left side over:
@@ -3801,17 +3808,22 @@ pub(super) fn consumes(name: &str) -> Option<usize> {
 /// `nts_str_concat_grown` for `nts_str_append` itself. What `rc` calls where
 /// that side survives the call, as `+` stays `nts_concat` where
 /// `nts_str_append` would need the left side to die.
+const NON_CONSUMING_TWINS: &[(&str, &str)] = &[
+    ("nts_str_append_number", "nts_str_concat_number"),
+    ("nts_str_append_at", "nts_str_concat_at"),
+    ("nts_str_append_char_at", "nts_str_concat_char_at"),
+    ("nts_str_append_char_code", "nts_str_concat_char_code"),
+    ("nts_str_append_slice", "nts_str_concat_slice"),
+    ("nts_str_append_json_quoted", "nts_str_concat_json_quoted"),
+    ("nts_str_append", "nts_str_concat_grown"),
+];
+
+/// The twin [`NON_CONSUMING_TWINS`] pairs with a consuming append.
 pub(super) fn non_consuming_twin(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "nts_str_append_number" => "nts_str_concat_number",
-        "nts_str_append_at" => "nts_str_concat_at",
-        "nts_str_append_char_at" => "nts_str_concat_char_at",
-        "nts_str_append_char_code" => "nts_str_concat_char_code",
-        "nts_str_append_slice" => "nts_str_concat_slice",
-        "nts_str_append_json_quoted" => "nts_str_concat_json_quoted",
-        "nts_str_append" => "nts_str_concat_grown",
-        _ => return None,
-    })
+    NON_CONSUMING_TWINS
+        .iter()
+        .find(|&&(append, _)| append == name)
+        .map(|&(_, twin)| twin)
 }
 
 /// Name the element a load or store is aimed at.
@@ -6206,14 +6218,6 @@ mod tests {
             "takes its left side's reference (a move) and hands that back, unchanged for an empty slice",
         ),
         (
-            "nts_str_reserve",
-            "the growth step every append shares: takes the string's reference and hands it, or its grown copy, back",
-        ),
-        (
-            "nts_resize_private_string",
-            "consumes unique unpublished storage, returning it or replacing its storage without borrowing an argument",
-        ),
-        (
             "nts_array_same",
             "the helper the listed array ones return through",
         ),
@@ -6327,6 +6331,77 @@ mod tests {
         assert!(
             unlisted.is_empty(),
             "these return an argument unretained and are not in RUNTIME_HANDS_BACK: {unlisted:?}"
+        );
+    }
+
+    /// Every runtime helper a table here names is defined in `runtime/c`. A
+    /// row naming nothing fails no other check: it stays an ownership contract
+    /// a later function of the same name would get unreviewed, as
+    /// `nts_resize_private_string` and `nts_str_reserve` stayed exempt here
+    /// after the runtime stopped defining them.
+    #[test]
+    fn every_runtime_helper_a_table_names_is_defined() {
+        let runtime = crate::repo_input::directory("runtime/c");
+        let mut defined = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(runtime.as_path()).expect("the runtime's sources") {
+            let path = entry.expect("a runtime directory entry").path();
+            if path
+                .extension()
+                .is_some_and(|kind| kind == "c" || kind == "h")
+            {
+                let source = std::fs::read_to_string(&path).expect("a runtime source");
+                defined.extend(crate::c_source::definitions(&source));
+            }
+        }
+        assert!(
+            ["nts_uncaught", "nts_set_add", "nts_array_push_ref"]
+                .iter()
+                .all(|name| defined.contains(*name)),
+            "the scan misses the runtime's definitions: {} found",
+            defined.len()
+        );
+        let tables: [(&str, Vec<&str>); 6] = [
+            ("RUNTIME_HANDS_BACK", super::RUNTIME_HANDS_BACK.to_vec()),
+            ("RUNTIME_LENDS_A_SLOT", super::RUNTIME_LENDS_A_SLOT.to_vec()),
+            (
+                "RUNTIME_CONSUMES",
+                super::RUNTIME_CONSUMES
+                    .iter()
+                    .map(|&(name, _)| name)
+                    .collect(),
+            ),
+            (
+                "NON_CONSUMING_TWINS (consuming)",
+                super::NON_CONSUMING_TWINS
+                    .iter()
+                    .map(|&(name, _)| name)
+                    .collect(),
+            ),
+            (
+                "NON_CONSUMING_TWINS (twin)",
+                super::NON_CONSUMING_TWINS
+                    .iter()
+                    .map(|&(_, twin)| twin)
+                    .collect(),
+            ),
+            (
+                "NOT_HANDED_BACK",
+                NOT_HANDED_BACK.iter().map(|&(name, _)| name).collect(),
+            ),
+        ];
+        let missing: Vec<String> = tables
+            .iter()
+            .flat_map(|(table, names)| {
+                names
+                    .iter()
+                    .filter(|name| !defined.contains(**name))
+                    .map(move |name| format!("{table}: {name}"))
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "rows naming a function runtime/c does not define:\n{}",
+            missing.join("\n")
         );
     }
 

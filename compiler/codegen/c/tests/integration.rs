@@ -10,6 +10,9 @@ mod scratch;
 #[path = "../../../test-support/bounded_run.rs"]
 mod bounded_run;
 
+#[path = "../../../test-support/c_source.rs"]
+mod c_source;
+
 #[path = "bounded_run_outcomes.rs"]
 mod bounded_run_outcomes;
 
