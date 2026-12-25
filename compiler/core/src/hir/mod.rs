@@ -10067,7 +10067,7 @@ fn prepare_late(
     ) {
         let outlinings = cold_regions::outline(program);
         if !outlinings.is_empty()
-            && let Some(seal) = cycle_seal.as_deref_mut()
+            && let Some(seal) = cycle_seal
         {
             for outlining in &outlinings {
                 seal.follow(
