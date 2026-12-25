@@ -1123,22 +1123,31 @@ function admitDisk(name, take = true) {
 }
 /**
  * Once the step's start is committed and before it is spawned: its target
- * read again (see above). True when statfs refuses it there: the step is
- * requeued, its target's wait recorded, and nothing of it holds a disk.
+ * read again (see above). "requeued" when statfs refuses it there: its
+ * target's wait is recorded, and nothing of it holds a disk; "failed" when
+ * the reading itself fails, which finishes the step as an instrument as the
+ * first reading's failure does (`admitDisk`); null when it is admitted.
  * @param {typeof STEPS[number]} step
+ * @returns {"requeued" | "failed" | null}
  */
 function requeued(step) {
   const admission = diskAdmissions.get(step.name), need = admission?.needs.find(need => need.kind === "target");
-  if (!admission || !need) return false;
+  if (!admission || !need) return null;
   let admitted;
   try { admitted = need.admission.attempt({ what: `${step.name}'s build target (requeued)`, report: line => process.stdout.write(`  ${line}\n`) }); }
-  catch (error) { if (isCommandExit(error)) throw error; return false; }
-  if (admitted) { admitted.lease.release(); return false; }
+  catch (error) {
+    if (isCommandExit(error)) throw error;
+    const reason = `its disk cannot be admitted: ${errorText(error)}`;
+    finish(step.name, "INSTRUMENT", reason, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason } });
+    report(step.name);
+    return "failed";
+  }
+  if (admitted) { admitted.lease.release(); return null; }
   admission.requeued++;
   for (const each of admission.needs) { each.lease?.release(); each.lease = null; }
   admission.waitingSince ??= host.now();
   diskRead ??= setTimeout(() => { diskRead = null; schedule(); }, DISK_READ_MS);
-  return true;
+  return "requeued";
 }
 /** A step's disk wait ends: admitted, short of slots or memory instead, or finished. @param {DiskAdmission} admission */
 function endDiskWait(admission) {
@@ -1322,10 +1331,13 @@ function admitStart(step, slots, rider) {
     if (started.waitedMs >= 1000) { memoryRecord.starts_waited++; memoryRecord.waited_s += (host.now() - asked) / 1000; }
     // Its target read again before anything of it runs: refused, it gives
     // back what its start took and waits for disk again (see "A step's disk").
-    if (!stopping && requeued(step)) {
+    const second = stopping ? null : requeued(step);
+    if (second !== null) {
       admitting = null;
-      pending = [step.name, ...pending.filter(name => name !== step.name)];
-      process.stderr.write(`-- ${step.name} requeued: its build target's disk was refused once its start was committed; it waits for disk, holding nothing\n`);
+      if (second === "requeued") {
+        pending = [step.name, ...pending.filter(name => name !== step.name)];
+        process.stderr.write(`-- ${step.name} requeued: its build target's disk was refused once its start was committed; it waits for disk, holding nothing\n`);
+      }
       publishToCome(true);
       schedule();
       return;
@@ -1846,7 +1858,7 @@ function done(){
   // temporary no drained step removed (one whose start failed) is removed.
   if (diskRead) clearTimeout(diskRead);
   for (const name of [...diskAdmissions.keys()]) {
-    try { releaseDisk(name); } catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`${name}: its temporary was not removed: ${errorText(error)}\n`); }
+    try { releaseDisk(name); } catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`${name}: its disk was not released: ${errorText(error)}\n`); }
   }
   finishRun();
 }

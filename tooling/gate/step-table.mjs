@@ -36,11 +36,12 @@
 //          own, build-targets.ts's clippyTarget). The runner reads that
 //          target's filesystem against its floor (disk-floors.ts) before
 //          its slots and its start in the machine's line, so a step never
-//          holds memory, slots or its lock while it waits for disk; and the
-//          step's first command, in its own scope once its memory is
-//          admitted, reads it again (step-disk.ts): refused there, the step
-//          exits not started and returns to pending (run.mjs, "A step's
-//          disk"). Only a fixed step may declare it (stepTableProblem)
+//          holds memory, slots or its lock while it waits for disk. Once
+//          the step's start is committed, and before the step is spawned,
+//          the runner reads that target again: refused there, the step is
+//          requeued without starting, giving back its slots, its lock and
+//          its part of the run's growth (run.mjs, "A step's disk"). Only a
+//          fixed step may declare it (stepTableProblem)
 //   doc    what it proves, for the summary's reader
 //
 // No row says how much memory its step needs: what a step holds is measured
