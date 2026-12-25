@@ -8,10 +8,11 @@
 // point was counted at, which --record keeps reachable (refs/cited/<sha>).
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync,lstatSync,readdirSync,readFileSync,readlinkSync,realpathSync,statSync} from 'node:fs';
+import {closeSync,existsSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readlinkSync,realpathSync,statSync} from 'node:fs';
 import {hostname} from 'node:os';
-import {delimiter,isAbsolute,join,relative,resolve,sep} from 'node:path';
+import {delimiter,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {fileLockDeadline,lockDescriptorSync} from '../differential/file-lock.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {optionalFile} from '../gate/reader-inputs/main.ts';
@@ -79,6 +80,17 @@ const whole=(value:unknown,what:string)=>{if(typeof value!=='number'||!Number.is
 const finite=(value:unknown,what:string)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<=0)fail(what+' is not a positive number');return value;};
 const digest=(value:unknown,what:string)=>{if(typeof value!=='string'||!/^[a-f0-9]{64}$/.test(value))fail(what+' is not a SHA-256');return value;};
 const commitOf=(value:unknown,what:string)=>{if(typeof value!=='string'||!/^[a-f0-9]{40}$/.test(value))fail(what+' is not a full commit SHA');return value;};
+/**
+ * A canonical UTC instant, as Date's toISOString writes it
+ * (YYYY-MM-DDTHH:MM:SS.sssZ): the form whose text order is time order, which
+ * promotion compares. Anything else, a date without its time, another offset
+ * or an impossible day included, is refused.
+ */
+const instant=(value:unknown,what:string)=>{
+  if(typeof value!=='string'||Number.isNaN(Date.parse(value))||new Date(value).toISOString()!==value)
+    fail(`${what} ${JSON.stringify(value)} is not a canonical UTC instant (YYYY-MM-DDTHH:MM:SS.sssZ)`);
+  return value as string;
+};
 function countedAt(value:unknown,what:string):CountedAt{
   if(!plain(value))return fail(what+' is not an object');
   return value.commit===null?{commit:null,why:name(value.why,what+' reason')}:{commit:commitOf(value.commit,what+' commit')};
@@ -218,8 +230,12 @@ function storedSettle(value:unknown,what:string):StoredSettle{
   // The row and column a point is promoted under are its identity's own.
   const row=name(value.row,what+' row'),column=name(value.column,what+' column');
   if(row!==parts.row||column!==parts.column)fail(`${what} names ${row} ${column}, and its identity ${parts.row} ${parts.column}`);
-  return {version:STORE_VERSION,identity,parts:parts as IdentityParts,row,column,measured_at:name(value.measured_at,what+' time'),
+  return {version:STORE_VERSION,identity,parts:parts as IdentityParts,row,column,measured_at:instant(value.measured_at,`${what} (${row} ${column}) measured_at`),
     counted_at:countedAt(value.counted_at,what+' counted_at'),...settled(value,what)};
+}
+/** A committed row, its fields always in this order, so a row kept from an earlier table is the bytes it was. */
+function settleRow({row,column,identity,warmup,reps,per_operation_instructions,reach_limited,commit,measured_at}:SettleRow):SettleRow{
+  return {row,column,identity,warmup,reps,per_operation_instructions,reach_limited,commit,measured_at};
 }
 export function readSettleTable(path=SETTLE_RECORD):SettleTable|undefined{
   if(!existsSync(path))return undefined;
@@ -227,8 +243,9 @@ export function readSettleTable(path=SETTLE_RECORD):SettleTable|undefined{
   if(!plain(table)||table.version!==1||!Array.isArray(table.rows)||!plain(table.provenance))return fail(path+' is not a version 1 settle table');
   const rows=table.rows.map((row:unknown,index)=>{
     if(!plain(row))return fail(`${path} row ${index} is not an object`);
-    return {row:name(row.row,`row ${index}`),column:name(row.column,`row ${index} column`),identity:digest(row.identity,`row ${index} identity`),
-      commit:commitOf(row.commit,`row ${index} commit`),measured_at:name(row.measured_at,`row ${index} time`),...settled(row,`row ${index}`)};
+    const what=`${path} row ${index}`,named=name(row.row,what),column=name(row.column,what+' column');
+    return settleRow({row:named,column,identity:digest(row.identity,what+' identity'),...settled(row,what),commit:commitOf(row.commit,what+' commit'),
+      measured_at:instant(row.measured_at,`${what} (${named} ${column}) measured_at`)});
   });
   return {version:1,protocol:digest(table.protocol,'table protocol'),provenance:table.provenance,rows};
 }
@@ -263,23 +280,35 @@ export function writeSettle(spec:SettleSpec,{identity,parts}:SettleIdentity,poin
  * promoted, each row naming its own point's commit, and the others are named
  * and left. A store with none is refused rather than recorded stale or
  * unattributed. Each file is named for the identity it holds. The table's
- * provenance cites the store by path and content digest (`storeDigest`).
+ * provenance cites the store by path and content digest (`readStore`).
  */
 type Committed=StoredSettle&{counted_at:{commit:string}};
 /** An incoming point older than the row it would replace: the row stays. */
 export type OlderPoint={row:string;column:string;incoming:string;kept:string};
-export type Promotion={table:SettleTable;older:OlderPoint[]};
-/** The digest of a store's files, by name and content, in name order. */
-export function storeDigest(store:string):string{
-  const files=readdirSync(store).filter(file=>file.endsWith('.json')).sort();
-  return sha256(files.map(file=>`${file}\0${sha256(readFileSync(join(store,file)))}\n`).join(''));
+/**
+ * A promotion's table and the points it left. `changed` is whether any point
+ * was applied: one that applies none leaves `previous` as the table, so
+ * recording a store again rewrites nothing.
+ */
+export type Promotion={table:SettleTable;older:OlderPoint[];changed:boolean};
+/**
+ * A store as one read: each point file's bytes, in name order, and their
+ * digest by name and content. A promotion parses its rows from these bytes
+ * and cites this digest, so a count refreshing the store meanwhile cannot
+ * pair one reading's rows with another's digest.
+ */
+export type StoreSnapshot={path:string;files:{file:string;bytes:Buffer}[];sha256:string};
+export function readStore(store:string):StoreSnapshot{
+  const path=resolve(store);
+  const files=readdirSync(path).filter(file=>file.endsWith('.json')).sort().map(file=>({file,bytes:readFileSync(join(path,file))}));
+  return {path,files,sha256:sha256(files.map(({file,bytes})=>`${file}\0${sha256(bytes)}\n`).join(''))};
 }
-/** The table a store's promotion onto `previous` makes, and the points it leaves; writes nothing. */
-export function promotion(store:string,host:SettleHost,previous:SettleTable|undefined,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),
+/** The table a store's promotion onto `previous` makes, and the points it leaves; reads and writes nothing. */
+export function promotion(store:StoreSnapshot,host:SettleHost,previous:SettleTable|undefined,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),
   now=new Date(),machine=hostname()):Promotion{
-  const current=sha256(protocol),path=resolve(store);
-  const stored=readdirSync(path).filter(file=>file.endsWith('.json')).sort().map(file=>{
-    const point=storedSettle(JSON.parse(readFileSync(join(path,file),'utf8')),join(path,file));
+  const current=sha256(protocol),path=store.path;
+  const stored=store.files.map(({file,bytes})=>{
+    const point=storedSettle(JSON.parse(bytes.toString('utf8')),join(path,file));
     if(file!==point.identity+'.json')fail(join(path,file)+' holds the point of another identity, '+point.identity);
     return point;
   });
@@ -306,28 +335,63 @@ export function promotion(store:string,host:SettleHost,previous:SettleTable|unde
       continue;
     }
     applied.push(point);
-    rows.set(key,{row:point.row,column:point.column,identity:point.identity,warmup:point.warmup,reps:point.reps,
-      per_operation_instructions:point.per_operation_instructions,reach_limited:point.reach_limited,commit:point.counted_at.commit,measured_at:point.measured_at});
+    rows.set(key,settleRow({...point,commit:point.counted_at.commit}));
   }
+  if(!applied.length&&previous)return {table:previous,older,changed:false};
   const commits=[...new Set(applied.map(point=>point.counted_at.commit))].sort();
   const table:SettleTable={version:1,protocol:current,
-    provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commits,store:path,store_sha256:storeDigest(path),
+    provenance:{tool:'tooling/bench/count-settle.ts --record',recorded_at:now.toISOString(),commits,store:path,store_sha256:store.sha256,
       points:points.length,promoted:applied.length,older:older.length,other_drivers:stale,uncommitted:uncommitted.length,host:machine,cpu_model:host.cpuModel()},
     rows:[...rows.values()].sort((a,b)=>a.row<b.row?-1:a.row>b.row?1:a.column<b.column?-1:a.column>b.column?1:0)};
-  return {table,older};
+  return {table,older,changed:true};
 }
+/** How long a --record waits for another writing into its table's directory before it refuses. */
+export const TABLE_LOCK_SECONDS=600;
 /**
- * Records a store's promotion: every commit the new table's rows name is
- * cited (`cite`, citeCommits in the command) before the table is published,
- * and the table replaces `output` atomically. A refused citation leaves the
- * previous table as it was.
+ * Holds `output`'s directory exclusively (flock on the directory itself: a
+ * lock file beside a committed table would be an untracked file in the
+ * checkout). A held lock is waited for, saying so through `waiting`, up to
+ * `seconds`. Returns the release.
  */
-export function promote(store:string,host:SettleHost,output:string,cite:(commits:string[])=>void,protocol:Buffer=readFileSync(SETTLE_PROTOCOL),
-  now=new Date()):Promotion{
-  const result=promotion(store,host,readSettleTable(output),protocol,now);
-  cite(result.table.rows.map(row=>row.commit));
-  durableRecord(output,result.table);
-  return result;
+function lockTable(output:string,waiting:(message:string)=>void,seconds:number):()=>void{
+  const directory=dirname(resolve(output));
+  mkdirSync(directory,{recursive:true});
+  const fd=openSync(directory,'r'),subject='the settle table directory '+directory;
+  try{
+    if(!lockDescriptorSync(fd,subject)){
+      waiting(`count settle: another --record is writing into ${directory}; waiting up to ${seconds} s for it`);
+      if(!lockDescriptorSync(fd,subject,fileLockDeadline(seconds),true))fail(`another --record held ${directory} for ${seconds} s`);
+    }
+  }catch(error){closeSync(fd);throw error;}
+  let held=true;
+  return ()=>{if(held){held=false;closeSync(fd);}};
+}
+export type PromoteOptions={
+  /** Makes the commits the new table's rows name reachable (citeCommits in the command); a refusal throws. */
+  cite:(commits:string[])=>void;
+  /** Told when another --record holds the table, before this one waits for it. */
+  waiting?:(message:string)=>void;
+  protocol?:Buffer;now?:Date;lockSeconds?:number;
+};
+/**
+ * Records a store's promotion. The table's directory is held exclusively from
+ * reading the previous table to publishing the new one, so two records
+ * cannot both promote onto one previous table: the second reads what the
+ * first published. Every commit the new table's rows name is cited before the
+ * table is published, and the table replaces `output` atomically, so a
+ * refused citation leaves the previous table as it was. A promotion that
+ * applies no point writes nothing.
+ */
+export function promote(store:string,host:SettleHost,output:string,
+  {cite,waiting=message=>console.error(message),protocol=readFileSync(SETTLE_PROTOCOL),now=new Date(),lockSeconds=TABLE_LOCK_SECONDS}:PromoteOptions):Promotion{
+  const release=lockTable(output,waiting,lockSeconds);
+  try{
+    const result=promotion(readStore(store),host,readSettleTable(output),protocol,now);
+    if(!result.changed)return result;
+    cite(result.table.rows.map(row=>row.commit));
+    durableRecord(output,result.table);
+    return result;
+  }finally{release();}
 }
 /**
  * Whether the table at `output` is exactly what its cited store promotes to
@@ -338,13 +402,12 @@ export function promote(store:string,host:SettleHost,output:string,cite:(commits
 export function checkTable(store:string,output=SETTLE_RECORD,protocol:Buffer=readFileSync(SETTLE_PROTOCOL)):void{
   const recorded=readSettleTable(output);
   if(!recorded)return fail(output+' holds no settle table');
-  const provenance=recorded.provenance,path=resolve(store);
+  const provenance=recorded.provenance,snapshot=readStore(store),path=snapshot.path;
   if(provenance.store!==path)fail(`${output} cites the store ${String(provenance.store)}, not ${path}`);
-  const digest=storeDigest(path);
-  if(provenance.store_sha256!==digest)fail(`${path} is not the store ${output} cites: its digest is ${digest}, the table's ${String(provenance.store_sha256)}`);
+  if(provenance.store_sha256!==snapshot.sha256)fail(`${path} is not the store ${output} cites: its digest is ${snapshot.sha256}, the table's ${String(provenance.store_sha256)}`);
   const cpu=name(provenance.cpu_model,'the table\'s cpu_model'),machine=name(provenance.host,'the table\'s host');
-  const at=new Date(name(provenance.recorded_at,'the table\'s recorded_at'));
-  const {table}=promotion(path,{cpuModel:()=>cpu},undefined,protocol,at,machine);
+  const at=new Date(instant(provenance.recorded_at,'the table\'s recorded_at'));
+  const {table}=promotion(snapshot,{cpuModel:()=>cpu},undefined,protocol,at,machine);
   if(JSON.stringify(table,null,2)+'\n'!==readFileSync(output,'utf8'))fail(`${path} does not reproduce ${output}: the table kept rows or provenance the store alone does not make`);
 }
 
@@ -382,8 +445,9 @@ runAsCommand(import.meta.url,()=>{
     const store=values.get('--from')!,output=values.get('--out')??SETTLE_RECORD;
     if(mode==='--check'){checkTable(store,output);console.log(`count settle: ${store} reproduces ${output}`);return 0;}
     let cited:string[]=[];
-    const {table,older}=promote(store,hostObservations(),output,commits=>{cited=citeCommits(SOURCE,commits);});
+    const {table,older,changed}=promote(store,hostObservations(),output,{cite:commits=>{cited=citeCommits(SOURCE,commits);}});
     for(const point of older)console.log(`count settle: kept ${point.row} ${point.column}, measured ${point.kept}; the store's point from ${point.incoming} is older`);
+    if(!changed){console.log(`count settle: ${store} promotes no point past ${output}'s rows; ${output} is unchanged`);return 0;}
     console.log(`count settle: ${table.provenance.promoted} points promoted, ${older.length} older than their rows, ${table.provenance.other_drivers} from other drivers and `+
       `${table.provenance.uncommitted} counted at no commit left; ${table.rows.length} rows written to ${output}; cited ${cited.join(', ')}`);
     return 0;

@@ -605,11 +605,21 @@ are version 2; a version 1 store predates `counted_at` and is refused by name
 only writer: it promotes the newest point of each row and column at the
 current count driver and keeps every other row. A point replaces its row
 only when it was measured later; an older one leaves the row and is named,
-whatever order stores are promoted in. Each row names its own point's
-commit, never one the recorder supplies. `--record` makes every commit its
+whatever order stores are promoted in. `measured_at` is a canonical UTC
+instant (`YYYY-MM-DDTHH:MM:SS.sssZ`, as `Date.toISOString` writes it), whose
+text order is time order; any other value is refused by name with its file
+and row, and nothing is written. Each row names its own point's
+commit, never one the recorder supplies. `--record` holds the table's
+directory exclusively (flock on the directory, so no lock file sits in the
+checkout) from reading the previous table to publishing the new one; a
+second `--record` says it is waiting and then promotes onto the first's
+table. It makes every commit its
 rows name reachable through `refs/cited/<sha>` before it writes anything,
 then replaces the table atomically, so a refused citation leaves the
-previous table as it was. The table cites its store by path and content
+previous table as it was. A record that applies no point writes nothing,
+and a kept row is written field for field as it was read. The store is read
+once: the rows and the digest the table cites come from the same bytes. The
+table cites its store by path and content
 digest (`store`, `store_sha256`), and
 `node tooling/bench/count-settle.ts --check --from <store>` regenerates the
 table from that store alone at its recorded provenance and compares it byte

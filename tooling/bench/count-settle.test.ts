@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {spawnSync} from 'node:child_process';
-import {chmodSync,existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {spawn,spawnSync,type ChildProcess} from 'node:child_process';
+import {chmodSync,closeSync,constants,existsSync,mkdirSync,openSync,readFileSync,readSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {durableRecord} from '../gate/durable-record.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {testEnvironment} from '../gate/test-environment.ts';
 import {testScratch} from '../gate/test-scratch.ts';
-import {checkTable,citeCommits,parseSettleSpec,promote,readSettleTable,recordedSettle,SETTLE_PROTOCOL,settleIdentity,writeSettle,type SettleSpec} from './count-settle.ts';
+import {checkTable,citeCommits,parseSettleSpec,promote,promotion,readSettleTable,readStore,recordedSettle,SETTLE_PROTOCOL,settleIdentity,writeSettle,type SettleSpec} from './count-settle.ts';
 
 const protocol=readFileSync(SETTLE_PROTOCOL);
 /**
@@ -83,7 +84,7 @@ test('--record promotes the newest point of each row and column, keeps the rest,
   other.spec.row='other';other.spec.store=cell.spec.store;
   writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
   writeSettle(other.spec,other.identity(),{warmup:300,reps:30,per_operation_instructions:7,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
-  const record=(store:string,driver=protocol)=>promote(store,host(),output,uncited,driver,new Date('2026-12-25T00:00:00Z')).table;
+  const record=(store:string,driver=protocol)=>promote(store,host(),output,{cite:uncited,protocol:driver,now:new Date('2026-12-25T00:00:00Z')}).table;
   const first=record(cell.spec.store);
   assert.deepEqual(first.rows.map(row=>[row.row,row.warmup]),[['other',300],['row',100]]);
   // A newer point for one cell, under a changed engine, replaces only its row.
@@ -107,14 +108,14 @@ test('--record names each row\'s own commit from a store reused across commits, 
   writeSettle(fib.spec,fib.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
   writeSettle(later.spec,later.identity(),{warmup:200,reps:20,per_operation_instructions:6,reach_limited:false},new Date('2026-12-24T00:00:00Z'));
   writeSettle(dirty.spec,dirty.identity(),{warmup:300,reps:30,per_operation_instructions:7,reach_limited:false},new Date('2026-12-24T01:00:00Z'));
-  const {table}=promote(fib.spec.store,host(),output,uncited,protocol,new Date('2026-12-25T00:00:00Z'));
+  const {table}=promote(fib.spec.store,host(),output,{cite:uncited,protocol,now:new Date('2026-12-25T00:00:00Z')});
   assert.deepEqual(table.rows.map(row=>[row.row,row.commit]),[['awfy-towers','c'.repeat(40)],['row','a'.repeat(40)]]);
   assert.deepEqual(table.provenance.commits,['a'.repeat(40),'c'.repeat(40)]);
   assert.equal(table.provenance.points,2);assert.equal(table.provenance.uncommitted,1);
   // A store whose points were all counted at no commit is refused, naming why.
   const alone=tree(t,'uncommitted'),refused=join(alone.root,'record.json');alone.spec.counted_at=dirty.spec.counted_at;
   writeSettle(alone.spec,alone.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false});
-  assert.throws(()=>promote(alone.spec.store,host(),refused,uncited,protocol),/holds no settle point counted at a commit: 1 from this driver were counted where the checkout differs/);
+  assert.throws(()=>promote(alone.spec.store,host(),refused,{cite:uncited,protocol}),/holds no settle point counted at a commit: 1 from this driver were counted where the checkout differs/);
   assert.equal(existsSync(refused),false);
 });
 
@@ -136,7 +137,7 @@ test('--record promotes a reused store\'s points at the current driver and leave
   const cell=tree(t,'reused'),output=join(cell.root,'record.json'),earlier=Buffer.from('the earlier count driver\n');
   writeSettle(cell.spec,cell.identity(earlier),{warmup:900,reps:90,per_operation_instructions:9,reach_limited:true},new Date('2026-12-24T00:00:00Z'));
   writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
-  const {table}=promote(cell.spec.store,host(),output,uncited,protocol,new Date('2026-12-25T00:00:00Z'));
+  const {table}=promote(cell.spec.store,host(),output,{cite:uncited,protocol,now:new Date('2026-12-25T00:00:00Z')});
   assert.deepEqual(table.rows.map(row=>[row.row,row.warmup,row.identity]),[['row',100,cell.identity().identity]],'the newer point is the earlier driver\'s, and is left');
   assert.equal(table.provenance.points,1);assert.equal(table.provenance.other_drivers,1);
 });
@@ -147,7 +148,7 @@ test('--record refuses a point whose row, column or file name is not its identit
   const cell=tree(t,'malformed'),output=join(cell.root,'record.json'),{identity}=cell.identity();
   writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false});
   const stored=join(cell.spec.store,identity+'.json'),point=JSON.parse(readFileSync(stored,'utf8'));
-  const record=()=>promote(cell.spec.store,host(),output,uncited,protocol);
+  const record=()=>promote(cell.spec.store,host(),output,{cite:uncited,protocol});
   writeFileSync(stored,JSON.stringify({...point,row:'awfy-deltablue'}));
   assert.throws(record,/names awfy-deltablue node, and its identity row node/);
   writeFileSync(stored,JSON.stringify({...point,column:'Bun JIT'}));
@@ -180,7 +181,7 @@ test('a version 1 store, which predates counted_at, is refused by name by a coun
   writeFileSync(stored,JSON.stringify(earlier));
   const named=/count-settle store version 1 predates counted_at; re-settle or migrate/;
   assert.throws(()=>recordedSettle(cell.spec,identity,join(cell.root,'none.json')),named);
-  assert.throws(()=>promote(cell.spec.store,host(),output,uncited,protocol),named);
+  assert.throws(()=>promote(cell.spec.store,host(),output,{cite:uncited,protocol}),named);
   assert.equal(existsSync(output),false);
 });
 
@@ -195,52 +196,59 @@ test('a row is replaced only by a point measured later, in whichever order store
   const rows=(table:{rows:{row:string;column:string;warmup:number;reps:number;measured_at:string}[]})=>table.rows.map(row=>[row.row,row.column,row.warmup,row.reps,row.measured_at]);
   for(const order of [[newer,earlier],[earlier,newer]]){
     const output=join(newer.root,`order-${order[0]===newer?'newer-first':'earlier-first'}.json`);
-    const first=promote(order[0]!.spec.store,host(),output,uncited,protocol);
-    const second=promote(order[1]!.spec.store,host(),output,uncited,protocol);
+    const first=promote(order[0]!.spec.store,host(),output,{cite:uncited,protocol});
+    const second=promote(order[1]!.spec.store,host(),output,{cite:uncited,protocol});
     assert.deepEqual(rows(second.table),newest);assert.deepEqual(rows(readSettleTable(output)!),newest);
     if(order[0]===newer){
       assert.deepEqual(second.older,[{row:'row',column:'node',incoming:'2026-12-24T18:30:11.000Z',kept:'2026-12-24T20:37:36.000Z'}]);
-      assert.equal(second.table.provenance.promoted,0);
+      assert.equal(second.changed,false,'an older point applies nothing and rewrites nothing');
     }else{assert.deepEqual(first.older,[]);assert.deepEqual(second.older,[]);assert.equal(second.table.provenance.promoted,1);}
   }
   // The same point promoted again changes nothing and names nothing.
   const output=join(newer.root,'again.json');
-  promote(newer.spec.store,host(),output,uncited,protocol);
-  assert.deepEqual(promote(newer.spec.store,host(),output,uncited,protocol).older,[]);
+  promote(newer.spec.store,host(),output,{cite:uncited,protocol});
+  assert.deepEqual(promote(newer.spec.store,host(),output,{cite:uncited,protocol}).older,[]);
 });
 
 test('--check reproduces a table from the store it cites, byte for byte, and names a changed store or a merged table',t=>{
   const cell=tree(t,'check'),other=tree(t,'check-other'),output=join(cell.root,'record.json');
   writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
-  const {table}=promote(cell.spec.store,host(),output,uncited,protocol,new Date('2026-12-25T00:00:00Z'));
+  const {table}=promote(cell.spec.store,host(),output,{cite:uncited,protocol,now:new Date('2026-12-25T00:00:00Z')});
   assert.equal(table.provenance.store,cell.spec.store);assert.match(String(table.provenance.store_sha256),/^[a-f0-9]{64}$/);
   checkTable(cell.spec.store,output,protocol);
   // Another store's newer row merged in: no single store reproduces the table.
   other.spec.row='other';
   writeSettle(other.spec,other.identity(),{warmup:300,reps:30,per_operation_instructions:7,reach_limited:false},new Date('2026-12-24T00:00:00Z'));
-  promote(other.spec.store,host(),output,uncited,protocol,new Date('2026-12-26T00:00:00Z'));
+  promote(other.spec.store,host(),output,{cite:uncited,protocol,now:new Date('2026-12-26T00:00:00Z')});
   assert.throws(()=>checkTable(other.spec.store,output,protocol),/does not reproduce .*kept rows or provenance the store alone does not make/);
   // A store that gained a point since the table was recorded is not its store.
-  promote(other.spec.store,host(),join(other.root,'alone.json'),uncited,protocol,new Date('2026-12-26T00:00:00Z'));
+  promote(other.spec.store,host(),join(other.root,'alone.json'),{cite:uncited,protocol,now:new Date('2026-12-26T00:00:00Z')});
   checkTable(other.spec.store,join(other.root,'alone.json'),protocol);
   const late=tree(t,'check-late');late.spec.row='late';late.spec.store=other.spec.store;
   writeSettle(late.spec,late.identity(),{warmup:400,reps:40,per_operation_instructions:8,reach_limited:false});
   assert.throws(()=>checkTable(other.spec.store,join(other.root,'alone.json'),protocol),/is not the store .* cites: its digest is/);
 });
 
-test('--record cites every commit before it publishes: a refused citation leaves the previous table byte for byte',t=>{
-  // The command from a staged closure in its own repository, whose commits it cites.
+/** The command, from a staged closure in its own repository, whose commits it cites. */
+function command(t:Parameters<typeof testScratch>[0]){
   const root=testScratch(t,'count-settle-cli'),env=testEnvironment();
   const packet=JSON.parse(readFileSync(env.NTS_HOST_OBSERVATIONS!,'utf8'));
   writeFileSync(env.NTS_HOST_OBSERVATIONS!,JSON.stringify({...packet,cpuModel:'Test CPU @ 1.00GHz'}));
   copyModuleClosure(['tooling/bench/count-settle.ts'],root);
   const git=(...args:string[])=>{const result=spawnSync('git',gitArguments(args),{cwd:root,env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
-  git('init','-q');git('add','-A');git('commit','-qm','closure');const head=git('rev-parse','HEAD');
+  git('init','-q');git('add','-A');git('commit','-qm','closure');
+  const script=join(root,'tooling/bench/count-settle.ts'),args=(store:string,output:string)=>[script,'--record','--from',store,'--out',output];
+  return {root,env,git,head:git('rev-parse','HEAD'),args,
+    record:(store:string,output:string)=>spawnSync(process.execPath,args(store,output),{cwd:root,env,encoding:'utf8'})};
+}
+
+test('--record cites every commit before it publishes: a refused citation leaves the previous table byte for byte',t=>{
+  const {root,git,head,record:run}=command(t);
   const before=tree(t,'cli-before'),output=join(before.root,'table.json');
   writeSettle(before.spec,before.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
-  promote(before.spec.store,host(),output,uncited,protocol);
+  promote(before.spec.store,host(),output,{cite:uncited,protocol});
   const previous=readFileSync(output,'utf8');
-  const record=(store:string)=>spawnSync(process.execPath,[join(root,'tooling/bench/count-settle.ts'),'--record','--from',store,'--out',output],{cwd:root,env,encoding:'utf8'});
+  const record=(store:string)=>run(store,output);
   const newer=(name:string,commit:string)=>{
     const cell=tree(t,name);cell.spec.counted_at={commit};
     writeSettle(cell.spec,cell.identity(),{warmup:200,reps:20,per_operation_instructions:6,reach_limited:false},new Date('2026-12-26T00:00:00Z'));
@@ -259,4 +267,114 @@ test('--record cites every commit before it publishes: a refused citation leaves
   assert.equal(made.status,0,made.stderr);assert.match(made.stdout,new RegExp(`cited ${head}`));
   assert.equal(git('rev-parse','refs/cited/'+head),head);
   assert.deepEqual(readSettleTable(output)!.rows.map(row=>[row.warmup,row.commit]),[[200,head]]);
+});
+
+/**
+ * awfy-towers' Java point as the retained JDK 27 controls settled it twice:
+ * one identity, an earlier and a later measurement, each in its own store.
+ */
+const EARLIER={warmup:1877,reps:171,measured_at:'2026-12-25T00:04:28.332Z'},LATER={warmup:1828,reps:183,measured_at:'2026-12-25T00:13:20.653Z'};
+function towers(t:Parameters<typeof testScratch>[0],name:string,point:typeof EARLIER,commit='a'.repeat(40)){
+  const cell=tree(t,name);cell.spec.row='awfy-towers';cell.spec.column='Java';cell.spec.counted_at={commit};
+  writeSettle(cell.spec,cell.identity(),{warmup:point.warmup,reps:point.reps,per_operation_instructions:5,reach_limited:false},new Date(point.measured_at));
+  return {...cell,stored:join(cell.spec.store,cell.identity().identity+'.json')};
+}
+const towersRow=(output:string)=>readSettleTable(output)!.rows.map(row=>[row.row,row.column,row.warmup,row.reps,row.measured_at]);
+/**
+ * Reads a pipe until its text matches or every writer has closed it: a wait
+ * on the writer's own output, which ends when the writer exits.
+ */
+function readUntil(fd:number,pattern:RegExp):string{
+  let text='';const chunk=Buffer.alloc(4096);
+  for(let read=1;!pattern.test(text)&&read>0;text+=chunk.toString('utf8',0,read))read=readSync(fd,chunk,0,chunk.length,null);
+  return text;
+}
+
+test('two --record commands on one table take it in turn: whichever runs during the other\'s citations, the newer point stays',async t=>{
+  // The second command starts while the first, in process, is citing: it
+  // must wait for the first's table and promote onto it, not onto the table
+  // both read before either published.
+  const cli=command(t);
+  const earlier=towers(t,'race-earlier',EARLIER,cli.head),later=towers(t,'race-later',LATER,cli.head);
+  for(const [first,second] of [[earlier,later],[later,earlier]] as const){
+    const folder=join(first.root,'race'),output=join(folder,'table.json'),fifo=join(folder,'second.err'),out=join(folder,'second.out');
+    mkdirSync(folder,{recursive:true});
+    const made=spawnSync('mkfifo',[fifo],{encoding:'utf8'});assert.equal(made.status,0,made.stderr);
+    let child:ChildProcess|undefined,errors=-1,said='';
+    promote(first.spec.store,host(),output,{cite:()=>{
+      // The second command's stderr is a pipe this test reads, blocking: a
+      // reader opened without waiting lets the writer's end open, and the
+      // blocking reader opens while that writer is held.
+      const pending=openSync(fifo,constants.O_RDONLY|constants.O_NONBLOCK),writer=openSync(fifo,'w'),stdout=openSync(out,'w');
+      child=spawn(process.execPath,cli.args(second.spec.store,output),{cwd:cli.root,env:cli.env,stdio:['ignore',stdout,writer]});
+      errors=openSync(fifo,'r');closeSync(writer);closeSync(stdout);closeSync(pending);
+      // The barrier: the second command says it waits for this one's table.
+      said=readUntil(errors,/waiting up to \d+ s/);
+      assert.match(said,/another --record is writing into .*; waiting up to \d+ s for it/,'the second --record waits for the first');
+      assert.equal(existsSync(output),false,'nothing is published before the citations');
+    },protocol,waiting:message=>assert.fail('the first --record waited: '+message)});
+    const status=await new Promise<number|null>(done=>child!.once('close',done));
+    said+=readUntil(errors,/(?!)/);closeSync(errors);
+    assert.equal(status,0,said);
+    assert.deepEqual(towersRow(output),[['awfy-towers','Java',LATER.warmup,LATER.reps,LATER.measured_at]],`${first===earlier?'earlier':'later'} first`);
+    if(second===earlier)assert.match(readFileSync(out,'utf8'),
+      new RegExp(`kept awfy-towers Java, measured ${LATER.measured_at}; the store's point from ${EARLIER.measured_at} is older[^]*is unchanged`));
+  }
+});
+
+test('a promotion reads its store once: a point refreshed meanwhile cannot lend the table its digest',t=>{
+  // A count refreshes awfy-towers Java's point in the store after --record
+  // has read it: the table holds the rows it chose and the digest of those
+  // bytes, never the refreshed store's.
+  const cell=towers(t,'one-read',EARLIER),later=towers(t,'one-read-later',LATER),output=join(cell.root,'record.json');
+  const earlierBytes=readFileSync(cell.stored),snapshot=readStore(cell.spec.store);
+  writeFileSync(cell.stored,readFileSync(later.stored));
+  const {table}=promotion(snapshot,host(),undefined,protocol);
+  durableRecord(output,table);
+  assert.deepEqual(towersRow(output),[['awfy-towers','Java',EARLIER.warmup,EARLIER.reps,EARLIER.measured_at]]);
+  assert.equal(table.provenance.store_sha256,snapshot.sha256,'the digest of the bytes its rows came from');
+  assert.notEqual(readStore(cell.spec.store).sha256,snapshot.sha256);
+  assert.throws(()=>checkTable(cell.spec.store,output,protocol),/is not the store .* cites: its digest is/);
+  writeFileSync(cell.stored,earlierBytes);
+  checkTable(cell.spec.store,output,protocol);
+  // promote reads the store once, the same way.
+  const promoted=join(cell.root,'promoted.json');
+  promote(cell.spec.store,host(),promoted,{cite:()=>writeFileSync(cell.stored,readFileSync(later.stored)),protocol,now:new Date(String(table.provenance.recorded_at))});
+  assert.equal(readSettleTable(promoted)!.provenance.store_sha256,snapshot.sha256);
+});
+
+test('a measured_at that is not a canonical UTC instant is refused by name, with its file and row, and the valid newer point still wins',t=>{
+  const newer=towers(t,'instant-newer',LATER),earlier=towers(t,'instant-earlier',EARLIER),output=join(newer.root,'record.json');
+  promote(newer.spec.store,host(),output,{cite:uncited,protocol});
+  const before=readFileSync(output,'utf8'),point=JSON.parse(readFileSync(earlier.stored,'utf8'));
+  const escaped=(text:string)=>text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  for(const malformed of ['tomorrow','2026-12-26','2026-12-26T00:04:28.332+02:00','2026-02-30T00:04:28.332Z']){
+    writeFileSync(earlier.stored,JSON.stringify({...point,measured_at:malformed}));
+    const named=new RegExp(escaped(`${earlier.stored} (awfy-towers Java) measured_at ${JSON.stringify(malformed)} is not a canonical UTC instant`));
+    assert.throws(()=>promote(earlier.spec.store,host(),output,{cite:uncited,protocol}),named);
+    assert.equal(readFileSync(output,'utf8'),before,malformed+' writes nothing');
+    const alone=join(earlier.root,'alone.json');
+    assert.throws(()=>promote(earlier.spec.store,host(),alone,{cite:uncited,protocol}),named);
+    assert.equal(existsSync(alone),false,malformed+' alone writes nothing');
+    assert.throws(()=>recordedSettle(earlier.spec,point.identity,join(earlier.root,'none.json')),named,'a count refuses it too');
+  }
+  assert.deepEqual(towersRow(output),[['awfy-towers','Java',LATER.warmup,LATER.reps,LATER.measured_at]]);
+  // The committed table's rows are held to the same form.
+  const table=JSON.parse(before);table.rows[0].measured_at='tomorrow';writeFileSync(output,JSON.stringify(table));
+  assert.throws(()=>readSettleTable(output),new RegExp(escaped(`${output} row 0 (awfy-towers Java) measured_at "tomorrow" is not a canonical UTC instant`)));
+});
+
+test('a row kept from the previous table is the bytes it was, and recording one store again leaves the table byte for byte',t=>{
+  const cell=tree(t,'stable'),other=tree(t,'stable-other'),output=join(cell.root,'record.json');
+  other.spec.row='other';
+  writeSettle(cell.spec,cell.identity(),{warmup:100,reps:10,per_operation_instructions:5,reach_limited:false},new Date('2026-12-23T00:00:00Z'));
+  writeSettle(other.spec,other.identity(),{warmup:300,reps:30,per_operation_instructions:7,reach_limited:false},new Date('2026-12-24T00:00:00Z'));
+  promote(cell.spec.store,host(),output,{cite:uncited,protocol,now:new Date('2026-12-25T00:00:00Z')});
+  const first=readFileSync(output,'utf8');
+  const again=promote(cell.spec.store,host(),output,{cite:()=>assert.fail('nothing to cite'),protocol,now:new Date('2026-12-26T00:00:00Z')});
+  assert.equal(again.changed,false);assert.equal(readFileSync(output,'utf8'),first,'the same store again rewrites nothing');
+  checkTable(cell.spec.store,output,protocol);
+  promote(other.spec.store,host(),output,{cite:uncited,protocol,now:new Date('2026-12-27T00:00:00Z')});
+  const kept=(text:string)=>JSON.stringify(JSON.parse(text).rows.find((row:{row:string})=>row.row==='row'));
+  assert.equal(kept(readFileSync(output,'utf8')),kept(first),'the kept row is serialized as it was');
 });
