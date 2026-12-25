@@ -839,13 +839,19 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
 }
 
 const nestedDirectory = (dir: string, parent: string) => join(dir, STARTED_DIR, `${parent}.children`);
-type NestedNeed = { what: string; toCome: number; measure?: JobMeasure } | { what: string; measure: JobMeasure; peakBytes: number | null };
+/**
+ * A nested claim: a run's published growth (`toCome`), or a measure and its
+ * forecast peak: a job's, with its key, or a gate step's, whose peak is a
+ * step's and names no job key. A job of its parent's key is the parent's own
+ * work (`sameJob`): its record keeps its key and measure and claims nothing.
+ */
+type NestedNeed = { what: string; key?: string; toCome: number; measure?: JobMeasure } | { what: string; key?: string; measure: JobMeasure; peakBytes: number | null };
 type NestedChild = NestedNeed & { version: 1; owner: ProcessIdentity };
 const nestedBytes = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
 function isNestedChild(value: unknown): value is NestedChild {
   const child = value as NestedChild;
-  return Boolean(child && child.version === 1 && typeof child.what === "string" &&
+  return Boolean(child && child.version === 1 && typeof child.what === "string" && (child.key === undefined || typeof child.key === "string") &&
     child.owner && Number.isSafeInteger(child.owner.pid) && typeof child.owner.start === "string" && typeof child.owner.boot === "string" &&
     (child.measure === undefined || child.measure && typeof child.measure === "object" &&
       ("cgroup" in child.measure ? typeof child.measure.cgroup === "string" : Number.isSafeInteger(child.measure.tree))) &&
@@ -916,8 +922,13 @@ export function effectiveJobGrowth(dir: string, job: StartedJob, host: Pick<Host
 }
 
 const nestedMissFile = "forecast.peak";
-/** Highest demand the nested claims exposed beyond this start's forecast. */
-export function nestedForecastPeak(dir: string, id: string): number {
+/**
+ * Highest demand the nested claims exposed beyond this start's forecast: the
+ * high-water mark of its `nested-forecast-miss` log records, so each new high
+ * is logged once. It is a forecast, never a measured peak: only what a job's
+ * sampler measured joins its key's history.
+ */
+function nestedForecastPeak(dir: string, id: string): number {
   try {
     const bytes = Number(readFileSync(join(nestedDirectory(dir, id), nestedMissFile), "utf8"));
     return nestedBytes(bytes) ? bytes : 0;
@@ -928,6 +939,42 @@ export function nestedForecastPeak(dir: string, id: string): number {
 }
 
 export class ParentClaimError extends Error {}
+
+/**
+ * A second concurrent job of a started job's own key inside it. A key's
+ * recorded peak describes one job of that key, so one job of the parent's key
+ * inside it is the parent's own work (an oracle entry executing itself again,
+ * a sequential wrapper's one case at a time, or such a job's own re-entry
+ * inside it), and claims nothing beyond the parent's forecast. Two beside each
+ * other make the parent a sum of jobs of its key: its whole peak would become
+ * each one's forecast, and their summed forecasts its growth. On 12-25 a corpus
+ * HIR comparison wrapped in `admit.ts --key hir-compare` forecast 82.9 GiB
+ * per project this way. It is refused, never waited out in its own line.
+ */
+export class SameKeyNesting extends Error {
+  constructor(what: string, key: string, parent: Pick<StartedJob, "id" | "what">, sibling: string) {
+    super(`${what}: --key ${key} would be a second concurrent job of key ${key} inside started job ${parent.id} (${parent.what}), beside ${sibling}; `
+      + "a key's peak describes one job of it: give the outer job a key of its own");
+    this.name = "SameKeyNesting";
+  }
+}
+
+/**
+ * Refuses a claim of the parent's own key (`key`, measured by `measure`) that
+ * would be a second concurrent job of that key (`SameKeyNesting`). It is
+ * decided among the outermost live children of that key, those inside no
+ * other one's measure: a claim inside or around one of them is that job going
+ * deeper (a re-entry inside a re-entry); one beside it is a sibling.
+ */
+function sameJob(job: StartedJob, children: readonly NestedChild[], need: { what: string; key: string; measure: JobMeasure }): void {
+  const sameKey = children.filter((child): child is NestedChild & { measure: JobMeasure } => child.key === need.key && child.measure !== undefined);
+  const outermost = sameKey.filter(child => !sameKey.some(other => other !== child && containsMeasure(other.measure, child.measure)
+    && !containsMeasure(child.measure, other.measure)));
+  for (const child of outermost) {
+    if (containsMeasure(child.measure, need.measure) || containsMeasure(need.measure, child.measure)) continue;
+    throw new SameKeyNesting(need.what, need.key, job, child.what);
+  }
+}
 type NestedGrowthClaim = {
   release(): Promise<void>;
 };
@@ -953,7 +1000,7 @@ export async function claimNestedGrowth(dir: string, parent: string, host: HostO
   need: NestedNeed, signal?: AbortSignal): Promise<NestedGrowthClaim | null> {
   const owner = processIdentity(process.pid);
   if (!owner) throw new Error("this process has no identity in /proc");
-  const child: NestedChild = { ...need, owner, version: 1 };
+  let child: NestedChild = { ...need, owner, version: 1 };
   const name = `${randomUUID()}.json`, folder = nestedDirectory(dir, parent);
   const readParent = () => {
     const claim = parentClaim(dir, parent);
@@ -976,7 +1023,11 @@ export async function claimNestedGrowth(dir: string, parent: string, host: HostO
     if (need.measure && !containsMeasure(job.measure, need.measure))
       throw new ParentClaimError(`${JOB_ENV} ${parent}: nested measure ${JSON.stringify(need.measure)} is outside the parent measure`);
     if (job.key === null && job.toCome !== null) return false;
-    nestedChildren(dir, job, true);
+    const children = nestedChildren(dir, job, true);
+    if (need.key !== undefined && need.key === job.key && need.measure) {
+      sameJob(job, children, { what: need.what, key: need.key, measure: need.measure });
+      child = { what: need.what, key: need.key, measure: need.measure, toCome: 0, owner, version: 1 };
+    }
     publish(job);
     return true;
   }, signal);

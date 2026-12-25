@@ -20,6 +20,7 @@ import { admitJob } from "../gate/job-admission.ts";
 import { PRIORITIES, PRIORITY_ENV } from "../gate/ranks.ts";
 import { historyFile, jobPeak, readCostHistory, writeCostHistory } from "../gate/step-scheduling.ts";
 import { removable } from "../gate/run-temporary.ts";
+import { hostObservations } from "../gate/host-observations.ts";
 import { declareOwnMembers, fixedMembersUnitCommand } from "../gate/test-cgroup-members.ts";
 import { assignTestValues, fixtureEnvironment, testEnvironment } from "../gate/test-environment.ts";
 import { ownMemory, withoutHanded } from "../gate/test-memory.ts";
@@ -199,7 +200,7 @@ process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.stat
   const kept = history.jobs.get(SELECTION_KEY);
   assert.ok(kept, `the peak went to ${SELECTION_KEY}'s history: ${err}`);
   assert.ok(kept.observations.at(-1)!.peak >= expectedPeak, `its peak counts its selector child: ${kept.observations.at(-1)!.peak}`);
-  assert.ok((jobPeak(history, SELECTION_KEY) ?? 0) >= expectedPeak, "and is its next run's measured peak");
+  assert.ok((jobPeak(history, SELECTION_KEY, hostObservations(memory).memory().totalBytes) ?? 0) >= expectedPeak, "and is its next run's measured peak");
   assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER), { waiting: [], started: [] });
   assert.equal(readFileSync(release, "utf8"), "go");
 });

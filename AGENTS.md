@@ -426,7 +426,8 @@ An oracle test's supplied canonical environment is already sealed with
   Standard proof commands use stable keys across tasks: `hir-compare` for
   the corpus prepared-HIR comparison (`node
   tooling/conformance/refusal-diff.ts` starts each project as its own job
-  under it), `test262-records` for the five test262 records and
+  under it; run it directly, since a second concurrent job of a key inside a
+  started job of that key is refused), `test262-records` for the five test262 records and
   `typescript-records` for the TypeScript record proof (through
   `admit.ts`), and `perf-count` for instruction counts (through
   `with-lock.sh`). Put the issue and experiment in `--what` or the log name,

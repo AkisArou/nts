@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { systemdEnvironment } from "../gate/environment.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { keyPeak } from "../gate/job-admission.ts";
+import { hostObservations } from "../gate/host-observations.ts";
 import { alive, decideStart, readLine, readStarted, type AdmissionObservation, type Waiter } from "../gate/live-admission.ts";
 import { COMPILE_ARMS } from "../gate/compile-counter.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
@@ -252,10 +253,10 @@ process.exitCode = result.status ?? 1;
   assert.deepEqual(readLine(dir, alive), []);
   assert.deepEqual(readStarted(dir, alive), []);
   if (inherited) {
-    assert.ok((keyPeak("manual-records", memory) ?? 0) > 0);
-    assert.equal(keyPeak("records-oracle-setup", memory), null);
-    assert.equal(keyPeak("records-outcomes", memory), null);
+    assert.ok((keyPeak("manual-records", memory, hostObservations(memory)) ?? 0) > 0);
+    assert.equal(keyPeak("records-oracle-setup", memory, hostObservations(memory)), null);
+    assert.equal(keyPeak("records-outcomes", memory, hostObservations(memory)), null);
   } else {
-    for (const { key } of units) assert.ok((keyPeak(key, memory) ?? 0) > 0, key + " was measured");
+    for (const { key } of units) assert.ok((keyPeak(key, memory, hostObservations(memory)) ?? 0) > 0, key + " was measured");
   }
 });

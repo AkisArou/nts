@@ -185,10 +185,11 @@ test('a thrown dependency capture returns its nested growth before the caller ex
 import assert from "node:assert/strict";
 import {mock} from "node:test";
 import {admitJob,recordJobPeak} from ${JSON.stringify(new URL('../gate/job-admission.ts',import.meta.url).href)};
+import {hostObservations} from ${JSON.stringify(new URL('../gate/host-observations.ts',import.meta.url).href)};
 import {lineStatus} from ${JSON.stringify(new URL('../gate/admit.ts',import.meta.url).href)};
 const GiB=2**30,env=${testEnvironmentHandoff()};
-assert.equal(recordJobPeak("capture-parent",2*GiB,env),undefined);
-assert.equal(recordJobPeak("oracle-dependency-capture",6*GiB,env),undefined);
+assert.equal(recordJobPeak("capture-parent",2*GiB,env,hostObservations(env)),undefined);
+assert.equal(recordJobPeak("oracle-dependency-capture",6*GiB,env,hostObservations(env)),undefined);
 const parent=await admitJob({key:"capture-parent",what:"capture parent"},{env});
 const failure=Error("fixture capture initialization failed");
 const real=await import(${JSON.stringify(memory)});

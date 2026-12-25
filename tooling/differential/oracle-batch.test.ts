@@ -65,6 +65,7 @@ mock.module(${JSON.stringify(emit)},{namedExports:{...await import(${JSON.string
 const {prepareOracles,preparedOracle}=await import(${JSON.stringify(batch)});
 const {CaseBudgetError,PressureError,publishPressure}=await import(${JSON.stringify(new URL('../gate/step-result.ts',import.meta.url).href)});
 const {admitJob,recordJobPeak}=await import(${JSON.stringify(new URL('../gate/job-admission.ts',import.meta.url).href)});
+const {hostObservations}=await import(${JSON.stringify(new URL('../gate/host-observations.ts',import.meta.url).href)});
 const {lineStatus}=await import(${JSON.stringify(new URL('../gate/admit.ts',import.meta.url).href)});
 const budget=mode==='timeout'||mode==='memory-cap';
 const requests=[{key:'case',options:{entry:join(root,'input.ts'),directory:join(root,'emit')}}];
@@ -73,7 +74,7 @@ const env=${testEnvironmentHandoff(["NTS_MACHINE_JOB","NTS_GATE_STEP","NTS_GATE_
 const prepare=()=>prepareOracles(requests,{
   directory:join(root,'preparation'),toolchain:root,workers:1,env,memoryBytes:mode==='memory-cap'?128*2**20:2*2**30});
 if(mode==='pressure'){
-  assert.equal(recordJobPeak('oracle-preparation',6*2**30,env),undefined);
+  assert.equal(recordJobPeak('oracle-preparation',6*2**30,env,hostObservations(env)),undefined);
   const outer=await admitJob({key:'oracle-batch-parent',what:'oracle batch parent'},{env});
   try{
     await assert.rejects(prepare(),error=>{

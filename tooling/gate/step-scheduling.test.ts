@@ -26,6 +26,7 @@ import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,LEGACY_HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
   nextPeakSample, runawayBound, shareHistory, sharedHistories, snapshotCostHistory, stepForecast, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, tokenPeakObservation, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
 import {admitJob, keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
+import {hostObservations} from "./host-observations.ts";
 import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {ownMemory, type OwnMemory} from "./test-memory.ts";
@@ -234,14 +235,14 @@ test("a key's last few peaks are kept, per unit, and one small run does not lowe
   assert.deepEqual(history.jobs.get("agree"), {basis:"job",observations:[500,450,475,495,50].map(peak=>({peak:peak*MiB,width:1}))});
   assert.equal(stepPeak(history, "format", "step"), 1000 * MiB, "the largest: the small last run lowers nothing");
   assert.equal(stepPeak(history, "format", "token"), undefined, "peaks of another unit say nothing");
-  assert.equal(jobPeak(history, "agree"), 500 * MiB);
-  assert.equal(jobPeak(history, "never-ran"), undefined);
+  assert.equal(jobPeak(history, "agree", MACHINE), 500 * MiB);
+  assert.equal(jobPeak(history, "never-ran", MACHINE), undefined);
   assert.equal(measuredPeak([MiB, 3 * MiB, 2 * MiB]), 3 * MiB);
   // A row an older sizing bound to worker samples keeps its basis; a whole peak joins it.
   writeFileSync(file, JSON.stringify({ version: COST_HISTORY_VERSION, cpu_measure: STEP_CPU_MEASURE, steps: {}, jobs: { census: { basis: "worker", observations: [{ peak: 800 * MiB, width: 4 }] } } }));
   assert.equal(writeCostHistory(file, { jobs: [{ key: "census", peak: 900 * MiB }] }), undefined);
   assert.deepEqual(readCostHistory(file).jobs.get("census"), { basis: "worker", observations: [{ peak: 800 * MiB, width: 4 }, { peak: 900 * MiB, width: 1 }] });
-  assert.equal(jobPeak(readCostHistory(file), "census"), 900 * MiB, "every sample is a whole peak, whatever width an older sizing recorded");
+  assert.equal(jobPeak(readCostHistory(file), "census", MACHINE), 900 * MiB, "every sample is a whole peak, whatever width an older sizing recorded");
   // A step that changed unit (fixed, now elastic) starts its peaks again.
   assert.equal(writeCostHistory(file, { steps: [{ name: "format", memory: { unit: "token", peak: 64 * MiB } }] }), undefined);
   assert.deepEqual(readCostHistory(file).steps.get("format"), { memory: { unit: "token", peaks: [64 * MiB], tokens: [null] } },
@@ -385,6 +386,8 @@ fi
 });
 
 const GiB = 2 ** 30, MiB = 2 ** 20;
+/** A machine larger than any peak these histories hold: no row is impossible on it. */
+const MACHINE = 1024 * GiB;
 type MemoryRow = {
   slots: number; min?: number; elastic?: boolean; after?: string[]; bound: number;
   /** GiB the step was measured to hold (one token's, for an elastic step), as its history in the test's own target says; none, and it has no history. */
@@ -775,12 +778,12 @@ test("admission takes a key's peak from its own tree first, else the largest any
     jobs: [{ key: "census", peak: 3 * GiB }] }, line);
   const view = machinePeaks(own, readCostHistory(own), line);
   assert.deepEqual(view.step("format", { unit: "step" }), { peak: GiB, borrowed: [] }, "the tree's own peak, though another tree measured more");
-  assert.deepEqual(view.job("build"), { peak: GiB, borrowed: [] });
+  assert.deepEqual(view.job("build", MACHINE), { peak: GiB, borrowed: [] });
   assert.deepEqual(view.step("tooling", { unit: "token", width: 1 }), { peak: 700 * MiB, borrowed: [large] }, "never measured here: the machine's largest, named");
-  assert.deepEqual(view.job("census"), { peak: 3 * GiB, borrowed: [large] });
+  assert.deepEqual(view.job("census", MACHINE), { peak: 3 * GiB, borrowed: [large] });
   assert.equal(view.step("tooling", { unit: "step" }), undefined, "a peak of another unit says nothing");
   assert.equal(view.step("records", { unit: "step" }), undefined, "no history anywhere: none, and the line counts a quarter of its charge");
-  assert.equal(view.job("never-ran"), undefined);
+  assert.equal(view.job("never-ran", MACHINE), undefined);
   assert.equal(stepPeak(readCostHistory(own), "tooling", "token"), undefined, "the tree's own history, which the runaway bound reads, is unchanged");
   assert.deepEqual(sharedHistories(line, own).map(row => row.file).sort(), [large, small].sort(), "the tree's own history is not among the others");
   assert.deepEqual(admissionPeaks(readCostHistory(own), []).step("tooling", { unit: "token", width: 1 }), undefined, "with nothing named, as before");
@@ -813,16 +816,16 @@ test("a job key's forecast comes from its line's histories, and a fixture's own 
   // Another line, standing for the machine's, names a history that measured the key.
   const machine = join(root, "machine-line");
   const other = treeHistory(root, "other", { jobs: [{ key: "census", peak: 3 * GiB }] }, machine);
-  assert.deepEqual(keyForecast("census", memory), { peakBytes: null, borrowed: [] }, "the fixture's line names nothing: as before");
-  assert.equal(keyPeak("census", memory), null);
+  assert.deepEqual(keyForecast("census", memory, hostObservations(memory)), { peakBytes: null, borrowed: [] }, "the fixture's line names nothing: as before");
+  assert.equal(keyPeak("census", memory, hostObservations(memory)), null);
   assert.equal(shareHistory(lineDir(memory), other), undefined);
-  assert.deepEqual(keyForecast("census", memory), { peakBytes: 3 * GiB, borrowed: [other] });
-  const entry = startedEntry("id", { key: "census", what: "a census" }, "agent", { tree: process.pid }, keyForecast("census", memory));
+  assert.deepEqual(keyForecast("census", memory, hostObservations(memory)), { peakBytes: 3 * GiB, borrowed: [other] });
+  const entry = startedEntry("id", { key: "census", what: "a census" }, "agent", { tree: process.pid }, keyForecast("census", memory, hostObservations(memory)));
   assert.deepEqual([entry.peakBytes, entry.borrowed], [3 * GiB, { census: [other] }]);
   // Its own measurement wins from then on, and names its history in its line.
-  assert.equal(recordJobPeak("census", GiB, memory), undefined);
-  assert.deepEqual(keyForecast("census", memory), { peakBytes: GiB, borrowed: [] });
-  assert.equal(startedEntry("id", { key: "census", what: "a census" }, "agent", { tree: process.pid }, keyForecast("census", memory)).borrowed, undefined);
+  assert.equal(recordJobPeak("census", GiB, memory, hostObservations(memory)), undefined);
+  assert.deepEqual(keyForecast("census", memory, hostObservations(memory)), { peakBytes: GiB, borrowed: [] });
+  assert.equal(startedEntry("id", { key: "census", what: "a census" }, "agent", { tree: process.pid }, keyForecast("census", memory, hostObservations(memory))).borrowed, undefined);
   assert.deepEqual(sharedHistories(lineDir(memory)).map(row => row.file).sort(), [other, schedulingHistoryFile(memory)].sort());
 });
 
@@ -878,7 +881,7 @@ test("a job started inside another uses its history to forecast under the live p
   const root = testScratch(t, "nested-admission-reads");
   const memory = ownMemory(join(root, "memory"));
   treeHistory(root, "other", { jobs: [{ key: "census", peak: 3 * GiB }] }, lineDir(memory));
-  assert.equal(recordJobPeak("census", GiB, memory), undefined);
+  assert.equal(recordJobPeak("census", GiB, memory, hostObservations(memory)), undefined);
   const env: NodeJS.ProcessEnv = { ...memory };
   const outer = await admitJob({ key: "outer-job", what: "outer job" }, { env });
   try {
@@ -887,7 +890,7 @@ test("a job started inside another uses its history to forecast under the live p
       assert.deepEqual([nested.id, nested.inherited], [outer.id, true]);
       assert.deepEqual(lineView(lineDir(env)).started.map(job => job.id), [outer.id]);
       assert.deepEqual(lineView(lineDir(env)).waiting, []);
-      assert.equal(keyForecast("census", env).peakBytes, GiB);
+      assert.equal(keyForecast("census", env, hostObservations(env)).peakBytes, GiB);
     } finally { nested.release(); await nested.closed; }
     await assert.rejects(admitJob({ key: "Not A Key", what: "a nested census" }, { env }), TypeError, "a bad key still fails nested");
   } finally { outer.release(); await outer.closed; }
@@ -1019,7 +1022,7 @@ test("a directory holding only a predecessor history is named at once, and its p
     jobs: { "bench-host-columns": { basis: "job", observations: [{ peak: 790_728_704, width: 1 }] } } }));
   assert.equal(existsSync(file), false);
   assert.equal(shareHistory(line, file), undefined, "the early naming, before the run writes its current file");
-  assert.deepEqual(machinePeaks(own, readCostHistory(own), line).job("bench-host-columns"), { peak: 790_728_704, borrowed: [file] });
+  assert.deepEqual(machinePeaks(own, readCostHistory(own), line).job("bench-host-columns", MACHINE), { peak: 790_728_704, borrowed: [file] });
   // Controls: the same naming with the directory absent, or present and empty, names nothing.
   const absent = join(root, "slot-16", "gate-costs", COST_HISTORY_NAME);
   assert.equal(shareHistory(line, absent), undefined);

@@ -9,7 +9,10 @@
 // `admit.ts --key hir-compare` for it, which waits its turn, registers it as
 // started while it runs and records its peak under the key. The job runs
 // both arms (`--arms`) and hands their states back as JSON; this process,
-// which holds only those states, compares and prints them.
+// which holds only those states, compares and prints them. Run it directly:
+// under a started job of key `hir-compare`, one project is that job's own
+// work, and a second concurrent one is refused (live-admission.ts's
+// `SameKeyNesting`), since that key's peak is one project's, never a corpus's.
 //
 // # Why
 //

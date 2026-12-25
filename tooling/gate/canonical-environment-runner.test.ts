@@ -189,7 +189,10 @@ await waitFor('nested step release',()=>existsSync(directory+'/nested-finish'));
     const summary=JSON.parse(readFileSync(join(directory,'summary.json'),'utf8'));
     assert.equal(summary.memory.job,parent.id);
     assert.ok(summary.steps[0].scope.group.startsWith(parent.measure.cgroup+'/'));
-    assert.ok((readCostHistory(history).jobs.get('nested-gate')?.observations.at(-1)?.peak??0)>=8*GiB);
+    // #1802: the job records what it measured, never the step's 8 GiB forecast
+    // its nested run published, which stays a forecast miss in the log.
+    const recorded=readCostHistory(history).jobs.get('nested-gate')?.observations.at(-1)?.peak??0;
+    assert.ok(recorded>0&&recorded<8*GiB,`nested-gate recorded ${recorded} B`);
     await contender;
     assert.deepEqual(readStarted(dir),[]);
     assert.deepEqual(readStarted(machine),machineBefore);

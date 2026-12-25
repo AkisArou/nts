@@ -6601,6 +6601,34 @@ folds its status and the release build admits nothing. A wait inside a
 step after it began is not handled; one found is reported as its own task.
 [Workflow](../../workflow.md#the-machine)
 
+## A key's history holds only measured peaks of one job (12-25)
+
+For #1802 the coordinator approved recording only what a job's sampler
+measured as its key's peak. On 12-25 from 18:22Z one agent job, a corpus HIR
+comparison run as `admit.ts --key hir-compare` around `refusal-diff.ts`,
+showed 82.9 GiB peak and 328.2 GiB to come on a 31 GiB machine, and every
+agent and full-check job waited behind it for 25 to 48 minutes. A started
+job had recorded the larger of its sampled peak and its nested children's
+summed forecasts (#1101's forecast miss), and refusal-diff's four workers
+each forecast the wrapper's whole peak under the same key, so tree 36's
+recorded hir-compare peak went 1.2, 5.1, 20.6, 82.9 and 331.8 GiB in five
+runs, while the job held at most 3.9 GiB. The same forecast misses inflated
+other keys: gate-local 33.7, examples 31.2, local-gate 30.0 GiB. The demand
+is now only logged. A key's peak describes one job of it, so one keyed job
+inside a started job of its own key is that job's own work and claims no
+growth (agree.mjs and the canonical environment's oracle entries execute
+themselves again under their own key), and a second concurrent one beside it
+is refused by name. A peak above
+MemTotal is refused at record, ignored by a forecast and named by
+`admit.ts --status` (JSON version 12, which no installed unit parses). The
+claim sum already counted only live children, so it was left as it was. A
+tree that has not rebased still records forecasts and still borrows the
+impossible rows until it does. The 150 forecast rows the histories kept on
+12-25 (matched to the byte with the log's miss high-water marks) are removed
+only by `tooling/gate/forget-forecasts.ts --apply <sha256>` of a reviewed dry
+run, with the owner's approval.
+[Workflow](../../workflow.md#the-machine)
+
 ## Holes in an array of references: implementation reverted (12-23)
 
 #1766 reverted #1421's landing (5e81110992), and with it

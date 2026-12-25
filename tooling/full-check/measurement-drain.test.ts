@@ -214,3 +214,24 @@ const watch=fs.watch(dir,done);done();
   assert.ok(kept!.observations[1]!.peak>=96*2**20,JSON.stringify(kept));
   assert.equal(readCostHistory(historyFile(memory)).jobs.has(key),false);
 });
+
+// #1802: whether a run's peak is possible is decided on the machine its own
+// observations describe, never on the host's: the history it records into
+// names no machine. Each fixture's MemTotal puts its peak on the other side of
+// any host's: 2 TiB is kept on a 4 TiB machine, 12 GiB is refused on an 8 GiB one.
+for(const [name,totalGiB,peakGiB,kept] of [['kept',4096,2048,true],['refused',8,12,false]] as const)
+  test(`a measured run's peak is kept or refused by its own machine's memory, never the host's: ${name}`,t=>{
+    const root=testScratch(t,`measurement-possible-${name}`),{slice: parent}=fixtureToolingSlice(t);
+    const memory=ownMemory(join(root,'machine'),{totalKiB:totalGiB*2**20,availableKiB:totalGiB*2**20,resident:{kind:'fixed',defaultBytes:peakGiB*2**30}});
+    const env=fixtureEnvironment(t,{...memory,NTS_TOOLING_SLICE:parent});
+    const history=join(root,'selected-history'),file=historyFile({NTS_GATE_COSTS_DIR:history});
+    mkdirSync(history);
+    const result=measureCommand(join(root,'run'),env,['sh','-c','exit 0'],'agent',undefined,history);
+    assert.equal(result.status,0,result.stderr);
+    const peaks=readCostHistory(file).jobs.get('full-check-drain')?.observations.map(row=>row.peak)??[];
+    if(kept)assert.deepEqual(peaks,[peakGiB*2**30],result.stderr);
+    else{
+      assert.deepEqual(peaks,[],result.stderr);
+      assert.ok(result.stderr.includes(`full-check-drain's peak is not in its history: ${peakGiB}.0 GiB is above the machine's ${totalGiB}.0 GiB`),result.stderr);
+    }
+  });

@@ -40,7 +40,8 @@
 // behind it, and each attempt takes the CPUs with its start under the line's lock.
 //
 // Exit status: the command's; 125 when admit itself fails (usage, a slice
-// that cannot start), 126 when the command cannot be run, 127 when it is not
+// that cannot start, a second concurrent job of a started job's own key
+// inside it: live-admission.ts's `SameKeyNesting`), 126 when the command cannot be run, 127 when it is not
 // found. A SIGINT, SIGTERM or SIGHUP while it waits withdraws it, and admit
 // then ends by that signal.
 //
@@ -54,10 +55,11 @@ import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { HostObservationError, hostObservations, scopeMayHold, type HostObservations } from "./host-observations.ts";
 import { admitLive, alive, appendLog, claimNestedGrowth, describeLandingForecast, effectiveJobGrowth, gib, growthDetail, JOB_ENV, jobCharge, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
-  nestedForecastPeak, newJobId, parentClaim, ParentClaimError, type StartedJob,
+  newJobId, parentClaim, ParentClaimError, SameKeyNesting, type StartedJob,
   parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
   enteredAt, readDiskPauses, type GrowthPart, type LandingForecast, type NestedDecision } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
+import { impossiblePeaks, sharedHistories } from "./step-scheduling.ts";
 import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { describeLayer, landingProtectionLayers, userManagerShow, type ManagerShow, type ProtectionLayer } from "./landing-protection.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
@@ -275,7 +277,7 @@ async function insideJob(options: Options, file: string, parent: StartedJob, hos
   const program = invocation(file, options.args);
   let claim;
   try {
-    claim = await claimNestedGrowth(lineDir(), parent.id, host, { what: options.what, measure: { tree: process.pid }, peakBytes: forecast.peakBytes });
+    claim = await claimNestedGrowth(lineDir(), parent.id, host, { what: options.what, key: options.key, measure: { tree: process.pid }, peakBytes: forecast.peakBytes });
   } catch (error) {
     joint?.close();
     throw error;
@@ -300,7 +302,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   const env = process.env, host = hostObservations(env), dir = lineDir(env);
   const measurement = () => options.measurement && measurementAdmission({ ...options.measurement,
     priority: options.priority, report: say, description: { what: options.what, wallNow: () => host.wallNow() } });
-  const forecast = keyForecast(options.key, env);
+  const forecast = keyForecast(options.key, env, host);
   const parent = env[JOB_ENV];
   if (parent !== undefined) {
     try {
@@ -310,6 +312,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       return undefined;
     }
     catch (error) {
+      if (error instanceof SameKeyNesting) throw new Refusal(error.message, 125);
       if (!(error instanceof ParentClaimError)) throw error;
       say(`memory: ${options.what}: ${error.message}; waiting in its own line`);
       delete env[JOB_ENV];
@@ -334,7 +337,6 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       peak = Math.max(peak, sampler.current());
       sampler = undefined;
     }
-    if (id !== undefined) peak = Math.max(peak, nestedForecastPeak(dir, id));
     joint?.close();
     joint = undefined;
   })();
@@ -345,7 +347,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     await retire();
     if (slice !== undefined) { const ending = slice; slice = undefined; try { stopToolingSlice(ending); } catch (error) { say(`admit: ${String(error)}`); } }
     forgetDrained();
-    if (peak > 0) { const warning = recordJobPeak(options.key, peak, env); if (warning) say(`memory: ${options.key}'s peak is not in its history: ${warning}`); }
+    if (peak > 0) { const warning = recordJobPeak(options.key, peak, env, host); if (warning) say(`memory: ${options.key}'s peak is not in its history: ${warning}`); }
   })();
   let ended: Promise<unknown> = Promise.resolve();
   const unregister = registerCommandCloser("admission " + options.what, {
@@ -434,7 +436,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 11;
+const LINE_STATUS_VERSION = 12;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -465,6 +467,12 @@ export type LineStatus = {
     disk_pause: { what: string; since: string; held_bytes: number } | null }[];
   oom_retries: Record<string, unknown>[];
   rust_test_forecast_misses: number;
+  /**
+   * The job peaks kept in a history the line names that are above the
+   * machine's memory (step-scheduling.ts's `impossiblePeaks`): forecasts
+   * ignore them, and a record refuses a new one. Version 12 added it.
+   */
+  impossible_peaks: { history: string; key: string; peak_bytes: number }[];
   /**
    * The landing slice's memory.low (null when it cannot be read, with why),
    * whether the landing service is checking a change (null for a line other
@@ -564,6 +572,7 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     }),
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
+    impossible_peaks: impossiblePeaks(sharedHistories(dir), machine.totalBytes).map(({ history, key, peak }) => ({ history, key, peak_bytes: peak })),
     landing_protection: landingProtectionStatus(host, landingHome, env, userManagerShow),
     landing_forecast: landingForecastStatus(host, dir),
     holders };
@@ -608,6 +617,8 @@ export function describeStatus(status: LineStatus): string {
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
     `  Rust test forecast misses in the last day: ${status.rust_test_forecast_misses}`,
+    `  impossible peaks ignored (above the machine's ${gib(status.machine.total_bytes)}) (${status.impossible_peaks.length})${status.impossible_peaks.length ? ":" : ": none"}`,
+    ...status.impossible_peaks.map(row => `    ${row.key} ${gib(row.peak_bytes)} in ${row.history}`),
     describeProtection(status.landing_protection),
     `  landing forecast: ${"unavailable" in status.landing_forecast ? `unavailable: ${status.landing_forecast.unavailable}` : describeLandingForecast(status.landing_forecast)}`,
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),

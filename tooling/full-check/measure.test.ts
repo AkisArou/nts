@@ -18,6 +18,7 @@ import { aimedAt, type Probe } from "./culprit.ts";
 import { assertReclaimHost,MACHINE_DISK_RECLAIM,MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,runResumeWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine,gateRunEntry, leaveLine, LINE_ENV, readLine, startedGrowth, STARTED_VERSION, writeStarted, type AdmissionObservation, type StartedJob } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
+import { hostObservations } from "../gate/host-observations.ts";
 import { historyFile, stepsGrowth } from "../gate/step-scheduling.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
@@ -1000,12 +1001,15 @@ function supervisorHistory(args:readonly string[], launcher:NodeJS.ProcessEnv, c
 
 test("the nightly bench build persists its peak for the next admission from controller-run",t=>{
   const f=observedGate(t,undefined,{bench:true});
-  const key=runKey("bench-build"), peak=128*GiB;
+  // The run stands for the candidate's recorder, which decides whether a peak
+  // is possible on the machine its own observations describe: the fixture's.
+  const key=runKey("bench-build"), peak=12*GiB;
+  const machine=hostObservations(ownMemory(join(f.controller,"bench-peak-observations")));
   const first=f.add("99.1.0",{run:(request, launcher, supervisor)=>{
     const env=supervisorHistory(supervisor,launcher,f.controller);
     const history=historyFile(env);
-    assert.equal(keyPeak(key,env),null);
-    const warning=recordJobPeak(key,peak,env);
+    assert.equal(keyPeak(key,env,machine),null);
+    const warning=recordJobPeak(key,peak,env,machine);
     assert.equal(warning,undefined,`memory: ${key}'s peak is not in its history ${history}: ${warning}`);
     assert.equal(history,historyFile(request.owned));
     return 0;
@@ -1015,7 +1019,7 @@ test("the nightly bench build persists its peak for the next admission from cont
   const next=f.add("99.1.1",{run:(request, launcher, supervisor)=>{
     const history=supervisorHistory(supervisor,launcher,f.controller);
     assert.equal(historyFile(history),historyFile(request.owned));
-    assert.equal(keyPeak(key,history),peak);
+    assert.equal(keyPeak(key,history,machine),peak);
     return 0;
   }});
   const nextRun=f.gate.run(next.commit,["build"],"bench-build");

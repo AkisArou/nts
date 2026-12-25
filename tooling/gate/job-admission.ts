@@ -14,9 +14,9 @@
 // scope does not change a process's parent. A job that has a cgroup of its
 // own (admit.ts's job slice) names it instead.
 import { Worker } from "node:worker_threads";
-import { CgroupDeparted, hostObservations, hostObservationEnvironment, HostObservationError } from "./host-observations.ts";
-import { admitLive, claimNestedGrowth, JOB_ENV, jobCharge, leaveStarted, lineDir, nestedForecastPeak, newJobId, ParentClaimError, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
-import { historyFile, KEY, machinePeaks, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
+import { CgroupDeparted, hostObservations, hostObservationEnvironment, HostObservationError, type HostObservations } from "./host-observations.ts";
+import { admitLive, claimNestedGrowth, gib, JOB_ENV, jobCharge, leaveStarted, lineDir, newJobId, ParentClaimError, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
+import { historyFile, KEY, machinePeaks, possibleJobPeak, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
 import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
 import { registerCommandCloser } from "../differential/command-entry/main.ts";
@@ -82,21 +82,30 @@ const checkKey = (key: string): void => {
  * What admission forecasts `key` to hold at most, from `env`'s history, else
  * from the largest peak a history its line names holds (step-scheduling.ts's
  * `admissionPeaks`), with the histories it was borrowed from; a null peak when
- * no history has measured the key.
+ * no history has measured the key. A peak above the memory of the machine the
+ * job runs on (`host`, the caller's observations: a history's environment
+ * names no machine) is no forecast (`possibleJobPeak`).
  */
-export function keyForecast(key: string, env: NodeJS.ProcessEnv): StartForecast {
+export function keyForecast(key: string, env: NodeJS.ProcessEnv, host: Pick<HostObservations, "memory">): StartForecast {
   checkKey(key);
   const file = historyFile(env), history = readCostHistory(file, () => {});
   if (history.invalidHistory) throw Error(history.invalidHistory);
-  const found = machinePeaks(file, history, lineDir(env)).job(key);
+  const found = machinePeaks(file, history, lineDir(env)).job(key, host.memory().totalBytes);
   return { peakBytes: found?.peak ?? null, borrowed: found?.borrowed ?? [] };
 }
 
 /** The peak admission forecasts for `key` in `env` (`keyForecast`), or null when no history has measured it. */
-export const keyPeak = (key: string, env: NodeJS.ProcessEnv): number | null => keyForecast(key, env).peakBytes;
+export const keyPeak = (key: string, env: NodeJS.ProcessEnv, host: Pick<HostObservations, "memory">): number | null => keyForecast(key, env, host).peakBytes;
 
-/** Adds `peak` to `key`'s history in `env`, and names that history in `env`'s line; a warning when either could not be done. */
-export function recordJobPeak(key: string, peak: number, env: NodeJS.ProcessEnv): string | undefined {
+/**
+ * Adds `peak` to `key`'s history in `env`, and names that history in `env`'s
+ * line; a warning when either could not be done, or when the peak is above the
+ * memory of the machine the job ran on (`host`, the observations its sampler
+ * read), which no job can have held (`possibleJobPeak`).
+ */
+export function recordJobPeak(key: string, peak: number, env: NodeJS.ProcessEnv, host: Pick<HostObservations, "memory">): string | undefined {
+  const machine = host.memory().totalBytes;
+  if (!possibleJobPeak(peak, machine)) return `${gib(peak)} is above the machine's ${gib(machine)}: no job can have held it`;
   const file = historyFile(env);
   return writeCostHistory(file, { jobs: [{ key, peak }] }) ?? shareHistory(lineDir(env), file);
 }
@@ -121,12 +130,12 @@ export async function admitJob(request: JobRequest,
   const report = options.report ?? (line => process.stderr.write(`${line}\n`));
   checkKey(request.key);
   const inside = env[JOB_ENV];
-  const forecast = keyForecast(request.key, env);
   const rank = priorityOf(env), dir = lineDir(env), host = hostObservations(env);
+  const forecast = keyForecast(request.key, env, host);
   const measure = options.measure ?? { tree: process.pid };
   if (inside !== undefined) {
     try {
-      const claim = await claimNestedGrowth(dir, inside, host, { what: request.what, measure, peakBytes: forecast.peakBytes }, options.signal);
+      const claim = await claimNestedGrowth(dir, inside, host, { what: request.what, key: request.key, measure, peakBytes: forecast.peakBytes }, options.signal);
       if (!claim) return { id: inside, inherited: true, env: {}, release: () => {}, closed: Promise.resolve() };
       let finish!: () => void;
       const closed = new Promise<void>(resolve => { finish = resolve; });
@@ -160,13 +169,13 @@ export async function admitJob(request: JobRequest,
     if (released) return;
     released = true;
     let peak = 0;
-    try { peak = Math.max(sampler.stop(), nestedForecastPeak(dir, id)); }
+    try { peak = sampler.stop(); }
     finally {
       leaveStarted(dir, id);
       if (env[JOB_ENV] === id) { if (before === undefined) delete env[JOB_ENV]; else env[JOB_ENV] = before; }
     }
     if (peak <= 0) return;
-    const warning = recordJobPeak(request.key, peak, env);
+    const warning = recordJobPeak(request.key, peak, env, host);
     if (warning) report(`memory: ${request.key}'s peak is not in its history: ${warning}`);
   };
   const closed = sampler.closed;

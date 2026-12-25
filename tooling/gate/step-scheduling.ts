@@ -383,10 +383,33 @@ export function runawayBound(forecast: number | undefined, capacityBytes: number
   return Math.min(pages(capacityBytes), forecast === undefined ? pages(unmeasuredLimit(capacityBytes)) : Math.max(RUNAWAY_BLOCK, pages(RUNAWAY_FACTOR * forecast)));
 }
 
-/** A job key's measured peak: the largest whole peak its last few runs held; undefined when never measured. */
-export function jobPeak(history: CostHistory, key: string): number | undefined {
-  const own = history.jobs.get(key);
-  return own?.observations.length ? measuredPeak(own.observations.map(row => row.peak)) : undefined;
+/**
+ * Whether a job peak can have been held on a machine of `machineBytes`
+ * (its MemTotal). One above it is impossible: no job of the key held it. Such
+ * rows were recorded forecasts (a nested demand recorded as its parent's
+ * peak, before #1802), and a process tree's summed charge can count shared
+ * pages twice. A record refuses one (`recordJobPeak`) and a forecast ignores
+ * it (`AdmissionPeaks.job`); `admit.ts --status` names each still kept.
+ */
+export const possibleJobPeak = (peak: number, machineBytes: number): boolean => peak <= machineBytes;
+
+/**
+ * A job key's measured peak on a machine of `machineBytes`: the largest whole
+ * peak its last few runs held, among those such a machine can hold
+ * (`possibleJobPeak`); undefined when never measured there.
+ */
+export function jobPeak(history: CostHistory, key: string, machineBytes: number): number | undefined {
+  const peaks = (history.jobs.get(key)?.observations ?? []).map(row => row.peak).filter(peak => possibleJobPeak(peak, machineBytes));
+  return peaks.length ? measuredPeak(peaks) : undefined;
+}
+
+/** A kept job peak no run on this machine can have held (`possibleJobPeak`). */
+export type ImpossiblePeak = { readonly history: string; readonly key: string; readonly peak: number };
+
+/** Every job peak of `histories` above `machineBytes`, by history, key and peak. */
+export function impossiblePeaks(histories: readonly SharedHistory[], machineBytes: number): ImpossiblePeak[] {
+  return histories.flatMap(({ file, history }) => [...history.jobs].flatMap(([key, row]) =>
+    row.observations.filter(({ peak }) => !possibleJobPeak(peak, machineBytes)).map(({ peak }) => ({ history: file, key, peak }))));
 }
 
 /**
@@ -623,8 +646,8 @@ export type AdmissionPeak = { readonly peak: number; readonly borrowed: readonly
 export type AdmissionPeaks = {
   /** A step's whole forecast peak in its shape (see `stepForecast`). */
   step(name: string, shape: StepShape): AdmissionPeak | undefined;
-  /** A job key's whole peak (see `jobPeak`). */
-  job(key: string): AdmissionPeak | undefined;
+  /** A job key's whole peak on a machine of `machineBytes` (`jobPeak`). */
+  job(key: string, machineBytes: number): AdmissionPeak | undefined;
   /** The tree's history with each Rust test unit it never measured taken from the machine's largest, for `rustTestForecast`. */
   readonly rustTests: CostHistory;
   /** The histories the Rust test units of `targets` were borrowed from. */
@@ -659,7 +682,7 @@ export function admissionPeaks(own: CostHistory, shared: readonly SharedHistory[
   const rustTests: CostHistory = borrowedUnits.size ? { ...own, rustTests: { units, widths: own.rustTests?.widths ?? new Map() } } : own;
   return {
     step: (name, shape) => either(history => stepForecast(history, name, shape)),
-    job: key => either(history => jobPeak(history, key)),
+    job: (key, machineBytes) => either(history => jobPeak(history, key, machineBytes)),
     rustTests,
     rustTestsBorrowed: targets => [...new Set([RUST_TEST_COMMON, ...targets, RUST_TEST_NATIVE].flatMap(name => borrowedUnits.get(name) ?? []))].sort(nameOrder),
   };
@@ -810,6 +833,38 @@ export function writeCostHistory(file: string, observed: {
   finally {
     unlock?.();
   }
+}
+
+/**
+ * Removes from the history in `file`, under its lock, each job observation
+ * `drop` names (by key, its place among the key's kept peaks, and its bytes),
+ * keeps every other row, and publishes the result atomically; a key left with
+ * no observation leaves the history. Only this revision's history is written:
+ * an older version's file is refused by name. Returns the observations
+ * removed, or why nothing was.
+ */
+export function forgetJobPeaks(file: string, drop: (key: string, index: number, peak: number) => boolean):
+  { removed: { key: string; index: number; peak: number }[] } | { refused: string } {
+  if (basename(file) !== COST_HISTORY_NAME) return { refused: `${file} is not a ${COST_HISTORY_NAME} history` };
+  const unlock = lockHistory(file);
+  if (unlock === null) return { refused: `${file} stayed locked for ${LOCK_WAIT_SECONDS} s` };
+  try {
+    if (!existsSync(file)) return { refused: `${file} is gone` };
+    const current = readCostHistory(file, () => {});
+    if (current.unsupportedVersion) return { refused: current.unsupportedVersion.message };
+    if (current.invalidHistory) return { refused: current.invalidHistory };
+    const removed: { key: string; index: number; peak: number }[] = [], jobs = new Map<string, JobPeaks>();
+    for (const [key, row] of current.jobs) {
+      const kept = row.observations.filter(({ peak }, index) => {
+        if (!drop(key, index, peak)) return true;
+        removed.push({ key, index, peak });
+        return false;
+      });
+      if (kept.length) jobs.set(key, { basis: row.basis, observations: kept });
+    }
+    if (removed.length) publishCostHistory(file, { ...current, jobs });
+    return { removed };
+  } finally { unlock(); }
 }
 
 /** Called only while the history's existing flock is held. */

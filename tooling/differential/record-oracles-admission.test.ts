@@ -46,8 +46,9 @@ test("a named recording releases planning before the CPU wait and borrows its me
   mkdirSync(home);
   mkdirSync(lock);
   writeFileSync(join(lock, "pid"), String(process.pid));
+  const machine = 32 * GiB_KIB * 1024;
   const observeMemory = (availableGiB: number, resident?: HostObservationFixture["resident"]) => ownMemory(memoryDir, {
-    availableKiB: availableGiB * GiB_KIB, totalKiB: 32 * GiB_KIB,
+    availableKiB: availableGiB * GiB_KIB, totalKiB: machine / 1024,
     ...(resident ? { resident } : {}),
   });
   const memory = observeMemory(20), ledger = memory.NTS_MEMORY_LEDGER;
@@ -211,8 +212,8 @@ export async function measureWhole() {
   assert.equal(planning.started[0]!.key, "record-oracles-plan");
   const local = readCostHistory(historyFile(memory));
   assert.deepEqual([...local.jobs.keys()], ["record-oracles-plan"], "the planner writes only to its own history key");
-  assert.equal(jobPeak(local, "record-oracles-plan"), PLANNER_SAMPLE);
-  assert.equal(jobPeak(readCostHistory(borrowed), "record-oracles"), RECORDER_PEAK);
+  assert.equal(jobPeak(local, "record-oracles-plan", machine), PLANNER_SAMPLE);
+  assert.equal(jobPeak(readCostHistory(borrowed), "record-oracles", machine), RECORDER_PEAK);
 
   writeFileSync(finish, "");
   const result = await running.ended;

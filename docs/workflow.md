@@ -3104,8 +3104,9 @@ the tooling strict checker owns the source's type checking.
   Live CPU tickets waiting outside the memory line appear under `waiting for
   measurement CPUs`. A ticket that is also waiting for memory appears in the
   memory line alone. A dead ticket owner drops out of status, and CPU tickets
-  carry no forecast. `--json` prints the same in a `kind: "memory"` envelope
-  at version 11, with the CPU waiters in `measurement_waiting`. A line row
+  carry no forecast. It names each job peak a history keeps above the
+  machine's memory, which forecasts ignore. `--json` prints the same in a
+  `kind: "memory"` envelope at version 12 (`impossible_peaks`), with the CPU waiters in `measurement_waiting`. A line row
   carries its `arrived` time (its place's, which a resume keeps), the time
   it has waited since it entered the line itself (`waited_s`), and the
   started job it `resumes` after a disk wait (or null); a started row carries its `disk_pause` (what waits, since
@@ -3191,8 +3192,19 @@ the tooling strict checker owns the source's type checking.
     children's remaining growth as one started job. It applies the same
     calculation at each measured scope, taking the maximum for claims on
     the same meter and adding growth from disjoint child scopes. When the sum exceeds
-    the parent's forecast, the demand joins the parent's key history as a
-    forecast miss. The parent's bound scope remains counted until it drains
+    the parent's forecast, the demand is logged as a `nested-forecast-miss`;
+    it never joins the parent's key history, which records only what the
+    parent's sampler measured (its children run inside its measure). A key's
+    peak describes one job of it. One keyed job inside a started job of its
+    own key is that job's own work (an oracle entry executing itself again,
+    or its re-entry inside that, however deep): it claims no growth. A second
+    concurrent one beside it, decided among the outermost live claims of the
+    key, is refused by name (`SameKeyNesting`; `admit.ts` exits 125), so a
+    wrapper of concurrent jobs takes a key of its own. A job peak
+    above the machine's MemTotal is impossible, on the machine the caller's
+    own host observations describe (a history names none): a record refuses
+    it, a forecast ignores it, and `admit.ts --status` names each one still kept
+    (`possibleJobPeak` in `step-scheduling.ts`). The parent's bound scope remains counted until it drains
     if work survives its supervisor. A gate run started inside a job keeps that job and
     the slice the job measures (`NTS_TOOLING_SLICE`, handed with it by
     `admit.ts` and by a step's environment) and roots its step slices in
@@ -4731,3 +4743,11 @@ death; an absent timestamp remains explicit after forced termination.
   its own line counts with the step it waits to start. Joint peaks by run
   phase wait for the run's recorded timeline
   ([log](records/notebooks/decisions-log.md#a-step-is-forecast-by-its-whole-peak-at-full-width-12-18)).
+
+- **A key's history holds only measured peaks of one job of the key**
+  (12-25). A nested demand above its parent's forecast is logged, never
+  recorded; one keyed job inside a started job of its own key is that job's
+  own work and claims nothing, and a second concurrent one is refused; a
+  peak above the machine's memory is refused at record and ignored when read.
+  A tree that has not rebased onto this still records forecasts until it does
+  ([log](records/notebooks/decisions-log.md#a-keys-history-holds-only-measured-peaks-of-one-job-12-25)).

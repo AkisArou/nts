@@ -16,7 +16,7 @@ import {
   admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
   appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
-  claimNestedGrowth, effectiveJobGrowth, newJobId, parentClaim,
+  claimNestedGrowth, effectiveJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
   diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
 } from "./live-admission.ts";
 import { readProcessStat } from "../differential/process-stat/main.ts";
@@ -26,6 +26,7 @@ import { mkdirSync } from "node:fs";
 import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
 import { COST_HISTORY_NAME, historyFile, machinePeaks, partsToCome, stepsGrowth, readCostHistory, shareHistory, stepForecast, writeCostHistory } from "./step-scheduling.ts";
 import { describeStatus, lineStatus } from "./admit.ts";
+import { admitJob, keyForecast, recordJobPeak } from "./job-admission.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { releaseWaker } from "../landing/release-wake.ts";
@@ -885,6 +886,107 @@ test("nested growth shares the parent's admission and serializes sibling changes
     assert.deepEqual(view(), [5, 0]);
   }
   leaveStarted(dir, id);
+});
+
+// #1802: on 12-25 a corpus HIR comparison wrapped in `admit.ts --key
+// hir-compare` recorded its children's summed forecasts as its key's peak,
+// and each run's children then forecast that sum: 1.2, 5.1, 20.6, 82.9 and
+// 331.8 GiB on a 31 GiB machine, which held the line for up to 48 minutes.
+/** `count` idle child processes of this test, each its own process tree, and their end. */
+function idleChildren(t: TestContext, count: number): number[] {
+  const children = Array.from({ length: count }, () => spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] }));
+  t.after(async () => { await Promise.all(children.map(child => { const ended = once(child, "exit"); child.stdin!.end(); return ended; })); });
+  return children.map(child => child.pid!);
+}
+
+test("a parent's recorded peak is what it measured, never its nested children's summed forecasts", async t => {
+  const root = testScratch(t, "nested-forecast-not-recorded");
+  // Every process charges 1 GiB: the parent's tree holds itself and its four children.
+  const env: NodeJS.ProcessEnv = { ...ownMemory(join(root, "memory"), { resident: { kind: "fixed", defaultBytes: GiB } }) };
+  assert.equal(recordJobPeak("probe-case", 8 * GiB, env, hostObservations(env)), undefined);
+  const children = idleChildren(t, 4);
+  const outer = await admitJob({ key: "probe-corpus", what: "probe corpus" }, { env, report: () => {} });
+  const nested = await Promise.all(children.map((pid, at) => admitJob({ key: "probe-case", what: `probe case ${at}` }, { env, measure: { tree: pid }, report: () => {} })));
+  const misses = logRecords(lineDir(env)).filter(record => record.kind === "nested-forecast-miss" && record.id === outer.id);
+  for (const job of nested) { job.release(); await job.closed; }
+  outer.release(); await outer.closed;
+  const demand = Math.max(...misses.map(record => record.peak_bytes as number));
+  assert.ok(demand >= 4 * 7 * GiB, `the four children's forecasts exceed the parent's: ${gib(demand)}, logged as a forecast miss`);
+  const recorded = readCostHistory(historyFile(env)).jobs.get("probe-corpus")?.observations.map(row => row.peak);
+  assert.equal(recorded?.length, 1);
+  assert.ok(recorded![0]! < 8 * GiB, `the parent records what its sampler measured (${gib(recorded![0]!)}), not the ${gib(demand)} its children forecast`);
+  assert.ok((keyForecast("probe-corpus", env, hostObservations(env)).peakBytes ?? Infinity) < 8 * GiB, "so its next run forecasts what it held");
+});
+
+/** An idle child of this test with an idle child of its own: the pids of both, and their end. */
+async function idleFamily(t: TestContext): Promise<{ child: number; grandchild: number }> {
+  const child = spawn(process.execPath, ["-e", `const c=require("node:child_process").spawn(process.execPath,["-e","process.stdin.resume()"],{stdio:["pipe","ignore","ignore"]});
+process.stdout.write(c.pid+"\\n");process.stdin.on("end",()=>c.stdin.end());process.stdin.resume();`], { stdio: ["pipe", "pipe", "ignore"] });
+  t.after(async () => { const ended = once(child, "exit"); child.stdin!.end(); await ended; });
+  const [line] = await once(child.stdout!, "data") as [Buffer];
+  return { child: child.pid!, grandchild: Number(String(line).trim()) };
+}
+
+test("one job of its parent's key inside it is the parent's own work, however deep; a concurrent sibling of that key is refused by name", async t => {
+  const root = testScratch(t, "same-key-nesting");
+  const memory = ownMemory(join(root, "memory"), { resident: { kind: "fixed", defaultBytes: GiB } });
+  const env: NodeJS.ProcessEnv = { ...memory };
+  assert.equal(recordJobPeak("hir-compare", 2 * GiB, env, hostObservations(env)), undefined);
+  const family = await idleFamily(t);
+  const [sibling] = idleChildren(t, 1);
+  const outer = await admitJob({ key: "hir-compare", what: "corpus wrapper" }, { env, report: () => {} });
+  const dir = lineDir(env), host = hostObservations(env);
+  const growth = () => effectiveJobGrowth(dir, readStarted(dir).find(job => job.id === outer.id)!, host, 0);
+  try {
+    // An entry executing itself again, and that run's own re-entry: one job going deeper, claiming nothing.
+    const reentry = await admitJob({ key: "hir-compare", what: "hir-compare runtime/node/fs" }, { env, measure: { tree: family.child }, report: () => {} });
+    const deeper = await admitJob({ key: "hir-compare", what: "its own re-entry" }, { env, measure: { tree: family.grandchild }, report: () => {} });
+    assert.deepEqual([reentry.inherited, deeper.inherited], [true, true]);
+    assert.equal(growth().excess, 0, "the parent's forecast covers its own work");
+    await assert.rejects(admitJob({ key: "hir-compare", what: "hir-compare runtime/node/os" }, { env, measure: { tree: sibling! }, report: () => {} }),
+      (error: Error) => error instanceof SameKeyNesting
+        && error.message === `hir-compare runtime/node/os: --key hir-compare would be a second concurrent job of key hir-compare inside started job ${outer.id} (corpus wrapper), `
+          + "beside hir-compare runtime/node/fs; a key's peak describes one job of it: give the outer job a key of its own");
+    // admit.ts refuses it the same way, with admit's own status.
+    const refused = spawnTest(process.execPath, [fileURLToPath(new URL("./admit.ts", import.meta.url)), "--key", "hir-compare", "--what", "nested admit", "--", "true"],
+      { env: { ...fixtureEnvironment(t, memory), [JOB_ENV]: outer.id }, encoding: "utf8" });
+    assert.equal(refused.status, 125, refused.stderr);
+    assert.match(refused.stderr, /nested admit: --key hir-compare would be a second concurrent job of key hir-compare inside started job \S+ \(corpus wrapper\), beside hir-compare runtime\/node\/fs/);
+    // A job of another key still runs beside it.
+    const other = await admitJob({ key: "hir-bodies", what: "bodies" }, { env, measure: { tree: sibling! }, report: () => {} });
+    assert.equal(other.inherited, true);
+    for (const job of [other, deeper, reentry]) { job.release(); await job.closed; }
+    // One at a time is one job at a time: the next case runs once the last has ended.
+    const next = await admitJob({ key: "hir-compare", what: "hir-compare runtime/node/os" }, { env, measure: { tree: sibling! }, report: () => {} });
+    assert.equal(next.inherited, true);
+    next.release(); await next.closed;
+  } finally { outer.release(); await outer.closed; }
+  assert.deepEqual(logRecords(dir).filter(record => record.kind === "nested-forecast-miss" && record.id === outer.id), [], "its own work is no forecast miss");
+  const peaks = readCostHistory(historyFile(env)).jobs.get("hir-compare")!.observations.map(row => row.peak);
+  assert.equal(peaks.length, 2);
+  // Its tree held this process, the family's two, the sibling and the refused admit.ts, at 1 GiB each.
+  assert.ok(peaks[1]! <= 5 * GiB, `the wrapper records what it held (${gib(peaks[1]!)}), never its children's forecasts`);
+});
+
+test("a peak above the machine's memory is refused at record, ignored by a forecast and named by --status", t => {
+  const root = testScratch(t, "impossible-peak");
+  const env: NodeJS.ProcessEnv = { ...ownMemory(join(root, "memory"), { availableKiB: 8 * 1024 * 1024, totalKiB: 16 * 1024 * 1024 }) };
+  const line = lineDir(env), own = historyFile(env), other = join(root, "other", "gate-costs", COST_HISTORY_NAME);
+  mkdirSync(join(root, "other"), { recursive: true });
+  // Rows an older revision recorded: a measured 2 GiB, then a 40 GiB forecast.
+  assert.equal(writeCostHistory(own, { jobs: [{ key: "hir-compare", peak: 2 * GiB }, { key: "hir-compare", peak: 40 * GiB }] }), undefined);
+  assert.equal(writeCostHistory(other, { jobs: [{ key: "local-gate", peak: 30 * GiB }, { key: "hir-compare", peak: 3 * GiB }] }), undefined);
+  for (const file of [own, other]) assert.equal(shareHistory(line, file), undefined);
+  assert.deepEqual(keyForecast("hir-compare", env, hostObservations(env)), { peakBytes: 2 * GiB, borrowed: [] }, "the tree's own possible peak, not its impossible one");
+  assert.deepEqual(keyForecast("local-gate", env, hostObservations(env)), { peakBytes: null, borrowed: [] }, "a borrowed impossible peak is no forecast either");
+  const before = readFileSync(own, "utf8");
+  assert.equal(recordJobPeak("hir-compare", 17 * GiB, env, hostObservations(env)), "17.0 GiB is above the machine's 16.0 GiB: no job can have held it");
+  assert.equal(readFileSync(own, "utf8"), before, "a refused peak writes nothing");
+  assert.equal(recordJobPeak("hir-compare", 16 * GiB, env, hostObservations(env)), undefined, "the machine's whole memory is possible");
+  const status = lineStatus(env, null);
+  assert.deepEqual(status.impossible_peaks.sort((a, b) => a.peak_bytes - b.peak_bytes), [
+    { history: other, key: "local-gate", peak_bytes: 30 * GiB }, { history: own, key: "hir-compare", peak_bytes: 40 * GiB }]);
+  assert.match(describeStatus(status), /impossible peaks ignored \(above the machine's 16\.0 GiB\) \(2\):\n    (local-gate 30\.0 GiB|hir-compare 40\.0 GiB) in /);
 });
 
 test("parent claims name a missing, foreign, stale, dead, or non-ancestor start", t => {

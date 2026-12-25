@@ -331,14 +331,15 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   // The run's history is named in the line it is admitted in: the candidate's
   // own code waits in a line of its own, so what its steps measured reaches
   // the machine's admission only through this name (step-scheduling.ts's
-  // `shareHistory`).
+  // `shareHistory`). It names no machine: whether a peak is possible is
+  // decided by the run's own observations (`host`).
   const historyEnv = { NTS_GATE_COSTS_DIR: history, [LINE_ENV]: line };
   const shared = shareHistory(line, historyFile(historyEnv));
   if (shared) console.error(`memory: ${shared}`);
   const writer = processIdentity(process.pid)!;
   // The run as the machine's line counts it once started.
   const what = `full check run ${run}`, id = randomUUID();
-  const forecast = keyForecast(key, historyEnv);
+  const forecast = keyForecast(key, historyEnv, host);
   // Every rewrite keeps the place its start committed: a disk wait's resume rejoins the line there (live-admission.ts's `resumeAfterDisk`).
   let entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, forecast);
   let registered = false, parented = false, sampler: ReturnType<typeof samplePeak> | undefined;
@@ -354,7 +355,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (parented) { parented = false; removeLineParent(own); }
     if (registered) { registered = false; leaveStarted(line, id); }
     if (peak <= 0) return;
-    const warning = recordJobPeak(key, peak, historyEnv);
+    const warning = recordJobPeak(key, peak, historyEnv, host);
     if (warning) console.error(`memory: ${key}'s peak is not in its history: ${warning}`);
   };
   const publish = (file: string, reason: string): boolean => {

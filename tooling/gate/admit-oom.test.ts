@@ -44,9 +44,9 @@ test("the admit status reader names unsupported versions before reading the payl
     holders: { unavailable: "memory holders: own cgroup / is under no user's systemd manager" },
   };
   assert.throws(() => parseLineStatus(JSON.stringify(ledger)),
-    { message: "admit status JSON version 1 is unsupported (expected 11)" });
+    { message: "admit status JSON version 1 is unsupported (expected 12)" });
   assert.throws(() => parseLineStatus(JSON.stringify({ version: 3, kind: "memory" })),
-    { message: "admit status JSON version 3 is unsupported (expected 11)" });
+    { message: "admit status JSON version 3 is unsupported (expected 12)" });
 });
 
 test("--status names every raised layer on both slices even when the landing kernel reading is zero", t => {
@@ -185,10 +185,10 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
     process.execPath, ADMIT, "--status", "--json"], { env: ran.env });
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const shown = parseLineStatus(status.stdout);
-  assert.equal(shown.version, 11, "admit status JSON version");
+  assert.equal(shown.version, 12, "admit status JSON version");
   assert.deepEqual(Object.keys(shown).sort(), [
-    "at", "holders", "kind", "landing_forecast", "landing_protection", "line", "line_dir", "machine", "measurement_waiting", "oom_retries", "rust_test_forecast_misses", "started", "version",
-  ], "admit status JSON version 11 fields");
+    "at", "holders", "impossible_peaks", "kind", "landing_forecast", "landing_protection", "line", "line_dir", "machine", "measurement_waiting", "oom_retries", "rust_test_forecast_misses", "started", "version",
+  ], "admit status JSON version 12 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
 });
@@ -381,7 +381,7 @@ test("a measured OOM retry lets another measurement run and rejoins both queues"
   assert.equal(existsSync(lock), false);
   assert.deepEqual(readdirSync(tickets), []);
   assert.deepEqual(line(), { waiting: [], started: [] });
-  assert.equal(keyPeak("oom-measurement", f.env), LATE_PEAK, "the first sampler's final peak reaches history");
+  assert.equal(keyPeak("oom-measurement", f.env, hostObservations(f.env)), LATE_PEAK, "the first sampler's final peak reaches history");
   assert.deepEqual(lineRecords(f.ledger).filter(row => row.kind === "start").map(row => row.key).sort(),
     ["later-job", "oom-measurement", "oom-measurement", "other-measurement"]);
 });
