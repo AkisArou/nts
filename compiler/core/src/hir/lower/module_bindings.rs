@@ -7,8 +7,9 @@ use super::{
     ClosureInfo, Diagnostic, FuncBuilder, Hierarchy, HirType, Layout, LazyModule, LoweringSnapshot,
     ModuleRoles, Naming, NodeId, NodeKind, SemanticSnapshot, SymbolId, TypeKind, add_lazy_modules,
     ambient_handle, closure_typed_global, declaration_is_exported, declared_literal,
-    declared_string_literal, global_object, instance_type_of, no_initializer_for_an_erased_slot,
-    nominal_or_stand_in, settle_by_binding, settled_global_type, storable, syntax, unshared_name,
+    declared_string_literal, global_object, instance_type_of, literal_text,
+    no_initializer_for_an_erased_slot, nominal_or_stand_in, settle_by_binding, settled_global_type,
+    storable, syntax, unshared_name,
 };
 
 /// A binding's constant outside JavaScript's floating-point evaluator.
@@ -631,14 +632,28 @@ fn plan_module_binding(
     };
     // A declared string constant is its literal type's text, folded at
     // each read, and needs no global: nothing could give one a value to
-    // start from. Only a declaration -- an initializer, even of the same
-    // literal, is the program's own and lowers as one.
+    // start from.
     if kind == nts_semantic_schema::VariableKind::Const
         && initializer.is_none()
         && let Some(text) = declared_string_literal(probe, name_node)
     {
         scope.string_constants.insert(symbol.0, text);
         return EvaluationDisposition::Static;
+    }
+    // A string `const` initialized by a literal is that literal, as a number
+    // `const` whose initializer folds is its number: each read is the
+    // literal, behind the same readiness check (`check_initialized`), and the
+    // read's length, width and data are the literal's. A published one keeps
+    // its global for readers outside, written by `module#init`: published by
+    // its own `export` or by an export list naming it (`export { X }`).
+    if kind == nts_semantic_schema::VariableKind::Const
+        && ty == HirType::Managed(crate::hir::ManagedType::String)
+        && let Some(text) = initializer.and_then(|initializer| literal_text(probe, initializer))
+    {
+        scope.string_constants.insert(symbol.0, text);
+        if !published_binding(probe, exported_symbols, id, symbol) {
+            return EvaluationDisposition::Static;
+        }
     }
     if settle_by_binding(
         probe,

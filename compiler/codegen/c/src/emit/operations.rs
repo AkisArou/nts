@@ -281,6 +281,30 @@ pub(super) fn emit_op(
             context.literals.template(*site);
             format!("{name} = (NtsArray *)(void *)&__nts_template_{site};")
         }
+        // An int32's text as three scalars, with what its input's facts proved
+        // there (`hir::Digits`): no descriptor, and the digits are written at
+        // the copy (`nts_str_concat_write_u32`).
+        OpKind::StringFragment {
+            input,
+            format: nts_core::hir::StringFormat::Int32(digits),
+        } => {
+            use nts_core::hir::DigitSign;
+            let input = value_name(*input);
+            let (negative, magnitude) = match digits.sign {
+                DigitSign::NonNegative => ("0u".to_owned(), format!("(uint32_t){input}")),
+                DigitSign::Negative => ("1u".to_owned(), format!("0u - (uint32_t){input}")),
+                DigitSign::Either => (
+                    format!("(uint32_t)({input} < 0)"),
+                    format!("{name}_negative != 0u ? 0u - (uint32_t){input} : (uint32_t){input}"),
+                ),
+            };
+            writer.line(&op.origin, format!("{name}_negative = {negative};"));
+            writer.line(&op.origin, format!("{name}_magnitude = {magnitude};"));
+            format!(
+                "{name}_length = nts_str_u32_length({name}_magnitude, {}u, {}u) + {name}_negative;",
+                digits.min, digits.max
+            )
+        }
         OpKind::StringFragment { input, format } => {
             let input = value_name(*input);
             let arguments = match format {

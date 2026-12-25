@@ -663,6 +663,58 @@ fn an_unused_initializer_without_storage_names_the_cut() {
 }
 
 #[test]
+fn a_published_string_constant_keeps_its_global_and_folds_at_reads() {
+    // A string `const` initialized by a literal folds at every read in its
+    // own module. One published, by its own `export` or by an export list,
+    // keeps a global for readers outside; an unpublished one has none.
+    let root = crate::scratch::ScratchDir::in_target("module-string-constants");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        "const LISTED = \"listed \";
+         const HIDDEN = \"hidden \";
+         export const MARKED = \"marked \";
+         export { LISTED };
+         export function demo(seed: number): string { return LISTED + HIDDEN + MARKED + seed; }",
+    )
+    .unwrap();
+    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+        let prepared = prepare_config_for(&config, backend);
+        let global = |name: &str| {
+            prepared
+                .program
+                .globals
+                .iter()
+                .find(|global| global.name == name)
+        };
+        for published in ["LISTED", "MARKED"] {
+            assert!(
+                global(published).is_some_and(|global| global.exported),
+                "{backend:?}: {published} keeps a published global"
+            );
+        }
+        assert!(global("HIDDEN").is_none(), "{backend:?}: HIDDEN folds away");
+        let demo = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == "demo")
+            .expect("demo compiles");
+        assert!(
+            demo.values
+                .iter()
+                .all(|value| !matches!(value.kind, hir::OpKind::GlobalGet(_))),
+            "{backend:?}: every read in the module is its literal"
+        );
+    }
+}
+
+#[test]
 fn a_named_function_alias_only_needs_storage_when_consumed_as_a_value() {
     let root = crate::scratch::ScratchDir::in_target("module-alias-disposition");
     let config = root.join("tsconfig.json");

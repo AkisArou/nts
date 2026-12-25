@@ -1,6 +1,7 @@
-use nts_codegen_common::string_concat::{self, ColdCopies, ColdNumber, Step};
+use nts_codegen_common::string_concat::{self, ColdCopies, ColdNumber, Site, Source, Step, Width};
 use nts_core::hir::{Func, OpKind, StringFormat, ValueId, string_limit::StringLimit};
 
+use super::functions::units_name;
 use super::{CodeWriter, Context, FrameSlots, value_name};
 
 fn cold_name(func: &Func, value: ValueId, context: &Context<'_>) -> String {
@@ -67,7 +68,7 @@ pub(super) fn emit_wrappers(
                 func,
                 context.program.source.string_limit,
                 value,
-                parts,
+                string_concat::plan(func, value, parts, Site::Cold(cold_copies)),
                 "result",
                 |part| {
                     if cold_copies.number(part.source).is_some() {
@@ -105,12 +106,13 @@ pub(super) fn emit_site(
     } else {
         writer.line(origin, "{");
         writer.indent();
+        let views = context.program.string_views.of(func);
         emit_copy(
             writer,
             func,
             context.program.source.string_limit,
             value,
-            parts,
+            string_concat::plan(func, value, parts, Site::Hot(views)),
             &out,
             |part| value_name(part.source),
         );
@@ -124,7 +126,7 @@ fn emit_copy(
     func: &Func,
     limit: StringLimit,
     value: ValueId,
-    parts: &[ValueId],
+    plan: string_concat::Plan,
     out: &str,
     input: impl Fn(string_concat::Part) -> String,
 ) {
@@ -132,24 +134,45 @@ fn emit_copy(
     // Past the language's limit the copy is refused, as `nts_concat` refuses
     // it, wherever the parts' lengths could pass it (`hir::string_limit`).
     let refusable = nts_core::hir::string_limit::may_refuse(limit, func, value);
+    let dynamic = plan.width == Width::Dynamic;
     writer.line(origin, "uint64_t total = 0;");
-    writer.line(origin, "unsigned kind = 0;");
-    for step in string_concat::steps(func, parts) {
+    if dynamic {
+        writer.line(origin, "unsigned kind = 0;");
+    }
+    for step in plan.steps {
         match step {
             Step::Size(part) => {
-                let source = input(part);
                 let name = format!("part_{}", part.index);
-                let descriptor = if part.fragment {
-                    format!("((const NtsStringFragment *){source})->part")
-                } else {
-                    format!("nts_concat_part((const NtsString *){source})")
+                let descriptor = match part.read {
+                    Source::String => {
+                        format!("nts_concat_part((const NtsString *){})", input(part))
+                    }
+                    // The header loaded before the loop (`hir::string_units`).
+                    Source::Viewed(at) => {
+                        let units = units_name(at);
+                        format!(
+                            "(NtsConcatPart){{{units}.data, {units}.length, (uint8_t)({units}.wide ? NTS_CONCAT_WIDE : 0u)}}"
+                        )
+                    }
+                    Source::Fragment => {
+                        format!("((const NtsStringFragment *){})->part", input(part))
+                    }
+                    Source::Decimal(_) => {
+                        writer.line(
+                            origin,
+                            format!("total += {}_length;", value_name(part.source)),
+                        );
+                        continue;
+                    }
                 };
                 writer.line(
                     origin,
                     format!("const NtsConcatPart {name} = {descriptor};"),
                 );
                 writer.line(origin, format!("total += {name}.length;"));
-                writer.line(origin, format!("kind |= {name}.kind;"));
+                if dynamic {
+                    writer.line(origin, format!("kind |= {name}.kind;"));
+                }
             }
             Step::Allocate => {
                 if refusable {
@@ -157,18 +180,32 @@ fn emit_copy(
                     writer.line(origin, "if (total <= NTS_STRING_LIMIT) {");
                     writer.indent();
                 }
-                writer.line(origin, "const int wide = (kind & NTS_CONCAT_WIDE) != 0;");
+                writer.line(
+                    origin,
+                    match plan.width {
+                        // Every part is proved narrow (`hir::string_width`).
+                        Width::Narrow => "const int wide = 0;",
+                        Width::Dynamic => "const int wide = (kind & NTS_CONCAT_WIDE) != 0;",
+                    },
+                );
                 writer.line(
                     origin,
                     format!("{out} = nts_str_concat_alloc(total, wide);"),
                 );
                 writer.line(origin, "uint32_t offset = 0;");
             }
-            Step::Write { index, advance } => {
-                let part = format!("part_{index}");
-                writer.line(origin, format!("nts_str_concat_write_part({out}, offset, {part}.data, {part}.length, {part}.kind, wide);"));
+            Step::Write { part, advance } => {
+                let length = if let Source::Decimal(_) = part.read {
+                    let decimal = value_name(part.source);
+                    writer.line(origin, format!("nts_str_concat_write_u32({out}, offset, {decimal}_magnitude, {decimal}_length, {decimal}_negative, wide);"));
+                    format!("{decimal}_length")
+                } else {
+                    let name = format!("part_{}", part.index);
+                    writer.line(origin, format!("nts_str_concat_write_part({out}, offset, {name}.data, {name}.length, {name}.kind, wide);"));
+                    format!("{name}.length")
+                };
                 if advance {
-                    writer.line(origin, format!("offset += {part}.length;"));
+                    writer.line(origin, format!("offset += {length};"));
                 }
             }
         }

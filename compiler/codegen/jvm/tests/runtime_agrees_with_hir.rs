@@ -318,7 +318,9 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
         "nts_str_bool_fragment",
         "nts_str_concat_alloc",
         "nts_str_concat_write_part",
+        "nts_str_concat_write_u32",
         "nts_str_number_fragment",
+        "nts_str_u32_length",
     ] {
         assert!(
             resolve(name).is_empty() && nts_codegen_jvm::ops::inline(name).is_none(),

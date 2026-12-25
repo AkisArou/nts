@@ -634,3 +634,49 @@ fn walk(edges: &[Vec<usize>], roots: &[usize]) -> FxHashSet<usize> {
     }
     reached
 }
+
+/// Format each number fragment whose input is a signed int32 as one
+/// ([`StringFormat::Int32`]), with the digits its input's facts prove at the
+/// fragment's own block. An int32 widened to the formatter's double keeps its
+/// digits, so the widening is looked through.
+///
+/// The bound is a claim about the input's value wherever the fragment runs.
+/// It is taken last, from the final facts (beside `bounds::eliminate_checks`):
+/// the passes after it move a fragment only with the copy that reads it and
+/// under the same conditions (an outlined cold region), and none merges two
+/// fragments whose formats differ. Returns how many fragments changed.
+pub(super) fn format_int32_fragments(func: &mut Func, analysis: &super::flow::Analysis) -> usize {
+    const INT32: HirType = HirType::Int {
+        bits: 32,
+        signed: true,
+    };
+    let mut changed = Vec::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        let at = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+        for &value in &block.ops {
+            let OpKind::StringFragment {
+                input,
+                format: StringFormat::Number,
+            } = func.value(value).kind
+            else {
+                continue;
+            };
+            let source = match func.value(input).kind {
+                OpKind::Convert(source) if func.value(input).ty == HirType::NUMBER => source,
+                _ => input,
+            };
+            if func.value(source).ty != INT32 {
+                continue;
+            }
+            let digits = super::Digits::of(analysis.get_at(at, source));
+            changed.push((value, source, digits));
+        }
+    }
+    for &(value, source, digits) in &changed {
+        func.values[value.0 as usize].kind = OpKind::StringFragment {
+            input: source,
+            format: StringFormat::Int32(digits),
+        };
+    }
+    changed.len()
+}

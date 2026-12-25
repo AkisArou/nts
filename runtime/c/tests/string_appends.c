@@ -716,6 +716,107 @@ static void exact_concat_parts(void) {
         nts_live_count() == live);
 }
 
+/* `hir::string_width` proves every number, boolean and bigint fragment
+ * narrow, so a copy of them alone allocates narrow and reads no width: each
+ * text must be ASCII and carry no width bit, the extremes included. */
+static bool ascii_part(NtsConcatPart part) {
+  if ((part.kind & NTS_CONCAT_WIDE) != 0u) {
+    return false;
+  }
+  if ((part.kind & NTS_CONCAT_INTEGER) != 0u) {
+    return true; /* Digits and a sign, written by nts_write_u32_digits. */
+  }
+  bool ascii = true;
+  for (uint32_t i = 0; i < part.length; i++) {
+    ascii &= ((const unsigned char *)part.data)[i] < 0x80u;
+  }
+  return ascii;
+}
+
+static void fragments_are_ascii(void) {
+  const double numbers[] = {
+      NAN,           INFINITY,    -INFINITY, 1e21,
+      -1e-7,         -0.0,        5e-324,    -1.7976931348623157e308,
+      -2147483648.0, 4294967296.0};
+  bool ascii = true;
+  for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; i++) {
+    NtsStringFragment fragment;
+    nts_str_number_fragment(&fragment, numbers[i]);
+    ascii &= ascii_part(fragment.part);
+  }
+  check("fragments: number text is ASCII and narrow", ascii);
+  NtsStringFragment truth;
+  NtsStringFragment falsity;
+  nts_str_bool_fragment(&truth, true);
+  nts_str_bool_fragment(&falsity, false);
+  check("fragments: boolean text is ASCII and narrow",
+        ascii_part(truth.part) && ascii_part(falsity.part));
+  NtsStringFragment big;
+  nts_str_bigint_fragment(&big, 0u, UINT64_C(0x8000000000000000));
+  check("fragments: bigint text is ASCII and narrow",
+        ascii_part(big.part) && big.part.length == 40u);
+}
+
+static uint32_t digits10(uint32_t n) {
+  uint32_t digits = 1;
+  for (; n >= 10u; n /= 10u) {
+    digits++;
+  }
+  return digits;
+}
+
+/* An int32 at a copy: its digit count under each bound the compiler can
+ * prove, and its sign and digits at both widths. */
+static void int32_parts(void) {
+  bool lengths = true;
+  for (uint32_t n = 0; n < 100u; n++) {
+    lengths &= nts_str_u32_length(n, 1, n < 10u ? 1u : 2u) == digits10(n);
+    lengths &= nts_str_u32_length(n, 1, 2) == digits10(n);
+    lengths &= nts_str_u32_length(n, 1, 10) == digits10(n);
+  }
+  /* Each side of every power of ten and of every power of two, under every
+   * range that holds its digit count. */
+  uint32_t edges[3u * 10u + 3u * 32u];
+  size_t count = 0;
+  for (uint64_t power = 1u; power <= UINT32_MAX; power *= 10u) {
+    edges[count++] = (uint32_t)power - 1u;
+    edges[count++] = (uint32_t)power;
+    edges[count++] = (uint32_t)power + 1u;
+  }
+  for (uint32_t bit = 0; bit < 32u; bit++) {
+    edges[count++] = (UINT32_C(1) << bit) - 1u;
+    edges[count++] = UINT32_C(1) << bit;
+    edges[count++] = (UINT32_C(1) << bit) + 1u;
+  }
+  for (size_t i = 0; i < count; i++) {
+    const uint32_t digits = digits10(edges[i]);
+    for (uint32_t min = 1; min <= digits; min++) {
+      for (uint32_t max = digits; max <= 10u; max++) {
+        lengths &= nts_str_u32_length(edges[i], min, max) == digits;
+      }
+    }
+  }
+  check("int32 parts: a bounded digit count is the digit count", lengths);
+  NtsString *owner = exact("ab");
+  bool written = true;
+  for (int wide = 0; wide < 2; wide++) {
+    NtsString *out = nts_str_concat_alloc(2u + 11u, wide);
+    nts_str_concat_write_part(out, 0, nts_units(owner).data, 2, 0, wide);
+    nts_str_concat_write_u32(out, 2, 2147483648u, 11u, 1u, wide);
+    const char *want = "ab-2147483648";
+    for (uint32_t i = 0; i < 13u; i++) {
+      written &= nts_unit(out, i) == (unsigned char)want[i];
+    }
+    nts_release(out);
+    NtsString *small = nts_str_concat_alloc(1u, wide);
+    nts_str_concat_write_u32(small, 0, 7u, 1u, 0u, wide);
+    written &= nts_unit(small, 0) == '7';
+    nts_release(small);
+  }
+  nts_release(owner);
+  check("int32 parts: sign and digits at both widths", written);
+}
+
 int main(void) {
   nts_handle_family_register(NTS_TAG_HANDLE_GOBJECT, foreign_retain,
                              foreign_release, "append finalizer control");
@@ -837,6 +938,8 @@ int main(void) {
   pending_append("slice", append_slice, "yz");
   pending_through_a_leaf_loop();
   exact_concat_parts();
+  fragments_are_ascii();
+  int32_parts();
   refusal_carries();
   array_text_past_the_limit();
   check("a pair past the language's limit is refused, reading no unit",

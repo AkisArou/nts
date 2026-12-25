@@ -105,7 +105,7 @@ pub(super) fn emit_literals(
         // One byte per code unit whenever every one fits, which for ordinary
         // program text is always. The trailing zero is what makes a one-byte
         // string usable as a C string without copying.
-        let wide = units.iter().any(|unit| *unit > 0xFF);
+        let wide = nts_core::hir::layout::string_literal_wide(&units);
         let (element, descriptor, width_flag) = if wide {
             ("uint16_t", "nts_desc_string2", "NTS_TWO_BYTE | ")
         } else {

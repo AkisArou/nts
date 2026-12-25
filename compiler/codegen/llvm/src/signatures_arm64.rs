@@ -2749,6 +2749,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_str_concat_write_u32",
+        returns: "void",
+        params: &["ptr", "i32", "i32", "i32", "i32", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_str_ends_with",
         returns: "zeroext i1",
         params: &["ptr", "ptr"],
@@ -3010,6 +3016,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         name: "nts_str_trim_start",
         returns: "ptr",
         params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_u32_length",
+        returns: "i32",
+        params: &["i32", "i32", "i32"],
         attributes: &[],
     },
     Signature {

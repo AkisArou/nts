@@ -122,10 +122,13 @@ pub(super) fn prologue(program: &Emission<'_>, func: &Func, cold_copies: &ColdCo
                 OpKind::Call {
                     frame: Some(units), ..
                 } => (string_frame_bytes(units), layout::POINTER),
+                // An int32's text is scalars (`concat::int32`), in no slot.
+                OpKind::StringFragment {
+                    format: nts_core::hir::StringFormat::Int32(_),
+                    ..
+                } => return None,
                 OpKind::StringFragment { .. } => {
-                    return cold_copies
-                        .number(value)
-                        .is_none()
+                    return (!cold_copies.moved(value))
                         .then(|| Slot::string_fragment(name(value), program.census.is_some()));
                 }
                 OpKind::NativeBlock { .. } => {

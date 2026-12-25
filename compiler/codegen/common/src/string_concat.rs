@@ -1,42 +1,122 @@
 //! The scalar sizing and fill order shared by the native emitters.
 
-use nts_core::hir::{Callee, Func, HirType, OpKind, StringFormat, Terminator, ValueId};
+use nts_core::hir::{
+    Callee, Digits, Func, HirType, OpKind, StringFormat, Terminator, ValueId,
+    string_units::FuncViews, string_width,
+};
 use rustc_hash::FxHashMap;
+
+/// How one part of a copy is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A string, its data, length and width read from its header here.
+    String,
+    /// A string whose header a loop's view loaded once before the loop
+    /// (`hir::string_units`); its registers stand for the loads. Valid because
+    /// a live string's header never changes: a string is flat, and the one
+    /// operation that changes a header in place -- an append into a uniquely
+    /// owned string -- consumes the value it changes, so no read of that
+    /// value follows it (`NtsUnits` in `nts_runtime.h`).
+    Viewed(usize),
+    /// A primitive formatted into frame storage, read through its descriptor.
+    Fragment,
+    /// An int32 formatted as scalars at its site: magnitude, sign and length,
+    /// bounded by what its input's facts proved there.
+    Decimal(Digits),
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Part {
     pub index: usize,
     pub source: ValueId,
-    pub fragment: bool,
+    pub read: Source,
+}
+
+/// The width the copy is allocated and written at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    /// Every part is proved stored one byte a unit (`hir::string_width`):
+    /// allocated narrow, with no width read from any part.
+    Narrow,
+    /// The widest part's width, combined from each part at run time.
+    Dynamic,
 }
 
 #[derive(Debug)]
 pub enum Step {
-    /// Read the descriptor and add its length and width to the totals.
+    /// Read the part and add its length (and, at `Width::Dynamic`, its width)
+    /// to the totals.
     Size(Part),
-    /// Check the u64 total and allocate at the width found by Size.
+    /// Check the u64 total and allocate at the plan's width.
     Allocate,
     /// Write one part at the cumulative offset in code units, then advance.
-    Write { index: usize, advance: bool },
+    Write { part: Part, advance: bool },
 }
 
-pub fn steps<'a>(func: &'a Func, parts: &'a [ValueId]) -> impl Iterator<Item = Step> + 'a {
-    parts
+/// One copy's decisions, made once for both native emitters.
+#[derive(Debug)]
+pub struct Plan {
+    pub width: Width,
+    pub steps: Vec<Step>,
+}
+
+/// Where a copy is emitted: at its own site, where a loop's views and an
+/// int32 fragment's scalars are in reach, or in a cold wrapper, which takes
+/// every part as a parameter and formats a cold number into its own frame.
+#[derive(Clone, Copy, Debug)]
+pub enum Site<'a> {
+    Hot(Option<&'a FuncViews>),
+    Cold(&'a ColdCopies),
+}
+
+#[must_use]
+pub fn plan(func: &Func, value: ValueId, parts: &[ValueId], site: Site<'_>) -> Plan {
+    let width = if parts.iter().all(|&part| string_width::narrow(func, part)) {
+        Width::Narrow
+    } else {
+        Width::Dynamic
+    };
+    let parts: Vec<Part> = parts
         .iter()
         .copied()
         .enumerate()
-        .map(|(index, source)| {
-            Step::Size(Part {
-                index,
-                source,
-                fragment: matches!(func.value(source).kind, OpKind::StringFragment { .. }),
-            })
-        })
-        .chain(std::iter::once(Step::Allocate))
-        .chain((0..parts.len()).map(|index| Step::Write {
+        .map(|(index, source)| Part {
             index,
-            advance: index + 1 < parts.len(),
+            source,
+            read: read_of(func, value, source, site),
+        })
+        .collect();
+    let count = parts.len();
+    let steps = parts
+        .iter()
+        .map(|&part| Step::Size(part))
+        .chain(std::iter::once(Step::Allocate))
+        .chain(parts.iter().map(|&part| Step::Write {
+            part,
+            advance: part.index + 1 < count,
         }))
+        .collect();
+    Plan { width, steps }
+}
+
+fn read_of(func: &Func, value: ValueId, source: ValueId, site: Site<'_>) -> Source {
+    match (site, &func.value(source).kind) {
+        // A hot copy writes an int32's digits itself. A cold wrapper formats
+        // its numbers, int32s included, into its own frame; any other
+        // fragment arrives formatted, as a descriptor.
+        (
+            Site::Hot(_),
+            OpKind::StringFragment {
+                format: StringFormat::Int32(digits),
+                ..
+            },
+        ) => Source::Decimal(*digits),
+        (_, OpKind::StringFragment { .. }) => Source::Fragment,
+        (Site::Hot(Some(views)), _) => views
+            .part(value, source)
+            .map_or(Source::String, |(at, _)| Source::Viewed(at)),
+        _ => Source::String,
+    }
 }
 
 /// An already-evaluated scalar passed to a cold copy for pure formatting.
@@ -59,6 +139,7 @@ impl ColdNumber {
 pub struct ColdCopies {
     pub blocks: Vec<bool>,
     numbers: FxHashMap<ValueId, ColdNumber>,
+    stays: rustc_hash::FxHashSet<ValueId>,
 }
 
 impl ColdCopies {
@@ -75,6 +156,7 @@ impl ColdCopies {
             })
             .collect();
         let mut numbers = FxHashMap::default();
+        let mut stays = rustc_hash::FxHashSet::default();
         for (block, &cold) in func.blocks.iter().zip(&blocks) {
             if !cold {
                 continue;
@@ -84,21 +166,46 @@ impl ColdCopies {
                     continue;
                 };
                 for &part in parts {
-                    if !measured.contains(&part)
-                        && let Some(number) = pure_number(func, part)
-                    {
+                    let int32 = matches!(
+                        func.value(part).kind,
+                        OpKind::StringFragment {
+                            format: StringFormat::Int32(_),
+                            ..
+                        }
+                    );
+                    // An int32 is always formatted again in the wrapper: it
+                    // has no descriptor to pass. One a length check reads is
+                    // also formatted at its site, for that check.
+                    if measured.contains(&part) && !int32 {
+                        continue;
+                    }
+                    if let Some(number) = pure_number(func, part) {
                         numbers.insert(part, number);
+                        if measured.contains(&part) {
+                            stays.insert(part);
+                        }
                     }
                 }
             }
         }
-        Self { blocks, numbers }
+        Self {
+            blocks,
+            numbers,
+            stays,
+        }
     }
 
-    /// A fragment read by a length check stays at its original site.
+    /// The scalar a cold wrapper formats `part` from, where it formats it.
     #[must_use]
     pub fn number(&self, part: ValueId) -> Option<ColdNumber> {
         self.numbers.get(&part).copied()
+    }
+
+    /// Whether `part` is formatted only in its cold wrapper, so its own site
+    /// emits nothing. A fragment read by a length check stays at its site.
+    #[must_use]
+    pub fn moved(&self, part: ValueId) -> bool {
+        self.numbers.contains_key(&part) && !self.stays.contains(&part)
     }
 }
 
@@ -107,7 +214,7 @@ impl ColdCopies {
 fn pure_number(func: &Func, part: ValueId) -> Option<ColdNumber> {
     let OpKind::StringFragment {
         input,
-        format: StringFormat::Number,
+        format: StringFormat::Number | StringFormat::Int32(_),
     } = func.value(part).kind
     else {
         return None;

@@ -443,7 +443,7 @@ fn emit_body(
         if matches!(op.kind, OpKind::Param(_))
             || matches!(op.ty, HirType::Void)
             || !declared.contains(&value)
-            || cold_copies.number(value).is_some()
+            || cold_copies.moved(value)
         {
             continue;
         }
@@ -458,6 +458,18 @@ fn emit_body(
                 format!("{} {name}_storage[{count}];", element.c_type()),
                 census.map(|_| 0),
             );
+        }
+        // An int32's text is three scalars, with no descriptor or frame.
+        if let OpKind::StringFragment {
+            format: nts_core::hir::StringFormat::Int32(_),
+            ..
+        } = op.kind
+        {
+            writer.line(
+                &op.origin,
+                format!("uint32_t {name}_magnitude, {name}_length, {name}_negative;"),
+            );
+            continue;
         }
         if matches!(op.kind, OpKind::StringFragment { .. }) {
             frames.declare(
@@ -565,7 +577,7 @@ fn emit_block(
 
     let mut suspension_slots = FrameSlots::default();
     for &value in &record.ops {
-        if cold_copies.number(value).is_some() {
+        if cold_copies.moved(value) {
             continue;
         }
         let op = func.value(value);

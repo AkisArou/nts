@@ -85,8 +85,8 @@ use nts_codegen_common::publication::{
 };
 use nts_core::hir::native::NativeAbi;
 use nts_core::hir::{
-    BinOp, BlockId, Callee, Func, FunctionName, HirType, OpKind, Printed, Program, Terminator,
-    UnOp, ValueId,
+    BinOp, BlockId, Callee, Digits, Func, FunctionName, HirType, OpKind, Printed, Program,
+    StringFormat, Terminator, UnOp, ValueId,
 };
 use nts_diagnostics::Diagnostic;
 use runtime_call::{Called, DirectCallee, Operand, Site};
@@ -1213,7 +1213,7 @@ fn literals(
     for (at, (index, text)) in definitions.iter().enumerate() {
         let slot = first + at;
         let units: Vec<u16> = text.encode_utf16().collect();
-        let wide = units.iter().any(|unit| *unit > 0xFF);
+        let wide = nts_core::hir::layout::string_literal_wide(&units);
         let (element, descriptor, width_flag) = if wide {
             ("i16", "@nts_desc_string2", 1)
         } else {
@@ -4611,8 +4611,20 @@ fn unnamed_helpers(program: &Emission<'_>) -> Vec<&'static str> {
             .map(|&id| func.value(id))
     }) {
         let names: &[&str] = match op.kind {
+            // A cold copy formats an int32 as a number (`ColdNumber::I32`).
+            OpKind::StringFragment {
+                format: StringFormat::Int32(_),
+                ..
+            } => &[
+                StringFormat::Int32(Digits::ANY).helper(),
+                StringFormat::Number.helper(),
+            ],
             OpKind::StringFragment { format, .. } => &[format.helper()],
-            OpKind::ConcatParts(_) => &["nts_str_concat_alloc", "nts_str_concat_write_part"],
+            OpKind::ConcatParts(_) => &[
+                "nts_str_concat_alloc",
+                "nts_str_concat_write_part",
+                "nts_str_concat_write_u32",
+            ],
             _ => continue,
         };
         for &name in names {
@@ -5044,7 +5056,7 @@ fn function(
         let mut suspension_slots = Vec::new();
         for &value in &block.ops {
             let line = match &func.value(value).kind {
-                OpKind::StringFragment { .. } if cold_copies.number(value).is_some() => continue,
+                OpKind::StringFragment { .. } if cold_copies.moved(value) => continue,
                 OpKind::ConcatParts(parts) if cold => concat::cold_call(
                     Site::function(func),
                     platform,
@@ -5653,6 +5665,7 @@ fn operation(
             value,
             &out,
             parts,
+            program.string_views.of(func),
             platform,
         )?,
         OpKind::Optional { .. } | OpKind::OptionalDefined(_) | OpKind::OptionalPayload(_) => {
@@ -6525,9 +6538,13 @@ fn text_operation(
         }
         OpKind::Length(of) => {
             let returns = ty_of(&op.ty, func)?;
-            if matches!(func.value(*of).kind, OpKind::StringFragment { .. }) {
+            if let OpKind::StringFragment { format, .. } = func.value(*of).kind {
                 let raw = format!("{out}.raw");
-                let mut lines = vec![concat::length(&out, &name(*of))];
+                let mut lines = vec![if let nts_core::hir::StringFormat::Int32(_) = format {
+                    concat::int32_length(&out, &name(*of))
+                } else {
+                    concat::length(&out, &name(*of))
+                }];
                 lines.push(if returns == "i32" {
                     format!("{out} = add i32 {raw}, 0")
                 } else {

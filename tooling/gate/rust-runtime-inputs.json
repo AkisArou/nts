@@ -9695,6 +9695,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/string_width.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/substring.rs",
       "declarations": {
         "imports": [],

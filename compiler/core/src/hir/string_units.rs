@@ -5,8 +5,9 @@
 //! that: a byte stored anywhere may alias the header, so a loop that reads a
 //! unit per iteration reloads all three after every store it makes. This
 //! module is the one decision both native backends read: which reads of a
-//! string (`str.unit` and its `length`) in a loop share one load of its
-//! header made before the loop.
+//! string (`str.unit`, its `length`, and a copy's string part, keyed by the
+//! copy and the part) in a loop share one load of its header made before the
+//! loop.
 //!
 //! # Where a view is made
 //!
@@ -72,8 +73,12 @@ pub struct View {
 #[derive(Debug, Clone, Default)]
 pub struct FuncViews {
     pub views: Vec<View>,
-    /// Each read served by a view, and its view's index.
+    /// Each unit or length read served by a view, and its view's index.
     reads: FxHashMap<ValueId, usize>,
+    /// Each concatenation part served by a view: the copy, the part's string,
+    /// and its view's index. A copy may read several strings, so the part is
+    /// in the key.
+    parts: FxHashMap<(ValueId, ValueId), usize>,
     ends: FxHashMap<BlockId, Vec<usize>>,
 }
 
@@ -82,6 +87,13 @@ impl FuncViews {
     #[must_use]
     pub fn read(&self, op: ValueId) -> Option<(usize, &View)> {
         let at = *self.reads.get(&op)?;
+        Some((at, &self.views[at]))
+    }
+
+    /// The view serving the part `string` of the copy `op`, if one does.
+    #[must_use]
+    pub fn part(&self, op: ValueId, string: ValueId) -> Option<(usize, &View)> {
+        let at = *self.parts.get(&(op, string))?;
         Some((at, &self.views[at]))
     }
 
@@ -94,15 +106,23 @@ impl FuncViews {
     /// How many reads view `at` serves.
     #[must_use]
     pub fn served_by(&self, at: usize) -> usize {
-        self.reads.values().filter(|&&view| view == at).count()
+        self.reads
+            .values()
+            .chain(self.parts.values())
+            .filter(|&&view| view == at)
+            .count()
     }
 
-    fn add(&mut self, view: View, reads: impl IntoIterator<Item = ValueId>) {
+    fn add(&mut self, view: View, reads: impl IntoIterator<Item = Read>) {
         let at = self.views.len();
+        let string = view.string;
         self.ends.entry(view.at).or_default().push(at);
         self.views.push(view);
         for read in reads {
-            self.reads.insert(read, at);
+            match read {
+                Read::Units(op) => self.reads.insert(op, at),
+                Read::Part(op) => self.parts.insert((op, string), at),
+            };
         }
     }
 }
@@ -153,15 +173,34 @@ pub fn plan(program: &Program, roots: Roots<'_>) -> Views {
     )
 }
 
-/// The string a unit or length read reads, when `op` is one.
-fn read_of(func: &Func, op: ValueId) -> Option<ValueId> {
-    match func.values[op.0 as usize].kind {
-        OpKind::StringUnitAt { string, .. } | OpKind::Length(string)
-            if func.values[string.0 as usize].ty == STRING =>
-        {
-            Some(string)
+/// One read of a string's header a view can serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Read {
+    /// A unit or length read, `op`.
+    Units(ValueId),
+    /// A string part of the copy `op` (`ConcatParts`), which reads its data,
+    /// length and width.
+    Part(ValueId),
+}
+
+/// The strings `op` reads the header of, and how: the one string of a unit
+/// or length read, or each distinct string part of a copy.
+fn reads_of(func: &Func, op: ValueId) -> Vec<(ValueId, Read)> {
+    let string = |value: ValueId| func.values[value.0 as usize].ty == STRING;
+    match &func.values[op.0 as usize].kind {
+        OpKind::StringUnitAt { string: of, .. } | OpKind::Length(of) if string(*of) => {
+            vec![(*of, Read::Units(op))]
         }
-        _ => None,
+        OpKind::ConcatParts(parts) => {
+            let mut strings: Vec<_> = parts.iter().copied().filter(|&part| string(part)).collect();
+            strings.sort_unstable_by_key(|part| part.0);
+            strings.dedup();
+            strings
+                .into_iter()
+                .map(|part| (part, Read::Part(op)))
+                .collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -174,7 +213,7 @@ fn plan_func(func: &Func, present: &impl Fn(&Func, ValueId) -> bool) -> FuncView
             OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
         )
     });
-    if suspends || !placed().any(|op| read_of(func, op).is_some()) {
+    if suspends || !placed().any(|op| !reads_of(func, op).is_empty()) {
         return views;
     }
     let reachable = super::verify::reachable_blocks(func);
@@ -197,7 +236,7 @@ fn plan_func(func: &Func, present: &impl Fn(&Func, ValueId) -> bool) -> FuncView
         }
     }
     let guards = OnceCell::new();
-    let mut served: FxHashSet<ValueId> = FxHashSet::default();
+    let mut served: FxHashSet<(ValueId, Read)> = FxHashSet::default();
     for found in super::loops::natural_loops(func) {
         if !reachable.contains(&found.header) {
             continue;
@@ -210,24 +249,23 @@ fn plan_func(func: &Func, present: &impl Fn(&Func, ValueId) -> bool) -> FuncView
                 .copied()
         };
         let writes = ops().any(|op| stores(func, op));
-        let mut reads: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
+        let mut reads: FxHashMap<ValueId, Vec<Read>> = FxHashMap::default();
         let mut order = Vec::new();
         for &block in &found.members {
             for &op in &func.blocks[block.0 as usize].ops {
-                let Some(string) = read_of(func, op) else {
-                    continue;
-                };
-                let outside = defined
-                    .get(&string)
-                    .is_some_and(|block| !found.members.contains(block));
-                if served.contains(&op) || !outside {
-                    continue;
+                for (string, read) in reads_of(func, op) {
+                    let outside = defined
+                        .get(&string)
+                        .is_some_and(|block| !found.members.contains(block));
+                    if served.contains(&(string, read)) || !outside {
+                        continue;
+                    }
+                    let entry = reads.entry(string).or_default();
+                    if entry.is_empty() {
+                        order.push(string);
+                    }
+                    entry.push(read);
                 }
-                let entry = reads.entry(string).or_default();
-                if entry.is_empty() {
-                    order.push(string);
-                }
-                entry.push(op);
             }
         }
         // Value order, so the plan does not depend on hashing.
@@ -237,7 +275,10 @@ fn plan_func(func: &Func, present: &impl Fn(&Func, ValueId) -> bool) -> FuncView
                 .get(&string)
                 .is_some_and(|&block| dominates(block, found.entry));
             let reads = reads.remove(&string).unwrap_or_default();
-            let hoisted_anyway = !writes && !reads.iter().any(|&read| checked(func, read));
+            let hoisted_anyway = !writes
+                && !reads
+                    .iter()
+                    .any(|&read| matches!(read, Read::Units(op) if checked(func, op)));
             if !made_before || hoisted_anyway {
                 continue;
             }
@@ -247,7 +288,7 @@ fn plan_func(func: &Func, present: &impl Fn(&Func, ValueId) -> bool) -> FuncView
             if !guarded && !present(func, string) {
                 continue;
             }
-            served.extend(reads.iter().copied());
+            served.extend(reads.iter().map(|&read| (string, read)));
             views.add(
                 View {
                     string,

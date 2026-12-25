@@ -198,6 +198,7 @@ fn span_rule(
                     _ => f64::from(NUMBER_STRING_MAX),
                 }
             }
+            StringFormat::Int32(digits) => f64::from(digits.longest()),
             StringFormat::Bool => 5.0,    // "false"
             StringFormat::BigInt => 40.0, // A signed native i128 has up to 39 digits and a sign.
         }),

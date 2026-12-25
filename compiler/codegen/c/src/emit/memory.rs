@@ -411,6 +411,18 @@ pub(super) fn memory_op(
             )
         }
         OpKind::Length(fragment)
+            if matches!(
+                func.value(*fragment).kind,
+                OpKind::StringFragment {
+                    format: nts_core::hir::StringFormat::Int32(_),
+                    ..
+                }
+            ) =>
+        {
+            let target = c_type(&op.ty, &op.origin)?;
+            format!("{name} = ({target}){}_length;", value_name(*fragment))
+        }
+        OpKind::Length(fragment)
             if matches!(func.value(*fragment).kind, OpKind::StringFragment { .. }) =>
         {
             let target = c_type(&op.ty, &op.origin)?;

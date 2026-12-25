@@ -20,6 +20,7 @@
 //! // expect-ir: all: weigh returns i32
 //! // expect-ir: all: draw param max is integer
 //! // expect-ir: c llvm: units in loops of readString are viewed
+//! // expect-ir: c llvm: concat parts in loops of build are viewed
 //! ```
 //!
 //! Before the colon, the backends it holds on: `all`, or any of `c llvm jvm`. After it, one of these facts:
@@ -35,11 +36,13 @@
 //! | `block params in <fn> are <type>` | every numeric block parameter is |
 //! | `call <callee> in <fn> takes <n> <type> <op>` | every direct call to that exact callee takes exactly that many arguments produced by that operation with that result type |
 //! | `units in loops of <fn> are viewed` | every string unit or length read in a loop reads through a view made at a loop's entry (`hir::string_units`) |
+//! | `concat parts in loops of <fn> are viewed` | every string part a copy in a loop reads, made outside every loop, reads through a view made at a loop's entry |
 //!
 //! `<op>` is the word `nts hir` prints for the operation (`erase`,
 //! `call.virtual`, `toint32`, `object.new`, ...), plus `object.new.heap` and
-//! `object.new.frame` for one placement, and `array.get.checked` and
-//! `array.set.checked` for an access that kept its bounds check.
+//! `object.new.frame` for one placement, `array.get.checked` and
+//! `array.set.checked` for an access that kept its bounds check, and
+//! `str.fragment.int32` for an int32 formatted as scalars.
 //! `call.extern(<helper>)` selects one declared runtime helper; an unknown
 //! helper is a parse error, so a misspelled negative fact cannot pass.
 //! `<type>` is a type as `nts hir`
@@ -124,6 +127,11 @@ pub(crate) enum Fact {
     /// Every unit or length read of a string in a loop is served by a view
     /// made at a loop's entry (`hir::string_units`).
     UnitsViewed {
+        func: String,
+    },
+    /// Every string part, made outside every loop, of a copy in a loop is
+    /// served by a view made at a loop's entry.
+    PartsViewed {
         func: String,
     },
 }
@@ -332,6 +340,9 @@ fn vocabulary() -> Vec<&'static str> {
         "release",
         "str.unit",
         "str.fragment",
+        // An int32 formatted as scalars with its proved digits, which `nts
+        // hir` prints as the fragment's format.
+        "str.fragment.int32",
         "str.concat.parts",
         "global.get",
         "global.set",
@@ -451,6 +462,13 @@ fn named(word: &str, kind: &OpKind) -> bool {
     match (word, kind) {
         ("object.new.heap", OpKind::ObjectNew { frame }) => !frame,
         ("object.new.frame", OpKind::ObjectNew { frame }) => *frame,
+        (
+            "str.fragment.int32",
+            OpKind::StringFragment {
+                format: hir::StringFormat::Int32(_),
+                ..
+            },
+        ) => true,
         ("array.get.checked", OpKind::ArrayGet { checked, .. })
         | ("array.set.checked", OpKind::ArraySet { checked, .. }) => *checked,
         _ => op_word(kind) == word,
@@ -462,10 +480,8 @@ fn external_name(word: &str) -> Option<&str> {
 }
 
 /// Parse one comment's text after `expect-ir:`.
-pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
-    let (before, fact) = text
-        .split_once(':')
-        .ok_or("expected `<backends>: <fact>`, e.g. `all: no erase in sum`")?;
+/// The backends a fact names before its colon, in report order.
+fn backends(before: &str) -> Result<Vec<Backend>, String> {
     let mut backends = Vec::new();
     for word in before.split([' ', ',']).filter(|word| !word.is_empty()) {
         if word == "all" {
@@ -482,6 +498,14 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
     if backends.is_empty() {
         return Err("no backend before the colon".to_owned());
     }
+    Ok(backends)
+}
+
+pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
+    let (before, fact) = text
+        .split_once(':')
+        .ok_or("expected `<backends>: <fact>`, e.g. `all: no erase in sum`")?;
+    let backends = backends(before)?;
     let words: Vec<&str> = fact.split_whitespace().collect();
     let op = |word: &str| -> Result<String, String> {
         if vocabulary().contains(&word)
@@ -543,6 +567,18 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
         ["units", "in", "loops", "of", func, "are", "viewed"] => Fact::UnitsViewed {
             func: (*func).to_owned(),
         },
+        [
+            "concat",
+            "parts",
+            "in",
+            "loops",
+            "of",
+            func,
+            "are",
+            "viewed",
+        ] => Fact::PartsViewed {
+            func: (*func).to_owned(),
+        },
         ["field", .., "is", ty] if words.len() >= 4 => {
             // A layout's name may hold spaces (`Map<string, number>`), so the
             // place is everything between `field` and the last `is`.
@@ -558,7 +594,7 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
         }
         _ => {
             return Err(format!(
-                "`{}` is not a fact: no, count, returns, param, field, block params, call or units",
+                "`{}` is not a fact: no, count, returns, param, field, block params, call, units or concat parts",
                 fact.trim()
             ));
         }
@@ -669,6 +705,9 @@ pub(crate) fn check(program: &hir::Program, fact: &Fact) -> Verdict {
         Fact::UnitsViewed { func } => {
             resolve(program, func, Reach::Own).and_then(|funcs| units_viewed(program, &funcs, func))
         }
+        Fact::PartsViewed { func } => {
+            resolve(program, func, Reach::Own).and_then(|funcs| parts_viewed(program, &funcs, func))
+        }
     };
     result.unwrap_or_else(|unresolved| unresolved)
 }
@@ -749,6 +788,54 @@ fn units_viewed(program: &hir::Program, funcs: &[&Func], named: &str) -> Result<
     if reads == 0 {
         return Err(Verdict::Unresolved(format!(
             "no string unit or length read in a loop of `{named}`"
+        )));
+    }
+    Ok(verdict(&wrong))
+}
+
+/// Whether every string part of a copy in a loop of `funcs`, made in a block
+/// outside every loop, reads through a view made at a loop's entry. A
+/// function with no such part leaves the fact unresolved.
+fn parts_viewed(program: &hir::Program, funcs: &[&Func], named: &str) -> Result<Verdict, Verdict> {
+    let mut parts = 0;
+    let mut wrong = Vec::new();
+    for func in funcs {
+        let cyclic = hir::cfg::cyclic_blocks(func)
+            .map_err(|error| Verdict::Unresolved(format!("{}: {error:?}", func.name)))?;
+        let mut outside = rustc_hash::FxHashSet::default();
+        for (index, block) in func.blocks.iter().enumerate() {
+            let id = hir::BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            if cyclic.is_cyclic(id) == Some(false) {
+                outside.extend(block.params.iter().chain(&block.ops).copied());
+            }
+        }
+        let views = program.string_views.of(func);
+        for (index, block) in func.blocks.iter().enumerate() {
+            let id = hir::BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            if cyclic.is_cyclic(id) != Some(true) {
+                continue;
+            }
+            for &copy in &block.ops {
+                let OpKind::ConcatParts(sources) = &func.value(copy).kind else {
+                    continue;
+                };
+                for &part in sources {
+                    if func.value(part).ty != HirType::Managed(hir::ManagedType::String)
+                        || !outside.contains(&part)
+                    {
+                        continue;
+                    }
+                    parts += 1;
+                    if views.and_then(|views| views.part(copy, part)).is_none() {
+                        wrong.push(format!("%{} of %{} in {}", part.0, copy.0, func.name));
+                    }
+                }
+            }
+        }
+    }
+    if parts == 0 {
+        return Err(Verdict::Unresolved(format!(
+            "no copy in a loop of `{named}` reads a string made outside it"
         )));
     }
     Ok(verdict(&wrong))
@@ -1046,6 +1133,21 @@ mod tests {
             parsed("all: count call.extern(nts_raising) in work == 1").1,
             Fact::Count { op, n: 1, .. } if op == "call.extern(nts_raising)"
         ));
+    }
+
+    #[test]
+    fn the_concat_facts_parse() {
+        let parsed = |text: &str| parse(text).unwrap_or_else(|why| panic!("{text}: {why}"));
+        assert!(matches!(
+            parsed("c llvm: count str.fragment.int32 in run >= 1").1,
+            Fact::Count { op, cmp: Cmp::Ge, n: 1, .. } if op == "str.fragment.int32"
+        ));
+        assert_eq!(
+            parsed("c llvm: concat parts in loops of run are viewed").1,
+            Fact::PartsViewed {
+                func: "run".to_owned()
+            }
+        );
     }
 
     #[test]

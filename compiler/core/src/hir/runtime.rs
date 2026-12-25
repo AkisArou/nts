@@ -2575,6 +2575,7 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_str_concat_write_part", None, None, Raising::NoRaise),
+    ("nts_str_concat_write_u32", None, None, Raising::NoRaise),
     (
         "nts_str_ends_with",
         Some(&[None, None]),
@@ -2829,6 +2830,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_str_trim", None, None, Raising::NoRaise),
     ("nts_str_trim_end", None, None, Raising::NoRaise),
     ("nts_str_trim_start", None, None, Raising::NoRaise),
+    ("nts_str_u32_length", None, None, Raising::NoRaise),
     ("nts_str_word", None, None, Raising::NoRaise),
     ("nts_string_adopt", None, None, Raising::NoRaise),
     ("nts_string_adopt_foreign", None, None, Raising::NoRaise),

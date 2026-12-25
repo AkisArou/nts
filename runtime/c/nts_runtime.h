@@ -4461,6 +4461,14 @@ NTS_ALLOCATES NtsString *nts_str_concat_alloc(uint64_t length, int wide);
 void nts_str_concat_write_part(NtsString *string, uint32_t offset,
                                const void *data, uint32_t length, uint32_t kind,
                                int wide);
+/* An int32's decimal text at a copy, with no descriptor: the digit count of
+ * its magnitude, which the compiler proved to lie in `min..=max`, and the
+ * write of its sign and digits at `offset`. Constant bounds and width fold
+ * the dispatch away. */
+uint32_t nts_str_u32_length(uint32_t magnitude, uint32_t min, uint32_t max);
+void nts_str_concat_write_u32(NtsString *string, uint32_t offset,
+                              uint32_t magnitude, uint32_t length,
+                              uint32_t negative, int wide);
 
 static inline NtsConcatPart nts_concat_part(const NtsString *s) {
   NtsConcatPart part;

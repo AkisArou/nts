@@ -403,6 +403,51 @@ nts_str_concat_write_part(NtsString *string, uint32_t offset, const void *data,
   }
 }
 
+static uint32_t nts_digits10(uint32_t n);
+
+__attribute__((always_inline)) uint32_t nts_str_u32_length(uint32_t magnitude,
+                                                           uint32_t min,
+                                                           uint32_t max) {
+  static const uint32_t powers[10] = {
+      1u,      10u,      100u,      1000u,      10000u,
+      100000u, 1000000u, 10000000u, 100000000u, 1000000000u};
+  uint32_t length;
+  if (min == max) {
+    length = min;
+  } else if (max - min == 1u) {
+    /* One bound left open: one compare, `1 + (n >= 10)` below 100. */
+    length = min + (magnitude >= powers[min]);
+  } else {
+    /* Any wider range: log10 estimated from the bit length (1233 / 4096 is
+     * just under log10 2), then corrected by one compare. `| 1` gives zero
+     * its one digit and moves no magnitude across a power of ten, since
+     * every power of ten past 1 is even. */
+    const uint32_t odd = magnitude | 1u;
+    const uint32_t guess = ((32u - (uint32_t)__builtin_clz(odd)) * 1233u) >> 12;
+    length = guess + (odd >= powers[guess]);
+  }
+#if NTS_POISON || !defined(__OPTIMIZE__)
+  assert(length == nts_digits10(magnitude));
+#endif
+  return length;
+}
+
+__attribute__((always_inline)) void
+nts_str_concat_write_u32(NtsString *string, uint32_t offset, uint32_t magnitude,
+                         uint32_t length, uint32_t negative, int wide) {
+  unsigned char *out = (unsigned char *)string + NTS_STRING_UNITS +
+                       ((size_t)offset << (wide != 0));
+  if (negative != 0u) {
+    if (wide) {
+      *(uint16_t *)out = '-';
+    } else {
+      *out = '-';
+    }
+  }
+  nts_write_u32_digits(out + (wide ? 2u : 1u) * negative, magnitude,
+                       length - negative, wide != 0);
+}
+
 /* A grown copy of `a` with room for `total` units at width `wide`, holding
  * `a`'s units and its length. `a` is left for the caller to retire once it has
  * appended, since what it appends may be read out of `a` itself. */

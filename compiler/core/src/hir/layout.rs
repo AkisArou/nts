@@ -113,6 +113,14 @@ pub const STRING_NUL_FREE: u32 = 1 << 14;
 /// index the words after them.
 pub const RUNTIME_STATIC_STRINGS: u32 = 258;
 
+/// Whether a literal's storage is two bytes a unit: whenever one unit does
+/// not fit a byte. Both native literal emitters store by this rule, and
+/// [`super::string_width`] proves a literal narrow by it.
+#[must_use]
+pub fn string_literal_wide(units: &[u16]) -> bool {
+    units.iter().any(|unit| *unit > 0xFF)
+}
+
 /// Facts known for native literal storage and its UTF-16 contents: exact, as
 /// the runtime trusts a static string's facts without scanning it.
 #[must_use]

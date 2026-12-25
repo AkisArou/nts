@@ -2240,6 +2240,15 @@ fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
                     super::StringFormat::Number => {
                         matches!(input.ty, HirType::Int { .. } | HirType::Float { .. })
                     }
+                    super::StringFormat::Int32(digits) => {
+                        input.ty
+                            == HirType::Int {
+                                bits: 32,
+                                signed: true,
+                            }
+                            && (1..=10).contains(&digits.min)
+                            && (digits.min..=10).contains(&digits.max)
+                    }
                     super::StringFormat::Bool => input.ty == HirType::Bool,
                     super::StringFormat::BigInt => input.ty == HirType::BigInt,
                 });

@@ -72,6 +72,23 @@ pub(super) fn declared_string_literal(probe: &FuncBuilder, name: NodeId) -> Opti
     }
 }
 
+/// The text of an initializer that is a string literal, through
+/// parentheses: `"a"` or `` `a` ``, whose evaluation is its text and nothing
+/// else. Any other expression, even one whose type is a literal, is code.
+pub(super) fn literal_text(probe: &FuncBuilder, initializer: NodeId) -> Option<String> {
+    let literal = probe.through_parentheses(initializer);
+    match probe.kind_of(literal)? {
+        syntax::STRING_LITERAL => declared_string_literal(probe, literal),
+        syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL => probe
+            .node(literal)
+            .text
+            .as_ref()?
+            .as_utf8()
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
 /// Collect what a module declares outside any function.
 ///
 /// A global may hold a managed value. Nothing registers it as a root, because

@@ -116,7 +116,8 @@ use self::module_evaluation::{
     runs_a_static_initializer,
 };
 use self::module_exports::{
-    binding_of, declaration_is_exported, declared_literal, declared_string_literal, publish_surface,
+    binding_of, declaration_is_exported, declared_literal, declared_string_literal, literal_text,
+    publish_surface,
 };
 use self::module_namespaces::{
     dynamic_import_target, is_a_dynamic_import, module_jobs, module_namespace_of,

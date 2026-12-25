@@ -74,6 +74,7 @@ mod small_dispatch;
 pub mod string_limit;
 mod string_storage;
 pub mod string_units;
+pub mod string_width;
 pub mod suspend;
 pub mod tables;
 pub mod tags;
@@ -1282,18 +1283,102 @@ impl ArrayFill {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringFormat {
     Number,
+    /// A signed int32, formatted in decimal with no descriptor in memory:
+    /// its magnitude, sign and length are scalars, bounded by [`Digits`].
+    Int32(Digits),
     Bool,
     BigInt,
 }
 
 impl StringFormat {
     /// Runtime formatter for the fragment, shared by the native emitters.
+    /// An int32's is the length of its magnitude; its digits are written by
+    /// `nts_str_concat_write_u32` at the copy.
     #[must_use]
     pub const fn helper(self) -> &'static str {
         match self {
             Self::Number => "nts_str_number_fragment",
+            Self::Int32(_) => "nts_str_u32_length",
             Self::Bool => "nts_str_bool_fragment",
             Self::BigInt => "nts_str_bigint_fragment",
+        }
+    }
+}
+
+/// What is proved about an int32 fragment's input wherever the fragment
+/// runs: its sign, and how many decimal digits its magnitude has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Digits {
+    pub sign: DigitSign,
+    /// The fewest and most digits of the magnitude, `1..=10`.
+    pub min: u8,
+    pub max: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigitSign {
+    NonNegative,
+    Negative,
+    Either,
+}
+
+impl Digits {
+    /// Nothing proved: any int32.
+    pub const ANY: Self = Self {
+        sign: DigitSign::Either,
+        min: 1,
+        max: 10,
+    };
+
+    /// What a value inside `facts` formats to. Only a whole interval inside
+    /// int32 bounds anything; otherwise [`Self::ANY`].
+    #[must_use]
+    pub fn of(facts: facts::Facts) -> Self {
+        const INT32_MIN: f64 = -2_147_483_648.0;
+        const INT32_MAX: f64 = 2_147_483_647.0;
+        if facts.maybe_nan || !(facts.lo >= INT32_MIN && facts.hi <= INT32_MAX) {
+            return Self::ANY;
+        }
+        // Inside int32 by the test above; the casts are exact.
+        #[allow(clippy::cast_possible_truncation)]
+        let (lo, hi) = (facts.lo.ceil() as i64, facts.hi.floor() as i64);
+        if lo > hi {
+            return Self::ANY;
+        }
+        let digits = |n: u64| -> u8 {
+            let mut count = 1;
+            let mut bound = 10;
+            while n >= bound {
+                count += 1;
+                bound *= 10;
+            }
+            count
+        };
+        let (sign, least, most) = if lo >= 0 {
+            (DigitSign::NonNegative, lo.unsigned_abs(), hi.unsigned_abs())
+        } else if hi < 0 {
+            (DigitSign::Negative, hi.unsigned_abs(), lo.unsigned_abs())
+        } else {
+            // Zero is inside, so the shortest magnitude is one digit.
+            (
+                DigitSign::Either,
+                0,
+                lo.unsigned_abs().max(hi.unsigned_abs()),
+            )
+        };
+        Self {
+            sign,
+            min: digits(least),
+            max: digits(most),
+        }
+    }
+
+    /// The most code units the text can take: digits and a sign.
+    #[must_use]
+    pub const fn longest(self) -> u8 {
+        match self.sign {
+            DigitSign::NonNegative => self.max,
+            DigitSign::Negative | DigitSign::Either => self.max + 1,
         }
     }
 }
@@ -9558,6 +9643,7 @@ fn prepare_lowered(
         let lengths = bounds::ProgramLengths::of(&program, &analyses);
         for (func, analysis) in program.funcs.iter_mut().zip(&analyses) {
             checks_removed += bounds::eliminate_checks(func, analysis, &lengths);
+            concat::format_int32_fragments(func, analysis);
         }
         // **This pass narrows, so something has to reconcile after it.**
         //
