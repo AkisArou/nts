@@ -45,6 +45,10 @@ pub struct ProgramLengths {
     /// one type is known to miss a field read through another. `Default`
     /// knows none, and then every field write may store every field.
     pub storage: FieldStorage,
+    /// What may write a module binding or a field, so two reads of one slot
+    /// are known to load one array ([`Reads`]). `Default` says every call
+    /// may.
+    pub(super) writes: super::cse::SlotWrites,
 }
 
 impl ProgramLengths {
@@ -54,6 +58,7 @@ impl ProgramLengths {
             fields: super::fields::lengths(program, analyses),
             views_hold: !buffers_can_move(program),
             storage: FieldStorage::of(program),
+            writes: super::cse::SlotWrites::of(program),
         }
     }
 }
@@ -132,7 +137,8 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
     // Read once. Clearing a `checked` flag below changes no value's operands,
     // and each question reads the readers' kinds as they are then.
     let readers = super::ArrayReaders::new();
-    for access in checked_accesses(func, analysis.growable(), &lengths.storage) {
+    let reads = Reads::of(func, lengths);
+    for access in checked_accesses(func, analysis.growable(), &reads) {
         let Access {
             at,
             value,
@@ -146,6 +152,7 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
                 func,
                 analysis,
                 lengths,
+                &reads,
                 &least,
                 &readers,
                 at,
@@ -210,7 +217,7 @@ struct Access {
 /// per block. See [`may_move_a_length`]. An array's length moves only where
 /// some array can change length at all; a view's, wherever a call could detach
 /// or resize its buffer, which no array-length question asks.
-fn checked_accesses(func: &Func, growable: bool, storage: &FieldStorage) -> Vec<Access> {
+fn checked_accesses(func: &Func, growable: bool, reads: &Reads) -> Vec<Access> {
     let mut accesses = Vec::new();
     let mut read = read_slots(func);
     for (index, block) in func.blocks.iter().enumerate() {
@@ -254,7 +261,7 @@ fn checked_accesses(func: &Func, growable: bool, storage: &FieldStorage) -> Vec<
                 guards_hold: !moved || (!growable && !view),
                 read_before: slots
                     .iter()
-                    .any(|&(of, at)| at == index_value && same_array(func, storage, of, array)),
+                    .any(|&(of, at)| at == index_value && reads.same_array(of, array)),
             });
             stopping_read(func, *value, &mut slots);
         }
@@ -385,11 +392,11 @@ pub(super) fn captured_store_may_make_holes(
     func: &Func,
     is_capture: impl Fn(ValueId) -> bool,
 ) -> bool {
-    // No program-wide storage table here: `Default` lets every field write
-    // store every field, so two reads are the same array only when nothing
-    // writes that field at all.
+    // No program here: `Default` lets every field write store every field
+    // and every call store anything.
     let lengths = ProgramLengths::default();
-    let mut candidates = checked_accesses(func, true, &lengths.storage)
+    let reads = Reads::of(func, &lengths);
+    let mut candidates = checked_accesses(func, true, &reads)
         .into_iter()
         .filter(|access| {
             matches!(func.value(access.value).kind, OpKind::ArraySet { .. })
@@ -416,11 +423,12 @@ pub(super) fn captured_store_may_make_holes(
     let least = super::loops::least_lengths(func, &analysis);
     let readers = super::ArrayReaders::new();
     candidates.any(|access| {
-        !appends_at_current_length(func, &lengths.storage, &access)
+        !appends_at_current_length(func, &reads, &access)
             && !provably_in_bounds(
                 func,
                 &analysis,
                 &lengths,
+                &reads,
                 &least,
                 &readers,
                 access.at,
@@ -431,9 +439,9 @@ pub(super) fn captured_store_may_make_holes(
     })
 }
 
-fn appends_at_current_length(func: &Func, storage: &FieldStorage, access: &Access) -> bool {
+fn appends_at_current_length(func: &Func, reads: &Reads, access: &Access) -> bool {
     if !matches!(func.value(access.index).kind, OpKind::Length(array)
-        if same_array(func, storage, array, access.array))
+        if reads.same_array(array, access.array))
     {
         return false;
     }
@@ -497,7 +505,8 @@ pub fn prove_stores_cannot_grow(
         // it, and nothing here changes it.
         let least = std::cell::OnceCell::new();
         let readers = super::ArrayReaders::new();
-        for access in checked_accesses(func, false, &lengths.storage) {
+        let reads = Reads::of(func, &lengths);
+        for access in checked_accesses(func, false, &reads) {
             if !super::store_may_grow(func, &func.values[access.value.0 as usize].kind) {
                 continue;
             }
@@ -506,6 +515,7 @@ pub fn prove_stores_cannot_grow(
                     func,
                     analysis,
                     &lengths,
+                    &reads,
                     least.get_or_init(|| super::loops::least_lengths(func, analysis)),
                     &readers,
                     access.at,
@@ -535,6 +545,7 @@ fn provably_in_bounds(
     func: &Func,
     analysis: &Analysis,
     lengths: &ProgramLengths,
+    reads: &Reads,
     least: &super::loops::LeastLengths,
     readers: &super::ArrayReaders,
     at: BlockId,
@@ -577,7 +588,7 @@ fn provably_in_bounds(
     let growable = analysis.growable();
     guards_hold
         && analysis.guarded_by(at, index, |candidate| {
-            names_the_length_of(func, &lengths.storage, readers, growable, array, candidate)
+            names_the_length_of(func, reads, readers, growable, array, candidate)
         })
 }
 
@@ -697,6 +708,42 @@ fn may_move_a_length(kind: &OpKind) -> bool {
     }
 }
 
+/// Which values name the same array: one value, or two reads of one module
+/// binding or one object's field that load the same reference.
+///
+/// Two loads of one slot are two SSA values and one array. `for (i = 0; i <
+/// A.length; i++) A[i]` reads a module-level `A` twice, once for the length
+/// and once for the element, so comparing the ids alone left every bounds
+/// check standing -- while the identical loop over a *parameter* had none,
+/// because there the array is one value. `this.bodies` read for the bound
+/// and again for the element is the same (`awfy-nbody`).
+///
+/// Two reads are one where nothing between them, on any path, may write the
+/// slot ([`super::cse::same_slot_reads`]): a store between them could leave
+/// a shorter array there, and then the length proved of the first does not
+/// bound the second.
+struct Reads {
+    answered: rustc_hash::FxHashMap<ValueId, ValueId>,
+}
+
+impl Reads {
+    fn of(func: &Func, lengths: &ProgramLengths) -> Self {
+        Self {
+            answered: super::cse::same_slot_reads(func, &lengths.writes, &|written, read| {
+                lengths.storage.may_store(written, read)
+            }),
+        }
+    }
+
+    fn read(&self, value: ValueId) -> ValueId {
+        self.answered.get(&value).copied().unwrap_or(value)
+    }
+
+    fn same_array(&self, a: ValueId, b: ValueId) -> bool {
+        self.read(a) == self.read(b)
+    }
+}
+
 /// Whether a value *is* this array's length, however it is spelled.
 ///
 /// `Length(a)` is the obvious spelling. The other one is the value `a` was
@@ -713,109 +760,9 @@ fn may_move_a_length(kind: &OpKind) -> bool {
 ///
 /// Only where the allocated length is exact: a growable array's length is what
 /// `push` has made it, not what it was asked for.
-/// Whether two values name the same array.
-///
-/// Two loads of one global are two SSA values and one array.
-/// `for (i = 0; i < A.length; i++) A[i]` reads a module-level `A` twice, once
-/// for the length and once for the element, so comparing the ids alone left
-/// every bounds check standing -- while the identical loop over a *parameter*
-/// had none, because there the array is one value.
-///
-/// Sound while nothing writes that global. A store between the two reads could
-/// leave a shorter array in the slot, and then the length proved of the first
-/// does not bound the second. Asked of the whole function rather than of the
-/// span between them, which is coarser and needs no order.
-fn same_array(func: &Func, storage: &FieldStorage, a: ValueId, b: ValueId) -> bool {
-    if a == b {
-        return true;
-    }
-    match (
-        &func.values[a.0 as usize].kind,
-        &func.values[b.0 as usize].kind,
-    ) {
-        (OpKind::GlobalGet(one), OpKind::GlobalGet(two)) => {
-            one == two
-                && !func
-                    .values
-                    .iter()
-                    .any(|op| matches!(op.kind, OpKind::GlobalSet { global, .. } if global == *one))
-        }
-        // And two reads of one **field**, which is the same sentence the
-        // paragraph above writes about a global and which this function
-        // implemented for only one of them.
-        //
-        //     for (let i = 0; i < this.bodies.length; i += 1) {
-        //       const b = this.bodies[i];
-        //
-        // `this.bodies` is read twice -- once for the bound, once for the
-        // element -- so the ids differ and every check stood, while the
-        // identical loop through `const items = this.bodies` had none. The JVM
-        // lane found it in `awfy-nbody`'s AOT code: 982 bytes against the
-        // reference's 647 on identical arithmetic, with 3 `invoke-static` to
-        // `NtsRuntime.bounds` and 2 `pThrowArrayBounds` in the innermost loop,
-        // and the `unchecked` read beside them proving the prover works when it
-        // can see.
-        (
-            OpKind::FieldGet {
-                object: one,
-                field: first,
-            },
-            OpKind::FieldGet {
-                object: two,
-                field: second,
-            },
-        ) => {
-            if one != two || first != second {
-                return false;
-            }
-            let read = (&func.values[one.0 as usize].ty, *first);
-            // Sound while nothing writes that field. Asked of the whole
-            // function rather than of the span between the reads -- coarser,
-            // and needs no order, which is the choice the global arm already
-            // made.
-            //
-            // A write counts when it may store the same *storage*, whatever
-            // type it is written through: `s.items = shorter` through a
-            // `Sub` replaces the array `b.items` read through a `Box` when
-            // `b` is that `Sub`. Asking for the holder's exact type let that
-            // write by, and a store proven by the first read then wrote past
-            // the shorter array's end. The storage still tells fields apart:
-            // `body.vx = ...` writes a `Body`'s field 0 and does not veto a
-            // proof about an `NBodySystem`'s field 0, which is every
-            // interesting loop.
-            let written = func.values.iter().any(|op| match &op.kind {
-                OpKind::FieldSet { object, field, .. } => {
-                    storage.may_store((&func.values[object.0 as usize].ty, *field), read)
-                }
-                OpKind::OpenFieldSet { arms, .. } => arms.iter().any(|arm| {
-                    storage.may_store(
-                        (
-                            &HirType::Managed(super::ManagedType::Object(arm.ty)),
-                            arm.field,
-                        ),
-                        read,
-                    )
-                }),
-                _ => false,
-            });
-            // And while the object does not reach a call, which could write the
-            // field from the other side. The global arm does not ask this and
-            // is exposed to the same thing through a callee; this one asks
-            // because the shape it exists for -- a receiver in a loop -- calls
-            // more often than a module global is assigned.
-            let escapes = func
-                .values
-                .iter()
-                .any(|op| matches!(&op.kind, OpKind::Call { args, .. } if args.contains(one)));
-            !written && !escapes
-        }
-        _ => false,
-    }
-}
-
 fn names_the_length_of(
     func: &Func,
-    storage: &FieldStorage,
+    reads: &Reads,
     readers: &super::ArrayReaders,
     growable: bool,
     array: ValueId,
@@ -823,7 +770,7 @@ fn names_the_length_of(
 ) -> bool {
     let candidate = widened_from(func, candidate);
     if let OpKind::Length(of) = func.values[candidate.0 as usize].kind
-        && same_array(func, storage, of, array)
+        && reads.same_array(of, array)
     {
         return true;
     }
@@ -838,7 +785,7 @@ fn names_the_length_of(
     } = &func.values[candidate.0 as usize].kind
         && name == "nts_view_length"
         && let [of] = args[..]
-        && same_array(func, storage, of, array)
+        && reads.same_array(of, array)
     {
         return true;
     }

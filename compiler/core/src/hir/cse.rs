@@ -207,22 +207,7 @@ pub fn reads_once(func: &mut Func) -> usize {
             visit(&mut walk, &first, child, &made, &rejected);
         }
     }
-    if replaced.is_empty() {
-        return 0;
-    }
-    let of = |value: ValueId| replaced.get(&value).copied().unwrap_or(value);
-    for index in 0..func.values.len() {
-        let mut kind = func.values[index].kind.clone();
-        substitute(&mut kind, of);
-        func.values[index].kind = kind;
-    }
-    for block in &mut func.blocks {
-        substitute_terminator(&mut block.terminator, of);
-    }
-    for obligation in &mut func.obligations {
-        obligation.value = of(obligation.value);
-    }
-    replaced.len()
+    rename(func, &replaced)
 }
 
 /// A string field no code writes once its object is built.
@@ -337,12 +322,17 @@ pub(super) fn settled_reads_once(program: &mut Program, roots: Roots<'_>) -> usi
     // none does not pay for the answer.
     let plans: Vec<Vec<Plan>> = {
         let settled = OnceCell::new();
+        let around = Around::of(program);
         program
             .funcs
             .iter()
             .map(|func| {
                 if reads_a_string_field(func) {
-                    plan(func, settled.get_or_init(|| Settled::of(program, roots)))
+                    plan(
+                        func,
+                        settled.get_or_init(|| Settled::of(program, roots)),
+                        around,
+                    )
                 } else {
                     Vec::new()
                 }
@@ -376,26 +366,167 @@ enum Kept {
     Existing(ValueId),
 }
 
-/// Whether `op` calls a runtime helper that may store and is handed an
-/// object or an erased value: it could write a field through it, which no
-/// `FieldSet` in the program shows.
-fn writes_through(func: &Func, op: ValueId) -> bool {
-    match &func.values[op.0 as usize].kind {
-        OpKind::Call {
-            callee: super::Callee::External(name),
-            args,
-            ..
-        } => {
-            !super::runtime::reads_only(name)
-                && args.iter().any(|arg| {
+/// What the program around a function says about its calls: whether its
+/// entry ends the process on an uncaught throw, and whether giving up a value
+/// can run foreign code. The same two facts ownership asks
+/// ([`super::own::mutating`]).
+#[derive(Clone, Copy)]
+struct Around {
+    exit: super::memory::outcomes::Exit,
+    foreign_counts: bool,
+}
+
+impl Around {
+    fn of(program: &Program) -> Self {
+        Self {
+            exit: super::memory::outcomes::Exit::of(program),
+            foreign_counts: super::own::holds_foreign_counts(program),
+        }
+    }
+}
+
+/// What an operation may do to a slot a read made before it loaded.
+///
+/// One vocabulary for every read this file makes once: a settled field read
+/// ([`settled_reads_once`]) asks only whether a helper may store through what
+/// it is handed and whether the function suspends, since nothing but an
+/// initializer stores a settled slot; a module binding or field read
+/// ([`same_slot_reads`]) asks all of it.
+enum Effect<'f> {
+    /// Writes no slot: a read across it still answers.
+    Nothing,
+    /// Stores this module binding, and nothing else.
+    Global(u32),
+    /// Stores these fields, each through an object of the type given.
+    Fields(Vec<(HirType, u32)>),
+    /// Calls a function of this program, which writes what its body and its
+    /// callees store ([`super::own::mutating`] says whether any of them does).
+    Calls(&'f str),
+    /// A runtime helper that may store, handed an object or an erased value:
+    /// it could write a field through it, which no `FieldSet` in the program
+    /// shows, or run the program's code (an implicit `toString`, a getter, a
+    /// comparator).
+    Through,
+    /// Code nothing here can see runs: a dispatch or a closure call, whose
+    /// callee is not one function; a native function; a helper that may store
+    /// and is handed nothing to store through, which may still call back into
+    /// the program (a job queue, a timer); a store through a native pointer;
+    /// a release; a validation that stays effectful.
+    Runs,
+    /// Other code runs before the function goes on: an `await`, a `yield`, a
+    /// suspension.
+    Suspends,
+}
+
+fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
+    let kind = &func.values[op.0 as usize].kind;
+    match kind {
+        OpKind::GlobalSet { global, .. } => Effect::Global(*global),
+        OpKind::FieldSet { object, field, .. } => {
+            Effect::Fields(vec![(func.values[object.0 as usize].ty.clone(), *field)])
+        }
+        OpKind::OpenFieldSet { arms, .. } => Effect::Fields(
+            arms.iter()
+                .map(|arm| (HirType::Managed(ManagedType::Object(arm.ty)), arm.field))
+                .collect(),
+        ),
+        OpKind::Call { callee, args, .. } => match callee {
+            super::Callee::Direct(name) => Effect::Calls(name),
+            super::Callee::External(name) => {
+                if around.exit.terminates(kind)
+                    || super::runtime::leaves_slots_untouched(name, around.foreign_counts)
+                {
+                    Effect::Nothing
+                } else if args.iter().any(|arg| {
                     matches!(
                         func.values[arg.0 as usize].ty,
                         HirType::Erased | HirType::Managed(ManagedType::Object(_))
                     )
-                })
-        }
-        _ => false,
+                }) {
+                    Effect::Through
+                } else {
+                    Effect::Runs
+                }
+            }
+            super::Callee::Native(_)
+            | super::Callee::Virtual { .. }
+            | super::Callee::Closure { .. } => Effect::Runs,
+        },
+        OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. } => Effect::Suspends,
+        OpKind::NativeStore { .. }
+        | OpKind::NativeBitStore { .. }
+        | OpKind::NativeCopy { .. }
+        | OpKind::NativeFree { .. }
+        | OpKind::Release { .. }
+        | OpKind::Validation { .. }
+        | OpKind::PromiseSubscribe { .. } => Effect::Runs,
+        // Every other operation stores no slot and runs no code. Listed, so a
+        // new operation has to be placed here before it compiles. An element
+        // store writes an element, which no read here loads.
+        OpKind::StringFragment { .. }
+        | OpKind::ConcatParts { .. }
+        | OpKind::Optional { .. }
+        | OpKind::OptionalDefined { .. }
+        | OpKind::OptionalPayload { .. }
+        | OpKind::ConstHandle { .. }
+        | OpKind::NativeLoad { .. }
+        | OpKind::NativeLocal { .. }
+        | OpKind::ObjcClass { .. }
+        | OpKind::ObjcSelector { .. }
+        | OpKind::NativeSizeOf { .. }
+        | OpKind::NativeMalloc { .. }
+        | OpKind::NativePointerBits { .. }
+        | OpKind::NativeStringView { .. }
+        | OpKind::NativeIndexAddress { .. }
+        | OpKind::NativeFieldAddress { .. }
+        | OpKind::NativeBitLoad { .. }
+        | OpKind::NativeBridge { .. }
+        | OpKind::NativeBlock { .. }
+        | OpKind::DelegateInvoke { .. }
+        | OpKind::Param { .. }
+        | OpKind::BlockParam { .. }
+        | OpKind::ConstInt { .. }
+        | OpKind::ConstFloat { .. }
+        | OpKind::DispatchSlot { .. }
+        | OpKind::ConstBool { .. }
+        | OpKind::ConstString { .. }
+        | OpKind::RegExpMatcher { .. }
+        | OpKind::Provided { .. }
+        | OpKind::ConstTemplate { .. }
+        | OpKind::Erase { .. }
+        | OpKind::TagOf { .. }
+        | OpKind::Unerase { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Convert { .. }
+        | OpKind::FieldView { .. }
+        | OpKind::Return { .. }
+        | OpKind::ArrayNew { .. }
+        | OpKind::Length { .. }
+        | OpKind::ArrayGet { .. }
+        | OpKind::Retain { .. }
+        | OpKind::StringUnitAt { .. }
+        | OpKind::GlobalGet { .. }
+        | OpKind::ConstNull
+        | OpKind::ConstUndefined
+        | OpKind::RefusedString
+        | OpKind::ObjectNew { .. }
+        | OpKind::CellReady { .. }
+        | OpKind::ClosureStatic
+        | OpKind::InstanceOf { .. }
+        | OpKind::ViewOfClass { .. }
+        | OpKind::FieldGet { .. }
+        | OpKind::SharedFieldGet { .. }
+        | OpKind::OpenFieldGet { .. }
+        | OpKind::ArraySet { .. } => Effect::Nothing,
     }
+}
+
+/// Whether `op` calls a runtime helper that may store and is handed an
+/// object or an erased value: it could write a field through it, which no
+/// `FieldSet` in the program shows.
+fn writes_through(func: &Func, op: ValueId, around: Around) -> bool {
+    matches!(effect(func, op, around), Effect::Through)
 }
 
 /// Ops that dereference their object operand.
@@ -428,7 +559,7 @@ fn reads_a_string_field(func: &Func) -> bool {
 /// A settled read's identity: its object, its field and the type it reads.
 type Key = (ValueId, u32, HirType);
 
-fn plan(func: &Func, settled: &Settled<'_>) -> Vec<Plan> {
+fn plan(func: &Func, settled: &Settled<'_>, around: Around) -> Vec<Plan> {
     let receiver_layout = if func.initializes_receiver {
         let Some(layout) = parameter(func, 0).and_then(|receiver| {
             settled
@@ -442,16 +573,11 @@ fn plan(func: &Func, settled: &Settled<'_>) -> Vec<Plan> {
     } else {
         None
     };
-    let suspends = placed(func).any(|op| {
-        matches!(
-            func.values[op.0 as usize].kind,
-            OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. }
-        )
-    });
+    let suspends = placed(func).any(|op| matches!(effect(func, op, around), Effect::Suspends));
     if suspends {
         return Vec::new();
     }
-    let planner = Planner::new(func, settled, receiver_layout);
+    let planner = Planner::new(func, settled, receiver_layout, around);
     if !placed(func).any(|op| planner.candidate(op).is_some()) {
         return Vec::new();
     }
@@ -460,7 +586,7 @@ fn plan(func: &Func, settled: &Settled<'_>) -> Vec<Plan> {
     // A read dominated by an identical one, along the dominator tree. Not
     // past a helper that could store through what it is handed: where one is
     // placed at all, the chain is left alone.
-    if !placed(func).any(|op| writes_through(func, op)) {
+    if !placed(func).any(|op| writes_through(func, op, around)) {
         plans.extend(planner.twins(&taken));
     }
     plans
@@ -476,13 +602,19 @@ struct Planner<'f> {
     func: &'f Func,
     settled: &'f Settled<'f>,
     receiver_layout: Option<usize>,
+    around: Around,
     reachable: FxHashSet<BlockId>,
     idom: Vec<Option<BlockId>>,
     defined: FxHashMap<ValueId, BlockId>,
 }
 
 impl<'f> Planner<'f> {
-    fn new(func: &'f Func, settled: &'f Settled<'f>, receiver_layout: Option<usize>) -> Self {
+    fn new(
+        func: &'f Func,
+        settled: &'f Settled<'f>,
+        receiver_layout: Option<usize>,
+        around: Around,
+    ) -> Self {
         let reachable = super::verify::reachable_blocks(func);
         let idom = super::verify::dominators_with_rejections(func, &reachable);
         let mut defined: FxHashMap<ValueId, BlockId> = FxHashMap::default();
@@ -496,6 +628,7 @@ impl<'f> Planner<'f> {
             func,
             settled,
             receiver_layout,
+            around,
             reachable,
             idom,
             defined,
@@ -562,7 +695,7 @@ impl<'f> Planner<'f> {
                     .flat_map(|block| &func.blocks[block.0 as usize].ops)
                     .copied()
             };
-            if ops().any(|op| writes_through(func, op)) {
+            if ops().any(|op| writes_through(func, op, self.around)) {
                 continue;
             }
             let mut reads: FxHashMap<Key, Vec<ValueId>> = FxHashMap::default();
@@ -696,6 +829,307 @@ fn apply(func: &mut Func, plans: Vec<Plan>) -> usize {
             replaced.insert(op, kept);
         }
     }
+    rename(func, &replaced)
+}
+
+/// Whether a field store through the first `(type, field)` may store the
+/// field read through the second.
+pub(super) type MayStore<'s> = dyn Fn((&HirType, u32), (&HirType, u32)) -> bool + 's;
+
+/// Which reads of a module binding or a field load what an earlier one did.
+///
+/// **Two reads of one slot are two values.** `for (let k = 0; k <
+/// out.length; k++) h += out.charCodeAt(k)` over a module-scope `out` reads
+/// the binding for the bound and again for the unit, and a bound proved of
+/// the first says nothing about the second unless something says the two are
+/// one string. A field read twice off one object is the same question
+/// (`this.bodies.length`, then `this.bodies[i]`). [`super::bounds`] asks it,
+/// and this answers.
+///
+/// A read is answered by an identical one made before it on every path, with
+/// nothing between that may write the slot ([`Effect`]):
+///
+/// - a store to that binding, or to a field whose storage the read's may
+///   share (the caller's `may_store`: a store through a base layout lands in
+///   every layout sharing its prefix);
+/// - a call into the program whose callee, or a callee of its, stores
+///   anything at all ([`super::own::mutating`], the summary ownership asks);
+/// - a dispatch, a closure call, a native function, or a runtime helper that
+///   may store, which may run code that stores (an implicit `toString`, a
+///   getter, a comparator);
+/// - an `await`, a `yield` or a suspension, after which other code has run;
+///   and a handler an `await` rejects into starts with nothing read.
+///
+/// **A dataflow, not the dominator tree.** A read in a block that dominates
+/// another is not enough: a write on a branch that rejoins, or on a loop's
+/// back edge, lies on a path between the two without lying on the tree. Each
+/// block starts from what every predecessor leaves read, by the same value;
+/// a predecessor not yet seen in the iteration is assumed to agree, so a read
+/// before a loop answers the reads inside it when nothing in the loop writes.
+/// The state is the slots the function reads more than once, each held by the
+/// read that answers it: a set per block over those slots, not the module's
+/// globals.
+///
+/// **An answer, not a rewrite.** The reads stay where the program made them.
+/// Replacing the later read by the earlier one makes one counted value live
+/// across every block between them, where each read was a borrow good for
+/// its own block; ownership then counts the one value on every path, and a
+/// call anywhere in its reach makes it a retain and a release on each round
+/// of a loop (`awfy-richards`' `this.currentTask`, `json-stringify-doc`'s
+/// `value.kind`). What a later pass needs is to know the two are one, and
+/// that is what this says.
+pub(super) fn same_slot_reads(
+    func: &Func,
+    writes: &SlotWrites,
+    may_store: &MayStore<'_>,
+) -> FxHashMap<ValueId, ValueId> {
+    Slots::of(func).map_or_else(FxHashMap::default, |slots| {
+        slots.answered(func, &Writers { writes, may_store })
+    })
+}
+
+/// What may write a slot, across the whole program: the effect vocabulary's
+/// facts about the program, and which of its functions may store.
+pub(super) struct SlotWrites {
+    around: Around,
+    /// The functions whose call may store ([`super::own::mutating`]); `None`
+    /// where nobody asked, and then every call into the program may.
+    mutates: Option<FxHashSet<String>>,
+}
+
+impl SlotWrites {
+    pub(super) fn of(program: &Program) -> Self {
+        let around = Around::of(program);
+        Self {
+            around,
+            mutates: Some(super::own::mutating(program, around.exit, around.foreign_counts).0),
+        }
+    }
+
+    fn calls_may_store(&self, name: &str) -> bool {
+        self.mutates
+            .as_ref()
+            .is_none_or(|mutates| mutates.contains(name))
+    }
+}
+
+/// Without a program, every call may store and an uncaught throw may resume.
+impl Default for SlotWrites {
+    fn default() -> Self {
+        Self {
+            around: Around {
+                exit: super::memory::outcomes::Exit::Unknown,
+                foreign_counts: true,
+            },
+            mutates: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for SlotWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotWrites")
+            .field("mutates", &self.mutates.as_ref().map(FxHashSet::len))
+            .finish_non_exhaustive()
+    }
+}
+
+/// A slot a read loads: a module binding, or a field of one object, with the
+/// type the read answers in.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Slot {
+    Global(u32, HirType),
+    Field(ValueId, u32, HirType),
+}
+
+fn slot_of(func: &Func, op: ValueId) -> Option<Slot> {
+    let value = &func.values[op.0 as usize];
+    match value.kind {
+        OpKind::GlobalGet(global) => Some(Slot::Global(global, value.ty.clone())),
+        OpKind::FieldGet { object, field } => Some(Slot::Field(object, field, value.ty.clone())),
+        _ => None,
+    }
+}
+
+/// What decides whether an operation writes a slot: the program's facts, and
+/// whether a field store through one type may store a field read through
+/// another.
+struct Writers<'w> {
+    writes: &'w SlotWrites,
+    may_store: &'w MayStore<'w>,
+}
+
+/// The slots one function reads more than once, numbered, and its control
+/// flow: what the dataflow runs over.
+struct Slots {
+    index: FxHashMap<Slot, u32>,
+    /// Each tracked slot, by its number.
+    tracked: Vec<Slot>,
+    reachable: FxHashSet<BlockId>,
+}
+
+/// What is read on entry to a point: each tracked slot's number with the
+/// read that answers it, in number order. `None` in a block's place is a
+/// block the iteration has not reached, which agrees with anything.
+type Held = Vec<(u32, ValueId)>;
+
+impl Slots {
+    fn of(func: &Func) -> Option<Self> {
+        let reachable = super::verify::reachable_blocks(func);
+        let mut seen: FxHashMap<Slot, u32> = FxHashMap::default();
+        for block in &reachable {
+            for &op in &func.blocks[block.0 as usize].ops {
+                if let Some(slot) = slot_of(func, op) {
+                    *seen.entry(slot).or_default() += 1;
+                }
+            }
+        }
+        let mut slots: Vec<Slot> = seen
+            .into_iter()
+            .filter(|(_, reads)| *reads > 1)
+            .map(|(slot, _)| slot)
+            .collect();
+        if slots.is_empty() {
+            return None;
+        }
+        // In a fixed order, so the numbering does not depend on a hash.
+        slots.sort_by_key(|slot| match slot {
+            Slot::Global(global, _) => (0, *global, 0),
+            Slot::Field(object, field, _) => (1, object.0, *field),
+        });
+        let index = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(at, slot)| Some((slot.clone(), u32::try_from(at).ok()?)))
+            .collect();
+        Some(Self {
+            index,
+            tracked: slots,
+            reachable,
+        })
+    }
+
+    /// Each read an identical one answers, by the read that answers it.
+    fn answered(&self, func: &Func, writers: &Writers<'_>) -> FxHashMap<ValueId, ValueId> {
+        let blocks = func.blocks.len();
+        let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); blocks];
+        // A handler an `await` rejects into is entered from the middle of a
+        // block, after the `await` gave every read up.
+        let mut fresh: FxHashSet<BlockId> = std::iter::once(BlockId(0)).collect();
+        for &block in &self.reachable {
+            for target in func.blocks[block.0 as usize].terminator.successors() {
+                predecessors[target.0 as usize].push(block);
+            }
+            for &op in &func.blocks[block.0 as usize].ops {
+                if let OpKind::Await {
+                    rejects_to: Some(rejection),
+                    ..
+                } = &func.values[op.0 as usize].kind
+                {
+                    fresh.insert(rejection.handler);
+                }
+            }
+        }
+        let order: Vec<BlockId> = super::flow::reverse_postorder(func)
+            .into_iter()
+            .filter(|block| self.reachable.contains(block))
+            .collect();
+        let mut leaves: Vec<Option<Held>> = vec![None; blocks];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &block in &order {
+                let Some(held) = entering(block, &fresh, &predecessors, &leaves) else {
+                    continue;
+                };
+                let left = self.through(func, block, held, writers, &mut |_, _| {});
+                if leaves[block.0 as usize].as_ref() != Some(&left) {
+                    leaves[block.0 as usize] = Some(left);
+                    changed = true;
+                }
+            }
+        }
+        let mut answered = FxHashMap::default();
+        for &block in &order {
+            if let Some(held) = entering(block, &fresh, &predecessors, &leaves) {
+                self.through(func, block, held, writers, &mut |read, by| {
+                    answered.insert(read, by);
+                });
+            }
+        }
+        answered
+    }
+
+    /// What `block` leaves read, given what is read on entry, telling
+    /// `answer` each read an earlier one answers.
+    fn through(
+        &self,
+        func: &Func,
+        block: BlockId,
+        mut held: Held,
+        writers: &Writers<'_>,
+        answer: &mut dyn FnMut(ValueId, ValueId),
+    ) -> Held {
+        for &op in &func.blocks[block.0 as usize].ops {
+            if let Some(&at) = slot_of(func, op).and_then(|slot| self.index.get(&slot)) {
+                match held.binary_search_by_key(&at, |&(slot, _)| slot) {
+                    Ok(found) => answer(op, held[found].1),
+                    Err(place) => held.insert(place, (at, op)),
+                }
+                continue;
+            }
+            match effect(func, op, writers.writes.around) {
+                Effect::Nothing => {}
+                Effect::Global(global) => held.retain(|&(at, _)| {
+                    !matches!(self.tracked[at as usize], Slot::Global(read, _) if read == global)
+                }),
+                Effect::Fields(stores) => held.retain(|&(at, _)| {
+                    let Slot::Field(object, field, _) = &self.tracked[at as usize] else {
+                        return true;
+                    };
+                    let read = (&func.values[object.0 as usize].ty, *field);
+                    !stores
+                        .iter()
+                        .any(|(ty, stored)| (writers.may_store)((ty, *stored), read))
+                }),
+                Effect::Calls(name) => {
+                    if writers.writes.calls_may_store(name) {
+                        held.clear();
+                    }
+                }
+                Effect::Through | Effect::Runs | Effect::Suspends => held.clear(),
+            }
+        }
+        held
+    }
+}
+
+/// What is read on entry to `block`: what every predecessor the
+/// iteration has reached leaves read, by the same value.
+fn entering(
+    block: BlockId,
+    fresh: &FxHashSet<BlockId>,
+    predecessors: &[Vec<BlockId>],
+    leaves: &[Option<Held>],
+) -> Option<Held> {
+    if fresh.contains(&block) {
+        return Some(Held::new());
+    }
+    let mut reached = predecessors[block.0 as usize]
+        .iter()
+        .filter_map(|pred| leaves[pred.0 as usize].as_ref());
+    let mut held = reached.next()?.clone();
+    for other in reached {
+        held.retain(|entry| other.binary_search(entry).is_ok());
+    }
+    Some(held)
+}
+
+/// Replace each read by the one that answers it, returning how many.
+fn rename(func: &mut Func, replaced: &FxHashMap<ValueId, ValueId>) -> usize {
+    if replaced.is_empty() {
+        return 0;
+    }
     let of = |value: ValueId| replaced.get(&value).copied().unwrap_or(value);
     for index in 0..func.values.len() {
         let mut kind = func.values[index].kind.clone();
@@ -786,6 +1220,187 @@ mod tests {
                 panic!("fixture comparison")
             };
             assert_eq!((lhs, rhs), (ValueId(1), ValueId(3)));
+        }
+    }
+
+    /// A function of `values` and `blocks` with no parameters, named `name`.
+    fn bare(name: &str, values: Vec<Op>, blocks: Vec<Block>) -> Func {
+        Func {
+            name: name.to_owned(),
+            params: Vec::new(),
+            return_type: HirType::Void,
+            written_return: None,
+            validation: None,
+            written_return_elements: Vec::new(),
+            result_absent: Absent::Impossible,
+            values,
+            blocks,
+            origin: origin(),
+            exported: false,
+            raises: false,
+            initializes_receiver: false,
+            abstract_declaration: false,
+            async_result: None,
+            frame: None,
+            obligations: Vec::new(),
+            exact: crate::hir::ExactArithmetic::default(),
+        }
+    }
+
+    fn origin() -> nts_semantic_schema::Origin {
+        nts_semantic_schema::Origin::source(nts_diagnostics::Location {
+            file: nts_diagnostics::SourceId(0),
+            span: nts_diagnostics::Span { start: 0, end: 1 },
+        })
+    }
+
+    fn op(kind: OpKind, ty: HirType) -> Op {
+        Op {
+            kind,
+            ty,
+            origin: origin(),
+        }
+    }
+
+    fn jump(target: u32) -> Terminator {
+        Terminator::Jump {
+            target: BlockId(target),
+            args: Vec::new(),
+        }
+    }
+
+    fn branch(cond: u32, then_target: u32, else_target: u32) -> Terminator {
+        Terminator::Branch {
+            cond: ValueId(cond),
+            then_target: BlockId(then_target),
+            then_args: Vec::new(),
+            else_target: BlockId(else_target),
+            else_args: Vec::new(),
+        }
+    }
+
+    fn block(ops: &[u32], terminator: Terminator) -> Block {
+        Block {
+            params: Vec::new(),
+            ops: ops.iter().copied().map(ValueId).collect(),
+            terminator,
+        }
+    }
+
+    /// A program of `scan`, built from `blocks` over the same values, and
+    /// `writer`, which stores module binding 0.
+    fn scanning(blocks: Vec<Block>) -> Program {
+        let string = HirType::Managed(ManagedType::String);
+        let read = || op(OpKind::GlobalGet(0), string.clone());
+        let values = vec![
+            op(OpKind::ConstBool(true), HirType::Bool),
+            read(),
+            read(),
+            read(),
+            op(
+                OpKind::Call {
+                    callee: crate::hir::Callee::Direct("writer".to_owned()),
+                    args: Vec::new(),
+                    frame: None,
+                },
+                HirType::Void,
+            ),
+        ];
+        let writer = bare(
+            "writer",
+            vec![
+                op(OpKind::ConstString("w".into()), string.clone()),
+                op(
+                    OpKind::GlobalSet {
+                        global: 0,
+                        value: ValueId(0),
+                    },
+                    HirType::Void,
+                ),
+            ],
+            vec![block(&[0, 1], Terminator::Return(None))],
+        );
+        Program {
+            funcs: vec![bare("scan", values, blocks), writer],
+            ..Program::default()
+        }
+    }
+
+    /// The two reads the last value of `scan` joins, each named by the read
+    /// that answers it, or by itself.
+    fn joined(program: &Program) -> (u32, u32) {
+        let func = &program.funcs[0];
+        let answered = same_slot_reads(func, &SlotWrites::of(program), &|_, _| true);
+        let Some(OpKind::Binary { lhs, rhs, .. }) = func.values.last().map(|value| &value.kind)
+        else {
+            panic!("fixture join")
+        };
+        let of = |value: &ValueId| answered.get(value).unwrap_or(value).0;
+        (of(lhs), of(rhs))
+    }
+
+    /// The bound read in a loop's header answers the unit read in its body,
+    /// and a read before the loop answers both, while nothing in the loop
+    /// writes the binding. A call that writes it on the back edge leaves the
+    /// header's read its own, and the body's read is answered by the header's.
+    #[test]
+    fn a_write_on_the_back_edge_ends_a_read_before_the_loop() {
+        let string = HirType::Managed(ManagedType::String);
+        for writes in [false, true] {
+            let body: &[u32] = if writes { &[3, 4, 5] } else { &[3, 5] };
+            let mut program = scanning(vec![
+                block(&[0, 1], jump(1)),
+                block(&[2], branch(0, 2, 3)),
+                block(body, jump(1)),
+                block(&[], Terminator::Return(None)),
+            ]);
+            // v5 reads the header's and the body's reads together.
+            program.funcs[0].values.push(op(
+                OpKind::Binary {
+                    op: BinOp::Concat,
+                    lhs: ValueId(2),
+                    rhs: ValueId(3),
+                },
+                string.clone(),
+            ));
+            let (header, body) = joined(&program);
+            if writes {
+                assert_eq!((header, body), (2, 2), "the back edge writes");
+            } else {
+                assert_eq!((header, body), (1, 1), "nothing in the loop writes");
+            }
+        }
+    }
+
+    /// A read after two branches rejoin is answered by one before them only
+    /// when neither branch writes: the write lies on a path between the two
+    /// reads and not on the dominator tree.
+    #[test]
+    fn a_write_on_one_branch_ends_a_read_before_the_branches() {
+        let string = HirType::Managed(ManagedType::String);
+        for writes in [false, true] {
+            let left: &[u32] = if writes { &[4] } else { &[] };
+            let mut program = scanning(vec![
+                block(&[0, 1], branch(0, 1, 2)),
+                block(left, jump(3)),
+                block(&[], jump(3)),
+                block(&[2, 5], Terminator::Return(None)),
+            ]);
+            program.funcs[0].values.push(op(
+                OpKind::Binary {
+                    op: BinOp::Concat,
+                    lhs: ValueId(1),
+                    rhs: ValueId(2),
+                },
+                string.clone(),
+            ));
+            let (first, after) = joined(&program);
+            assert_eq!(first, 1);
+            assert_eq!(
+                after,
+                if writes { 2 } else { 1 },
+                "one branch writes: {writes}"
+            );
         }
     }
 

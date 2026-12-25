@@ -3324,7 +3324,7 @@ fn allocated_here(func: &Func, object: ValueId) -> bool {
 /// A store into an object this activation allocated overwrites no such slot:
 /// the object did not exist when the caller read the borrow. That is the
 /// error a throw builds before it leaves (`RangeError`'s message and name).
-fn mutating(
+pub(super) fn mutating(
     program: &Program,
     exit: Exit,
     foreign_counts: bool,
@@ -4134,37 +4134,13 @@ fn taking(
                     match Ends::of(&func.values[value.0 as usize].kind, around) {
                         Ends::Nothing => {}
                         Ends::UnlessAParameterField => {
-                            held.retain(|held_slot, _| !held_slot.is_element())
+                            held.retain(|held_slot, _| !held_slot.is_element());
                         }
                         Ends::Every | Ends::Store { .. } => held.clear(),
                     }
                 }
                 other => {
-                    // `quiet` is the wrong question here, and asking it cost every
-                    // take in `x = o.f; o.f = new T(...)` -- the commonest shape
-                    // there is. `quiet` means "cannot store, call, allocate or
-                    // suspend", because `inert` needs a function that makes no
-                    // garbage. What this needs is narrower: cannot write a *slot*.
-                    // An allocation writes nothing that already exists, and a
-                    // repackaging is one pointer under another name. A
-                    // concatenation is an allocation: it reads its operands and
-                    // makes a new string. It is also what the take is *for*:
-                    // `o.s = o.s + x` hands the taken left side to the append
-                    // (`rc`'s concatenation arm), so clearing at it lost every
-                    // accumulator kept in a field or a module binding.
-                    let cannot_write = quiet(other)
-                        || repackages(other)
-                        || matches!(
-                            other,
-                            OpKind::ObjectNew { .. }
-                                | OpKind::ArrayNew { .. }
-                                | OpKind::Binary {
-                                    op: super::BinOp::Concat,
-                                    ..
-                                }
-                                | OpKind::ConcatParts(_)
-                        );
-                    if !cannot_write {
+                    if !writes_no_slot(other) {
                         held.clear();
                     }
                 }
@@ -4173,6 +4149,34 @@ fn taking(
         leaving[at] = held;
     }
     pairs
+}
+
+/// Whether an operation other than a load, a store or a call leaves every
+/// slot a take is watching as it was.
+///
+/// `quiet` is the wrong question here, and asking it cost every take in `x =
+/// o.f; o.f = new T(...)` -- the commonest shape there is. `quiet` means
+/// "cannot store, call, allocate or suspend", because `inert` needs a
+/// function that makes no garbage. What this needs is narrower: cannot write
+/// a *slot*. An allocation writes nothing that already exists, and a
+/// repackaging is one pointer under another name. A concatenation is an
+/// allocation: it reads its operands and makes a new string. It is also what
+/// the take is *for*: `o.s = o.s + x` hands the taken left side to the
+/// append (`rc`'s concatenation arm), so clearing at it lost every
+/// accumulator kept in a field or a module binding.
+fn writes_no_slot(kind: &OpKind) -> bool {
+    quiet(kind)
+        || repackages(kind)
+        || matches!(
+            kind,
+            OpKind::ObjectNew { .. }
+                | OpKind::ArrayNew { .. }
+                | OpKind::Binary {
+                    op: super::BinOp::Concat,
+                    ..
+                }
+                | OpKind::ConcatParts(_)
+        )
 }
 
 /// Parameter slots a function takes ownership of.
