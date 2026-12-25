@@ -323,12 +323,13 @@ impl<'p> Printers<'p> {
 }
 
 /// What the runtime can call that `op` makes reachable, whether or not anything
-/// here calls it: the methods of what it is handed ([`called_back`]), and the
-/// printers that are now both requested and described ([`Printers`]).
+/// here calls it: the rows of what it is handed ([`called_back`]) that an
+/// instance exists of ([`dispatch::Dispatch::hand`]), and the printers that are
+/// now both requested and described ([`Printers`]).
 fn called_by_the_runtime<'p>(
     program: &'p Program,
     hierarchy: &Hierarchy,
-    printers: &mut Printers<'p>,
+    (dispatch, printers): (&mut dispatch::Dispatch<'p>, &mut Printers<'p>),
     func: &Func,
     op: &super::Op,
 ) -> Vec<&'p str> {
@@ -336,7 +337,7 @@ fn called_by_the_runtime<'p>(
     let handed = called_back(&op.kind);
     if !handed.is_empty() {
         for at in callback_layouts(program, hierarchy, func, handed) {
-            targets.extend(methods_of(&program.layouts[at]));
+            targets.extend(dispatch.hand(at));
             targets.extend(printers.request(at));
         }
     }
@@ -878,7 +879,7 @@ fn walk<'p>(
             targets.extend(called_by_the_runtime(
                 program,
                 &hierarchy,
-                &mut printers,
+                (&mut dispatch, &mut printers),
                 func,
                 op,
             ));

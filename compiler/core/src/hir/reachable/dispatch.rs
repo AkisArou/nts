@@ -14,10 +14,20 @@
 //!
 //! So allocations and used slots grow together, for classes as for closures
 //! (rapid type analysis). A closure's row entry reached explicitly -- a
-//! published or runtime-callback entry -- also activates its frames; a class
-//! method reached directly (`super.m()`) is kept by that call and activates
-//! nothing, because a direct call is made on an object some allocation
-//! already accounts for.
+//! published entry -- also activates its frames; a class method reached
+//! directly (`super.m()`) is kept by that call and activates nothing, because
+//! a direct call is made on an object some allocation already accounts for.
+//!
+//! The runtime calling back into what it is handed obeys the same rule. A
+//! value handed to the runtime (`String(v)`, a timer, a bridge) can be any
+//! layout implementing its type, but the runtime can only call back into an
+//! instance compiled code made, so a handed row is kept whole once its layout
+//! is also made ([`Dispatch::hand`]). Kept by the hierarchy alone, a closure
+//! whose only maker a fold removed (`typeof v` answered `"function"`) kept its
+//! `#call` and `#erased_call` beside a printed or scheduled closure of the
+//! same signature, and C emitted them as `static`s nothing names
+//! (`-Wunused-function`, the sweep's `Closure0__call`;
+//! `tests/programs/a-closure-only-typed-beside-a-printed-closure`).
 //!
 //! Only a class's or a closure's row waits; a row that is a contract is kept
 //! as the hierarchy declares it. [`Row`] is where each layout is classified.
@@ -111,6 +121,9 @@ pub(super) struct Dispatch<'p> {
     entries: FxHashMap<&'p str, Vec<usize>>,
     active: FxHashSet<usize>,
     used: FxHashSet<u32>,
+    /// Layouts handed to the runtime, which may call any entry of their rows
+    /// once an instance exists.
+    handed: FxHashSet<usize>,
 }
 
 impl<'p> Dispatch<'p> {
@@ -147,6 +160,7 @@ impl<'p> Dispatch<'p> {
             entries,
             active,
             used: FxHashSet::default(),
+            handed: FxHashSet::default(),
         }
     }
 
@@ -175,7 +189,29 @@ impl<'p> Dispatch<'p> {
         if !self.active.insert(at) {
             return Vec::new();
         }
+        if self.handed.contains(&at) {
+            return self.whole_row(at);
+        }
         self.entries_of(at)
+    }
+
+    /// The runtime is handed a value that can be of layout `at`, and may call
+    /// any entry of its row back. Kept whole at once when an instance exists
+    /// (or the row is a contract), otherwise when [`Self::activate`] finds the
+    /// allocation.
+    pub(super) fn hand(&mut self, at: usize) -> Vec<&'p str> {
+        if !self.handed.insert(at) || !self.active.contains(&at) {
+            return Vec::new();
+        }
+        self.whole_row(at)
+    }
+
+    fn whole_row(&self, at: usize) -> Vec<&'p str> {
+        self.program.layouts[at]
+            .methods
+            .values()
+            .map(String::as_str)
+            .collect()
     }
 
     fn entries_of(&self, at: usize) -> Vec<&'p str> {
@@ -232,6 +268,7 @@ impl<'p> Dispatch<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hir::{Absent, Block, HirType, ManagedType, Op, OpKind, Terminator, ValueId};
     use crate::hir::{Layout, TypeId};
 
     fn program() -> Program {
@@ -289,5 +326,90 @@ mod tests {
         assert_eq!(dispatch.targets(0), [] as [&str; 0]);
         assert_eq!(dispatch.activate(2), ["class"]);
         assert_eq!(dispatch.targets(1), ["class_raising"]);
+    }
+
+    /// A function whose one operation makes the closure of layout `A`: the
+    /// immortal instance that stands for a named function, which lives in
+    /// whatever body names it, `module#init` for one at module scope.
+    fn making_the_static_instance() -> Func {
+        let origin = nts_semantic_schema::Origin::source(nts_diagnostics::Location {
+            file: nts_diagnostics::SourceId(0),
+            span: nts_diagnostics::Span::new(0, 0),
+        });
+        Func {
+            name: "module#init".to_owned(),
+            params: Vec::new(),
+            return_type: HirType::Void,
+            values: vec![Op {
+                kind: OpKind::ClosureStatic,
+                ty: HirType::Managed(ManagedType::Object(TypeId(crate::hir::SYNTHETIC_CLOSURES))),
+                origin: origin.clone(),
+            }],
+            blocks: vec![Block {
+                params: Vec::new(),
+                ops: vec![ValueId(0)],
+                terminator: Terminator::Return(None),
+            }],
+            origin,
+            exported: false,
+            raises: false,
+            initializes_receiver: false,
+            abstract_declaration: false,
+            async_result: None,
+            frame: None,
+            obligations: Vec::new(),
+            exact: rustc_hash::FxHashMap::default(),
+            written_return: None,
+            result_absent: Absent::Impossible,
+            validation: None,
+            written_return_elements: Vec::new(),
+        }
+    }
+
+    /// The runtime handed a value that could be closure `A`, which nothing
+    /// makes, keeps none of `A`'s row: it can only call back into an instance.
+    /// The allocation, when the walk reaches it, wakes the whole row, though
+    /// no call dispatches through either slot.
+    #[test]
+    fn a_handed_row_waits_for_an_instance_of_its_layout() {
+        let program = program();
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
+        assert_eq!(dispatch.hand(0), [] as [&str; 0]);
+        assert_eq!(dispatch.hand(0), [] as [&str; 0]);
+        let mut woken = dispatch.activate(0);
+        woken.sort_unstable();
+        assert_eq!(woken, ["a", "a_raising"]);
+        assert!(!dispatch.active.contains(&1));
+    }
+
+    /// The same allocation, made by a static closure instance: entering the
+    /// body that names it makes the row, before or after the hand.
+    #[test]
+    fn a_static_closure_instance_makes_a_handed_row() {
+        let program = program();
+        let maker = making_the_static_instance();
+
+        let mut handed_first = Dispatch::build(&program, Slots::Called);
+        assert_eq!(handed_first.hand(0), [] as [&str; 0]);
+        let mut woken = handed_first.enter(&maker);
+        woken.sort_unstable();
+        assert_eq!(woken, ["a", "a_raising"]);
+
+        let mut made_first = Dispatch::build(&program, Slots::Called);
+        assert_eq!(made_first.enter(&maker), [] as [&str; 0]);
+        let mut kept = made_first.hand(0);
+        kept.sort_unstable();
+        assert_eq!(kept, ["a", "a_raising"]);
+    }
+
+    /// A contract's row is kept at once: a face no allocation names, whose
+    /// instances are the classes and closures implementing it.
+    #[test]
+    fn a_handed_contract_row_is_kept_at_once() {
+        let program = program();
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
+        let mut kept = dispatch.hand(2);
+        kept.sort_unstable();
+        assert_eq!(kept, ["class", "class_raising"]);
     }
 }
