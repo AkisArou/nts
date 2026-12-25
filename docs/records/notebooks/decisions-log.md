@@ -6600,3 +6600,17 @@ admission was rejected, since some steps print before it, one's shell
 folds its status and the release build admits nothing. A wait inside a
 step after it began is not handled; one found is reported as its own task.
 [Workflow](../../workflow.md#the-machine)
+
+## Holes in an array of references: implementation reverted (12-23)
+
+#1766 reverted #1421's landing (5e81110992), and with it
+[the 12-21 entry](#holes-in-an-array-of-references-12-21), because core's
+`c-compiles` went red
+(`~/.cache/nts-full-check/runs/core-1c41f1e63eb7-20261222T163625Z`): the
+proof joined the element types of any two arrays that met, so a `number[]` or
+erased array beside a grown `string[]` became holey, and C refused the
+reference hole check on a double or an `NtsValue` in `runtime/node` and
+`runtime/web-platform`. The decision stood. #1421 relanded it (04929e3a8c)
+and joined two element types only where their arrays can be one object, the
+same type or two references (e283910917).
+[Objects](../../foundations/objects.md#holes)
