@@ -607,7 +607,7 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    fn is_super_call_statement(&self, statement: NodeId) -> bool {
+    pub(super) fn is_super_call_statement(&self, statement: NodeId) -> bool {
         self.children(statement).first().is_some_and(|expression| {
             let call = self.through_assertions(*expression);
             self.call_site(call)

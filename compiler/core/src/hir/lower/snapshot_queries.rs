@@ -847,7 +847,7 @@ impl<'a> FuncBuilder<'a> {
                         // `None` -- so `undefined` had nothing to stand in for
                         // rather than the wrong thing.
                         //
-                        // `first_this` forty lines up already spells the whole
+                        // `first_receiver_use` forty lines up already spells the whole
                         // set, accessors and function expressions included. Two
                         // lists of one fact, and this was the short one.
                         | syntax::GET_ACCESSOR

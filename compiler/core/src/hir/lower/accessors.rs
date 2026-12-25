@@ -1025,9 +1025,12 @@ impl FuncBuilder<'_> {
         if self.kind_of(object) != Some(syntax::SUPER_KEYWORD) {
             return None;
         }
-        let receiver = self.this?;
+        self.this?;
         let accessor = self.super_accessor(id, MemberKey::get(self.super_access_key(id)?))?;
         Some((|| {
+            let receiver = self
+                .super_receiver(id)
+                .unwrap_or_else(|| Err(self.unsupported(id, "`super` outside a method")))?;
             let callee = self.super_accessor_callee(id, &accessor)?;
             self.evaluate_selected_member_key(id)?;
             let ty = self
@@ -1154,10 +1157,13 @@ impl FuncBuilder<'_> {
         if self.kind_of(object) != Some(syntax::SUPER_KEYWORD) {
             return None;
         }
-        let receiver = self.this?;
+        self.this?;
         let key = self.super_access_key(target)?;
         let setter = self.super_accessor(target, MemberKey::set(key.clone()))?;
         Some((|| {
+            let receiver = self
+                .super_receiver(target)
+                .unwrap_or_else(|| Err(self.unsupported(target, "`super` outside a method")))?;
             let callee = self.super_accessor_callee(target, &setter)?;
             let wants = self
                 .with_class_substitution(setter.owner, |builder| {

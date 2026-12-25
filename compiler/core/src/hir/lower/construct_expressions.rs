@@ -983,6 +983,28 @@ impl FuncBuilder<'_> {
         at: NodeId,
         receiver: Option<ValueId>,
     ) -> Option<TypeId> {
+        let class = self.lexical_home_class(at)?;
+        let declared = instance_type_of(self.snapshot, class)?;
+        let symbol = class_symbol(self.snapshot, declared);
+        let instance = match receiver.map(|value| &self.values[value.0 as usize].ty) {
+            Some(HirType::Managed(ManagedType::Object(ty))) => {
+                self.hierarchy.ancestors(*ty).find(|ty| {
+                    *ty == declared
+                        || symbol.is_some() && class_symbol(self.snapshot, *ty) == symbol
+                })
+            }
+            _ => None,
+        };
+        instance
+            .and_then(|instance| self.class_base(instance))
+            .or_else(|| self.class_base(declared))
+    }
+
+    /// The class whose instance member wrote the receiver use at `at`, through
+    /// any arrows between them. `None` for a static member or block, whose
+    /// receiver is the class itself, and for an object-literal method, which
+    /// has its own home object even inside a class.
+    pub(super) fn lexical_home_class(&self, at: NodeId) -> Option<NodeId> {
         let home = std::iter::successors(self.syntactic_parent(at), |node| {
             self.syntactic_parent(*node)
         })
@@ -1000,26 +1022,10 @@ impl FuncBuilder<'_> {
         {
             return None;
         }
-        // An object-literal method has its own home object, so it cannot use
-        // a class surrounding that literal.
         let class = self.syntactic_parent(home)?;
-        if !self.kind_of(class).is_some_and(declares_a_class) {
-            return None;
-        }
-        let declared = instance_type_of(self.snapshot, class)?;
-        let symbol = class_symbol(self.snapshot, declared);
-        let instance = match receiver.map(|value| &self.values[value.0 as usize].ty) {
-            Some(HirType::Managed(ManagedType::Object(ty))) => {
-                self.hierarchy.ancestors(*ty).find(|ty| {
-                    *ty == declared
-                        || symbol.is_some() && class_symbol(self.snapshot, *ty) == symbol
-                })
-            }
-            _ => None,
-        };
-        instance
-            .and_then(|instance| self.class_base(instance))
-            .or_else(|| self.class_base(declared))
+        self.kind_of(class)
+            .is_some_and(declares_a_class)
+            .then_some(class)
     }
 
     /// The settled class edge, including a generic declaration whose concrete
@@ -1072,7 +1078,15 @@ impl FuncBuilder<'_> {
         if member == CONSTRUCTOR_KEY && self.base.is_none() {
             return Err(self.unsupported(id, "`super` outside a derived class"));
         }
-        let Some(receiver) = self.this else {
+        // `super(...)` binds the constructor's own `this`; a member access runs
+        // the base's member with the bound receiver, captured where an arrow
+        // wrote it.
+        let receiver = if member == CONSTRUCTOR_KEY {
+            self.this
+        } else {
+            self.super_receiver(id).transpose()?
+        };
+        let Some(receiver) = receiver else {
             let base = self
                 .base
                 .clone()
@@ -1280,8 +1294,10 @@ impl FuncBuilder<'_> {
             return None;
         }
         let (method, tag) = self.overridable_target(id, member)?;
-        let Some(receiver) = self.this else {
-            return Some(Err(self.unsupported(id, "`super` outside a method")));
+        let receiver = match self.super_receiver(id) {
+            Some(Ok(receiver)) => receiver,
+            Some(Err(refused)) => return Some(Err(refused)),
+            None => return Some(Err(self.unsupported(id, "`super` outside a method"))),
         };
         Some(self.lower_com_super(id, receiver, method, &tag, arguments))
     }

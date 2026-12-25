@@ -796,6 +796,141 @@ fn super_in_a_nested_class_expression_uses_the_inner_home() {
     );
 }
 
+/// The receiver argument of every direct call to `target` in `func`.
+fn direct_call_receivers<'a>(func: &'a super::Func, target: &str) -> Vec<&'a super::OpKind> {
+    func.values
+        .iter()
+        .filter_map(|op| match &op.kind {
+            super::OpKind::Call {
+                callee: super::Callee::Direct(name),
+                args,
+                ..
+            } if name == target => args
+                .first()
+                .map(|receiver| &func.values[receiver.0 as usize].kind),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether every direct call to `target` in the program's closure bodies takes
+/// the captured receiver (a field of the closure, its parameter 0), never the
+/// closure parameter itself -- and there is at least one such call.
+fn closures_call_with_the_captured_receiver(program: &crate::hir::Program, target: &str) -> bool {
+    let receivers: Vec<_> = program
+        .funcs
+        .iter()
+        .filter(|func| func.name.starts_with("Closure"))
+        .flat_map(|func| {
+            direct_call_receivers(func, target)
+                .into_iter()
+                .map(move |kind| (func, kind))
+        })
+        .collect();
+    !receivers.is_empty()
+        && receivers.iter().all(|(func, kind)| {
+            matches!(kind, super::OpKind::FieldGet { object, .. }
+                if matches!(func.values[object.0 as usize].kind, super::OpKind::Param(0)))
+        })
+}
+
+#[test]
+fn super_in_an_arrow_takes_the_captured_receiver() {
+    let semantic = snapshot_class_project(
+        "arrow-super-receiver",
+        "class Base {
+             written = 0;
+             constructor(public value: number) {}
+             score(n: number): number { return this.value + n; }
+             get amount(): number { return 2 * this.value; }
+             set amount(v: number) { this.written = v; }
+         }
+         class Child extends Base {
+             override score(n: number): number { return 100 + n; }
+             method(): number { return (() => super.score(3))(); }
+             getter(): number { return (() => (() => super.amount)())(); }
+             setter(v: number): number { (() => { super.amount = v; })(); return this.written; }
+         }
+         export function method(n: number): number { return new Child(n).method(); }
+         export function getter(n: number): number { return new Child(n).getter(); }
+         export function setter(n: number): number { return new Child(n).setter(n); }",
+    );
+    let lowered = super::lower(&semantic);
+    for export in ["method", "getter", "setter"] {
+        assert!(
+            lowered.program.funcs.iter().any(|func| func.name == export),
+            "{export}: {:?}",
+            lowered.program.uncompiled
+        );
+    }
+    for target in ["Base#score", "Base#get amount", "Base#set amount"] {
+        assert!(
+            closures_call_with_the_captured_receiver(&lowered.program, target),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn super_in_an_arrow_before_the_super_statement_is_refused() {
+    let semantic = snapshot_class_project(
+        "arrow-super-before-super-call",
+        "class Base {
+             constructor(public value: number) {}
+             score(n: number): number { return this.value + n; }
+         }
+         class Before extends Base {
+             result: number;
+             constructor(n: number) {
+                 const read = () => super.score(3);
+                 super(n);
+                 this.result = read();
+             }
+         }
+         class After extends Base {
+             result: number;
+             constructor(n: number) {
+                 super(n);
+                 const read = () => super.score(3);
+                 this.result = read();
+             }
+         }
+         export function before(n: number): number { return new Before(n).result; }
+         export function after(n: number): number { return new After(n).result; }",
+    );
+    let lowered = super::lower(&semantic);
+    assert!(
+        lowered
+            .program
+            .funcs
+            .iter()
+            .any(|func| func.name == "after"),
+        "{:?}",
+        lowered.program.uncompiled
+    );
+    // Only the arrow `Before` creates ahead of its `super(...)` is refused;
+    // the callers' cascade comes later, from the call graph.
+    let refused: Vec<_> = lowered
+        .program
+        .uncompiled
+        .iter()
+        .filter(|refused| {
+            refused
+                .reason
+                .contains(super::receiver_binding::SUPER_IN_AN_ARROW_BEFORE_SUPER_CALL)
+        })
+        .collect();
+    assert_eq!(refused.len(), 1, "{:?}", lowered.program.uncompiled);
+    assert!(
+        lowered
+            .program
+            .funcs
+            .iter()
+            .all(|func| func.name != refused[0].name),
+        "{refused:?}"
+    );
+}
+
 fn calls_directly(func: &super::Func, target: &str) -> bool {
     func.values.iter().any(|op| {
         matches!(&op.kind, super::OpKind::Call { callee: super::Callee::Direct(name), .. } if name == target)

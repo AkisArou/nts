@@ -81,6 +81,17 @@ impl FuncBuilder<'_> {
                 .settler_promise_type(capture.at)
                 .ok_or_else(|| self.unrepresentable(capture.at, "a captured promise settler"));
         }
+        // The receiver: `at` may be a `super`, which the checker types as the
+        // base, where the field holds the enclosing `this`.
+        if capture.symbol == THIS_CAPTURE {
+            return self.receiver_type_at(capture.at).ok_or_else(|| {
+                if self.kind_of(capture.at) == Some(syntax::SUPER_KEYWORD) {
+                    self.no_receiver_for(capture.at)
+                } else {
+                    self.unrepresentable(capture.at, "a captured variable")
+                }
+            });
+        }
         self.cell_holds(capture.symbol, capture.at).ok_or_else(|| {
             if self.is_evolving(capture.symbol) {
                 // The checker settled every mention; what is missing is the
@@ -888,14 +899,12 @@ impl FuncBuilder<'_> {
             }
             if capture.symbol == THIS_CAPTURE {
                 self.request_capture(THIS_CAPTURE);
-                let value = self
-                    .this
-                    .ok_or_else(|| self.unsupported(capture.at, "`this` outside a method"))?;
+                let value = self.this.ok_or_else(|| self.no_receiver_for(capture.at))?;
                 // **The type the body will read it at, not the type in hand.**
                 //
                 // The two sides of a closure's layout are built by different
                 // builders and merged, so they have to agree on every field's
-                // type. The body takes `this` from `type_of(capture.at)` -- the
+                // type. The body takes `this` from `receiver_type_at(capture.at)` -- the
                 // checker's type for `this` inside the arrow, which is the class
                 // that *declares* the arrow. This side had been using whatever
                 // the receiver happened to be.
@@ -914,7 +923,7 @@ impl FuncBuilder<'_> {
                 // equal -- so this is a type correction rather than a
                 // conversion, and `coerce` emits nothing for it.
                 let field_ty = self
-                    .type_of(capture.at)
+                    .receiver_type_at(capture.at)
                     .unwrap_or_else(|| self.values[value.0 as usize].ty.clone());
                 let value = self.coerce(value, &field_ty, capture.at)?;
                 self.field_set(object, u32::try_from(at).unwrap_or(0), value, origin);

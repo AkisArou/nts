@@ -10,10 +10,10 @@ use super::{
 /// is not about the scope around it.
 ///
 /// `ARROW_FUNCTION` is deliberately absent: an arrow inherits. One list for the
-/// walks that ask -- down a subtree for the first `this` that belongs to it
-/// (`first_this`, `mentions_this`) and up from a `this` to the declaration whose
-/// binding it reads (`this_is_never_bound`) -- because two copies of it were
-/// already written out when the third was about to be.
+/// walks that ask -- down a subtree for the first use of the receiver that
+/// belongs to it (`first_receiver_use`, `mentions_this`) and up from a `this`
+/// to the declaration whose binding it reads (`this_is_never_bound`) -- because
+/// two copies of it were already written out when the third was about to be.
 pub(super) const fn binds_its_own_this(kind: u16) -> bool {
     matches!(
         kind,
@@ -26,6 +26,28 @@ pub(super) const fn binds_its_own_this(kind: u16) -> bool {
             | syntax::CLASS_DECLARATION
     )
 }
+
+/// Whether a node of this kind uses the receiver of the scope it belongs to.
+///
+/// `this` names it, and so does `super`: `super.m()`, `super.x` and
+/// `super.x = v` run the base's member *with this receiver*. One predicate for
+/// every walk that decides whether a body needs the enclosing receiver --
+/// above all an arrow's capture of it. With `this` alone, an arrow writing only
+/// `super.m()` captured nothing and its `super` call took the closure object
+/// as the receiver: a closure frame read as the base class.
+pub(super) const fn uses_the_receiver(kind: u16) -> bool {
+    matches!(kind, syntax::THIS_KEYWORD | syntax::SUPER_KEYWORD)
+}
+
+/// Why a `super` in an arrow a derived constructor creates before its
+/// `super()` statement is refused: the receiver the arrow captures is unbound
+/// until `super()` returns, and whether the arrow runs before then is a
+/// question about run order no syntax answers. Capturing it anyway would read
+/// the unbound receiver where node throws a `ReferenceError`, the gap
+/// `tests/outcomes/an-arrow-reading-this-before-super-does-not-throw` records
+/// for `this`.
+pub(super) const SUPER_IN_AN_ARROW_BEFORE_SUPER_CALL: &str =
+    "`super` in an arrow a derived constructor creates before its `super()` statement";
 
 /// What a `this` that a derived constructor reads before its `super()` throws.
 ///
@@ -68,6 +90,101 @@ impl FuncBuilder<'_> {
             self.throw_unbound_this(id)?;
         }
         Ok(this)
+    }
+
+    /// Why a use of the receiver at `at` has no instance receiver to read,
+    /// worded by the keyword the program wrote there: a `this` outside any
+    /// method, or a `super` in a static member, whose receiver is the class.
+    pub(super) fn no_receiver_for(&self, at: NodeId) -> Diagnostic {
+        if self.kind_of(at) == Some(syntax::SUPER_KEYWORD) {
+            self.unsupported(at, "`super` in a static member")
+        } else {
+            self.unsupported(at, "`this` outside a method")
+        }
+    }
+
+    /// The receiver a `super` member access runs the base's member with: the
+    /// bound `this` of the scope the `super` belongs to.
+    ///
+    /// In an arrow that is the captured `this` (`uses_the_receiver` makes every
+    /// capture walk take it for a `super`), never the closure's own parameter,
+    /// which is what `self.this` holds in a closure body before its captures are
+    /// bound. A receiver of a closure type would be that parameter, so it is
+    /// refused by name rather than read as the base class. `None` where there
+    /// is no instance receiver at all -- a static member -- for the caller's
+    /// static route.
+    pub(super) fn super_receiver(&mut self, id: NodeId) -> Option<Result<ValueId, Diagnostic>> {
+        self.request_capture(super::THIS_CAPTURE);
+        let this = self.this?;
+        Some((|| {
+            if self.super_in_an_arrow_before_super_call(id) {
+                return Err(self.unsupported(id, SUPER_IN_AN_ARROW_BEFORE_SUPER_CALL));
+            }
+            if let HirType::Managed(ManagedType::Object(ty)) = self.values[this.0 as usize].ty
+                && crate::hir::is_closure_type(ty)
+            {
+                return Err(
+                    self.unsupported(id, "a `super` whose receiver its closure did not capture")
+                );
+            }
+            if self.this_is_never_bound(id) {
+                self.throw_unbound_this(id)?;
+            }
+            Ok(this)
+        })())
+    }
+
+    /// Whether `id` is a `super` inside an arrow that a constructor creates
+    /// before a `super(...)` statement of its own body has run.
+    ///
+    /// Read off the syntax, conservatively: the arrow (the outermost, where
+    /// arrows nest) must sit in a statement of the constructor's body that comes
+    /// after a statement which is exactly `super(...)`. A `super()` in a branch,
+    /// a loop or a `try` does not count, and neither does one whose arguments
+    /// hold the arrow, since they run before it returns.
+    pub(super) fn super_in_an_arrow_before_super_call(&self, id: NodeId) -> bool {
+        let mut arrow = None;
+        let mut home = None;
+        let mut at = self.node(id).parent;
+        while let Some(node) = at {
+            match self.kind_of(node) {
+                Some(syntax::ARROW_FUNCTION) => arrow = Some(node),
+                Some(kind)
+                    if binds_its_own_this(kind)
+                        || matches!(
+                            kind,
+                            syntax::PROPERTY_DECLARATION | syntax::CLASS_STATIC_BLOCK
+                        ) =>
+                {
+                    home = Some(node);
+                    break;
+                }
+                _ => {}
+            }
+            at = self.node(node).parent;
+        }
+        let (Some(arrow), Some(constructor)) = (arrow, home) else {
+            return false;
+        };
+        if self.kind_of(constructor) != Some(syntax::CONSTRUCTOR) {
+            return false;
+        }
+        let Some(body) = self
+            .children(constructor)
+            .into_iter()
+            .find(|child| self.kind_of(*child) == Some(syntax::BLOCK))
+        else {
+            return true;
+        };
+        for statement in self.children(body) {
+            if statement == arrow || self.is_within(arrow, statement) {
+                return true;
+            }
+            if self.is_super_call_statement(statement) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether `this` at `id` -- or a constructor ending at `id` -- belongs to a
@@ -278,30 +395,52 @@ impl FuncBuilder<'_> {
         found
     }
 
-    /// The first `this` in a subtree that belongs to the enclosing scope.
+    /// The first use of the receiver (`this` or `super`) in a subtree that
+    /// belongs to the enclosing scope.
     ///
     /// [`Self::mentions_this`] answers whether there is one; this returns it,
-    /// because a capture needs a node to take its *type* from and the arrow's
-    /// own node has the arrow's type. Same walk, same rule about what rebinds.
-    pub(super) fn first_this(&self, id: NodeId) -> Option<NodeId> {
+    /// because a capture needs a node to take its *type* from
+    /// ([`Self::receiver_type_at`]) and the arrow's own node has the arrow's
+    /// type. Same walk, same rule about what rebinds.
+    pub(super) fn first_receiver_use(&self, id: NodeId) -> Option<NodeId> {
         match self.kind_of(id) {
-            Some(syntax::THIS_KEYWORD) => return Some(id),
+            Some(kind) if uses_the_receiver(kind) => return Some(id),
             Some(kind) if binds_its_own_this(kind) => return None,
             _ => {}
         }
         self.node(id)
             .children
             .iter()
-            .find_map(|child| self.first_this(*child))
+            .find_map(|child| self.first_receiver_use(*child))
     }
 
-    /// `this` in a subtree, not counting one that rebinds it.
+    /// The type of the receiver a use of it at `at` reads: a `this` node's own
+    /// type, and for `super` -- whose node the checker types as the base -- the
+    /// instance type of the class that wrote it, which is what a `this` beside
+    /// it would be. `None` for a `super` in a static member or outside a class.
+    pub(super) fn receiver_type_at(&self, at: NodeId) -> Option<HirType> {
+        if self.kind_of(at) != Some(syntax::SUPER_KEYWORD) {
+            return self.type_of(at);
+        }
+        self.represent(self.receiver_declared_type(at)?)
+    }
+
+    /// The checker's type for the receiver a use of it at `at` reads, before
+    /// representation: see [`Self::receiver_type_at`].
+    pub(super) fn receiver_declared_type(&self, at: NodeId) -> Option<TypeId> {
+        if self.kind_of(at) != Some(syntax::SUPER_KEYWORD) {
+            return self.snapshot.node_types.get(&at).copied();
+        }
+        instance_type_of(self.snapshot, self.lexical_home_class(at)?)
+    }
+
+    /// The receiver in a subtree, not counting one that rebinds it.
     fn mentions_this(&self, id: NodeId, found: &mut bool) {
         if *found {
             return;
         }
         match self.kind_of(id) {
-            Some(syntax::THIS_KEYWORD) => {
+            Some(kind) if uses_the_receiver(kind) => {
                 *found = true;
                 return;
             }
@@ -362,9 +501,8 @@ impl FuncBuilder<'_> {
             .node(id)
             .children
             .iter()
-            .find_map(|child| self.first_this(*child));
-        let Some(declared) = read.and_then(|node| self.snapshot.node_types.get(&node).copied())
-        else {
+            .find_map(|child| self.first_receiver_use(*child));
+        let Some(declared) = read.and_then(|node| self.receiver_declared_type(node)) else {
             return Ok(this);
         };
         let ty = self.represent(declared);
@@ -474,7 +612,7 @@ impl FuncBuilder<'_> {
                 == Some("this")
     }
 
-    /// Whether an expression mentions `this`, at any depth.
+    /// Whether an expression uses the receiver (`this` or `super`), at any depth.
     ///
     /// Bounded by the node count rather than recursive, and it does **not** descend
     /// into a nested function: an arrow's `this` is the enclosing one and is the same
@@ -485,7 +623,7 @@ impl FuncBuilder<'_> {
         for _ in 0..self.snapshot.nodes.len() {
             let Some(id) = stack.pop() else { return false };
             match self.kind_of(id) {
-                Some(syntax::THIS_KEYWORD) => return true,
+                Some(kind) if uses_the_receiver(kind) => return true,
                 // A nested `function`, method or class declares its own `this`, so
                 // the answer inside one is about that one: not descended into.
                 Some(

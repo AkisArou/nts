@@ -941,8 +941,8 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let receiver = self
-            .this
-            .ok_or_else(|| self.unsupported(id, "`super` outside a method"))?;
+            .super_receiver(id)
+            .unwrap_or_else(|| Err(self.unsupported(id, "`super` outside a method")))?;
         let class = std::iter::successors(self.node(id).parent, |at| self.node(*at).parent)
             .find(|at| self.kind_of(*at) == Some(syntax::CLASS_DECLARATION))
             .ok_or_else(|| self.unsupported(id, "`super` outside a class"))?;

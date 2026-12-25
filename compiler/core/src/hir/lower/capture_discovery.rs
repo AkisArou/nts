@@ -281,21 +281,13 @@ fn collect_method_used_as_value(
 ///
 /// An arrow written inside the method is walked into, because an arrow inherits
 /// `this`; a nested `function` is not, because it has its own. `super` counts
-/// too: it is the receiver under another name.
+/// too: it is the receiver under another name (`uses_the_receiver`).
 fn uses_its_receiver(probe: &FuncBuilder, method: NodeId) -> bool {
-    if probe
+    probe
         .node(method)
         .children
         .iter()
-        .any(|child| probe.first_this(*child).is_some())
-    {
-        return true;
-    }
-    let mut subtree = Vec::new();
-    probe.subtree(method, &mut subtree);
-    subtree
-        .iter()
-        .any(|node| probe.kind_of(*node) == Some(syntax::SUPER_KEYWORD))
+        .any(|child| probe.first_receiver_use(*child).is_some())
 }
 
 /// A name the closure body reads and the enclosing scope binds.
@@ -670,7 +662,9 @@ fn captures_of(
     // declare" row, which is the same thing said about a field.
     //
     // `mentions_this` already knew how to ask: it stops at anything that
-    // rebinds `this` and descends through arrows, which is the rule.
+    // rebinds `this` and descends through arrows, which is the rule. A `super`
+    // asks the same: `super.m()` runs `m` with this receiver, so an arrow
+    // writing only `super` captures it too (`uses_the_receiver`).
     //
     // **And the closure itself may be one.** A `function` expression that reads
     // `this` reads the call's (`ClosureInfo::reads_this`), so the walk below
@@ -683,7 +677,7 @@ fn captures_of(
             .node(id)
             .children
             .iter()
-            .find_map(|child| probe.first_this(*child))
+            .find_map(|child| probe.first_receiver_use(*child))
     {
         info.captures.push(Capture {
             symbol: THIS_CAPTURE,
