@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:ed65dcddf846547326ac7285d3364a7343356a0d106b72552dfa8a5bdac33a2c"
+      "source": "sha256:5941569f00c0ed7c65dec5fad5b32aaf5b6086684e1e82c6b1d375cf7d23418c"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -216,6 +216,8 @@
         "tooling/bench/count-driver.test.ts",
         "tooling/bench/count-driver.ts",
         "tooling/bench/count-probe-launcher.ts",
+        "tooling/bench/count-settle.test.ts",
+        "tooling/bench/count-settle.ts",
         "tooling/bench/executable-size-cell.ts",
         "tooling/bench/executable-size.test.ts",
         "tooling/bench/executable-size.ts",
@@ -1592,7 +1594,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:5d68d125f0cfa5002bb2617c4e0d6ca215c0862424c23f2856ac9e599dbafffe"
+      "source": "sha256:41fa7dfbb5ea526a7514b245342a886f0ad67d5794b39ab961f3328e0f3c7b1c"
     }
   }
 }
