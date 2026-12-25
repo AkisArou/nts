@@ -6557,3 +6557,27 @@ keyed alone. And a spread or `Array.from` copy, made with `slice`, kept the
 holes that iteration reads as `undefined`: a copy by iteration now fills them
 where its element type admits `undefined` and stops by name where it does
 not.
+
+## A started job's disk wait pauses its growth and resumes by rank (12-25)
+
+For #1787 the coordinator approved keeping a disk-waiting job's started
+entry, holding back its growth while it waits, and resuming it only through
+a new start decision at its rank and arrival. On 12-24 a culprit search's
+full-check run waited 4403 s for disk with 17.6 GiB still to come by its key,
+and every agent waited behind that figure. In the full-check run logs of
+12-18 to 12-24 four of six such waits came at a job's first action (release
+builds of 432 s, 1007 s and 4403 s, an oracle capture of 177 s) and two in a
+gate step's build. A pause that resumes without a decision lets the resumed
+build grow into memory started meanwhile, and leaving the register loses the
+entry's measure, children and status. The coordinator required that only the
+waiting process pauses, that it resumes the same entry in the line holding
+it (so lines name the entry they run inside), and that the disk is read again
+after the resume. Review kept the pause until the resume's own start under
+the line's lock, so a queued resume charges no start ahead of it. Because
+pool branches cut before this change read the same line for weeks, the
+resume carries its start's arrival and id in the fields every reader orders
+by and keeps its own pid for liveness; an older reader counts a paused job
+in full, which only makes it wait longer, and can order a resume otherwise
+only on an exact tie of arrival, where neither reader over-commits. A gate
+step's own disk wait is a follow-up.
+[Workflow](../../workflow.md#the-machine)

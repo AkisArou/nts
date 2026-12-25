@@ -5,7 +5,10 @@
 // filesystem's high watermark, and the job waits, re-reading statfs, until free
 // is back above the floor; it reclaims again at most every RECLAIM_AGAIN_MS. A write that still
 // meets a full disk fails with ENOSPC, and its owner retries it as
-// infrastructure (`diskFull`), never as a verdict.
+// infrastructure (`diskFull`), never as a verdict. A waiting owner inside a
+// started job pauses that job's memory forecast while it waits, and resumes it
+// through the machine's line once the disk admits (live-admission.ts's
+// `diskPauseHook`); it then reads the disk again.
 import {existsSync,mkdirSync,readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
@@ -25,6 +28,7 @@ import {durableRecord} from './durable-record.ts';
 import {describeReclamation,diskTrash,poolReclaimTargets,reclaimDisk,observedReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
 import {declaredTargets,readKeep} from '../full-check/keep.ts';
 import {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
+import {diskPauseHook} from './live-admission.ts';
 
 export const DISK_CAPACITY='NTS_DISK_CAPACITY';
 const GiB=2**30;
@@ -86,7 +90,7 @@ export const RECLAIM_AGAIN_MS=300_000;
 const sleep=(ms:number)=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 
 export class DiskCapacity {
-  readonly host:HostObservations;readonly pool:PoolCapacitySource|null;readonly waitStateFile:string;readonly floors:readonly DiskFloor[];
+  readonly host:HostObservations;readonly env:NodeJS.ProcessEnv;readonly pool:PoolCapacitySource|null;readonly waitStateFile:string;readonly floors:readonly DiskFloor[];
   private readonly reclamation:{services:readonly ReclaimTarget[];ownership:ReclaimOwnership};
   private readonly lockWaitMs:number;
   readonly transactions:DiskTransactions;
@@ -98,7 +102,7 @@ export class DiskCapacity {
     const env=options.env??process.env;
     this.lockWaitMs=options.lockWaitMs??30_000;this.floors=options.floors??DISK_FLOORS;
     if(env[FIXTURE_ENVIRONMENT]!==undefined&&env[DISK_CAPACITY]===undefined)throw Error('fixture has no '+DISK_CAPACITY+' capability');
-    this.host=options.host??hostObservations(env);
+    this.host=options.host??hostObservations(env);this.env=env;
     this.pool=options.pool===undefined?poolSource(env):options.pool;
     const home=this.pool?this.pool.dir:env[DISK_CAPACITY]?dirname(env[DISK_CAPACITY]):join(homedir(),'.cache/nts-pool');
     this.waitStateFile=this.pool?join(this.pool.dir,'.disk-waits.json'):env[DISK_CAPACITY]?env[DISK_CAPACITY]+'.waits.json':join(home,'.disk-waits.json');
@@ -142,14 +146,15 @@ export class DiskCapacity {
       return {reading:this.reading(path),reclamation};
     }};
   }
-  private waiting(path:string,what:string,report:(line:string)=>void){
-    let wait:DiskWaitRecord|undefined;const began=this.host.now(),disk=this.paced(path);
-    return {
+  /** One wait's record over `disk`'s readings: an owner that waits again keeps its paced reader, and so its reclamation's pace. */
+  private waiting(path:string,what:string,report:(line:string)=>void,disk:PacedDisk=this.paced(path)){
+    let wait:DiskWaitRecord|undefined;const began=this.host.now(),since=new Date(this.host.wallNow()).toISOString();
+    return {since,
       next:():boolean=>{
         const {reading,reclamation}=disk.read();
         if(reading.admitted){if(wait)report(`disk: ${what} admitted after ${Math.round((this.host.now()-began)/1000)} s`);return true;}
         // The first refusal names what reclamation could not take, and why.
-        if(!wait){wait=this.beginWait(what,path,0,reading,new Date(this.host.wallNow()).toISOString());report('disk: '+describeDiskWait({what,...reading})+describeReclamation(reclamation));}
+        if(!wait){wait=this.beginWait(what,path,0,reading,since);report('disk: '+describeDiskWait({what,...reading})+describeReclamation(reclamation));}
         else wait.update(reading);
         return false;
       },
@@ -157,16 +162,26 @@ export class DiskCapacity {
     };
   }
   /** The waiting admission for an owner that cannot yield (a build command):
-   * blocks this process between readings, with its wait recorded. */
+   * blocks this process between readings, with its wait recorded. It pauses
+   * no job: it could not resume one through the line. */
   admitSync(path:string,what:string,{report=line=>process.stderr.write(line+'\n'),everyMs=5000}:Omit<DiskWaitOptions,'signal'>={}):void{
     const wait=this.waiting(path,what,report);
     try{while(!wait.next())sleep(everyMs);}finally{wait.end();}
   }
-  /** The waiting admission for an asynchronous owner. */
+  /** The waiting admission for an asynchronous owner. While it waits, the
+   * started job it runs in holds back its growth (`diskPauseHook`); once the
+   * disk admits, that job resumes through its line, and the disk is read
+   * again, since nothing held it while the job waited for memory. */
   async admit(path:string,what:string,{report=line=>process.stderr.write(line+'\n'),everyMs=5000,signal}:DiskWaitOptions={}):Promise<void>{
     signal?.throwIfAborted();
-    const wait=this.waiting(path,what,report);
-    try{while(!wait.next())await pause(everyMs,undefined,{signal});}finally{wait.end();}
+    const held=diskPauseHook(this.env,this.host,report,{everyMs}),disk=this.paced(path);
+    try{
+      for(;;){
+        const wait=this.waiting(path,what,report,disk);
+        try{while(!wait.next()){await held?.refused({what,since:wait.since},signal);await pause(everyMs,undefined,{signal});}}finally{wait.end();}
+        if(!await held?.admitted(signal))return;
+      }
+    }finally{await held?.end();}
   }
   private fence(root:string):DiskIntent|undefined{return this.state.liveIntents().find(intent=>![...this.poolIntents.values()].some(own=>own.id===intent.id)&&overlaps(intent.root,root));}
   /** Pool work has a nonwaiting owner; only a selected tree gets an intent. */

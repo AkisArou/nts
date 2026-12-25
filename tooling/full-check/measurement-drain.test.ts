@@ -8,6 +8,7 @@ import {test} from 'node:test';
 import {GateResource} from '../gate/gate-resource.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {hostEnvironment} from '../gate/host-environment.ts';
+import {hostObservations} from '../gate/host-observations.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
 import { waitFor } from '../gate/test-wait.ts';
@@ -205,6 +206,8 @@ const watch=fs.watch(dir,done);done();
   const [entry]=entries;
   assert.deepEqual([entry.key,entry.rank,entry.what,entry.peakBytes],[key,'agent',`full check run ${run}`,previousPeak]);
   assert.match(entry.measure.cgroup,/\/nts-[^/]+\.slice$/,'measured as its slice once the slice exists');
+  // A disk wait's resume rejoins the line at this place: the slice's rewrite keeps the one its start committed.
+  assert.deepEqual([entry.place?.arrived,entry.place?.pid],[hostObservations(memory).wallNow(),entry.owner.pid],`the entry keeps its start's place, on the run's owned clock: ${JSON.stringify(entry)}`);
   assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started,[],'the run left the register when it ended');
   const kept=readCostHistory(file).jobs.get(key);
   assert.equal(kept?.observations.length,2,result.stderr);

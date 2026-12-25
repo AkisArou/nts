@@ -54,7 +54,11 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // set by measure.ts as an owned value, which no candidate's canonical
 // environment counts as an experiment): stale files of the machine's line can
 // never hold it, its steps count only its own growth, and its waits there are
-// read for the bound. A test's owned NTS_MEMORY_LEDGER stands for both. What it measured is kept
+// read for the bound. A test's owned NTS_MEMORY_LEDGER stands for both.
+// Once the run's slice exists, its own line names the run's entry as the one
+// it runs inside (live-admission.ts's `writeLineParent`), so a disk wait of
+// the run's own code holds back and resumes the run's growth in the machine's
+// line; the file goes when the controller unregisters the run. What it measured is kept
 // in the run folder while it runs (MEASUREMENT_PROGRESS), for
 // `service.ts --status`.
 import { spawn } from "node:child_process";
@@ -73,7 +77,7 @@ import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { admitLive, alive, decideStart, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, liveObservation, nestedRunForecaster, processIdentity, readLine, readStarted, writeStarted, type AdmissionObservation, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
+import { admitLive, alive, decideStart, enteredAt, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, liveObservation, nestedRunForecaster, processIdentity, readLine, readStarted, removeLineParent, writeLineParent, writeStarted, type AdmissionObservation, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
 import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
@@ -136,6 +140,24 @@ export function runLineWait(own: string, group: string, observe: () => Admission
     }
   }
   return { ...found, kind: "memory", ...(reason ? { reason } : {}) };
+}
+
+/**
+ * The resume in the machine's line `line` of the run's entry `id` after a
+ * disk wait of its own code (live-admission.ts's `resumeAfterDisk`), and why
+ * it waits by `observe`, as `runLineWait` names a wait in the run's own line;
+ * null when none waits.
+ */
+export function runResumeWait(line: string, id: string, observe: () => AdmissionObservation, isAlive: (who: ProcessIdentity) => boolean = alive): RunWait | null {
+  const waiters = readLine(line, isAlive), self = waiters.find(waiter => waiter.resumes === id);
+  if (!self) return null;
+  let reason: string | null;
+  try { reason = decideStart(self, waiters, observe()).reason; }
+  catch (error) {
+    if (!(error instanceof HostObservationError)) throw error;
+    reason = `admission cannot read the machine: ${error.message}`;
+  }
+  return { id: self.id, what: self.what, rank: self.rank, since: new Date(enteredAt(self)).toISOString(), kind: "memory", ...(reason ? { reason } : {}) };
 }
 
 /** A run's bounds: stalled seconds; seconds with no step progress, or null for
@@ -317,8 +339,9 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   // The run as the machine's line counts it once started.
   const what = `full check run ${run}`, id = randomUUID();
   const forecast = keyForecast(key, historyEnv);
-  const entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, forecast);
-  let registered = false, sampler: ReturnType<typeof samplePeak> | undefined;
+  // Every rewrite keeps the place its start committed: a disk wait's resume rejoins the line there (live-admission.ts's `resumeAfterDisk`).
+  let entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, forecast);
+  let registered = false, parented = false, sampler: ReturnType<typeof samplePeak> | undefined;
   const unregister = () => {
     let peak = 0;
     try { peak = sampler?.stop() ?? 0; }
@@ -328,6 +351,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
       console.error(`full check run ${key}'s last sample failed, its peak is what its sampler saw: ${String(error)}`);
     }
     sampler = undefined;
+    if (parented) { parented = false; removeLineParent(own); }
     if (registered) { registered = false; leaveStarted(line, id); }
     if (peak <= 0) return;
     const warning = recordJobPeak(key, peak, historyEnv);
@@ -365,10 +389,17 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   };
   const cpu = (): CpuSample => ({ usageUsec: host.cgroupCpu(group).usageUsec, waitingUsec: host.cgroupPressure(group).resources.cpu.some.totalUsec });
   let lineFailure: string | undefined;
-  // The wait named now holds until the next sample. A line that cannot be
+  // The wait named now holds until the next sample: in the run's own line, or
+  // the run's resume after a disk wait in the machine's line, which a disk
+  // wait of its own code waits in once the disk admits. A line that cannot be
   // read excuses nothing.
   const wait = (): RunWait | null => {
-    try { const found = runLineWait(own, group, () => liveObservation(host, own)); lineFailure = undefined; return found; }
+    try {
+      const found = runLineWait(own, group, () => liveObservation(host, own))
+        ?? (own === line ? null : runResumeWait(line, id, () => liveObservation(host, line)));
+      lineFailure = undefined;
+      return found;
+    }
     catch (error) {
       const failure = `full check run bound cannot read its run's line: ${String(error)}`;
       if (failure !== lineFailure) console.error(failure);
@@ -467,7 +498,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (!moved) return;
     if (nested === undefined || (next.decided === "key") !== (nested.decided === "key")) console.error(`memory: the machine's line counts ${what} by ${next.decided === "key" ? "its key's peak" : `${gib(next.toCome!)} still to come`} (${next.why})`);
     // A failed write keeps the last figure and is tried again at the next sample: admission is otherwise unchanged.
-    try { writeStarted(line, { ...entry, measure: { cgroup: group }, toCome: next.toCome, decided: next.decided }); nested = next; }
+    try { writeStarted(line, { ...entry, toCome: next.toCome, decided: next.decided }); nested = next; }
     catch (error) { console.error(`memory: the machine's line keeps ${what}'s last figure: ${String(error)}`); }
   };
   const sample = () => {
@@ -539,14 +570,19 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     // Its start counts what the line's started jobs are still expected to
     // take, and registers the run, under the line's lock, as one of them.
     await admitLive({ rank, what, dir: line, host, key, id, self: writer, alive, signal: cancelled.signal, report: message => console.error(message), forecast,
-      commit: () => { writeStarted(line, entry); registered = true; } });
+      commit: place => { entry = { ...entry, place }; writeStarted(line, entry); registered = true; } });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).
     stage = `starting its slice ${slice}`;
     group = startBoundSlice(slice,owner,{rank});acquired=true;
     // From now on the run is its slice: its entry names it, and its sampler measures it.
     stage = "measuring its slice";
-    writeStarted(line, { ...entry, measure: { cgroup: group } });
+    entry = { ...entry, measure: { cgroup: group } };
+    writeStarted(line, entry);
+    // The run's own line runs inside this entry: a disk wait of the run's own
+    // code pauses and resumes it here, in the machine's line (live-admission.ts's
+    // `outermostJob`). A file a crash leaves names an entry that no longer claims.
+    if (own !== line) { writeLineParent(own, { line, id }); parented = true; }
     sampler = samplePeak({ cgroup: group }, key, env, message => console.error(message), { dir: line, id });
     stage = "placing its OOM score";
     placeForOom(rankOfSlice(slice) ?? rank, line => console.error(line));

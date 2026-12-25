@@ -5,19 +5,21 @@
 // #1199). Nothing here reads the machine's memory or sets a slice: every
 // observation is injected or comes from the test's own capability (ownMemory).
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import {
-  admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
+  admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
   appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
   claimNestedGrowth, effectiveJobGrowth, newJobId, parentClaim,
+  diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
 } from "./live-admission.ts";
+import { readProcessStat } from "../differential/process-stat/main.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
 import { mkdirSync } from "node:fs";
@@ -41,6 +43,7 @@ import { DiskCapacity } from "./disk-capacity.ts";
 import { generatedJavaScript } from "./generated-javascript.ts";
 import { hostEnvironment } from "./host-environment.ts";
 import { copyModuleClosure } from "./module-closure-fixture.ts";
+import { gitArguments } from "./git-arguments/main.ts";
 import { fixtureInput } from "./reader-inputs/main.ts";
 import { removable } from "./run-temporary.ts";
 import { startTestUnit, testUserManager } from "./test-unit.ts";
@@ -101,6 +104,19 @@ test("rank comes before arrival, and arrival orders a rank", () => {
   assert.equal(decideStart(early, [early, later], room).start, true);
   const fullCheck = decideStart(waiter("records", "full-check", 0), [early], room);
   assert.equal(fullCheck.start, false, "the full check's work waits behind an agent that arrived later");
+});
+
+test("a resume keeps its start's place among equal arrivals: its start's pid and id order it, not the resuming process's", () => {
+  // Agent launchers 4000 and 4001 joined in the same millisecond; 4000 started first, then its build (child 4020) waited for disk and resumes.
+  const room = machine({ availableBytes: 10 * GiB, growth: [] });
+  const second = waiter("launcher-4001", "agent", 1000, { pid: 4001 });
+  const resume = waiter("launcher-4000", "agent", 1000, { pid: 4020, resumes: "build-4000", placed: { pid: 4000 } });
+  assert.deepEqual(placeOf(resume), { arrived: 1000, pid: 4000, id: "launcher-4000" });
+  assert.equal(decideStart(resume, [second, resume], room).start, true, "the resume is first, at its start's place");
+  assert.equal(decideStart(second, [second, resume], room).head?.id, "launcher-4000", "the later of the two waits behind it");
+  // Control: ordered by the resuming process's own pid, the resume falls behind the launcher it was ahead of.
+  const unplaced: Waiter = { ...resume, placed: undefined };
+  assert.equal(decideStart(unplaced, [second, unplaced], room).head?.id, "launcher-4001");
 });
 
 test("the landing p90 is the largest peak until five are measured, then a p90 of the newest twenty", () => {
@@ -2120,4 +2136,408 @@ test("apportion keeps the largest part and the figure, and drops a part scaled t
   assert.deepEqual(apportion({ a: 10, b: 1 }, 0), {});
   assert.deepEqual(apportion({ a: 10, b: 1 }, 11), { a: 10, b: 1 }, "within the figure: unchanged");
   assert.deepEqual(apportion({}, 5), {});
+});
+
+// ---------------------------------------------------------------------------
+// A started job's disk wait (#1787): on 12-24 a full-check run waited 4403 s
+// for disk with 17.6 GiB still to come by its key, and every agent waited
+// behind that figure with memory idle.
+// ---------------------------------------------------------------------------
+
+/** This process and each of its ancestors, as /proc names them now. */
+function chainOf(pid = process.pid): number[] {
+  const chain: number[] = [];
+  for (let current = pid; current > 0 && !chain.includes(current);) {
+    chain.push(current);
+    const stat = readProcessStat(current);
+    if (!stat?.live || stat.parent === current) break;
+    current = stat.parent;
+  }
+  return chain;
+}
+
+/** A process no wait of this test runs under: never one of its ancestors. */
+const BESIDE = 2 ** 22 + 7;
+
+/**
+ * A line whose machine has `available` and whose own cgroup, which the
+ * started jobs here measure, holds `members` (this process's chain by
+ * default: a wait in it is then all the job does).
+ */
+function pauseLine(t: TestContext, name: string, available: number, members: number[] = chainOf()) {
+  const root = testScratch(t, name), memory = join(root, "memory"), group = hostObservations({}).ownCgroup();
+  const used = new Map<string, number>();
+  const l = line(memory, used, { ...reading(available), resident: { kind: "fixed", defaultBytes: 0, members: { [group]: members } } });
+  return { root, memory, group, used, l };
+}
+
+/** The 12-24 run as the machine's line held it: a culprit search's full-check run, 17.6 GiB to come by its key, measured by its slice. */
+const fullCheckRun = (dir: string, group: string, fields: Partial<StartedJob> = {}): StartedJob => ({ version: STARTED_VERSION, id: newJobId(dir), rank: "culprit-search",
+  what: "full check run core-e8804c0494f3", key: "full-check-core", owner: me, measure: { cgroup: group }, peakBytes: Math.round(17.6 * GiB), toCome: null,
+  since: new Date(1000).toISOString(), place: { arrived: 1000, pid: me.pid, id: "run-start" }, ...fields });
+
+const agentJob = (what: string): Job => ({ what, rank: "agent", peak: 2 * GiB, used: 0 });
+
+test("a started job waiting for disk holds back its growth: an agent that fits starts, and --status names the wait; waiting on memory it holds the room as before", async t => {
+  const { group, l } = pauseLine(t, "disk-pause-card", 18 * GiB);
+  const run = fullCheckRun(l.dir, group);
+  writeStarted(l.dir, run);
+  t.after(() => leaveStarted(l.dir, run.id));
+  // Control: the run waiting on memory, or on nothing, holds its figure.
+  const control = await waitsOrStarts(l, agentJob("agent build before the pause"));
+  assert.equal(control.seen, "waits");
+  assert.match(control.lines.join("\n"), /most for full check run core-e8804c0494f3 \(17\.6 GiB\)/);
+
+  const said: string[] = [];
+  const hook = diskPauseHook({ ...l.env, [JOB_ENV]: run.id }, l.host, line => said.push(line), { everyMs: 5 })!;
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  assert.deepEqual(said, ["memory: full check run core-e8804c0494f3 holds back its growth in the line while the release build waits for disk"]);
+  const paused = l.growth().find(job => job.id === run.id)!;
+  assert.deepEqual([paused.bytes, paused.diskPause], [0, { what: "the release build", since: new Date(2000).toISOString(), heldBytes: Math.round(17.6 * GiB) }]);
+  const status = lineStatus(l.env, null);
+  assert.deepEqual(status.started.find(job => job.id === run.id)?.disk_pause, { what: "the release build", since: new Date(2000).toISOString(), held_bytes: Math.round(17.6 * GiB) });
+  assert.match(describeStatus(status), /waits for disk: the release build since 00:00:02; its 17\.6 GiB held back/);
+
+  const agent = await l.start(agentJob("agent build during the pause"));
+  t.after(() => agent.release());
+  await hook.end();
+  assert.equal(l.growth().find(job => job.id === run.id)?.bytes, Math.round(17.6 * GiB), "a withdrawn pause counts the run again");
+  assert.deepEqual(readDiskPauses(l.dir, run.id), []);
+});
+
+test("a disk pause resumes through the line at the job's rank and arrival: ahead of later arrivals, behind the memory an agent took meanwhile", async t => {
+  const { group, l } = pauseLine(t, "disk-pause-resume", 18 * GiB);
+  const run = fullCheckRun(l.dir, group);
+  writeStarted(l.dir, run);
+  t.after(() => leaveStarted(l.dir, run.id));
+  const said: string[] = [];
+  const hook = diskPauseHook({ ...l.env, [JOB_ENV]: run.id }, l.host, line => said.push(line), { everyMs: 5 })!;
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  const agent = await l.start(agentJob("agent build during the pause"));
+  // The agent took 15 GiB; two jobs arrive after the run: a culprit probe and an agent.
+  l.read({ ...reading(3 * GiB), wallClock: { kind: "fixed", now: 5000 } });
+  const later = [{ what: "later culprit probe", rank: "culprit-search" as const, peak: GiB, used: 0 }, agentJob("later agent build")].map(job => {
+    const abort = new AbortController(), lines: string[] = [];
+    const outcome = l.start(job, { signal: abort.signal, report: line => lines.push(line) }).then(held => { held.release(); return "started" as const; }, () => "withdrawn" as const);
+    return { job, abort, lines, outcome };
+  });
+  await waitFor("both later arrivals in the line", () => readLine(l.dir, alive).length === 2);
+
+  let resumed = false;
+  const resume = hook.admitted().then(paused => { resumed = paused; });
+  await waitFor("the resume at the head of the line", () => readLine(l.dir, alive)[0]?.resumes === run.id);
+  const head = readLine(l.dir, alive)[0]!;
+  assert.deepEqual([head.rank, head.arrived, head.id, head.placed, head.pid, head.entered], ["culprit-search", 1000, "run-start", { pid: me.pid }, me.pid, 5000],
+    "the run's rank and its start's place, in the fields every reader orders by; its own process for liveness; its own entry");
+  assert.equal(readDiskPauses(l.dir, run.id).length, 1, "the pause stays while the resume waits");
+  assert.equal(l.growth().find(job => job.id === run.id)?.bytes, 0, "a queued resume charges no start");
+  const status = lineStatus(l.env, null);
+  assert.deepEqual(status.line.map(waiter => [waiter.resumes, waiter.arrived, waiter.waited_s]), [[run.id, new Date(1000).toISOString(), 0], [null, new Date(5000).toISOString(), 0], [null, new Date(5000).toISOString(), 0]],
+    "the resume's wait counts from its own entry, not its start's place: the disk wait is shown as the disk wait");
+  assert.match(describeStatus(status), new RegExp(`resumes ${run.id} after its disk wait, at its arrival 00:00:01`));
+  await waitFor("the resume to wait for the memory the agent holds", () => said.some(line => /resuming full check run core-e8804c0494f3 waits \(culprit-search\): .* below the 4\.0 GiB start floor/.test(line)));
+  await waitFor("the later arrivals held behind it", () => later.every(({ lines }) => lines.some(line => line.includes("ahead of it, first the release build, resuming full check run core-e8804c0494f3 (culprit-search)"))));
+  assert.equal(resumed, false);
+
+  agent.release();
+  l.read({ ...reading(18 * GiB), wallClock: { kind: "fixed", now: 5000 } });
+  await resume;
+  assert.equal(resumed, true);
+  assert.deepEqual(logRecords(l.dir).filter(row => row.kind === "start").map(row => row.what).slice(-1), ["the release build, resuming full check run core-e8804c0494f3"],
+    "the run's resume is the last start: neither later arrival started before or with it");
+  assert.equal(logRecords(l.dir).filter(row => row.kind === "start").at(-1)!.growth_bytes, 0, "its own 17.6 GiB is not counted against its own resume");
+  assert.deepEqual(readDiskPauses(l.dir, run.id), [], "the pause went in the resume's start");
+  assert.equal(l.growth().find(job => job.id === run.id)?.bytes, Math.round(17.6 * GiB), "every start after it counts the run again");
+  for (const waiting of later) { waiting.abort.abort(new Error("seen")); assert.equal(await waiting.outcome, "withdrawn", `${waiting.job.what} never started ahead of the run`); }
+});
+
+test("a landing in the line goes ahead of a resume after a disk wait", async t => {
+  const { group, l } = pauseLine(t, "disk-pause-landing", 2 * GiB);
+  const run = fullCheckRun(l.dir, group);
+  writeStarted(l.dir, run);
+  t.after(() => leaveStarted(l.dir, run.id));
+  const hook = diskPauseHook({ ...l.env, [JOB_ENV]: run.id }, l.host, () => {}, { everyMs: 5 })!;
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  l.read({ ...reading(2 * GiB), wallClock: { kind: "fixed", now: 5000 } });
+  const abort = new AbortController();
+  const landing = l.start({ what: "landing build", rank: "landing", peak: 8 * GiB, used: 0 }, { signal: abort.signal }).then(held => { held.release(); return "started"; }, () => "withdrawn");
+  await waitFor("the landing in the line", () => readLine(l.dir, alive).length === 1);
+  const resumeAbort = new AbortController();
+  const resume = hook.admitted(resumeAbort.signal).then(() => "resumed", () => "withdrawn");
+  await waitFor("the resume in the line", () => readLine(l.dir, alive).length === 2);
+  assert.deepEqual(readLine(l.dir, alive).map(waiter => [waiter.rank, waiter.resumes ?? null]), [["landing", null], ["culprit-search", run.id]]);
+  abort.abort(new Error("seen")); resumeAbort.abort(new Error("seen"));
+  assert.deepEqual([await landing, await resume], ["withdrawn", "withdrawn"]);
+});
+
+test("two queued resumes charge no start ahead of them: the older starts at its arrival, and the younger then counts it as a job that started", async t => {
+  // Two agent builds on one target filesystem both waited for disk with 3 GiB available, then memory came back to 10 GiB; each is forecast 8 GiB.
+  const { group, l } = pauseLine(t, "disk-pause-two-resumes", 3 * GiB);
+  const build = (what: string, arrived: number): StartedJob => ({ ...fullCheckRun(l.dir, group), rank: "agent", what, key: "pinned-build", peakBytes: 8 * GiB,
+    since: new Date(arrived).toISOString(), place: { arrived, pid: me.pid, id: what } });
+  const older = build("older agent build", 1000), younger = build("younger agent build", 2000);
+  for (const job of [older, younger]) { writeStarted(l.dir, job); t.after(() => leaveStarted(l.dir, job.id)); }
+  const said = new Map<string, string[]>([[older.id, []], [younger.id, []]]);
+  const hooks = [older, younger].map(job => diskPauseHook({ ...l.env, [JOB_ENV]: job.id }, l.host, line => said.get(job.id)!.push(line), { everyMs: 5 })!);
+  for (const [i, hook] of hooks.entries()) await hook.refused({ what: `the ${["older", "younger"][i]} release build`, since: new Date(3000).toISOString() });
+  const aborts = [new AbortController(), new AbortController()];
+  const outcomes = hooks.map((hook, i) => hook.admitted(aborts[i]!.signal).then(() => "resumed" as const, () => "withdrawn" as const));
+  await waitFor("both resumes in the line", () => readLine(l.dir, alive).filter(waiter => waiter.resumes !== undefined).length === 2);
+  assert.deepEqual(readLine(l.dir, alive).map(waiter => [waiter.resumes, waiter.arrived]), [[older.id, 1000], [younger.id, 2000]]);
+  assert.deepEqual([older, younger].map(job => l.growth().find(row => row.id === job.id)?.bytes), [0, 0], "queued resumes charge nothing");
+  l.read({ ...reading(10 * GiB), wallClock: { kind: "fixed", now: 5000 } });
+  assert.equal(await outcomes[0], "resumed", "the older resume starts on the 10 GiB: the younger, still queued, charges it nothing");
+  assert.equal(logRecords(l.dir).filter(row => row.kind === "start").at(-1)!.growth_bytes, 0);
+  // Control: once the older one has started, its growth is a started job's, and the younger counts it.
+  assert.equal(l.growth().find(row => row.id === older.id)?.bytes, 8 * GiB);
+  await waitFor("the younger resume held by the older one's growth", () => said.get(younger.id)!.some(line => /2\.0 GiB of room \(10\.0 GiB available, 8\.0 GiB still to come for 1 started job, most for older agent build/.test(line)));
+  aborts[1]!.abort(new Error("seen"));
+  assert.equal(await outcomes[1], "withdrawn");
+  await hooks[1]!.end();
+  assert.deepEqual(readDiskPauses(l.dir, younger.id), [], "a withdrawn resume leaves its pause to the hook's end");
+});
+
+test("a disk wait beside other work in its job pauses nothing: the job's growth stays counted and the agent waits", async t => {
+  const { group, l } = pauseLine(t, "disk-pause-beside", 18 * GiB, [...chainOf(), BESIDE]);
+  const run = fullCheckRun(l.dir, group);
+  writeStarted(l.dir, run);
+  t.after(() => leaveStarted(l.dir, run.id));
+  const said: string[] = [];
+  const hook = diskPauseHook({ ...l.env, [JOB_ENV]: run.id }, l.host, line => said.push(line), { everyMs: 5 })!;
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  assert.deepEqual(said, [`memory: full check run core-e8804c0494f3 keeps its growth counted while the release build waits for disk: process ${BESIDE} runs in it beside the wait`], "said once");
+  assert.deepEqual(readDiskPauses(l.dir, run.id), []);
+  assert.equal((await waitsOrStarts(l, agentJob("agent build"))).seen, "waits");
+  assert.equal(await hook.admitted(), false, "nothing paused, nothing to resume");
+  // A gate run is never paused as a whole: its growth is its steps'.
+  const gate: StartedJob = { ...fullCheckRun(l.dir, group), what: "gate run landing", key: null, toCome: 6 * GiB };
+  writeStarted(l.dir, gate);
+  t.after(() => leaveStarted(l.dir, gate.id));
+  const inGate = diskPauseHook({ ...l.env, [JOB_ENV]: gate.id }, l.host, line => said.push(line))!;
+  await inGate.refused({ what: "the doctests Rust test build", since: new Date(2000).toISOString() });
+  assert.deepEqual(readDiskPauses(l.dir, gate.id), []);
+  assert.match(said.at(-1)!, /gate run landing keeps its growth counted .* a gate run's growth is its steps'/);
+});
+
+test("a disk pause whose waiting process has gone expires, and goes with its job", async t => {
+  const { group, l } = pauseLine(t, "disk-pause-dead", 18 * GiB);
+  const run = fullCheckRun(l.dir, group);
+  writeStarted(l.dir, run);
+  const folder = join(l.dir, STARTED_DIR, `${run.id}.disk`);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "gone.json"), JSON.stringify({ version: 1, owner: { ...me, start: "0" }, what: "the release build", since: new Date(2000).toISOString() }));
+  assert.equal(l.growth().find(job => job.id === run.id)?.bytes, Math.round(17.6 * GiB), "a dead waiter holds nothing back");
+  assert.deepEqual(readdirSync(folder), [], "its file is removed");
+  writeFileSync(join(folder, "live.json"), JSON.stringify({ version: 1, owner: me, what: "the release build", since: new Date(2000).toISOString() }));
+  assert.equal(l.growth().find(job => job.id === run.id)?.bytes, 0);
+  leaveStarted(l.dir, run.id);
+  assert.equal(existsSync(folder), false, "the job's pauses leave with it");
+});
+
+/** The run's own line as measure-command.ts makes it: an inner line that names the run's machine-line entry, with the candidate's release build job in it. */
+function nestedRun(t: TestContext, name: string, available: number) {
+  const fixture = pauseLine(t, name, available), { root, group, l } = fixture;
+  const run = fullCheckRun(l.dir, group, { id: randomUUID() });
+  writeStarted(l.dir, run);
+  t.after(() => leaveStarted(l.dir, run.id));
+  const inner = join(root, "run-ledger");
+  writeLineParent(inner, { line: l.dir, id: run.id });
+  const build: StartedJob = { ...fullCheckRun(inner, group), what: "pinned compiler preparation e8804c0494f3", key: "pinned-build", peakBytes: 16 * GiB };
+  writeStarted(inner, build);
+  t.after(() => leaveStarted(inner, build.id));
+  return { ...fixture, run, inner, build, env: { ...l.env, [LINE_ENV]: inner, [JOB_ENV]: build.id } };
+}
+
+test("a disk wait in a run's own line pauses the run's entry in the machine's line and resumes it there; an agent that started meanwhile counts against the resume", async t => {
+  const { l, run, inner, build, env } = nestedRun(t, "disk-pause-nested", 18 * GiB);
+  assert.deepEqual(outermostJob(env)?.job.id, run.id);
+  const said: string[] = [];
+  const hook = diskPauseHook(env, l.host, line => said.push(line), { everyMs: 5 })!;
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  assert.equal(readDiskPauses(l.dir, run.id).length, 1, "the machine's entry is paused");
+  assert.deepEqual(readDiskPauses(inner, build.id), [], "the inner entry is not");
+  const agent = await l.start(agentJob("agent build during the pause"));
+  l.read({ ...reading(3 * GiB), wallClock: { kind: "fixed", now: 5000 } });
+  const abort = new AbortController(), lines: string[] = [];
+  const laterAgent = l.start(agentJob("later agent build"), { signal: abort.signal, report: line => lines.push(line) }).then(held => { held.release(); return "started"; }, () => "withdrawn");
+  let resumed = false;
+  const resume = hook.admitted().then(paused => { resumed = paused; });
+  await waitFor("the resume in the machine's line", () => readLine(l.dir, alive).some(waiter => waiter.resumes === run.id));
+  assert.deepEqual(readLine(inner, alive), [], "nothing waits in the run's own line");
+  await waitFor("the resume to wait for the agent's memory", () => said.some(line => line.includes("waits (culprit-search)") && line.includes("below the 4.0 GiB start floor")));
+  await waitFor("the later agent behind it", () => lines.some(line => line.includes("ahead of it, first the release build, resuming full check run core-e8804c0494f3")));
+  assert.equal(resumed, false);
+  agent.release();
+  l.read({ ...reading(18 * GiB), wallClock: { kind: "fixed", now: 5000 } });
+  await resume;
+  assert.equal(resumed, true);
+  abort.abort(new Error("seen"));
+  assert.equal(await laterAgent, "withdrawn");
+});
+
+test("a run's own line that names a gone, replaced or foreign entry stops the walk at the inner entry, which the wait pauses", async t => {
+  const { l, group, run, inner, build, env } = nestedRun(t, "disk-pause-stale-parent", 18 * GiB);
+  // The controller crashed: its entry's owner has gone.
+  writeStarted(l.dir, { ...run, owner: { ...me, start: "0" } });
+  assert.equal(outermostJob(env)?.job.id, build.id, "a dead outer entry does not claim");
+  // A new run replaced it under a new id; the file still names the old one.
+  const next = fullCheckRun(l.dir, group, { id: randomUUID() });
+  writeStarted(l.dir, next);
+  t.after(() => leaveStarted(l.dir, next.id));
+  assert.equal(outermostJob(env)?.job.id, build.id, "a replaced outer entry does not claim");
+  // A file naming an entry of another line's identity, or naming nothing readable.
+  writeLineParent(inner, { line: join(l.dir, "..", "elsewhere"), id: next.id });
+  assert.equal(outermostJob(env)?.job.id, build.id);
+  writeFileSync(join(inner, LINE_PARENT_FILE), "{");
+  assert.equal(outermostJob(env)?.job.id, build.id);
+  const hook = diskPauseHook(env, l.host, () => {}, { everyMs: 5 })!;
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  assert.equal(readDiskPauses(inner, build.id).length, 1, "the inner entry is paused in its own line");
+  await hook.end();
+  assert.deepEqual(readDiskPauses(inner, build.id), []);
+  removeLineParent(inner);
+  assert.equal(existsSync(join(inner, LINE_PARENT_FILE)), false);
+});
+
+test("the disk loop reads the disk again after its resume: a disk that filled while it waited for memory pauses the job again at the same arrival", async t => {
+  const { root, memory, group, l } = pauseLine(t, "disk-pause-refill", 3 * GiB);
+  const run = fullCheckRun(l.dir, group);
+  writeStarted(l.dir, run);
+  t.after(() => leaveStarted(l.dir, run.id));
+  const packet = join(root, "disk-capacity.json");
+  writeFileSync(packet, JSON.stringify({ version: 1, pool: null }) + "\n");
+  // One owned reading holds the machine's memory and the disk: each write states both.
+  const machine = { free: 39 * GiB, available: 3 * GiB };
+  const write = () => { ownMemory(memory, { ...reading(machine.available), disk: { freeBytes: machine.free, freeInodes: 100 }, wallClock: { kind: "fixed", now: 5000 } }); };
+  const setFree = (bytes: number) => { machine.free = bytes; write(); };
+  setFree(39 * GiB);
+  const capacity = new DiskCapacity({ env: { ...l.env, NTS_DISK_CAPACITY: packet, [JOB_ENV]: run.id }, pool: null });
+  const pauses: number[] = [], resumes: number[] = [];
+  // Reclamation is paced over the whole admission: a resume does not start its pace again.
+  let reclaims = 0;
+  capacity.reclaim = () => { reclaims++; return null; };
+  let phase = 0;
+  const reading_ = capacity.reading.bind(capacity);
+  capacity.reading = path => {
+    const paused = readDiskPauses(l.dir, run.id).length;
+    // Each time the wait has paused the run, the disk frees.
+    if (paused && pauses.length === phase) { pauses.push(paused); setFree(41 * GiB); }
+    return reading_(path);
+  };
+  const said: string[] = [];
+  await capacity.admit(join(root, "target"), "the release build", { everyMs: 1, report: line => {
+    said.push(line);
+    const resume = readLine(l.dir, alive).find(waiter => waiter.resumes === run.id);
+    if (!resume || !line.includes("resuming") || !line.includes(" waits (")) return;
+    resumes.push(resume.arrived);
+    // The first resume waits for memory while the disk fills again; then both free.
+    if (phase === 0) setFree(39 * GiB);
+    phase++;
+    machine.available = 18 * GiB;
+    write();
+  } });
+  assert.deepEqual(pauses, [1, 1], "paused, then paused again once the resumed run read the disk filled");
+  assert.deepEqual(resumes, [1000], "the first resume waited at the run's own arrival");
+  assert.equal(reclaims, 1, "one reclamation: the refusal after the resume is within the first one's pace");
+  assert.equal(said.filter(line => line.startsWith("disk: the release build waits for disk")).length, 2, "two disk waits");
+  assert.equal(logRecords(l.dir).filter(row => row.kind === "start" && row.what === "the release build, resuming full check run core-e8804c0494f3").length, 2, "two resumes through the line");
+  assert.deepEqual(readDiskPauses(l.dir, run.id), [], "nothing left paused");
+  assert.deepEqual(capacity.diskWaits(), []);
+});
+
+// ---------------------------------------------------------------------------
+// Mixed revisions: the machine's line has readers on older pool branches.
+// ---------------------------------------------------------------------------
+
+/** main just before disk pauses: the line reader of every branch cut before them. */
+const PRE_PAUSE_MAIN = "864aa2d3c98d9044e4ef4d0ec5eccf175d643382";
+type LineReader = Pick<typeof import("./live-admission.ts"), "admitLive" | "decideStart" | "readLine" | "readStarted" | "startedGrowth">;
+
+/** main's own live-admission.ts at PRE_PAUSE_MAIN, staged with its module closure. */
+async function olderReader(t: TestContext): Promise<LineReader> {
+  const root = testScratch(t, "older-line-reader"), source = join(root, "source"), stage = join(root, "stage");
+  mkdirSync(source);
+  const repository = fileURLToPath(new URL("../..", import.meta.url));
+  const archive = execFileSync("git", gitArguments(["archive", PRE_PAUSE_MAIN, "tooling"]), { cwd: repository, maxBuffer: 2 ** 30 });
+  execFileSync("tar", ["-x", "-C", source], { input: archive });
+  copyModuleClosure(["tooling/gate/live-admission.ts"], stage, { sourceRoot: source });
+  return await import(pathToFileURL(join(stage, "tooling/gate/live-admission.ts")).href) as LineReader;
+}
+
+test("mixed revisions: an older reader counts a paused job in full, agrees on the head across distinct arrivals, keeps a resume that shares its job's id, and never over-commits", async t => {
+  const older = await olderReader(t);
+  const { group, l } = pauseLine(t, "mixed-revision-line", 18 * GiB);
+  // The resume's id is its start's place id, here the started entry's own id, as admit.ts and measure-command.ts register it.
+  const base = fullCheckRun(l.dir, group);
+  const run: StartedJob = { ...base, place: { arrived: 1000, pid: me.pid, id: base.id } };
+  writeStarted(l.dir, run);
+  t.after(() => leaveStarted(l.dir, run.id));
+  const hook = diskPauseHook({ ...l.env, [JOB_ENV]: run.id }, l.host, () => {}, { everyMs: 5 })!;
+  await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
+  const agent = waiter("agent-build", "agent", 5000);
+  // What each reader observes: the same machine (the current reading's, since the older one reads the
+  // landing's kernel protection from the host's slices, which this fixture does not have), and the register as that reader reads it.
+  const olderObservation = () => ({ ...liveObservation(l.host, l.dir), growth: older.startedGrowth(l.dir, l.host) });
+
+  // 1. The older reader counts the paused forecast in full and waits; this reader starts. The older one never sees more room.
+  const before = older.decideStart(agent, [agent], olderObservation()), now = decideStart(agent, [agent], liveObservation(l.host, l.dir));
+  assert.deepEqual([before.start, Math.round(before.roomBytes / 2 ** 20)], [false, Math.round((18 - 17.6) * 1024)], "the older reader sees 0.4 GiB of room");
+  assert.equal(now.start, true);
+  assert.ok(before.roomBytes <= now.roomBytes, "an older reader is only ever more conservative");
+
+  // 2. Distinct arrivals: the resume at the run's place (1000), an older reader's agent at 5000. Both readers name the resume as head.
+  l.read({ ...reading(3 * GiB), wallClock: { kind: "fixed", now: 5000 } });
+  const resumeAbort = new AbortController();
+  const resume = hook.admitted(resumeAbort.signal).then(() => "resumed" as const, () => "withdrawn" as const);
+  await waitFor("the resume in the line", () => readLine(l.dir, alive).some(row => row.resumes === run.id));
+  const id = randomUUID(), olderLines: string[] = [];
+  const olderAgent = older.admitLive({ rank: "agent", what: "older agent build", dir: l.dir, host: l.host, id, everyMs: 5, report: line => olderLines.push(line), observe: olderObservation,
+    commit: () => writeStarted(l.dir, { version: STARTED_VERSION, id, rank: "agent", what: "older agent build", key: null, owner: me, measure: { cgroup: groupOf("older agent build") },
+      peakBytes: 2 * GiB, toCome: null, since: new Date(5000).toISOString() }) }).then(() => "started" as const);
+  t.after(() => leaveStarted(l.dir, id));
+  await waitFor("the older agent in the line", () => readLine(l.dir, alive).length === 2);
+  const seenOlder = older.readLine(l.dir, alive), seenNow = readLine(l.dir, alive);
+  assert.deepEqual(seenOlder.map(row => row.id), [run.id, id], "the older reader keeps the resume, whose id is its started job's, at the head");
+  assert.deepEqual(seenNow.map(row => row.id), [run.id, id]);
+  assert.deepEqual(older.readStarted(l.dir).filter(job => job.id === run.id).length, 1, "the started entry is read once beside the waiter that shares its id");
+  const olderAgentWaiter = seenOlder[1]!;
+  assert.equal(older.decideStart(olderAgentWaiter, seenOlder, olderObservation()).head?.id, run.id);
+  assert.equal(decideStart(olderAgentWaiter, seenNow, liveObservation(l.host, l.dir)).head?.id, run.id);
+  await waitFor("the older agent held behind the resume", () => olderLines.some(line => line.includes("ahead of it, first the release build, resuming")));
+
+  // Memory recovers: the resume starts first and commits (its pause goes); then the older agent counts the run's growth again.
+  l.read({ ...reading(30 * GiB), wallClock: { kind: "fixed", now: 6000 } });
+  assert.equal(await resume, "resumed");
+  assert.equal(await olderAgent, "started");
+  const starts = logRecords(l.dir).filter(row => row.kind === "start").map(row => [row.id, row.growth_bytes]);
+  assert.deepEqual(starts, [[run.id, 0], [id, Math.round(17.6 * GiB)]], "the resume first, at its id; the older agent then counts the resumed run in full");
+  assert.deepEqual(readDiskPauses(l.dir, run.id), []);
+  await hook.end();
+});
+
+test("mixed revisions: on an exact tie of arrival an older reader orders a resume by its own pid, and the two readers' starts still never over-commit", async t => {
+  const older = await olderReader(t);
+  // Launchers 4000 and 4001 joined at 1000; 4000's build (child 4020) waited for disk with its 8 GiB forecast paused, and resumes.
+  const second = waiter("launcher-4001", "agent", 1000, { pid: 4001 });
+  const resume = waiter("launcher-4000", "agent", 1000, { pid: 4020, resumes: "launcher-4000", placed: { pid: 4000 }, entered: 9000 });
+  const line = [second, resume];
+  const paused = { id: "launcher-4000", what: "agent build 4000", rank: "agent" as const, bytes: 0, diskPause: { what: "its build", since: "1970-01-01T00:00:02.000Z", heldBytes: 8 * GiB } };
+  // The older reader reads no pause: it counts the 8 GiB forecast.
+  const olderGrowth = [{ id: paused.id, what: paused.what, rank: paused.rank, bytes: 8 * GiB }];
+  for (const available of [3, 12]) {
+    const decisions = {
+      older: older.decideStart(second, line, machine({ availableBytes: available * GiB, growth: olderGrowth })),
+      now: decideStart(second, line, machine({ availableBytes: available * GiB, growth: [paused] })),
+      resume: decideStart(resume, line, machine({ availableBytes: available * GiB, growth: [paused] })),
+    };
+    if (available === 3) { assert.deepEqual([decisions.older.start, decisions.now.start, decisions.resume.start], [false, false, false], "at 3 GiB nothing starts"); continue; }
+    // The remaining tie: the older reader puts launcher 4001 (pid 4001 < 4020) first and starts it at 4 GiB of room; this reader puts the resume first.
+    assert.deepEqual([decisions.older.start, decisions.older.head, decisions.older.roomBytes], [true, null, 4 * GiB]);
+    assert.equal(decisions.now.head?.id, "launcher-4000");
+    assert.equal(decisions.resume.start, true);
+  }
+  // The older reader's start registers launcher 4001's 9 GiB forecast under the lock; the resume then counts it and waits: 3 GiB of room.
+  const after = decideStart(resume, [resume], machine({ availableBytes: 12 * GiB, growth: [paused, { id: "launcher-4001", what: "agent build 4001", rank: "agent", bytes: 9 * GiB }] }));
+  assert.deepEqual([after.start, after.roomBytes], [false, 3 * GiB], "no over-commit: the resume waits for the room the older reader's start took");
 });

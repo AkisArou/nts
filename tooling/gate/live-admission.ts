@@ -82,6 +82,22 @@
 // waiter. Readers count the larger of the job's remaining growth and the
 // sum of its children's remaining growth.
 //
+// **A disk wait pauses its job.** Disk is admitted inside a started job
+// (disk-capacity.ts), so a job can start and then wait for disk, not memory.
+// While it does, and the wait is all the job does (every process its measure
+// holds is the waiting one or an ancestor of it: `otherWork`), the waiting
+// process pauses the outermost started entry that measures it, following
+// lines that name the entry they run inside (`outermostJob`): a pause file
+// beside the entry, written under the line's lock, that expires with the
+// waiting process. A paused job's growth counts nothing (`startedGrowth`).
+// Only the process that paused a job resumes it, through the line that holds
+// the entry (`resumeAfterDisk`): a waiter enters at the job's rank and its
+// start's place (`LinePlace`) while the pause stays, so a queued resume
+// charges no start ahead of it and nothing behind it starts first. Its start
+// is decided as any other, and the pause goes in that start, under the
+// line's lock, so the next start counts the job's growth again. The disk is
+// read again after that start: what the wait saw free was never held for it.
+//
 // **One start at a time.** The decision that starts a job is made again under
 // the flock on `<line>/lock`, and its registration (or a gate run's new
 // figure) is written under the same lock before its waiter leaves the line:
@@ -106,6 +122,7 @@ import { fileLockDeadline, lockFileSync, type FileLock } from "../differential/f
 import { releaseWaker } from "../landing/release-wake.ts";
 import { processCgroup as readProcessCgroup } from "../landing/tree-users.ts";
 import { landingProtectionLayers, type ProtectedGroups } from "./landing-protection.ts";
+import { durableRecord } from "./durable-record.ts";
 
 /** Room every job needs to start: the 2 GiB the system keeps, and 2 GiB to begin in. */
 export const START_FLOOR_BYTES = 4 * 2 ** 30;
@@ -149,8 +166,32 @@ const lineIdentity = (dir: string) => {
 /** A start, bound to its line. Membership in its measure is still required. */
 export const newJobId = (dir: string): string => `${randomUUID()}.${lineIdentity(dir)}`;
 
-/** A job in the line. `arrived` is wall-clock milliseconds; `id` makes two waiters of one process distinct. */
-export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string };
+/**
+ * A job in the line. `arrived` is wall-clock milliseconds; `id` makes two
+ * waiters of one process distinct. A waiter that `resumes` names the started
+ * job it resumes after its disk wait (`resumeAfterDisk`); that job stays
+ * paused, counting nothing, until the waiter's start.
+ *
+ * Such a waiter keeps the place of that job's start (`LinePlace`) in the
+ * fields every reader of the line orders by, older ones included: `arrived`
+ * and `id` are its start's. Its own `pid`, `boot` and `start` say whether it
+ * still runs, as every reader judges it, so its start's pid travels in
+ * `placed`, which only readers that know it order by: on an exact tie of
+ * arrival an older reader orders it by the resuming process's pid.
+ * `entered` is when it entered the line itself, where it keeps an earlier
+ * arrival (a resume, admit.ts's OOM retry): its wait counts from there.
+ */
+export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string; resumes?: string;
+  placed?: { pid: number }; entered?: number };
+
+/** A start's place in its line: its arrival, then the pid and id that order equal arrivals (`waiterOrder`). */
+export type LinePlace = { arrived: number; pid: number; id: string };
+
+/** The place `waiter` holds in its line: its own, or the one it keeps. */
+export const placeOf = (waiter: Waiter): LinePlace => ({ arrived: waiter.arrived, pid: waiter.placed?.pid ?? waiter.pid, id: waiter.id });
+
+/** When `waiter` entered the line: what its wait counts from. */
+export const enteredAt = (waiter: Waiter): number => waiter.entered ?? waiter.arrived;
 
 /**
  * One started job's growth still to come: what it is expected to take beyond
@@ -158,7 +199,12 @@ export type Waiter = { id: string; rank: Priority; arrived: number; pid: number;
  * of it (`part`), and a nested run's which figure decided it (`decided`), so
  * a wait says what it waits behind (`describeGrowth`).
  */
-export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number; borrowed?: StartedJob["borrowed"]; part?: GrowthPart; decided?: NestedDecision };
+export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number; borrowed?: StartedJob["borrowed"]; part?: GrowthPart; decided?: NestedDecision;
+  /** Its disk pause, while one holds its growth back: `bytes` is then zero and `heldBytes` what it would count. */
+  diskPause?: HeldForDisk };
+
+/** A paused job's disk wait as the line names it, and the growth it holds back. */
+export type HeldForDisk = { what: string; since: string; heldBytes: number };
 
 /** One step's part of a gate run's growth still to come. */
 export type GrowthPart = { name: string; bytes: number };
@@ -239,7 +285,8 @@ const rankIndex = (rank: Priority) => PRIORITIES.indexOf(rank);
 
 /** The line's order: rank, then arrival, then process and id, so every reader agrees. */
 export function waiterOrder(a: Waiter, b: Waiter): number {
-  return rankIndex(a.rank) - rankIndex(b.rank) || a.arrived - b.arrived || a.pid - b.pid || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const p = placeOf(a), q = placeOf(b);
+  return rankIndex(a.rank) - rankIndex(b.rank) || p.arrived - q.arrived || p.pid - q.pid || (p.id < q.id ? -1 : p.id > q.id ? 1 : 0) || a.pid - b.pid;
 }
 
 /**
@@ -412,8 +459,15 @@ const waiterFile = (waiter: Waiter) => `${rankIndex(waiter.rank)}-${String(waite
 function validWaiter(value: unknown): value is Waiter {
   const w = value as Waiter;
   return typeof w === "object" && w !== null && typeof w.id === "string" && (PRIORITIES as readonly string[]).includes(w.rank)
-    && Number.isSafeInteger(w.arrived) && Number.isSafeInteger(w.pid) && w.pid > 0 && typeof w.boot === "string" && typeof w.start === "string" && typeof w.what === "string";
+    && Number.isSafeInteger(w.arrived) && Number.isSafeInteger(w.pid) && w.pid > 0 && typeof w.boot === "string" && typeof w.start === "string" && typeof w.what === "string"
+    && (w.resumes === undefined || typeof w.resumes === "string") && (w.placed === undefined || validPlace({ arrived: w.arrived, id: w.id, pid: w.placed.pid }))
+    && (w.entered === undefined || Number.isSafeInteger(w.entered));
 }
+
+const validPlace = (place: unknown): place is LinePlace => {
+  const p = place as LinePlace;
+  return typeof p === "object" && p !== null && Number.isSafeInteger(p.arrived) && Number.isSafeInteger(p.pid) && p.pid > 0 && typeof p.id === "string";
+};
 
 /** Writes `value` whole into `dir/name`, renamed into place. */
 function writeWhole(dir: string, name: string, value: unknown): string {
@@ -501,6 +555,14 @@ export type StartedJob = {
   decided?: NestedDecision;
   since: string;
   /**
+   * Its start's place in the line (`LinePlace`), as its commit says it
+   * (`admitLive`); absent from a holder that predates it or registers without
+   * waiting, whose `since`, stamped before it joins, and its owner and id
+   * stand for it. A resume after a disk wait keeps this place
+   * (`resumeAfterDisk`).
+   */
+  place?: LinePlace;
+  /**
    * The most it has held so far, as its own sampler publishes it beside the
    * entry (`writeSampledPeak`, under this start's id), merged in when read and
    * never written in the entry. `admit.ts --status` shows it, and a decision
@@ -537,6 +599,7 @@ export function startedProblem(value: unknown): string | null {
   const sources = borrowed === undefined || (typeof borrowed === "object" && borrowed !== null && !Array.isArray(borrowed)
     && Object.values(borrowed).every(files => Array.isArray(files) && files.every(file => typeof file === "string")));
   for (const field of ["peakBytes", "toCome"] as const) if (!bytes(job[field])) return `${field}: ${JSON.stringify(job[field])} is not a byte count`;
+  if (job.place !== undefined && !validPlace(job.place)) return `place: ${JSON.stringify(job.place)} is not an arrival, pid and id`;
   if (job.sampledPeak !== undefined && !bytes(job.sampledPeak)) return `sampledPeak: ${JSON.stringify(job.sampledPeak)} is not a byte count`;
   if (job.waiting !== undefined && !bytes(job.waiting)) return `waiting: ${JSON.stringify(job.waiting)} is not a byte count`;
   const parts = partsProblem(job.parts, job.toCome);
@@ -713,8 +776,10 @@ export function apportion(parts: Readonly<Record<string, number>>, total: number
 export function leaveStarted(dir: string, id: string): void {
   rmSync(join(dir, STARTED_DIR, startedFile(id)), { force: true });
   rmSync(join(dir, STARTED_DIR, sampledFile(id)), { force: true });
-  if (START_ID.test(id))
+  if (START_ID.test(id)) {
     rmSync(nestedDirectory(dir, id), { force: true, recursive: true });
+    rmSync(pauseDirectory(dir, id), { force: true, recursive: true });
+  }
 }
 
 /**
@@ -993,14 +1058,20 @@ export function nestedRunForecaster(peakBytes: number | null): (inner: Parameter
   return (inner, charge, sampled) => { most = Math.max(most, charge, sampled); return nestedRunForecast(inner, peakBytes, charge, most); };
 }
 
-/** Every live started job's growth still to come in `dir`. A job whose charge cannot be read counts its whole peak. */
+/**
+ * Every live started job's growth still to come in `dir`. A job whose charge
+ * cannot be read counts its whole peak; a job its disk pause holds back
+ * counts none (`pauseForDisk`).
+ */
 export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
   isAlive: (owner: ProcessIdentity) => boolean = alive): AdmittedGrowth[] {
   return readStarted(dir, isAlive).map(job => {
     const charge = measuredCharge(job.measure, host);
     const part = largestPart(job.parts);
-    return { id: job.id, what: job.what, rank: job.rank, bytes: effectiveJobGrowth(dir, job, host, charge).bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
-      ...(part ? { part } : {}), ...(job.decided ? { decided: job.decided } : {}) };
+    const bytes = effectiveJobGrowth(dir, job, host, charge).bytes, pause = readDiskPauses(dir, job.id, isAlive)[0];
+    return { id: job.id, what: job.what, rank: job.rank, bytes: pause ? 0 : bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
+      ...(part ? { part } : {}), ...(job.decided ? { decided: job.decided } : {}),
+      ...(pause ? { diskPause: { what: pause.what, since: pause.since, heldBytes: bytes } } : {}) };
   });
 }
 
@@ -1254,9 +1325,12 @@ export type LiveAdmissionOptions = {
   /**
    * Run under the line's lock once the start is decided again there, before
    * its waiter leaves the line: what makes the start count for the next one
-   * (a new job's registration, a gate run's new growth figure).
+   * (a new job's registration, a gate run's new growth figure). It is told
+   * the start's place, which a registration keeps (`StartedJob.place`).
    */
-  commit?: () => void;
+  commit?: (place: LinePlace) => void;
+  /** The started job this start resumes after its disk wait (`resumeAfterDisk`), which the line shows, and the place of that job's start, which it keeps. */
+  resumes?: { id: string; place: LinePlace };
   /** The start's id: the started entry its commit writes. A fresh one when absent. */
   id?: string;
   /** The arrival of an earlier place in line, kept by a job that waits again (admit.ts's OOM retry). */
@@ -1299,7 +1373,11 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const self = options.self ?? processIdentity(process.pid);
   if (self === null) throw new Error("this process has no identity in /proc");
   const isAlive = options.alive ?? alive;
-  const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: options.arrived ?? host.wallNow(), pid: self.pid, boot: self.boot, start: self.start, what };
+  // A kept place is written where every reader orders by it (`Waiter`); this process stays the waiter's liveness.
+  const kept = options.resumes?.place, now = host.wallNow();
+  const waiter: Waiter = { id: kept?.id ?? options.id ?? randomUUID(), rank, arrived: kept?.arrived ?? options.arrived ?? now, pid: self.pid, boot: self.boot, start: self.start, what,
+    ...(options.resumes === undefined ? {} : { resumes: options.resumes.id, placed: { pid: kept!.pid } }),
+    ...(kept !== undefined || options.arrived !== undefined ? { entered: now } : {}) };
   const observe = options.observe ?? (() => liveObservation(host, dir));
   const protectionCheck = options.protectionCheck ?? (dir === LINE_DIR ? machineProtectionCheck : undefined);
   // The landing's protection has one writer; a line only tells it what it read.
@@ -1340,7 +1418,8 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
     if (typeof attempt === "string") say("unread", attempt);
     else if (!attempt.decision.start) {
       const { head, roomBytes, reason } = attempt.decision;
-      say(head !== null ? "ahead" : roomBytes < START_FLOOR_BYTES ? "room" : "pressure", reason!);
+      // A new head is said at once: a resume after a disk wait can enter ahead of a waiter already held behind another.
+      say(head !== null ? `ahead ${head.id}` : roomBytes < START_FLOOR_BYTES ? "room" : "pressure", reason!);
     }
   };
   try {
@@ -1370,7 +1449,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
           file ??= enterLine(dir, waiter);
           attempt = decide();
           if (typeof attempt !== "string" && attempt.decision.start && (!joint || joint.acquire())) {
-            options.commit?.();
+            options.commit?.(placeOf(waiter));
             started = attempt;
             leaveLine(file);
             file = undefined;
@@ -1425,7 +1504,204 @@ function processCgroup(pid: number): string | null {
 export function lineWait(dir: string, group: string, cgroupOf = processCgroup, isAlive: (waiter: WaiterProcess) => boolean = alive): LineWait | null {
   for (const waiter of readLine(dir, isAlive)) {
     const where = cgroupOf(waiter.pid);
-    if (where !== null && (where === group || where.startsWith(`${group}/`))) return { id: waiter.id, what: waiter.what, rank: waiter.rank, since: new Date(waiter.arrived).toISOString() };
+    if (where !== null && (where === group || where.startsWith(`${group}/`))) return { id: waiter.id, what: waiter.what, rank: waiter.rank, since: new Date(enteredAt(waiter)).toISOString() };
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Disk pauses.
+// ---------------------------------------------------------------------------
+
+/**
+ * What a line says it runs inside: the started entry `id` in the line `line`
+ * (`<line>/parent.json`). The full-check controller names its run's entry in
+ * the machine's line for the run's own line, so a disk wait in the run's own
+ * code finds the entry the machine counts (`outermostJob`).
+ */
+export type LineParent = { version: 1; line: string; id: string };
+export const LINE_PARENT_FILE = "parent.json";
+
+/** Says that line `dir` runs inside entry `id` of line `line`: written whole and durably, by the entry's holder alone. */
+export function writeLineParent(dir: string, parent: { line: string; id: string }): void {
+  mkdirSync(dir, { recursive: true });
+  durableRecord(join(dir, LINE_PARENT_FILE), { version: 1, line: parent.line, id: parent.id } satisfies LineParent);
+}
+
+/** Removes what `writeLineParent` wrote, as its holder ends. A file a crash left names an entry that no longer claims, which stops the walk. */
+export function removeLineParent(dir: string): void {
+  rmSync(join(dir, LINE_PARENT_FILE), { force: true });
+}
+
+/** The entry line `dir` runs inside, or null when it names none or names it in no form this reads. */
+export function readLineParent(dir: string): LineParent | null {
+  let value: unknown;
+  try { value = JSON.parse(readFileSync(join(dir, LINE_PARENT_FILE), "utf8")); }
+  catch { return null; }
+  const parent = value as LineParent;
+  return typeof parent === "object" && parent !== null && parent.version === 1 && typeof parent.line === "string" && parent.line.startsWith("/")
+    && typeof parent.id === "string" ? parent : null;
+}
+
+/** A started entry and the line that holds it. */
+export type LineJob = { dir: string; job: StartedJob };
+
+/**
+ * The outermost started entry that measures process `pid`: the one its
+ * environment hands it (JOB_ENV in its line), then, while that line names
+ * the entry it runs inside (`readLineParent`), that entry, each one claimed
+ * as a handoff is (`parentClaim`: live, in its own line, measuring `pid`). A
+ * link that does not claim (a crash's stale file, an entry replaced by a new
+ * run) stops the walk at the last entry that did. Null without a claim.
+ */
+export function outermostJob(env: NodeJS.ProcessEnv, pid = process.pid): LineJob | null {
+  const dir = lineDir(env), first = parentClaim(dir, env[JOB_ENV], pid).job;
+  if (!first) return null;
+  let found: LineJob = { dir, job: first };
+  for (const seen = new Set([realDir(dir)]);;) {
+    const parent = readLineParent(found.dir);
+    if (!parent || seen.has(realDir(parent.line))) return found;
+    const outer = parentClaim(parent.line, parent.id, pid).job;
+    if (!outer) return found;
+    seen.add(realDir(parent.line));
+    found = { dir: parent.line, job: outer };
+  }
+}
+
+const realDir = (dir: string) => { try { return realpathSync(dir); } catch { return dir; } };
+
+/** One disk wait's pause of a started job, beside its entry under `<id>.disk/`; it expires with its owner, the waiting process. */
+export type DiskPause = { version: 1; owner: ProcessIdentity; what: string; since: string };
+const pauseDirectory = (dir: string, job: string) => join(dir, STARTED_DIR, `${job}.disk`);
+
+function validPause(value: unknown): value is DiskPause {
+  const pause = value as DiskPause;
+  return typeof pause === "object" && pause !== null && pause.version === 1 && typeof pause.what === "string" && typeof pause.since === "string"
+    && typeof pause.owner === "object" && pause.owner !== null && Number.isSafeInteger(pause.owner.pid) && typeof pause.owner.boot === "string" && typeof pause.owner.start === "string";
+}
+
+/** Started job `job`'s live disk pauses in `dir`, oldest first; a pause whose owner has gone is removed. */
+export function readDiskPauses(dir: string, job: string, isAlive: (owner: ProcessIdentity) => boolean = alive): DiskPause[] {
+  if (!START_ID.test(job)) return [];
+  return readEntries(dir, join(STARTED_DIR, `${job}.disk`)).flatMap(({ path, value }) => {
+    if (!validPause(value)) return [];
+    if (isAlive(value.owner)) return [value];
+    rmSync(path, { force: true });
+    return [];
+  }).sort((a, b) => a.since.localeCompare(b.since));
+}
+
+/**
+ * The first process `measure` holds that is neither `pid` nor one of its
+ * ancestors, or null when it holds only them: a wait in `pid` is then all
+ * the job does, since every ancestor waits on it.
+ */
+export function otherWork(measure: JobMeasure, host: Pick<HostObservations, "cgroupMembers">, pid = process.pid): number | null {
+  const chain = new Set<number>();
+  for (let current = pid; current > 0 && !chain.has(current);) {
+    chain.add(current);
+    const stat = readProcessStat(current);
+    if (!stat?.live || stat.parent === current) break;
+    current = stat.parent;
+  }
+  const members = "cgroup" in measure ? host.cgroupMembers(measure.cgroup) : [...processTree(measure.tree)];
+  return members.find(member => !chain.has(member)) ?? null;
+}
+
+/**
+ * A disk wait's hold on the line, for the one disk waiting loop
+ * (disk-capacity.ts's `DiskCapacity.admit`). Null when the waiting process
+ * runs in no started job.
+ */
+export type DiskPauseHook = {
+  /**
+   * At each refused reading: pauses the outermost started job that measures
+   * this process (`outermostJob`) while this wait is all that job does
+   * (`otherWork`), and withdraws the pause as soon as other work runs in it.
+   */
+  refused(wait: { what: string; since: string }, signal?: AbortSignal): Promise<void>;
+  /**
+   * Once the disk admits: a paused job's resume through the line that holds
+   * it (`resumeAfterDisk`). True when it paused, and the disk is then to be
+   * read again, since nothing held it while the job waited for memory.
+   */
+  admitted(signal?: AbortSignal): Promise<boolean>;
+  /** On any exit: withdraws a pause still published. */
+  end(): Promise<void>;
+};
+
+/** The hook for a disk wait in a process with environment `env`, or null when no started job hands it its place. */
+export function diskPauseHook(env: NodeJS.ProcessEnv, host: HostObservations, report: (line: string) => void, options: { everyMs?: number } = {}): DiskPauseHook | null {
+  if (env[JOB_ENV] === undefined) return null;
+  let target: LineJob | null | undefined, paused: (LineJob & { path: string; what: string }) | null = null, said: string | undefined;
+  const say = (line: string) => { if (line !== said) report(line); said = line; };
+  const withdraw = async () => {
+    const held = paused;
+    if (!held) return;
+    paused = null;
+    await changeNested(held.dir, () => rmSync(held.path, { force: true }));
+  };
+  return {
+    async refused(wait, signal) {
+      target ??= outermostJob(env);
+      if (!target) return;
+      const { dir, job } = target;
+      // A gate run counts its growth by step, and a step's wait is never all the run does.
+      if (job.key === null) {
+        say(`memory: ${job.what} keeps its growth counted while ${wait.what} waits for disk: a gate run's growth is its steps'`);
+        return;
+      }
+      let other: number | null;
+      try { other = otherWork(job.measure, host); }
+      catch (error) {
+        if (!(error instanceof HostObservationError)) throw error;
+        say(`memory: ${job.what} keeps its growth counted while ${wait.what} waits for disk: its processes cannot be read (${error.message})`);
+        await withdraw();
+        return;
+      }
+      if (other !== null) {
+        say(`memory: ${job.what} keeps its growth counted while ${wait.what} waits for disk: process ${other} runs in it beside the wait`);
+        await withdraw();
+        return;
+      }
+      if (paused) return;
+      const owner = processIdentity(process.pid);
+      if (!owner) throw new Error("this process has no identity in /proc");
+      const pause: DiskPause = { version: 1, owner, what: wait.what, since: wait.since };
+      const name = `${randomUUID()}.json`;
+      const written = await changeNested(dir, () => readStart(dir, job.id) ? writeWhole(pauseDirectory(dir, job.id), name, pause) : null, signal);
+      if (written === null) return;
+      paused = { dir, job, path: written, what: wait.what };
+      say(`memory: ${job.what} holds back its growth in the line while ${wait.what} waits for disk`);
+    },
+    async admitted(signal) {
+      const held = paused;
+      if (!held) return false;
+      // Still paused while the resume waits: a withdrawn resume leaves it to `end`.
+      await resumeAfterDisk(held, held.path, { what: held.what, host, report, ...(signal ? { signal } : {}), ...(options.everyMs === undefined ? {} : { everyMs: Math.min(options.everyMs, ADMISSION_POLL_MS) }) });
+      paused = null;
+      return true;
+    },
+    end: withdraw,
+  };
+}
+
+/**
+ * Resumes started job `held` after its disk wait: a waiter enters its line at
+ * the job's rank and the place of its start (`StartedJob.place`, else its
+ * `since`, owner and id), so only a start ahead of it in the line goes first;
+ * this process's own identity says only whether the waiter still runs. The pause at
+ * `pausePath` stays while it waits, so it charges no start ahead of it, and
+ * goes in its start (`admitLive`'s commit), under the line's lock: the next
+ * start counts the job's growth again. A job that has ended has nothing to
+ * resume.
+ */
+export async function resumeAfterDisk(held: LineJob, pausePath: string,
+  options: { what: string; host: HostObservations; report: (line: string) => void; signal?: AbortSignal; everyMs?: number }): Promise<void> {
+  const { dir, job } = held;
+  if (!readStart(dir, job.id)) { rmSync(pausePath, { force: true }); return; }
+  const place = job.place ?? { arrived: Date.parse(job.since), pid: job.owner.pid, id: job.id };
+  await admitLive({ rank: job.rank, what: `${options.what}, resuming ${job.what}`, dir, host: options.host, resumes: { id: job.id, place },
+    commit: () => rmSync(pausePath, { force: true }),
+    report: options.report, ...(options.signal ? { signal: options.signal } : {}), ...(options.everyMs === undefined ? {} : { everyMs: options.everyMs }) });
 }

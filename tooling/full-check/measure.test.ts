@@ -15,7 +15,7 @@ import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { cachedCensusRevert, candidateDiskCapacity, measurementArguments, measurementUnit, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, readUnmeasuredSubjects, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
 import { aimedAt, type Probe } from "./culprit.ts";
-import { assertReclaimHost,MACHINE_DISK_RECLAIM,MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { assertReclaimHost,MACHINE_DISK_RECLAIM,MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,runResumeWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine,gateRunEntry, leaveLine, LINE_ENV, readLine, startedGrowth, STARTED_VERSION, writeStarted, type AdmissionObservation, type StartedJob } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
 import { historyFile, stepsGrowth } from "../gate/step-scheduling.ts";
@@ -686,6 +686,32 @@ test("a run's wait in its own line says why it waits as its line decides it now,
   enterLine(own,{id:"gjs-c",rank:"culprit-search",arrived:2,...me,what:`gjs-c of ${gate}`});
   m.sample(10_000,{wait:runLineWait(own,group,seen(26),inSlice,live)});
   assert.deepEqual([m.progress(true).waiting?.id,m.progress(true).waiting?.observed_since],["gjs-c",new Date(10_000).toISOString()]);
+});
+
+test("a run's resume in the machine's line after its disk wait is a memory wait of the run: its bound is not spent by it, as a wait no line names spends it",t=>{
+  // A 900 s stall bound, 890 s of it spent waiting for disk; the release build then resumes the run in the machine's line and waits 11 s for memory there.
+  const {root}=observeFilesystem(t),machine=join(root,"machine"),me=identity,run="run-entry";
+  const seen=(available:number)=>():AdmissionObservation=>({availableBytes:available*GiB,memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,
+    landingPeaks:{whole:0,legacy:0,wholeBytes:0,legacyBytes:0},landingProtectionBytes:0,growth:[]});
+  const live=()=>true;
+  assert.equal(runResumeWait(machine,run,seen(3),live),null,"nothing resumes the run");
+  enterLine(machine,{id:"other",rank:"agent",arrived:1,...me,what:"an agent build"});
+  assert.equal(runResumeWait(machine,run,seen(3),live),null,"another job's wait is not the run's");
+  enterLine(machine,{id:"resume",rank:"culprit-search",arrived:1000,...me,what:"the release build, resuming full check run core",resumes:run});
+  const resume=runResumeWait(machine,run,seen(3),live)!;
+  assert.deepEqual([resume.kind,resume.id,resume.rank,resume.since,resume.reason],["memory","resume","culprit-search",new Date(1000).toISOString(),
+    "3.0 GiB of room (3.0 GiB available) is below the 4.0 GiB start floor"]);
+  const bounded=(wait:typeof resume|null)=>{
+    const m=observedMeasurement(900);
+    assert.equal(m.sample(0,{disk}),null);
+    // The disk admits at 890 s: its record goes, and the resume (or nothing a line names) is what the run waits on.
+    assert.equal(m.sample(890_000,{wait}),null);
+    return {held:m.sample(901_000,{wait}),progress:m.progress()};
+  };
+  const resumed=bounded(resume);
+  assert.equal(resumed.held,null,"the resume's memory wait is a wait");
+  assert.deepEqual([resumed.progress.disk_stalled_s,resumed.progress.waited_s.memory],[890,11],"the disk wait keeps its own accounting");
+  assert.match(bounded(null).held!,/stall bound of 900 s/,"control: the same 11 s that no line names spends the bound");
 });
 
 for (const lifecycle of [null, 12]) test(`the handoff diagnostic uses the live measurement's ${lifecycle === null ? "stall" : "lifecycle"} bound`, () => {

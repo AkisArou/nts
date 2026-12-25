@@ -147,7 +147,7 @@ export async function admitJob(request: JobRequest,
   }
   rankForOom(rank, report);
   const id = newJobId(dir), entry = startedEntry(id, request, rank, measure, forecast);
-  await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, forecast, commit: () => writeStarted(dir, entry),
+  await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, forecast, commit: place => writeStarted(dir, { ...entry, place }),
     ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
   let sampler: ReturnType<typeof samplePeak>;
   try { sampler = samplePeak(measure, request.key, env, report, { dir, id }); }

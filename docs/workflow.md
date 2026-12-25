@@ -3089,7 +3089,11 @@ the tooling strict checker owns the source's type checking.
   measurement CPUs`. A ticket that is also waiting for memory appears in the
   memory line alone. A dead ticket owner drops out of status, and CPU tickets
   carry no forecast. `--json` prints the same in a `kind: "memory"` envelope
-  at version 10, with the CPU waiters in `measurement_waiting`.
+  at version 11, with the CPU waiters in `measurement_waiting`. A line row
+  carries its `arrived` time (its place's, which a resume keeps), the time
+  it has waited since it entered the line itself (`waited_s`), and the
+  started job it `resumes` after a disk wait (or null); a started row carries its `disk_pause` (what waits, since
+  when and the bytes held back) or null.
   Readers check the version before reading the payload and name the received
   and expected versions when they differ. Adding, removing or retyping a
   serialized field requires a version bump. Charges and the one-level listing
@@ -3185,6 +3189,37 @@ the tooling strict checker owns the source's type checking.
     starts. A landing's build is a started job of its own
     (`landing-build`, `tooling/landing/run.ts`), released before the
     landing's gate run starts, and that run registers as a job of its own.
+  - A started job that waits for disk holds back its growth. Disk is
+    admitted inside a started job (`DiskCapacity.admit`), so a job can start
+    and then wait for disk rather than memory. While the wait is all the job
+    does (every process its measure holds is the waiting process or one of
+    its ancestors, rechecked at each disk reading), the waiting process
+    pauses the outermost started entry that measures it: the entry its
+    `NTS_MACHINE_JOB` names, then, while that entry's line names the entry
+    it runs inside (`parent.json`, which the full-check controller writes in
+    its run's own line), that entry, each one claimed as a handoff is. A
+    link that does not claim stops the walk. The pause is a file beside the
+    entry, written under its line's lock, that expires with the waiting
+    process; the entry's growth counts nothing while it lasts, and
+    `--status` names the wait and the growth held back. A gate run is never
+    paused as a whole, and a wait that cannot yield (`admitSync`) pauses
+    nothing. Only the process that paused a job resumes it, through the line
+    that holds the entry: a waiter enters at the job's rank and its start's
+    place (`place` in the entry: its arrival, then the pid and id that
+    ordered equal arrivals; every rewrite of the entry keeps it). The
+    waiter's `arrived` and `id` are the place's, the fields every reader of
+    the line orders by, older branches' included; its `pid` stays the
+    resuming process's, which every reader judges liveness by, so the
+    place's pid travels in `placed`, and only on an exact tie of arrival
+    can an older reader order it otherwise. An older reader, which reads no
+    pause, counts the paused growth in full: it waits where it could start
+    and never starts beyond its room. Only a start ahead of it goes first. The pause stays while the resume
+    waits, so a queued resume charges no start ahead of it, and goes in the
+    resume's own start, under the line's lock, after which every start
+    counts the job's growth again. A full-check run's bound counts its resume
+    in the machine's line as a memory wait. The disk is read again after
+    the start, through the same paced reader, and a disk that filled
+    meanwhile pauses the job again at the same arrival.
   - A job's peak is sampled on a thread of its own process every second
     (`memory-watch.ts`), on its cgroup or its owner's process tree, and is
     added to its key's history when it ends. The sampler publishes the most
@@ -3927,6 +3962,13 @@ death; an absent timestamp remains explicit after forced termination.
   failed with after that retry, and at once in the full check, which measures
   a red again before acting. Nothing sizes a step's temporary. Clippy has one declared cache on every route
   ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
+
+- **A started job's disk wait pauses its growth and resumes by rank** (12-25):
+  the waiting process holds back the outermost entry that measures it while
+  the wait is all that job does, and gives it back only through a start
+  decision in that entry's line, at the job's rank and arrival, reading the
+  disk again after it
+  ([log](records/notebooks/decisions-log.md#a-started-jobs-disk-wait-pauses-its-growth-and-resumes-by-rank-12-25)).
 
 - **Full-check disk waits and issue scratch have reported limits.** The
   measurement observes its candidate's own wait. The hourly survey raises a

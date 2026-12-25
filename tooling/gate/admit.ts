@@ -56,7 +56,7 @@ import { HostObservationError, hostObservations, scopeMayHold, type HostObservat
 import { admitLive, alive, appendLog, claimNestedGrowth, describeLandingForecast, effectiveJobGrowth, gib, growthDetail, JOB_ENV, jobCharge, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
   nestedForecastPeak, newJobId, parentClaim, ParentClaimError, type StartedJob,
   parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
-  type GrowthPart, type LandingForecast, type NestedDecision } from "./live-admission.ts";
+  enteredAt, readDiskPauses, type GrowthPart, type LandingForecast, type NestedDecision } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
 import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { describeLayer, landingProtectionLayers, userManagerShow, type ManagerShow, type ProtectionLayer } from "./landing-protection.ts";
@@ -378,7 +378,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       try {
         joint = measurement();
         start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id: attempt, report: say, signal: waiting.signal, forecast,
-          commit: () => writeStarted(dir, entry), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
+          commit: place => writeStarted(dir, { ...entry, place }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
       } catch (error) {
         if (waiting.signal.aborted) return undefined;
         if (retryStatus === undefined) throw error;
@@ -434,12 +434,18 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 10;
+const LINE_STATUS_VERSION = 11;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
   machine: { total_bytes: number; available_bytes: number };
-  line: { id: string; what: string; rank: Priority; pid: number; waited_s: number }[];
+  /**
+   * The waiters, each at its place's arrival (`arrived`, an ISO time): a job
+   * that resumes after its disk wait keeps its job's arrival and names the
+   * job (`resumes`, null for any other). Version 11 added both. `waited_s`
+   * counts from when the waiter itself entered the line.
+   */
+  line: { id: string; what: string; rank: Priority; pid: number; arrived: string; waited_s: number; resumes: string | null }[];
   measurement_waiting: { id: string; what: string; rank: Priority; pid: number; waited_s: number | null }[];
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
     sampled_peak_bytes: number | null; to_come_bytes: number; nested_excess_bytes: number;
@@ -450,7 +456,13 @@ export type LineStatus = {
      * nested run's figure that decided it (live-admission.ts's `parts` and
      * `decided`); null for any other job. Version 8 added both.
      */
-    largest_part: GrowthPart | null; decided: NestedDecision | null }[];
+    largest_part: GrowthPart | null; decided: NestedDecision | null;
+    /**
+     * Its disk pause while one holds back its growth (live-admission.ts's
+     * `diskPauseHook`): the wait, since when, and the growth it holds back,
+     * which `to_come_bytes` then is too; null otherwise. Version 11 added it.
+     */
+    disk_pause: { what: string; since: string; held_bytes: number } | null }[];
   oom_retries: Record<string, unknown>[];
   rust_test_forecast_misses: number;
   /**
@@ -534,7 +546,8 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     holders = memoryHolders(host, jobs);
   } catch (error) { holders = { unavailable: error instanceof Error ? error.message : String(error) }; }
   const machine = host.memory();
-  const line = readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) }));
+  const line = readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, arrived: new Date(waiter.arrived).toISOString(),
+    waited_s: Math.max(0, (now - enteredAt(waiter)) / 1000), resumes: waiter.resumes ?? null }));
   const memoryWaiters = new Set(line.map(waiter => waiter.pid));
   return { version: LINE_STATUS_VERSION, kind: "memory", at: new Date(now).toISOString(), line_dir: dir,
     machine: { total_bytes: machine.totalBytes, available_bytes: machine.availableBytes },
@@ -543,10 +556,11 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
       id: ticket.id, what: ticket.what ?? "measurement", rank: ticket.priority, pid: ticket.owner.pid,
       waited_s: ticket.arrived === undefined ? null : Math.max(0, (now - ticket.arrived) / 1000) })),
     started: started.map(({ job, charge }) => {
-      const { bytes, excess } = effectiveJobGrowth(dir, job, host, charge ?? 0);
+      const { bytes, excess } = effectiveJobGrowth(dir, job, host, charge ?? 0), pause = readDiskPauses(dir, job.id)[0];
       return { id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
         charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: bytes, nested_excess_bytes: excess,
-        borrowed: job.borrowed ?? null, largest_part: largestPart(job.parts) ?? null, decided: job.decided ?? null };
+        borrowed: job.borrowed ?? null, largest_part: largestPart(job.parts) ?? null, decided: job.decided ?? null,
+        disk_pause: pause ? { what: pause.what, since: pause.since, held_bytes: bytes } : null };
     }),
     oom_retries: recentOomRetries(dir, lastDay),
     rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
@@ -582,13 +596,14 @@ export function describeStatus(status: LineStatus): string {
     `machine line ${status.line_dir} at ${status.at}`,
     `  machine: ${gib(status.machine.total_bytes)}, ${gib(status.machine.available_bytes)} available`,
     `  waiting (${status.line.length})${status.line.length ? ":" : ": none"}`,
-    ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
+    ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`
+      + (waiter.resumes === null ? "" : `  (resumes ${waiter.resumes} after its disk wait, at its arrival ${clock(waiter.arrived)})`)),
     `  waiting for measurement CPUs (${status.measurement_waiting.length})${status.measurement_waiting.length ? ":" : ": none"}`,
     ...status.measurement_waiting.map(waiter => `    ${waiter.rank.padEnd(RANK_WIDTH)} ${waiter.waited_s === null ? "" : `waited ${Math.round(waiter.waited_s)} s  `}pid ${waiter.pid}  ${waiter.what}`),
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
     ...status.started.flatMap(job => [`    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
       + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `
-      + `${gib(job.to_come_bytes)} to come${job.nested_excess_bytes > 0 ? `, nested excess ${gib(job.nested_excess_bytes)}` : ""}${growthDetail({ ...(job.largest_part ? { part: job.largest_part } : {}), ...(job.decided ? { decided: job.decided } : {}) })}  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
+      + `${job.disk_pause ? `waits for disk: ${job.disk_pause.what} since ${clock(job.disk_pause.since)}; its ${gib(job.disk_pause.held_bytes)} held back` : `${gib(job.to_come_bytes)} to come`}${job.nested_excess_bytes > 0 ? `, nested excess ${gib(job.nested_excess_bytes)}` : ""}${growthDetail({ ...(job.largest_part ? { part: job.largest_part } : {}), ...(job.decided ? { decided: job.decided } : {}) })}  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
       ...Object.entries(job.borrowed ?? {}).map(([key, files]) => `      ${key}: peak from ${files.join(", ")}`)]),
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
