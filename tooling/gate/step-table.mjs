@@ -32,6 +32,15 @@
 //          its filesystem's floor (admission.ts) before its slots and its
 //          start in the machine's line, and names to the step (NTS_GATE_STEP_DISK). Nothing sizes it. Only
 //          a fixed step may declare one (stepTableProblem)
+//   buildsIn  "target": the step builds in its Cargo target (clippy in its
+//          own, build-targets.ts's clippyTarget). The runner reads that
+//          target's filesystem against its floor (disk-floors.ts) before
+//          its slots and its start in the machine's line, so a step never
+//          holds memory, slots or its lock while it waits for disk; and the
+//          step's first command, in its own scope once its memory is
+//          admitted, reads it again (step-disk.ts): refused there, the step
+//          exits not started and returns to pending (run.mjs, "A step's
+//          disk"). Only a fixed step may declare it (stepTableProblem)
 //   doc    what it proves, for the summary's reader
 //
 // No row says how much memory its step needs: what a step holds is measured
@@ -43,11 +52,11 @@ import { statedBoundProblem } from "./step-bound.ts";
 export const STEPS = [
   // Its history is the last build's, which a warm cache makes seconds; a cold
   // release build of the workspace took about forty minutes beside a gate.
-  { name: "build", slots: 8, min: 4, lock: "cargo", bound: 7200, doc: "compiler and selected doctest prerequisites build" },
-  { name: "cargo-watch-parity", slots: 8, min: 4, lock: "cargo", after: ["build"], bound: 600, doc: "Rust compile selection agrees with Cargo's watches and dep-info" },
+  { name: "build", slots: 8, min: 4, lock: "cargo", buildsIn: "target", bound: 7200, doc: "compiler and selected doctest prerequisites build" },
+  { name: "cargo-watch-parity", slots: 8, min: 4, lock: "cargo", buildsIn: "target", after: ["build"], bound: 600, doc: "Rust compile selection agrees with Cargo's watches and dep-info" },
   // Its own target directory (see stepEnv), so it neither waits for nor blocks
   // `build` and `tests` on cargo's build-directory lock.
-  { name: "clippy", slots: 6, min: 4, lock: "clippy", doc: "lint clean" },
+  { name: "clippy", slots: 6, min: 4, lock: "clippy", buildsIn: "target", doc: "lint clean" },
   { name: "format", slots: 1, treeOnly: true, doc: "runtime/c is clang-formatted" },
   { name: "rustfmt", slots: 1, treeOnly: true, doc: "the Rust tree is cargo-fmt formatted" },
   { name: "reformat", slots: 1, treeOnly: true, doc: "no whitespace-only diffs" },
@@ -65,7 +74,7 @@ export const STEPS = [
   // `after` keeps the critical path: both take the cargo lock, and doctests'
   // longer history would otherwise start it first and hold back the build
   // every step that drives `nts` waits for.
-  { name: "doctests", slots: 4, min: 1, lock: "cargo", after: ["build"], bound: 3600, doc: "touched crates' doc examples compile and pass" },
+  { name: "doctests", slots: 4, min: 1, lock: "cargo", buildsIn: "target", after: ["build"], bound: 3600, doc: "touched crates' doc examples compile and pass" },
   { name: "test262", slots: 1, after: ["build"], doc: "test262 pin, inventory, features audit" },
   // The conformance steps are elastic: the resident pool starts all its
   // workers, and each case holds one token from dispatch to answer
@@ -128,7 +137,7 @@ export const STEPS = [
   // worker. Idle controllers hold no case promise; files use the shared pool.
   { name: "tooling", elastic: true, slots: 15, min: 1, doc: "the gate's own tools pass their tests", capabilities: ["jvm", "android"] },
   { name: "primitives", slots: 1, treeOnly: true, doc: "docs/primitives.md names exist" },
-  { name: "tests", slots: 8, min: 4, lock: "cargo", after: ["build"], doc: "cargo test --workspace",
+  { name: "tests", slots: 8, min: 4, lock: "cargo", buildsIn: "target", after: ["build"], doc: "cargo test --workspace",
     capabilities: ["jvm"],
   },
   { name: "rust-runtime-structure", slots: 1, treeOnly: true, doc: "every structurally reached Rust source has a runtime reader declaration" },
@@ -136,7 +145,7 @@ export const STEPS = [
   // The same tests under the file observer: wide, so its bound is its own.
   // Its capture's first claim, before any run of it is measured: it held
   // 4.8 GiB at 1e421fac88 with its validation reports beside it (#761 record).
-  { name: "rust-inputs", slots: 8, min: 4, lock: "cargo", after: ["build"], bound: 5400, ownTemporary: true, doc: "a change to every tracked file a Rust test opens owes the tests",
+  { name: "rust-inputs", slots: 8, min: 4, lock: "cargo", buildsIn: "target", after: ["build"], bound: 5400, ownTemporary: true, doc: "a change to every tracked file a Rust test opens owes the tests",
     capabilities: ["jvm"],
   },
   { name: "corpus", slots: 8, min: 4, nts: true, fe: true, doc: "invalid HIR 0, uncompilable C 0, unverifiable class 0",
@@ -156,7 +165,7 @@ export const STEPS = [
   // Measured offline inventory: 0.03 s wall, 64 MiB peak RSS (2026-10-24).
   { name: "licenses", slots: 1, treeOnly: true, doc: "compiler dependency license texts match the locked closure" },
   // Native frontend capture checks; they share the ordinary cargo target and lock.
-  { name: "frontend-tsrs", slots: 4, min: 4, lock: "cargo", doc: "native source inventory, attributions, Clippy and adapter tests pass" },
+  { name: "frontend-tsrs", slots: 4, min: 4, lock: "cargo", buildsIn: "target", doc: "native source inventory, attributions, Clippy and adapter tests pass" },
   { name: "profile", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "runtime/node emits without a panic, under the refusal ceiling" },
   { name: "sweep", slots: 1, nts: true, fe: true, doc: "the value-kind cross-product agrees on C" },
   { name: "llvm", needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every example agrees with node on LLVM" },
@@ -219,7 +228,11 @@ export function stepPrerequisites(step) {
 export function stepTableProblem(steps = STEPS) {
   for (const s of steps) { const problem = statedBoundProblem(s); if (problem) return problem; }
   for (const row of steps) {
-    const s = /** @type {{ name: string, ownTemporary?: unknown, elastic?: boolean }} */ (row);
+    const s = /** @type {{ name: string, ownTemporary?: unknown, buildsIn?: unknown, elastic?: boolean }} */ (row);
+    if (s.buildsIn !== undefined) {
+      if (s.buildsIn !== "target") return `${s.name} declares buildsIn as ${JSON.stringify(s.buildsIn)}; it is "target" or absent`;
+      if (s.elastic) return `${s.name} declares the target it builds in, whose disk only a fixed step's runner can admit before its start`;
+    }
     if (s.ownTemporary === undefined) continue;
     if (s.ownTemporary !== true) return `${s.name} declares ownTemporary as ${String(s.ownTemporary)}; it is true or absent`;
     if (s.elastic) return `${s.name} declares a temporary of its own, which only a fixed step's runner can admit before its start`;

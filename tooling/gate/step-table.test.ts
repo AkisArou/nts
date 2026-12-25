@@ -45,6 +45,14 @@ test("a step's own temporary is declared true, on a fixed step", () => {
   assert.equal(stepTableProblem([{ name: "a", slots: 1, doc: "", ownTemporary: true, elastic: true }]), "a declares a temporary of its own, which only a fixed step's runner can admit before its start");
 });
 
+test("a step's build target is declared \"target\", on a fixed step, and every step that takes Cargo's lock or Clippy's declares it", () => {
+  assert.equal(stepTableProblem([{ name: "a", slots: 1, doc: "", buildsIn: "target" }]), null);
+  assert.equal(stepTableProblem([{ name: "a", slots: 1, doc: "", buildsIn: "release" as never }]), 'a declares buildsIn as "release"; it is "target" or absent');
+  assert.equal(stepTableProblem([{ name: "a", slots: 1, doc: "", buildsIn: "target", elastic: true }]), "a declares the target it builds in, whose disk only a fixed step's runner can admit before its start");
+  const rows = STEPS as readonly { name: string; lock?: string; buildsIn?: string }[];
+  assert.deepEqual(rows.filter(row => row.lock === "cargo" || row.lock === "clippy").filter(row => row.buildsIn !== "target").map(row => row.name), []);
+});
+
 test("the runner refuses a table whose steps wait for one another, before any step starts", t => {
   const own = newTestScratch("step-table-run");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
   const root = join(own, "repo"), gate = join(root, "tooling/gate"), run = join(own, "home/.cache/gate-run"), started = join(own, "started");

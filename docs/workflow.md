@@ -543,6 +543,22 @@ Nothing sizes, samples or stops the temporary: a write that fills the
 filesystem is ENOSPC, retried as infrastructure. The temporary is removed
 once the step's scope has drained.
 
+**A step's build target is admitted the same way.** A step whose row names
+`buildsIn: "target"` (every step that takes Cargo's or Clippy's lock) has its
+target's filesystem read against its floor before its slots, its lock and
+its start in the line, by the same owner and pacing, its wait recorded in
+the runner's name as `<step>'s build target`. Once its start is committed,
+and before anything of it is spawned, the runner reads that target again:
+the start can wait long in the line, and nothing held the disk for it.
+Refused then, the step is requeued: it gives back its slots, its lock and
+its part of the run's growth as a step that ends does, the run's entry is
+rewritten at once, the run log says `-- <step> requeued`, and it waits for
+its target again as `<step>'s build target (requeued)`. It never started: no
+verdict, no budget, no log; its summary row counts it (`disk.requeued`). Its
+part comes back only in its next start's commit. The step's own tools still
+admit their disk themselves, inside a gate and out; a wait one of them meets
+later, inside the step, is the step's own.
+
 **A full-check run is held when it stops progressing, never because higher
 ranks slowed it.** Its bound
 ([`tooling/full-check/measure-command.ts`](../tooling/full-check/measure-command.ts))
@@ -3969,6 +3985,13 @@ death; an absent timestamp remains explicit after forced termination.
   decision in that entry's line, at the job's rank and arrival, reading the
   disk again after it
   ([log](records/notebooks/decisions-log.md#a-started-jobs-disk-wait-pauses-its-growth-and-resumes-by-rank-12-25)).
+
+- **A gate step takes its build target's disk before memory** (12-25): the
+  runner admits a Cargo step's target by statfs before its slots, lock and
+  line start, and reads it again once its start is committed; refused then,
+  the step is requeued, holding nothing, and comes back only through a start
+  decision
+  ([log](records/notebooks/decisions-log.md#a-gate-step-takes-its-build-targets-disk-before-memory-12-25)).
 
 - **Full-check disk waits and issue scratch have reported limits.** The
   measurement observes its candidate's own wait. The hourly survey raises a

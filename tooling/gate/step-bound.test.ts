@@ -243,14 +243,25 @@ type FixtureRun = { owned?: Record<string, string>; format?: string[]; advance?:
   /** records frees format's disk until format's wait ends, then takes it below the floor again and ends; licenses, after records, says whether format started, then frees the disk. */
   diskFlips?: boolean;
   /** While format waits for disk, records (elastic) takes this many pairs of tokens at once and returns them, before it frees the disk. */
-  recordsTokenPairs?: number };
+  recordsTokenPairs?: number;
+  /**
+   * A requeue at the start: records, running beside licenses, takes the
+   * machine's room away and lets licenses end, so format, after licenses,
+   * waits in the line with its disk admitted; then records takes the disk
+   * below the floor and gives the room back, so format's start is committed
+   * on a disk that refuses it. Once format's disk waits again, records gives
+   * an agent the room format's part held, asks the line whether that agent
+   * starts (`requeue.json`), frees the disk and sees format's part come back
+   * (`returned.json`). format, when it runs, admits its target's disk itself.
+   */
+  requeue?: { recordsPeak: number; formatPeak: number } };
 
 /**
  * A real runner in a scratch repository running `steps`, in a unit of its own
  * stopped by name: `format` runs its command or never finishes, `records`
  * finishes at once.
  */
-function runFixture(t: { after: (fn: () => void) => void }, steps: string, bounds: Record<string, number>, { owned = {}, format, advance, rank, live = false, rows = {}, observations = {}, history, recordsFreesDisk = false, diskFlips = false, recordsTokenPairs = 0 }: FixtureRun = {}) {
+function runFixture(t: { after: (fn: () => void) => void }, steps: string, bounds: Record<string, number>, { owned = {}, format, advance, rank, live = false, rows = {}, observations = {}, history, recordsFreesDisk = false, diskFlips = false, recordsTokenPairs = 0, requeue }: FixtureRun = {}) {
   // The run's own TMPDIR inside a gate; the runner's directory sits under the fixture's HOME/.cache.
   const own = newTestScratch("step-bound");
   t.after(() => { writeFileSync(join(own, "release"), "the test is over"); removable(own); rmSync(own, { recursive: true, force: true }); });
@@ -280,17 +291,64 @@ export { stepTableProblem };
   const memory = gateFixtureMemory(join(own, "memory"), root, { ...counters, ...observations });
   if (history !== undefined) { mkdirSync(memory.NTS_GATE_COSTS_DIR, { recursive: true }); writeFileSync(join(memory.NTS_GATE_COSTS_DIR, COST_HISTORY_NAME), JSON.stringify(history)); }
   writeFileSync(join(gate, "payload.mjs"), `
-import { existsSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { spawnSync } from "node:child_process";
 import { durableRecord } from ${JSON.stringify(pathToFileURL(join(source, "durable-record.ts")).href)};
 const own = ${JSON.stringify(own)}, format = ${JSON.stringify(format ?? null)}, advance = ${JSON.stringify(advance ?? null)}, recordsFreesDisk = ${JSON.stringify(recordsFreesDisk)}, diskFlips = ${JSON.stringify(diskFlips)}, recordsTokenPairs = ${JSON.stringify(recordsTokenPairs)};
 const observations = ${JSON.stringify(memory.NTS_HOST_OBSERVATIONS)};
+const requeue = ${JSON.stringify(requeue ?? null)}, meminfo = ${JSON.stringify(memory.NTS_MEMINFO)}, line = ${JSON.stringify(memory.NTS_MEMORY_LEDGER)};
 const step = process.env.NTS_GATE_STEP;
 const release = () => new Promise(resolve => { const watcher = watch(own, () => { if (existsSync(own + "/release")) { watcher.close(); resolve(); } }); });
 // A step handed its temporary says what it was handed, and that it ran.
 if (process.env.NTS_GATE_STEP === "format") durableRecord(own + "/format-started.json", { disk: process.env.NTS_GATE_STEP_DISK ? JSON.parse(process.env.NTS_GATE_STEP_DISK) : null });
-if (diskFlips && (process.env.NTS_GATE_STEP === "records" || process.env.NTS_GATE_STEP === "licenses")) {
+// Waits on the named directories until the condition holds.
+const until = (dirs, condition) => new Promise(resolve => {
+  let settled = false;
+  const watchers = [];
+  const done = () => { if (settled || !condition()) return; settled = true; for (const each of watchers) each.close(); resolve(); };
+  for (const dir of dirs) { mkdirSync(dir, { recursive: true }); watchers.push(watch(dir, done)); }
+  done();
+});
+const setDisk = freeBytes => { const value = JSON.parse(readFileSync(observations, "utf8")); value.disk = { freeBytes, freeInodes: 2 ** 30 }; durableRecord(observations, value, { compact: true }); };
+const setAvailable = bytes => { const kib = Math.floor(bytes / 1024); writeFileSync(meminfo + ".next", "MemTotal: 64000000 kB\\nMemFree: " + kib + " kB\\nMemAvailable: " + kib + " kB\\nSwapTotal: 0 kB\\nSwapFree: 0 kB\\n"); renameSync(meminfo + ".next", meminfo); };
+if (requeue && step === "licenses") {
+  await until([own], () => existsSync(own + "/room-taken"));
+  console.log("licenses finished");
+} else if (requeue && step === "format") {
+  // Each run of format is counted; it admits its target's disk itself, as a Cargo step does.
+  appendFileSync(own + "/format-runs", "ran\\n");
+  const { DiskCapacity } = await import(${JSON.stringify(pathToFileURL(join(source, "disk-capacity.ts")).href)});
+  await new DiskCapacity({}).admit(process.env.CARGO_TARGET_DIR, "the format fixture build", { everyMs: 100, report: line => console.log(line) });
+  console.log("format finished");
+} else if (requeue && step === "records") {
+  const live = await import(${JSON.stringify(pathToFileURL(join(source, "live-admission.ts")).href)});
+  const { hostObservations } = await import(${JSON.stringify(pathToFileURL(join(source, "host-observations.ts")).href)});
+  const { DiskCapacity } = await import(${JSON.stringify(pathToFileURL(join(source, "disk-capacity.ts")).href)});
+  const capacity = new DiskCapacity({}), host = hostObservations(process.env), GiB = 2 ** 30;
+  const runEntry = () => live.readStarted(line).find(job => job.key === null);
+  const formatPart = () => runEntry()?.parts?.format;
+  const formatRan = () => existsSync(own + "/format-runs");
+  const formatWaits = () => capacity.diskWaits().filter(wait => wait.what.includes("format")).map(wait => wait.what);
+  // No room beside records' own part: format, once licenses ends, waits in the line.
+  setAvailable(requeue.recordsPeak + 3 * GiB);
+  durableRecord(own + "/room-taken", {});
+  await until([line + "/waiters"], () => live.readLine(line, live.alive).some(waiter => waiter.what.startsWith("format of ")));
+  // Its disk below the floor, then the room back: its start is committed on a disk that refuses it.
+  setDisk(39 * GiB);
+  setAvailable(64 * GiB);
+  await until([dirname(capacity.waitStateFile), own, line + "/started"], () => formatWaits().length > 0 && (formatPart() === undefined || formatRan()));
+  // Room for an agent only while format's part is not counted.
+  setAvailable(requeue.recordsPeak + requeue.formatPeak + 4 * GiB - 64 * 2 ** 20);
+  const agent = { id: "the-agent-below", rank: "agent", arrived: 0, pid: process.pid, boot: "", start: "", what: "an agent below the run" };
+  const decision = live.decideStart(agent, live.readLine(line, live.alive), live.liveObservation(host, line));
+  durableRecord(own + "/requeue.json", { agentStarts: decision.start, reason: decision.reason, toCome: runEntry()?.toCome ?? null, parts: runEntry()?.parts ?? null,
+    formatRan: formatRan(), formatLog: existsSync(process.env.NTS_GATE_RUN_DIR + "/format.log"), waits: formatWaits() });
+  setDisk(2 ** 52);
+  await until([line + "/started", own], () => (formatPart() ?? 0) > 0 || formatRan());
+  durableRecord(own + "/returned.json", { part: formatPart() ?? null });
+  console.log("records finished");
+} else if (diskFlips && (process.env.NTS_GATE_STEP === "records" || process.env.NTS_GATE_STEP === "licenses")) {
   const { DiskCapacity } = await import(${JSON.stringify(pathToFileURL(join(source, "disk-capacity.ts")).href)});
   const capacity = new DiskCapacity({});
   const formatWaits = () => capacity.diskWaits().some(wait => wait.path.endsWith("/format"));
@@ -321,7 +379,7 @@ if (diskFlips && (process.env.NTS_GATE_STEP === "records" || process.env.NTS_GAT
   const capacity = new DiskCapacity({});
   // Each wait is published whole into the capacity's own file: watch it.
   await new Promise(resolve => {
-    const waiting = () => capacity.diskWaits().some(wait => wait.path.endsWith("/format"));
+    const waiting = () => capacity.diskWaits().some(wait => wait.what.startsWith("format's "));
     const watcher = watch(dirname(capacity.waitStateFile), () => { if (waiting()) { watcher.close(); resolve(); } });
     if (waiting()) { watcher.close(); resolve(); }
   });
@@ -344,7 +402,9 @@ if (diskFlips && (process.env.NTS_GATE_STEP === "records" || process.env.NTS_GAT
   value.disk = { freeBytes: 2 ** 52, freeInodes: 2 ** 30 };
   durableRecord(observations, value, { compact: true });
 }
-if (process.env.NTS_GATE_STEP === "format" && advance) {
+if (requeue) {
+  // Each step of a requeue fixture ran above.
+} else if (process.env.NTS_GATE_STEP === "format" && advance) {
   let diskWait = null;
   if (advance.disk) {
     // Admitted, the step's own capture then meets its disk below the floor.
@@ -406,7 +466,7 @@ fi
     ...Object.entries(planned.env).filter(([, value]) => value !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
     process.execPath, join(gate, "run.mjs")]);
   type Row = { name: string; verdict: string; reason: string; log: string; bound_s: number; bound_basis: string; wall: number; bound_cpu_s: number;
-    disk?: { attempts: number; waited_s: number };
+    disk?: { attempts: number; waited_s: number; requeued?: number };
     bound_clock: { execution_s: number; admission_wait_s: Partial<Record<string, number>>; cpu_s: number; cpu_lost_s: number; stalled_s: number };
     instrument?: { kind: string; verdict: string; reason: string }; scope?: { populated: number } };
   assert.ok(existsSync(join(run, "summary.json")), `the runner wrote no summary (exit ${result.status}):\n${result.stdout}${result.stderr}`);
@@ -586,6 +646,68 @@ test("a step whose temporary grows past what an old claim allowed runs to its ow
   assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
   assert.equal(ran.format.verdict, "PASS", ran.format.reason);
   assert.equal(ran.format.scope?.populated, 0, "its scope was drained");
+});
+
+test("a step that builds in its target waits for that target's disk holding no slot, lock or memory, and starts once statfs admits it", t => {
+  // format and records share a lock; format, first in order, finds its
+  // target's disk 1 GiB below the floor. records takes the slot and the lock
+  // format would have, sees format's wait while format has not started, and
+  // frees the disk.
+  const tight = { freeBytes: 39 * GiB, freeInodes: 2 ** 30 };
+  const ran = runFixture(t, "format records", { format: 30, records: 30 }, { rows: { format: { buildsIn: "target", lock: "cargo" }, records: { lock: "cargo" } },
+    observations: { disk: tight }, recordsFreesDisk: true, format: ["true"] });
+  assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
+  assert.equal(ran.format.verdict, "PASS", ran.format.reason);
+  const seen = JSON.parse(readFileSync(join(ran.own, "while-waiting.json"), "utf8")) as { waits: { what: string; path: string; freeBytes: number; floorBytes: number }[]; formatStarted: boolean; lifecycle: { running: string[] } };
+  assert.equal(seen.formatStarted, false, "format did not start while it waited");
+  assert.deepEqual(seen.lifecycle.running, ["records"], "records ran with the lock: format held no slot, lock or memory of the run");
+  assert.deepEqual(seen.waits.map(wait => [wait.what, wait.path, wait.freeBytes < wait.floorBytes]), [["format's build target", join(ran.own, "target"), true]],
+    "its target's wait was recorded in its runner's name, statfs below the floor");
+  assert.equal(handed(ran.own), null, "a target is no temporary handed to the step");
+  assert.match(ran.result.stdout, /disk: format's build target waits for disk: 39\.0 GiB free, below the 40\.0 GiB floor/);
+  assert.ok(ran.format.disk!.waited_s > 0 && ran.format.disk!.attempts >= 2 && ran.format.disk!.requeued === 0, `its summary names the wait: ${JSON.stringify(ran.format.disk)}`);
+});
+
+/** A history that measured `peaks` for its steps, whole. */
+const measured = (peaks: Record<string, number>) => ({ version: 10, cpu_measure: STEP_CPU_MEASURE, jobs: {},
+  steps: Object.fromEntries(Object.entries(peaks).map(([name, peak]) => [name, { memory: { unit: "step", peaks: [peak] } }])) });
+
+test("a step whose target's disk is refused once its start is committed is requeued: its part leaves the run's growth, an agent below starts, and its part comes back only in its next start", t => {
+  const recordsPeak = GiB, formatPeak = 8 * GiB;
+  const ran = runFixture(t, "format records licenses", { format: 120, records: 120, licenses: 120 }, {
+    rows: { format: { buildsIn: "target", after: ["licenses"], needs: [] }, licenses: { after: [], needs: [] } },
+    history: measured({ format: formatPeak, records: recordsPeak }), requeue: { recordsPeak, formatPeak } });
+  const output = ran.result.stdout + ran.result.stderr;
+  assert.equal(ran.result.status, 0, output);
+  assert.equal(ran.format.verdict, "PASS", ran.format.reason);
+  assert.equal(ran.records.verdict, "PASS", ran.records.reason);
+  const requeued = JSON.parse(readFileSync(join(ran.own, "requeue.json"), "utf8")) as { agentStarts: boolean; reason: string | null; toCome: number; parts: Record<string, number> | null; formatRan: boolean; formatLog: boolean; waits: string[] };
+  assert.equal(requeued.formatRan, false, "format never ran while it was requeued");
+  assert.equal(requeued.formatLog, false, "a requeued step has no log");
+  assert.deepEqual(requeued.waits, ["format's build target (requeued)"], "it waits for its target in its runner's name, named as requeued");
+  assert.equal(requeued.parts?.format, undefined, `its part left the run's growth: ${JSON.stringify(requeued)}`);
+  assert.equal(requeued.toCome, recordsPeak, "the run's growth is records' part alone");
+  assert.equal(requeued.agentStarts, true, `an agent needing the room format's part held starts: ${requeued.reason}`);
+  const returned = JSON.parse(readFileSync(join(ran.own, "returned.json"), "utf8")) as { part: number | null };
+  assert.equal(returned.part, formatPeak, "its part came back in its next start's commit");
+  assert.equal(readFileSync(join(ran.own, "format-runs"), "utf8"), "ran\n", "format ran once, after its disk admitted it");
+  assert.equal(ran.format.disk!.requeued, 1, JSON.stringify(ran.format.disk));
+  assert.match(output, /^-- format requeued: /m);
+});
+
+test("a step that builds in its target, its disk above the floor, starts as a step without one: one reading, no wait, no requeue, the same starts", t => {
+  const ran = (rows: Record<string, Record<string, unknown>>) => runFixture(t, "format records", { format: 30, records: 30 }, { rows, format: ["true"] });
+  const target = ran({ format: { buildsIn: "target" } }), plain = ran({});
+  for (const run of [target, plain]) {
+    assert.equal(run.result.status, 0, run.result.stdout + run.result.stderr);
+    assert.equal(run.format.verdict, "PASS", run.format.reason);
+  }
+  assert.deepEqual(target.format.disk, { attempts: 1, waited_s: 0, requeued: 0 }, "admitted on its first statfs reading");
+  assert.equal(plain.format.disk, undefined);
+  assert.doesNotMatch(target.result.stdout + target.result.stderr, /requeued|disk: format/);
+  type Timeline = { memory: { timeline: { step: string; event: string }[] } };
+  const starts = (run: typeof target) => (run.summary as unknown as Timeline).memory.timeline.filter(row => row.event === "start").map(row => row.step);
+  assert.deepEqual(starts(target), starts(plain), "the run starts its steps as it would without the target");
 });
 
 // One gate CPU, outside the measurement CPUs, for a control and its competitor alike.

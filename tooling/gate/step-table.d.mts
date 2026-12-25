@@ -16,6 +16,7 @@ export type StepRow = {
   capabilities?: readonly string[];
   bound?: number;
   ownTemporary?: true;
+  buildsIn?: "target";
   doc: string;
 };
 export const STEPS: readonly StepRow[];

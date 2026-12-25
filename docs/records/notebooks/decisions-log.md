@@ -6581,3 +6581,22 @@ in full, which only makes it wait longer, and can order a resume otherwise
 only on an exact tie of arrival, where neither reader over-commits. A gate
 step's own disk wait is a follow-up.
 [Workflow](../../workflow.md#the-machine)
+
+## A gate step takes its build target's disk before memory (12-25)
+
+For #1792 the coordinator approved admitting a Cargo step's build target by
+statfs before its slots, lock and start in the machine's line, the route a
+step's own temporary already took. In the full-check logs of 12-18 to 12-24
+both disk waits inside a gate step were `doctests` waiting on its target
+as its first act (0.4 s and 0.2 s of execution, then 4594 s and 10004 s for
+disk), holding its four slots, the Cargo lock and its part of the run's
+forecast. A live pause and resume between a step and its runner was
+rejected: no measured wait needed it. The gap between the runner's reading
+and the step's own is closed by a second reading in the runner, once the
+start is committed and before the step is spawned: refused, the step is
+requeued as a step that ends releases what it holds, and its part comes
+back only in its next start's commit. Requeueing from the step's own
+admission was rejected, since some steps print before it, one's shell
+folds its status and the release build admits nothing. A wait inside a
+step after it began is not handled; one found is reported as its own task.
+[Workflow](../../workflow.md#the-machine)

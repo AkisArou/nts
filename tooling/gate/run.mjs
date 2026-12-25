@@ -522,7 +522,7 @@ function stepEnv(step, slots, scope, startupDirectory) {
   // clippy checks the same tree in a profile nothing else builds, so its
   // artefacts live apart and it runs beside the release build and `cargo test`
   // instead of queueing on their lock. What it lints is unchanged.
-  if (step.name === "clippy") e.CARGO_TARGET_DIR = clippyTarget(target);
+  if (step.name === "clippy") e.CARGO_TARGET_DIR = stepTarget(step);
   e.NTS_GATE_RUN_DIR = RUN_DIR;
   delete e.NTS_GATE_CASE_COSTS_DIR;
   if (caseCosts?.available) e.NTS_GATE_CASE_COSTS_DIR = caseCosts.root;
@@ -538,7 +538,7 @@ function stepEnv(step, slots, scope, startupDirectory) {
   delete e.NTS_GATE_TOKEN_HELD;
   e.NTS_GATE_STEP = step.name;
   delete e.NTS_GATE_STEP_DISK;
-  const temporary = diskAdmissions.get(step.name);
+  const temporary = diskAdmissions.get(step.name)?.needs.find(need => need.kind === "temporary");
   if (temporary?.lease) e.NTS_GATE_STEP_DISK = JSON.stringify({ path: temporary.path, id: temporary.lease.id });
   e.NTS_GATE_STEP_ATTEMPT = RUN_DIR;
   e.NTS_GATE_STEP_RESULT = join(RUN_DIR, `${step.name}.instrument.json`);
@@ -1019,13 +1019,15 @@ function markTimeline(step, event) {
 // What each step that ran to its own end held at most, per unit, for the history: name -> { unit, peak }.
 const observations = new Map();
 // ---------------------------------------------------------------------------
-// A step's own temporary (the step table's `ownTemporary`).
+// A step's disk: its own temporary (the step table's `ownTemporary`) and the
+// Cargo target it builds in (`buildsIn`).
 //
-// **The runner admits a step's temporary before its slots and its start in
-// the machine's line**, so nothing is held while the step waits for disk. Once the step would be
-// admitted, the runner tries its temporary (TemporaryAdmission.attempt, the
-// one owner of a disk wait) at <run temporary>/<step>: statfs on the
-// filesystem it writes, against that filesystem's floor (disk-floors.ts),
+// **The runner admits a step's disk before its slots and its start in the
+// machine's line**, so nothing is held while the step waits for disk. Once the step would be
+// admitted, the runner tries each disk it needs (TemporaryAdmission.attempt,
+// the one owner of a disk wait): its temporary at <run temporary>/<step>, and
+// the target it builds in (`stepTarget`), each by statfs on the filesystem it
+// writes, against that filesystem's floor (disk-floors.ts),
 // paced so a refusal reclaims at most every RECLAIM_AGAIN_MS. Refused, the
 // step stays pending, holding nothing, its wait recorded in the runner's own
 // name for the full check's run bound to name, and the run reads statfs
@@ -1036,21 +1038,40 @@ const observations = new Map();
 // recorded wait and its "admitted after" count disk alone. Nothing is sized or claimed: a write that runs the
 // filesystem out is ENOSPC, retried as infrastructure (disk-full). The
 // temporary is removed once the step's scope has drained.
+//
+// **A step's target is read again once its start is committed** (`requeued`),
+// before anything of it runs: its wait in the line can be long, and the disk
+// it was admitted on is never held for it. Refused then, the step is
+// requeued: it gives back its slots, its lock and its part of the run's
+// growth as a step that ends does, the run's entry is rewritten at once, and
+// it waits for its target again as "<step>'s build target (requeued)". It
+// never started: no verdict, no budget spent, no log. Its own tools still
+// admit their disk as they always do; a wait they meet later, inside the
+// step, is theirs.
 // ---------------------------------------------------------------------------
 const DISK_READ_MS = 1000;
-/** @typedef {{ path: string, lease: import("./disk-capacity.ts").TemporaryDiskLease | null, attempts: number, waitedMs: number, waitingSince: number | null, admission: TemporaryAdmission }} DiskAdmission */
+/** @typedef {{ kind: "temporary" | "target", path: string, lease: import("./disk-capacity.ts").TemporaryDiskLease | null, admission: TemporaryAdmission }} DiskNeed */
+/** @typedef {{ needs: DiskNeed[], attempts: number, waitedMs: number, waitingSince: number | null, requeued: number }} DiskAdmission */
 /** @type {Map<string, DiskAdmission>} */
 const diskAdmissions = new Map();
-/** How each step's temporary was admitted, for its summary row. @type {Map<string, { attempts: number, waited_s: number }>} */
+/** How each step's disk was admitted, for its summary row. @type {Map<string, { attempts: number, waited_s: number, requeued?: number }>} */
 const diskSummaries = new Map();
 /** @type {ReturnType<typeof setTimeout> | null} */
 let diskRead = null;
 /** @param {unknown} error */
 const errorText = error => error instanceof Error ? error.message : String(error);
+/** The Cargo target a step builds in: clippy's own, every other step's the run's. @param {{ name: string }} step */
+const stepTarget = step => step.name === "clippy" ? clippyTarget(target) : target;
+/** @param {typeof STEPS[number]} step */
+const needsDisk = step => Boolean(step.ownTemporary || step.buildsIn);
+/** @param {DiskAdmission} admission */
+const diskTaken = admission => admission.needs.every(need => need.lease !== null);
+/** @param {string} name @param {DiskNeed} need @param {number} requeued */
+const diskWhat = (name, need, requeued) => need.kind === "temporary" ? `${name}'s temporary` : `${name}'s build target${requeued ? " (requeued)" : ""}`;
 /**
- * True once the step's temporary is admitted, null while it waits for disk, false when it cannot be admitted (the step is finished).
- * Only a step about to start, its slots and memory granted, takes the
- * temporary (`take`); a step asked before them learns only whether statfs
+ * True once every disk the step needs is admitted, null while one waits for disk, false when one cannot be admitted (the step is finished).
+ * Only a step about to start, its slots and memory granted, takes them
+ * (`take`); a step asked before them learns only whether statfs
  * still refuses it, so every start rests on a reading taken as it starts.
  * @param {string} name
  * @param {boolean} [take]
@@ -1061,7 +1082,7 @@ function admitDisk(name, take = true) {
   /** @param {unknown} error */
   const refuse = error => {
     if (isCommandExit(error)) throw error;
-    const reason = `its temporary cannot be admitted: ${errorText(error)}`;
+    const reason = `its disk cannot be admitted: ${errorText(error)}`;
     pending = pending.filter(pendingName => pendingName !== name);
     finish(name, "INSTRUMENT", reason, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason } });
     report(name);
@@ -1069,27 +1090,59 @@ function admitDisk(name, take = true) {
   };
   try {
     if (!admission) {
-      const temporary = JSON.parse(env[ENVIRONMENT_CONTEXT]).temporary, path = join(temporary.path, name);
-      admission = { path, lease: null, attempts: 0, waitedMs: 0, waitingSince: null,
-        admission: new TemporaryAdmission({ path, context: { kind: "gate", temporary }, host, env }) };
+      const step = BY_NAME.get(name);
+      /** @type {DiskNeed[]} */
+      const needs = [];
+      if (step?.ownTemporary) {
+        const temporary = JSON.parse(env[ENVIRONMENT_CONTEXT]).temporary, path = join(temporary.path, name);
+        needs.push({ kind: "temporary", path, lease: null, admission: new TemporaryAdmission({ path, context: { kind: "gate", temporary }, host, env }) });
+      }
+      if (step?.buildsIn) {
+        const path = stepTarget(step);
+        needs.push({ kind: "target", path, lease: null, admission: new TemporaryAdmission({ path, context: { kind: "standalone" }, host, env }) });
+      }
+      admission = { needs, attempts: 0, waitedMs: 0, waitingSince: null, requeued: 0 };
       diskAdmissions.set(name, admission);
     }
-    if (admission.lease) return true;
+    if (diskTaken(admission)) return true;
     admission.attempts++;
-    const admitted = admission.admission.attempt({ what: `${name}'s temporary`, report: line => process.stdout.write(`  ${line}\n`) });
-    if (admitted) {
-      endDiskWait(admission);
-      if (take) admission.lease = admitted.lease; else admitted.lease.release();
-      return true;
+    let refused = false;
+    for (const need of admission.needs) {
+      if (need.lease) continue;
+      const admitted = need.admission.attempt({ what: diskWhat(name, need, admission.requeued), report: line => process.stdout.write(`  ${line}\n`) });
+      if (!admitted) { refused = true; continue; }
+      if (take) need.lease = admitted.lease; else admitted.lease.release();
     }
+    if (!refused) { endDiskWait(admission); return true; }
+    // Nothing is held while any of its disks waits.
+    for (const need of admission.needs) { need.lease?.release(); need.lease = null; }
   } catch (error) { if (isCommandExit(error)) throw error; return refuse(error); }
   admission.waitingSince ??= host.now();
   diskRead ??= setTimeout(() => { diskRead = null; schedule(); }, DISK_READ_MS);
   return null;
 }
+/**
+ * Once the step's start is committed and before it is spawned: its target
+ * read again (see above). True when statfs refuses it there: the step is
+ * requeued, its target's wait recorded, and nothing of it holds a disk.
+ * @param {typeof STEPS[number]} step
+ */
+function requeued(step) {
+  const admission = diskAdmissions.get(step.name), need = admission?.needs.find(need => need.kind === "target");
+  if (!admission || !need) return false;
+  let admitted;
+  try { admitted = need.admission.attempt({ what: `${step.name}'s build target (requeued)`, report: line => process.stdout.write(`  ${line}\n`) }); }
+  catch (error) { if (isCommandExit(error)) throw error; return false; }
+  if (admitted) { admitted.lease.release(); return false; }
+  admission.requeued++;
+  for (const each of admission.needs) { each.lease?.release(); each.lease = null; }
+  admission.waitingSince ??= host.now();
+  diskRead ??= setTimeout(() => { diskRead = null; schedule(); }, DISK_READ_MS);
+  return true;
+}
 /** A step's disk wait ends: admitted, short of slots or memory instead, or finished. @param {DiskAdmission} admission */
 function endDiskWait(admission) {
-  admission.admission.endWait();
+  for (const need of admission.needs) need.admission.endWait();
   if (admission.waitingSince !== null) { admission.waitedMs += host.now() - admission.waitingSince; admission.waitingSince = null; }
 }
 /**
@@ -1100,11 +1153,14 @@ function releaseDisk(name) {
   const admission = diskAdmissions.get(name);
   if (!admission) return;
   endDiskWait(admission);
-  diskSummaries.set(name, { attempts: admission.attempts, waited_s: admission.waitedMs / 1000 });
+  diskSummaries.set(name, { attempts: admission.attempts, waited_s: admission.waitedMs / 1000,
+    ...(admission.needs.some(need => need.kind === "target") ? { requeued: admission.requeued } : {}) });
   diskAdmissions.delete(name);
-  if (!admission.lease) return;
-  try { if(!fenceFailure)rmSync(admission.path, { recursive: true, force: true }); }
-  finally { admission.lease.release(); }
+  for (const need of admission.needs) {
+    if (!need.lease) continue;
+    try { if (need.kind === "temporary" && !fenceFailure) rmSync(need.path, { recursive: true, force: true }); }
+    finally { need.lease.release(); }
+  }
 }
 // A step's measured peak at `slots`, whole: a fixed step's own, an elastic
 // step's at the tokens it can hold (step-scheduling.ts's `stepForecast`), the
@@ -1264,6 +1320,16 @@ function admitStart(step, slots, rider) {
     report: (line) => process.stdout.write(`  ${line}\n`) });
   startAdmission.then(async started => {
     if (started.waitedMs >= 1000) { memoryRecord.starts_waited++; memoryRecord.waited_s += (host.now() - asked) / 1000; }
+    // Its target read again before anything of it runs: refused, it gives
+    // back what its start took and waits for disk again (see "A step's disk").
+    if (!stopping && requeued(step)) {
+      admitting = null;
+      pending = [step.name, ...pending.filter(name => name !== step.name)];
+      process.stderr.write(`-- ${step.name} requeued: its build target's disk was refused once its start was committed; it waits for disk, holding nothing\n`);
+      publishToCome(true);
+      schedule();
+      return;
+    }
     if (!stopping) await start(step, slots, rider, controller.signal);
     admitting = null;
     if (!stopping) schedule();
@@ -1315,7 +1381,7 @@ function schedule() {
       // back no returned token. Admitted here, it takes nothing: its start
       // below reads statfs once more.
       const waitingDisk = diskAdmissions.get(name);
-      if (waitingDisk && !waitingDisk.lease) {
+      if (waitingDisk && !diskTaken(waitingDisk)) {
         const admitted = admitDisk(name, false);
         if (admitted === null) continue;
         if (admitted === false) { progressed = true; break; }
@@ -1333,7 +1399,7 @@ function schedule() {
       if (granted.slots === 0) {
         // Short of slots, it no longer waits for disk.
         const refused = diskAdmissions.get(name);
-        if (refused && !refused.lease) endDiskWait(refused);
+        if (refused && !diskTaken(refused)) endDiskWait(refused);
         // The first step in order that waits for slots has tokens kept for it
         // as elastic workers give them back, or elastic steps -- which ask
         // again the moment a case ends -- would take each one as it frees and
@@ -1346,8 +1412,8 @@ function schedule() {
         }
         continue;
       }
-      // Its temporary first: waiting for disk, it holds no slot.
-      if (step?.ownTemporary) {
+      // Its disk first: waiting for disk, it holds no slot.
+      if (needsDisk(step)) {
         const admitted = admitDisk(step.name);
         if (admitted === null) continue;
         if (admitted === false) { progressed = true; break; }
