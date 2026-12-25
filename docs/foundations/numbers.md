@@ -196,6 +196,18 @@ measures what ships.
 | `-flto=thin`                                                                        | builds whose compiler is clang                   | ThinLTO inlines the runtime's small helpers (a typed-array read, a bounds check, the string helpers) into the program across translation units                                                                         |
 | `-ffunction-sections`, `-fdata-sections`, `--gc-sections` (`-dead_strip` on Mach-O) | every native link                                | only the parts of the runtime and its tables a program reaches are linked                                                                                                                                              |
 
+Emitted C has one warning policy, `-Wall -Wextra -Werror`, in
+`compiler/codegen/common/src/c-warnings.txt` (`compile_flags::warnings`). A
+warning in the C the backend writes is an emitter defect. The benchmark harness
+(`nts-bench` and `tooling/bench/compile-producer.ts`) and the differential's
+corpus syntax check and program build read that file, so the gate fails on such
+a warning before a benchmark build does. In the differential, the program's
+translation unit is compiled alone under the policy, while its driver, runtime
+and host keep `-w`. `nts build` does not apply the policy, by design: a user's
+build does not stop on a warning in C the user did not write. A gate route that
+still compiles emitted C under its own flags reads the policy once a census of
+its population comes out clean.
+
 Array elements start on a 32-byte boundary, one AVX2 register, whatever the
 CPU level ([objects](objects.md#arrays)). Cross toolchains build without
 ThinLTO and without the CPU flags for now

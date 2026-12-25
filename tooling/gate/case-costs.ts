@@ -42,7 +42,7 @@ const CHECK_STEPS = new Set(["examples", "llvm", "jvm", "rc", "llvm-rc"]);
 const GROUPS: Record<string, string[]> = {
   capture:["capture"], lowering:["lower"], preparation:["prepare"],
   emission:["c.emit","llvm.emit","jvm.emit"],
-  toolchain:["llvm.assemble","native.runtime_objects","native.link","jvm.toolchain"],
+  toolchain:["llvm.assemble","native.program_object","native.runtime_objects","native.link","jvm.toolchain"],
   program:["program.total"], oracle:["oracle.total"],
 };
 function grouped(c: Check): Phase[] {

@@ -3407,6 +3407,20 @@ struct NativeBuild<'a> {
     column: &'a str,
 }
 
+/// The flags every unit of a benchmark build is compiled with, whatever its
+/// language: [`compile`]'s first arguments after the driver, for the CPU
+/// flags `cpu` and loop alignment `loops` the host takes.
+fn shared_compile_flags(cpu: &[&'static str], loops: &[&'static str]) -> Vec<&'static str> {
+    nts_codegen_common::compile_flags::OPTIMIZE
+        .iter()
+        .chain(nts_codegen_common::compile_flags::LTO)
+        .chain(cpu)
+        .chain(loops)
+        .copied()
+        .chain(nts_codegen_common::compile_flags::warnings())
+        .collect()
+}
+
 fn compile(
     root: &Utf8Path,
     request: NativeBuild<'_>,
@@ -3426,7 +3440,8 @@ fn compile(
     // the same flags on both sides of the ratio, and the same as `nts build`.
     // And the CPU a host build is for, as `nts build` takes it: on x86-64,
     // `X86_64_V3` and its loop alignment, `X86_64_LOOPS` (at the link,
-    // `X86_64_LOOPS_AT_LINK`).
+    // `X86_64_LOOPS_AT_LINK`). And the warning policy the gate holds emitted
+    // C to (`compile_flags::warnings`), on every unit.
     let x86_64 = std::env::consts::ARCH == "x86_64";
     let (cpu, loops, loops_at_link): (&[&str], &[&str], &[&str]) = if x86_64 {
         (
@@ -3437,14 +3452,7 @@ fn compile(
     } else {
         (&[], &[], &[])
     };
-    let shared: Vec<&str> = nts_codegen_common::compile_flags::OPTIMIZE
-        .iter()
-        .chain(nts_codegen_common::compile_flags::LTO)
-        .chain(cpu)
-        .chain(loops)
-        .copied()
-        .chain(["-Wall", "-Wextra", "-Werror"])
-        .collect();
+    let shared = shared_compile_flags(cpu, loops);
     let mut includes = vec![
         "-I".to_owned(),
         root.join("benchmarks/common").to_string(),
@@ -4230,6 +4238,43 @@ fn human(ns: f64) -> String {
         format!("{:.2} us", ns / 1_000.0)
     } else {
         format!("{:.2} ms", ns / 1_000_000.0)
+    }
+}
+
+#[cfg(test)]
+mod shared_compile_flags_tests {
+    /// Every row's compile line starts with these, so they are the argv the
+    /// warning policy's owner must leave byte for byte as the literal it
+    /// replaced (#1422).
+    #[test]
+    fn every_unit_is_built_under_the_shipped_flags_and_the_warning_policy() {
+        use nts_codegen_common::compile_flags::{X86_64_LOOPS, X86_64_V3};
+        assert_eq!(
+            super::shared_compile_flags(X86_64_V3, X86_64_LOOPS),
+            [
+                "-O2",
+                "-ffp-contract=off",
+                "-fno-math-errno",
+                "-flto=thin",
+                "-march=x86-64-v3",
+                "-falign-loops=32",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ]
+        );
+        assert_eq!(
+            super::shared_compile_flags(&[], &[]),
+            [
+                "-O2",
+                "-ffp-contract=off",
+                "-fno-math-errno",
+                "-flto=thin",
+                "-Wall",
+                "-Wextra",
+                "-Werror"
+            ]
+        );
     }
 }
 

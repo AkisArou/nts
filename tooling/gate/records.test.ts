@@ -17,6 +17,7 @@ import "../bench/run-record.test.ts";
 import {newTestScratch} from "./test-scratch.ts";
 import {writeRecords} from "../differential/oracle-records.ts";
 import {CENSUS_PRODUCER_INPUTS,CENSUS_STORE,memoryPrograms} from "../records/memory-census.ts";
+import {C_WARNINGS_INPUT} from "../bench/compile-producer.ts";
 
 test("record numbering preserves named collisions and refuses new or stale allowances",()=>{
   const names=KNOWN_DUPLICATE_RECORDS.flatMap(number=>[number+"-first.md",number+"-second.md"]);
@@ -40,9 +41,11 @@ test("the real records step validates benchmark evidence and its rendered table"
     copyModuleClosure([fixtureInput(new URL("./records.ts",import.meta.url),{dataNamespaces:{"docs/records":"records CLI control","docs/foundations":"records CLI control","results/benchmarks":"records CLI control","tests/programs":"records CLI control","benchmarks/cases":"records CLI control"}})],root);
     assert.ok(!existsSync(join(root,'Cargo.toml')),'census provenance must not stage a Cargo workspace');
     const source=fileURLToPath(new URL('../..',import.meta.url));
-    const compilerInputs=CENSUS_PRODUCER_INPUTS.map(url=>relative(source,fileURLToPath(url))).filter(path=>path.startsWith('compiler/')).sort();
+    // The census projection and the emitted-C warning policy the benchmark
+    // compile producer reads are the production declarations under compiler/.
+    const compilerInputs=[...CENSUS_PRODUCER_INPUTS,C_WARNINGS_INPUT].map(url=>relative(source,fileURLToPath(url))).filter(path=>path.startsWith('compiler/')).sort();
     const stagedCompiler=existsSync(join(root,'compiler'))?readdirSync(join(root,'compiler'),{withFileTypes:true,recursive:true}).filter(entry=>entry.isFile()).map(entry=>relative(root,join(entry.parentPath,entry.name))).sort():[];
-    assert.deepEqual(stagedCompiler,compilerInputs,'only the production-declared census projection is staged under compiler/');
+    assert.deepEqual(stagedCompiler,compilerInputs,'only the production-declared compiler inputs are staged under compiler/');
     // The copied CLI includes selector assets and the census store, but this
     // benchmark-only repository declares no Rust harness and no memory group.
     // Its private mutation retains those genuine negatives.

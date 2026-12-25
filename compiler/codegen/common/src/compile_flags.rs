@@ -1,5 +1,7 @@
 //! How a native program's C and LLVM IR are optimized: one list, read by
-//! `nts build` and by `nts-bench`.
+//! `nts build` and by `nts-bench`. And the warning policy emitted C is held
+//! to in the gate and the benchmarks ([`warnings`]), which `nts build` does
+//! not apply.
 //!
 //! # Why one list
 //!
@@ -96,3 +98,34 @@ pub const LTO: &[&str] = &["-flto=thin"];
 /// arithmetic. On an older CPU the program stops with a sentence saying so
 /// (`nts_require_the_cpu_it_was_built_for` in the runtime).
 pub const X86_64_V3: &[&str] = &["-march=x86-64-v3"];
+
+/// The warning policy emitted C is held to: `-Wall -Wextra -Werror`, read
+/// from `c-warnings.txt`.
+///
+/// **A warning in emitted C is an emitter defect.** The program unit is
+/// written by the backend, not by a person, so a warning there is a construct
+/// the emitter should not have produced: an adapter nothing calls (#1418's
+/// `__nts_dispatch_N`), a closure thunk for a layout nothing makes (#1789).
+/// Its readers: `nts-bench`, `tooling/bench/compile-producer.ts` (which reads
+/// the file itself, being TypeScript), and the differential's syntax check
+/// and program build.
+///
+/// **`nts build` does not read it, by design.** A user's build must not stop
+/// on a warning in C the user did not write; the gate is where an emitter
+/// warning fails, before it can reach one. A gate route that still compiles
+/// emitted C under its own flags reads this policy once a census of its
+/// population comes out clean (`docs/foundations/numbers.md`).
+pub fn warnings() -> impl Iterator<Item = &'static str> {
+    include_str!("c-warnings.txt").split_ascii_whitespace()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_warning_policy_is_the_file_s_three_flags() {
+        assert_eq!(
+            super::warnings().collect::<Vec<_>>(),
+            ["-Wall", "-Wextra", "-Werror"]
+        );
+    }
+}

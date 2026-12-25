@@ -2013,10 +2013,8 @@ const TEST_HOST_SOURCE: &str = include_str!("../../../runtime/c/nts_test_host.c"
 /// while the compiler reported "1 function, nothing refused" and clang reported
 /// an error nobody was listening for.
 ///
-/// `-fsyntax-only` asks exactly the question -- is this C well formed -- and
-/// skips code generation, which is most of what compiling costs. Over the whole
-/// corpus that is the difference between a check worth running every time and
-/// one nobody runs.
+/// `-fsyntax-only` checks the emitted C under the benchmark's warning policy
+/// without spending the time to generate machine code for the whole corpus.
 ///
 /// # Errors
 ///
@@ -2049,6 +2047,10 @@ impl std::fmt::Display for NotC {
     }
 }
 
+/// The native harness's C flags before its warning settings: the program
+/// unit adds `compile_flags::warnings`, the runtime, host and driver `-w`.
+const NATIVE_C_FLAGS: &[&str] = &["-std=c11", "-O1"];
+
 pub fn compiles(program: &hir::Program, dir: &Utf8Path) -> Result<(), NotC> {
     let emitted = nts_codegen_c::emit(program, nts_core::hir::native::NativeAbi::LP64);
     if !emitted.diagnostics.is_empty() {
@@ -2075,7 +2077,8 @@ pub fn compiles(program: &hir::Program, dir: &Utf8Path) -> Result<(), NotC> {
     )
     .map_err(|error| NotC::Rejected(error.to_string()))?;
     let build = std::process::Command::new("clang")
-        .args(["-std=c11", "-fsyntax-only", "-w"])
+        .args(["-std=c11", "-fsyntax-only"])
+        .args(nts_codegen_common::compile_flags::warnings())
         .arg("-I")
         .arg(dir)
         .arg(&generated)
@@ -2432,8 +2435,7 @@ fn stopped_with(_code: Option<i32>, signal: Option<i32>, complaint: &str) -> Sto
     }
 }
 
-/// Write the program in whichever form the chosen backend produces, and hand
-/// back the file the final link should take.
+/// Write the program as a C translation unit or an assembled LLVM object.
 ///
 /// The C path writes a translation unit; the LLVM path writes a module and
 /// assembles it here, so that a rejected module is reported as one rather than
@@ -2652,11 +2654,22 @@ fn build_native(
     if address_sanitized() {
         defines.extend(["-fsanitize=address", "-fno-omit-frame-pointer", "-g"]);
     }
+    // The emitted translation unit is built alone, under the warning policy
+    // the benchmark build holds it to (`compile_flags::warnings`), so a
+    // warning there fails here as the emitter defect it is. The driver, the
+    // runtime and the host keep `-w`, and the runtime objects their cache keys.
+    let program_object = if backend == Backend::C {
+        compile_program_unit(dir, &generated, &defines)?
+    } else {
+        generated
+    };
     // The runtime and the host are the same bytes in nearly every check, and
-    // compiling them was nearly all of one: see `objects`. The program and its
-    // driver are compiled here, every time.
-    let flags: Vec<&str> = ["-std=c11", "-O1", "-w"]
-        .into_iter()
+    // compiling them was nearly all of one: see `objects`. The driver is
+    // compiled at link time for each check.
+    let flags: Vec<&str> = NATIVE_C_FLAGS
+        .iter()
+        .copied()
+        .chain(["-w"])
         .chain(defines.iter().copied())
         .collect();
     let objects = sources
@@ -2668,7 +2681,9 @@ fn build_native(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let build = case_costs::child("native.link", || {
+    run_clang_build(
+        "native.link",
+        None,
         std::process::Command::new("clang")
             .args(&flags)
             .arg("-I")
@@ -2676,19 +2691,81 @@ fn build_native(
             .arg("-o")
             .arg(&binary)
             .arg(&main_path)
-            .arg(&generated)
+            .arg(&program_object)
             .args(&objects)
-            .arg("-lm")
-            .output()
-            .context("running clang")
-    })?;
+            .arg("-lm"),
+    )?;
+    Ok(binary)
+}
+
+/// The emitted translation unit `generated`, compiled alone in `dir` under the
+/// harness's flags and `compile_flags::warnings`: its object, or an
+/// [`FailureKind::Emitter`] failure naming clang's first error in it.
+fn compile_program_unit(
+    dir: &Utf8Path,
+    generated: &Utf8Path,
+    defines: &[&str],
+) -> Result<Utf8PathBuf> {
+    let object = dir.join("program.o");
+    run_clang_build(
+        "native.program_object",
+        Some(generated),
+        std::process::Command::new("clang")
+            .args(NATIVE_C_FLAGS)
+            .args(nts_codegen_common::compile_flags::warnings())
+            .args(defines)
+            .arg("-fno-color-diagnostics")
+            .arg("-I")
+            .arg(dir)
+            .arg("-c")
+            .arg(generated)
+            .arg("-o")
+            .arg(&object),
+    )?;
+    Ok(object)
+}
+
+fn run_clang_build(
+    phase: &'static str,
+    emitted_c: Option<&Utf8Path>,
+    command: &mut std::process::Command,
+) -> Result<()> {
+    let build = case_costs::child(phase, || command.output().context("running clang"))?;
     if !build.status.success() {
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        if let Some(diagnostic) = emitted_c.and_then(|source| emitted_c_error(&stderr, source)) {
+            return Err(annotate(
+                anyhow::anyhow!("clang rejected program.c: {diagnostic}"),
+                FailureKind::Emitter,
+            ));
+        }
         return Err(annotate(
-            anyhow::anyhow!("clang: {}", String::from_utf8_lossy(&build.stderr)),
+            anyhow::anyhow!("clang: {stderr}"),
             FailureKind::NativeBuild,
         ));
     }
-    Ok(binary)
+    Ok(())
+}
+
+/// The first error clang located in the emitted translation unit itself.
+///
+/// Only a diagnostic whose own location is `source` is the emitter's: the
+/// C the backend wrote. One located in a runtime header that the program
+/// includes names that header (the program's line appears only in an
+/// `In file included from` note), and is a native-build failure, as is a
+/// driver failure with no location at all, such as a full output disk.
+fn emitted_c_error<'a>(stderr: &'a str, source: &Utf8Path) -> Option<&'a str> {
+    stderr.lines().find_map(|line| {
+        let (line_number, rest) = line
+            .strip_prefix(source.as_str())?
+            .strip_prefix(':')?
+            .split_once(':')?;
+        let (column, rest) = rest.split_once(':')?;
+        let numeric = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        (numeric(line_number) && numeric(column))
+            .then(|| rest.strip_prefix(" error: "))
+            .flatten()
+    })
 }
 
 /// The `n` of a results file's `done <n>` line, if it has one.
@@ -4691,6 +4768,71 @@ mod pairing {
 
 #[cfg(test)]
 mod table_membership_tests;
+
+#[cfg(test)]
+mod program_unit_warnings {
+    #![allow(clippy::unwrap_used)]
+    use super::{compile_program_unit, emitted_c_error};
+    use crate::check_report::{Failure, FailureKind};
+    use camino::Utf8Path;
+
+    fn kind_of(dir: &Utf8Path, program: &str, header: &str) -> Option<FailureKind> {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("support.h"), header).unwrap();
+        let generated = dir.join("program.c");
+        std::fs::write(&generated, program).unwrap();
+        compile_program_unit(dir, &generated, &[])
+            .err()
+            .map(|error| error.downcast_ref::<Failure>().unwrap().kind)
+    }
+
+    /// #1418's shape: a `static` the program never calls. Under `-w` it
+    /// compiled; under the benchmark's policy it is the emitter's error.
+    #[test]
+    fn an_unused_static_in_the_program_unit_is_an_emitter_failure() {
+        let dir = crate::scratch::ScratchDir::path_in_target("nts-program-unit-warnings");
+        let header = "static inline int support(int x) { return x + 1; }\n";
+        let unused = "#include \"support.h\"\nstatic int adapter(int x) { return x; }\nint run(int x) { return support(x); }\n";
+        assert_eq!(
+            kind_of(&dir.join("unused"), unused, header),
+            Some(FailureKind::Emitter)
+        );
+        // The control differs only in calling it.
+        let used = unused.replace("return support(x);", "return support(adapter(x));");
+        assert_eq!(kind_of(&dir.join("used"), &used, header), None);
+        // A warning located in a header the program includes is not the
+        // emitter's: the program's line is only an `In file included from` note.
+        let in_header = "static inline int support(int x, int ignored) { return x; }\n";
+        assert_eq!(
+            kind_of(
+                &dir.join("header"),
+                "#include \"support.h\"\nint run(int x) { return support(x, 0); }\n",
+                in_header
+            ),
+            Some(FailureKind::NativeBuild)
+        );
+    }
+
+    #[test]
+    fn only_an_error_located_in_the_unit_itself_is_the_emitter_s() {
+        let source = Utf8Path::new("/w/program.c");
+        let stderr = "In file included from /w/program.c:1:\n/w/nts_runtime.h:4:12: error: unused function 'f' [-Werror,-Wunused-function]\n";
+        assert_eq!(emitted_c_error(stderr, source), None);
+        let stderr = "/w/program.c:2:12: error: unused function 'g' [-Werror,-Wunused-function]\n";
+        assert_eq!(
+            emitted_c_error(stderr, source),
+            Some("unused function 'g' [-Werror,-Wunused-function]")
+        );
+        assert_eq!(
+            emitted_c_error("/w/program.c.h:2:1: error: x\n", source),
+            None
+        );
+        assert_eq!(
+            emitted_c_error("clang: error: unable to open output file\n", source),
+            None
+        );
+    }
+}
 
 #[cfg(test)]
 #[path = "../../../compiler/test-support/scratch.rs"]
