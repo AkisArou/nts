@@ -142,7 +142,7 @@ pub enum FailureKind {
     Preparation,
     /// A backend could not emit the required program.
     BackendDeclined,
-    /// A backend reported an internal emitter error or emitted invalid code.
+    /// A backend reported an internal emitter error.
     Emitter,
     /// The native toolchain could not build the emitted program.
     NativeBuild,

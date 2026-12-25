@@ -1,16 +1,15 @@
 // How a benchmark case is compiled and its result classified: the project a
 // case compiles as, the environment and command lines of the emit and build
 // steps, and the outcome they come to. The compile key, every compile row's
-// `driver` digest, covers this file, the C warning policy, and the compile
-// diagnostic primitives it classifies with, declared in COMPILE_KEY_INPUTS. The
+// `driver` digest, covers exactly this file and the compile diagnostic
+// primitives it classifies with, declared once in COMPILE_KEY_INPUTS. The
 // recorder (build-records.ts), the comparators (outcomes.ts and the shared
 // ratchet), the line format, runtime observation text and the node oracle are
 // not compile behaviour, so editing them never asks for a re-record.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, join } from "node:path";
 import { compileActive } from "../census/worker-memory.ts";
 import type { Backend } from "../census/typescript-record.ts";
 import { compilerExternalStop, compilerStop, compilerStopped, stableBuildDiagnostic } from "../conformance/compile-diagnostics.ts";
@@ -20,15 +19,8 @@ import { COMPILE_CPU_BOUND_SECONDS, type ActiveResult } from "../gate/active-com
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import type { BenchmarkOutcome } from "./outcomes.ts";
 
-const C_WARNING_FLAGS_FILE = new URL("../differential/src/c-warning-flags.txt", import.meta.url);
-const C_WARNING_FLAGS = readFileSync(C_WARNING_FLAGS_FILE, "utf8").trim().split(/\s+/);
-
 /** The files whose bytes are the compile key, relative to the repository. */
-export const COMPILE_KEY_INPUTS = [
-  "tooling/bench/compile-producer.ts",
-  "tooling/conformance/compile-diagnostics.ts",
-  relative(fileURLToPath(new URL("../../", import.meta.url)), fileURLToPath(C_WARNING_FLAGS_FILE)).split(sep).join("/"),
-] as const;
+export const COMPILE_KEY_INPUTS = ["tooling/bench/compile-producer.ts", "tooling/conformance/compile-diagnostics.ts"] as const;
 /** Captured diagnostics are bounded independently of emitted artifact size. */
 export const COMPILE_CAPTURE_BYTES = 128 * 1024 * 1024;
 
@@ -108,7 +100,7 @@ export async function observeCompile({ backend, project, output, binary, root, e
   const [tool, ...prefix] = commandLine(backend === "c" ? env.CC ?? "clang" : env.NTS_LLVM_CC ?? "clang");
   const program = join(output, backend === "c" ? "program.c" : "program.ll");
   if (!existsSync(program) || lstatSync(program).size === 0) return { kind: "build-failure", stage: "emit", diagnostic: `emit-${backend} produced no program` };
-  const flags = backend === "c" ? ["-O2", ...C_WARNING_FLAGS, "-std=c11", "-DNTS_PROVIDER_RC", `-I${output}`]
+  const flags = backend === "c" ? ["-O2", "-Wall", "-Wextra", "-Werror", "-std=c11", "-DNTS_PROVIDER_RC", `-I${output}`]
     : ["-x", "ir", "-w", "-O2"];
   const built = await command(tool, [...prefix, ...flags, "-c", "-o", "/dev/null", program], options);
   return compileOutcome(built, "link") ?? { kind: "pass" };

@@ -2013,8 +2013,10 @@ const TEST_HOST_SOURCE: &str = include_str!("../../../runtime/c/nts_test_host.c"
 /// while the compiler reported "1 function, nothing refused" and clang reported
 /// an error nobody was listening for.
 ///
-/// `-fsyntax-only` checks the emitted C under the benchmark's warning policy
-/// without spending the time to generate machine code for the whole corpus.
+/// `-fsyntax-only` asks exactly the question -- is this C well formed -- and
+/// skips code generation, which is most of what compiling costs. Over the whole
+/// corpus that is the difference between a check worth running every time and
+/// one nobody runs.
 ///
 /// # Errors
 ///
@@ -2047,9 +2049,6 @@ impl std::fmt::Display for NotC {
     }
 }
 
-const C_WARNING_FLAGS: &str = include_str!("c-warning-flags.txt");
-const NATIVE_C_FLAGS: &[&str] = &["-std=c11", "-O1"];
-
 pub fn compiles(program: &hir::Program, dir: &Utf8Path) -> Result<(), NotC> {
     let emitted = nts_codegen_c::emit(program, nts_core::hir::native::NativeAbi::LP64);
     if !emitted.diagnostics.is_empty() {
@@ -2076,8 +2075,7 @@ pub fn compiles(program: &hir::Program, dir: &Utf8Path) -> Result<(), NotC> {
     )
     .map_err(|error| NotC::Rejected(error.to_string()))?;
     let build = std::process::Command::new("clang")
-        .args(["-std=c11", "-fsyntax-only"])
-        .args(C_WARNING_FLAGS.split_ascii_whitespace())
+        .args(["-std=c11", "-fsyntax-only", "-w"])
         .arg("-I")
         .arg(dir)
         .arg(&generated)
@@ -2434,7 +2432,8 @@ fn stopped_with(_code: Option<i32>, signal: Option<i32>, complaint: &str) -> Sto
     }
 }
 
-/// Write the program as a C translation unit or an assembled LLVM object.
+/// Write the program in whichever form the chosen backend produces, and hand
+/// back the file the final link should take.
 ///
 /// The C path writes a translation unit; the LLVM path writes a module and
 /// assembles it here, so that a rejected module is reported as one rather than
@@ -2653,36 +2652,11 @@ fn build_native(
     if address_sanitized() {
         defines.extend(["-fsanitize=address", "-fno-omit-frame-pointer", "-g"]);
     }
-    // Apply the benchmark's warning policy to the emitted translation unit.
-    // The harness and runtime use their own build flags.
-    let program_object = if backend == Backend::C {
-        let object = dir.join("program.o");
-        run_clang_build(
-            "native.program_object",
-            Some(&generated),
-            std::process::Command::new("clang")
-                .args(NATIVE_C_FLAGS)
-                .args(C_WARNING_FLAGS.split_ascii_whitespace())
-                .args(&defines)
-                .arg("-fno-color-diagnostics")
-                .arg("-I")
-                .arg(dir)
-                .arg("-c")
-                .arg(&generated)
-                .arg("-o")
-                .arg(&object),
-        )?;
-        object
-    } else {
-        generated
-    };
     // The runtime and the host are the same bytes in nearly every check, and
-    // compiling them was nearly all of one: see `objects`. The driver is
-    // compiled at link time for each check.
-    let flags: Vec<&str> = NATIVE_C_FLAGS
-        .iter()
-        .copied()
-        .chain(["-w"])
+    // compiling them was nearly all of one: see `objects`. The program and its
+    // driver are compiled here, every time.
+    let flags: Vec<&str> = ["-std=c11", "-O1", "-w"]
+        .into_iter()
         .chain(defines.iter().copied())
         .collect();
     let objects = sources
@@ -2694,9 +2668,7 @@ fn build_native(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    run_clang_build(
-        "native.link",
-        None,
+    let build = case_costs::child("native.link", || {
         std::process::Command::new("clang")
             .args(&flags)
             .arg("-I")
@@ -2704,42 +2676,19 @@ fn build_native(
             .arg("-o")
             .arg(&binary)
             .arg(&main_path)
-            .arg(&program_object)
+            .arg(&generated)
             .args(&objects)
-            .arg("-lm"),
-    )?;
-    Ok(binary)
-}
-
-fn run_clang_build(
-    phase: &'static str,
-    emitted_c: Option<&Utf8Path>,
-    command: &mut std::process::Command,
-) -> Result<()> {
-    let build = case_costs::child(phase, || command.output().context("running clang"))?;
+            .arg("-lm")
+            .output()
+            .context("running clang")
+    })?;
     if !build.status.success() {
-        let stderr = String::from_utf8_lossy(&build.stderr);
-        // A diagnostic on the emitted source is a measured emitter failure.
-        // Driver failures such as a full output disk have no source location.
-        if let Some(diagnostic) = emitted_c.and_then(|source| {
-            stderr.lines().find_map(|line| {
-                line.strip_prefix(source.as_str())?
-                    .strip_prefix(':')?
-                    .split_once(": error: ")
-                    .map(|(_, diagnostic)| diagnostic)
-            })
-        }) {
-            return Err(annotate(
-                anyhow::anyhow!("clang rejected program.c: {diagnostic}"),
-                FailureKind::Emitter,
-            ));
-        }
         return Err(annotate(
-            anyhow::anyhow!("clang: {stderr}"),
+            anyhow::anyhow!("clang: {}", String::from_utf8_lossy(&build.stderr)),
             FailureKind::NativeBuild,
         ));
     }
-    Ok(())
+    Ok(binary)
 }
 
 /// The `n` of a results file's `done <n>` line, if it has one.

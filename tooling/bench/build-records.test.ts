@@ -466,7 +466,7 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   assert.deepEqual(readdirSync(join(root,'benchmarks/cases')).sort(),['control','subject'],'the fixture has no production case population');
   assert.ok(placed.includes('tooling/bench/build-records.ts'));
   linkFixtureInputs(fileURLToPath(new URL('../../',import.meta.url)),root,["node_modules"]);
-  const {benchmarkIdentities,CASE_INPUTS}=await import('./case-inputs.ts'),{compileKey,COMPILE_KEY_INPUTS}=await import('./compile-producer.ts');
+  const {benchmarkIdentities,CASE_INPUTS}=await import('./case-inputs.ts'),{compileKey}=await import('./compile-producer.ts');
   const {moduleGraph}=await import('../gate/module-closure.ts');
   const {pathToFileURL}=await import('node:url');
   const validateCases=()=>{const graph=moduleGraph({sourceRoot:root,generatedTemporaryParent:join(root,'declarations')});
@@ -504,7 +504,7 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
     const file=join(root,path),old=existsSync(file)?readFileSync(file):undefined;write(path,body);red(/benchmark source changed/);
     if(old)writeFileSync(file,old);else rmSync(file);
   }
-  for(const path of COMPILE_KEY_INPUTS){
+  for(const path of ['tooling/bench/compile-producer.ts','tooling/conformance/compile-diagnostics.ts']){
     const file=join(root,path),old=readFileSync(file);writeFileSync(file,Buffer.concat([old,Buffer.from('\n// changed driver input\n')]));red(/benchmark driver changed/);writeFileSync(file,old);
   }
   const source=join(root,'benchmarks/cases/control/case.ts'),bytes=readFileSync(source);rmSync(source);red(/recorded benchmark scope gone missing/);writeFileSync(source,bytes);
