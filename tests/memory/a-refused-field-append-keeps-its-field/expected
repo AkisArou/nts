@@ -1,0 +1,14 @@
+ideal 1
+allocated 1
+because One call. `this.s = HALF + c` makes the only string of the run, with
+because room to grow: one allocation. Storing it gives up the string the last
+because run left in the field: one release.
+because
+because `this.s += HALF` would be past node's limit and refuses before it
+because allocates. The `catch` is a jump inside the method, so the load of
+because `this.s` is not taken across it (`own::taking`): the field keeps its own
+because reference, and after the throw it still holds the string.
+because
+because `this.s += "y"` after the `catch` takes the field's reference and appends
+because in place into the room the string was made with, so it allocates nothing
+because and the store gives nothing back.

@@ -1,0 +1,15 @@
+ideal 1
+allocated 2
+because `string-append`'s floor with the accumulator in `this.out`: the field
+because is a slot, and nothing else can reach it between the load and the store
+because of an append.
+because
+because One operation: `this.out = ""` gives up the string the last run left in
+because the field. Each `this.out = this.out + "x"` loads the field by taking
+because its reference (`own::taking`), hands it to `nts_str_append`, and stores
+because the result back with nothing to give up, so no append retains or
+because releases.
+because
+because Two allocations, capacity 16 and capacity 32. A load that copied the
+because reference made the string's count two at the append, and every append
+because copied the whole string: 18 operations and 17 allocations.

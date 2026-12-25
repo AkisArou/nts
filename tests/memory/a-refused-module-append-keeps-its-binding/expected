@@ -1,0 +1,17 @@
+ideal 3
+allocated 1
+because One call. `s = HALF + c` makes the only string of the run, with room to
+because grow: one allocation. Storing it gives up the string the last run left
+because in the binding: one release.
+because
+because `s += HALF` would be past node's limit and refuses before it allocates.
+because The `catch` is a jump inside `work`, so the load of `s` is not taken
+because across it (`own::taking`): the binding keeps its own reference, the
+because refusing concatenation takes none, and after the throw the binding
+because still holds the string. The caught `RangeError` is frame storage, and
+because giving back its two literal fields is the other two releases.
+because
+because `s += "y"` after the `catch` takes the binding's reference and appends in
+because place into the room the string was made with, so it allocates nothing
+because and the store gives nothing back. The answer matches the one module
+because evaluation's own refused append left, as node's does.

@@ -1,0 +1,16 @@
+ideal 1
+allocated 2
+because `string-append`'s floor, because it is `string-append`'s loop: the
+because accumulator is a module binding instead of a local, and nothing else
+because can reach the binding between the load and the store of an append.
+because
+because One operation: `out = ""` gives up the string the last run left in the
+because binding. Each `out = out + "x"` loads the binding by taking its
+because reference (`own::taking`), hands it to `nts_str_append`, and stores the
+because result back with nothing to give up, so no append retains or releases.
+because
+because Two allocations, capacity 16 and capacity 32, as `string-append` has:
+because the string's count is one when it reaches the append, so the append
+because grows it in place. A load that copied the reference made that count two,
+because and every append copied the whole string: 18 operations and 17
+because allocations.

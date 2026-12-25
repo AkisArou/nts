@@ -262,13 +262,16 @@ the code.
 ### strings
 
 - `jetstream-string-unpack-code-sp`
+- `str-append-field`
 - `str-append-length`
 - `str-append-loop`
+- `str-append-module`
 - `str-compare`
 - `str-concat-pair`
 - `str-equal`
 - `str-index-of`
 - `str-index-read`
+- `str-index-read-module`
 - `str-join`
 - `str-search-defaults`
 - `str-slice-keep`

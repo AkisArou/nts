@@ -191,8 +191,16 @@ fn a_captured_accumulator_keeps_its_destination_until_the_next_read() {
             0,
             "the cell's previous value is the destination"
         );
-        assert_eq!(binary_concats(kinds), 1, "the cell value is borrowed here");
-        assert_eq!(calls(kinds, "nts_str_append"), 0);
+        assert_eq!(
+            binary_concats(kinds),
+            0,
+            "the cell's string is taken out of the cell, not borrowed"
+        );
+        assert_eq!(
+            calls(kinds, "nts_str_append"),
+            1,
+            "the store that replaces the cell's string gives it to the append"
+        );
     });
     for name in ["observed", "recreated"] {
         check_shape(&program, name, |kinds| {

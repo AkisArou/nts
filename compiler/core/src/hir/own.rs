@@ -2783,7 +2783,15 @@ fn slot_ownership(
     // their own, even though all their reads precede the overwrite.
     settle(&mut crossing);
     let mut take_pairs = if has_loads {
-        taking(func, layouts, &summaries.harmless)
+        let around = Surroundings {
+            live,
+            mutates: &summaries.mutates,
+            mutating_slots: &summaries.mutating_slots,
+            foreign_counts: summaries.foreign_counts,
+            exit: summaries.exit,
+            settled_globals: &summaries.settled_globals,
+        };
+        taking(func, layouts, &summaries.harmless, &around)
     } else {
         rustc_hash::FxHashMap::default()
     };
@@ -3864,12 +3872,15 @@ enum Slot {
     Field(ValueId, u32),
     At(ValueId, u64),
     Through(ValueId, ValueId),
+    /// A module binding, by index. Only its own `GlobalSet` or a callee that
+    /// can store writes it: there is no pointer to it to write through.
+    Global(u32),
 }
 
 impl Slot {
-    /// Whether this is an element rather than a field.
+    /// Whether this is an element rather than a field or a global.
     fn is_element(self) -> bool {
-        !matches!(self, Self::Field(..))
+        matches!(self, Self::At(..) | Self::Through(..))
     }
 }
 
@@ -3891,6 +3902,7 @@ fn arriving_at(
     rank: &[usize],
     leaving: &[rustc_hash::FxHashMap<Slot, ValueId>],
     known_absent: &[rustc_hash::FxHashSet<ValueId>],
+    exit: Exit,
 ) -> rustc_hash::FxHashMap<Slot, ValueId> {
     let mut ways_in = Vec::with_capacity(incoming[at].len());
     for (from, _) in &incoming[at] {
@@ -3922,9 +3934,18 @@ fn arriving_at(
                         // `throw` the function *catches* is a jump to the
                         // handler and its edge is accounted for like any
                         // other; only one that leaves ends in `Unreachable`.
-                        func.blocks.get(to.0 as usize).is_some_and(|block| {
-                            matches!(block.terminator, super::Terminator::Unreachable)
-                        }) || proves_null(func, *from, to.0 as usize).contains(*pending)
+                        //
+                        // And only where the product ends there too
+                        // ([`Exit::Terminates`]). A Node addon's landing hands
+                        // the throw back to a host that can call in again and
+                        // read the slot, which would still name what the take
+                        // moved out -- and an append that refused past the
+                        // length limit has already given that up.
+                        (exit == Exit::Terminates
+                            && func.blocks.get(to.0 as usize).is_some_and(|block| {
+                                matches!(block.terminator, super::Terminator::Unreachable)
+                            }))
+                            || proves_null(func, *from, to.0 as usize).contains(*pending)
                             || known_absent[before].contains(*pending)
                     })
                 })
@@ -3984,6 +4005,7 @@ fn taking(
     func: &Func,
     layouts: &[Layout],
     harmless: &rustc_hash::FxHashSet<String>,
+    around: &Surroundings<'_>,
 ) -> rustc_hash::FxHashMap<ValueId, ValueId> {
     let mut pairs = rustc_hash::FxHashMap::default();
     let incoming = super::loops::predecessors(func);
@@ -4011,7 +4033,15 @@ fn taking(
         // That is the whole of `popDiskFrom`: read `slots[at]`, return early if
         // it is null, and otherwise overwrite the slot in the block after the
         // branch. See `arriving_at`.
-        let mut held = arriving_at(func, at, &incoming, &rank, &leaving, &known_absent);
+        let mut held = arriving_at(
+            func,
+            at,
+            &incoming,
+            &rank,
+            &leaving,
+            &known_absent,
+            around.exit,
+        );
         for &value in &block.ops {
             match &func.values[value.0 as usize].kind {
                 OpKind::FieldGet { object, field, .. } => {
@@ -4068,6 +4098,47 @@ fn taking(
                     callee: super::Callee::Direct(name),
                     ..
                 } if harmless.contains(name) => {}
+                // A settled global's load is a borrow already, and its one
+                // store replaces a null ([`settled_globals`]): nothing to take.
+                OpKind::GlobalGet(global) => {
+                    if counted(func, layouts, value) && !around.settled_globals.contains(global) {
+                        held.insert(Slot::Global(*global), value);
+                    }
+                }
+                OpKind::GlobalSet {
+                    global,
+                    value: stored,
+                } => {
+                    pair(&mut held, &mut pairs, Slot::Global(*global), value, *stored);
+                    // Another global's store writes no other global. It gives
+                    // up what that global held, which may be the container a
+                    // held field or element was read out of, so those give up
+                    // as they did before globals could be taken.
+                    held.retain(|held_slot, _| matches!(held_slot, Slot::Global(_)));
+                }
+                // An open field store writes a field it names at run time, so
+                // every field and element may be the one; it writes no global.
+                OpKind::OpenFieldSet { .. } => {
+                    held.retain(|held_slot, _| matches!(held_slot, Slot::Global(_)));
+                }
+                // A call gives up exactly what it can overwrite, by the one
+                // answer the borrows read ([`Ends::of`]): a callee that stores
+                // nothing anywhere it reaches, a dispatch none of whose
+                // implementations does, and a runtime helper that leaves slots
+                // alone ([`HelperEffect`]) overwrite none. An element helper
+                // overwrites elements only. Clearing at every call lost the
+                // take in `out += String.fromCodePoint(cp)`, where the helper
+                // making the piece sits between the load and the store, and
+                // that copied the whole string on every append.
+                OpKind::Call { .. } => {
+                    match Ends::of(&func.values[value.0 as usize].kind, around) {
+                        Ends::Nothing => {}
+                        Ends::UnlessAParameterField => {
+                            held.retain(|held_slot, _| !held_slot.is_element())
+                        }
+                        Ends::Every | Ends::Store { .. } => held.clear(),
+                    }
+                }
                 other => {
                     // `quiet` is the wrong question here, and asking it cost every
                     // take in `x = o.f; o.f = new T(...)` -- the commonest shape
@@ -4075,10 +4146,24 @@ fn taking(
                     // suspend", because `inert` needs a function that makes no
                     // garbage. What this needs is narrower: cannot write a *slot*.
                     // An allocation writes nothing that already exists, and a
-                    // repackaging is one pointer under another name.
+                    // repackaging is one pointer under another name. A
+                    // concatenation is an allocation: it reads its operands and
+                    // makes a new string. It is also what the take is *for*:
+                    // `o.s = o.s + x` hands the taken left side to the append
+                    // (`rc`'s concatenation arm), so clearing at it lost every
+                    // accumulator kept in a field or a module binding.
                     let cannot_write = quiet(other)
                         || repackages(other)
-                        || matches!(other, OpKind::ObjectNew { .. } | OpKind::ArrayNew { .. });
+                        || matches!(
+                            other,
+                            OpKind::ObjectNew { .. }
+                                | OpKind::ArrayNew { .. }
+                                | OpKind::Binary {
+                                    op: super::BinOp::Concat,
+                                    ..
+                                }
+                                | OpKind::ConcatParts(_)
+                        );
                     if !cannot_write {
                         held.clear();
                     }
@@ -5845,7 +5930,9 @@ mod tests {
     /// own: the store gives up what the global held, which is what the load
     /// read. `evaluated = ""` between `order = evaluated` and the read of
     /// `order` freed the string it read (`a-module-string-read-after-its-reset`).
-    /// A settled global's one write replaces a null and ends nothing.
+    /// Nothing reads the global between the two, so the load takes the
+    /// reference the store would have released. A settled global's one write
+    /// replaces a null and ends nothing.
     #[test]
     fn a_store_to_a_global_ends_a_borrow_read_out_of_it() {
         use crate::hir::{Block, HirType, Op, OpKind, Terminator, ValueId};
@@ -5888,14 +5975,98 @@ mod tests {
         };
         assert_eq!(
             reading(false),
-            super::Ownership::Copied,
-            "the store frees what the load read"
+            super::Ownership::Taken,
+            "the store gives the global's reference to the load"
         );
         assert_eq!(
             reading(true),
             super::Ownership::Borrowed,
             "a settled global's one write releases a null"
         );
+    }
+
+    /// `text = text + piece` on a module `let` takes the binding's reference
+    /// into the append and stores the result back with nothing to give up, as
+    /// a local is moved (`a-module-binding-append-is-taken`). The control puts
+    /// a call between the load and the store to a function that writes the
+    /// binding: JavaScript has read the old value, the callee's store gives it
+    /// up, so the load keeps a reference of its own and the append copies.
+    #[test]
+    fn an_append_to_a_module_binding_takes_its_reference() {
+        use crate::hir::{BinOp, Block, Callee, HirType, Op, OpKind, Terminator, ValueId};
+        let appending = |call_writer: bool| {
+            let ops = if call_writer {
+                [0, 2, 5, 3, 1].map(ValueId).to_vec()
+            } else {
+                [0, 2, 3, 1].map(ValueId).to_vec()
+            };
+            let append = Block {
+                params: Vec::new(),
+                ops,
+                terminator: Terminator::Return(None),
+            };
+            let writes = Block {
+                params: Vec::new(),
+                ops: [0, 1].map(ValueId).to_vec(),
+                terminator: Terminator::Return(None),
+            };
+            let mut program =
+                writing_program(&[("append", vec![append]), ("writer", vec![writes])]);
+            program.globals[0].constant = false;
+            let func = &mut program.funcs[0];
+            let origin = func.origin.clone();
+            let string = func.value(ValueId(0)).ty.clone();
+            func.values[1].kind = OpKind::GlobalSet {
+                global: 0,
+                value: ValueId(3),
+            };
+            func.values.extend([
+                Op {
+                    kind: OpKind::GlobalGet(0),
+                    ty: string.clone(),
+                    origin: origin.clone(),
+                },
+                Op {
+                    kind: OpKind::Binary {
+                        op: BinOp::Concat,
+                        lhs: ValueId(2),
+                        rhs: ValueId(0),
+                    },
+                    ty: string,
+                    origin: origin.clone(),
+                },
+                Op {
+                    kind: OpKind::ConstInt(0),
+                    ty: HirType::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                    origin: origin.clone(),
+                },
+                Op {
+                    kind: OpKind::Call {
+                        callee: Callee::Direct("writer".to_owned()),
+                        args: Vec::new(),
+                        frame: None,
+                    },
+                    ty: HirType::Void,
+                    origin,
+                },
+            ]);
+            let taken = ownership_at(&program, ValueId(2));
+            let counts = crate::hir::rc::insert(&mut program).expect("counted append");
+            (taken, counts.retains, counts.releases)
+        };
+        let (taken, retains, _) = appending(false);
+        assert_eq!(taken, super::Ownership::Taken, "the load takes the binding");
+        assert_eq!(retains, 0, "nothing is retained to append");
+        let (copied, retains, _) = appending(true);
+        assert_ne!(
+            copied,
+            super::Ownership::Taken,
+            "a writer between keeps the binding's"
+        );
+        assert!(retains > 0, "the load holds a reference of its own");
     }
 
     /// Every op that gives up a reference or overwrites a counted slot ends a
