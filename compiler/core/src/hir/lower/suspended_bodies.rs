@@ -3,7 +3,7 @@
 use super::{
     ClosureInfo, ClosureSource, DeclarationModifiers, Diagnostic, FuncBuilder, GeneratorKind,
     HirType, Layout, ManagedType, NodeId, OpKind, Representation, SemanticSnapshot, Step, TypeId,
-    TypeKind, ValueId, Walk, provided, representation_within, syntax,
+    ValueId, Walk, provided, representation_within, syntax,
 };
 
 /// Which generator each `function*` is, in source order. See
@@ -216,22 +216,10 @@ impl FuncBuilder<'_> {
         // checker's type arguments rather than from the annotation, so an
         // unannotated `function*` works the same way -- which is how the
         // promise's payload is read three functions below.
-        let Some(returned) = self.snapshot.node_types.get(&id).copied() else {
-            return Err(self.unsupported(id, "a generator whose type the checker did not give"));
-        };
-        let Some(TypeKind::Function(signature)) = self
-            .snapshot
-            .types
-            .get(returned.0 as usize)
-            .map(|r| &r.kind)
-        else {
+        let Some(returned) = self.declared_result_type(id) else {
             return Err(self.unsupported(id, "a generator with no call signature"));
         };
-        let signature = *signature;
-        let Some(signature) = self.snapshot.signatures.get(signature.0 as usize) else {
-            return Err(self.unsupported(id, "a generator with no call signature"));
-        };
-        let declared = self.generator_in_context(id, signature.return_type);
+        let declared = self.generator_in_context(id, returned);
         let Some(argument) = self
             .snapshot
             .type_arguments

@@ -160,12 +160,7 @@ impl FuncBuilder<'_> {
         }
         // Nothing representable came back. A function that genuinely returns
         // nothing is void; anything else is refused, and named.
-        if let Some(ty) = self.snapshot.node_types.get(&id).copied()
-            && let Some(record) = self.snapshot.types.get(ty.0 as usize)
-            && let TypeKind::Function(signature) = record.kind
-            && let Some(signature) = self.snapshot.signatures.get(signature.0 as usize)
-        {
-            let returned = signature.return_type;
+        if let Some(returned) = self.declared_result_type(id) {
             let is_nothing = matches!(
                 self.snapshot
                     .types
@@ -367,26 +362,8 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn declared_return(&self, id: NodeId) -> Option<HirType> {
-        if let Some((body, contract)) = self.selected_result
-            && body == id
-        {
-            let signature = self.snapshot.signatures.get(contract.resolved.0 as usize)?;
-            return self.represent_result(signature.return_type);
-        }
-        // **A `get` accessor's node type is the property it defines**, not a
-        // function type, so the signature branch below can never match one and
-        // the by-elimination branch under it is what answered for every getter
-        // that worked. That branch finds the *written annotation*, so
-        // `get v(): number` was right and `get v()` fell through both and came
-        // back `None` -- which `return_type_of` reads as "returns nothing".
-        //
-        // The result was a getter lowered as `-> void` with its `return`
-        // dropped, and a call site that read the property type and expected a
-        // value. Two derivations of one fact, disagreeing, with nothing between
-        // them: `v3 = Type4__get_double(v1)` where the callee returns `void`,
-        // which is C that does not compile -- emitted after `nothing refused`.
-        // An un-annotated getter is the ordinary way to write one, so this was
-        // every inferred getter on a class and in an object literal alike.
+        // A getter's node type is the property it defines, including when
+        // that property type is inferred.
         if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {
             return self
                 .snapshot
@@ -395,11 +372,9 @@ impl FuncBuilder<'_> {
                 .copied()
                 .and_then(|ty| self.represent_result(ty));
         }
-        if let Some(ty) = self.snapshot.node_types.get(&id)
-            && let Some(record) = self.snapshot.types.get(ty.0 as usize)
-            && let nts_semantic_schema::TypeKind::Function(signature) = record.kind
-            && let Some(signature) = self.snapshot.signatures.get(signature.0 as usize)
-            && let Some(returned) = self.represent_result(signature.return_type)
+        if let Some(returned) = self
+            .declared_result_type(id)
+            .and_then(|returned| self.represent_result(returned))
         {
             return Some(returned);
         }
@@ -1162,18 +1137,7 @@ impl FuncBuilder<'_> {
                 .get(ty.0 as usize)
                 .map(|record| &record.kind)
         };
-        let Some(returned) = self
-            .snapshot
-            .node_types
-            .get(&declaration)
-            .and_then(|&ty| match kind(ty) {
-                Some(TypeKind::Function(signature)) => {
-                    self.snapshot.signatures.get(signature.0 as usize)
-                }
-                _ => None,
-            })
-            .map(|signature| signature.return_type)
-        else {
+        let Some(returned) = self.declared_result_type(declaration) else {
             return false;
         };
         let parts = match kind(returned) {

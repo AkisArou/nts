@@ -3,7 +3,7 @@
 use super::{
     Absent, ArrayFill, BinOp, Callee, Diagnostic, Facts, Field, FuncBuilder, HirType, Layout, Lent,
     ManagedType, NodeId, OpKind, Origin, Param, ParamShape, SemanticSnapshot, Terminator, TypeId,
-    TypeKind, ValueId, bridge_send,
+    TypeKind, ValueId, bridge_send, syntax,
 };
 
 /// Which strings a call bridges to `NSString`s: see [`bridge_strings`].
@@ -151,8 +151,8 @@ impl FuncBuilder<'_> {
         Some((ty, root))
     }
 
-    /// The return type a function or method declaration declares, as the
-    /// checker's type.
+    /// The checked result of the entry we lower. A source function implements
+    /// its authored overload promises or, without those, its own signature.
     pub(super) fn declared_result_type(&self, declaration: NodeId) -> Option<TypeId> {
         if let Some((body, contract)) = self.selected_result
             && body == declaration
@@ -163,15 +163,67 @@ impl FuncBuilder<'_> {
                 .get(contract.resolved.0 as usize)
                 .map(|s| s.return_type);
         }
-        let ty = std::iter::once(declaration)
-            .chain(self.children(declaration))
-            .find_map(|node| self.snapshot.node_types.get(&node).copied())?;
+        if self.kind_of(declaration) == Some(syntax::FUNCTION_DECLARATION)
+            && self.has_a_body(declaration)
+        {
+            let contract = self
+                .first_authored_overload(declaration)
+                .unwrap_or(declaration);
+            return crate::hir::generics::own_signature(self.snapshot, contract)
+                .map(|signature| signature.return_type);
+        }
+        let ty = self
+            .snapshot
+            .node_types
+            .get(&declaration)
+            .copied()
+            .or_else(|| {
+                self.children(declaration)
+                    .into_iter()
+                    .find_map(|node| self.snapshot.node_types.get(&node).copied())
+            })?;
         match self.snapshot.types.get(ty.0 as usize).map(|t| &t.kind) {
             Some(TypeKind::Function(signature)) => {
                 Some(self.snapshot.signatures[signature.0 as usize].return_type)
             }
             _ => None,
         }
+    }
+
+    /// The first overload that belongs to this implementation's source scope.
+    /// The merged global type may put a library signature before all of these.
+    fn first_authored_overload(&self, body: NodeId) -> Option<NodeId> {
+        let name = self.name_node(body)?;
+        let symbol = self
+            .snapshot
+            .symbols
+            .get(self.node(name).symbol?.0 as usize)?;
+        let provenance = symbol.checked_value_provenance().ok().flatten();
+        symbol
+            .declarations
+            .iter()
+            .copied()
+            .filter(|&signature| {
+                if signature == body
+                    || self.kind_of(signature) != Some(syntax::FUNCTION_DECLARATION)
+                    || self.snapshot.implementation_of(signature) != body
+                {
+                    return false;
+                }
+                let location = self.node(signature).origin.location;
+                let Some((provenance, source)) =
+                    provenance.zip(self.snapshot.source_contexts.get(&location.file))
+                else {
+                    return true;
+                };
+                !provenance.declarations.iter().any(|declaration| {
+                    declaration.site.source == *source
+                        && declaration.site.span == location.span
+                        && declaration.site.kind == syntax::FUNCTION_DECLARATION
+                        && declaration.library.is_some()
+                })
+            })
+            .min_by_key(|&signature| self.node(signature).origin.location.span.start)
     }
 
     /// The layout of the box a `GLib` boxed record lives in (`BOXED_RECORD`):

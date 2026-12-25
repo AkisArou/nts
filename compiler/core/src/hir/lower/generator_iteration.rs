@@ -601,15 +601,7 @@ impl FuncBuilder<'_> {
             .iter()
             .find(|(_, index)| **index == which)
             .map(|(node, _)| *node)?;
-        let ty = self.snapshot.node_types.get(&node).copied()?;
-        let TypeKind::Function(signature) = &self.snapshot.types.get(ty.0 as usize)?.kind else {
-            return None;
-        };
-        let own = self
-            .snapshot
-            .signatures
-            .get(signature.0 as usize)?
-            .return_type;
+        let own = self.declared_result_type(node)?;
         Some(self.generator_in_context(node, own))
     }
 
@@ -629,9 +621,9 @@ impl FuncBuilder<'_> {
     /// and the completion and `next`'s argument are the context's. A
     /// `function*` declaration has no context, and keeps its own.
     ///
-    /// One answer for the frame being built (`begin_generator`) and every
-    /// reader of a built one ([`Self::generator_declared`]): the two disagreeing
-    /// is a frame extending one generator while its readers name another.
+    /// Both `begin_generator` and [`Self::generator_declared`] read the result
+    /// through [`Self::declared_result_type`] before applying this context, so
+    /// the frame and its readers name the same abstract generator.
     pub(super) fn generator_in_context(&self, node: NodeId, own: TypeId) -> TypeId {
         let kind = abstract_generator_kind(self.snapshot, own);
         self.contextual_return_type(node)
