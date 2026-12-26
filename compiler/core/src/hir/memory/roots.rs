@@ -157,6 +157,24 @@ fn allocations(program: &Program) -> impl Iterator<Item = (&Func, ValueId)> {
     })
 }
 
+/// A collector failure whose replay could not run, named by why instead of
+/// by the pass that would have been attributed.
+fn unattributed(failure: verify::Invalid, refused: &'static str) -> verify::Invalid {
+    match failure {
+        verify::Invalid::CollectorDescriptorExpanded { layout, site, .. } => {
+            verify::Invalid::CollectorDescriptorExpanded {
+                pass: refused,
+                layout,
+                site,
+            }
+        }
+        verify::Invalid::CollectorDescriptorUnproved { .. } => {
+            verify::Invalid::CollectorDescriptorUnproved { pass: refused }
+        }
+        other => other,
+    }
+}
+
 impl CycleSeal {
     pub(in crate::hir) fn of(program: &Program) -> Option<Self> {
         let cycles = descriptors(program)?;
@@ -215,11 +233,12 @@ impl CycleSeal {
 
     /// Rebuild the input to the late passes only when the emitter query fails.
     /// Attribute the failure only when both the input HIR and the final
-    /// descriptor error are reproduced.
+    /// descriptor error are reproduced. A rebuild that cannot run names why,
+    /// and the failure carries that name instead of a pass.
     pub(in crate::hir) fn prepare<T>(
         mut seal: Option<Self>,
         program: &mut Program,
-        rebuild: impl FnOnce() -> Option<(Program, Option<Self>)>,
+        rebuild: impl FnOnce() -> Result<(Program, Option<Self>), &'static str>,
         mut late: impl FnMut(&mut Program, Option<&mut Self>, bool) -> T,
     ) -> (T, Option<verify::Invalid>) {
         const REPLAY_MISMATCH: &str = "expansion not reproduced on rerun";
@@ -230,8 +249,9 @@ impl CycleSeal {
         let Some(failure) = seal.and_then(|seal| seal.check(program, REPLAY_MISMATCH)) else {
             return (result, None);
         };
-        let Some((mut original, replay)) = rebuild() else {
-            return (result, Some(failure));
+        let (mut original, replay) = match rebuild() {
+            Ok(input) => input,
+            Err(refused) => return (result, Some(unattributed(failure, refused))),
         };
         if Some(crate::hir::replay::fingerprint(&mut original)) != fingerprint {
             return (

@@ -6845,6 +6845,11 @@ pub trait ReplayCapture: std::fmt::Debug + Sync {
     fn recapture(&self) -> Option<SemanticSnapshot>;
 }
 
+/// Why a collector failure could not be replayed for attribution.
+const REPLAY_WITHOUT_INPUTS: &str = "replay refused: hand-lowered HIR has no lowering inputs";
+const REPLAY_NOT_RECAPTURED: &str = "replay refused: the frontend did not recapture the project";
+const REPLAY_UNCOUNTED: &str = "replay refused: lowering inputs are kept only under counting";
+
 #[derive(Debug, Clone)]
 enum ReplayInput<'snapshot> {
     Borrowed(&'snapshot SemanticSnapshot),
@@ -6866,13 +6871,14 @@ impl LoweringSource<'_> {
         lower::lower_within(snapshot, &self.entry_files, &self.foreign, self.limit)
     }
 
-    fn relower(&self) -> Option<lower::Lowered> {
+    fn relower(&self) -> Result<lower::Lowered, &'static str> {
         match self.snapshot {
-            ReplayInput::Borrowed(snapshot) => Some(self.lower(snapshot)),
-            ReplayInput::Capture(frontend) => {
-                frontend.recapture().map(|snapshot| self.lower(&snapshot))
-            }
-            ReplayInput::Unavailable => None,
+            ReplayInput::Borrowed(snapshot) => Ok(self.lower(snapshot)),
+            ReplayInput::Capture(frontend) => frontend
+                .recapture()
+                .map(|snapshot| self.lower(&snapshot))
+                .ok_or(REPLAY_NOT_RECAPTURED),
+            ReplayInput::Unavailable => Err(REPLAY_WITHOUT_INPUTS),
         }
     }
 }
@@ -9800,14 +9806,14 @@ fn prepare_lowered(
         cycle_seal,
         &mut program,
         || {
-            let source = source?;
+            let source = source.ok_or(REPLAY_UNCOUNTED)?;
             let early = prepare_early(
                 source.relower()?,
                 rekey(&source.foreign),
                 options,
                 MemoryObservation::Off,
             );
-            Some((early.program, early.cycle_seal))
+            Ok((early.program, early.cycle_seal))
         },
         |program, seal, replay| {
             let mut replay_solves = Vec::new();
@@ -11706,7 +11712,7 @@ mod tests {
                 replayed = true;
                 let original = terminal_erasure_program(shared);
                 let seal = memory::CycleSeal::of(&original);
-                Some((original, seal))
+                Ok((original, seal))
             },
             |program, seal, _| {
                 let seal = seal.expect("both runs have a sealed revision");
@@ -11761,7 +11767,7 @@ mod tests {
             let ((), failure) = memory::CycleSeal::prepare(
                 Some(seal),
                 &mut subject,
-                || Some((program.clone(), memory::CycleSeal::of(&program))),
+                || Ok((program.clone(), memory::CycleSeal::of(&program))),
                 |program, seal, replay| {
                     let seal = seal.expect("both runs have a sealed revision");
                     check_empty_terminal_contents(program, seal);
@@ -11783,6 +11789,40 @@ mod tests {
         }
     }
 
+    /// A program lowered by hand ([`RawProgram::from_lowered`]) keeps no
+    /// lowering inputs: its collector failure is named by that refusal, and
+    /// the late passes never run a second time.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_hand_lowered_program_refuses_collector_replay_by_name() {
+        let program = outline_terminal_erasure(false);
+        let mut lowered = lower::Lowered::default();
+        lowered.program = program.clone();
+        let raw = RawProgram::from_lowered(lowered, &runtime::ForeignTable::default());
+        let mut subject = program;
+        let seal = memory::CycleSeal::of(&subject).expect("well-formed descriptors");
+        let ((), failure) = memory::CycleSeal::prepare(
+            Some(seal),
+            &mut subject,
+            || raw.source.relower().map(|lowered| (lowered.program, None)),
+            |program, seal, replay| {
+                assert!(!replay, "a hand-lowered program has nothing to replay");
+                let seal = seal.expect("the first run is sealed");
+                check_empty_terminal_contents(program, seal);
+                program.layouts[0].fields.push(field("self", object(1)));
+                seal.checkpoint(program, "injected self-edge");
+            },
+        );
+        assert!(matches!(
+            failure,
+            Some(verify::Invalid::CollectorDescriptorExpanded {
+                pass,
+                layout,
+                site: Some(_),
+            }) if pass == REPLAY_WITHOUT_INPUTS && layout == "ErrorWithPayload"
+        ));
+    }
+
     #[test]
     #[allow(clippy::expect_used)]
     fn a_different_pre_late_hir_stops_replay_before_attribution() {
@@ -11796,7 +11836,7 @@ mod tests {
                 // The change leaves the proof and the HIR's shape alone.
                 different.funcs[0].values[2].kind = OpKind::ConstBool(false);
                 let seal = memory::CycleSeal::of(&different);
-                Some((different, seal))
+                Ok((different, seal))
             },
             |program, _, replay| {
                 assert!(
@@ -11915,7 +11955,7 @@ mod tests {
                         &options,
                         MemoryObservation::Off,
                     );
-                    Some((recreated.program, recreated.cycle_seal))
+                    Ok((recreated.program, recreated.cycle_seal))
                 },
                 |program, seal, replay| {
                     assert!(!replay || replacement == ORIGINAL);
