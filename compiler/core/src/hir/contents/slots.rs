@@ -44,6 +44,9 @@ pub(in crate::hir) struct Fresh {
     pub(in crate::hir) bases: rustc_hash::FxHashSet<ValueId>,
     /// Slots already written, so the second store to one is not initializing.
     written: Written,
+    /// Possible writes at computed indices. The store that made them may
+    /// disregard its own earlier writes only with an advancing-index proof.
+    indexed: FxHashMap<ValueId, IndexedWrites>,
     /// Bases that have been stored somewhere, and so can be read back out.
     ///
     /// Storing `x` into `y.f` writes *`y`*'s slot and leaves `x`'s alone, so `x`
@@ -54,6 +57,20 @@ pub(in crate::hir) struct Fresh {
     ///
     /// So they stay, and the first load of any kind takes all of them away.
     escaped: rustc_hash::FxHashSet<ValueId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexedWrites {
+    By(ValueId),
+    BySeveral,
+}
+
+impl IndexedWrites {
+    fn join(&mut self, other: Self) {
+        if *self != other {
+            *self = Self::BySeveral;
+        }
+    }
 }
 
 /// What is known on entry to every block, as a forward must-analysis.
@@ -398,6 +415,7 @@ impl Fresh {
     fn canonicalize(&mut self) {
         let bases = &self.bases;
         self.written.retain_bases(|base| bases.contains(base));
+        self.indexed.retain(|base, _| bases.contains(base));
         self.escaped.retain(|base| self.bases.contains(base));
         self.sharing.canonicalize(&self.bases);
     }
@@ -443,6 +461,7 @@ impl Fresh {
             zero: self.zero.clone(),
             bases: self.bases.clone(),
             written: self.written.clone(),
+            indexed: self.indexed.clone(),
             escaped: self.escaped.clone(),
         };
         // A block parameter is re-bound on arrival, so nothing known about what
@@ -455,6 +474,7 @@ impl Fresh {
             carried.bases.remove(param);
             carried.escaped.remove(param);
             carried.written.forget(*param);
+            carried.indexed.remove(param);
             carried.zero.forget(*param);
         }
         for (slot, param) in params.iter().enumerate() {
@@ -466,6 +486,9 @@ impl Fresh {
                 carried.escaped.insert(*param);
             }
             carried.written.carry(&self.written, *arg, *param);
+            if let Some(&writes) = self.indexed.get(arg) {
+                carried.indexed.insert(*param, writes);
+            }
             carried.zero.carry(&self.zero, *arg, *param);
         }
         carried
@@ -476,12 +499,20 @@ impl Fresh {
     /// Fresh where both are fresh, written where either is: `initializing` says
     /// yes only when the slot is a zero however the block was reached.
     fn both(&self, other: &Self) -> Self {
+        let mut indexed = self.indexed.clone();
+        for (&base, &writes) in &other.indexed {
+            indexed
+                .entry(base)
+                .and_modify(|previous| previous.join(writes))
+                .or_insert(writes);
+        }
         Self {
             foreign_cleanup: self.foreign_cleanup || other.foreign_cleanup,
             sharing: self.sharing.union(&other.sharing),
             zero: self.zero.intersection(&other.zero),
             bases: self.bases.intersection(&other.bases).copied().collect(),
             written: self.written.union(&other.written),
+            indexed,
             // Reachable on either path is reachable.
             escaped: self.escaped.union(&other.escaped).copied().collect(),
         }
@@ -489,7 +520,9 @@ impl Fresh {
 
     pub(in crate::hir) fn known_zero(&self, base: ValueId, slot: Slot) -> bool {
         self.zero.contains(base, slot)
-            || (self.bases.contains(&base) && !self.written.contains(base, slot))
+            || (self.bases.contains(&base)
+                && !self.written.contains(base, slot)
+                && (!matches!(slot, Slot::Element(_)) || !self.indexed.contains_key(&base)))
     }
 
     /// Whether this store is writing over a zero.
@@ -500,6 +533,30 @@ impl Fresh {
                 .is_some_and(|slot| self.known_zero(*array, Slot::Element(slot))),
             _ => false,
         }
+    }
+
+    pub(in crate::hir) fn initializing_at(
+        &self,
+        func: &Func,
+        store: ValueId,
+        inputs: &Inputs,
+    ) -> bool {
+        let kind = &func.value(store).kind;
+        if let OpKind::ArraySet { array, .. } = *kind
+            && inputs.advances(store)
+        {
+            return self.bases.contains(&array)
+                && !self.escaped.contains(&array)
+                && self.sharing.members(array).all(|member| member == array)
+                && !self.written.facts.get(&array).is_some_and(|slots| {
+                    slots.iter().any(|slot| matches!(slot, Slot::Element(_)))
+                })
+                && self
+                    .indexed
+                    .get(&array)
+                    .is_none_or(|writes| *writes == IndexedWrites::By(store));
+        }
+        self.initializing(func, kind)
     }
 
     /// Take an operation into account.
@@ -515,7 +572,7 @@ impl Fresh {
         let aliases = &inputs.aliases;
         self.before(value, inputs);
         self.foreign_cleanup |= inputs.after(value);
-        let cleanup = inputs.cleanup(value) && !self.initializing(func, kind);
+        let cleanup = inputs.cleanup(value) && !self.initializing_at(func, value, inputs);
         // A call that only initializes leaves its argument as fresh as it
         // arrived. See `initializing_only`.
         if let OpKind::Call {
@@ -524,6 +581,18 @@ impl Fresh {
         } = kind
             && harmless.contains(name)
         {
+            // The constructor shortcut allows stores of uncounted values. It
+            // does not vouch that the callee leaves a tracked array's slots
+            // or their representation alone.
+            for operand in hir::own::escaping_operands(kind) {
+                if self
+                    .sharing
+                    .members(operand)
+                    .any(|base| inputs.tracks_advancing_writes(base))
+                {
+                    self.give_up(aliases, operand);
+                }
+            }
             if inputs.after(value) {
                 self.unknown_call(aliases);
             }
@@ -543,6 +612,7 @@ impl Fresh {
                 // been an hour earlier, which is the sort of thing a suite that
                 // runs in twenty seconds says immediately.
                 self.written.forget(value);
+                self.indexed.remove(&value);
                 self.zero.forget(value);
             }
             Effect::FieldWrite {
@@ -571,15 +641,7 @@ impl Fresh {
                 }
             }
             Effect::ElementWrite { array, index, .. } => {
-                // Unknown array aliases may name the same indexed slot.
-                self.zero.retain(|_, slot| matches!(slot, Slot::Field(_)));
-                if let Some(slot) = slot_of(func, index) {
-                    self.mark_written(aliases, array, Slot::Element(slot));
-                } else {
-                    // An index this pass cannot name could be any of them, so
-                    // the whole array stops being something it knows about.
-                    self.give_up(aliases, array);
-                }
+                self.write_element(func, value, array, index, inputs);
             }
             // A load can hand back something that was stored, under a name this
             // cannot connect to the original -- and a store through *that* name
@@ -634,6 +696,34 @@ impl Fresh {
         }
         if cleanup || inputs.after(value) {
             self.unknown_call(aliases);
+        }
+    }
+
+    fn write_element(
+        &mut self,
+        func: &Func,
+        store: ValueId,
+        array: ValueId,
+        index: ValueId,
+        inputs: &Inputs,
+    ) {
+        // Unknown array aliases may name the same indexed slot.
+        self.zero.retain(|_, slot| matches!(slot, Slot::Field(_)));
+        if let Some(slot) = slot_of(func, index) {
+            self.mark_written(&inputs.aliases, array, Slot::Element(slot));
+        } else if inputs.advances(store) {
+            let writes = IndexedWrites::By(store);
+            for member in self.sharing.members(array) {
+                if self.bases.contains(&member) {
+                    self.indexed
+                        .entry(member)
+                        .and_modify(|previous| previous.join(writes))
+                        .or_insert(writes);
+                }
+            }
+        } else {
+            // An unproved computed index could name any slot.
+            self.give_up(&inputs.aliases, array);
         }
     }
 

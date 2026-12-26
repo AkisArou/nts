@@ -9,6 +9,8 @@ use crate::hir::{
 #[derive(Debug)]
 pub(in crate::hir) struct Inputs {
     pub(super) aliases: std::sync::Arc<Aliases>,
+    advancing: rustc_hash::FxHashSet<ValueId>,
+    advancing_arrays: rustc_hash::FxHashSet<ValueId>,
     counts: Vec<Counts>,
 }
 
@@ -54,10 +56,28 @@ impl Inputs {
                 }
             })
             .collect();
+        let advancing = hir::loops::advancing_array_stores(func);
+        let advancing_arrays = advancing
+            .iter()
+            .filter_map(|&store| match func.value(store).kind {
+                OpKind::ArraySet { array, .. } => Some(array),
+                _ => None,
+            })
+            .collect();
         Self {
             aliases: std::sync::Arc::new(Aliases::of(func)),
+            advancing,
+            advancing_arrays,
             counts,
         }
+    }
+
+    pub(super) fn advances(&self, store: ValueId) -> bool {
+        self.advancing.contains(&store)
+    }
+
+    pub(super) fn tracks_advancing_writes(&self, base: ValueId) -> bool {
+        self.advancing_arrays.contains(&base)
     }
 
     pub(in crate::hir) fn before(&self, value: ValueId) -> bool {

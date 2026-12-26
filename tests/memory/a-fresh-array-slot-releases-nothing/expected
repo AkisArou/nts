@@ -1,0 +1,5 @@
+ideal 8
+allocated 8
+because Two arrays and their six entries each have one reference to release.
+because The store reaches the same join whether or not a score was bumped.
+because Returning early releases only the entries the shorter run installed.

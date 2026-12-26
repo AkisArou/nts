@@ -1,0 +1,7 @@
+ideal 16
+allocated 12
+because Two arrays, nine entries, and the thrown Error each need a release.
+because The second pass releases what the first pass installed in each slot.
+because A catch retries the first slot and releases the entry it overwrites.
+because That same store also sees two empty slots, so it makes two null
+because release attempts. The Error drops its two literal strings.

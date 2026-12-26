@@ -139,6 +139,51 @@ fn an_array_length_writer_keeps_the_raw_number_column() {
 }
 
 #[test]
+fn only_the_first_pass_over_fresh_array_slots_skips_the_old_release() {
+    let snapshot = capture(
+        r"
+        type Entry = { score: number };
+        export function replace(seed: number): number {
+            const entries = new Array<Entry>(4);
+            for (let i = 0; i < entries.length; i++) {
+                if (i === seed) return -1;
+                entries[i] = { score: seed + i };
+            }
+            for (let i = 0; i < entries.length; i++) {
+                entries[i] = { score: seed - i };
+            }
+            return entries[3].score;
+        }
+        ",
+    );
+    for backend in [Backend::C, Backend::Llvm] {
+        let options = hir::Options {
+            provider: Memory::ReferenceCounting,
+            ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
+        };
+        let prepared = hir::prepare_with(&snapshot, &options).expect("replace prepares");
+        let replace = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == "replace")
+            .expect("replace is a compiled entry");
+        let stores: Vec<_> = replace.blocks.iter().flat_map(|block| {
+            block.ops.iter().enumerate().filter_map(|(at, &id)| {
+                let OpKind::ArraySet { array, index, .. } = replace.value(id).kind else { return None };
+                let releases_overwritten = block.ops.get(at + 1).is_some_and(|&next| {
+                    matches!(replace.value(next).kind, OpKind::Release(old)
+                        if matches!(replace.value(old).kind, OpKind::ArrayGet { array: from, index: slot, .. }
+                                    if from == array && slot == index))
+                });
+                Some(releases_overwritten)
+            })
+        }).collect();
+        assert_eq!(stores, [false, true], "{backend:?}");
+    }
+}
+
+#[test]
 fn a_global_record_read_needs_only_an_explicit_census() {
     let snapshot = capture(
         r"

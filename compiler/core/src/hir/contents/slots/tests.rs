@@ -522,6 +522,253 @@ fn an_indexed_write_invalidates_forwarded_fresh_slots_too() {
     assert!(!carried.known_zero(ValueId(0), Slot::Element(1)));
 }
 
+fn advancing_array() -> Func {
+    let mut func = fixture();
+    let entry = func.return_type.clone();
+    let array = HirType::Managed(hir::ManagedType::Array(Box::new(entry.clone())));
+    let number = HirType::NUMBER;
+    let origin = func.origin.clone();
+    let slot = ValueId(3);
+    func.params.clear();
+    func.return_type = array.clone();
+    func.values = [
+        (OpKind::ConstFloat(4.0), number.clone()),
+        (
+            OpKind::ArrayNew {
+                length: ValueId(0),
+                fill: hir::ArrayFill::Holes,
+            },
+            array,
+        ),
+        (OpKind::ConstFloat(0.0), number.clone()),
+        (OpKind::BlockParam(0), number.clone()),
+        (OpKind::Length(ValueId(1)), number.clone()),
+        (
+            OpKind::Binary {
+                op: hir::BinOp::Lt,
+                lhs: slot,
+                rhs: ValueId(4),
+            },
+            HirType::Bool,
+        ),
+        (OpKind::ObjectNew { frame: false }, entry),
+        (
+            OpKind::ArraySet {
+                array: ValueId(1),
+                index: slot,
+                value: ValueId(6),
+                checked: true,
+            },
+            HirType::Void,
+        ),
+        (OpKind::ConstFloat(1.0), number.clone()),
+        (
+            OpKind::Binary {
+                op: hir::BinOp::Add,
+                lhs: slot,
+                rhs: ValueId(8),
+            },
+            number,
+        ),
+        (OpKind::ConstBool(true), HirType::Bool),
+    ]
+    .into_iter()
+    .map(|(kind, ty)| Op {
+        kind,
+        ty,
+        origin: origin.clone(),
+    })
+    .collect();
+    let branch = |condition, target| Terminator::Branch {
+        cond: ValueId(condition),
+        then_target: hir::BlockId(target),
+        then_args: vec![],
+        else_target: hir::BlockId(4),
+        else_args: vec![],
+    };
+    func.blocks = vec![
+        Block {
+            params: vec![],
+            ops: vec![ValueId(0), ValueId(1), ValueId(2)],
+            terminator: Terminator::Jump {
+                target: hir::BlockId(1),
+                args: vec![ValueId(2)],
+            },
+        },
+        Block {
+            params: vec![slot],
+            ops: vec![ValueId(4), ValueId(5)],
+            terminator: branch(5, 2),
+        },
+        Block {
+            params: vec![],
+            ops: vec![ValueId(6), ValueId(7), ValueId(10)],
+            terminator: branch(10, 3),
+        },
+        Block {
+            params: vec![],
+            ops: vec![ValueId(8), ValueId(9)],
+            terminator: Terminator::Jump {
+                target: hir::BlockId(1),
+                args: vec![ValueId(9)],
+            },
+        },
+        Block {
+            params: vec![],
+            ops: vec![],
+            terminator: Terminator::Return(Some(ValueId(1))),
+        },
+    ];
+    func
+}
+
+fn initializes_index(func: &Func) -> bool {
+    let inputs = Inputs::of(func, &[], &[], &ForeignReleases::default());
+    let harmless = FxHashSet::default();
+    let returned = Returned::default();
+    let analysis = freshness(
+        func,
+        &[],
+        &harmless,
+        &FxHashSet::default(),
+        &returned,
+        &inputs,
+    );
+    let mut state = analysis.entering[2].clone();
+    for &id in &func.blocks[2].ops {
+        state.before(id, &inputs);
+        if id == ValueId(7) {
+            return state.initializing_at(func, id, &inputs);
+        }
+        state.observe(
+            func,
+            id,
+            &func.value(id).kind,
+            &harmless,
+            &returned,
+            &inputs,
+        );
+    }
+    panic!("the store is in block 2");
+}
+
+#[test]
+fn a_float_index_advances_exactly_under_the_array_length_bound() {
+    let mut func = advancing_array();
+    assert!(
+        initializes_index(&func),
+        "an early return never retries the store"
+    );
+    func.values[4].kind = OpKind::ConstFloat(9_007_199_254_740_994.0);
+    assert!(
+        !initializes_index(&func),
+        "at 2^53 a double can stop advancing"
+    );
+}
+
+#[test]
+fn a_retry_edge_keeps_the_release() {
+    let mut func = advancing_array();
+    // The failed path originally left the loop. Its handler now retries with
+    // the same counter; only the successful path goes through the increment.
+    func.blocks[2].terminator = Terminator::Branch {
+        cond: ValueId(10),
+        then_target: hir::BlockId(3),
+        then_args: vec![],
+        else_target: hir::BlockId(1),
+        else_args: vec![ValueId(3)],
+    };
+    assert!(!initializes_index(&func));
+}
+
+fn append_op(func: &mut Func, kind: OpKind, ty: HirType) -> ValueId {
+    let id = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+    func.values.push(Op {
+        kind,
+        ty,
+        origin: func.origin.clone(),
+    });
+    id
+}
+
+#[test]
+fn an_advance_from_a_captured_counter_keeps_the_release() {
+    let mut func = advancing_array();
+    let update = append_op(
+        &mut func,
+        OpKind::Call {
+            callee: Callee::Direct("update_counter_cell".into()),
+            args: vec![ValueId(6)],
+            frame: None,
+        },
+        HirType::Void,
+    );
+    let captured = append_op(
+        &mut func,
+        OpKind::FieldGet {
+            object: ValueId(6),
+            field: 0,
+        },
+        HirType::NUMBER,
+    );
+    func.blocks[3].ops.splice(0..0, [update, captured]);
+    func.values[9].kind = OpKind::Binary {
+        op: hir::BinOp::Add,
+        lhs: captured,
+        rhs: ValueId(8),
+    };
+    assert!(!initializes_index(&func));
+}
+
+#[test]
+fn a_length_writer_keeps_the_release() {
+    let mut func = advancing_array();
+    let length = append_op(
+        &mut func,
+        OpKind::Call {
+            callee: Callee::External("nts_array_set_length_ref".into()),
+            args: vec![ValueId(1), ValueId(2)],
+            frame: None,
+        },
+        HirType::Void,
+    );
+    func.blocks[3].ops.insert(0, length);
+    assert!(!initializes_index(&func));
+}
+
+#[test]
+fn a_published_array_keeps_the_release() {
+    let mut func = advancing_array();
+    let publish = append_op(
+        &mut func,
+        OpKind::GlobalSet {
+            global: 0,
+            value: ValueId(1),
+        },
+        HirType::Void,
+    );
+    func.blocks[0].ops.push(publish);
+    assert!(!initializes_index(&func));
+}
+
+#[test]
+fn a_prefilled_slot_keeps_the_release() {
+    let mut func = advancing_array();
+    let put = append_op(
+        &mut func,
+        OpKind::ArraySet {
+            array: ValueId(1),
+            index: ValueId(2),
+            value: ValueId(6),
+            checked: true,
+        },
+        HirType::Void,
+    );
+    func.blocks[0].ops.extend([ValueId(6), put]);
+    func.blocks[2].ops.remove(0);
+    assert!(!initializes_index(&func));
+}
+
 #[test]
 fn every_predecessor_must_establish_the_null_before_a_join() {
     let func = fixture();

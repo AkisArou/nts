@@ -2428,7 +2428,7 @@ fn costs_nothing(
 
 /// Stores that write over a zero, evaluated at the point each one stands.
 ///
-/// [`Fresh::initializing`] answers this for one store while a block is being
+/// [`Fresh::initializing_at`] answers this for one store while a block is being
 /// rebuilt. This answers it for every store in the function up front, because
 /// two other questions need it and neither is inside that loop.
 ///
@@ -2477,7 +2477,7 @@ fn initializing_stores(
                 untouched.clear();
             }
             if matches!(kind, OpKind::FieldSet { .. } | OpKind::ArraySet { .. })
-                && fresh.initializing(func, &kind)
+                && fresh.initializing_at(func, *value, inputs)
             {
                 settled.insert(*value);
             }

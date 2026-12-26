@@ -40,7 +40,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::facts::{self, Facts};
 use super::flow::Analysis;
-use super::{BinOp, BlockId, Func, OpKind, Terminator, ValueId};
+use super::{BinOp, BlockId, Func, HirType, ManagedType, OpKind, Terminator, ValueId};
 
 /// Loops longer than this are treated as unbounded.
 ///
@@ -463,7 +463,13 @@ pub(super) fn copies_counter(
     value: ValueId,
     counter: ValueId,
 ) -> bool {
-    copies(func, predecessors, value, counter, MERGE_DEPTH)
+    all_arrivals(
+        func,
+        predecessors,
+        value,
+        &|value| value == counter,
+        MERGE_DEPTH,
+    )
 }
 
 /// Whether `value` is `param`, or a copy of it carried through block
@@ -479,14 +485,14 @@ pub(super) fn copies_counter(
 /// Only where *every* predecessor passes something that resolves to `param`. A
 /// join whose paths disagree is a merge, which the arm below handles by joining
 /// the steps rather than by pretending it is a copy.
-fn copies(
+fn all_arrivals(
     func: &Func,
     predecessors: &[Vec<(BlockId, Vec<ValueId>)>],
     value: ValueId,
-    param: ValueId,
+    accepts: &impl Fn(ValueId) -> bool,
     depth: u32,
 ) -> bool {
-    if value == param {
+    if accepts(value) {
         return true;
     }
     if depth == 0 {
@@ -506,8 +512,200 @@ fn copies(
     !incoming.is_empty()
         && incoming.iter().all(|(_, args)| {
             args.get(slot as usize)
-                .is_some_and(|arg| copies(func, predecessors, *arg, param, depth - 1))
+                .is_some_and(|arg| all_arrivals(func, predecessors, *arg, accepts, depth - 1))
         })
+}
+
+/// A store whose successive executions for one allocation use distinct slots.
+/// This certifies the index sequence alone. Slot contents still decides which
+/// writes and aliases can have reached the store.
+pub(super) fn advancing_array_stores(func: &Func) -> FxHashSet<ValueId> {
+    let candidates: Vec<_> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(block, body)| body.ops.iter().map(move |&id| (block, id)))
+        .filter_map(|(block, id)| match func.value(id).kind {
+            OpKind::ArraySet {
+                array,
+                index,
+                value,
+                ..
+            } if func.value(value).ty.may_hold_a_reference()
+                && matches!(func.value(array).kind, OpKind::ArrayNew { fill, .. } if fill.zeroed())
+                && matches!(func.value(index).kind, OpKind::BlockParam(_)) =>
+            {
+                Some((block, id, array, index))
+            }
+            _ => None,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return FxHashSet::default();
+    }
+    let predecessors = predecessors(func);
+    let owners = owners(func);
+    let edges = Edges {
+        predecessors: &predecessors,
+        owners: &owners,
+    };
+    let dominates = dominance(func);
+    let mut placed = vec![None; func.values.len()];
+    for (block, body) in func.blocks.iter().enumerate() {
+        for &id in &body.ops {
+            placed[id.0 as usize] = Some(BlockId(u32::try_from(block).unwrap_or(u32::MAX)));
+        }
+    }
+    let mut found = FxHashSet::default();
+    for header in headers(func, &dominates) {
+        let Some(shape) = shape(&predecessors, &dominates, header) else {
+            continue;
+        };
+        let members = natural_loop(&edges, header, &shape);
+        for &(block, store, array, index) in &candidates {
+            let block = BlockId(u32::try_from(block).unwrap_or(u32::MAX));
+            let Some(allocated) = placed[array.0 as usize] else {
+                continue;
+            };
+            if block == header
+                || !members.contains(&block)
+                || !dominates(header, block)
+                || members.contains(&allocated)
+                || !dominates(allocated, header)
+                || revisits_without(func, shape.entry, Some(allocated))
+                || revisits_without(func, block, Some(header))
+            {
+                continue;
+            }
+            for (slot, &counter) in func.blocks[header.0 as usize].params.iter().enumerate() {
+                if copies_counter(func, &predecessors, index, counter)
+                    && unit_counter(func, &predecessors, &shape, slot, counter)
+                    && guarded_advances(
+                        func,
+                        &predecessors,
+                        &shape,
+                        &members,
+                        header,
+                        block,
+                        counter,
+                    )
+                {
+                    found.insert(store);
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The loop owns the counter as an SSA block parameter. In particular a
+/// reload of a global, field or captured cell cannot continue its recurrence.
+fn unit_counter(
+    func: &Func,
+    predecessors: &[Vec<(BlockId, Vec<ValueId>)>],
+    shape: &Shape,
+    slot: usize,
+    counter: ValueId,
+) -> bool {
+    let ty = &func.value(counter).ty;
+    let zero = shape
+        .entry_args
+        .get(slot)
+        .is_some_and(|&seed| numeric_literal(&func.value(seed).kind, 0));
+    let increment = |value| {
+        let OpKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } = func.value(value).kind
+        else {
+            return false;
+        };
+        &func.value(value).ty == ty
+            && [(lhs, rhs), (rhs, lhs)].into_iter().any(|(from, step)| {
+                copies_counter(func, predecessors, from, counter)
+                    && numeric_literal(&func.value(step).kind, 1)
+            })
+    };
+    // The prepared CFG includes catch edges. A retry through the header has
+    // to advance too. A retry around the body without the header was rejected
+    // by the store's revisit check.
+    zero && shape.latches.iter().all(|(_, args)| {
+        args.get(slot)
+            .is_some_and(|&next| all_arrivals(func, predecessors, next, &increment, MERGE_DEPTH))
+    })
+}
+
+fn numeric_literal(kind: &OpKind, number: i32) -> bool {
+    match kind {
+        OpKind::ConstInt(value) => *value == i128::from(number),
+        OpKind::ConstFloat(value) => value.to_bits() == f64::from(number).to_bits(),
+        _ => false,
+    }
+}
+
+/// Every route from the header to a store or back edge crosses a true strict
+/// bound. Where the source walks a map, its header tests the map cursor and a
+/// separate body branch bounds the array index.
+fn guarded_advances(
+    func: &Func,
+    predecessors: &[Vec<(BlockId, Vec<ValueId>)>],
+    shape: &Shape,
+    members: &FxHashSet<BlockId>,
+    header: BlockId,
+    store: BlockId,
+    counter: ValueId,
+) -> bool {
+    members.iter().any(|&guard| {
+        let Terminator::Branch {
+            cond, then_target, ..
+        } = func.blocks[guard.0 as usize].terminator
+        else {
+            return false;
+        };
+        let OpKind::Binary {
+            op: BinOp::Lt,
+            lhs,
+            rhs,
+        } = func.value(cond).kind
+        else {
+            return false;
+        };
+        if then_target == header
+            || !matches!(&predecessors[then_target.0 as usize][..], [(from, _)] if *from == guard)
+            || !copies_counter(func, predecessors, lhs, counter)
+            || !advance_fits(func, counter, rhs)
+        {
+            return false;
+        }
+        let passes_bound =
+            |block| block == then_target || !reaches(func, header, block, Some(then_target));
+        passes_bound(store) && shape.latches.iter().all(|(latch, _)| passes_bound(*latch))
+    })
+}
+
+fn advance_fits(func: &Func, counter: ValueId, limit: ValueId) -> bool {
+    let ty = &func.value(counter).ty;
+    if &func.value(limit).ty != ty {
+        return false;
+    }
+    match *ty {
+        // A nonnegative whole counter strictly below another value of this
+        // type can advance by one without wrapping or truncating an index.
+        HirType::Int { bits: 1..=32, .. } => true,
+        HirType::Float { bits: 64 } => match func.value(limit).kind {
+            // u32::MAX is below 2^53: each addition is exact and the index
+            // still fits the native array representation.
+            OpKind::ConstFloat(value) => (0.0..=f64::from(u32::MAX)).contains(&value),
+            OpKind::Length(array) => matches!(
+                func.value(array).ty,
+                HirType::Managed(ManagedType::Array(_))
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// What a header parameter gains each time round, over every back edge.
