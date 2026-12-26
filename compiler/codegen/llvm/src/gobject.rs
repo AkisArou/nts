@@ -1587,8 +1587,7 @@ fn entry_point(
         out.push_str(&body);
         let _ = writeln!(
             out,
-            "  {runtime_0}\n{copies}  %r = {call}\n{releases}  {runtime_1}{}",
-            frames::continued(&frame.leave()?),
+            "  {runtime_0}\n{copies}  %r = {call}\n{releases}  {runtime_1}",
             runtime_0 = runtime_call::call(
                 Site::function(compiled),
                 platform,
@@ -1608,16 +1607,18 @@ fn entry_point(
             (&have, &want),
             (HirType::NativePointer(_), HirType::NativePointer(_))
         );
-        if have == want || handles {
-            let _ = writeln!(out, "  ret {want_ty} %r\n}}");
+        let reply = if have == want || handles {
+            "%r"
         } else {
             let instruction = conversion(&have, &want, compiled)?;
             let _ = writeln!(
                 out,
-                "  %c = {instruction} {} %r to {want_ty}\n  ret {want_ty} %c\n}}",
+                "  %c = {instruction} {} %r to {want_ty}",
                 ty_of(&have, compiled)?
             );
-        }
+            "%c"
+        };
+        let _ = writeln!(out, "{left}  ret {want_ty} {reply}\n}}");
     }
     Ok(())
 }

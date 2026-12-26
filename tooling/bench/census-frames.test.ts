@@ -90,6 +90,10 @@ b0:
   ret double %v8
 }`;
   assert.equal(assertCensusFrameSlots(owned, "llvm"), 1);
+  const byval = "  %v8 = call double @tagged_5(ptr byval({ i32, i64 }) align 8 %v8.arg5.storage)";
+  const earlyExit = owned.replace(`${byval}\n  ${hook(0)}`, `  ${hook(0)}\n${byval}`);
+  assert.notEqual(earlyExit, owned);
+  assert.throws(() => assertCensusFrameSlots(earlyExit, "llvm"), /frame exit hook precedes/);
   // The same copy with neither hook, as emitted before the owner issued it.
   assert.throws(() => assertCensusFrameSlots(owned.replace(`  ${hook(1)}\n`, "").replace(`  ${hook(0)}\n`, ""),
     "llvm"), /unowned alloca %v8\.arg5\.storage/);
@@ -99,6 +103,25 @@ b0:
   const array = owned.replaceAll("alloca { i32, i64 }, align 8", "alloca [16 x i8], align 16");
   assert.throws(() => assertCensusFrameSlots(array, "llvm"), /wrong size for %v8\.arg5\.storage/);
   assert.equal(assertCensusFrameSlots(array.replaceAll(storage, "16"), "llvm"), 1);
+});
+
+test("LLVM keeps a slot live through a load from its derived address", () => {
+  const leave = "call void @nts_census_frame(ptr %slot, i32 0, i64 16, i32 0)";
+  const load = "%result = load i64, ptr %address";
+  const source = `define i64 @read(i64 %input) {
+entry:
+  %slot = alloca [16 x i8], align 8
+  call void @nts_census_frame(ptr %slot, i32 0, i64 16, i32 1)
+  %address = getelementptr i8, ptr %slot, i64 8
+  store i64 %input, ptr %address
+  ${load}
+  ${leave}
+  ret i64 %result
+}`;
+  assert.equal(assertCensusFrameSlots(source, "llvm"), 1);
+  assert.throws(() => assertCensusFrameSlots(
+    source.replace(`${load}\n  ${leave}`, `${leave}\n  ${load}`), "llvm"),
+  /frame exit hook precedes/);
 });
 
 test("LLVM accepts an unhooked alloca only as a promotable register", () => {

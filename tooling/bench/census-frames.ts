@@ -49,6 +49,9 @@ function hook(backend: Backend, line: string): RegExpExecArray | null {
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// Keep the Objective-C ownership handoff immediately before the return.
+const llvmReturnHandoff = /^%[\w.$-]+ = call ptr @objc_autoreleaseReturnValue\(ptr %[\w.$-]+\)$/;
+
 /**
  * An unhooked entry-block `alloca` is accepted only as a variable the
  * optimizer promotes: every other use is a whole load or store of its own
@@ -137,7 +140,8 @@ export function assertCensusFrameSlots(source: string, backend: Backend): number
       if (local.type !== undefined) unhooked = { name, type: local.type, location, inEntry: !frame.entered };
       count++;
     }
-    if (line.includes("nts_census_frame(")) {
+    const frameHook = line.includes("nts_census_frame(");
+    if (frameHook) {
       const parsed = hook(backend, line);
       assert.ok(parsed, `${location}: malformed frame hook`);
       const [, name, site, bytes, entering] = parsed;
@@ -169,6 +173,12 @@ export function assertCensusFrameSlots(source: string, backend: Backend): number
     if (backend === "c" ? /^(?:__nts_b\d+:|goto )|\bgoto __nts_b\d+\b/.test(line) :
       /^[\w.$-]+:/.test(line) || /^(?:br |switch |unreachable$)/.test(line)) {
       assert.equal(blockSlots.size + released.size, 0, `${location}: block frame hooks bypass a return`);
+    }
+    // A slot's address can reach a later instruction through a derived
+    // pointer. Require a return epilogue once the first slot is released.
+    if (backend === "llvm" && released.size && line && !line.startsWith(";") && !frameHook) {
+      assert.ok(line === "call i64 @nts_census_site(i64 %census.scope)" || llvmReturnHandoff.test(line),
+        `${location}: frame exit hook precedes \`${line}\``);
     }
     if (backend === "llvm" && /^(?:br |switch |ret |ret$|unreachable$)/.test(line)) frame.entered = true;
   }

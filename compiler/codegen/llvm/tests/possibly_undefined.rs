@@ -94,6 +94,58 @@ fn optional_pairs_preserve_bits_absence_null_and_conditional_ownership() {
 }
 
 #[test]
+fn census_keeps_optional_return_storage_live_through_register_loads() {
+    let mut lowered = hir::lower::Lowered::default();
+    lowered.program = fixture::program();
+    let raw = hir::RawProgram::from_lowered(lowered, &hir::runtime::ForeignTable::default());
+    let mut options =
+        hir::PreparationOptions::new(hir::backend::Backend::Llvm, hir::EntryUnwind::Terminal);
+    options.provider = hir::Memory::ReferenceCounting;
+    options.targets = hir::native::Targets::only(NativeAbi::LP64);
+    let prepared = raw
+        .into_prepared_for_census(&options)
+        .expect("census preparation");
+    let sites = prepared
+        .memory_sites
+        .as_ref()
+        .expect("census sites")
+        .as_ref()
+        .expect("site attribution");
+    let emitted = nts_codegen_llvm::emit_for_census(
+        &prepared.program,
+        nts_codegen_llvm::Platform::SYSV_X86_64,
+        std::rc::Rc::new(nts_codegen_common::source_symbols::SourceSymbols::new(
+            &prepared.program,
+        )),
+        nts_codegen_common::release::Counting::Off,
+        Some(sites),
+        nts_codegen_llvm::Product::Program,
+    );
+    assert!(emitted.diagnostics.is_empty(), "{:?}", emitted.diagnostics);
+    let body: Vec<_> = emitted
+        .text
+        .lines()
+        .skip_while(|line| !(line.starts_with("define ") && line.contains(" @makeF64(")))
+        .take_while(|line| *line != "}")
+        .collect();
+    let last_load = body
+        .iter()
+        .rposition(|line| {
+            let line = line.trim();
+            line.starts_with("%optional.return.block") && line.contains(" = load ")
+        })
+        .expect("optional return's register loads");
+    let leave = body
+        .iter()
+        .position(|line| {
+            line.contains("@nts_census_frame(ptr %optional.return.coerce,")
+                && line.ends_with(", i32 0)")
+        })
+        .expect("optional return's coercion slot exit hook");
+    assert!(last_load < leave, "{}", body.join("\n"));
+}
+
+#[test]
 fn generated_optional_calls_assemble_on_all_six_native_abis() {
     use nts_codegen_llvm::{Arch, Platform};
     let mut program = fixture::program();

@@ -6862,8 +6862,17 @@ impl RawProgram {
         foreign: &runtime::ForeignTable,
         limit: string_limit::StringLimit,
     ) -> Self {
+        Self::from_lowered(
+            lower::lower_within(snapshot, entry_files, foreign, limit),
+            foreign,
+        )
+    }
+
+    /// Pair already lowered HIR with the foreign declarations it used.
+    #[must_use]
+    pub fn from_lowered(lowered: lower::Lowered, foreign: &runtime::ForeignTable) -> Self {
         Self {
-            lowered: lower::lower_within(snapshot, entry_files, foreign, limit),
+            lowered,
             foreign: foreign
                 .values()
                 .map(|bound| (bound.key.clone(), bound.clone()))

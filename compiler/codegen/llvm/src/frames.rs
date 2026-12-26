@@ -187,15 +187,6 @@ pub(super) fn indented(lines: &[String]) -> String {
     text
 }
 
-/// The same lines, each begun on a new line, for text a `writeln!` ends.
-pub(super) fn continued(lines: &[String]) -> String {
-    let mut text = String::new();
-    for line in lines {
-        let _ = write!(text, "\n  {line}");
-    }
-    text
-}
-
 /// The census's byte count for an `alloca` of `ty`: the literal for a byte
 /// array, otherwise LLVM's own size of the type as spelled. The auditor ties
 /// the two textually, with no layout arithmetic of its own.

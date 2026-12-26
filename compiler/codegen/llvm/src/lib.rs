@@ -3951,8 +3951,7 @@ fn imp(
         };
         let _ = writeln!(
             out,
-            "  {runtime_0}\n{copies}  %r = {call}\n{releases}{made}  {runtime_1}{left}",
-            left = frames::continued(&frame.leave()?),
+            "  {runtime_0}\n{copies}  %r = {call}\n{releases}{made}  {runtime_1}",
             runtime_0 = runtime_call::call(
                 Site::function(compiled),
                 platform,
@@ -3971,6 +3970,7 @@ fn imp(
             (method, compiled),
             (&have, &want, want_ty),
             (reply, program_counts),
+            &left(&frame)?,
         )?;
     }
     text_constant(out, &format!("{imp}.sel"), method.selector());
@@ -3995,20 +3995,21 @@ fn answer(
     (method, compiled): (&nts_core::hir::ForeignMethod, &Func),
     (have, want, want_ty): (&HirType, &HirType, &str),
     (reply, program_counts): (&str, bool),
+    left: &str,
 ) -> Result<(), Diagnostic> {
     let object = objc::returns_object(&method.signature.result);
     if program_counts && object && (reply == "%made" || passes_as_is(have, want)) {
         let _ = writeln!(
             out,
-            "  %given = call ptr @objc_autoreleaseReturnValue(ptr {reply})\n  ret {want_ty} %given\n}}"
+            "{left}  %given = call ptr @objc_autoreleaseReturnValue(ptr {reply})\n  ret {want_ty} %given\n}}"
         );
     } else if reply == "%made" || passes_as_is(have, want) {
-        let _ = writeln!(out, "  ret {want_ty} {reply}\n}}");
+        let _ = writeln!(out, "{left}  ret {want_ty} {reply}\n}}");
     } else {
         let instruction = conversion(have, want, compiled)?;
         let _ = writeln!(
             out,
-            "  %c = {instruction} {} %r to {want_ty}\n  ret {want_ty} %c\n}}",
+            "  %c = {instruction} {} %r to {want_ty}\n{left}  ret {want_ty} %c\n}}",
             ty_of(have, compiled)?
         );
     }
@@ -5195,13 +5196,22 @@ fn function(
         .enumerate()
         .map(|(index, block)| {
             let id = BlockId(u32::try_from(index).unwrap_or(0));
-            let released = if matches!(block.terminator, Terminator::Return(_)) {
+            let mut before = if matches!(block.terminator, Terminator::Return(_)) {
                 release_adopted(func, platform, &adopted, id)?
             } else {
                 Vec::new()
             };
-            let last = terminator(func, &block.terminator, id, optional_return.as_ref())?;
-            Ok((released, last))
+            let last = match optional::returned(
+                func,
+                &block.terminator,
+                id,
+                optional_return.as_ref(),
+                &mut before,
+            )? {
+                Some(returned) => returned,
+                None => terminator(func, &block.terminator)?,
+            };
+            Ok((before, last))
         })
         .collect();
     // Win64's scratch, only where the body calls through it: the census
@@ -5215,7 +5225,7 @@ fn function(
             tails
                 .iter()
                 .flatten()
-                .flat_map(|(released, last): &(Vec<String>, String)| released.iter().chain([last])),
+                .flat_map(|(before, last): &(Vec<String>, String)| before.iter().chain([last])),
         );
     let scratch = indirect::scratch(platform, &mut frame, &body)?;
     prologue.splice(scratch_at..scratch_at, scratch);
@@ -5261,6 +5271,16 @@ fn function(
         for line in lines {
             let _ = writeln!(out, "  {line}");
         }
+        let (before, last) = tails[index].as_ref().map_err(Clone::clone)?;
+        for line in before {
+            if line.ends_with(':') {
+                let _ = writeln!(out, "{line}");
+            } else {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        // Keep the frame live through the return ABI conversion, including
+        // its loads from the coercion slot.
         if program.census.is_some() && matches!(block.terminator, Terminator::Return(_)) {
             for slot in suspension_slots {
                 if let Some(line) = slot.release(func, platform)? {
@@ -5272,17 +5292,6 @@ fn function(
             }
             let _ = writeln!(out, "  {}", census_scope(func, platform, "%census.scope")?);
         }
-        let (released, last) = tails[index].as_ref().map_err(Clone::clone)?;
-        for line in released {
-            if line.ends_with(':') {
-                let _ = writeln!(out, "{line}");
-            } else {
-                let _ = writeln!(out, "  {line}");
-            }
-        }
-        // Anything an outgoing edge has to convert, before the terminator that
-        // carries it: a phi's incoming value must be available in the
-        // predecessor, so this is the only place it can go.
         let _ = writeln!(out, "  {last}");
     }
     let _ = writeln!(out, "}}");
@@ -5627,15 +5636,7 @@ fn incoming_for(func: &Func, target: BlockId, slot: usize, exits: &[String]) -> 
     pairs
 }
 
-fn terminator(
-    func: &Func,
-    term: &Terminator,
-    block: BlockId,
-    optional_return: Option<&nts_codegen_common::optional::Passing>,
-) -> Result<String, Diagnostic> {
-    if let Some(text) = optional::returned(func, term, block, optional_return)? {
-        return Ok(text);
-    }
+fn terminator(func: &Func, term: &Terminator) -> Result<String, Diagnostic> {
     Ok(match term {
         Terminator::Return(Some(value)) => {
             let ty = ty_of(&func.values[value.0 as usize].ty, func)?;

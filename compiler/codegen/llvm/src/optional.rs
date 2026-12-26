@@ -439,6 +439,7 @@ pub(super) fn returned(
     term: &Terminator,
     block: BlockId,
     passing: Option<&Passing>,
+    before: &mut Vec<String>,
 ) -> Result<Option<String>, Diagnostic> {
     let Some(passing) = passing else {
         return Ok(None);
@@ -451,33 +452,33 @@ pub(super) fn returned(
     } else {
         "%optional.return.coerce"
     };
-    let mut lines = vec![format!(
+    before.push(format!(
         "store {} {}, ptr {slot}, align 1",
         ty_of(&func.return_type, func)?,
         name(*value)
-    )];
-    if let Passing::Registers(registers) = passing {
+    ));
+    let tail = if let Passing::Registers(registers) = passing {
         let prefix = format!("%optional.return.block{}", block.0);
-        let values = load_registers(passing, slot, &prefix, &mut lines);
+        let values = load_registers(passing, slot, &prefix, before);
         let result = passing.result_type();
         if registers.len() == 1 {
-            lines.push(format!("ret {result} {}", values[0]));
+            format!("ret {result} {}", values[0])
         } else {
             let mut previous = "undef".to_owned();
             for (at, (register, value)) in registers.iter().zip(values).enumerate() {
                 let next = format!("{prefix}.joined{at}");
-                lines.push(format!(
+                before.push(format!(
                     "{next} = insertvalue {result} {previous}, {} {value}, {at}",
                     register.llvm()
                 ));
                 previous = next;
             }
-            lines.push(format!("ret {result} {previous}"));
+            format!("ret {result} {previous}")
         }
     } else {
-        lines.push("ret void".to_owned());
-    }
-    Ok(Some(lines.join("\n  ")))
+        "ret void".to_owned()
+    };
+    Ok(Some(tail))
 }
 
 pub(super) fn ty(payload: &HirType) -> Option<&'static str> {
