@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 
 use nts_core::hir::native::{FnPointer, Pointee, Scalar, Type};
-use nts_core::hir::{Callee, OpKind, Program};
+use nts_core::hir::{Callee, Op, OpKind, Program};
 
 /// Every distinct selector and class a program sends to, sorted, so both
 /// backends emit their lookups in the same order.
@@ -26,27 +26,31 @@ pub struct Lookups<'p> {
 
 #[must_use]
 pub fn lookups(program: &Program) -> Lookups<'_> {
+    lookups_in(program.native_funcs().flat_map(|func| &func.values))
+}
+
+/// Lookups required by the operations that a backend will emit.
+#[must_use]
+pub fn lookups_in<'p>(ops: impl IntoIterator<Item = &'p Op>) -> Lookups<'p> {
     let mut found = Lookups::default();
-    for func in program.native_funcs() {
-        for op in &func.values {
-            if let OpKind::Call {
-                callee: Callee::Native(target),
-                ..
-            } = &op.kind
-                && let Some(send) = &target.send
-            {
-                found.selectors.push(send.selector.as_str());
-                found.classes.extend(send.class.as_deref());
-                found.classes.extend(send.super_of.as_deref());
-                found.supers |= send.super_of.is_some();
-                found.returns_records |= target.destination().is_some();
-            }
-            if let OpKind::ObjcClass { name, .. } = &op.kind {
-                found.classes.push(name.as_str());
-            }
-            if let OpKind::ObjcSelector { name } = &op.kind {
-                found.selectors.push(name.as_str());
-            }
+    for op in ops {
+        if let OpKind::Call {
+            callee: Callee::Native(target),
+            ..
+        } = &op.kind
+            && let Some(send) = &target.send
+        {
+            found.selectors.push(send.selector.as_str());
+            found.classes.extend(send.class.as_deref());
+            found.classes.extend(send.super_of.as_deref());
+            found.supers |= send.super_of.is_some();
+            found.returns_records |= target.destination().is_some();
+        }
+        if let OpKind::ObjcClass { name, .. } = &op.kind {
+            found.classes.push(name.as_str());
+        }
+        if let OpKind::ObjcSelector { name } = &op.kind {
+            found.selectors.push(name.as_str());
         }
     }
     for list in [&mut found.selectors, &mut found.classes] {
@@ -72,14 +76,18 @@ pub fn class_symbol(class: &str) -> String {
 /// name, so both backends emit one invoke adapter and one descriptor each.
 #[must_use]
 pub fn block_signatures(program: &Program) -> Vec<&FnPointer> {
+    block_signatures_in(program.native_funcs().flat_map(|func| &func.values))
+}
+
+/// Block signatures required by the operations that a backend will emit.
+#[must_use]
+pub fn block_signatures_in<'p>(ops: impl IntoIterator<Item = &'p Op>) -> Vec<&'p FnPointer> {
     let mut found: Vec<&FnPointer> = Vec::new();
-    for func in program.native_funcs() {
-        for op in &func.values {
-            if let OpKind::NativeBlock { signature, .. } = &op.kind
-                && !found.iter().any(|seen| seen.name == signature.name)
-            {
-                found.push(signature);
-            }
+    for op in ops {
+        if let OpKind::NativeBlock { signature, .. } = &op.kind
+            && !found.iter().any(|seen| seen.name == signature.name)
+        {
+            found.push(signature);
         }
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));

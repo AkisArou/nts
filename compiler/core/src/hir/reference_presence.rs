@@ -146,25 +146,46 @@ enum Slot {
 /// Analyze the program as it is now.
 #[must_use]
 pub fn analyze(program: &Program, roots: Roots<'_>) -> Presence {
-    let world = World::of(program, roots);
-    let guards: Vec<Guards> = program.funcs.iter().map(Guards::of).collect();
+    let bodies: Vec<_> = program.funcs.iter().collect();
+    solve(&World::of(program, roots, &bodies))
+}
+
+/// Analyze retained bodies on the source program's stable declaration slots.
+/// Source entry and exposure rules stay conservative. A global with no writer
+/// in this view cannot supply a present value.
+pub(super) fn analyze_selected(program: &Program, roots: Roots<'_>, bodies: &[&Func]) -> Presence {
+    let mut world = World::of(program, roots, bodies);
+    let writes: FxHashSet<_> = bodies
+        .iter()
+        .flat_map(|&func| placed(func).map(move |id| &func.value(id).kind))
+        .filter_map(|kind| match kind {
+            OpKind::GlobalSet { global, .. } => Some(*global),
+            _ => None,
+        })
+        .collect();
+    world.globals.retain(|global| writes.contains(global));
+    solve(&world)
+}
+
+fn solve(world: &World<'_>) -> Presence {
+    let guards: Vec<Guards> = world.bodies.iter().map(|func| Guards::of(func)).collect();
     let mut absent = world.absent_by_shape();
     loop {
-        let local: Vec<FxHashSet<ValueId>> = program
-            .funcs
+        let local: Vec<FxHashSet<ValueId>> = world
+            .bodies
             .iter()
             .zip(&guards)
             .enumerate()
             .map(|(at, (func, guards))| world.local(at, func, guards, &absent))
             .collect();
         let before = absent.len();
-        for (at, func) in program.funcs.iter().enumerate() {
+        for (at, func) in world.bodies.iter().enumerate() {
             world.constrain(at, func, &guards[at], &local[at], &mut absent);
         }
         if absent.len() == before {
             return Presence(
-                program
-                    .funcs
+                world
+                    .bodies
                     .iter()
                     .zip(local)
                     .map(|(func, values)| (func.name.clone(), values))
@@ -177,6 +198,7 @@ pub fn analyze(program: &Program, roots: Roots<'_>) -> Presence {
 /// What the rules read about the whole program, once.
 struct World<'p> {
     program: &'p Program,
+    bodies: &'p [&'p Func],
     by_name: FxHashMap<&'p str, usize>,
     direct: FxHashSet<String>,
     storage: StorageGroups<'p>,
@@ -187,9 +209,8 @@ struct World<'p> {
 }
 
 impl<'p> World<'p> {
-    fn of(program: &'p Program, roots: Roots<'_>) -> Self {
-        let by_name = program
-            .funcs
+    fn of(program: &'p Program, roots: Roots<'_>, bodies: &'p [&'p Func]) -> Self {
+        let by_name = bodies
             .iter()
             .enumerate()
             .map(|(at, func)| (func.name.as_str(), at))
@@ -205,7 +226,7 @@ impl<'p> World<'p> {
             .iter()
             .filter_map(|&(layout, field)| storage.of(layout, field))
             .collect();
-        for func in &program.funcs {
+        for func in bodies {
             for op in placed(func) {
                 if let OpKind::OpenFieldSet { arms, .. } = &func.values[op.0 as usize].kind {
                     for arm in arms {
@@ -215,9 +236,10 @@ impl<'p> World<'p> {
                 }
             }
         }
-        closed.extend(Ready::unfilled(program, &storage));
+        closed.extend(Ready::unfilled(program, bodies, &storage));
         Self {
             program,
+            bodies,
             by_name,
             direct: super::reachable::entered_only_directly(program, roots),
             storage,
@@ -230,7 +252,7 @@ impl<'p> World<'p> {
     /// present.
     fn absent_by_shape(&self) -> FxHashSet<Slot> {
         let mut absent = FxHashSet::default();
-        for (at, func) in self.program.funcs.iter().enumerate() {
+        for (at, func) in self.bodies.iter().enumerate() {
             if !self.direct.contains(&func.name) {
                 for (index, param) in (0..).zip(&func.params) {
                     if param.ty == STRING {
@@ -360,7 +382,7 @@ impl<'p> World<'p> {
                             continue;
                         };
                         // A parameter the call passes nothing for is absent.
-                        for (index, param) in (0..).zip(&self.program.funcs[callee].params) {
+                        for (index, param) in (0..).zip(&self.bodies[callee].params) {
                             if param.ty == STRING
                                 && !args
                                     .get(index as usize)
@@ -538,17 +560,20 @@ fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
 /// operation only reads or passes back an object the program made: a
 /// parameter, a field or element read, a global, a call into the program.
 struct Ready<'p> {
-    program: &'p Program,
+    bodies: &'p [&'p Func],
     by_name: FxHashMap<&'p str, usize>,
     constructors: FxHashMap<usize, (FxHashSet<u32>, bool)>,
 }
 
 impl<'p> Ready<'p> {
-    fn unfilled(program: &'p Program, storage: &StorageGroups<'_>) -> FxHashSet<usize> {
+    fn unfilled(
+        program: &Program,
+        bodies: &'p [&'p Func],
+        storage: &StorageGroups<'_>,
+    ) -> FxHashSet<usize> {
         let mut ready = Self {
-            program,
-            by_name: program
-                .funcs
+            bodies,
+            by_name: bodies
                 .iter()
                 .enumerate()
                 .map(|(at, func)| (func.name.as_str(), at))
@@ -556,7 +581,7 @@ impl<'p> Ready<'p> {
             constructors: FxHashMap::default(),
         };
         let mut unfilled = FxHashSet::default();
-        for func in &program.funcs {
+        for func in bodies {
             for (index, block) in func.blocks.iter().enumerate() {
                 for (position, &op) in block.ops.iter().enumerate() {
                     let value = &func.values[op.0 as usize];
@@ -647,7 +672,7 @@ impl<'p> Ready<'p> {
                     let Some(&callee) = self.by_name.get(name.as_str()) else {
                         return true;
                     };
-                    if !self.program.funcs[callee].initializes_receiver {
+                    if !self.bodies[callee].initializes_receiver {
                         return true;
                     }
                     let (filled, escaped) = self.constructor(callee);
@@ -672,8 +697,7 @@ impl<'p> Ready<'p> {
         // A constructor that reaches itself on its own receiver is not
         // straight-line; answer for it as letting the object out.
         self.constructors.insert(at, (FxHashSet::default(), true));
-        let program = self.program;
-        let func = &program.funcs[at];
+        let func = self.bodies[at];
         let receiver = func
             .blocks
             .iter()

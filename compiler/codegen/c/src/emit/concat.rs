@@ -106,13 +106,12 @@ pub(super) fn emit_site(
     } else {
         writer.line(origin, "{");
         writer.indent();
-        let views = context.program.string_views.of(func);
         emit_copy(
             writer,
             func,
             context.program.source.string_limit,
             value,
-            string_concat::plan(func, value, parts, Site::Hot(views)),
+            string_concat::plan(func, value, parts, Site::Hot(context.string_views)),
             &out,
             |part| value_name(part.source),
         );

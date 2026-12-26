@@ -802,7 +802,8 @@ impl LayoutIndex {
     }
 
     /// Where this class's layout is, if it has one.
-    pub(super) fn of_class(&self, id: super::TypeId) -> Option<usize> {
+    #[must_use]
+    pub fn of_class(&self, id: super::TypeId) -> Option<usize> {
         self.0.get(&id).copied()
     }
 }

@@ -433,7 +433,7 @@ pub(super) fn memory_op(
         }
         OpKind::Length(array) => {
             let target = c_type(&op.ty, &op.origin)?;
-            match context.program.string_views.read(func, value) {
+            match context.string_views.and_then(|views| views.read(value)) {
                 // Read from the string's view, loaded once for every read it
                 // serves (`hir::string_units`).
                 Some((at, _)) => format!("{name} = ({target}){}.length;", units_name(at)),

@@ -40,6 +40,17 @@ impl Default for Pool {
 }
 
 impl Pool {
+    /// Discard the requests of a body before re-emitting its edited operations.
+    /// The interner keeps its indices for references from other bodies.
+    pub fn discard_body(&self, body: &str) {
+        for uses in &mut self.store.borrow_mut().uses {
+            if uses.body.as_deref() == Some(body) {
+                uses.strings.clear();
+                uses.templates.clear();
+            }
+        }
+    }
+
     /// Record requests in a body-local scope of this interner.
     #[must_use]
     pub fn for_body(&self, body: &str) -> Self {

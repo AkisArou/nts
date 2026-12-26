@@ -31,6 +31,7 @@ pub mod com;
 pub mod compile_flags;
 pub mod constructors;
 pub mod counting;
+pub mod emission_reach;
 pub mod gobject;
 pub mod literals;
 pub mod native;

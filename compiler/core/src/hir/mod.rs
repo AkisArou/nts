@@ -51,7 +51,9 @@ pub mod fields;
 pub mod flow;
 pub mod fold;
 pub mod generics;
+pub mod global_stores;
 pub mod globals;
+use global_stores::{StoreDuty, drop_unread_global_stores};
 pub mod guards;
 pub mod holes;
 pub mod instantiate;
@@ -4158,13 +4160,7 @@ impl Program {
         funcs: impl IntoIterator<Item = &'f Func>,
     ) -> rustc_hash::FxHashSet<u32> {
         let mut read = self.external_globals();
-        for func in funcs {
-            for value in func.blocks.iter().flat_map(|block| &block.ops) {
-                if let OpKind::GlobalGet(global) = func.values[value.0 as usize].kind {
-                    read.insert(global);
-                }
-            }
-        }
+        global_stores::collect_reads(funcs, &mut read);
         read
     }
 
@@ -10340,83 +10336,6 @@ fn mark_exact(program: &mut Program, roots: reachable::Roots<'_>) {
     let analyses = interprocedural::analyze_program(program, roots);
     for (func, analysis) in program.funcs.iter_mut().zip(&analyses) {
         exact::mark(func, analysis);
-    }
-}
-
-/// What a store to a global nothing reads still owes besides the write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreDuty {
-    /// Nothing: a never-free program gives nothing back, so no store's value
-    /// outlives anything because of it.
-    None,
-    /// Before counting: a store is only a write, and without it the value is
-    /// an ordinary one that counting gives back where it dies. That is
-    /// invisible only where giving the value back is: a store goes when what
-    /// it installs and what it displaces are proved release-inert
-    /// ([`Program::inert_releases`]), and stays otherwise, as
-    /// [`StoreDuty::References`] keeps it. Anything not proved keeps its
-    /// store: a host observes a handle's lifetime (`thing_live()` after a
-    /// `const held: Thing = thing_new()`), a `GType`'s free function runs
-    /// when a `Boxed` record is released, and a promise holds a settled value
-    /// of any type.
-    InertOnly,
-    /// After counting: a store into a counted global holds the reference
-    /// counting handed it and releases the one it replaces, so only stores
-    /// into a global no counted value occupies are removed.
-    References,
-}
-
-/// **A store to a global nothing reads is not one.** A fold that answers a
-/// read as a constant -- `sink === undefined` for a `number` -- leaves the
-/// global written and never read: the store is removed and the value it would
-/// have kept is still computed, so an initializer's effects run. Nothing is
-/// asked of the value arena, where a folded read stays.
-///
-/// Before ownership is assigned this removes every such store whose release
-/// is proved inert ([`StoreDuty::InertOnly`]), which makes the stored value
-/// one counting releases where it dies. After, a store into a counted global
-/// is the reference's destination and stays, global and all
-/// ([`StoreDuty`]): dropping it would leak what it holds or what it replaces.
-///
-/// A removed store's orphans are collected, and a global read only to compute
-/// one (`const second = first`) is then unread in turn, so the removal runs
-/// until a round removes nothing.
-fn drop_unread_global_stores(program: &mut Program, duty: StoreDuty) -> usize {
-    let inert = (duty == StoreDuty::InertOnly).then(|| program.inert_releases());
-    let mut dropped = 0;
-    loop {
-        let mut kept = program.read_globals(&program.funcs);
-        if let Some(inert) = &inert {
-            inert.keep_owed_global_stores(program, &mut kept);
-        } else if duty == StoreDuty::References {
-            for func in &program.funcs {
-                for op in func.blocks.iter().flat_map(|block| &block.ops) {
-                    if let OpKind::GlobalSet { global, value } = func.value(*op).kind
-                        && (program.globals[global as usize].ty.is_counted()
-                            || func.value(value).ty.is_counted())
-                    {
-                        kept.insert(global);
-                    }
-                }
-            }
-        }
-        let mut round = 0;
-        for func in &mut program.funcs {
-            let Func { blocks, values, .. } = func;
-            for block in blocks.iter_mut() {
-                let before = block.ops.len();
-                block.ops.retain(|at| {
-                    !matches!(values[at.0 as usize].kind, OpKind::GlobalSet { global, .. }
-                        if !kept.contains(&global))
-                });
-                round += before - block.ops.len();
-            }
-        }
-        if round == 0 {
-            return dropped;
-        }
-        dropped += round;
-        collect_orphans(program);
     }
 }
 

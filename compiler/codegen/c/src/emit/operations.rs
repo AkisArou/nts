@@ -184,8 +184,8 @@ pub(super) fn emit_op(
             index,
             checked,
         } => {
-            let inline = context.program.inline_strings.contains(func, *string);
-            let viewed = context.program.string_views.read(func, value);
+            let inline = context.inline_string(func, *string);
+            let viewed = context.string_views.and_then(|views| views.read(value));
             // Proven inside the string, so there is no NaN to produce and no
             // range to test: a load, and the index is already an integer.
             if let Some((at, _)) = viewed {
@@ -332,10 +332,7 @@ pub(super) fn emit_op(
             *rhs,
             (
                 func.exact.contains_key(&value),
-                context
-                    .program
-                    .inline_strings
-                    .comparison_mask(func, *lhs, *rhs),
+                context.inline_comparison_mask(func, *lhs, *rhs),
             ),
         ),
         OpKind::Call { callee, args, .. } => {
@@ -409,7 +406,7 @@ pub(super) fn emit_op(
                 .map_err(|why| Diagnostic::error("NTS2007", why, op.origin.location))?
             {
                 Counter::Runtime if retain => format!("nts_retain((NtsHeader *){operand});"),
-                Counter::Runtime if context.program.inline_strings.contains(func, *object) => {
+                Counter::Runtime if context.inline_string(func, *object) => {
                     format!("nts_release_inline_string((NtsHeader *){operand});")
                 }
                 Counter::Runtime => format!(

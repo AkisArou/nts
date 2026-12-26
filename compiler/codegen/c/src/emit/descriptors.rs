@@ -107,14 +107,14 @@ pub(super) fn emit_object_descriptors(
     origin: &Origin,
     program: &Emission<'_>,
     (cycles, typed, typed_arrays): (&nts_core::hir::Cycles, &TypedReleases, &[usize]),
-    (defined, demand): (&rustc_hash::FxHashSet<String>, &Demand),
+    (defined, demand): (&rustc_hash::FxHashSet<String>, &Demand<'_>),
     literals: &Literals,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> dispatch_abi::DispatchUses {
     let mut uses = dispatch_abi::DispatchUses::default();
     let cyclic_layouts = &cycles.cyclic;
     emit_typed_release_prototypes(writer, origin, program, typed);
-    let needed = &demand.layouts;
+    let needed = demand.layouts;
     let published = published_class_layouts(program);
     let mut emitted_rows = rustc_hash::FxHashSet::default();
     for (index, layout) in program.layouts.iter().enumerate() {
@@ -158,7 +158,7 @@ pub(super) fn emit_object_descriptors(
         // receiver's static type declares, and a class whose method was refused
         // is one no surviving call can reach. A *closure* is the exception, and
         // is refused above rather than nulled here.
-        let projected = match program.dispatch_abi.row(layout) {
+        let projected = match program.dispatch_abi.physical_row(layout) {
             Ok(row) => row,
             Err(why) => {
                 diagnostics.push(Diagnostic::error("NTS2006", why, origin.location));
@@ -166,22 +166,25 @@ pub(super) fn emit_object_descriptors(
             }
         };
         let mut row_uses = FxHashSet::default();
-        let entry = |method: Option<&str>| {
-            method
-                .filter(|name| defined.contains(&program.function(name)))
-                .map(|name| {
-                    let symbol = program.dispatch_abi.reference(program, name, &mut row_uses);
-                    format!("(void *){symbol}")
-                })
-        };
-        let mut entries: Vec<Option<String>> = projected.iter().copied().map(entry).collect();
-        dispatch_abi::fill_callback_row(
-            &program.dispatch_abi.callbacks,
-            program,
-            layout,
-            defined,
-            &mut entries,
-        );
+        let mut row_callbacks = FxHashSet::default();
+        let entries: Vec<_> = projected
+            .into_iter()
+            .map(|entry| {
+                let entry = entry
+                    .filter(|target| defined.contains(&program.function(target.function())))?;
+                let symbol = match entry {
+                    dispatch_abi::RowTarget::Entry(name) => {
+                        program.dispatch_abi.reference(program, name, &mut row_uses)
+                    }
+                    dispatch_abi::RowTarget::Callback(name, None) => program.function(name),
+                    dispatch_abi::RowTarget::Callback(_, Some(at)) => {
+                        row_callbacks.insert(at);
+                        program.dispatch_abi.callbacks.adapters()[at].name.clone()
+                    }
+                };
+                Some(format!("(void *){symbol}"))
+            })
+            .collect();
         let methods = if entries.iter().all(Option::is_none) {
             "0".to_owned()
         } else {
@@ -204,6 +207,7 @@ pub(super) fn emit_object_descriptors(
             };
             if emitted_rows.insert(table.clone()) {
                 uses.entries.extend(row_uses);
+                uses.callbacks.extend(row_callbacks);
                 writer.line(
                     origin,
                     format!(
@@ -378,7 +382,7 @@ pub(super) fn emit_object_descriptors(
         // rather than allocated: static, immortal, and nothing in it but the
         // header. `NTS_IMMORTAL` is what keeps reference counting away from
         // storage that was never allocated and must never be freed.
-        if wants_a_static_instance(program, layout) {
+        if demand.static_closures.contains(&index) {
             writer.line(
                 origin,
                 format!(
@@ -405,7 +409,7 @@ fn emit_view_class_descriptors(
     writer: &mut CodeWriter,
     origin: &Origin,
     program: &Emission<'_>,
-    demand: &Demand,
+    demand: &Demand<'_>,
 ) {
     for view in &program.view_classes {
         if !demand.classes.contains(&view.class) {
@@ -559,7 +563,7 @@ fn emit_typed_release_prototypes(
 fn emit_typed_releases(
     writer: &mut CodeWriter,
     origin: &Origin,
-    (program, demand): (&Emission<'_>, &Demand),
+    (program, demand): (&Emission<'_>, &Demand<'_>),
     typed: &TypedReleases,
 ) {
     let [object, receiver] = program.helper_scope([HelperName::Object, HelperName::Receiver]);
@@ -755,20 +759,6 @@ fn foreign_slot_table(
     (slots.len(), format!("__nts_foreign_{name}"))
 }
 
-/// Whether anything in the program refers to this layout's single instance.
-///
-/// Asked of the IR rather than tracked alongside it: `ClosureStatic` is the
-/// only thing that reads one, so the ops that read it are the whole answer.
-fn wants_a_static_instance(program: &Emission<'_>, layout: &nts_core::hir::Layout) -> bool {
-    program.native_funcs().any(|func| {
-        func.values.iter().any(|op| {
-            matches!(op.kind, OpKind::ClosureStatic)
-                && matches!(&op.ty, HirType::Managed(ManagedType::Object(ty))
-                    if layout.types.contains(ty))
-        })
-    })
-}
-
 /// The per-program data: a descriptor per element type this program allocates.
 ///
 /// The runtime itself is [`RUNTIME_HEADER`] and [`RUNTIME_SOURCE`] -- real C,
@@ -859,7 +849,7 @@ type DescriptorTail<'a> = &'a dyn Fn(Option<&nts_core::hir::ClassIdentity>) -> S
 pub(super) fn emit_layout_descriptors(
     writer: &mut CodeWriter,
     origin: &Origin,
-    (program, demand): (&Emission<'_>, &Demand),
+    (program, demand): (&Emission<'_>, &Demand<'_>),
     (at, layout): (usize, &nts_core::hir::Layout),
     body: (&str, DescriptorTail<'_>),
 ) {

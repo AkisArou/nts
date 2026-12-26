@@ -1,40 +1,21 @@
 //! C spelling of the shared callback-role plan; no reach or target derivation.
 use super::super::{Emission, return_c_type};
 use nts_codegen_common::{CodeWriter, callback_abi::Callbacks};
-use nts_core::hir::Layout;
 use nts_diagnostics::Diagnostic;
 use rustc_hash::FxHashSet;
-
-pub(in super::super) fn fill_row(
-    plan: &Callbacks<'_>,
-    program: &Emission<'_>,
-    layout: &Layout,
-    defined: &FxHashSet<String>,
-    row: &mut Vec<Option<String>>,
-) {
-    plan.fill_row(layout, row, |function, adapter| {
-        let symbol = program.function(&function.name);
-        if !defined.contains(&symbol) {
-            return None;
-        }
-        let symbol =
-            adapter.map_or_else(|| symbol.as_str(), |at| plan.adapters()[at].name.as_str());
-        Some(format!("(void *){symbol}"))
-    });
-}
 
 pub(super) fn emit(
     plan: &Callbacks<'_>,
     writer: &mut CodeWriter,
     program: &Emission<'_>,
-    defined: &FxHashSet<String>,
+    used: &FxHashSet<usize>,
 ) -> Result<(), Diagnostic> {
     if let Some((origin, reason)) = plan.errors().next() {
         return Err(Diagnostic::error("NTS2006", reason, origin.location));
     }
-    for adapter in plan.adapters() {
+    for (at, adapter) in plan.adapters().iter().enumerate() {
         let function = adapter.function;
-        if !defined.contains(&program.function(&function.name)) {
+        if !used.contains(&at) {
             continue;
         }
         let mut arguments = vec!["__nts_receiver".to_owned()];

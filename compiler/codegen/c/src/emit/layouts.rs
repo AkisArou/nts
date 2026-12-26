@@ -1,4 +1,4 @@
-use super::context::{BodyUses, Context, Emission};
+use super::context::{Context, Emission};
 use super::descriptors::{
     descriptor_for, emit_header_constants, identity_suffix, view_descriptor_name,
 };
@@ -42,46 +42,21 @@ pub(super) fn placed(func: &Func) -> impl Iterator<Item = &nts_core::hir::Op> {
         .map(|id| func.value(*id))
 }
 
-/// What the bodies this translation unit keeps name, read from the
-/// operations they place, after the backend's refusals and orphan pruning
-/// have decided which bodies those are.
-///
-/// Every declaration a body can name is emitted from this, so a declaration
-/// exists exactly when emitted code names it: a descriptor nothing allocates
-/// or tests is a `static const` nothing reads, and an error under `-Werror`.
-pub(super) struct Demand {
-    /// Every class an operation of a kept body makes or tests
-    /// ([`nts_core::hir::described_classes`]), and every class a host
-    /// constructs through its published factory.
-    pub(super) classes: FxHashSet<nts_core::hir::ClassId>,
-    /// The types a kept body allocates or tests by their descriptor
-    /// ([`nts_core::hir::identity_uses`]): what keeps a shape's own.
-    identities: FxHashSet<nts_core::hir::ClassId>,
-    /// The layouts that have descriptors ([`layouts_needing_descriptors`]).
-    pub(super) layouts: FxHashSet<usize>,
+/// The descriptors named by the settled emission view.
+pub(super) struct Demand<'a> {
+    pub(super) classes: &'a FxHashSet<nts_core::hir::ClassId>,
+    identities: &'a FxHashSet<nts_core::hir::ClassId>,
+    pub(super) layouts: &'a FxHashSet<usize>,
+    pub(super) static_closures: &'a FxHashSet<usize>,
 }
 
-impl Demand {
-    pub(super) fn of(
-        program: &Emission<'_>,
-        bodies: &[(String, CodeWriter, &Func, BodyUses)],
-    ) -> Self {
-        let mut classes: FxHashSet<nts_core::hir::ClassId> = construction_entries(program)
-            .iter()
-            .map(|entry| entry.class.receiver)
-            .collect();
-        let mut identities = FxHashSet::default();
-        for (_, _, func, _) in bodies {
-            for op in placed(func) {
-                classes.extend(nts_core::hir::described_classes(op));
-                identities.extend(nts_core::hir::identity_uses(op));
-            }
-        }
-        let layouts = layouts_needing_descriptors(program, &classes);
+impl<'a> Demand<'a> {
+    pub(super) fn of(reached: &'a nts_codegen_common::emission_reach::Reached<'_>) -> Self {
         Self {
-            classes,
-            identities,
-            layouts,
+            classes: &reached.classes,
+            identities: &reached.identities,
+            layouts: &reached.layouts,
+            static_closures: &reached.static_closures,
         }
     }
 
@@ -115,7 +90,7 @@ impl Demand {
         let shape = object_type_name(layout);
         let sharing = program.distinct_identities(layout);
         let mut found = Vec::new();
-        if program.uses_layout_identity_among(layout, &self.identities) {
+        if program.uses_layout_identity_among(layout, self.identities) {
             found.push((format!("__nts_desc_{shape}"), None));
         }
         for class in sharing.iter().filter(|class| self.names(class)) {
@@ -133,48 +108,6 @@ pub(super) fn published_class_layouts(program: &Emission<'_>) -> rustc_hash::FxH
         .iter()
         .map(|entry| entry.layout)
         .collect()
-}
-
-/// Layouts allocated, published for construction, or named by a descriptor test.
-/// A closed field chain tests every arm even when this program allocates none
-/// of that arm's type, just as `instanceof` names unallocated classes.
-///
-/// An `instanceof` names one descriptor per class in its closed set, and that
-/// set is every class extending the one written -- so a class this program
-/// declares, tests against, and never constructs still needs its descriptor
-/// to exist. It did not, once: `instance_of` emitted `&nts_desc_X` for any
-/// class with a *layout* while this admitted only classes something
-/// *allocates*, so a module declaring twenty error subclasses whose
-/// constructors were refused produced C that referenced twenty descriptors and
-/// defined none. Defined rather than dropped from the test: resting a
-/// correctness property on this being complete is a worse trade than a
-/// descriptor per tested class.
-///
-/// A static closure instance is not allocated, but it *is* an object: it
-/// carries a header, and a header needs a descriptor to point at. Reference
-/// counting reads that descriptor before it reads `NTS_IMMORTAL` and stops.
-///
-/// The list is core's (`hir::described_classes`), because reachability keeps
-/// a class's printer by the same answer: the descriptor is the only thing that
-/// names it. Read from the kept bodies' placed operations ([`Demand`]): a
-/// descriptor only a removed `object.new` named is a `static const` nothing
-/// reads -- an error under `-Werror`, the first time a pass removed the last
-/// allocation of a class (`benchmarks/cases/user-iterable`'s `Steps`).
-fn layouts_needing_descriptors(
-    program: &Emission<'_>,
-    classes: &FxHashSet<nts_core::hir::ClassId>,
-) -> rustc_hash::FxHashSet<usize> {
-    let mut found: rustc_hash::FxHashSet<usize> = published_class_layouts(program);
-    for class in classes {
-        if let Some(at) = program
-            .layouts
-            .iter()
-            .position(|layout| layout.types.contains(class))
-        {
-            found.insert(at);
-        }
-    }
-    found
 }
 
 /// The name of the single instance a named function's closure has.

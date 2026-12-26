@@ -1,18 +1,12 @@
 use super::context::Emission;
+use super::layouts::placed;
 use super::support::{FFC_HEADER, RUNTIME_HEADER, STRING_VIEW_HEADER, UNICODE_HEADER, ZMIJ_HEADER};
 use super::{com, gobject, header, native_memory, objc};
 use nts_codegen_common::CodeWriter;
-use nts_core::hir::native::NativeAbi;
-use nts_core::hir::{Callee, OpKind};
+use nts_core::hir::native::{Convention, Function, NativeAbi};
+use nts_core::hir::{Callee, Op, OpKind};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
-
-/// Prototypes for every function this program calls and does not define.
-///
-/// Authored native declarations supply their ABI directly. Compiler runtime
-/// calls must be declared by a runtime header. Neither path invents a prototype
-/// from argument representations: specialization cannot change a callee's ABI.
-type Prototypes = Result<Vec<String>, (Vec<String>, Vec<Diagnostic>)>;
 
 /// The callback bridges, after every prototype and before every body.
 ///
@@ -294,110 +288,106 @@ fn data_model_assertion(abi: NativeAbi) -> String {
     )
 }
 
-pub(super) fn external_prototypes(program: &Emission<'_>, abi: NativeAbi) -> Prototypes {
-    let mut seen: rustc_hash::FxHashMap<&str, (&nts_core::hir::native::Function, String)> =
-        rustc_hash::FxHashMap::default();
-    let mut prototypes = Vec::new();
+fn placed_calls<'a>(program: &'a Emission<'_>) -> impl Iterator<Item = (&'a Op, &'a Callee)> {
+    program.native_funcs().flat_map(placed).filter_map(|op| {
+        if let OpKind::Call { callee, .. } = &op.kind {
+            Some((op, callee))
+        } else {
+            None
+        }
+    })
+}
+
+fn foreign_target(callee: &Callee) -> Option<&Function> {
+    // Objective-C and COM calls go through a runtime entry or receiver table.
+    match callee {
+        Callee::Native(target) if target.send.is_none() && target.vtable.is_none() => Some(target),
+        _ => None,
+    }
+}
+
+fn foreign_symbol_error(program: &Emission<'_>, name: &str, target: &Function) -> Option<String> {
+    if (runtime_declares(name) && target.convention == Convention::C)
+        || program
+            .source
+            .native_funcs()
+            .any(|f| program.function(&f.name) == name)
+    {
+        Some(format!(
+            "foreign symbol `{name}` collides with a runtime or compiled function"
+        ))
+    } else if !nts_codegen_common::symbols::is_native_c_identifier(name) {
+        Some(format!(
+            "foreign symbol `{name}` is not an available C identifier"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Check authored ABIs against the original bodies, including bodies C refuses.
+pub(super) fn external_abi_diagnostics(program: &Emission<'_>, abi: NativeAbi) -> Vec<Diagnostic> {
+    let mut seen: rustc_hash::FxHashMap<&str, &Function> = rustc_hash::FxHashMap::default();
     let mut refusals = Vec::new();
-    // Whether `native_preamble` includes the bindings' headers in this file. A
-    // program naming no header-defined struct includes none, and then every
-    // function it calls is declared here or nowhere.
-    let headers_included = native_memory::needs_headers(program);
-    for func in program.native_funcs() {
-        for op in func
-            .blocks
-            .iter()
-            .flat_map(|block| &block.ops)
-            .map(|value| &func.values[value.0 as usize])
+    for (op, callee) in placed_calls(program) {
+        if let Callee::External(name) = callee
+            && !runtime_declares(name)
         {
-            let OpKind::Call { callee, .. } = &op.kind else {
-                continue;
-            };
-            let target = match callee {
-                // A message has no symbol of its own to declare: its call is a
-                // cast of `objc_msgSend`, which `objc::declarations` declares.
-                Callee::Native(target) if target.send.is_some() => continue,
-                // Nor does a COM method: its call is through the receiver's
-                // table.
-                Callee::Native(target) if target.vtable.is_some() => continue,
-                Callee::Native(target) => target,
-                Callee::External(name) if !runtime_declares(name) => {
-                    refusals.push(Diagnostic::error(
-                        "NTS2007",
-                        format!("runtime call `{name}` has no declared C ABI"),
-                        op.origin.location,
-                    ));
-                    continue;
-                }
-                _ => continue,
-            };
-            let name = program.native_name(target);
-            if (runtime_declares(name) && target.convention == nts_core::hir::native::Convention::C)
-                || program
-                    .native_funcs()
-                    .any(|f| program.function(&f.name) == name)
-            {
-                refusals.push(Diagnostic::error(
-                    "NTS2007",
-                    format!("foreign symbol `{name}` collides with a runtime or compiled function"),
-                    op.origin.location,
-                ));
-                continue;
-            }
-            if !nts_codegen_common::symbols::is_native_c_identifier(name) {
-                refusals.push(Diagnostic::error(
-                    "NTS2007",
-                    format!("foreign symbol `{name}` is not an available C identifier"),
-                    op.origin.location,
-                ));
-                continue;
-            }
+            refusals.push(Diagnostic::error(
+                "NTS2007",
+                format!("runtime call `{name}` has no declared C ABI"),
+                op.origin.location,
+            ));
+        }
+        let Some(target) = foreign_target(callee) else {
+            continue;
+        };
+        let name = program.native_name(target);
+        if let Some(message) = foreign_symbol_error(program, name, target) {
+            refusals.push(Diagnostic::error("NTS2007", message, op.origin.location));
+            continue;
+        }
+        let first = seen.entry(name).or_insert(target);
+        if !first.same_abi(target) {
+            let existing = native_prototype(name, first, Spelling::Typedef);
             let prototype = native_prototype(name, target, Spelling::Typedef);
-            match seen.get(name) {
-                Some((existing_abi, existing)) if !existing_abi.same_abi(target) => {
-                    refusals.push(Diagnostic::error("NTS2007",
-                        format!("foreign symbol `{name}` has conflicting ABI declarations: `{existing}` and `{prototype}`"), op.origin.location));
-                }
-                Some(_) => {}
-                None => {
-                    seen.insert(name, (target, prototype.clone()));
-                    // **Called through the header's declaration** when the
-                    // witness compares that declaration with the binding: the
-                    // header is included above, and a second, attribute-less
-                    // declaration here would be the one the calls use. On
-                    // Windows that demoted every Win32 call from
-                    // `call *__imp_F` to a jump through an import thunk, and
-                    // warned `-Winconsistent-dllimport` eleven times.
-                    //
-                    // **Both conditions, and the first was missed once.** A
-                    // function the witness does not check keeps its prototype,
-                    // so a wrong header is still a compile error rather than a
-                    // call C converts silently. And a header this file does
-                    // not include declares nothing here: `windows-hello` binds
-                    // one function and no struct, so `program.c` included no
-                    // header, and without its prototype `report` was an
-                    // undeclared function.
-                    if !(headers_included && native_memory::witnessed_against_a_header(target)) {
-                        prototypes.push(prototype);
-                    }
-                }
-            }
+            refusals.push(Diagnostic::error(
+                "NTS2007",
+                format!("foreign symbol `{name}` has conflicting ABI declarations: `{existing}` and `{prototype}`"),
+                op.origin.location,
+            ));
         }
     }
-    // The other ABI refusals: a constant too wide for the slot C reads.
     refusals.extend(nts_codegen_common::abi::unrepresentable_constants(
         program, abi,
     ));
     refusals.extend(nts_codegen_common::abi::unavailable_scalars(program, abi));
+    refusals
+}
+
+/// Declare the foreign symbols named by the bodies this translation unit emits.
+pub(super) fn external_prototypes(program: &Emission<'_>, abi: NativeAbi) -> Vec<String> {
+    let headers_included = native_memory::needs_headers(program);
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut prototypes = Vec::new();
+    for target in placed_calls(program).filter_map(|(_, callee)| foreign_target(callee)) {
+        let name = program.native_name(target);
+        if seen.contains(name) || foreign_symbol_error(program, name, target).is_some() {
+            continue;
+        }
+        seen.insert(name);
+        // A witnessed declaration in an included header supplies the prototype
+        // and its attributes (e.g. dllimport). Without both conditions the call
+        // needs the prototype from the binding.
+        if !(headers_included && native_memory::witnessed_against_a_header(target)) {
+            prototypes.push(native_prototype(name, target, Spelling::Typedef));
+        }
+    }
     prototypes.sort();
     if !seen.is_empty() {
         prototypes.insert(0, data_model_assertion(abi));
     }
-    if refusals.is_empty() {
-        Ok(prototypes)
-    } else {
-        Err((prototypes, refusals))
-    }
+    prototypes
 }
 
 fn runtime_declares(name: &str) -> bool {

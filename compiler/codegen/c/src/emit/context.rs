@@ -1,13 +1,15 @@
-use super::globals::declared_globals;
 use super::support::UnicodeNeeds;
 use super::{EntryAbi, dispatch_abi};
+use nts_codegen_common::emission_reach::Reached;
 use nts_codegen_common::literals::Pool as Literals;
 use nts_codegen_common::product::Product;
 use nts_codegen_common::release::TypedReleases;
+use nts_core::hir::memory::SiteSlots;
 use nts_core::hir::native::NativeAbi;
+use nts_core::hir::string_units::FuncViews;
 use nts_core::hir::{Callee, Func, HirType, Program, ValueId};
 use nts_diagnostics::Diagnostic;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 
 #[derive(Clone, Copy)]
@@ -44,10 +46,10 @@ pub(super) struct Emission<'a> {
     pub(super) source_symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     helper_names: [String; 8],
     native_symbols: std::rc::Rc<nts_codegen_common::native_symbols::NativeSymbols<'a>>,
-    pub(super) regexps: nts_codegen_common::regexp::Pool<'a>,
+    pub(super) regexps: nts_codegen_common::regexp::MatcherIndex<'a>,
     pub(super) census: Option<&'a nts_core::hir::memory::EmissionSites>,
-    /// The globals emitted code names ([`declared_globals`]).
-    pub(super) declared_globals: rustc_hash::FxHashSet<u32>,
+    /// The body view after the backend's refusals, during assembly.
+    pub(super) reached: Option<&'a Reached<'a>>,
     /// What the program is built into: a library's exports are host entries.
     pub(super) product: Product,
 }
@@ -69,9 +71,9 @@ impl<'a> Emission<'a> {
             source_symbols: std::rc::Rc::clone(&plan.source_symbols),
             helper_names,
             native_symbols: std::rc::Rc::clone(&plan.native_symbols),
-            regexps: nts_codegen_common::regexp::Pool::reached(plan.program()),
+            regexps: nts_codegen_common::regexp::MatcherIndex::placed(plan.program()),
             census: None,
-            declared_globals: declared_globals(plan.program()),
+            reached: None,
             product: Product::Program,
         }
     }
@@ -117,6 +119,22 @@ impl<'a> Emission<'a> {
         self.source_symbols.function(name)
     }
 
+    pub(super) fn native_funcs(&self) -> impl Iterator<Item = &Func> {
+        self.reached.into_iter().flat_map(Reached::bodies).chain(
+            self.reached
+                .is_none()
+                .then_some(self.source)
+                .into_iter()
+                .flat_map(Program::native_funcs),
+        )
+    }
+
+    /// HIR body edits preserve the entry shape. Queries owned by the entry
+    /// plan must still use the original declaration's identity.
+    pub(super) fn entry_declaration<'f>(&'f self, func: &'f Func) -> &'f Func {
+        self.dispatch_abi.function_named(&func.name).unwrap_or(func)
+    }
+
     pub(super) fn direct_arguments(
         &self,
         function: &Func,
@@ -157,6 +175,34 @@ impl std::ops::Deref for Emission<'_> {
     }
 }
 
+/// Facts the edited body still has a definition for. Store pruning preserves
+/// the representation of retained values and the IDs assigned to their sites.
+#[derive(Default)]
+pub(super) struct RetainedFacts {
+    inline_strings: FxHashSet<ValueId>,
+    census_sites: FxHashMap<ValueId, SiteSlots>,
+}
+
+impl RetainedFacts {
+    pub(super) fn from_body(program: &Emission<'_>, func: &Func) -> Self {
+        let mut facts = Self::default();
+        for block in &func.blocks {
+            for &value in block.params.iter().chain(&block.ops) {
+                if program.inline_strings.contains(func, value) {
+                    facts.inline_strings.insert(value);
+                }
+                if let Some(census) = program.census {
+                    let slots = census.operation(func, value);
+                    if slots.packed() != 0 {
+                        facts.census_sites.insert(value, slots);
+                    }
+                }
+            }
+        }
+        facts
+    }
+}
+
 /// What an emitter needs beyond the function it is emitting.
 ///
 /// Layouts come from the program because a field's name and position are a
@@ -187,11 +233,39 @@ pub(super) struct Context<'a> {
     /// `-Wunused-but-set-variable`, which is an error under the flags the
     /// generated file is compiled with. `c.advance();` as a statement is
     /// exactly that.
-    pub(super) read: rustc_hash::FxHashSet<ValueId>,
+    pub(super) read: FxHashSet<ValueId>,
+    pub(super) string_views: Option<&'a FuncViews>,
+    pub(super) retained: Option<&'a RetainedFacts>,
     pub(super) uses: RefCell<BodyUses>,
 }
 
 impl Context<'_> {
+    pub(super) fn inline_string(&self, func: &Func, value: ValueId) -> bool {
+        self.retained.map_or_else(
+            || self.program.inline_strings.contains(func, value),
+            |facts| facts.inline_strings.contains(&value),
+        )
+    }
+
+    pub(super) fn inline_comparison_mask(&self, func: &Func, lhs: ValueId, rhs: ValueId) -> u32 {
+        self.retained.map_or_else(
+            || self.program.inline_strings.comparison_mask(func, lhs, rhs),
+            |facts| {
+                u32::from(facts.inline_strings.contains(&lhs))
+                    | (u32::from(facts.inline_strings.contains(&rhs)) << 1)
+            },
+        )
+    }
+
+    pub(super) fn census_site(&self, func: &Func, value: ValueId) -> SiteSlots {
+        if let Some(facts) = self.retained {
+            return facts.census_sites.get(&value).copied().unwrap_or_default();
+        }
+        self.program
+            .census
+            .map_or_else(SiteSlots::default, |census| census.operation(func, value))
+    }
+
     /// Record only an external helper after its call is known writable.
     pub(super) fn record_unicode_call(&self, callee: &Callee) {
         if let Callee::External(name) = callee {

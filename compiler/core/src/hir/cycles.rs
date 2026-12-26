@@ -952,8 +952,12 @@ impl InertReleases {
     /// Every other occupant comes from a placed store. One unproved value
     /// keeps every store: even an inert write may displace that value after
     /// another call, a loop iteration or re-entry.
-    pub(super) fn keep_owed_global_stores(&self, program: &Program, kept: &mut FxHashSet<u32>) {
-        for func in &program.funcs {
+    pub(super) fn keep_owed_global_stores<'f>(
+        &self,
+        funcs: impl IntoIterator<Item = &'f Func>,
+        kept: &mut FxHashSet<u32>,
+    ) {
+        for func in funcs {
             let private = std::cell::OnceCell::new();
             for op in func.blocks.iter().flat_map(|block| &block.ops) {
                 if let OpKind::GlobalSet { global, value } = func.value(*op).kind

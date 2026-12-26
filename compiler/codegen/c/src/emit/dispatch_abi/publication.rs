@@ -58,6 +58,7 @@ pub(in crate::emit) struct ValueReader {
 pub(in crate::emit) struct DispatchUses {
     pub layouts: FxHashSet<usize>,
     pub entries: FxHashSet<usize>,
+    pub callbacks: FxHashSet<usize>,
 }
 
 impl<'p> Plan<'p> {

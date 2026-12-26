@@ -3,12 +3,13 @@ use super::context::{BodyUses, Emission};
 use super::descriptors::{
     descriptors_reached, emit_descriptors, emit_object_descriptors, typed_array_elements,
 };
-use super::functions::emit_bodies;
+use super::functions::{BodyEmitter, emit_bodies};
 use super::globals::emit_globals;
 use super::layouts::{Demand, emit_object_types, layout_of};
 use super::literals::{emit_literals, emit_templates};
 use super::native::{
-    counting_declarations, emit_bridges, external_prototypes, native_preamble, witness_file,
+    counting_declarations, emit_bridges, external_abi_diagnostics, external_prototypes,
+    native_preamble, witness_file,
 };
 use super::support::{
     GOBJECT_HEADER, GOBJECT_HEADER_NAME, GOBJECT_SOURCE, GOBJECT_SOURCE_NAME, GTK_HEADER,
@@ -18,12 +19,15 @@ use super::support::{
 };
 use super::{EntryAbi, PublishedEntries, com, dispatch_abi, header, native_memory, objc, regexp};
 use nts_codegen_common::CodeWriter;
+use nts_codegen_common::emission_reach::{Projection, Reached};
 use nts_codegen_common::literals::Pool as Literals;
 use nts_codegen_common::product::Product;
 use nts_codegen_common::publication::{claim_construction_entries, construction_entries};
 use nts_codegen_common::release::TypedReleases;
 use nts_core::hir::native::NativeAbi;
-use nts_core::hir::{Callee, Func, OpKind, Program};
+use nts_core::hir::reachable::{OwnedRoots, Roots};
+use nts_core::hir::string_units::{self, FuncViews};
+use nts_core::hir::{Callee, ClassId, Func, Layout, OpKind, Program};
 use nts_diagnostics::Diagnostic;
 
 /// C for one program, and what could not be emitted.
@@ -393,7 +397,11 @@ fn published_symbols(program: &Emission<'_>) -> (Vec<String>, Vec<String>) {
     let mut symbols = Vec::new();
     let mut without = Vec::new();
     for (emitted, published) in &program.public_api {
-        if program.native_funcs().any(|func| func.name == *emitted) {
+        if program
+            .source
+            .native_funcs()
+            .any(|func| func.name == *emitted)
+        {
             symbols.push(program.function(emitted));
         } else if let Some(at) = program
             .globals
@@ -434,6 +442,26 @@ fn refused_by_lowering(program: &Emission<'_>, emitted: &str) -> bool {
                     .split_once(['#', '.'])
                     .is_some_and(|(owner, _)| owner == emitted)
         })
+}
+
+impl<'p> Projection<'p> for EntryAbi<'p> {
+    fn is_entry(&self, func: &Func) -> bool {
+        self.source_symbols.is_public(&func.name)
+    }
+
+    fn constructed_classes(&self) -> impl Iterator<Item = ClassId> {
+        construction_entries(self.program())
+            .into_iter()
+            .map(|entry| entry.class.receiver)
+    }
+
+    fn row_targets(&self, layout: &'p Layout) -> impl Iterator<Item = &'p str> {
+        self.physical_row(layout)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(dispatch_abi::RowTarget::function)
+    }
 }
 
 /// C for `program`, laid out for a target whose C ABI is `abi`.
@@ -528,11 +556,57 @@ pub fn emit_planned_for_census<'p>(
         &mut refused,
     );
     drop_orphaned_bodies(program, &mut bodies, &mut diagnostics, &mut refused);
+    // Keep diagnostics from the original ABI validation in their assembly
+    // position, including diagnostics on a foreign call in a refused body.
+    let abi_diagnostics = external_abi_diagnostics(program, abi);
+    let reached = Reached::settle(
+        plan.program(),
+        bodies.iter().map(|(_, _, func, _)| *func),
+        &refused,
+        plan,
+    );
+    emission.reached = Some(&reached);
+    let program = &emission;
+    let mut emitter = None;
+    let bodies = match reached_bodies(
+        bodies,
+        &reached,
+        program.source,
+        &literals,
+        |func, views, edited| {
+            emitter
+                .get_or_insert_with(|| {
+                    BodyEmitter::new(
+                        program,
+                        abi,
+                        (&cycles, &typed),
+                        (&literals, program.product.enters(uses_runtime_helper)),
+                    )
+                })
+                .emit_replanned(func, views, edited)
+        },
+    ) {
+        Ok(bodies) => bodies,
+        Err((name, diagnostic)) => {
+            refused.push(name);
+            diagnostics.push(diagnostic);
+            return Emitted::empty(writer, diagnostics, refused, plan);
+        }
+    };
+    let matcher_ids = reached
+        .bodies()
+        .flat_map(super::layouts::placed)
+        .filter_map(|op| match &op.kind {
+            OpKind::RegExpMatcher(matcher) => Some(program.regexps.index(matcher)),
+            _ => None,
+        })
+        .collect();
+    let regexps = program.regexps.select(&matcher_ids);
     // Recorded now, from the bodies that survived, and so before the
     // translation unit below is assembled: the `#include` and the shipped
     // tables both read this one recording.
     let unicode_needs = recorded_unicode_needs(&bodies).union(UnicodeNeeds {
-        regexp_sets: program.regexps.prints_unicode_data(),
+        regexp_sets: regexps.prints_unicode_data(),
         ..UnicodeNeeds::NONE
     });
     // The C names of the functions this translation unit will actually define,
@@ -555,7 +629,7 @@ pub fn emit_planned_for_census<'p>(
     );
 
     let descriptors = descriptors_reached(&bodies);
-    let demand = Demand::of(program, &bodies);
+    let demand = Demand::of(&reached);
 
     writer.line(&origin, "/* Generated by nts. Do not edit. */");
     // Whatever a native binding names, when a struct here is that header's and
@@ -579,7 +653,7 @@ pub fn emit_planned_for_census<'p>(
             format!("NTS_STRING_LIMIT_IS({});", program.string_limit.units()),
         );
     }
-    for line in regexp::emit(&program.regexps).lines() {
+    for line in regexp::emit(&regexps).lines() {
         writer.line(&origin, line);
     }
     if let Some(census) = census {
@@ -644,24 +718,10 @@ pub fn emit_planned_for_census<'p>(
     // `declare function` is a promise that a symbol exists at link time, and
     // without a prototype the call is an implicit declaration -- which C99
     // removed and clang rejects.
-    // Collected rather than aborted. One binding this cannot declare used to
-    // discard **every** prototype in the program, so a single unspellable
-    // return turned into an implicit declaration for every other binding the
-    // module calls -- a much larger failure than the one being reported, and
-    // reported as something else entirely.
-    match external_prototypes(program, abi) {
-        Ok(prototypes) => {
-            for prototype in prototypes {
-                writer.line(&origin, prototype);
-            }
-        }
-        Err((prototypes, refusals)) => {
-            for prototype in prototypes {
-                writer.line(&origin, prototype);
-            }
-            diagnostics.extend(refusals);
-        }
+    for prototype in external_prototypes(program, abi) {
+        writer.line(&origin, prototype);
     }
+    diagnostics.extend(abi_diagnostics);
     writer.blank(&origin);
 
     let kept = bodies
@@ -706,7 +766,12 @@ pub fn emit_planned_for_census<'p>(
     );
     writer.append(data);
     let mut published_values = rustc_hash::FxHashMap::default();
-    if let Err(diagnostic) = emit_globals(&mut writer, program, &mut published_values) {
+    if let Err(diagnostic) = emit_globals(
+        &mut writer,
+        program,
+        &reached.globals,
+        &mut published_values,
+    ) {
         diagnostics.push(diagnostic);
     }
     if let Err(diagnostic) = emit_closure_call_slot(&mut writer, &origin, program) {
@@ -741,6 +806,53 @@ pub fn emit_planned_for_census<'p>(
         published_without_a_symbol,
         witness,
     }
+}
+
+type RenderedBody<'p> = (String, CodeWriter, &'p Func, BodyUses);
+
+/// Reuse successful text when both the body and its view schedule still
+/// match. Pruning a reader can invalidate presence facts in other bodies, so
+/// replan from the entire settled body view before comparing the schedules.
+fn reached_bodies<'e>(
+    bodies: Vec<RenderedBody<'_>>,
+    reached: &'e Reached<'_>,
+    source: &Program,
+    literals: &Literals,
+    mut emit: impl FnMut(
+        &Func,
+        Option<&FuncViews>,
+        bool,
+    ) -> Result<(String, CodeWriter, BodyUses), Diagnostic>,
+) -> Result<Vec<RenderedBody<'e>>, (String, Diagnostic)> {
+    let replanned = reached.has_body_edits().then(|| {
+        let roots = source
+            .roots
+            .as_ref()
+            .map_or(Roots::EveryExport, OwnedRoots::as_roots);
+        let bodies: Vec<_> = reached.bodies().collect();
+        string_units::plan_selected(source, roots, &bodies)
+    });
+    let mut emitted = Vec::new();
+    let mut live = reached.bodies().peekable();
+    for (signature, body, original, uses) in bodies {
+        let Some(func) = live.next_if(|func| func.name == original.name) else {
+            continue;
+        };
+        let edited = !std::ptr::eq(func, original);
+        let views_changed = replanned
+            .as_ref()
+            .is_some_and(|views| views.of(func) != source.string_views.of(original));
+        if edited || views_changed {
+            let views = replanned.as_ref().and_then(|views| views.of(func));
+            literals.discard_body(&func.name);
+            let (signature, body, uses) =
+                emit(func, views, edited).map_err(|diagnostic| (func.name.clone(), diagnostic))?;
+            emitted.push((signature, body, func, uses));
+        } else {
+            emitted.push((signature, body, func, uses));
+        }
+    }
+    Ok(emitted)
 }
 
 /// Whether this diagnostic means the emitted C is **not a program to build**.

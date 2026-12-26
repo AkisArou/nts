@@ -804,6 +804,23 @@ struct Reached<'p> {
     declarations: FxHashSet<&'p str>,
 }
 
+/// Edges where the operation names a function definition. Indirect dispatch
+/// rows and their defaults are supplied separately by the walk's projection.
+pub fn symbol_edges<'p>(kind: &'p OpKind, mut follow: impl FnMut(&'p str, bool)) {
+    match kind {
+        OpKind::Call {
+            callee: Callee::Direct(target),
+            ..
+        } => follow(target, true),
+        OpKind::NativeBridge { bridging, .. } => {
+            for converted in &bridging.converted {
+                follow(&converted.function, false);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Every function the roots can reach, telling `edge` how each executable edge enters
 /// its target: `true` for a direct call written in the program, `false` for
 /// every other way in -- a root, a dispatch row, the runtime calling back, a
@@ -902,25 +919,19 @@ fn walk<'p>(
             // A virtual call reaches every class row. Source closure rows
             // additionally need a live frame; dispatch tracks allocations and
             // explicitly reached entries together with the used slots.
-            match &op.kind {
-                OpKind::Call {
-                    callee: Callee::Direct(target),
-                    ..
-                } => follow(target, true, &mut reached.bodies, &mut pending),
-                // What a bridge calls to convert an argument C passes.
-                OpKind::NativeBridge { bridging, .. } => {
-                    targets.extend(
-                        bridging
-                            .converted
-                            .iter()
-                            .map(|converted| converted.function.as_str()),
-                    );
+            symbol_edges(&op.kind, |target, direct| {
+                if direct {
+                    follow(target, true, &mut reached.bodies, &mut pending);
+                } else {
+                    targets.push(target);
                 }
-                OpKind::Call {
-                    callee: Callee::Virtual { slot, .. } | Callee::Closure { slot },
-                    ..
-                } => targets.extend(dispatch.targets(*slot)),
-                _ => {}
+            });
+            if let OpKind::Call {
+                callee: Callee::Virtual { slot, .. } | Callee::Closure { slot },
+                ..
+            } = &op.kind
+            {
+                targets.extend(dispatch.targets(*slot));
             }
         }
         for target in targets {

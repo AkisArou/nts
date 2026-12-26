@@ -1,10 +1,9 @@
 use super::context::{Context, Emission};
 use super::dispatch_abi;
-use super::layouts::placed;
 use super::literals::float_literal;
 use super::types::c_type_of;
 use nts_codegen_common::CodeWriter;
-use nts_core::hir::{Func, HirType, ManagedType, OpKind, Program, ValueId};
+use nts_core::hir::{Func, HirType, ManagedType, ValueId};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
 
@@ -16,52 +15,17 @@ pub(super) fn global_name(program: &Emission<'_>, global: u32) -> String {
     )
 }
 
-/// The globals emitted code names: a read or a write some emitted body
-/// places, or external linkage. One that nothing names needs no storage, and
-/// emitting one is not merely wasteful, it is a **build failure**: `benches`
-/// compiles with `-Werror`, where an unread `static` is `-Wunused-variable`
-/// and, since clang 23, one that is only ever written is
-/// `-Wunused-but-set-global`.
-///
-/// A global written and never read is not written: preparation removes a
-/// store no placed read observes (`drop_unread_global_stores`), before
-/// ownership is assigned, so the value it would have kept is counted as one
-/// nothing stores. A store this backend dropped instead would drop the
-/// reference counting handed it, and under `--rc` leak what it held.
-/// External linkage ([`Program::external_globals`]) is a reader no operation
-/// shows.
-///
-/// **Placed operations, not the value arena.** A fold takes a read out of
-/// its block and leaves it in the arena, where nothing emits it. Asked once,
-/// of the program as the backend receives it.
-pub(super) fn declared_globals(program: &Program) -> rustc_hash::FxHashSet<u32> {
-    let mut declared = program.external_globals();
-    for func in program
-        .native_funcs()
-        .filter(|func| !func.abstract_declaration)
-    {
-        for op in placed(func) {
-            if let OpKind::GlobalGet(global) | OpKind::GlobalSet { global, .. } = op.kind {
-                declared.insert(global);
-            }
-        }
-    }
-    declared
-}
-
 pub(super) fn emit_globals(
     writer: &mut CodeWriter,
     program: &Emission<'_>,
+    declared: &rustc_hash::FxHashSet<u32>,
     published: &mut rustc_hash::FxHashMap<usize, dispatch_abi::ValueReader>,
 ) -> Result<(), Diagnostic> {
     for (at, global) in program.globals.iter().enumerate() {
         // Not `continue`-ing on an exported one: external linkage *is* a
         // reader, and the whole point of publishing a constant is that
         // something outside this translation unit names it.
-        if !program
-            .declared_globals
-            .contains(&u32::try_from(at).unwrap_or(u32::MAX))
-        {
+        if !declared.contains(&u32::try_from(at).unwrap_or(u32::MAX)) {
             continue;
         }
         // `c_type_of` rather than `c_type`: an object type is named per

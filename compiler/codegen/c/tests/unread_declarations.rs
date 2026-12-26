@@ -39,6 +39,10 @@
 //! only it makes. Its descriptor is not emitted, and the typed release of a
 //! global of that class must not compare against it, or the surviving
 //! functions do not build at all.
+//!
+//! The refusal corpus also covers declarations reached only by refused
+//! bodies. Its surviving exports are linked and run against Node, including
+//! the effects of module initialization.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::scratch;
@@ -682,6 +686,18 @@ fn emit_with(
     provider: hir::Memory,
     label: &str,
 ) -> (ScratchDir, String, bool) {
+    let (dir, emitted) = emit_with_diagnostics(source, extra, provider, label);
+    let text = emitted.writer.text().to_owned();
+    let complete = emitted.is_complete();
+    (dir, text, complete)
+}
+
+fn emit_with_diagnostics(
+    source: &str,
+    extra: &[(&str, &str)],
+    provider: hir::Memory,
+    label: &str,
+) -> (ScratchDir, nts_codegen_c::Emitted) {
     let dir = ScratchDir::in_target(label);
     let fixture_config = crate::repo_input::file("tsconfig.fixtures.json");
     let mut files = vec!["\"main.ts\"".to_owned()];
@@ -710,24 +726,32 @@ fn emit_with(
     )
     .unwrap();
     std::fs::write(dir.join("main.ts"), source).unwrap();
-    let snapshot = Frontend::new(dir.as_path())
+    let emitted = emit_project(&config, &dir, provider, hir::EntryUnwind::Terminal);
+    (dir, emitted)
+}
+
+fn emit_project(
+    config: &camino::Utf8Path,
+    dir: &ScratchDir,
+    provider: hir::Memory,
+    unwind: hir::EntryUnwind,
+) -> nts_codegen_c::Emitted {
+    let snapshot = Frontend::new(config.parent().unwrap())
         .with_checkers(std::num::NonZeroU16::MIN)
-        .snapshot(&config)
+        .snapshot(config)
         .unwrap();
     assert!(!snapshot.has_errors(), "fixture must typecheck");
     let options = hir::Options {
         provider,
-        ..hir::Options::new(hir::backend::Backend::C, hir::EntryUnwind::Terminal)
+        ..hir::Options::new(hir::backend::Backend::C, unwind)
     };
     let prepared = hir::prepare_with(&snapshot, &options).unwrap();
     let emitted = nts_codegen_c::emit(&prepared.program, hir::native::NativeAbi::LP64);
-    let text = emitted.writer.text().to_owned();
-    std::fs::write(dir.join("program.c"), &text).unwrap();
+    std::fs::write(dir.join("program.c"), emitted.writer.text()).unwrap();
     for file in emitted.support_files() {
         file.write(dir.as_std_path()).unwrap();
     }
-    let complete = emitted.is_complete();
-    (dir, text, complete)
+    emitted
 }
 
 /// Clang's verdict on the program in `dir`, compiled with `flags`.
@@ -1420,9 +1444,7 @@ fn a_method_of_a_class_made_keeps_its_body() {
     }
 }
 
-/// Partial C is compiled without `-Werror`: the refused body's callees are
-/// left uncalled, which is a warning. A descriptor named and not defined is
-/// an error under any flags.
+/// The typed release must only compare descriptors the surviving bodies demand.
 #[test]
 fn a_typed_release_names_only_descriptors_a_partial_program_defines() {
     require_clang();
@@ -1438,6 +1460,490 @@ fn a_typed_release_names_only_descriptors_a_partial_program_defines() {
             compiled.status.success(),
             "{provider:?}: the surviving functions build:\n{}",
             String::from_utf8_lossy(&compiled.stderr)
+        );
+    }
+}
+
+/// The same warning policy as the emitted-C corpus.
+fn corpus_flags() -> Vec<&'static str> {
+    ["-O2", "-std=c11"]
+        .into_iter()
+        .chain(nts_codegen_common::compile_flags::warnings())
+        .collect()
+}
+
+const REFUSED_INTERFACE: &str = r#"
+interface I { m(): number; }
+class A implements I {
+  m(): number { return /(a)\1/.test("aa") ? 1 : 0; }
+}
+function helper(n: number): number { return n + 1; }
+"#;
+
+const CALLBACK_BINDING: &str = r#"
+declare module "c:library" {
+  import type { c_int } from "@nts/scalars";
+  export function apply_twice(f: (n: c_int) => c_int, x: c_int): c_int;
+}
+"#;
+
+const CALLBACK_BODY: &str = r#"
+import { apply_twice } from "c:library";
+import type { c_int } from "@nts/scalars";
+function increment(n: c_int): c_int { return ((n + 1) | 0) as c_int; }
+export function f(i: I): number {
+  return helper(apply_twice(increment, 3 as c_int) + i.m());
+}
+"#;
+
+const BLOCK_BINDING: &str = r#"
+/** @ntsFramework Foundation */
+declare module "objc:Foundation" {
+  import type { Ptr } from "c:types";
+  import type { Int8, c_ulong } from "@nts/scalars";
+  import type { Block, ObjcClass } from "objc:types";
+  type NSObject = ObjcClass<"NSObject">;
+  export interface ArrayMethods {
+    /** @ntsSelector enumerateObjectsUsingBlock: */
+    enumerateObjectsUsingBlock(
+      this: NSMutableArray,
+      block: Block<(object: NSObject, index: c_ulong, stop: Ptr<Int8>) => void>,
+    ): void;
+  }
+  export type NSMutableArray = ObjcClass<"NSMutableArray", NSObject> & ArrayMethods;
+  /**
+   * @ntsSelector new
+   * @ntsClass NSMutableArray
+   */
+  export function newArray(): NSMutableArray;
+}
+"#;
+
+const BLOCK_BODY: &str = r#"
+import { newArray } from "objc:Foundation";
+export function f(i: I): number {
+  newArray().enumerateObjectsUsingBlock((_object, _index, _stop): void => {});
+  return helper(1 + i.m());
+}
+"#;
+
+#[test]
+fn refused_calls_keep_no_foreign_declarations() {
+    require_clang();
+    let objc = std::fs::read_to_string(crate::repo_input::file("runtime/objc/objc.d.ts")).unwrap();
+    let callback = [("library.d.ts", CALLBACK_BINDING)];
+    let block = [("foundation.d.ts", BLOCK_BINDING), ("objc.d.ts", &*objc)];
+    let flags = corpus_flags();
+    for (provider, label, body, bindings, names) in [
+        (
+            hir::Memory::NoGc,
+            "refused-native-callback",
+            CALLBACK_BODY,
+            callback.as_slice(),
+            &["int apply_twice(", "__nts_cfn_int_int"][..],
+        ),
+        (
+            hir::Memory::ReferenceCounting,
+            "refused-objc-block",
+            BLOCK_BODY,
+            block.as_slice(),
+            &[
+                "__nts_objc_class_NSMutableArray",
+                "__nts_objc_sel_new(",
+                "__nts_objc_sel_enumerateObjectsUsingBlock_c",
+                "__nts_block_invoke_",
+                "__nts_block_descriptor_",
+            ][..],
+        ),
+    ] {
+        for refused in [true, false] {
+            let body = if refused {
+                body.to_owned()
+            } else {
+                body.replace(" + i.m()", "")
+            };
+            let (dir, emitted) = emit_with_diagnostics(
+                &format!("{REFUSED_INTERFACE}{body}"),
+                bindings,
+                provider,
+                label,
+            );
+            if refused {
+                assert!(
+                    emitted
+                        .diagnostics
+                        .iter()
+                        .any(|d| { d.code == "NTS2006" && d.message.contains("I#m") }),
+                    "{label}: expected the original interface refusal: {:?}",
+                    emitted.diagnostics,
+                );
+            } else {
+                assert!(emitted.is_complete(), "{label}: {:?}", emitted.diagnostics);
+            }
+            let compiled = compile(&dir, provider, &flags);
+            assert!(
+                compiled.status.success(),
+                "{label} refused={refused}: {}",
+                String::from_utf8_lossy(&compiled.stderr),
+            );
+            let text = emitted.writer.text();
+            for name in names {
+                assert_eq!(
+                    text.contains(name),
+                    !refused,
+                    "{label} refused={refused}: {name}\n{text}",
+                );
+            }
+        }
+    }
+}
+
+const GLOBAL_STORE_WITH_STRING_VIEW: &str = r#"
+interface I { m(): number; }
+class A implements I {
+  m(): number { return /(a)\1/.test("aa") ? 1 : 0; }
+}
+let sink = 0;
+export function f(i: I): number { return sink + i.m(); }
+export function surviving(b: boolean, n: number): number {
+  const s = b ? "cat" : "rust";
+  let acc = 0;
+  for (let k = 0; k < n; k++) { sink = s.charCodeAt(k); acc += k; }
+  return acc;
+}
+"#;
+
+#[test]
+fn removing_an_unread_store_replans_string_views_in_surviving_bodies() {
+    require_clang();
+    let provider = hir::Memory::NoGc;
+    let control = GLOBAL_STORE_WITH_STRING_VIEW.replace(" + i.m()", "");
+    for (source, refused) in [
+        (GLOBAL_STORE_WITH_STRING_VIEW, true),
+        (control.as_str(), false),
+    ] {
+        let (dir, emitted) =
+            emit_with_diagnostics(source, &[], provider, "pruned-store-string-view");
+        if refused {
+            assert!(
+                emitted
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "NTS2006" && d.message.contains("I#m")),
+                "expected the interface refusal: {:?}",
+                emitted.diagnostics,
+            );
+        } else {
+            assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+        }
+        let compiled = compile(&dir, provider, &corpus_flags());
+        assert!(
+            compiled.status.success(),
+            "refused={refused}: {}",
+            String::from_utf8_lossy(&compiled.stderr),
+        );
+        let text = emitted.writer.text();
+        assert_eq!(text.contains("__nts_global_sink"), !refused);
+        assert_eq!(text.contains("__nts_units0 = nts_inline_units("), !refused);
+    }
+}
+
+// Disposal in this control ignores its receiver and reads the promise
+// stored at module initialization. The counter alone also passes if
+// makeResolved runs and its result is discarded.
+const STORE_CONTROL_C: &str = r#"
+    extern NtsPromise *BroadcastWriter______symbol0(NtsObj_BroadcastWriter *);
+    NtsObj_BroadcastWriter writer = {0};
+    NtsPromise *promise = BroadcastWriter______symbol0(&writer);
+    if (promise == NULL || nts_promise_state(promise) != NTS_PROMISE_FULFILLED ||
+        nts_value_tag(nts_promise_value(promise)) != NTS_TAG_UNDEFINED) {
+        fputs("disposal must return a promise fulfilled with undefined\n", stderr);
+        return 1;
+    }
+"#;
+
+const STORE_CONTROL_NODE: &str = r"
+    const writer = new subject.BroadcastWriter(new AbortController().signal, () => {});
+    const promise = writer[Symbol.asyncDispose]();
+    if (!(promise instanceof Promise) || await promise !== undefined) {
+        throw new Error('disposal must return a promise fulfilled with undefined');
+    }
+";
+
+type ExpectedRefusals = &'static [(&'static str, &'static str)];
+
+enum PartialCheck<'a> {
+    Exports(ExpectedRefusals, &'a str, &'a str),
+    FieldOwner {
+        unused: &'static str,
+        keeps_accessor: bool,
+    },
+}
+
+#[test]
+fn backend_refusals_leave_no_unused_declarations() {
+    require_clang();
+    let number_c = r#"for (int n = -4; n <= 6; n += 5) printf("%.0f\n", surviving(n));"#;
+    let number_node = "for (const n of [-4, 1, 6]) console.log(subject.surviving(n));";
+    let store_control_c = format!("{STORE_CONTROL_C}{number_c}");
+    let store_control_node = format!("{STORE_CONTROL_NODE}{number_node}");
+    let fixtures: [(_, ExpectedRefusals, &str, &str); 6] = [
+        (
+            crate::repo_input::project("tests/refusals/c-refusal-prunes-callee"),
+            &[("NTS2006", "I#m")],
+            number_c,
+            number_node,
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-refusal-prunes-adapter-and-cold-path"),
+            &[("NTS2009", "Maker#make")],
+            r#"printf("%.0f\n", counted());"#,
+            "console.log(subject.counted());",
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-refusal-prunes-regexp"),
+            &[("NTS2006", "Store#save")],
+            r##"printf("%d\n", surviving(nts_string_from_utf8("#b", 2)));
+               printf("%d\n", surviving(nts_string_from_utf8("#a", 2)));"##,
+            "for (const s of ['#b', '#a']) console.log(Number(subject.surviving(s)));",
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-refusal-prunes-global-declaration"),
+            &[("NTS2006", "Host#fail")],
+            r#"printf("%d\n", surviving(false)); printf("%d\n", surviving(true));"#,
+            "for (const b of [false, true]) console.log(Number(subject.surviving(b)));",
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-refusal-prunes-global-store"),
+            &[
+                ("NTS2006", "AbortSignalLike#removeEventListener"),
+                ("NTS2009", "BroadcastWriter#@symbol"),
+            ],
+            number_c,
+            number_node,
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-refusal-prunes-global-store-control"),
+            &[("NTS2006", "AbortSignalLike#removeEventListener")],
+            &store_control_c,
+            &store_control_node,
+        ),
+    ];
+    let flags = corpus_flags();
+    let exports = fixtures
+        .into_iter()
+        .map(|(project, refusals, c, node)| (project, PartialCheck::Exports(refusals, c, node)));
+    for (project, check) in exports.chain(field_owner_fixtures()) {
+        let (providers, unwind): (&[hir::Memory], _) = match check {
+            PartialCheck::Exports(..) => (&[hir::Memory::NoGc], hir::EntryUnwind::Resuming),
+            PartialCheck::FieldOwner { .. } => (&LANES, hir::EntryUnwind::Terminal),
+        };
+        let config = camino::Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        for &provider in providers {
+            let dir = ScratchDir::in_target("c-refusal-pruning");
+            let emitted = emit_project(&config, &dir, provider, unwind);
+            let compiled = compile(&dir, provider, &flags);
+            assert!(
+                compiled.status.success(),
+                "{provider:?} {}: {}",
+                project.display(),
+                String::from_utf8_lossy(&compiled.stderr),
+            );
+            check_partial_fixture(&project, &dir, &emitted, &check);
+        }
+    }
+}
+
+/// A field family at an owner nothing makes keeps its accessor entries (#1795).
+/// Only the refused `g` makes an `A`. Its other method and refused stub go.
+fn field_owner_fixtures() -> [(std::path::PathBuf, PartialCheck<'static>); 6] {
+    [
+        (
+            crate::repo_input::project("tests/refusals/c-unmade-field-owner-refused-method"),
+            "nts$refused$A$",
+            false,
+        ),
+        (
+            crate::repo_input::project(
+                "tests/refusals/c-unmade-field-owner-refused-method-control",
+            ),
+            "nts$refused$A$",
+            false,
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-unmade-field-owner-method"),
+            "A__m_",
+            false,
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-unmade-field-owner-method-control"),
+            "A__m_",
+            false,
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-unmade-field-owner-accessor-row"),
+            "A__m_",
+            true,
+        ),
+        (
+            crate::repo_input::project("tests/refusals/c-unmade-field-owner-accessor-row-control"),
+            "A__m_",
+            false,
+        ),
+    ]
+    .map(|(project, unused, keeps_accessor)| {
+        (
+            project,
+            PartialCheck::FieldOwner {
+                unused,
+                keeps_accessor,
+            },
+        )
+    })
+}
+
+fn check_partial_fixture(
+    project: &std::path::Path,
+    dir: &ScratchDir,
+    emitted: &nts_codegen_c::Emitted,
+    check: &PartialCheck<'_>,
+) {
+    match *check {
+        PartialCheck::Exports(refusals, c_calls, node_calls) => {
+            for &(code, message) in refusals {
+                assert!(
+                    emitted
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == code && d.message.contains(message)),
+                    "{} no longer reaches its expected refusal {code} {message:?}: {:?}",
+                    project.display(),
+                    emitted.diagnostics,
+                );
+            }
+            check_surviving_exports(project, dir, emitted, c_calls, node_calls);
+        }
+        PartialCheck::FieldOwner {
+            unused,
+            keeps_accessor,
+        } => {
+            let text = emitted.writer.text();
+            assert!(
+                !text.contains(unused),
+                "{}: an unmade owner keeps no `{unused}`:\n{text}",
+                project.display(),
+            );
+            if keeps_accessor {
+                assert!(
+                    text.contains("&__nts_desc_NtsObj_A") && text.contains("I__get_u0020_p"),
+                    "{}: the interface read keeps its descriptor and accessor:\n{text}",
+                    project.display(),
+                );
+            }
+        }
+    }
+}
+
+fn check_surviving_exports(
+    project: &std::path::Path,
+    dir: &ScratchDir,
+    emitted: &nts_codegen_c::Emitted,
+    c_calls: &str,
+    node_calls: &str,
+) {
+    let actual = run_partial_program(dir, emitted, c_calls);
+    let mut node = crate::bounded_run::command("node", 30);
+    node.args(["--input-type=module", "-e"])
+        .arg(format!(
+            "import {{ pathToFileURL }} from 'node:url';\n\
+             const subject = await import(pathToFileURL(process.argv[1]));\n{node_calls}"
+        ))
+        .arg(project.join("src/main.ts"));
+    let expected = node.run();
+    assert!(
+        expected.success(),
+        "{}: {}",
+        project.display(),
+        expected.report()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&actual),
+        String::from_utf8_lossy(&expected.output.stdout),
+        "{}: surviving exports after module initialization",
+        project.display()
+    );
+}
+
+/// Links the strict-compiled object with the emitted runtime and exercises
+/// the surviving exports after running the initializer, if one is published.
+fn run_partial_program(dir: &ScratchDir, emitted: &nts_codegen_c::Emitted, calls: &str) -> Vec<u8> {
+    std::fs::write(dir.join("program.h"), &emitted.header).unwrap();
+    let init = if emitted.header.contains("void module__init(void);") {
+        "module__init();"
+    } else {
+        ""
+    };
+    std::fs::write(
+        dir.join("harness.c"),
+        format!(
+            "#include \"nts_runtime.h\"\n#include \"program.h\"\n#include <stdio.h>\n\
+             int main(void) {{ {init} {calls} return 0; }}\n"
+        ),
+    )
+    .unwrap();
+    let linked = Command::new("clang")
+        .current_dir(dir)
+        .args(["-std=c11", "-O0", "-I.", "program.o", "harness.c"])
+        .args(
+            emitted
+                .support_files()
+                .into_iter()
+                .filter(|file| file.compiled)
+                .map(|file| file.name),
+        )
+        .args(["-lm", "-o", "partial"])
+        .output()
+        .unwrap();
+    assert!(
+        linked.status.success(),
+        "the partial program links with its runtime:\n{}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    let ran = crate::bounded_run::command(dir.join("partial").as_std_path(), 30).run();
+    assert!(ran.success(), "{}", ran.report());
+    ran.output.stdout
+}
+
+#[test]
+fn only_a_named_static_closure_instance_is_emitted() {
+    require_clang();
+    for (project, named) in [
+        (
+            crate::repo_input::project("tests/programs/c-static-closure-not-named"),
+            false,
+        ),
+        (
+            crate::repo_input::project("tests/programs/c-static-closure-not-named-control"),
+            true,
+        ),
+    ] {
+        let dir = ScratchDir::in_target("c-static-closure");
+        let config = camino::Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        let emitted = emit_project(&config, &dir, hir::Memory::NoGc, hir::EntryUnwind::Resuming);
+        assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+        let text = emitted.writer.text();
+        assert!(text.contains("__nts_desc_NtsObj_Closure0"), "{text}");
+        assert_eq!(
+            text.contains("__nts_fnval_NtsObj_Closure0"),
+            named,
+            "{text}"
+        );
+        let compiled = compile(&dir, hir::Memory::NoGc, &corpus_flags());
+        assert!(
+            compiled.status.success(),
+            "{}: {}",
+            project.display(),
+            String::from_utf8_lossy(&compiled.stderr),
         );
     }
 }
@@ -1519,81 +2025,6 @@ fn a_record_allocated_keeps_its_shape_descriptor() {
         assert!(
             text.contains("__nts_desc_NtsObj_Holder ="),
             "{provider:?}: an allocated record keeps its shape's descriptor:\n{text}"
-        );
-    }
-}
-
-/// A class nothing makes that owns an interface field family keeps only the
-/// accessor entries the family owes, not its other methods (#1795): reading
-/// `i.p` through the face made the owner's whole row a contract, and its
-/// method -- or the refused stub that stands for it -- was emitted as a
-/// static nothing calls. Each fixture's control has no read of `i.p`. Only
-/// `g` makes the class, and lowering refuses `g` before the backend sees the
-/// program; what is left is held to the emitted-C warning policy.
-#[test]
-fn an_unmade_field_family_owner_keeps_no_method() {
-    require_clang();
-    let flags: Vec<&str> = ["-O2", "-std=c11"]
-        .into_iter()
-        .chain(nts_codegen_common::compile_flags::warnings())
-        .collect();
-    let fixtures = [
-        (
-            crate::repo_input::file(
-                "tests/refusals/c-unmade-field-owner-refused-method/src/main.ts",
-            ),
-            "nts$refused$A$",
-        ),
-        (
-            crate::repo_input::file(
-                "tests/refusals/c-unmade-field-owner-refused-method-control/src/main.ts",
-            ),
-            "nts$refused$A$",
-        ),
-        (
-            crate::repo_input::file("tests/refusals/c-unmade-field-owner-method/src/main.ts"),
-            "A__m_",
-        ),
-        (
-            crate::repo_input::file(
-                "tests/refusals/c-unmade-field-owner-method-control/src/main.ts",
-            ),
-            "A__m_",
-        ),
-        (
-            crate::repo_input::file("tests/refusals/c-unmade-field-owner-accessor-row/src/main.ts"),
-            "A__m_",
-        ),
-        (
-            crate::repo_input::file(
-                "tests/refusals/c-unmade-field-owner-accessor-row-control/src/main.ts",
-            ),
-            "A__m_",
-        ),
-    ];
-    for provider in LANES {
-        for (source, absent) in &fixtures {
-            let shown = source.display();
-            let program = std::fs::read_to_string(source).unwrap();
-            let (dir, text, _) = emit(&program, provider, "unmade-field-owner");
-            assert!(
-                !text.contains(absent),
-                "{provider:?} {shown}: an unmade owner keeps no `{absent}`:\n{text}"
-            );
-            let compiled = compile(&dir, provider, &flags);
-            assert!(
-                compiled.status.success(),
-                "{provider:?} {shown}: the emitted C meets the warning policy:\n{}",
-                String::from_utf8_lossy(&compiled.stderr)
-            );
-        }
-        // Where the family has a real accessor row, the read of `i.p` still
-        // tests for `A` and calls the accessor the family owes at it.
-        let program = std::fs::read_to_string(&fixtures[4].0).unwrap();
-        let (_, text, _) = emit(&program, provider, "unmade-field-owner-accessor");
-        assert!(
-            text.contains("&__nts_desc_NtsObj_A") && text.contains("I__get_u0020_p"),
-            "{provider:?}: the read through the face keeps its accessor:\n{text}"
         );
     }
 }

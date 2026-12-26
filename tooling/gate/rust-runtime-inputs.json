@@ -3252,28 +3252,74 @@
         "imports": [],
         "assets": [
           {
-            "kind": "file",
-            "path": "../../../../tests/refusals/c-unmade-field-owner-accessor-row/src/main.ts"
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/programs/c-static-closure-not-named/tsconfig.json"
           },
           {
-            "kind": "file",
-            "path": "../../../../tests/refusals/c-unmade-field-owner-accessor-row-control/src/main.ts"
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/programs/c-static-closure-not-named-control/tsconfig.json"
           },
           {
-            "kind": "file",
-            "path": "../../../../tests/refusals/c-unmade-field-owner-method/src/main.ts"
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-refusal-prunes-adapter-and-cold-path/tsconfig.json"
           },
           {
-            "kind": "file",
-            "path": "../../../../tests/refusals/c-unmade-field-owner-method-control/src/main.ts"
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-refusal-prunes-callee/tsconfig.json"
           },
           {
-            "kind": "file",
-            "path": "../../../../tests/refusals/c-unmade-field-owner-refused-method/src/main.ts"
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-refusal-prunes-global-declaration/tsconfig.json"
           },
           {
-            "kind": "file",
-            "path": "../../../../tests/refusals/c-unmade-field-owner-refused-method-control/src/main.ts"
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-refusal-prunes-global-store/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-refusal-prunes-global-store-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-refusal-prunes-regexp/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-accessor-row/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-accessor-row-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-method/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-method-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-refused-method/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-refused-method-control/tsconfig.json"
           },
           {
             "kind": "file",
@@ -3282,6 +3328,10 @@
           {
             "kind": "file",
             "path": "../../../../runtime/native/libc.d.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../runtime/objc/objc.d.ts"
           },
           {
             "kind": "conservative",
@@ -3405,6 +3455,13 @@
     },
     {
       "source": "compiler/codegen/common/src/destruct.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/codegen/common/src/emission_reach.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -7607,6 +7664,13 @@
     },
     {
       "source": "compiler/core/src/hir/generics.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/global_stores.rs",
       "declarations": {
         "imports": [],
         "assets": []

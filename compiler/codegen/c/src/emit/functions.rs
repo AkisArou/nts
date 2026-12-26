@@ -1,4 +1,4 @@
-use super::context::{BodyUses, Context, Emission};
+use super::context::{BodyUses, Context, Emission, RetainedFacts};
 use super::fields::upcast;
 use super::layouts::layout_of;
 use super::operations::emit_op;
@@ -12,6 +12,7 @@ use nts_codegen_common::release::TypedReleases;
 use nts_codegen_common::string_concat::ColdCopies;
 use nts_codegen_common::{CodeWriter, Copy, block_order, destruct};
 use nts_core::hir::native::NativeAbi;
+use nts_core::hir::string_units::FuncViews;
 use nts_core::hir::{BlockId, Func, HirType, OpKind, Terminator, ValueId};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
@@ -108,7 +109,7 @@ fn values_read(func: &Func) -> rustc_hash::FxHashSet<ValueId> {
 /// it is what the file needs before any function can be written, below it is
 /// what the file does with the functions it got.
 pub(super) fn emit_bodies<'a>(
-    program: &'a Emission<'a>,
+    program: &Emission<'a>,
     abi: NativeAbi,
     (cycles, typed): (&nts_core::hir::Cycles, &TypedReleases),
     (literals, enters): (&Literals, bool),
@@ -116,9 +117,8 @@ pub(super) fn emit_bodies<'a>(
     refused: &mut Vec<String>,
 ) -> Vec<(String, CodeWriter, &'a Func, BodyUses)> {
     let mut bodies = Vec::new();
-    let templates = nts_core::hir::templates::present(program);
-    let layouts = nts_core::hir::fields::LayoutIndex::build(program);
-    for func in program.native_funcs() {
+    let emitter = BodyEmitter::new(program, abi, (cycles, typed), (literals, enters));
+    for func in program.source.native_funcs() {
         // An `abstract` method is a signature and no body. It is in `funcs` so
         // that a call through the slot can take its function-pointer type from
         // it; nothing calls it and no vtable names it, because an abstract
@@ -129,22 +129,8 @@ pub(super) fn emit_bodies<'a>(
         if func.abstract_declaration {
             continue;
         }
-        let mut body = CodeWriter::new();
-        let body_literals = literals.for_body(&func.name);
-        let context = Context {
-            program,
-            layouts: &layouts,
-            cycles,
-            typed,
-            abi,
-            literals: &body_literals,
-            templates,
-            enters,
-            read: values_read(func),
-            uses: RefCell::default(),
-        };
-        match emit_func(&mut body, func, &context) {
-            Ok(signature) => bodies.push((signature, body, func, context.uses.into_inner())),
+        match emitter.emit(func) {
+            Ok((signature, body, uses)) => bodies.push((signature, body, func, uses)),
             Err(diagnostic) => {
                 diagnostics.push(diagnostic);
                 refused.push(func.name.clone());
@@ -153,6 +139,79 @@ pub(super) fn emit_bodies<'a>(
     }
 
     bodies
+}
+
+pub(super) struct BodyEmitter<'e, 'p> {
+    program: &'e Emission<'p>,
+    abi: NativeAbi,
+    layouts: nts_core::hir::fields::LayoutIndex,
+    cycles: &'e nts_core::hir::Cycles,
+    typed: &'e TypedReleases,
+    literals: &'e Literals,
+    templates: bool,
+    enters: bool,
+}
+
+impl<'e, 'p> BodyEmitter<'e, 'p> {
+    pub(super) fn new(
+        program: &'e Emission<'p>,
+        abi: NativeAbi,
+        (cycles, typed): (&'e nts_core::hir::Cycles, &'e TypedReleases),
+        (literals, enters): (&'e Literals, bool),
+    ) -> Self {
+        Self {
+            program,
+            abi,
+            layouts: nts_core::hir::fields::LayoutIndex::build(program),
+            cycles,
+            typed,
+            literals,
+            templates: nts_core::hir::templates::present(program),
+            enters,
+        }
+    }
+
+    pub(super) fn emit(&self, func: &Func) -> Result<(String, CodeWriter, BodyUses), Diagnostic> {
+        self.emit_with_facts(func, self.program.string_views.of(func), None)
+    }
+
+    /// Emit with the settled view schedule and retain facts of the surviving
+    /// definitions when the body itself was edited.
+    pub(super) fn emit_replanned(
+        &self,
+        func: &Func,
+        string_views: Option<&FuncViews>,
+        edited: bool,
+    ) -> Result<(String, CodeWriter, BodyUses), Diagnostic> {
+        let facts = edited.then(|| RetainedFacts::from_body(self.program, func));
+        self.emit_with_facts(func, string_views, facts.as_ref())
+    }
+
+    fn emit_with_facts(
+        &self,
+        func: &Func,
+        string_views: Option<&FuncViews>,
+        retained: Option<&RetainedFacts>,
+    ) -> Result<(String, CodeWriter, BodyUses), Diagnostic> {
+        let mut body = CodeWriter::new();
+        let body_literals = self.literals.for_body(&func.name);
+        let context = Context {
+            program: self.program,
+            layouts: &self.layouts,
+            cycles: self.cycles,
+            typed: self.typed,
+            abi: self.abi,
+            literals: &body_literals,
+            templates: self.templates,
+            enters: self.enters,
+            read: values_read(func),
+            string_views,
+            retained,
+            uses: RefCell::default(),
+        };
+        let signature = emit_func(&mut body, func, &context)?;
+        Ok((signature, body, context.uses.into_inner()))
+    }
 }
 
 /// One function's signature, used for both its definition and its prototype.
@@ -168,12 +227,13 @@ pub(super) fn emit_bodies<'a>(
 /// with `-flto`, where clang internalizes what nothing outside needs, so this
 /// was already happening. Measured before and after: 1.81us and 1.82us.
 pub(super) fn signature(program: &Emission<'_>, func: &Func) -> Result<String, Diagnostic> {
+    let entry = program.entry_declaration(func);
     let returns = return_c_type(program, &func.return_type, &func.origin)?;
     let public = program.source_symbols.is_public(func.name.as_str());
     let mut params = Vec::new();
     for (index, (param, value)) in func.params.iter().zip(parameter_values(func)?).enumerate() {
         let (ty, name) = if index == 0
-            && let Some(ty) = program.dispatch_abi.receiver_type(func)
+            && let Some(ty) = program.dispatch_abi.receiver_type(entry)
         {
             (ty.to_owned(), "__nts_receiver".to_owned())
         } else {
@@ -187,7 +247,7 @@ pub(super) fn signature(program: &Emission<'_>, func: &Func) -> Result<String, D
     for (at, ty) in program
         .dispatch_abi
         .parameters
-        .extra(func)
+        .extra(entry)
         .iter()
         .enumerate()
     {
@@ -327,7 +387,7 @@ fn emit_body(
         declared.extend(block.params.iter().copied());
         declared.extend(block.ops.iter().copied());
     }
-    let read = values_read(func);
+    let read = &context.read;
 
     // A call whose result nobody reads is emitted as a bare statement, so it has
     // nothing to declare. `c.advance();` written for its effect is exactly that,
@@ -353,9 +413,10 @@ fn emit_body(
     // to `64` and stops looking at its argument. The signature still has to
     // match, so the parameter stays and is discarded explicitly.
     writer.indent();
+    let entry = context.program.entry_declaration(func);
     for (index, (param, id)) in func.params.iter().zip(parameter_values(func)?).enumerate() {
         if index == 0
-            && let Some(receiver) = context.program.dispatch_abi.receiver_type(func)
+            && let Some(receiver) = context.program.dispatch_abi.receiver_type(entry)
         {
             if let Some(id) = id.filter(|id| read.contains(id)) {
                 let ty = c_type_of(context.program, &param.ty, &param.origin)?;
@@ -377,7 +438,7 @@ fn emit_body(
         .program
         .dispatch_abi
         .parameters
-        .extra(func)
+        .extra(entry)
         .iter()
         .enumerate()
     {
@@ -425,7 +486,7 @@ fn emit_body(
                 &op.origin,
                 format!("{name}_frame"),
                 format!("NTS_FRAME_STRING({units}) {name}_frame;"),
-                census.map(|sites| sites.operation(func, value).result),
+                census.map(|_| context.census_site(func, value).result),
             );
         }
         if census.is_some()
@@ -503,7 +564,7 @@ fn emit_body(
                 &op.origin,
                 format!("{name}_frame"),
                 format!("{} {name}_frame;", object_type_name(layout)),
-                census.map(|sites| sites.operation(func, value).result),
+                census.map(|_| context.census_site(func, value).result),
             );
         }
         writer.line(&op.origin, format!("{ty} {name};"));
@@ -512,7 +573,7 @@ fn emit_body(
     declare_scratches(writer, func, context)?;
     // A string's header, loaded once before a loop for the loop's reads of it
     // (`hir::string_units`).
-    if let Some(views) = context.program.string_views.of(func) {
+    if let Some(views) = context.string_views {
         for at in 0..views.views.len() {
             writer.line(&func.origin, format!("NtsUnits {};", units_name(at)));
         }
@@ -581,10 +642,7 @@ fn emit_block(
             continue;
         }
         let op = func.value(value);
-        let sites = context
-            .program
-            .census
-            .map_or(0, |census| census.operation(func, value).packed());
+        let sites = context.census_site(func, value).packed();
         if sites != 0 {
             writer.line(
                 &op.origin,
@@ -610,7 +668,7 @@ fn emit_block(
             writer.line(&op.origin, "(void)nts_census_site(UINT64_C(0));");
         }
     }
-    if let Some(views) = context.program.string_views.of(func) {
+    if let Some(views) = context.string_views {
         for &at in views.at_end(block) {
             load_units(writer, func, context, views, at);
         }
@@ -661,7 +719,7 @@ fn load_units(
     at: usize,
 ) {
     let string = views.views[at].string;
-    let helper = if context.program.inline_strings.contains(func, string) {
+    let helper = if context.inline_string(func, string) {
         "nts_inline_units"
     } else {
         "nts_units"

@@ -7,7 +7,7 @@
 
 use super::{Emission, c_type_of, format_signature, return_c_type};
 use nts_codegen_common::CodeWriter;
-use nts_core::hir::{Func, HirType, ManagedType, OpKind, Program};
+use nts_core::hir::{Func, HirType, Layout, ManagedType, OpKind, Program};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,7 +17,6 @@ type LayoutRows<'a> =
 mod callbacks;
 mod printers;
 mod publication;
-pub(super) use callbacks::fill_row as fill_callback_row;
 pub(super) use nts_codegen_common::callback_abi::slot_argument;
 pub(super) use publication::{DispatchUses, Published, ValueReader};
 pub use publication::{PhysicalEntry, PhysicalValue, PublishedEntries};
@@ -55,6 +54,23 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
+    /// The physical row that C writes, including the callback column
+    /// overrides. Reachability and emission consult the same projection.
+    pub(super) fn physical_row(
+        &self,
+        layout: &Layout,
+    ) -> Result<Vec<Option<RowTarget<'a>>>, String> {
+        let mut row = self
+            .row(layout)?
+            .iter()
+            .map(|name| name.map(RowTarget::Entry))
+            .collect();
+        self.callbacks.fill_row(layout, &mut row, |func, adapter| {
+            Some(RowTarget::Callback(&func.name, adapter))
+        });
+        Ok(row)
+    }
+
     #[must_use]
     pub fn new(program: &'a Program) -> Self {
         Self::with_source_symbols(
@@ -294,7 +310,7 @@ impl<'a> Plan<'a> {
                     "_Static_assert(_Generic(&{symbol}, NtsTaskEntry: 1, default: 0), \"task entry ABI\");"));
             }
         }
-        callbacks::emit(&self.callbacks, writer, program, defined)
+        callbacks::emit(&self.callbacks, writer, program, &dispatch.callbacks)
     }
 }
 
@@ -415,4 +431,18 @@ fn emit_reference_adapter(
     writer.dedent();
     writer.line(&function.origin, "}");
     Ok(())
+}
+/// The function referenced by a native row cell and the receiver ABI it uses.
+#[derive(Clone, Copy)]
+pub(super) enum RowTarget<'p> {
+    Entry(&'p str),
+    Callback(&'p str, Option<usize>),
+}
+
+impl<'p> RowTarget<'p> {
+    pub(super) fn function(self) -> &'p str {
+        match self {
+            Self::Entry(name) | Self::Callback(name, _) => name,
+        }
+    }
 }

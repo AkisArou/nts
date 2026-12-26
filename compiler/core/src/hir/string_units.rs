@@ -50,12 +50,12 @@
 //! A function that suspends is left alone: a view would have to survive the
 //! suspension in the function's frame.
 
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::reachable::Roots;
-use super::reference_presence::Guards;
+use super::reference_presence::{self, Guards, Presence};
 use super::{BlockId, Func, HirType, ManagedType, OpKind, Program, ValueId};
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
@@ -70,7 +70,7 @@ pub struct View {
 }
 
 /// The views of one function.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FuncViews {
     pub views: Vec<View>,
     /// Each unit or length read served by a view, and its view's index.
@@ -150,21 +150,33 @@ impl Views {
 }
 
 /// Plan the views of a prepared program.
-///
-/// Presence is a question about the whole program, asked only once a loop
-/// has a string to view: a program with none does not pay for the answer.
 #[must_use]
 pub fn plan(program: &Program, roots: Roots<'_>) -> Views {
-    let presence = OnceCell::new();
-    let present = |func: &Func, string: ValueId| {
-        presence
-            .get_or_init(|| super::reference_presence::analyze(program, roots))
-            .holds(func, string)
-    };
+    plan_bodies(&program.funcs, || {
+        reference_presence::analyze(program, roots)
+    })
+}
+
+/// Replan views after a backend has removed or edited bodies. Presence and
+/// placement both depend on the operations that the backend will emit.
+#[must_use]
+pub fn plan_selected(program: &Program, roots: Roots<'_>, bodies: &[&Func]) -> Views {
+    plan_bodies(bodies.iter().copied(), || {
+        reference_presence::analyze_selected(program, roots, bodies)
+    })
+}
+
+fn plan_bodies<'f>(
+    bodies: impl IntoIterator<Item = &'f Func>,
+    presence: impl FnOnce() -> Presence,
+) -> Views {
+    // Presence is a whole-program question, asked only when a loop has a
+    // string to view.
+    let presence = LazyCell::new(presence);
+    let present = |func: &Func, string: ValueId| presence.holds(func, string);
     Views(
-        program
-            .funcs
-            .iter()
+        bodies
+            .into_iter()
             .filter_map(|func| {
                 let views = plan_func(func, &present);
                 (!views.views.is_empty()).then(|| (func.name.clone(), views))

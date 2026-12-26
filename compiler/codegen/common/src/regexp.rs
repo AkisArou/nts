@@ -139,13 +139,68 @@ impl Table {
 
 #[derive(Debug)]
 pub struct Pool<'a> {
-    matchers: Vec<&'a Matcher>,
+    matchers: Vec<(usize, &'a Matcher)>,
     /// Each matcher's [`Reach`], by index, for a pool that emits only the
-    /// reached steps ([`Pool::reached`]); empty otherwise.
-    reaches: Vec<Reach>,
+    /// reached steps ([`MatcherIndex::select`]); empty otherwise.
+    reaches: BTreeMap<usize, Reach>,
     indices: BTreeMap<(&'a JsText, u8), usize>,
     sets: BTreeMap<&'a CharacterSet, usize>,
     prefilters: BTreeSet<&'a CharacterSet>,
+}
+
+/// Matcher names available while the backend renders bodies speculatively.
+/// This assigns IDs only. The final pool builds search and character tables
+/// for the IDs named by the settled emission.
+#[derive(Debug)]
+pub struct MatcherIndex<'a> {
+    entries: BTreeMap<(&'a JsText, u8), (usize, &'a Matcher)>,
+}
+
+impl<'a> MatcherIndex<'a> {
+    #[must_use]
+    pub fn placed(program: &'a Program) -> Self {
+        let entries = matchers(program.funcs.iter().flat_map(|func| {
+            func.blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .map(|id| func.value(*id))
+        }))
+        .into_iter()
+        .enumerate()
+        .map(|(id, (key, matcher))| (key, (id, matcher)))
+        .collect();
+        Self { entries }
+    }
+
+    #[must_use]
+    pub fn index(&self, matcher: &Matcher) -> usize {
+        self.entries[&(&matcher.source, matcher.flags)].0
+    }
+
+    /// The matchers a surviving emission names, retaining their IDs. Emit
+    /// only the steps and character sets each search reaches ([`reach`]).
+    #[must_use]
+    pub fn select(&self, ids: &BTreeSet<usize>) -> Pool<'a> {
+        Pool::from_matchers(
+            self.entries
+                .values()
+                .copied()
+                .filter(|(id, _)| ids.contains(id)),
+            true,
+        )
+    }
+}
+
+fn matchers<'a>(
+    ops: impl Iterator<Item = &'a nts_core::hir::Op>,
+) -> BTreeMap<(&'a JsText, u8), &'a Matcher> {
+    ops.filter_map(|op| match &op.kind {
+        OpKind::RegExpMatcher(matcher) => {
+            Some(((&matcher.source, matcher.flags), matcher.as_ref()))
+        }
+        _ => None,
+    })
+    .collect()
 }
 
 impl<'a> Pool<'a> {
@@ -153,37 +208,21 @@ impl<'a> Pool<'a> {
     /// set of every step.
     #[must_use]
     pub fn new(program: &'a Program) -> Self {
-        Self::build(program, false)
+        let by_key = matchers(program.funcs.iter().flat_map(|func| &func.values));
+        Self::from_matchers(by_key.into_values().enumerate(), false)
     }
 
-    /// A pool whose matchers are emitted as far as each search reaches
-    /// ([`reach`]): a table only for a set a reached step consumes, so the
-    /// tables and the steps that test them are decided by the same walk.
-    #[must_use]
-    pub fn reached(program: &'a Program) -> Self {
-        Self::build(program, true)
-    }
-
-    fn build(program: &'a Program, prune: bool) -> Self {
-        let by_key: BTreeMap<_, _> = program
-            .funcs
-            .iter()
-            .flat_map(|func| &func.values)
-            .filter_map(|op| match &op.kind {
-                OpKind::RegExpMatcher(matcher) => {
-                    Some(((&matcher.source, matcher.flags), matcher.as_ref()))
-                }
-                _ => None,
-            })
-            .collect();
-        let mut matchers = Vec::new();
-        let mut reaches = Vec::new();
+    fn from_matchers(
+        matchers: impl IntoIterator<Item = (usize, &'a Matcher)>,
+        prune: bool,
+    ) -> Self {
+        let matchers: Vec<_> = matchers.into_iter().collect();
+        let mut reaches = BTreeMap::new();
         let mut indices = BTreeMap::new();
         let mut sets = BTreeMap::new();
         let mut prefilters = BTreeSet::new();
-        for (key, matcher) in by_key {
-            indices.insert(key, matchers.len());
-            matchers.push(matcher);
+        for &(id, matcher) in &matchers {
+            indices.insert((&matcher.source, matcher.flags), id);
             let walk = prune.then(|| reach(matcher));
             // A search that matches nothing reads nothing, so it tests no set.
             if !matcher.matches_nothing() {
@@ -207,7 +246,9 @@ impl<'a> Pool<'a> {
                 }
                 prefilters.extend(matcher.first.iter().chain(&matcher.required));
             }
-            reaches.extend(walk);
+            if let Some(walk) = walk {
+                reaches.insert(id, walk);
+            }
         }
         Self {
             matchers,
@@ -219,14 +260,14 @@ impl<'a> Pool<'a> {
     }
 
     /// The [`Reach`] of the matcher of index `id`, in a pool built by
-    /// [`Pool::reached`].
+    /// [`MatcherIndex::select`].
     #[must_use]
     pub fn reach(&self, id: usize) -> &Reach {
-        &self.reaches[id]
+        &self.reaches[&id]
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (usize, &'a Matcher)> + '_ {
-        self.matchers.iter().copied().enumerate()
+        self.matchers.iter().copied()
     }
 
     /// Whether the emitted matchers print UCD-derived sets, so the program
@@ -236,7 +277,7 @@ impl<'a> Pool<'a> {
     pub fn prints_unicode_data(&self) -> bool {
         self.matchers
             .iter()
-            .any(|matcher| matcher.unicode_data && !matcher.matches_nothing())
+            .any(|(_, matcher)| matcher.unicode_data && !matcher.matches_nothing())
     }
 
     #[must_use]
