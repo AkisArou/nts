@@ -439,6 +439,10 @@ scratch is charged to the active site, as backing stores are. Compile each
 host source with the same definitions as the runtime. The counters' own
 storage lies outside that accounting.
 
+Frame slots include the storage the LLVM backend's native call ABI takes
+(by-value argument copies, Win64 scratch, records an entry point receives),
+counted as unattributed.
+
 `nts regions <project> --compare [--rc] --backend c|llvm` projects the same
 report's comparison with today's placement, under the same envelope
 (`preparation`, `sources`, `uncompiled_functions`) and its own `schema`. Each

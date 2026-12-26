@@ -1,5 +1,6 @@
 //! Logical optional SSA and the shared target ABI plan. The aggregate is an
 //! SSA value inside a function; only ABI coercions need temporary native slots.
+use crate::frames::Frame;
 use crate::runtime_call::{self, Called, DirectCallee, Operand, Site};
 use crate::{Arch, Platform};
 use crate::{Diagnostic, Func, HirType, OpKind, ValueId, name, refuse, ty_of};
@@ -36,13 +37,20 @@ fn extent(ty: &HirType, func: &Func) -> Result<nts_core::hir::layout::Shape, Dia
         .ok_or_else(|| refuse(func, "an optional ABI value without storage"))
 }
 
-fn allocation(slot: &str, ty: &HirType, func: &Func) -> Result<String, Diagnostic> {
+/// A temporary native slot for an ABI coercion of `ty`, issued by the
+/// function's frame-slot owner.
+fn allocation(
+    frame: &mut Frame<'_>,
+    slot: &str,
+    ty: &HirType,
+    func: &Func,
+) -> Result<Vec<String>, Diagnostic> {
     let shape = extent(ty, func)?;
-    Ok(format!(
-        "{slot} = alloca [{} x i8], align {}",
-        shape.size.max(8),
-        shape.align.max(8)
-    ))
+    frame.abi(
+        slot,
+        &format!("[{} x i8]", shape.size.max(8)),
+        Some(shape.align.max(8)),
+    )
 }
 
 fn store_registers(
@@ -130,6 +138,7 @@ pub(super) fn zero_arguments(
     types: &[HirType],
     platform: Platform,
     prefix: &str,
+    frame: &mut Frame<'_>,
     lines: &mut Vec<String>,
 ) -> Result<Vec<String>, Diagnostic> {
     let plan = active(types, &function.return_type)
@@ -145,7 +154,7 @@ pub(super) fn zero_arguments(
             ),
             Some(passing @ Passing::Indirect { .. }) => {
                 let slot = format!("{prefix}.ignored{at}");
-                lines.push(allocation(&slot, ty, function)?);
+                lines.extend(allocation(frame, &slot, ty, function)?);
                 lines.push(format!(
                     "store {} zeroinitializer, ptr {slot}, align 1",
                     ty_of(ty, function)?
@@ -172,7 +181,11 @@ pub(super) struct Signature {
     pub result: Option<Passing>,
 }
 
-pub(super) fn signature(func: &Func, platform: Platform) -> Result<Option<Signature>, Diagnostic> {
+pub(super) fn signature(
+    func: &Func,
+    platform: Platform,
+    frame: &mut Frame<'_>,
+) -> Result<Option<Signature>, Diagnostic> {
     if !active_func(func) {
         return Ok(None);
     }
@@ -188,7 +201,8 @@ pub(super) fn signature(func: &Func, platform: Platform) -> Result<Option<Signat
         Some(passing @ Passing::Indirect { .. }) => {
             parameters.push(indirect_parameter(passing, "%optional.return", true));
         }
-        Some(Passing::Registers(_)) => prologue.push(allocation(
+        Some(Passing::Registers(_)) => prologue.extend(allocation(
+            frame,
             "%optional.return.coerce",
             &func.return_type,
             func,
@@ -214,7 +228,7 @@ pub(super) fn signature(func: &Func, platform: Platform) -> Result<Option<Signat
             }
             Some(passing @ Passing::Registers(registers)) => {
                 let slot = format!("{value}.optional.coerce");
-                prologue.push(allocation(&slot, ty, func)?);
+                prologue.extend(allocation(frame, &slot, ty, func)?);
                 let values: Vec<_> = registers
                     .iter()
                     .enumerate()
@@ -265,8 +279,12 @@ fn call_plan(func: &Func, id: ValueId, platform: Platform) -> Option<(Vec<HirTyp
     })
 }
 
-pub(super) fn scratch(func: &Func, platform: Platform) -> Result<Vec<String>, Diagnostic> {
-    let mut result = vec![];
+pub(super) fn scratch(
+    func: &Func,
+    platform: Platform,
+    frame: &mut Frame<'_>,
+    lines: &mut Vec<String>,
+) -> Result<(), Diagnostic> {
     for id in func.blocks.iter().flat_map(|b| &b.ops) {
         let Some((types, plan)) = call_plan(func, *id, platform) else {
             continue;
@@ -274,18 +292,24 @@ pub(super) fn scratch(func: &Func, platform: Platform) -> Result<Vec<String>, Di
         let out = name(*id);
         for (at, (ty, passing)) in types.iter().zip(&plan.arguments).enumerate() {
             if passing.is_some() {
-                result.push(allocation(&format!("{out}.optional.a{at}"), ty, func)?);
+                lines.extend(allocation(
+                    frame,
+                    &format!("{out}.optional.a{at}"),
+                    ty,
+                    func,
+                )?);
             }
         }
         if plan.result.is_some() {
-            result.push(allocation(
+            lines.extend(allocation(
+                frame,
                 &format!("{out}.optional.result"),
                 &func.value(*id).ty,
                 func,
             )?);
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 pub(super) fn has_call(func: &Func, id: ValueId, platform: Platform) -> bool {
@@ -547,6 +571,7 @@ pub(super) fn discard_result(
     mut arguments: Vec<String>,
     platform: Platform,
     release: Option<nts_codegen_common::counting::Counter>,
+    frame: &mut Frame<'_>,
 ) -> Result<Vec<String>, Diagnostic> {
     let types: Vec<_> = function
         .params
@@ -564,7 +589,8 @@ pub(super) fn discard_result(
     )?;
     let mut lines = Vec::new();
     if let Some(passing @ Passing::Indirect { .. }) = passing {
-        lines.push(allocation(
+        lines.extend(allocation(
+            frame,
             "%ignored.slot",
             &function.return_type,
             function,

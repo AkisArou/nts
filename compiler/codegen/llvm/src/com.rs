@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use crate::runtime_call::{self, DirectCallee, Operand, Site};
 
 use super::Emission as Program;
+use super::frames::{Frame, Slot};
 use nts_codegen_common::com::{
     Answer, OUTER_SLOTS, adapter_symbol, class_symbol, delegate_hop_symbol, delegate_invoke_symbol,
     delegate_signatures, forward_symbol, interfaces, interfaces_symbol, table_symbol,
@@ -81,7 +82,15 @@ pub(super) fn delegates(program: &Program, platform: Platform) -> Result<String,
             );
             let _ = writeln!(text, "  br i1 %owned, label %here, label %carry");
             let _ = writeln!(text, "carry:");
-            let _ = writeln!(text, "  %h = alloca %{hop}");
+            // The carried arguments' record, on the calling host thread's
+            // stack for as long as this path runs: entered here and left at
+            // its return.
+            let site = Site::synthetic(program, "delegates");
+            let carried_record =
+                Slot::abi("%h", &format!("%{hop}"), None, program.census.is_some());
+            for line in carried_record.declaration(site, platform)? {
+                let _ = writeln!(text, "  {line}");
+            }
             for (at, ty) in signature.parameters.iter().enumerate() {
                 let _ = writeln!(
                     text,
@@ -112,6 +121,9 @@ pub(super) fn delegates(program: &Program, platform: Platform) -> Result<String,
                     ]
                 )?
             );
+            if let Some(line) = carried_record.leave(site, platform)? {
+                let _ = writeln!(text, "  {line}");
+            }
             let _ = writeln!(text, "  ret i32 0");
             let _ = writeln!(text, "here:");
         }
@@ -419,6 +431,8 @@ fn adapter(
     }
     let mut parameters = Vec::new();
     let mut arguments = Vec::new();
+    // The storage the adapter's conversions take, left before its return.
+    let mut frame = Frame::new(Site::function(compiled), platform, program.census.is_some());
     let mut body = format!(
         "  {}\n",
         runtime_call::call(
@@ -436,10 +450,10 @@ fn adapter(
                 win64_register(record, platform).map_err(|why| refuse(compiled, &why))?
             {
                 parameters.push(format!("i{bits} %a{slot}"));
-                let _ = writeln!(
-                    body,
-                    "  %p{slot} = alloca i{bits}, align 8\n  store i{bits} %a{slot}, ptr %p{slot}"
-                );
+                for line in frame.abi(format!("%p{slot}"), &format!("i{bits}"), Some(8))? {
+                    let _ = writeln!(body, "  {line}");
+                }
+                let _ = writeln!(body, "  store i{bits} %a{slot}, ptr %p{slot}");
                 format!("ptr %p{slot}")
             } else {
                 parameters.push(format!("ptr %a{slot}"));
@@ -499,7 +513,14 @@ fn adapter(
         "define internal i32 @{name}({}) nounwind {{",
         parameters.join(", ")
     );
-    crate::entry_parameters::pad(program, compiled, &mut arguments, platform, &mut body)?;
+    crate::entry_parameters::pad(
+        program,
+        compiled,
+        &mut arguments,
+        platform,
+        &mut frame,
+        &mut body,
+    )?;
     out.push_str(&body);
     let have = compiled.return_type.clone();
     let have_ty = ty_of(&have, compiled)?;
@@ -561,7 +582,8 @@ fn adapter(
     }
     let _ = writeln!(
         out,
-        "  {runtime_0}\n  ret i32 0\n}}",
+        "  {runtime_0}\n{left}  ret i32 0\n}}",
+        left = crate::left(&frame)?,
         runtime_0 = runtime_call::call(
             Site::function(compiled),
             platform,

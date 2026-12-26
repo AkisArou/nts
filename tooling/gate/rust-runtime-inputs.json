@@ -16556,6 +16556,23 @@
           {
             "kind": "optional-file",
             "path": "../../../tests/memory/tuple-cycle/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/an-object-converted-to-a-string/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/an-object-converted-to-a-string/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/an-object-converted-to-a-string/nts.config.ts"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/an-object-converted-to-a-string/pnpm-workspace.yaml"
           }
         ]
       }

@@ -6,19 +6,20 @@
 //! registers. `signatures_win64` is clang's word for which helper does which;
 //! this is how a call site says it.
 //!
-//! The copies live in scratch slots that every function declares in its entry
-//! block: [`SLOTS`] for arguments and one for a result. Each call reuses them,
+//! The copies live in scratch slots a function declares in its entry block
+//! when it calls through them: [`SLOTS`] for arguments and one for a result,
+//! issued by its frame-slot owner (`frames::Frame`). Each call reuses them,
 //! which is sound because the Win64 ABI gives the callee the copy for the
 //! call and no longer -- a guarantee binding on the clang-compiled runtime,
 //! not an attribute this module emits -- and a result is read straight after
 //! its call. A runtime helper that kept the pointer past its return would
 //! break this, and neither the drift check nor `opt -passes=lint` would say
-//! so. Slots no call touches are deleted by the
-//! optimizer; at `-O0` they are three allocas a function.
+//! so.
 
 use nts_core::hir::{Func, HirType};
 
 use crate::Platform;
+use crate::frames::Frame;
 use crate::runtime_call::{self, Operand, Site};
 use crate::target_abi::RuntimeAbi;
 use nts_diagnostics::Diagnostic;
@@ -39,17 +40,35 @@ pub(crate) fn applies(platform: Platform) -> bool {
     }
 }
 
-/// The entry-block slots of a function emitted for `platform`.
-pub(crate) fn scratch(platform: Platform) -> Vec<String> {
+/// The entry-block slots of a function emitted for `platform` whose `body`
+/// calls through them, issued by the function's frame-slot owner. A slot no
+/// call touches is not declared: the census counts what the function holds.
+pub(crate) fn scratch<'l>(
+    platform: Platform,
+    frame: &mut Frame<'_>,
+    body: &(impl Iterator<Item = &'l String> + Clone),
+) -> Result<Vec<String>, Diagnostic> {
     if !applies(platform) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    (0..SLOTS)
-        .map(|at| format!("%win64.a{at} = alloca [16 x i8], align 16"))
-        .chain(std::iter::once(
-            "%win64.r = alloca [16 x i8], align 16".to_owned(),
-        ))
-        .collect()
+    let mut lines = Vec::new();
+    for slot in (0..SLOTS)
+        .map(|at| format!("%win64.a{at}"))
+        .chain(std::iter::once("%win64.r".to_owned()))
+    {
+        if body.clone().any(|line| mentions(line, &slot)) {
+            lines.extend(frame.abi(slot, "[16 x i8]", Some(16))?);
+        }
+    }
+    Ok(lines)
+}
+
+/// Whether `line` names the local `name` itself, not a longer name it begins.
+fn mentions(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(at, _)| {
+        !line[at + name.len()..]
+            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$' | '-'))
+    })
 }
 
 /// Whether a value of this type crosses into C through memory on Win64.

@@ -163,9 +163,12 @@ fn emit_matcher(
         emit_constant(out, id, matcher);
         return Ok(());
     }
+    // The search's two positions, variables the optimizer keeps in registers.
     let _ = writeln!(
         out,
-        "entry:\n  %start = alloca i32, align 4\n  %at = alloca i32, align 4\n  %iswide = icmp ne i32 %wide, 0\n  store i32 %from, ptr %start, align 4"
+        "entry:\n  {}\n  {}\n  %iswide = icmp ne i32 %wide, 0\n  store i32 %from, ptr %start, align 4",
+        crate::frames::register("%start", "i32", 4),
+        crate::frames::register("%at", "i32", 4),
     );
     if unicode {
         // A search under `u` that starts inside a surrogate pair starts at

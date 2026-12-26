@@ -429,7 +429,7 @@ pub fn emit_for_census<'a>(
     }
     for helpers in [
         native_memory::helpers(program, platform),
-        objc::module(program, platform),
+        objc::module(program, platform, program.census.is_some()),
         com::delegates(program, platform),
     ] {
         match helpers {
@@ -701,21 +701,32 @@ fn callback_adapters(
                 args.extend(["i32 0".to_owned(), "i64 0".to_owned()]);
             }
         }
+        let mut frame =
+            frames::Frame::new(Site::function(function), platform, program.census.is_some());
         match DirectCallee::global(
             Site::function(function),
             platform,
             definition(program, function, platform).1,
         )
         .and_then(|callee| {
-            optional::discard_result(function, &callee, args, platform, adapter.release)
+            let lines = optional::discard_result(
+                function,
+                &callee,
+                args,
+                platform,
+                adapter.release,
+                &mut frame,
+            )?;
+            let scratch = indirect::scratch(platform, &mut frame, &lines.iter())?;
+            Ok((scratch, lines, frame.leave()?))
         }) {
-            Ok(lines) => {
+            Ok((scratch, lines, left)) => {
                 let _ = writeln!(
                     text,
                     "define internal void {}(ptr %receiver) nounwind {{",
                     global(&adapter.name)
                 );
-                for line in lines {
+                for line in scratch.iter().chain(&lines).chain(&left) {
                     let _ = writeln!(text, "  {line}");
                 }
                 let _ = writeln!(text, "  ret void\n}}");
@@ -987,7 +998,9 @@ fn helper_operand(
 /// declaration, and external is what makes the link fail with the function's
 /// name in the message rather than the module fail to parse.
 fn refused_declaration(program: &Emission<'_>, func: &Func, platform: Platform) -> Option<String> {
-    if let Some(signature) = optional::signature(func, platform).ok()? {
+    // Only the signature's types: the slots it would declare go unused.
+    let mut frame = frames::Frame::new(Site::function(func), platform, false);
+    if let Some(signature) = optional::signature(func, platform, &mut frame).ok()? {
         return Some(format!(
             "declare {}{} {}({}) nounwind",
             platform.extension(&func.return_type),
@@ -3632,6 +3645,11 @@ fn text_constant(out: &mut String, name: &str, value: &str) {
     );
 }
 
+/// A synthesized function's frame left before a return, as lines of text.
+fn left(frame: &frames::Frame<'_>) -> Result<String, Diagnostic> {
+    Ok(frames::indented(&frame.leave()?))
+}
+
 /// One method's entry point, `__nts_imp_<Class>_<at>`: the runtime's arguments
 /// -- `self`, `_cmd`, then the method's, a record by value by the platform's
 /// convention -- converted to the compiled method's, and its result back.
@@ -3662,6 +3680,9 @@ fn imp(
     let mut parameters = Vec::new();
     let mut arguments = Vec::new();
     let mut body = String::new();
+    // The storage the entry point's conversions take, left before each return.
+    let mut frame =
+        frames::Frame::new(Site::function(compiled), platform, program.census.is_some());
     // An `NSString` argument copied into the program's string once the call
     // has been entered, and given back before it is left.
     let (mut copies, mut releases) = (String::new(), String::new());
@@ -3685,8 +3706,13 @@ fn imp(
         ) = (foreign, plan.arguments.get(slot))
         {
             let mut stores = Vec::new();
-            let Some((received, address)) =
-                aggregate::receive(passing, record, platform, &format!("%a{slot}"), &mut stores)
+            let Some((received, address)) = aggregate::receive(
+                passing,
+                record,
+                platform,
+                &format!("%a{slot}"),
+                (&mut frame, &mut stores),
+            )?
             else {
                 return Err(refuse(
                     compiled,
@@ -3789,8 +3815,9 @@ fn imp(
             out.push_str(&body);
             let _ = writeln!(
                 out,
-                "  {runtime_0}\n  {0}\n  {runtime_1}\n  ret void\n}}",
+                "  {runtime_0}\n  {0}\n  {runtime_1}\n{left}  ret void\n}}",
                 runtime_call::direct("void", &callee, call_args("%ret")),
+                left = left(&frame)?,
                 runtime_0 = runtime_call::call(
                     Site::function(compiled),
                     platform,
@@ -3812,7 +3839,9 @@ fn imp(
                 parameters.join(", ")
             );
             out.push_str(&body);
-            let _ = writeln!(out, "  %slot = alloca [{size} x i8], align {align}");
+            for line in frame.abi("%slot", &format!("[{size} x i8]"), Some(align))? {
+                let _ = writeln!(out, "  {line}");
+            }
             let _ = writeln!(
                 out,
                 "  {runtime_0}\n  {0}\n  {runtime_1}",
@@ -3832,8 +3861,9 @@ fn imp(
             );
             let _ = writeln!(
                 out,
-                "  %r = load {spelled}, ptr %slot, align {}\n  ret {spelled} %r\n}}",
-                align.min(8)
+                "  %r = load {spelled}, ptr %slot, align {}\n{}  ret {spelled} %r\n}}",
+                align.min(8),
+                left(&frame)?
             );
         }
         text_constant(out, &format!("{imp}.sel"), method.selector());
@@ -3846,7 +3876,14 @@ fn imp(
             "{{ ptr, ptr, ptr }} {{ ptr @{imp}.sel, ptr @{imp}, ptr @{imp}.types }}"
         ));
     }
-    entry_parameters::pad(program, compiled, &mut arguments, platform, &mut body)?;
+    entry_parameters::pad(
+        program,
+        compiled,
+        &mut arguments,
+        platform,
+        &mut frame,
+        &mut body,
+    )?;
     let want = method.signature.result.abi(platform.abi);
     let have = compiled.return_type.clone();
     let call = runtime_call::direct(
@@ -3863,7 +3900,8 @@ fn imp(
         out.push_str(&body);
         let _ = writeln!(
             out,
-            "  {runtime_0}\n{copies}  {call}\n{releases}  {runtime_1}\n  ret void\n}}",
+            "  {runtime_0}\n{copies}  {call}\n{releases}  {runtime_1}\n{left}  ret void\n}}",
+            left = left(&frame)?,
             runtime_0 = runtime_call::call(
                 Site::function(compiled),
                 platform,
@@ -3913,7 +3951,8 @@ fn imp(
         };
         let _ = writeln!(
             out,
-            "  {runtime_0}\n{copies}  %r = {call}\n{releases}{made}  {runtime_1}",
+            "  {runtime_0}\n{copies}  %r = {call}\n{releases}{made}  {runtime_1}{left}",
+            left = frames::continued(&frame.leave()?),
             runtime_0 = runtime_call::call(
                 Site::function(compiled),
                 platform,
@@ -4935,7 +4974,10 @@ fn function(
     // An erased parameter arrives as two scalars and is put back together at
     // the top of the entry block, which is what clang does for the same C.
     let mut prologue: Vec<String> = Vec::new();
-    let optional_signature = optional::signature(func, platform)?;
+    // Every slot the function's lowering asks for, entered here and left at
+    // each return.
+    let mut frame = frames::Frame::new(Site::function(func), platform, program.census.is_some());
+    let optional_signature = optional::signature(func, platform, &mut frame)?;
     let uses_optional_abi = optional_signature.is_some();
     let optional_return = optional_signature.as_ref().and_then(|s| s.result.clone());
     if let Some(signature) = optional_signature {
@@ -4969,18 +5011,18 @@ fn function(
             }
         }
     }
-    prologue.extend(optional::scratch(func, platform)?);
+    optional::scratch(func, platform, &mut frame, &mut prologue)?;
     let cold_copies = ColdCopies::new(func);
-    let mut frames = frames::prologue(program, func, &cold_copies);
-    for slot in &frames {
-        slot.declare(func, platform, &mut prologue)?;
+    for slot in frames::prologue(program, func, &cold_copies) {
+        prologue.extend(frame.hold(slot)?);
     }
-    prologue.extend(native::stack_arguments(func, platform));
+    native::stack_arguments(func, platform, &mut frame, &mut prologue)?;
+    objc::super_storage(func, &mut frame, &mut prologue)?;
     for slot in frames::native_storage(program, func, platform) {
-        slot.declare(func, platform, &mut prologue)?;
-        frames.push(slot);
+        prologue.extend(frame.hold(slot)?);
     }
-    prologue.extend(indirect::scratch(platform));
+    // Win64's scratch goes here once the body has said which of it is used.
+    let scratch_at = prologue.len();
     if program.census.is_some() {
         prologue.push(format!(
             "%census.scope = {}",
@@ -5144,6 +5186,41 @@ fn function(
         })
         .collect();
 
+    // What each block writes after its operations, rendered before any of
+    // it is written, so the prologue can see the whole body first. A refusal
+    // is reported where the block is written, in the order it always was.
+    let tails: Vec<_> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let id = BlockId(u32::try_from(index).unwrap_or(0));
+            let released = if matches!(block.terminator, Terminator::Return(_)) {
+                release_adopted(func, platform, &adopted, id)?
+            } else {
+                Vec::new()
+            };
+            let last = terminator(func, &block.terminator, id, optional_return.as_ref())?;
+            Ok((released, last))
+        })
+        .collect();
+    // Win64's scratch, only where the body calls through it: the census
+    // counts what the function holds.
+    let body = rendered
+        .iter()
+        .flat_map(|(lines, _)| lines)
+        .chain(host_entry.iter().flatten())
+        .chain(&adoption)
+        .chain(
+            tails
+                .iter()
+                .flatten()
+                .flat_map(|(released, last): &(Vec<String>, String)| released.iter().chain([last])),
+        );
+    let scratch = indirect::scratch(platform, &mut frame, &body)?;
+    prologue.splice(scratch_at..scratch_at, scratch);
+    let left = frame.leave()?;
+
     for (index, block) in func.blocks.iter().enumerate() {
         let id = BlockId(u32::try_from(index).unwrap_or(0));
         let _ = writeln!(out, "{}:", label(id));
@@ -5185,30 +5262,28 @@ fn function(
             let _ = writeln!(out, "  {line}");
         }
         if program.census.is_some() && matches!(block.terminator, Terminator::Return(_)) {
-            for slot in suspension_slots.iter().chain(&frames) {
+            for slot in suspension_slots {
                 if let Some(line) = slot.release(func, platform)? {
                     let _ = writeln!(out, "  {line}");
                 }
             }
+            for line in &left {
+                let _ = writeln!(out, "  {line}");
+            }
             let _ = writeln!(out, "  {}", census_scope(func, platform, "%census.scope")?);
         }
-        if matches!(block.terminator, Terminator::Return(_)) {
-            for line in release_adopted(func, platform, &adopted, id)? {
-                if line.ends_with(':') {
-                    let _ = writeln!(out, "{line}");
-                } else {
-                    let _ = writeln!(out, "  {line}");
-                }
+        let (released, last) = tails[index].as_ref().map_err(Clone::clone)?;
+        for line in released {
+            if line.ends_with(':') {
+                let _ = writeln!(out, "{line}");
+            } else {
+                let _ = writeln!(out, "  {line}");
             }
         }
         // Anything an outgoing edge has to convert, before the terminator that
         // carries it: a phi's incoming value must be available in the
         // predecessor, so this is the only place it can go.
-        let _ = writeln!(
-            out,
-            "  {}",
-            terminator(func, &block.terminator, id, optional_return.as_ref())?
-        );
+        let _ = writeln!(out, "  {last}");
     }
     let _ = writeln!(out, "}}");
     Ok(if entry {

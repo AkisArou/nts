@@ -7,6 +7,7 @@ use nts_core::hir::{Callee, Func, HirType, OpKind, ValueId, native::Function};
 use nts_diagnostics::Diagnostic;
 
 use super::aggregate::{self, Crossing, Plan};
+use super::frames::Frame;
 use super::runtime_call::{self, Called, DirectCallee, Operand, Site};
 use super::target_abi::RuntimeAbi;
 use super::{Emission, Platform, name, refuse, signatures, ty_of};
@@ -496,8 +497,13 @@ pub(super) fn record_alignment(
 
 /// One temporary per call site, in the entry block, so a call in a loop does
 /// not accumulate stack allocations. The callee receives a by-value copy.
-pub(super) fn stack_arguments(func: &Func, platform: Platform) -> Vec<String> {
-    let mut storage = Vec::new();
+/// The function's frame-slot owner issues each one.
+pub(super) fn stack_arguments(
+    func: &Func,
+    platform: Platform,
+    frame: &mut Frame<'_>,
+    lines: &mut Vec<String>,
+) -> Result<(), Diagnostic> {
     for value in func.blocks.iter().flat_map(|block| &block.ops) {
         let OpKind::Call {
             callee: Callee::Native(target),
@@ -513,12 +519,13 @@ pub(super) fn stack_arguments(func: &Func, platform: Platform) -> Vec<String> {
         };
         for (at, crossing) in plan.arguments.iter().enumerate() {
             if *crossing == Crossing::ErasedInMemory {
-                storage.push(format!(
-                    "{}.arg{at}.storage = alloca {{ i32, i64 }}, align 8",
-                    name(*value)
-                ));
+                lines.extend(frame.abi(
+                    format!("{}.arg{at}.storage", name(*value)),
+                    "{ i32, i64 }",
+                    Some(8),
+                )?);
             }
         }
     }
-    storage
+    Ok(())
 }

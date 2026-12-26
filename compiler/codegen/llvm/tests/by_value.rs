@@ -902,3 +902,75 @@ fn a_record_that_cannot_cross_by_value_is_refused_by_name() {
         );
     }
 }
+
+/// `[super m]` passes a `struct objc_super`, the receiver and its class's
+/// superclass, by address. Its storage is the function's, issued by the
+/// frame-slot owner in the entry block, so a send in a loop reuses one slot
+/// instead of taking another sixteen bytes of stack each iteration.
+#[test]
+fn a_super_send_in_a_loop_takes_its_storage_from_the_entry_block() {
+    let binding = r#"
+declare module "objc:Mini" {
+  /** @ntsClass NSObject */
+  export class NSObject {
+    /** @ntsSelector init */
+    constructor();
+    /** @ntsSelector isEqual: */
+    isEqual(object: NSObject): boolean;
+  }
+}
+"#;
+    let source = r#"import { NSObject } from "objc:Mini";
+class Counted extends NSObject {
+  isEqual(object: NSObject): boolean {
+    let same = 0;
+    for (let i = 0; i < 3; i++) {
+      if (super.isEqual(object)) same++;
+    }
+    return same === 3;
+  }
+}
+export function run(): boolean {
+  const made = new Counted();
+  return made.isEqual(made);
+}
+"#;
+    let (_, prepared) = prepare("super-in-a-loop", binding, source);
+    assert!(
+        prepared.diagnostics.is_empty(),
+        "{:?}",
+        prepared.diagnostics
+    );
+    let llvm = nts_codegen_llvm::emit(&prepared.program, nts_codegen_llvm::Platform::APPLE_ARM64);
+    assert!(llvm.diagnostics.is_empty(), "{:?}", llvm.diagnostics);
+    let method: Vec<&str> = llvm
+        .text
+        .lines()
+        .skip_while(|line| !(line.starts_with("define") && line.contains("Counted__isEqual")))
+        .take_while(|line| *line != "}")
+        .collect();
+    let blocks: Vec<&[&str]> = method[1..]
+        .split_inclusive(|line| {
+            line.trim_start().starts_with("br ") || line.trim_start().starts_with("ret ")
+        })
+        .collect();
+    assert!(blocks.len() > 2, "{}", method.join("\n"));
+    let allocas = |block: &[&str]| {
+        block
+            .iter()
+            .filter(|line| line.contains(" = alloca "))
+            .map(|line| line.trim().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        allocas(blocks[0])
+            .iter()
+            .any(|line| line.ends_with(".super = alloca { ptr, ptr }")),
+        "{}",
+        method.join("\n")
+    );
+    for block in &blocks[1..] {
+        assert!(allocas(block).is_empty(), "{}", method.join("\n"));
+    }
+    assert!(llvm.text.contains("@objc_msgSendSuper"), "{}", llvm.text);
+}

@@ -65,8 +65,95 @@ b2:
   /hook has no frame slot %v99.task/);
   assert.throws(() => assertCensusFrameSlots(
     source.replace(hook("%v4.task", 1), ""), "llvm"),
+  /hook has no frame slot %v4.task/);
+  assert.throws(() => assertCensusFrameSlots(
+    source.replace(hook("%v4.task", 1), hook("%v4.task", 1).replace("i32 0,", "i32 1,")), "llvm"),
   /different entry and exit sites for %v4.task/);
   assert.throws(() => assertCensusFrameSlots(
     source.replace(hook("%v4.task", 0), "br label %b2"), "llvm"),
   /block frame hooks bypass a return/);
+});
+
+test("LLVM rejects an alloca the frame-slot owner did not issue", () => {
+  const storage = "ptrtoint (ptr getelementptr ({ i32, i64 }, ptr null, i32 1) to i64)";
+  const hook = (entering: number, bytes = storage) =>
+    `call void @nts_census_frame(ptr %v8.arg5.storage, i32 0, i64 ${bytes}, i32 ${entering})`;
+  const owned = `define double @run_5(double %v0) nounwind {
+b0:
+  %v8.arg5.storage = alloca { i32, i64 }, align 8
+  ${hook(1)}
+  %census.scope = call i64 @nts_census_site(i64 0)
+  store { i32, i64 } %v6, ptr %v8.arg5.storage, align 8
+  %v8 = call double @tagged_5(ptr byval({ i32, i64 }) align 8 %v8.arg5.storage)
+  ${hook(0)}
+  call i64 @nts_census_site(i64 %census.scope)
+  ret double %v8
+}`;
+  assert.equal(assertCensusFrameSlots(owned, "llvm"), 1);
+  // The same copy with neither hook, as emitted before the owner issued it.
+  assert.throws(() => assertCensusFrameSlots(owned.replace(`  ${hook(1)}\n`, "").replace(`  ${hook(0)}\n`, ""),
+    "llvm"), /unowned alloca %v8\.arg5\.storage/);
+  // Bytes are the alloca's own type, spelled as it spells it.
+  assert.throws(() => assertCensusFrameSlots(owned.replaceAll(storage, "16"), "llvm"),
+    /wrong size for %v8\.arg5\.storage/);
+  const array = owned.replaceAll("alloca { i32, i64 }, align 8", "alloca [16 x i8], align 16");
+  assert.throws(() => assertCensusFrameSlots(array, "llvm"), /wrong size for %v8\.arg5\.storage/);
+  assert.equal(assertCensusFrameSlots(array.replaceAll(storage, "16"), "llvm"), 1);
+});
+
+test("LLVM accepts an unhooked alloca only as a promotable register", () => {
+  const search = `define internal i64 @search(i32 %from, i32 %length) {
+entry:
+  %at = alloca i32, align 4
+  store i32 %from, ptr %at, align 4
+  br label %loop
+loop:
+  %pos = load i32, ptr %at, align 4
+  %next = add i32 %pos, 1
+  store i32 %next, ptr %at, align 4
+  %more = icmp ult i32 %next, %length
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 0
+}`;
+  assert.equal(assertCensusFrameSlots(search, "llvm"), 0);
+  assert.throws(() => assertCensusFrameSlots(
+    search.replace("ret i64 0", "call void @keep(ptr %at)\n  ret i64 0"), "llvm"), /unowned alloca %at/);
+  assert.throws(() => assertCensusFrameSlots(
+    search.replace("load i32, ptr %at", "load i64, ptr %at"), "llvm"), /unowned alloca %at/);
+  assert.throws(() => assertCensusFrameSlots(
+    search.replace("store i32 %next, ptr %at", "store ptr %at, ptr %at"), "llvm"), /unowned alloca %at/);
+  const blockSlot = `define i32 @read(i32 %input) {
+entry:
+  br label %body
+body:
+  %slot = alloca i32, align 4
+  store i32 %input, ptr %slot
+  %result = load i32, ptr %slot
+  ret i32 %result
+}`;
+  assert.throws(() => assertCensusFrameSlots(blockSlot, "llvm"),
+    /unowned alloca %slot: outside the entry block/);
+});
+
+test("LLVM pairs a slot outside the entry block within its own block", () => {
+  const hook = (entering: number) =>
+    `call void @nts_census_frame(ptr %h, i32 0, i64 ptrtoint (ptr getelementptr (%hop, ptr null, i32 1) to i64), i32 ${entering})`;
+  const adapter = `define internal void @invoke(ptr %block, i32 %a0) {
+  %owned = call i1 @nts_is_owner_thread()
+  br i1 %owned, label %here, label %carry
+carry:
+  %h = alloca %hop
+  ${hook(1)}
+  store i32 %a0, ptr %h
+  call void @nts_block_carry(ptr %block, ptr %h)
+  ${hook(0)}
+  ret void
+here:
+  call void @run(i32 %a0)
+  ret void
+}`;
+  assert.equal(assertCensusFrameSlots(adapter, "llvm"), 1);
+  assert.throws(() => assertCensusFrameSlots(adapter.replace(`  ${hook(0)}\n`, ""), "llvm"),
+    /unpaired frame slots at return/);
 });

@@ -617,6 +617,107 @@ int main(void) {
     }
 }
 
+/// System V passes an erased value that finds no registers left as a
+/// by-value copy on the stack; LLVM lowers it through a slot of the
+/// function's, which the census counts as unattributed frame storage for the
+/// call's activation. Its control has registers for the value and no slot.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_by_value_argument_copy_is_a_counted_frame_slot() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-abi-copy");
+    let project = source_project(
+        &scratch,
+        "/** @ntsAbi managed */
+declare function tagged_4(p0: string, p1: string, p2: string, p3: string, v: unknown, tail: string): number;
+/** @ntsAbi managed */
+declare function tagged_5(p0: string, p1: string, p2: string, p3: string, p4: string, v: unknown, tail: string): number;
+export function run_4(n: number): number {
+    return tagged_4(\"x\", \"x\", \"x\", \"x\", n, \"end\");
+}
+export function run_5(n: number): number {
+    return tagged_5(\"x\", \"x\", \"x\", \"x\", \"x\", n, \"end\");
+}
+",
+    );
+    let stubs = r#"#include <stdio.h>
+#include "nts_runtime.h"
+double tagged_4(NtsString *p0, NtsString *p1, NtsString *p2, NtsString *p3, NtsValue v, NtsString *tail) {
+    (void)p0; (void)p1; (void)p2; (void)p3;
+    return nts_value_number(v) + tail->length;
+}
+double tagged_5(NtsString *p0, NtsString *p1, NtsString *p2, NtsString *p3, NtsString *p4, NtsValue v, NtsString *tail) {
+    (void)p0; (void)p1; (void)p2; (void)p3; (void)p4;
+    return nts_value_number(v) + tail->length;
+}
+"#;
+    for (entry, slots, bytes) in [("run_4", 0, "0"), ("run_5", 1, "16")] {
+        let dir = scratch.join(entry);
+        emit(project.as_std_path(), &dir, "llvm", entry, true);
+        let source = std::fs::read_to_string(dir.join("program.ll")).unwrap();
+        assert_eq!(
+            source
+                .matches(".storage = alloca { i32, i64 }, align 8\n  call void @nts_census_frame(")
+                .count(),
+            slots,
+            "{entry}"
+        );
+        let stats = run_census_source(
+            &dir,
+            "program.ll",
+            &format!(
+                "{stubs}extern double {entry}(double);\nint main(void) {{\n    printf(\"%.2f\\n\", {entry}(3.75));\n}}\n"
+            ),
+            b"6.75\n",
+        );
+        let row = &stats["unattributed"];
+        assert_eq!(row["allocations"], slots.to_string(), "{entry}");
+        assert_eq!(row["allocated_bytes"], bytes, "{entry}");
+        assert_eq!(row["peak_live_bytes"], bytes, "{entry}");
+        assert_eq!(row["live_bytes"], "0", "{entry}");
+    }
+}
+
+/// Win64 passes a sixteen-byte value to C as the address of a copy in a
+/// scratch slot. The function's frame-slot owner issues the slot only where a
+/// call uses it, and the census counts it there; `emit` audits every alloca.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn win64_scratch_is_a_counted_frame_slot_only_where_a_call_uses_it() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-win64");
+    let project = repo_input::project("tests/programs/an-object-converted-to-a-string");
+    emit_on(
+        &project,
+        &scratch,
+        "llvm",
+        "arrays",
+        true,
+        &["--os", "windows"],
+    );
+    let source = std::fs::read_to_string(scratch.join("program.ll")).unwrap();
+    let body = |symbol: &str| {
+        source
+            .lines()
+            .skip_while(|line| {
+                !(line.starts_with("define") && line.contains(&format!(" @{symbol}(")))
+            })
+            .take_while(|line| *line != "}")
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let erased = body("__nts_fn_erased_2");
+    assert!(
+        erased.contains(
+            "%win64.a0 = alloca [16 x i8], align 16\n  call void @nts_census_frame(ptr %win64.a0, i32 0, i64 16, i32 1)"
+        ),
+        "{erased}"
+    );
+    let constructor = body("__nts_fn_Labelled__constructor_0");
+    assert!(
+        !constructor.is_empty() && !constructor.contains("win64"),
+        "{constructor}"
+    );
+}
+
 fn source_project(dir: &camino::Utf8Path, source: &str) -> camino::Utf8PathBuf {
     std::fs::write(dir.join("case.ts"), source).unwrap();
     let config = dir.join("tsconfig.json");
@@ -756,6 +857,18 @@ fn check_backend(
 }
 
 fn emit(project: &Path, dir: &camino::Utf8Path, backend: &str, entry: &str, census: bool) {
+    emit_on(project, dir, backend, entry, census, &[]);
+}
+
+/// [`emit`] for a target other than the host's, named by `target` flags.
+fn emit_on(
+    project: &Path,
+    dir: &camino::Utf8Path,
+    backend: &str,
+    entry: &str,
+    census: bool,
+    target: &[&str],
+) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nts"));
     command
         .arg(format!("emit-{backend}"))
@@ -770,7 +883,8 @@ fn emit(project: &Path, dir: &camino::Utf8Path, backend: &str, entry: &str, cens
             "--rc",
             "--out",
         ])
-        .arg(dir);
+        .arg(dir)
+        .args(target);
     if census {
         command.arg("--memory-census");
     }

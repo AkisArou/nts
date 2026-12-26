@@ -17,6 +17,7 @@ use nts_core::hir::{Callee, Func, HirType, OpKind, Program, ValueId};
 use nts_diagnostics::Diagnostic;
 
 use super::aggregate::{self, Crossing, Passing};
+use super::frames::{Frame, Slot};
 use super::{Platform, name, refuse, ty_of};
 
 /// A C string as an LLVM constant. Selectors and class names are identifier
@@ -65,8 +66,12 @@ fn lookup(
 }
 
 /// The runtime declarations and the lookups, when the program sends anything.
-pub(super) fn module(program: &Program, platform: Platform) -> Result<String, Diagnostic> {
-    let mut text = blocks(program, platform)?;
+pub(super) fn module(
+    program: &Program,
+    platform: Platform,
+    census: bool,
+) -> Result<String, Diagnostic> {
+    let mut text = blocks(program, platform, census)?;
     if !program.objc {
         return Ok(text);
     }
@@ -135,6 +140,29 @@ pub(super) fn module(program: &Program, platform: Platform) -> Result<String, Di
     Ok(text)
 }
 
+/// The `struct objc_super` each `[super m]` in `func` passes, one per send,
+/// issued by the function's frame-slot owner for the entry block.
+pub(super) fn super_storage(
+    func: &Func,
+    frame: &mut Frame<'_>,
+    lines: &mut Vec<String>,
+) -> Result<(), Diagnostic> {
+    for &value in func.blocks.iter().flat_map(|block| &block.ops) {
+        if let OpKind::Call {
+            callee: Callee::Native(target),
+            ..
+        } = &func.value(value).kind
+            && target
+                .send
+                .as_ref()
+                .is_some_and(|send| send.super_of.is_some())
+        {
+            lines.extend(frame.abi(format!("{}.super", name(value)), "{ ptr, ptr }", None)?);
+        }
+    }
+    Ok(())
+}
+
 /// `%out = call R (ptr, ptr, A...) @objc_msgSend(ptr %receiver, ptr %sel, A %a...)`.
 ///
 /// A record crosses as `native::call` passes one, with the receiver and the
@@ -185,8 +213,9 @@ pub(super) fn send(
     // the receiver goes.
     let (receiver, entry) = match &send.super_of {
         Some(class) => {
+            // Its storage is the function's, in the entry block
+            // (`super_storage`), so a send in a loop reuses it.
             let at = format!("{out}.super");
-            before.push(format!("{at} = alloca {{ ptr, ptr }}"));
             before.push(format!("store ptr {receiver}, ptr {at}"));
             before.push(format!(
                 "{at}.class = {}",
@@ -332,7 +361,7 @@ fn bound(program: &Program, symbol: &str) -> bool {
     clippy::too_many_lines,
     reason = "the block ABI and its copy/dispose entries share one descriptor"
 )]
-fn blocks(program: &Program, platform: Platform) -> Result<String, Diagnostic> {
+fn blocks(program: &Program, platform: Platform, census: bool) -> Result<String, Diagnostic> {
     let signatures = block_signatures(program);
     let mut text = String::new();
     // A block returning an object hands it back at +0, as ARC's caller
@@ -450,7 +479,7 @@ fn blocks(program: &Program, platform: Platform) -> Result<String, Diagnostic> {
         let _ = writeln!(text, "{line}");
     }
     for signature in signatures {
-        adapter(program, &mut text, signature, counted, platform)?;
+        adapter(program, &mut text, signature, (counted, census), platform)?;
         let encoding = format!("@{}.signature", block_descriptor_symbol(signature));
         let _ = writeln!(text, "{}", constant(&encoding, &block_encoding(signature)));
         let _ = writeln!(
@@ -512,7 +541,7 @@ fn adapter(
     program: &Program,
     text: &mut String,
     signature: &FnPointer,
-    counted: bool,
+    (counted, census): (bool, bool),
     platform: Platform,
 ) -> Result<(), Diagnostic> {
     let result = abi(&signature.result, platform);
@@ -559,7 +588,13 @@ fn adapter(
         );
         let _ = writeln!(text, "  br i1 %owned, label %here, label %carry");
         let _ = writeln!(text, "carry:");
-        let _ = writeln!(text, "  %h = alloca %{hop}");
+        // The carried arguments' record, on the calling host thread's stack
+        // for as long as this path runs: entered here and left at its return.
+        let site = Site::synthetic(program, "adapter");
+        let carried_record = Slot::abi("%h", &format!("%{hop}"), None, census);
+        for line in carried_record.declaration(site, platform)? {
+            let _ = writeln!(text, "  {line}");
+        }
         for (at, ty) in signature.parameters.iter().enumerate() {
             let _ = writeln!(
                 text,
@@ -602,6 +637,9 @@ fn adapter(
                 ]
             )?
         );
+        if let Some(line) = carried_record.leave(site, platform)? {
+            let _ = writeln!(text, "  {line}");
+        }
         let _ = writeln!(text, "  ret void");
         let _ = writeln!(text, "here:");
     }

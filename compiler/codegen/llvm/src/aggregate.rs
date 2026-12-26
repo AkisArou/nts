@@ -50,11 +50,13 @@
 //!   memory whole, as an erased value does.
 
 use crate::Platform;
+use crate::frames::Frame;
 use crate::runtime_call::Operand;
 use crate::target_abi::RuntimeAbi;
 use nts_core::hir::HirType;
 use nts_core::hir::layout::{native_place, native_shape};
 use nts_core::hir::native::{Pointee, Record, RecordKind, Scalar, Type};
+use nts_diagnostics::Diagnostic;
 
 /// How one record crosses a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,32 +599,36 @@ pub(crate) fn store_result(
 /// A record an entry point receives by value, as the parameters it arrives
 /// in, named after `name`, and the statements that put it in memory: the
 /// address is what the compiled function reads, as it reads every `ByValue`.
-/// A copy in memory is already one -- a `byval` pointer on System V.
+/// A copy in memory is already one -- a `byval` pointer on System V. The
+/// copy's storage is the entry point's, issued by its frame-slot owner.
 pub(crate) fn receive(
     passing: &Passing,
     record: &Record,
     platform: Platform,
     name: &str,
-    body: &mut Vec<String>,
-) -> Option<(Vec<String>, String)> {
-    let (size, align) = extent(record, platform)?;
+    (frame, body): (&mut Frame<'_>, &mut Vec<String>),
+) -> Result<Option<(Vec<String>, String)>, Diagnostic> {
+    let Some((size, align)) = extent(record, platform) else {
+        return Ok(None);
+    };
     let store = format!("{name}.store");
-    match passing {
-        Passing::Memory { .. } => Some((
+    let storage = format!("[{size} x i8]");
+    Ok(Some(match passing {
+        Passing::Memory { .. } => (
             vec![format!("{} {name}", parameter_types(passing)[0])],
             name.to_owned(),
-        )),
+        ),
         Passing::Homogeneous { .. } => {
             let ty = &parameter_types(passing)[0];
-            body.push(format!("{store} = alloca [{size} x i8], align {align}"));
+            body.extend(frame.abi(store.clone(), &storage, Some(align))?);
             body.push(format!(
                 "store {ty} {name}, ptr {store}, align {}",
                 eightbyte_align(align)
             ));
-            Some((vec![format!("{ty} {name}")], store))
+            (vec![format!("{ty} {name}")], store)
         }
         Passing::Registers(eightbytes) => {
-            body.push(format!("{store} = alloca [{size} x i8], align {align}"));
+            body.extend(frame.abi(store.clone(), &storage, Some(align))?);
             let mut parameters = Vec::new();
             for (at, eightbyte) in eightbytes.iter().enumerate() {
                 let part = format!("{name}.e{at}");
@@ -642,9 +648,9 @@ pub(crate) fn receive(
                     eightbyte_align(align)
                 ));
             }
-            Some((parameters, store))
+            (parameters, store)
         }
-    }
+    }))
 }
 
 /// A record's size and alignment on `platform`.

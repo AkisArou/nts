@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use crate::runtime_call::{self, DirectCallee, Operand, Site};
 
 use super::Emission as Program;
+use super::frames::{self, Frame};
 
 use nts_core::hir::native::{Family, GObjectThunk, GType, PropertyOperation, Type};
 use nts_core::hir::{Callee, ForeignClass, ForeignMethod, Func, HirType, OpKind, TemplateText};
@@ -1101,6 +1102,8 @@ fn emits(
         }
         // A signal that answers writes its handlers' result through a
         // location passed after the parameters, which the thunk returns.
+        let site = Site::function(func).with_gobject(support);
+        let mut frame = Frame::new(site, platform, program.census.is_some());
         let (returns, slot, answer) = if matches!(target.result, Type::Void) {
             ("void".to_owned(), String::new(), "  ret void\n".to_owned())
         } else {
@@ -1111,10 +1114,14 @@ fn emits(
                 "0"
             };
             let _ = write!(rest, ", ptr %r");
+            let declared = frames::indented(&frame.abi("%r", &ty, None)?);
             (
                 ty.clone(),
-                format!("  %r = alloca {ty}\n  store {ty} {zero}, ptr %r\n"),
-                format!("  %v = load {ty}, ptr %r\n  ret {ty} %v\n"),
+                format!("{declared}  store {ty} {zero}, ptr %r\n"),
+                format!(
+                    "  %v = load {ty}, ptr %r\n{}  ret {ty} %v\n",
+                    crate::left(&frame)?
+                ),
             )
         };
         let _ = writeln!(
@@ -1292,9 +1299,12 @@ fn get_by_name(program: &Program, platform: Platform) -> Result<String, Diagnost
             "ptr" => "null",
             _ => "0",
         };
+        let mut frame = Frame::new(Site::function(func), platform, program.census.is_some());
+        let declared = frames::indented(&frame.abi("%r", &value, None)?);
+        let left = crate::left(&frame)?;
         let _ = writeln!(
             out,
-            "define {value} @{thunk}(ptr %a0) nounwind {{\nentry:\n  %r = alloca {value}\n  store {value} {zero}, ptr %r\n\x20 call void (ptr, ptr, ...) @g_object_get(ptr %a0, ptr @{thunk}.name, ptr %r, ptr null)\n  %v = load {value}, ptr %r\n  ret {value} %v\n}}"
+            "define {value} @{thunk}(ptr %a0) nounwind {{\nentry:\n{declared}  store {value} {zero}, ptr %r\n\x20 call void (ptr, ptr, ...) @g_object_get(ptr %a0, ptr @{thunk}.name, ptr %r, ptr null)\n  %v = load {value}, ptr %r\n{left}  ret {value} %v\n}}"
         );
     }
     Ok(out)
@@ -1460,6 +1470,8 @@ fn entry_point(
     let mut parameters = Vec::new();
     let mut arguments = Vec::new();
     let mut body = String::new();
+    // The storage the entry's conversions take, left before its return.
+    let mut frame = Frame::new(Site::function(compiled), platform, program.census.is_some());
     // What the entry makes inside the callback and gives back before leaving
     // it, as the C backend's entry and both closure bridges do.
     let (mut copies, mut releases) = (String::new(), String::new());
@@ -1526,7 +1538,15 @@ fn entry_point(
             arguments.push(format!("{to_ty} %p{slot}"));
         }
     }
-    crate::entry_parameters::pad(program, compiled, &mut arguments, platform, &mut body)?;
+    crate::entry_parameters::pad(
+        program,
+        compiled,
+        &mut arguments,
+        platform,
+        &mut frame,
+        &mut body,
+    )?;
+    let left = crate::left(&frame)?;
     let want = method.signature.result.abi(platform.abi);
     let have = compiled.return_type.clone();
     let call = runtime_call::direct(
@@ -1543,7 +1563,7 @@ fn entry_point(
         out.push_str(&body);
         let _ = writeln!(
             out,
-            "  {runtime_0}\n{copies}  {call}\n{releases}  {runtime_1}\n  ret void\n}}",
+            "  {runtime_0}\n{copies}  {call}\n{releases}  {runtime_1}\n{left}  ret void\n}}",
             runtime_0 = runtime_call::call(
                 Site::function(compiled),
                 platform,
@@ -1567,7 +1587,8 @@ fn entry_point(
         out.push_str(&body);
         let _ = writeln!(
             out,
-            "  {runtime_0}\n{copies}  %r = {call}\n{releases}  {runtime_1}",
+            "  {runtime_0}\n{copies}  %r = {call}\n{releases}  {runtime_1}{}",
+            frames::continued(&frame.leave()?),
             runtime_0 = runtime_call::call(
                 Site::function(compiled),
                 platform,

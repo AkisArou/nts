@@ -67,6 +67,7 @@ pub(super) fn pad(
     source: &Func,
     arguments: &mut Vec<String>,
     platform: crate::Platform,
+    frame: &mut crate::frames::Frame<'_>,
     lines: &mut String,
 ) -> Result<(), nts_diagnostics::Diagnostic> {
     let extra = program.entry_parameters.extra(source);
@@ -85,6 +86,7 @@ pub(super) fn pad(
         &types,
         platform,
         "%entry",
+        frame,
         &mut before,
     )?);
     for line in before {
@@ -120,7 +122,20 @@ pub(super) fn printers(
         }
         let mut args = vec!["ptr %receiver".to_owned()];
         let mut before = String::new();
-        pad(program, function, &mut args, platform, &mut before)?;
+        let mut frame = crate::frames::Frame::new(
+            crate::runtime_call::Site::function(function),
+            platform,
+            program.census.is_some(),
+        );
+        pad(
+            program,
+            function,
+            &mut args,
+            platform,
+            &mut frame,
+            &mut before,
+        )?;
+        let left = crate::frames::indented(&frame.leave()?);
         let target = crate::runtime_call::DirectCallee::global(
             crate::runtime_call::Site::function(function),
             platform,
@@ -128,7 +143,7 @@ pub(super) fn printers(
         )?;
         let _ = writeln!(
             text,
-            "define internal ptr @{}(ptr %receiver) nounwind {{\nentry:\n{before}  %answer = {}\n  ret ptr %answer\n}}",
+            "define internal ptr @{}(ptr %receiver) nounwind {{\nentry:\n{before}  %answer = {}\n{left}  ret ptr %answer\n}}",
             adapter,
             crate::runtime_call::direct("ptr", &target, args.join(", "))
         );

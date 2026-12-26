@@ -6,7 +6,12 @@ use super::{
 };
 use nts_codegen_common::string_concat::ColdCopies;
 use nts_core::hir::layout;
+use std::fmt::Write as _;
 
+/// One `alloca` this emitter places, and in a census build the hooks that
+/// count it for as long as it is live. Every `alloca` the backend emits comes
+/// from here or, for a scalar the optimizer promotes, from [`register`]; the
+/// census auditor (`tooling/bench/census-frames.ts`) rejects any other.
 pub(super) struct Slot {
     name: String,
     storage: String,
@@ -25,13 +30,20 @@ impl Slot {
     }
 
     fn counted_type(name: String, ty: &str, site: Option<u32>) -> Self {
-        Self::new(
-            name,
-            ty,
-            8,
-            format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to i64)"),
-            site,
-        )
+        Self::new(name, ty, 8, size_of(ty), site)
+    }
+
+    /// Storage of type `ty`, spelled as the `alloca` spells it, with the
+    /// alignment it states, if any: an ABI copy, scratch or record that a
+    /// call or entry needs and no census site owns. A census build counts it
+    /// as unattributed frame storage.
+    pub(super) fn abi(name: impl Into<String>, ty: &str, align: Option<u32>, census: bool) -> Self {
+        Self {
+            name: name.into(),
+            storage: align.map_or_else(|| ty.to_owned(), |align| format!("{ty}, align {align}")),
+            bytes: size_of(ty),
+            site: census.then_some(0),
+        }
     }
 
     pub(super) fn string_fragment(name: String, census: bool) -> Self {
@@ -53,14 +65,25 @@ impl Slot {
         )
     }
 
+    /// The `alloca` and, in a census build, the hook that enters it, on the
+    /// line after it.
+    pub(super) fn declaration(
+        &self,
+        site: Site<'_>,
+        platform: Platform,
+    ) -> Result<Vec<String>, Diagnostic> {
+        let mut lines = vec![format!("{} = alloca {}", self.name, self.storage)];
+        lines.extend(self.hook(site, platform, true)?);
+        Ok(lines)
+    }
+
     pub(super) fn declare(
         &self,
         func: &Func,
         platform: Platform,
         lines: &mut Vec<String>,
     ) -> Result<(), Diagnostic> {
-        lines.push(format!("{} = alloca {}", self.name, self.storage));
-        lines.extend(self.hook(func, platform, true)?);
+        lines.extend(self.declaration(Site::function(func), platform)?);
         Ok(())
     }
 
@@ -69,24 +92,34 @@ impl Slot {
         func: &Func,
         platform: Platform,
     ) -> Result<Option<String>, Diagnostic> {
-        self.hook(func, platform, false)
+        self.leave(Site::function(func), platform)
+    }
+
+    /// The hook that leaves the slot, before a `ret` of the function that
+    /// declared it; nothing outside a census build.
+    pub(super) fn leave(
+        &self,
+        site: Site<'_>,
+        platform: Platform,
+    ) -> Result<Option<String>, Diagnostic> {
+        self.hook(site, platform, false)
     }
 
     fn hook(
         &self,
-        func: &Func,
+        site: Site<'_>,
         platform: Platform,
         entering: bool,
     ) -> Result<Option<String>, Diagnostic> {
         self.site
-            .map(|site| {
+            .map(|census| {
                 runtime_call::call(
-                    Site::function(func),
+                    site,
                     platform,
                     "nts_census_frame",
                     &[
                         Operand::new("ptr", self.name.clone()),
-                        Operand::new("i32", site.to_string()),
+                        Operand::new("i32", census.to_string()),
                         Operand::new("i64", self.bytes.clone()),
                         Operand::new("i32", u32::from(entering).to_string()),
                     ],
@@ -94,6 +127,93 @@ impl Slot {
             })
             .transpose()
     }
+}
+
+/// The frame-slot owner of one function this emitter defines: every slot the
+/// function's lowering asks for, declared with its census hook where it is
+/// asked for, and left at each of the function's returns.
+pub(super) struct Frame<'a> {
+    site: Site<'a>,
+    platform: Platform,
+    census: bool,
+    slots: Vec<Slot>,
+}
+
+impl<'a> Frame<'a> {
+    pub(super) fn new(site: Site<'a>, platform: Platform, census: bool) -> Self {
+        Self {
+            site,
+            platform,
+            census,
+            slots: Vec::new(),
+        }
+    }
+
+    /// Declare `slot` for the whole activation: its `alloca` and entering
+    /// hook, which the caller places in the entry block.
+    pub(super) fn hold(&mut self, slot: Slot) -> Result<Vec<String>, Diagnostic> {
+        let lines = slot.declaration(self.site, self.platform)?;
+        self.slots.push(slot);
+        Ok(lines)
+    }
+
+    /// ABI storage of type `ty`, spelled as its `alloca` spells it (see
+    /// [`Slot::abi`]), for the whole activation.
+    pub(super) fn abi(
+        &mut self,
+        name: impl Into<String>,
+        ty: &str,
+        align: Option<u32>,
+    ) -> Result<Vec<String>, Diagnostic> {
+        self.hold(Slot::abi(name, ty, align, self.census))
+    }
+
+    /// The hooks that leave every slot, before one of the function's `ret`s.
+    pub(super) fn leave(&self) -> Result<Vec<String>, Diagnostic> {
+        self.slots
+            .iter()
+            .map(|slot| slot.leave(self.site, self.platform))
+            .filter_map(Result::transpose)
+            .collect()
+    }
+}
+
+/// A synthesized function's lines as body text, each indented on its own line.
+pub(super) fn indented(lines: &[String]) -> String {
+    let mut text = String::new();
+    for line in lines {
+        let _ = writeln!(text, "  {line}");
+    }
+    text
+}
+
+/// The same lines, each begun on a new line, for text a `writeln!` ends.
+pub(super) fn continued(lines: &[String]) -> String {
+    let mut text = String::new();
+    for line in lines {
+        let _ = write!(text, "\n  {line}");
+    }
+    text
+}
+
+/// The census's byte count for an `alloca` of `ty`: the literal for a byte
+/// array, otherwise LLVM's own size of the type as spelled. The auditor ties
+/// the two textually, with no layout arithmetic of its own.
+fn size_of(ty: &str) -> String {
+    ty.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(" x i8]"))
+        .filter(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+        .map_or_else(
+            || format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to i64)"),
+            str::to_owned,
+        )
+}
+
+/// A scalar variable a hand-written helper keeps in memory only until the
+/// optimizer promotes it: never storage, so never hooked. The census auditor
+/// accepts it only while every use is a whole load or store of `ty`.
+pub(super) fn register(name: &str, ty: &str, align: u32) -> String {
+    format!("{name} = alloca {ty}, align {align}")
 }
 
 pub(super) fn prologue(program: &Emission<'_>, func: &Func, cold_copies: &ColdCopies) -> Vec<Slot> {
