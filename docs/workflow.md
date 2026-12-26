@@ -1779,7 +1779,9 @@ slots and memory (the step table's `ownTemporary`, above). The step proves
 its runner admitted exactly that temporary, and the capture is removed when the step ends
 whatever its verdict; `rust-inputs.coverage.json` in the run keeps the
 decision. A local capture from `check.ts rerun ... --trace-rust-inputs`
-is checked with `node tooling/gate/rust-input-coverage.ts <trace> <reports>`,
+holds Cargo's and each test binary's raw capture (`*.raw.gz`), the binaries'
+execution receipts and their manifest (`executions.json`), Cargo's artifact
+report, the doctest calls and the observer receipt, and no index. It is checked with `node tooling/gate/rust-input-coverage.ts <trace> <reports>`,
 and decided again from its reports with `--reports <reports>`.
 
 Selection consumes the same canonical graph as explicit post-run validation.
@@ -1842,11 +1844,10 @@ rather than the uncompressed file size alone, determines this representation.
 Stopped exec capture retains argv and environment under one combined kernel
 string budget, with a separate per-string limit. Native storage grows only with
 observed bytes and lives through serialization. The shared protocol owner
-supplies native limits and finite hex-frame and raw/index row bounds. Raw
-observation version 7 and attributed index version 10 accept these larger rows;
-older versions retain their original row bound. Null, unreadable and truncated
-vectors remain explicit facts; an unavailable environment cannot certify a
-child loader receipt.
+supplies native limits and finite hex-frame and raw row bounds. Raw
+observation version 7 accepts these larger rows; older versions retain their
+original row bound. Null, unreadable and truncated vectors remain explicit
+facts; an unavailable environment cannot certify a child loader receipt.
 
 The observer records attempted filesystem operations with fresh task image,
 cwd and process birth facts. Continuing a notification establishes neither its
@@ -1856,30 +1857,32 @@ recorded process identity. An input-free canceled exit may remain an explicitly
 unattributed terminal fact; it grants no image or input. Simultaneously live
 byte facts have independent bounded storage through serialization.
 
-The attributed index groups every attempt's original pathname and descriptor
-subjects with its notification identity, scalar arguments and actual cwd.
+Coverage derives each attempt's attribution once, in memory, straight from
+the raw: it groups the attempt's original pathname and descriptor subjects with
+its notification identity, scalar arguments and actual cwd, and writes no index.
 Pathnames retain their unnormalized spelling and pathname/dirfd argument
 positions; lexical normalization cannot replace kernel component order through
 symlinks. A cwd change updates subsequent anchors while preserving the source
 already bound to that invocation. Actual image or argv changes remain distinct
 observations, and an entered doctest is not entered again after a chdir.
 
-The index footer identifies the compressed raw artifact by digest and length.
+A test binary's execution receipt identifies its compressed raw artifact by
+digest and length; validation refuses a raw that differs from its receipt, and
+the validation report's footer repeats the raw's identity and terminal status.
 The prepared observer receipt identifies its executable, source digest and ELF
 ABI. A coverage consumer authenticates both receipts against retained evidence
 before interpreting platform flags. Missing or unsupported ABI evidence keeps
 the interpretation unknown. Scalar open/openat flags describe only the requested
 access; openat2's uncaptured structure remains unknown. Path-only and
 directory-only descriptor requests grant neither a later enumeration nor a
-content read, and temporary-file creation retains its write role. A legacy
-normalized index must be rederived from raw records rather than treated as
-anchored evidence.
+content read, and temporary-file creation retains its write role.
 
-Raw artifacts and attributed line records are compressed and published after
-their output owners finish. Consumers stream bounded records and accept an
-index only after checking its version, attribution, completion counts, native
-drain and compressed-stream completion. Partial artifacts describe an
-incomplete census. An observation failure is INSTRUMENT and cannot erase a
+Raw artifacts are compressed and published after their output owners finish.
+The traced tests read only a raw's header and terminal record, in one streaming
+pass that also hashes the compressed bytes, to write its execution receipt. The
+coverage validator streams every bounded record once, and accepts the raw only
+after checking its version, attribution, attempt count, native drain and
+compressed-stream completion. Partial artifacts describe an incomplete census. An observation failure is INSTRUMENT and cannot erase a
 completed failed Rust assertion or Cargo's failed compile or doctest outcome.
 The census keeps the existing product and step bounds.
 
@@ -1887,7 +1890,7 @@ The decision report counts setup attempts and subjects discharged by a declared
 input, literal argument or authenticated execution fact. It retains full
 normalized details for every uncovered subject and unresolved probe. Its footer
 accounts for retained and discharged subjects separately; the reader rejects
-inconsistent totals. The independently authenticated raw stream retains every
+inconsistent totals. The raw stream, bound to its execution receipt, retains every
 attempt, including those represented only by counts in the decision report.
 
 ## The machine

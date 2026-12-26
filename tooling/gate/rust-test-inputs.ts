@@ -242,8 +242,9 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
     if(row.kind!=='attempt')return;
     counts.attempts++;
     if(canceledLifetime(row)){counts.terminalFacts++;return emit({kind:'terminal-fact',fact:row});}
-    // observe() has already refused an unreadable cwd: decode it once per attempt.
-    const image=phases.observe(row),cwd=byteFactText(row.cwd,'actual cwd'),out:InputIndexRow[]=[];
+    // observe() decodes the attempt's cwd once; the image it returns always
+    // carries this attempt's cwd, since a changed cwd makes a new image.
+    const image=phases.observe(row),cwd=image.cwd,out:InputIndexRow[]=[];
     if(observer&&!observerBound&&row.tgid===root){
       if(byteFactText(row.image,'root observer image')!==observer.observedPath)fail('raw root image does not match observer receipt');
       observerBound=true;

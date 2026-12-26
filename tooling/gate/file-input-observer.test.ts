@@ -999,11 +999,20 @@ test('raw versions retain their row bounds, including headers, and the terminal 
     else assert.equal((await readObservationTerminal(file)).terminal.complete,true);
   }
   // Many records across many decompressed chunks, each record's boundary at
-  // every offset of a chunk in turn: the last one is still the terminal.
+  // every offset of a chunk in turn: the last one is still the terminal, and
+  // the header and that terminal are the only records the terminal read parses.
+  const parses=async<T>(read:()=>Promise<T>):Promise<{value:T;count:number}>=>{
+    const parse=JSON.parse;let count=0;
+    JSON.parse=((...args:unknown[])=>{count++;return Reflect.apply(parse,JSON,args) as unknown;}) as typeof JSON.parse;
+    try{const value=await read();return {value,count};}finally{JSON.parse=parse;}
+  };
   for(const width of [1,7,4093]){
     const many=[header,rows[1],...Array.from({length:4000},(_,fd)=>padded({...inherited,fd},200+width+fd%13)),...rows.slice(-2)];
     const file=write('terminal-many-'+width,many);
-    assert.deepEqual(await readObservationTerminal(file),await readFileObservation(file,()=>{}),String(width));
+    const terminal=await parses(()=>readObservationTerminal(file)),full=await parses(()=>readFileObservation(file,()=>{}));
+    assert.deepEqual(terminal.value,full.value,String(width));
+    assert.equal(full.count,many.length,'the counter sees every record a full read parses');
+    assert.equal(terminal.count,2,'the terminal read parses only the header and the terminal record');
   }
   await assert.rejects(readObservationTerminal(write('terminal-unended',rows.slice(0,-1))),/incomplete census/);
   await assert.rejects(readObservationTerminal(write('terminal-undrained',[...rows.slice(0,-1),{...end,drainComplete:false}])),/incomplete census/);
