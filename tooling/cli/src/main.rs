@@ -3400,7 +3400,13 @@ fn dump_regions(tsconfig: &CompilationProject, view: MemoryView) -> Result<()> {
     }
     for call in &regions.calls {
         match &call.verdict {
-            Ok(()) => println!("site     {} -> {}", call.caller, call.callee),
+            // The legacy call-region rewrite's own placements: the memory
+            // analysis's plan does not yet own a call's arrival, so each is
+            // listed with that reason rather than left implicit.
+            Ok(()) => println!(
+                "legacy   {} -> {}: served by the call-region rewrite; the memory plan owns no call arrival",
+                call.caller, call.callee
+            ),
             Err(refusal) => println!(
                 "refused  {} -> {}: {} (in {})",
                 call.caller, call.callee, refusal.reason, refusal.function

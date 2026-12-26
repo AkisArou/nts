@@ -1,0 +1,14 @@
+ideal 4
+allocated 128
+because four operations: the release of each round's region handle, which is
+because its reset. Every pair, both its leaves, the array and the array's grown
+because storage are made in that round's region (`hir::memory`'s cohort proof):
+because each is held only by the round's own objects, holds nothing else, and is
+because named only by the round's allocations and loads out of them, none live
+because into the next round. Those names are immortal to ownership, so building,
+because pushing and reading count nothing, and the teardown that would be one
+because release per object is the reset.
+because
+because Allocations: four rounds of nine pairs and eighteen leaves, the array and
+because its three grown backings (four, eight and sixteen slots), made in their
+because rounds' regions, and four handles, one per round.

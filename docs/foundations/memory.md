@@ -151,7 +151,7 @@ that could prove.**
 |---|---|---|---|
 | registers | no object at all | none | built |
 | stack frame | dies before its function returns | a store or two | the shared memory analysis places objects and bounded strings when their instances cannot overlap |
-| cohort region | survives exactly until a chosen reset in a caller | a pointer bump; nothing at death | built per call; per site is the next step |
+| cohort region | survives exactly until a chosen reset | a pointer bump; nothing at death | built per loop iteration from the analysis's plan, and per call by the older call-region rewrite until the plan covers a call's arrival |
 | counted heap | everything else | an allocation, counts, a free at zero | built |
 | immortal | the whole run (literals, constant data) | nothing | built |
 
@@ -327,11 +327,9 @@ reclaimed memory. nts's cycle collector walks references, so a reset proof must
 cover the runtime too: no cycle candidate, collector work list, weak structure
 or traced field can reach reclaimed storage, or those edges are cleared first.
 Source-level last use alone is not a proof. A use after reset is caught at
-run time today: under ASan regions keep no blocks and free lists stop
-recycling, and under `NTS_POISON` a reset fills its blocks with a pattern and
-checks membership. Checking at reset that no cycle candidate or collector work
-list points into the region is the next instrument
-([plan](../plan.md#from-the-bun-and-scriptc-studies)).
+run time: under ASan regions keep no blocks and free lists stop recycling, and
+under `NTS_POISON` a reset fills its blocks with a pattern, checks membership,
+and aborts if a buffered cycle candidate lies in the region or points into it.
 
 ### A region needs two proofs
 
@@ -348,6 +346,38 @@ the counted heap:
   it. In a loop that leaves one survivor per iteration, a dead temporary in each
   iteration's region that still points at the previous survivor keeps every
   earlier region alive, while the program's live data stays small.
+
+### A loop iteration's cohort
+
+The analysis proves a cohort for one iteration of a natural loop
+(`hir::memory`'s cohort proof), from the same solved graph, lifetimes and
+collector roots that frame placement reads. Only a site whose frame proof
+failed for its repetition or its storage bound alone is considered: any other
+obligation is a route out of its frame, and so out of any iteration. A
+considered site joins only with a witness against each route below, and
+otherwise keeps the heap with the obstacle named in the memory report:
+
+| route out of the iteration | the obligation that closes it |
+|---|---|
+| returned, stored in a module binding, raised, handed to the runtime (a callback, a promise reaction) | bound to its own frame, with no other obligation |
+| walked by the collector | no collector root reaches it |
+| stored in an object the iteration did not make | every slot that may hold a member belongs to a member |
+| holding an object the iteration did not make | every slot of a member holds members or immortal objects |
+| carried to the next iteration or past the loop in a value | no value naming a member is live into the block each iteration enters, and the block dominates every hold |
+| named by a value reference counting could release after the reset | each value naming a member is a member or a field or element load from one |
+| suspended in an await or a yield | its function does not suspend; a generator's state crosses a yield only in its frame object, which the iteration did not make |
+| dropped or overwritten before the iteration ends | a site repeated within the iteration is stored once per instance: appended, or the only write of a field made once per holder |
+| an array shrunk, overwritten, or grown outside its window | a member array is only read, measured and appended to by a member append, and no other function names it |
+
+A backing store a member array grows is bounded by doubling growth. An
+iteration with no repeated site stays on the heap: one object's region costs
+more than its free. Placement makes the region's handle first in the block each
+iteration enters once, brackets each member's allocation in a window that
+makes it the active region, and holds the handle after the last read of
+anything a member made; reference counting's release of the handle is the
+reset, on every normal and exceptional path. A value that names a member is
+immortal to ownership, so no release follows the reset. A function holding a
+cohort is never also a call region's callee.
 
 A site's home is fixed at compile time. A run-time quota that sent a region
 site to the heap when full would need both homes' counting code at every use,

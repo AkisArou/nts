@@ -309,3 +309,25 @@ export function reactsAfterEachRound(count: number): number {
 export function reactionsSeen(): number {
   return reacted;
 }
+
+// A builder whose loop owns its batches, its result read and dropped: the
+// call is what a legacy call region would serve, and it must not, or the
+// round's handle would be made inside that region. One owner per site.
+function buildsAfterBatches(size: number): Leaf {
+  let total = 0;
+  for (let round = 0; round < 4; round++) {
+    const xs: Pair[] = [];
+    for (let i = 0; i < size; i++) {
+      xs.push(new Pair(new Leaf(round + i), new Leaf(round - i)));
+    }
+    for (let i = 0; i < xs.length; i++) {
+      total = (total + xs[i]!.left.value) | 0;
+    }
+  }
+  return new Leaf(total);
+}
+
+export function readsAfterBatches(count: number): number {
+  const leaf = buildsAfterBatches(bounded(count));
+  return leaf.value;
+}

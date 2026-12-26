@@ -1,0 +1,18 @@
+ideal 124
+allocated 124
+because the counting the round's objects owe on the heap, and nothing else:
+because each round's array, nine pairs and eighteen leaves released (112 over
+because four rounds); each carried pair retained when it is carried and released
+because when the next round replaces it or `work` returns; and the two leaves of
+because the first pair, which lives in `work`'s frame, released when it dies.
+because Building owes nothing -- each leaf's birth reference moves into its
+because pair, each pair's into the array -- and the reads borrow.
+because
+because Carrying a pair into the next round is the one difference from
+because `a-batch-dies-with-its-round`. A value names a round's object at the
+because next round's start, so no round's objects all die together, and every
+because one stays on the counted heap.
+because
+because Allocations: four rounds of nine pairs, eighteen leaves, the array and
+because its three grown backings (four, eight and sixteen slots). The first
+because pair and its leaves are in `work`'s frame.

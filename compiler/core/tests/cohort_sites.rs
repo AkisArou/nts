@@ -177,3 +177,38 @@ fn every_route_out_of_the_iteration_keeps_its_site_on_the_heap() {
     // A pair holding a leaf made before the loop.
     refused(&prepared, "holdsAnOlderLeaf", "made outside the cohort");
 }
+
+#[test]
+fn a_function_a_cohort_owns_is_never_also_a_served_call() {
+    let prepared = prepared();
+    // The builder's own loop owns each batch.
+    assert!(makes_a_handle(&prepared, "buildsAfterBatches"));
+    // Its caller reads and drops its result, the shape a call region serves:
+    // refused, since the round's handle would be made inside that region.
+    let call = prepared
+        .regions
+        .calls
+        .iter()
+        .find(|call| call.caller == "readsAfterBatches" && call.callee == "buildsAfterBatches")
+        .expect("the call is a call-region candidate");
+    assert!(
+        call.verdict
+            .as_ref()
+            .is_err_and(|refusal| refusal.reason.contains("nts_region_")),
+        "{:?}",
+        call.verdict
+    );
+    // No call region's clone holds a cohort's window: one owner per site.
+    for func in &prepared.program.funcs {
+        let windows = func.blocks.iter().flat_map(|block| &block.ops).any(|op| {
+            matches!(&func.values[op.0 as usize].kind,
+                    hir::OpKind::Call { callee: hir::Callee::External(name), .. }
+                    if name == "nts_region_enter")
+        });
+        assert!(
+            !(windows && func.name.contains("#region")),
+            "{} is a call region's clone with a cohort window",
+            func.name
+        );
+    }
+}
