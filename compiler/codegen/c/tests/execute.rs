@@ -1555,6 +1555,69 @@ int main(void) {{
 }
 
 #[test]
+fn a_transitive_store_keeps_frame_fields_live() {
+    let harness = format!(
+        r#"{CHECK}
+double throughCall(double);
+double directStore(double);
+
+int main(void) {{
+    check("direct store", directStore(1), 609);
+    check("through call on the positive path", throughCall(1), 609);
+    check("through call on the negative path", throughCall(-1), 708);
+    check("no store on zero", throughCall(0), 9);
+    return failures ? 1 : 0;
+}}
+"#
+    );
+    let Some(output) = build_and_run_transformed(
+        "a-transitive-store-keeps-frame-fields-live",
+        &harness,
+        hir::Memory::ReferenceCounting,
+        Host::None,
+        |program| {
+            let function = program
+                .funcs
+                .iter()
+                .find(|f| f.name == "throughCall")
+                .unwrap();
+            assert!(
+                function.blocks.iter().flat_map(|b| &b.ops).any(|&v| {
+                    matches!(function.value(v).kind, hir::OpKind::Call {
+                    callee: hir::Callee::Direct(ref name), ..
+                } if name.contains("storeThroughCall"))
+                }),
+                "the transitive store must still be a call"
+            );
+            assert!(
+                function.blocks.iter().flat_map(|b| &b.ops).any(|&v| {
+                    let op = function.value(v);
+                    let hir::HirType::Managed(hir::ManagedType::Object(ty)) = &op.ty else {
+                        return false;
+                    };
+                    matches!(op.kind, hir::OpKind::ObjectNew { frame: true })
+                        && program.layouts.iter().any(|layout| {
+                            layout.types.contains(ty)
+                                && layout.fields.iter().any(|field| {
+                                    field.ty == hir::HirType::Managed(hir::ManagedType::String)
+                                })
+                        })
+                }),
+                "the fixture needs a frame object with a reference field"
+            );
+        },
+    ) else {
+        return;
+    };
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn a_store_gives_up_the_reference_the_slot_was_holding() {
     // A field is a slot with an owner. Writing it takes a reference to what goes
     // in and drops the one to what comes out, and the second half is the half

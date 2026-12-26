@@ -13,7 +13,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Home, Reason, Report, SiteId};
-use crate::hir::{Callee, OpKind, Program, ValueId, escape, undominated_names};
+use crate::hir::{Callee, OpKind, Program, ValueId, liveness, undominated_names};
 
 /// The physical storage the lifetime proof can authorize at a live producer.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,15 +66,8 @@ impl FramePlan {
 /// These are placement obligations because a rejected site can become a
 /// collector candidate and so invalidate other sites' frame proofs.
 pub(super) fn release_obligations(program: &Program) -> Vec<FxHashSet<ValueId>> {
-    let by_name: FxHashMap<_, _> = program
-        .funcs
-        .iter()
-        .map(|func| (func.name.as_str(), escape::stores_into(func)))
-        .collect();
-    let stores = |callee: &Callee| match callee {
-        Callee::Direct(name) => Some(by_name.get(name.as_str()).cloned().unwrap_or_default()),
-        _ => None,
-    };
+    let relations = liveness::StoreRelations::of(program);
+    let stores = |callee: &Callee| relations.get(callee);
     program
         .funcs
         .iter()

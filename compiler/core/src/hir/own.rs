@@ -101,7 +101,7 @@ pub struct Summaries {
     consumes: ReferenceConsumption,
     /// `(what, into)` parameter slots each function stores, by function name.
     /// See [`Summaries::stores_of`].
-    stores: rustc_hash::FxHashMap<String, Vec<(u32, u32)>>,
+    stores: super::liveness::StoreRelations,
     /// Shared point-sensitive slot facts and their interprocedural contracts.
     slots: slots::Summaries,
     /// Globals holding a zero before anything runs, by index.
@@ -152,11 +152,8 @@ impl Summaries {
     /// (`liveness::analyze_with`). Known for a direct call; `None` for a
     /// dispatch, whose bodies need not agree.
     #[must_use]
-    pub fn stores_of(&self, callee: &super::Callee) -> Option<Vec<(u32, u32)>> {
-        match callee {
-            super::Callee::Direct(name) => Some(self.stores.get(name).cloned().unwrap_or_default()),
-            _ => None,
-        }
+    pub fn stores_of(&self, callee: &super::Callee) -> Option<&[(u32, u32)]> {
+        self.stores.get(callee)
     }
 
     /// Whether a function returns a stack-rooted handle with no count: its
@@ -394,12 +391,7 @@ pub(super) fn summarize_with_foreign_counts(
             .filter(|name| !lent.contains(name.as_str()))
             .collect(),
         stack_returns: returning_from_the_stack(program, &lent),
-        stores: program
-            .funcs
-            .iter()
-            .map(|func| (func.name.clone(), super::escape::stores_into(func)))
-            .filter(|(_, pairs)| !pairs.is_empty())
-            .collect(),
+        stores: super::liveness::StoreRelations::of(program),
         consumes: reference_consumption_with(program, layouts, &lent, exit),
     }
 }

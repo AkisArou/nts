@@ -143,11 +143,90 @@ pub(super) fn analyze_with_additional_uses(
     )
 }
 
-/// What a call's callee stores of its arguments into its other arguments, as
-/// `(what, into)` argument slots -- `escape::stores_into`, read off the body
-/// -- or `None` where that is not known here, which [`object_names_with`] answers
-/// by assuming any argument may go into any other.
-pub(super) type CalleeStores<'a> = dyn Fn(&Callee) -> Option<Vec<(u32, u32)>> + 'a;
+/// Which arguments a callee can store into which others, or `None` if
+/// every reference argument has to be treated as a possible destination.
+pub(super) type CalleeStores<'a> = dyn Fn(&Callee) -> Option<&'a [(u32, u32)]> + 'a;
+
+/// Both frame placement and RC ask this question on the HIR they receive.
+/// Direct calls compose their stores to a fixpoint, including recursive
+/// calls. The relation is independent of which allocation sites are framed.
+#[derive(Debug)]
+pub(super) struct StoreRelations(FxHashMap<String, Vec<(u32, u32)>>);
+
+impl StoreRelations {
+    pub(super) fn of(program: &super::Program) -> Self {
+        let funcs = &program.funcs;
+        let by_name: FxHashMap<_, _> = funcs
+            .iter()
+            .enumerate()
+            .filter(|(_, func)| !func.blocks.is_empty())
+            .map(|(index, func)| (func.name.as_str(), index))
+            .collect();
+        let mut relations = vec![Vec::new(); funcs.len()];
+        let mut callers = vec![Vec::new(); funcs.len()];
+        let mut queued = vec![false; funcs.len()];
+        let mut pending = VecDeque::new();
+
+        for (index, func) in funcs.iter().enumerate() {
+            if func.blocks.is_empty()
+                || func
+                    .params
+                    .iter()
+                    .filter(|p| p.ty.may_hold_a_reference())
+                    .take(2)
+                    .count()
+                    < 2
+            {
+                continue;
+            }
+            queued[index] = true;
+            pending.push_front(index);
+            for &value in func.blocks.iter().flat_map(|block| &block.ops) {
+                if let OpKind::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } = &func.value(value).kind
+                    && let Some(&callee) = by_name.get(name.as_str())
+                {
+                    callers[callee].push(index);
+                }
+            }
+        }
+
+        while let Some(index) = pending.pop_front() {
+            queued[index] = false;
+            let stores = |callee: &Callee| match callee {
+                Callee::Direct(name) => by_name
+                    .get(name.as_str())
+                    .map(|&callee| relations[callee].as_slice()),
+                _ => None,
+            };
+            let next = parameter_stores(&funcs[index], &stores);
+            if next != relations[index] {
+                relations[index] = next;
+                for &caller in &callers[index] {
+                    if !std::mem::replace(&mut queued[caller], true) {
+                        pending.push_back(caller);
+                    }
+                }
+            }
+        }
+
+        Self(
+            by_name
+                .into_iter()
+                .map(|(name, index)| (name.to_owned(), std::mem::take(&mut relations[index])))
+                .collect(),
+        )
+    }
+
+    pub(super) fn get(&self, callee: &Callee) -> Option<&[(u32, u32)]> {
+        match callee {
+            Callee::Direct(name) => self.0.get(name).map(Vec::as_slice),
+            _ => None,
+        }
+    }
+}
 
 /// [`analyze`], told what each callee stores where, so a frame object passed
 /// to a call is named by the argument it goes into rather than by all of them.
@@ -507,7 +586,7 @@ fn object_names_using(
     callee_stores: &CalleeStores<'_>,
     control: &mut Control<'_>,
 ) -> Result<FxHashMap<ValueId, Vec<ValueId>>, Failure> {
-    let edges = name_edges(func, callee_stores, control)?;
+    let edges = name_edges(func, callee_stores, false, control)?.names;
     let mut named: FxHashMap<ValueId, FxHashSet<ValueId>> = FxHashMap::default();
     let mut pending = VecDeque::new();
     control.take(func.values.len())?;
@@ -552,15 +631,230 @@ fn object_names_using(
     Ok(result)
 }
 
+/// A parameter's name follows its views and projections. A relation is
+/// published only if its path includes a store, so ordinary borrows and
+/// joins alone do not claim that a callee writes anything.
+fn parameter_stores(func: &Func, callee_stores: &CalleeStores<'_>) -> Vec<(u32, u32)> {
+    let control = &mut Control { charge: None };
+    let Ok(graph) = name_edges(func, callee_stores, true, control) else {
+        unreachable!("building unmetered name edges cannot fail");
+    };
+    if graph.writes.is_empty() {
+        return Vec::new();
+    }
+    let params: Vec<_> = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .filter_map(|&id| {
+            let op = func.value(id);
+            match op.kind {
+                OpKind::Param(slot) if op.ty.may_hold_a_reference() => Some((id, slot)),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut pairs = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut pending = Vec::new();
+    for &(root, what) in &params {
+        seen.clear();
+        pending.push((root, false));
+        while let Some((id, stored)) = pending.pop() {
+            if !seen.insert((id, stored)) {
+                continue;
+            }
+            pending.extend(
+                graph.names[id.0 as usize]
+                    .iter()
+                    .map(|&name| (name, stored)),
+            );
+            if !stored && let Some(writes) = graph.writes.get(&id) {
+                pending.extend(writes.iter().map(|&into| (into, true)));
+            }
+        }
+        pairs.extend(params.iter().filter_map(|&(id, into)| {
+            (what != into && seen.contains(&(id, true))).then_some((what, into))
+        }));
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
+struct NameEdges {
+    names: Vec<FxHashSet<ValueId>>,
+    /// Store edges in the summary walk, where they distinguish a store from
+    /// merely carrying or borrowing a value. Empty for an ordinary names walk.
+    writes: FxHashMap<ValueId, Vec<ValueId>>,
+}
+
+fn name_source(kind: &OpKind) -> Option<ValueId> {
+    match *kind {
+        OpKind::FieldGet { object, .. } | OpKind::OpenFieldGet { object, .. } => Some(object),
+        OpKind::ArrayGet { array, .. } => Some(array),
+        OpKind::SharedFieldGet { value, .. } => Some(value),
+        OpKind::ViewOfClass { view, .. } => Some(view),
+        _ => super::carried_source(kind),
+    }
+}
+
+/// A store through a view or projection also names the value from which we
+/// got that storage. The reverse links are used at stores only. In particular
+/// a phi doesn't make its unrelated incoming operands names of one another.
+#[derive(Default)]
+struct StoreTargets {
+    owners: FxHashMap<ValueId, Vec<ValueId>>,
+    arriving: Option<FxHashMap<ValueId, Vec<ValueId>>>,
+}
+
+impl StoreTargets {
+    fn of<'a>(
+        &'a mut self,
+        func: &Func,
+        target: ValueId,
+        control: &mut Control<'_>,
+    ) -> Result<&'a [ValueId], Failure> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.owners.entry(target) {
+            let mut owners = Vec::new();
+            let mut pending = vec![target];
+            let mut seen = FxHashSet::default();
+            while let Some(id) = pending.pop() {
+                control.take(1)?;
+                if !seen.insert(id) {
+                    continue;
+                }
+                owners.push(id);
+                match &func.value(id).kind {
+                    OpKind::BlockParam(_) => {
+                        if self.arriving.is_none() {
+                            control.take(func.blocks.len())?;
+                            for block in &func.blocks {
+                                control
+                                    .take(super::operands_of_terminator(&block.terminator).len())?;
+                            }
+                        }
+                        if let Some(incoming) = self
+                            .arriving
+                            .get_or_insert_with(|| super::rc::last_use::arriving(func))
+                            .get(&id)
+                        {
+                            control.take(incoming.len())?;
+                            pending.extend(incoming);
+                        }
+                    }
+                    OpKind::Call { callee, args, .. }
+                        if !matches!(callee, Callee::Native(_) | Callee::External(_)) =>
+                    {
+                        control.take(args.len())?;
+                        pending.extend(
+                            args.iter()
+                                .copied()
+                                .filter(|&arg| func.value(arg).ty.may_hold_a_reference()),
+                        );
+                    }
+                    kind => pending.extend(name_source(kind)),
+                }
+            }
+            entry.insert(owners);
+        }
+        Ok(&self.owners[&target])
+    }
+}
+
+impl NameEdges {
+    /// A managed call or dispatch can move a name between its arguments:
+    /// through the callee's known store pairs, or, where those are unknown,
+    /// from any argument into any other that can hold a reference. A
+    /// reference result may name every argument.
+    fn call(
+        &mut self,
+        func: &Func,
+        targets: &mut StoreTargets,
+        value: ValueId,
+        callee_stores: &CalleeStores<'_>,
+        summarize: bool,
+        control: &mut Control<'_>,
+    ) -> Result<(), Failure> {
+        let op = func.value(value);
+        let OpKind::Call { callee, args, .. } = &op.kind else {
+            unreachable!("name edges of a call are read off a call");
+        };
+        control.take(1)?;
+        if let Some(pairs) = callee_stores(callee) {
+            control.take(pairs.len())?;
+            for &(what, into) in pairs {
+                if let (Some(&stored), Some(&target)) =
+                    (args.get(what as usize), args.get(into as usize))
+                    && func.value(target).ty.may_hold_a_reference()
+                {
+                    self.store(func, targets, stored, target, summarize, control)?;
+                }
+            }
+        } else {
+            for (what, &stored) in args.iter().enumerate() {
+                control.take(args.len().saturating_add(1))?;
+                for (into, &target) in args.iter().enumerate() {
+                    if what != into && func.value(target).ty.may_hold_a_reference() {
+                        self.store(func, targets, stored, target, summarize, control)?;
+                    }
+                }
+            }
+        }
+        if op.ty.may_hold_a_reference() {
+            control.take(args.len())?;
+            for &kept in args {
+                self.names[kept.0 as usize].insert(value);
+            }
+        }
+        Ok(())
+    }
+
+    fn store(
+        &mut self,
+        func: &Func,
+        targets: &mut StoreTargets,
+        stored: ValueId,
+        into: ValueId,
+        summarize: bool,
+        control: &mut Control<'_>,
+    ) -> Result<(), Failure> {
+        let mut link = |id| {
+            self.names[stored.0 as usize].insert(id);
+            if summarize {
+                self.writes.entry(stored).or_default().push(id);
+            }
+        };
+        match &func.value(into).kind {
+            OpKind::BlockParam(_) | OpKind::Call { .. } => {}
+            kind if name_source(kind).is_none() => {
+                control.take(1)?;
+                link(into);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let owners = targets.of(func, into, control)?;
+        control.take(owners.len())?;
+        for &id in owners {
+            link(id);
+        }
+        Ok(())
+    }
+}
+
 fn name_edges(
     func: &Func,
     callee_stores: &CalleeStores<'_>,
+    summarize: bool,
     control: &mut Control<'_>,
-) -> Result<Vec<FxHashSet<ValueId>>, Failure> {
-    // Build the actual alias edges once. A call's store summary is immutable
-    // during this analysis, so it need not be read again during propagation.
+) -> Result<NameEdges, Failure> {
     control.take(func.values.len())?;
-    let mut edges = vec![FxHashSet::default(); func.values.len()];
+    let mut graph = NameEdges {
+        names: vec![FxHashSet::default(); func.values.len()],
+        writes: FxHashMap::default(),
+    };
+    let mut targets = StoreTargets::default();
     for block in &func.blocks {
         control.take(
             block
@@ -572,51 +866,46 @@ fn name_edges(
         for &value in &block.ops {
             let op = &func.values[value.0 as usize];
             match &op.kind {
-                OpKind::Erase { value: inner, .. }
-                | OpKind::Unerase { value: inner, .. }
-                | OpKind::FieldView { value: inner, .. }
-                | OpKind::Convert(inner) => {
-                    edges[inner.0 as usize].insert(value);
-                }
                 OpKind::FieldSet {
-                    object: container,
+                    object: into,
+                    value: stored,
+                    ..
+                }
+                | OpKind::OpenFieldSet {
+                    object: into,
                     value: stored,
                     ..
                 }
                 | OpKind::ArraySet {
-                    array: container,
+                    array: into,
                     value: stored,
                     ..
+                }
+                | OpKind::PromiseSubscribe {
+                    promise: into,
+                    reaction: stored,
+                    ..
                 } => {
-                    edges[stored.0 as usize].insert(*container);
+                    graph.store(func, &mut targets, *stored, *into, summarize, control)?;
                 }
-                OpKind::FieldGet {
-                    object: container, ..
-                }
-                | OpKind::ArrayGet {
-                    array: container, ..
-                } if op.ty.may_hold_a_reference() => {
-                    edges[container.0 as usize].insert(value);
-                }
-                // A store a callee makes is a store too. Known store slots
-                // connect only those arguments; otherwise any argument may
-                // go into any reference-holding argument. A reference result
-                // may name every argument. External/native retained arguments
-                // escape instead, and are never frame-local.
-                OpKind::Call { callee, args, .. }
+                // Opaque/native retention crosses the frame boundary and
+                // cannot receive a frame object. Managed calls and dispatch
+                // can instead transfer a name between caller arguments.
+                OpKind::Call { callee, .. }
                     if !matches!(callee, Callee::External(_) | Callee::Native(_)) =>
                 {
-                    call_name_edges(
-                        func,
-                        &mut edges,
-                        value,
-                        callee,
-                        args,
-                        callee_stores,
-                        control,
-                    )?;
+                    graph.call(func, &mut targets, value, callee_stores, summarize, control)?;
                 }
-                _ => {}
+                kind => {
+                    if let Some(source) = super::carried_source(kind).or_else(|| {
+                        op.ty
+                            .may_hold_a_reference()
+                            .then(|| name_source(kind))
+                            .flatten()
+                    }) {
+                        graph.names[source.0 as usize].insert(value);
+                    }
+                }
             }
         }
         let incoming: Vec<(BlockId, &[ValueId])> = match &block.terminator {
@@ -633,51 +922,12 @@ fn name_edges(
         for (target, args) in incoming {
             control.take(args.len())?;
             for (&param, &argument) in func.blocks[target.0 as usize].params.iter().zip(args) {
-                edges[argument.0 as usize].insert(param);
+                graph.names[argument.0 as usize].insert(param);
             }
         }
     }
 
-    Ok(edges)
-}
-
-fn call_name_edges(
-    func: &Func,
-    edges: &mut [FxHashSet<ValueId>],
-    value: ValueId,
-    callee: &Callee,
-    args: &[ValueId],
-    callee_stores: &CalleeStores<'_>,
-    control: &mut Control<'_>,
-) -> Result<(), Failure> {
-    control.take(1)?;
-    if let Some(pairs) = callee_stores(callee) {
-        control.take(pairs.len())?;
-        for (what, into) in pairs {
-            if let (Some(kept), Some(container)) =
-                (args.get(what as usize), args.get(into as usize))
-                && func.values[container.0 as usize].ty.may_hold_a_reference()
-            {
-                edges[kept.0 as usize].insert(*container);
-            }
-        }
-    } else {
-        for (what, &kept) in args.iter().enumerate() {
-            control.take(args.len().saturating_add(1))?;
-            for (into, &container) in args.iter().enumerate() {
-                if what != into && func.values[container.0 as usize].ty.may_hold_a_reference() {
-                    edges[kept.0 as usize].insert(container);
-                }
-            }
-        }
-    }
-    if func.values[value.0 as usize].ty.may_hold_a_reference() {
-        control.take(args.len())?;
-        for kept in args {
-            edges[kept.0 as usize].insert(value);
-        }
-    }
-    Ok(())
+    Ok(graph)
 }
 
 /// Values a block defines: its operations and its own parameters.
@@ -1282,14 +1532,83 @@ pub(in crate::hir) mod tests {
                 .get(&at)
                 .is_some_and(|roots| roots.contains(&ValueId(1)))
         };
-        let into_the_receiver = |_: &crate::hir::Callee| Some(vec![(1, 0)]);
+        let into_the_receiver = |_: &crate::hir::Callee| Some(&[(1_u32, 0_u32)][..]);
         assert!(names_item(&into_the_receiver, ValueId(0)), "the holder");
         assert!(names_item(&into_the_receiver, ValueId(3)), "the read");
-        let nothing = |_: &crate::hir::Callee| Some(Vec::new());
+        let nothing = |_: &crate::hir::Callee| Some(&[][..]);
         assert!(
             !names_item(&nothing, ValueId(3)),
             "a callee that keeps nothing"
         );
+    }
+
+    #[test]
+    fn stores_propagate_around_a_mutual_recursion_cycle() {
+        let function = |name: &str, callee: &str, args: Vec<ValueId>, writes: bool| {
+            let mut func = branching();
+            func.name = name.to_owned();
+            func.return_type = HirType::Void;
+            func.params[0].ty = HirType::Erased;
+            let mut item = func.params[0].clone();
+            item.name = "item".to_owned();
+            func.params.push(item);
+            func.values = (0..2)
+                .map(|slot| Op {
+                    kind: OpKind::Param(slot),
+                    ty: HirType::Erased,
+                    origin: origin(),
+                })
+                .collect();
+            let void = |kind| Op {
+                kind,
+                ty: HirType::Void,
+                origin: origin(),
+            };
+            func.values.push(void(OpKind::Call {
+                callee: Callee::Direct(callee.to_owned()),
+                args,
+                frame: None,
+            }));
+            if writes {
+                func.values.push(void(OpKind::FieldSet {
+                    object: ValueId(0),
+                    field: 0,
+                    value: ValueId(1),
+                }));
+            }
+            func.blocks = vec![Block {
+                params: Vec::new(),
+                ops: if writes {
+                    vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)]
+                } else {
+                    vec![ValueId(0), ValueId(1), ValueId(2)]
+                },
+                terminator: Terminator::Return(None),
+            }];
+            func
+        };
+
+        // Only write has a store instruction. delegate turns (1, 0) into
+        // (0, 1) by swapping its arguments. The swapped pair also has to
+        // reach write, and then the original pair has to reach delegate.
+        let mut program = crate::hir::Program {
+            funcs: vec![
+                function("write", "delegate", vec![ValueId(0), ValueId(1)], true),
+                function("delegate", "write", vec![ValueId(1), ValueId(0)], false),
+            ],
+            ..crate::hir::Program::default()
+        };
+        let writer = Callee::Direct("write".to_owned());
+        let delegate = Callee::Direct("delegate".to_owned());
+        let stores = StoreRelations::of(&program);
+        assert_eq!(stores.get(&writer), Some(&[(0, 1), (1, 0)][..]));
+        assert_eq!(stores.get(&delegate), Some(&[(0, 1), (1, 0)][..]));
+
+        // The same cycle with the store removed converges to empty.
+        program.funcs[0].blocks[0].ops.pop();
+        let stores = StoreRelations::of(&program);
+        assert_eq!(stores.get(&writer), Some(&[][..]));
+        assert_eq!(stores.get(&delegate), Some(&[][..]));
     }
 
     /// A frame object stays live for as long as anything names it. Without
