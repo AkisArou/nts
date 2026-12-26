@@ -29,7 +29,7 @@ function fixture(t: TestContext) {
   miss("a.1", "hir-compare", 9 * GiB + 3);
   miss("b.1", "local-gate", 12 * GiB + 7);
   appendLog(line, { kind: "nested-forecast-miss", id: "e.1", key: "local-gate", what: "a script\nwith\ttabs", excess_bytes: GiB, peak_bytes: 13 * GiB, at: "2026-12-25T18:40:00.000Z" });
-  appendLog(line, { kind: "start", id: "c.1", what: "unrelated start" });
+  appendLog(line, { kind: "start", id: "c.1", what: "unrelated start", at: "2026-12-25T18:41:00.000Z" });
   const tree = (name: string, jobs: { key: string; peak: number }[]) => {
     const file = join(root, name, "gate-costs", COST_HISTORY_NAME);
     mkdirSync(join(root, name), { recursive: true });
