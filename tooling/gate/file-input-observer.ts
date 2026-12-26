@@ -84,9 +84,11 @@ export function fileObserverBirth(binary:string,pid:number,env:NodeJS.ProcessEnv
   if(result.status!==0||!/^\d+$/.test(birth)||birth==='0')throw Error('file input observer: recorder process identity unavailable: '+result.stderr);
   return birth;
 }
+// A fatal decoder keeps no state between whole-buffer decodes: one serves every fact.
+const UTF8=new TextDecoder('utf-8',{fatal:true});
 export function byteFactText(fact:ByteFact,purpose:string):string{
   if(fact.error||fact.truncated||fact.null)throw Error('file input observer: '+purpose+' is unreadable, null or truncated');
-  try{return new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(fact.hex,'hex'));}
+  try{return UTF8.decode(Buffer.from(fact.hex,'hex'));}
   catch(error){throw Error('file input observer: '+purpose+' is not UTF-8',{cause:error});}
 }
 function object(value:unknown):Record<string,unknown>{
@@ -99,7 +101,7 @@ function exitStatus(exit:unknown,signal:unknown):boolean{
   return integer(exit)&&exit>=-1&&exit<=255&&natural(signal)&&signal<128&&(signal===0?exit>=0:exit===-1);
 }
 export function byteFact(value:unknown):value is ByteFact{
-  const row=object(value);return typeof row.hex==='string'&&/^(?:[0-9a-f]{2})*$/.test(row.hex)&&integer(row.error)&&row.error>=0&&typeof row.truncated==='boolean'&&typeof row.null==='boolean';
+  const row=object(value);return typeof row.hex==='string'&&row.hex.length%2===0&&/^[0-9a-f]*$/.test(row.hex)&&integer(row.error)&&row.error>=0&&typeof row.truncated==='boolean'&&typeof row.null==='boolean';
 }
 function pathResolution(value:unknown,task:{tid:number;tgid:number}):boolean{
   const row=object(value);
@@ -187,7 +189,7 @@ export type CaptureArtifact={sha256:string;bytes:number};
 export async function readFileObservation(file:string,visit:(row:ObservationRow)=>void|Promise<void>):Promise<{terminal:ObservationEnd;artifact:CaptureArtifact}>{
   let start=false,version:ObservationStart['version']|undefined,end:ObservationEnd|undefined,attempts=0,root:number|undefined,exited:RootExit|undefined;
   let readerRecipe:string|null|undefined,readerEnded=false,unreadableAttempt=false;
-  const consume=async(value:unknown)=>{
+  const consume=(value:unknown):void|Promise<void>=>{
     const row=readObservationRow(value);
     if(end)throw Error('file input observer: data follows completion');
     if(!start){if(row.kind!=='start')throw Error('file input observer: missing header');start=true;version=row.version;readerRecipe=row.imageReaderRecipe;
@@ -220,7 +222,7 @@ export async function readFileObservation(file:string,visit:(row:ObservationRow)
       end=row;
     }
     // Later rows can depend on the attempt we cannot hand to the visitor.
-    if(!unreadableAttempt)await visit(row);
+    if(!unreadableAttempt)return visit(row);
   };
   const artifact=await readCompressedRecords(file,consume,header=>OBSERVATION_ROW_BOUNDS.get(Number(object(header).version))!);
   // Missing census evidence takes precedence over bad facts, which take
@@ -247,8 +249,8 @@ export async function readCompressedRecords(file:string,visit:(value:unknown)=>v
       if(size>limit)throw Error('file input observer: record exceeds bounded row size');
       const tail=chunk.subarray(start,at),line=pending.length?Buffer.concat([...pending,tail],size):tail;
       pending=[];pendingBytes=0;start=at+1;
-      const value=JSON.parse(line.toString('utf8')) as unknown;
-      await visit(value);
+      // A visitor that answers synchronously costs no promise per row.
+      const value=JSON.parse(line.toString('utf8')) as unknown,step=visit(value);if(step)await step;
       if(header){limit=rowBound(value);header=false;}
     }
     if(start<chunk.length){pending.push(chunk.subarray(start));pendingBytes+=chunk.length-start;}

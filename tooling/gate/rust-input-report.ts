@@ -19,7 +19,7 @@ function object(value:unknown):Row{
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Rust input report: expected object');
   return value as Row;
 }
-export function rustInputReportPool(emit:(row:unknown)=>Promise<void>){
+export function rustInputReportPool(emit:(row:unknown)=>void|Promise<void>){
   const seen=new Map<string,string>();
   const intern=async(value:unknown)=>{
     const text=JSON.stringify(value);if(text===undefined)throw Error('Rust input report: undefined table value');

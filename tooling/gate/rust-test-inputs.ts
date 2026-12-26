@@ -154,7 +154,7 @@ export class RustInputPhases{
   request(row:InputAttempt,image:Image):InputIndexExecRequest|undefined{
     if(!row.exec)return;
     if(row.syscall!=='execve'&&row.syscall!=='execveat')fail('exec arguments have no exec syscall');
-    const request:InputIndexExecRequest={kind:'exec-request',attempt:row.id,image:image.id,pid:row.tgid,birth:row.birth,cwd:image.cwd,canceled:row.canceled,syscall:row.syscall,entry:structuredClone(row.exec)};
+    const request:InputIndexExecRequest={kind:'exec-request',attempt:row.id,image:image.id,pid:row.tgid,birth:row.birth,cwd:image.cwd,canceled:row.canceled,syscall:row.syscall,entry:row.exec};
     this.requests.delete(key(row.tgid,row.birth));
     if(!row.canceled)this.requests.set(key(row.tgid,row.birth),request);
     return request;
@@ -234,15 +234,16 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
   const phases=new RustInputPhases(options.root,options.target,options.doctestCalls),counts=emptyCounts();
   let root:number|undefined,observerBound=false;
   await emit({kind:'index-start',mechanism:'seccomp-user-notification',outcomes:'unknown',target:options.target??null,observer});
-  const capture=await readFileObservation(options.raw,async row=>{
+  const capture=await readFileObservation(options.raw,row=>{
     if(row.kind==='start'&&(row.imageReaderRecipe??null)!==(observer?.imageReader?.sha256??null))fail('raw image-reader recipe differs from observer receipt');
-    if(row.kind==='image-reader-end'){await emit(row);return;}
+    if(row.kind==='image-reader-end')return emit(row);
     if(row.kind==='root-start'){root=row.root;phases.start(row.root);return;}
-    if(row.kind==='inherited'){counts.inherited++;await emit(row);return;}
+    if(row.kind==='inherited'){counts.inherited++;return emit(row);}
     if(row.kind!=='attempt')return;
     counts.attempts++;
-    if(canceledLifetime(row)){counts.terminalFacts++;await emit({kind:'terminal-fact',fact:row});return;}
-    const image=phases.observe(row);
+    if(canceledLifetime(row)){counts.terminalFacts++;return emit({kind:'terminal-fact',fact:row});}
+    // observe() has already refused an unreadable cwd: decode it once per attempt.
+    const image=phases.observe(row),cwd=byteFactText(row.cwd,'actual cwd'),out:InputIndexRow[]=[];
     if(observer&&!observerBound&&row.tgid===root){
       if(byteFactText(row.image,'root observer image')!==observer.observedPath)fail('raw root image does not match observer receipt');
       observerBound=true;
@@ -252,9 +253,9 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
       const {args,...context}=image;
       void args;
       if(row.imageLoader)imageLoaderBound(row.imageLoader,image,phases.boundRequest);
-      await emit({kind:'execution',...context,argvRaw:row.argvRead?row.argv.hex:'',...(row.imageLoader?{imageLoader:row.imageLoader}:{})});
+      out.push({kind:'execution',...context,argvRaw:row.argvRead?row.argv.hex:'',...(row.imageLoader?{imageLoader:row.imageLoader}:{})});
     }
-    const request=phases.request(row,image);if(request){counts.execRequests++;await emit(request);}
+    const request=phases.request(row,image);if(request){counts.execRequests++;out.push(request);}
     const subjects:InputSubject[]=[],probes:InputIndexProbe[]=[];
     const probe=(probeKind:string,raw:string,error:number,fd?:number,rawPath?:string)=>{probes.push({probeKind,raw,error,...(fd===undefined?{}:{fd}),...(rawPath===undefined?{}:{rawPath})});};
     const descriptor=(fd:InputAttempt['dirfds'][number],pathArgument?:InputAttempt['paths'][number])=>{
@@ -277,10 +278,10 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
       }
       let anchor:InputPathAnchor;
       if(isAbsolute(name))anchor={kind:'absolute'};
-      else if(path.dirfdArg<0)anchor={kind:'cwd',path:byteFactText(row.cwd,'actual cwd')};
+      else if(path.dirfdArg<0)anchor={kind:'cwd',path:cwd};
       else{
         const fd=row.dirfds.find(fd=>fd.arg===path.dirfdArg);if(!fd)fail('missing path directory descriptor');
-        if(fd.fd===-100)anchor={kind:'cwd',path:byteFactText(row.cwd,'actual cwd')};
+        if(fd.fd===-100)anchor={kind:'cwd',path:cwd};
         else{
           const absent=!row.canceled&&fd.target.error===osConstants.errno.ENOENT;
           if(fd.fd<0||absent){probe('invalid-dirfd',path.value.hex,fd.target.error,fd.fd);continue;}
@@ -304,12 +305,13 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
       subjects.push({kind:'path',arg:path.arg,dirfdArg:path.dirfdArg,name,raw:path.value.hex,anchor,...(resolution?{resolution}:{})});
     }
     if(!row.paths.length)for(const fd of row.dirfds)descriptor(fd);
-    for(const subject of subjects)readSubject(subject,byteFactText(row.cwd,'actual cwd'),row.args,row,observer,row);
+    for(const subject of subjects)readSubject(subject,cwd,row.args,row,observer,row);
     for(const value of probes)readProbe(value);
     counts.observations+=subjects.length;counts.probes+=probes.length;
     const {id,tid,tgid,ppid,birth,parentBirth}=row;
-    await emit({kind:'observation',...image.phase,attempt:{id,tid,tgid,ppid,birth,parentBirth},cwd:byteFactText(row.cwd,'actual cwd'),args:row.args,
+    out.push({kind:'observation',...image.phase,attempt:{id,tid,tgid,ppid,birth,parentBirth},cwd,args:row.args,
       operation:row.operation,syscall:row.syscall,outcome:'unknown',image:image.id,canceled:row.canceled,subjects,probes});
+    return deliver(out,emit);
   });
   if(observer){
     if(!observerBound)fail('raw capture has no matching observer entry');
@@ -318,13 +320,18 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
   phases.finish();await emit({kind:'index-complete',terminal:capture.terminal,raw:{path:options.raw,...capture.artifact},counts});
 }
 
+/** Hands one attempt's rows to the consumer in order; a consumer that answers
+ * synchronously costs no promise. */
+function deliver(rows:readonly InputIndexRow[],emit:(row:InputIndexRow)=>void|Promise<void>,from=0):void|Promise<void>{
+  for(let at=from;at<rows.length;at++){const step=emit(rows[at]!);if(step)return step.then(()=>deliver(rows,emit,at+1));}
+}
 
 function indexObject(value:unknown):Record<string,unknown>{
   if(!value||typeof value!=='object'||Array.isArray(value))fail('malformed input record');
   return value as Record<string,unknown>;
 }
 const integer=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value);
-const hex=(value:unknown):value is string=>typeof value==='string'&&/^(?:[0-9a-f]{2})*$/.test(value);
+const hex=(value:unknown):value is string=>typeof value==='string'&&value.length%2===0&&/^[0-9a-f]*$/.test(value);
 const absolute=(value:unknown):value is string=>typeof value==='string'&&isAbsolute(value)&&!value.includes('\0');
 const position=(value:unknown):value is number=>integer(value)&&value>=0&&value<6;
 function readSubject(value:unknown,cwd:string,args:readonly string[],request:{syscall:string;operation:string},observer:FileObserverReceipt|null,task:{tid:number;tgid:number}):InputSubject{

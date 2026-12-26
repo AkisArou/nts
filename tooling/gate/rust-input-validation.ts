@@ -49,6 +49,7 @@ export function runtimeAssessmentScope(root:string,assessment:RuntimeSubjectAsse
  * Resolve raw component order first, then check every recorded component's
  * own required role. Outside components remain explicit gaps for a separately
  * bound external protocol; an outside spelling cannot bypass source claims. */
+type RuntimeSubjectValidator=ReturnType<typeof runtimeSubjectValidator>;
 export function runtimeSubjectValidator(root:string,snapshot:InputSnapshot,options:{capturedIdentities?:boolean;memoizeClaims?:boolean}={}){
   const claims=compileRuntimeRepositoryClaims(root,snapshot,{memoize:options.memoizeClaims??true}),anchor=runtimeSourceAnchor(root);
   return {matchingStatistics:claims.statistics,assess(row:RuntimeObservation,subject:InputSubject,observer:FileObserverReceipt|null):RuntimeSubjectAssessment{
@@ -177,7 +178,7 @@ function runtimeExecutionDiagnostics(){
  * the raw's terminal drain and completion are checked. Product status and
  * setup work remain separate from runtime coverage. */
 export async function validateRustInputCapture(options:{capture:RustInputCapture;output:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;execution?:CaptureArtifact&{path:string};build?:CaptureArtifact&{path:string};memoizeClaims?:boolean;provenanceBoundary?:CapturedBoundaryFactory}){
-  const {capture}=options,validators=new Map<string,ReturnType<typeof runtimeSubjectValidator>>(),installed=new Map<string,ReturnType<typeof runtimeInstalledInputClassifier>>();
+  const {capture}=options,validators=new Map<string,RuntimeSubjectValidator>(),installed=new Map<string,ReturnType<typeof runtimeInstalledInputClassifier>>();
   const executions=runtimeExecutionDiagnostics();
   const executionRequests:ProbeRequest[]=[],requestsByAttempt=new Map<string,ProbeRequest>(),recentRequests=new Map<string,string>();
   const execution=options.execution?readRustTestExecution(options.execution):undefined,classifier=rustTestExecutionClassifier(execution,capture.root),images=new Map<number,InputIndexExecution>();
@@ -199,51 +200,32 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
   await durableRecordStream(options.output,async append=>{
     let batch:string[]=[],size=0;
     const flush=async()=>{if(size){const text=batch.join('');batch=[];size=0;await append(text);}};
-    const emit=async(value:unknown)=>{
+    // Rows wait in the batch until it fills: only a flush is asynchronous.
+    const emit=(value:unknown):void|Promise<void>=>{
       const line=JSON.stringify(value)+'\n',bytes=Buffer.byteLength(line);
       if(bytes>LEGACY_OBSERVATION_ROW_BYTES)throw Error('Rust input validation: report row exceeds bounded row size');
-      batch.push(line);size+=bytes;if(size>=64*1024)await flush();
+      batch.push(line);size+=bytes;if(size>=64*1024)return flush();
     };
     const pool=rustInputReportPool(emit);
     await emit({kind:'validation-start',version:7,retention:'uncovered-and-probes',raw:capture.raw,sourceRoot:capture.root,outcomes:'unknown',identityBasis:'capture-identity-or-labelled-history',
       provenance:{build:buildReference??null,execution:options.execution??null}});
     const {observer,...derivation}=capture;
-    await deriveInputTrace({...derivation,...(observer?{observer}:{})},async row=>{
-      if(row.kind==='index-complete'){complete=row;return;}
-      executions.observe(row);
-      if(row.kind==='exec-request'){
-        // Only a request's target and argv are read later: its environment,
-        // most of a request's bytes, is never kept past this row.
-        const {entry,...request}=row,retained:ProbeRequest={...request,entry:{target:{...entry.target},argv:{...entry.argv}}};
-        executionRequests.push(retained);requestsByAttempt.set(row.attempt,retained);
-        if(!row.canceled)recentRequests.set(taskIdentity(row.pid,row.birth),row.attempt);
-        return;
-      }
-      if(row.kind==='execution'){images.set(row.id,row);return;}
-      if(row.kind==='terminal-fact'){counts.terminalFacts++;return;}
-      if(row.kind!=='observation')return;
-      if(row.phase!=='test-runtime'&&row.phase!=='doctest-runtime'){
-        counts.setupAttempts++;return;
-      }
-      const source=row.source,inputs=source?options.targets.get(source):undefined;
-      if(!source||!inputs||inputs.target.source!==source)throw Error('Rust input validation: runtime source has no Cargo declaration: '+String(source));
-      if(row.phase==='test-runtime'&&!inputs.target.unitTests||row.phase==='doctest-runtime'&&!inputs.target.doctests)
-        throw Error('Rust input validation: target does not own '+row.phase+': '+source);
-      if(row.phase==='test-runtime'&&(!capture.target||capture.target.source!==source||capture.target.name!==inputs.target.name
-        ||JSON.stringify([...capture.target.kind].sort())!==JSON.stringify([...inputs.target.kind].sort())))
-        throw Error('Rust input validation: Cargo artifact target mismatch: '+source);
-      let validator=validators.get(source);
-      if(!validator){
-        validateReaderSourceObservations(inputs.snapshot,capture.root);
-        for(const fact of inputs.snapshot.observations)if(fact.environment)
-          await emit({kind:'project-host-observation',source,observation:fact.observation,environment:fact.environment,scope:'host-environment'});
-        for(const fact of inputs.snapshot.observations)if(fact.dependency)
-          await emit({kind:'project-installed-observation',source,observation:fact.observation,dependency:fact.dependency,scope:'installed-dependency'});
-        validator=runtimeSubjectValidator(capture.root,inputs.snapshot,{capturedIdentities:execution?.version===2||build.buildNamespace!==undefined,memoizeClaims:options.memoizeClaims??true});validators.set(source,validator);
-        installed.set(source,runtimeInstalledInputClassifier(capture.root,inputs.snapshot));
-      }
+    const opened=async(source:string,inputs:RuntimeTargetInputs):Promise<RuntimeSubjectValidator>=>{
+      validateReaderSourceObservations(inputs.snapshot,capture.root);
+      for(const fact of inputs.snapshot.observations)if(fact.environment)
+        await emit({kind:'project-host-observation',source,observation:fact.observation,environment:fact.environment,scope:'host-environment'});
+      for(const fact of inputs.snapshot.observations)if(fact.dependency)
+        await emit({kind:'project-installed-observation',source,observation:fact.observation,dependency:fact.dependency,scope:'installed-dependency'});
+      const validator=runtimeSubjectValidator(capture.root,inputs.snapshot,{capturedIdentities:execution?.version===2||build.buildNamespace!==undefined,memoizeClaims:options.memoizeClaims??true});validators.set(source,validator);
+      installed.set(source,runtimeInstalledInputClassifier(capture.root,inputs.snapshot));
+      return validator;
+    };
+    // An attempt whose subjects are all discharged is decided synchronously;
+    // only one that leaves report rows awaits their interning and writing.
+    const runtime=(row:RuntimeObservation,source:string,validator:RuntimeSubjectValidator):void|Promise<void>=>{
       counts.runtimeAttempts++;counts.probes+=row.probes.length;
       const image=images.get(row.image);if(image)classifier?.observe(row,image);
+      const reported:{assessment:RuntimeSubjectAssessment;scope:ReturnType<typeof runtimeAssessmentScope>;processProbe:ReturnType<typeof probeOf>}[]=[];
       for(const subject of row.subjects){
         counts.subjects++;
         const requirement=runtimeInputRequirement(row,subject,capture.observer);
@@ -276,12 +258,43 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
         if(!classification&&assessment.state==='uncovered'){
           counts.reportedSubjects++;
           const key=assessment.requirement.kind+':'+row.syscall;unresolvedByKind[key]=(unresolvedByKind[key]??0)+1;
-          const processProbe=image?probeOf(row,image,assessment):undefined;
-          await emit({kind:'runtime-subject',source,phase:row.phase,attempt:row.attempt,image:row.image,syscall:row.syscall,args:row.args,
-            ...(processProbe?{processProbe}:{}),...await pool.subject({...assessment,scope})});
+          reported.push({assessment,scope,processProbe:image?probeOf(row,image,assessment):undefined});
         }
       }
-      if(row.probes.length)await emit({kind:'runtime-probes',source,phase:row.phase,attempt:row.attempt,probes:row.probes,outcome:'unknown'});
+      if(!reported.length&&!row.probes.length)return;
+      return (async()=>{
+        for(const {assessment,scope,processProbe} of reported)
+          await emit({kind:'runtime-subject',source,phase:row.phase,attempt:row.attempt,image:row.image,syscall:row.syscall,args:row.args,
+            ...(processProbe?{processProbe}:{}),...await pool.subject({...assessment,scope})});
+        if(row.probes.length)await emit({kind:'runtime-probes',source,phase:row.phase,attempt:row.attempt,probes:row.probes,outcome:'unknown'});
+      })();
+    };
+    await deriveInputTrace({...derivation,...(observer?{observer}:{})},row=>{
+      if(row.kind==='index-complete'){complete=row;return;}
+      executions.observe(row);
+      if(row.kind==='exec-request'){
+        // Only a request's target and argv are read later: its environment,
+        // most of a request's bytes, is never kept past this row.
+        const {entry,...request}=row,retained:ProbeRequest={...request,entry:{target:{...entry.target},argv:{...entry.argv}}};
+        executionRequests.push(retained);requestsByAttempt.set(row.attempt,retained);
+        if(!row.canceled)recentRequests.set(taskIdentity(row.pid,row.birth),row.attempt);
+        return;
+      }
+      if(row.kind==='execution'){images.set(row.id,row);return;}
+      if(row.kind==='terminal-fact'){counts.terminalFacts++;return;}
+      if(row.kind!=='observation')return;
+      if(row.phase!=='test-runtime'&&row.phase!=='doctest-runtime'){
+        counts.setupAttempts++;return;
+      }
+      const source=row.source,inputs=source?options.targets.get(source):undefined;
+      if(!source||!inputs||inputs.target.source!==source)throw Error('Rust input validation: runtime source has no Cargo declaration: '+String(source));
+      if(row.phase==='test-runtime'&&!inputs.target.unitTests||row.phase==='doctest-runtime'&&!inputs.target.doctests)
+        throw Error('Rust input validation: target does not own '+row.phase+': '+source);
+      if(row.phase==='test-runtime'&&(!capture.target||capture.target.source!==source||capture.target.name!==inputs.target.name
+        ||JSON.stringify([...capture.target.kind].sort())!==JSON.stringify([...inputs.target.kind].sort())))
+        throw Error('Rust input validation: Cargo artifact target mismatch: '+source);
+      const validator=validators.get(source);
+      return validator?runtime(row,source,validator):opened(source,inputs).then(opened=>runtime(row,source,opened));
     });
     if(!complete)throw Error('Rust input validation: raw derivation did not complete');
     if(execution&&(complete.raw.path!==execution.raw.path||complete.raw.sha256!==execution.raw.sha256
