@@ -1051,8 +1051,6 @@
         "tooling/gate/rust-executable-writes.test.ts",
         "tooling/gate/rust-executable-writes.ts",
         "tooling/gate/rust-input-abi.ts",
-        "tooling/gate/rust-input-authentication.test.ts",
-        "tooling/gate/rust-input-authentication.ts",
         "tooling/gate/rust-input-claims.test.ts",
         "tooling/gate/rust-input-claims.ts",
         "tooling/gate/rust-input-coverage-command-fixture.ts",
@@ -1596,7 +1594,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:f917ddcd78770bb94ae887f93d3cc0ca6c61aab01b31c58a6a6a4925bc0eefd5"
+      "source": "sha256:c57389c8c8f4b38f62dfbe0b6f73d13b51f7fe1e45b2e9f9d456a8a137fae00c"
     }
   }
 }
