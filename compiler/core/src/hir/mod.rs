@@ -6251,6 +6251,9 @@ pub struct Prepared {
     pub regions: regions::Report,
     /// Allocations that stayed in the frame instead of reaching the allocator.
     pub framed: usize,
+    /// Allocation sites a loop iteration's region serves
+    /// (`regions::place_cohorts`).
+    pub cohorts: usize,
     /// Operations that turned out to return one of their own operands.
     pub simplified: usize,
     /// Sites that stopped being erased.
@@ -9521,6 +9524,7 @@ struct EarlyPreparation {
     erased_reads_answered: usize,
     pruned: usize,
     framed: usize,
+    cohorts: usize,
     simplified: usize,
     narrowed: usize,
 }
@@ -9773,8 +9777,8 @@ fn prepare_early(
         .then(|| memory::CycleSeal::of(&program))
         .flatten();
     let mut memory_solves = Vec::new();
-    let (framed, memory) = if options.provider == Memory::HostGc {
-        (0, None)
+    let (framed, cohorts, memory) = if options.provider == Memory::HostGc {
+        (0, 0, None)
     } else {
         let observe = matches!(
             observation,
@@ -9791,7 +9795,16 @@ fn prepare_early(
             revision: memory::SolveRevision::BeforeFramePlacement,
             work: placement.work,
         });
-        (placement.plan.apply(&mut program), placement.report)
+        let framed = placement.plan.apply(&mut program);
+        // Cohorts are placed where the plan was solved, before anything
+        // renumbers the revision, and only reference counting resets a
+        // region (`regions::place_cohorts`).
+        let cohorts = if options.provider == Memory::ReferenceCounting {
+            regions::place_cohorts(&mut program, placement.cohorts)
+        } else {
+            0
+        };
+        (framed, cohorts, placement.report)
     };
 
     EarlyPreparation {
@@ -9812,6 +9825,7 @@ fn prepare_early(
         erased_reads_answered,
         pruned,
         framed,
+        cohorts,
         simplified,
         narrowed,
     }
@@ -9853,6 +9867,7 @@ fn prepare_lowered(
         erased_reads_answered,
         pruned,
         framed,
+        cohorts,
         simplified,
         narrowed,
     } = prepare_early(lowered, foreign, options, observation);
@@ -9913,6 +9928,7 @@ fn prepare_lowered(
         pruned: pruned + late.pruned,
         counting: late.counting,
         framed,
+        cohorts,
         simplified: simplified + late.simplified,
         narrowed,
     }

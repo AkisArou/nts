@@ -1090,6 +1090,13 @@ pub fn analyze(
             &mut of,
         );
     }
+    // What a cohort's region made, and what is loaded out of it, is immortal
+    // until the region's reset, which its handle's last hold places
+    // (`regions::place_cohorts`): no count to change, and no release that
+    // could land after the reset.
+    for value in super::regions::region_local(func) {
+        of[value.0 as usize] = Ownership::Unowned;
+    }
 
     Map {
         of,

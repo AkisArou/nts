@@ -35,6 +35,7 @@ pub(crate) fn field_storage(field: &super::Field) -> (&super::PropertyKey, Optio
 
 mod build;
 mod census;
+mod cohort;
 mod comparison;
 mod events;
 mod graph;
@@ -51,6 +52,8 @@ mod summary;
 pub use super::regions::placement::Storage;
 pub(super) use build::Placement;
 pub use census::{Census, EmissionSites, SiteSlots};
+pub(super) use cohort::Plan as CohortPlan;
+pub use cohort::Witness as CohortWitness;
 pub use comparison::{
     Comparison, ContextArrival, ContextId, ContextView, Variant as LegacyVariant,
 };

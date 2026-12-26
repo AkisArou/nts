@@ -591,14 +591,17 @@ static void *census_region_take(NtsRegion *region, size_t live, size_t bytes,
 }
 #endif
 
-NtsRegion *nts_region_open(void) {
+/* A region nothing allocates from yet: its first block, holding the region
+ * itself, and no window. */
+static NtsRegion *nts_region_new(void) {
   NtsRegionBlock *block = nts_region_block_take(NTS_REGION_BLOCK);
   block->next = NULL;
   NtsRegion *region = (NtsRegion *)(block + 1);
   region->blocks = block;
   region->top = (unsigned char *)(region + 1);
   region->end = (unsigned char *)block + block->size;
-  region->outer = nts_env->region;
+  region->outer = NULL;
+  region->active = false;
   region->allocated = 0;
   region->reclaimed = 0;
   region->bytes = 0;
@@ -608,12 +611,28 @@ NtsRegion *nts_region_open(void) {
 #ifdef NTS_MEMORY_CENSUS
   region->census_allocations = NULL;
 #endif
+  return region;
+}
+
+/* Make `region` the one allocations come from, interrupting whatever was:
+ * the heap, or an outer region whose window closes until the suspend. */
+static void nts_region_activate(NtsRegion *region) {
+  if (region->active) {
+    fprintf(stderr, "nts: a region was activated twice\n");
+    abort();
+  }
+  region->outer = nts_env->region;
   if (region->outer) {
     nts_region_window_close(region->outer);
   }
   nts_region_window_open(region);
   region->active = true;
   nts_env->region = region;
+}
+
+NtsRegion *nts_region_open(void) {
+  NtsRegion *region = nts_region_new();
+  nts_region_activate(region);
   return region;
 }
 
@@ -631,6 +650,13 @@ void nts_region_suspend(NtsRegion *region) {
   region->outer = NULL;
 }
 
+#if NTS_POISON
+/* The collector's candidate buffer is walked later than any reset: under
+ * `NTS_POISON`, refuse a reset while a buffered root lies in the region or
+ * points into it (`nts_runtime_part_native_bridge.h`). */
+static void nts_region_audit_collector(const NtsRegion *region);
+#endif
+
 void nts_region_reset(NtsRegion *region) {
   /* A throw out of the region's call reaches its reset with it still active:
    * the suspend after the call never ran. */
@@ -642,6 +668,9 @@ void nts_region_reset(NtsRegion *region) {
     }
     nts_region_suspend(region);
   }
+#if NTS_POISON
+  nts_region_audit_collector(region);
+#endif
   nts_env->reclaimed += region->allocated - region->reclaimed;
   nts_env->bytes_held -= region->bytes;
   /* Read before the blocks go: `region` lives in the last one, given back

@@ -35,6 +35,9 @@ mod runtime_effect_tests;
 #[path = "build/dispatch.rs"]
 mod dispatch;
 
+#[path = "build/cohort.rs"]
+mod cohort;
+
 #[derive(Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -3299,6 +3302,8 @@ pub(super) fn analyze(
 
 pub(in crate::hir) struct Placement {
     pub plan: super::placement::FramePlan,
+    /// The cohorts proved over the same revision (`cohort`).
+    pub cohorts: super::CohortPlan,
     pub work: usize,
     pub report: Option<Report>,
 }
@@ -9181,6 +9186,22 @@ impl<'p> Builder<'p> {
                 reasons.insert(Reason::RepeatedInstances);
             }
         }
+        // The cohorts read the homes just sealed: a site joins one only
+        // where its frame proof failed for its repetition or its storage
+        // bound alone (`cohort`).
+        let cohort_start = self.graph.work;
+        let cohort::Cohorts {
+            plan: cohorts,
+            verdicts: cohort_verdicts,
+        } = self.cohorts(
+            provider,
+            &lifetimes.bounds,
+            &site_reasons,
+            &held,
+            &site_objects,
+        );
+        self.stages
+            .push(("cohorts".to_owned(), self.graph.work - cohort_start));
         let mut plan = super::placement::FramePlan::default();
         if self.graph.failure.is_none() {
             use super::placement::FrameStorage;
@@ -9204,6 +9225,7 @@ impl<'p> Builder<'p> {
         if !observe {
             return Placement {
                 plan,
+                cohorts,
                 work,
                 report: None,
             };
@@ -9285,8 +9307,13 @@ impl<'p> Builder<'p> {
                 .collect();
             debug_assert_eq!(self.graph.objects[allocation.object].site, Some(index));
             let repetition = &repetitions[index];
+            let cohort = cohort_verdicts[index].clone();
             let home = if let Some(failure) = &self.graph.failure {
                 Home::Heap(failure.clone())
+            } else if let Some(Ok(witness)) = &cohort {
+                Home::Cohort {
+                    owner: witness.owner.clone(),
+                }
             } else {
                 reasons.first().cloned().map_or(Home::Frame, Home::Heap)
             };
@@ -9354,6 +9381,7 @@ impl<'p> Builder<'p> {
                 legacy: Vec::new(),
                 legacy_variants: Vec::new(),
                 legacy_unknown: None,
+                cohort,
                 reached: if let Some(failure) = &self.graph.failure {
                     super::Reached {
                         edge: super::Edge::Scope,
@@ -9554,6 +9582,7 @@ impl<'p> Builder<'p> {
         };
         Placement {
             plan,
+            cohorts,
             work,
             report: Some(report),
         }

@@ -26,6 +26,9 @@ pub struct Site {
     pub legacy: Vec<String>,
     pub legacy_variants: Vec<super::LegacyVariant>,
     pub legacy_unknown: Option<String>,
+    /// A site considered for a cohort (`memory::cohort`): the witness that
+    /// selected it, or why it stays on the heap.
+    pub cohort: Option<Result<super::CohortWitness, String>>,
     /// How the retention frontier was reached, from the lifetime proof.
     pub reached: Reached,
     /// Every slot that can hold this site's objects, with its owner. A weak
@@ -510,6 +513,13 @@ impl Report {
     }
     fn render_site(out: &mut String, site: &Site) {
         Self::render_legacy_site(out, site);
+        if let Some(cohort) = &site.cohort {
+            let _ = writeln!(
+                out,
+                "cohort\t{:?}\t%{}\t{:?}\t{:?}\t{cohort:?}",
+                site.id.function, site.id.value, site.id.storage, site.context
+            );
+        }
         if let Some(units) = site.string_frame_units {
             let _ = writeln!(
                 out,

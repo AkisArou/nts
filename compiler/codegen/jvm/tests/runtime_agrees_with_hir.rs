@@ -526,7 +526,10 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 178 for NATIVE_STRING_VIEW_HELPERS, below: the five with parameter records.
 // 183 for NATIVE_ARRAY_HOLE_HELPERS, below: the five hole helpers.
 // 194 includes the prepared substring range and hash.
-const REFUSED_FLOOR: usize = 194;
+// 197 for a cohort's region handle (`nts_region_cohort`, `nts_region_enter`,
+// `nts_region_leave`): native reference counting places them; this lane's
+// collector has no region to reset.
+const REFUSED_FLOOR: usize = 197;
 
 /// Only C and LLVM replace substring keys with borrowed ranges.
 const NATIVE_SUBSTRING_KEY_HELPERS: [&str; 10] = [

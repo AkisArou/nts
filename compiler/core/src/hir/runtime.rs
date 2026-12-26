@@ -2260,10 +2260,13 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_region_begin", None, None, Raising::NoRaise),
+    ("nts_region_cohort", None, None, Raising::NoRaise),
     (REGION_DETACH, None, None, Raising::NoRaise),
     ("nts_region_end_call", None, None, Raising::NoRaise),
+    ("nts_region_enter", None, None, Raising::NoRaise),
     ("nts_region_hold", None, None, Raising::NoRaise),
     ("nts_region_keep", None, None, Raising::NoRaise),
+    ("nts_region_leave", None, None, Raising::NoRaise),
     ("nts_region_open", None, None, Raising::NoRaise),
     ("nts_region_owns", None, None, Raising::NoRaise),
     ("nts_region_reset", None, None, Raising::NoRaise),
@@ -4608,16 +4611,21 @@ pub fn writes_only_its_table(name: &str) -> bool {
     WRITES_ONLY_ITS_TABLE.contains(&name)
 }
 
-/// What `regions::rewrite` puts around a call it serves. None stores into
-/// the program: they open and close the runtime's own region, retain an
-/// argument into its kept list, or do nothing at all (`nts_region_hold`). A
-/// call that may store would break every borrow across it, and the caller's
-/// walk of the result -- the whole point -- is borrows.
+/// What `regions::rewrite` puts around a call it serves, and what a cohort's
+/// placement (`regions::place_cohorts`) puts around the allocations it
+/// selects. None stores into the program: they make, open and close the
+/// runtime's own region, retain an argument into its kept list, or do
+/// nothing at all (`nts_region_hold`). A call that may store would break
+/// every borrow across it, and the caller's walk of the result -- the whole
+/// point -- is borrows.
 pub const REGION_CALLS: &[&str] = &[
     "nts_region_begin",
+    "nts_region_cohort",
     "nts_region_end_call",
+    "nts_region_enter",
     "nts_region_hold",
     "nts_region_keep",
+    "nts_region_leave",
 ];
 
 #[cfg(test)]

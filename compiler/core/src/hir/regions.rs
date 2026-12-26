@@ -1519,7 +1519,7 @@ pub(super) struct Flow {
 }
 
 /// Where a served call's handle is held.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hold {
     /// After the block's last operation reading the result.
     After(usize),
@@ -1590,6 +1590,15 @@ impl Flow {
         let Some(home) = self.block_of.get(&call).copied() else {
             return Err("the call is in no block");
         };
+        self.holds_from(home, read)
+    }
+
+    /// [`Flow::holds`] for a handle made at the start of block `home`.
+    pub(super) fn holds_from(
+        &self,
+        home: usize,
+        read: &[ValueId],
+    ) -> Result<Vec<Hold>, &'static str> {
         let read: FxHashSet<ValueId> = read.iter().copied().collect();
         let mut holds = Vec::new();
         for index in 0..self.idom.len() {
@@ -1627,6 +1636,21 @@ impl Flow {
 }
 
 impl Flow {
+    /// Whether any of `read` arrives live at block `entry`: a value an
+    /// earlier activation made that is still in use when the next begins.
+    pub(super) fn live_on_entry(&self, func: &Func, entry: usize, read: &[ValueId]) -> bool {
+        let here = BlockId(u32::try_from(entry).unwrap_or(u32::MAX));
+        let read: FxHashSet<ValueId> = read.iter().copied().collect();
+        self.live
+            .live_in(here)
+            .iter()
+            .any(|value| read.contains(value))
+            || func.blocks[entry]
+                .params
+                .iter()
+                .any(|value| read.contains(value))
+    }
+
     /// Whether any of `read` is live just before `call`: used by the call or
     /// after it in its block, or live out of the block, and not defined at
     /// or after the call. The companion of [`Flow::holds`] for a call that
@@ -1857,6 +1881,128 @@ fn serve(func: &mut Func, site: &Site, root: &str) {
             }
         };
         func.blocks[index].ops.insert(at, hold);
+    }
+}
+
+/// Place each cohort the memory analysis proved (`memory::cohort`): its
+/// handle made first in the block every iteration enters once, each selected
+/// allocation bracketed by `nts_region_enter` and `nts_region_leave` so it
+/// alone allocates in the region, and a hold in each block where what the
+/// cohort made is last alive. Reference counting releases the handle after
+/// its last hold on every path, and that release is the reset.
+///
+/// Applied to the revision the plan was solved on, before anything renumbers
+/// it. Returns how many allocations it placed.
+pub(super) fn place_cohorts(program: &mut Program, plan: super::memory::CohortPlan) -> usize {
+    let mut placed = 0;
+    for cohort in plan.cohorts {
+        let func = &mut program.funcs[cohort.function];
+        let origin = func.values[cohort.members[0].value.0 as usize]
+            .origin
+            .clone();
+        let push = |func: &mut Func, name: &str, args: Vec<ValueId>, ty: HirType| -> ValueId {
+            let id = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+            func.values.push(super::Op {
+                kind: OpKind::Call {
+                    callee: Callee::External(name.to_owned()),
+                    args,
+                    frame: None,
+                },
+                ty,
+                origin: origin.clone(),
+            });
+            id
+        };
+        let handle = push(
+            func,
+            "nts_region_cohort",
+            Vec::new(),
+            HirType::Managed(super::ManagedType::Region),
+        );
+        func.blocks[cohort.open.0 as usize].ops.insert(0, handle);
+        for member in &cohort.members {
+            let enter = push(func, "nts_region_enter", vec![handle], HirType::Void);
+            let leave = push(func, "nts_region_leave", vec![handle], HirType::Void);
+            let block = func
+                .blocks
+                .iter_mut()
+                .find(|block| block.ops.contains(&member.value))
+                .expect("a cohort member is an operation of its function");
+            let at = block
+                .ops
+                .iter()
+                .position(|op| *op == member.value)
+                .expect("found above");
+            block.ops.insert(at + 1, leave);
+            block.ops.insert(at, enter);
+            placed += 1;
+        }
+        let read: FxHashSet<ValueId> = cohort.read.iter().copied().collect();
+        for place in &cohort.holds {
+            let hold = push(func, "nts_region_hold", vec![handle], HirType::Void);
+            let (index, at) = match *place {
+                Hold::OnEntry(index) => (index, 0),
+                Hold::After(index) => {
+                    let last = func.blocks[index].ops.iter().rposition(|op| {
+                        *op == handle
+                            || super::verify::operands(&func.values[op.0 as usize].kind)
+                                .iter()
+                                .any(|operand| read.contains(operand) || *operand == handle)
+                    });
+                    (index, last.map_or(0, |last| last + 1))
+                }
+            };
+            func.blocks[index].ops.insert(at, hold);
+        }
+    }
+    placed
+}
+
+/// The values of a function that name only what a cohort's region made: each
+/// allocation between `nts_region_enter` and `nts_region_leave`, and each
+/// load out of one. A cohort's objects hold only each other
+/// (`memory::cohort`), so a load from one is one too. They are immortal:
+/// ownership gives them no count, and nothing releases one, which could
+/// otherwise come after the region's reset.
+pub(super) fn region_local(func: &Func) -> FxHashSet<ValueId> {
+    let mut local = FxHashSet::default();
+    let is = |op: &ValueId, name: &str| {
+        matches!(&func.values[op.0 as usize].kind,
+            OpKind::Call { callee: Callee::External(called), .. } if called == name)
+    };
+    for block in &func.blocks {
+        let mut inside = false;
+        for op in &block.ops {
+            if is(op, "nts_region_enter") {
+                inside = true;
+            } else if is(op, "nts_region_leave") {
+                inside = false;
+            } else if inside && func.values[op.0 as usize].ty.is_counted() {
+                local.insert(*op);
+            }
+        }
+    }
+    if local.is_empty() {
+        return local;
+    }
+    loop {
+        let before = local.len();
+        for block in &func.blocks {
+            for op in &block.ops {
+                let value = &func.values[op.0 as usize];
+                let source = match &value.kind {
+                    OpKind::FieldGet { object, .. } => *object,
+                    OpKind::ArrayGet { array, .. } => *array,
+                    _ => continue,
+                };
+                if value.ty.is_counted() && local.contains(&source) {
+                    local.insert(*op);
+                }
+            }
+        }
+        if local.len() == before {
+            return local;
+        }
     }
 }
 

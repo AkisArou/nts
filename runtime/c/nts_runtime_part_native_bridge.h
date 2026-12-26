@@ -239,6 +239,68 @@ void nts_region_keep(NtsHeader *box, NtsHeader *value) {
   nts_retain(value);
   region->kept[region->kept_len++] = value;
 }
+
+/* # A cohort's handle: one region per proved activation
+ *
+ * The compiler proves that every object a set of allocation sites makes in
+ * one activation (one iteration of a loop) dies together, and that nothing
+ * outlives the activation's end that could reach one (`hir::memory`'s cohort
+ * plan). It makes this box where the activation begins, brackets each
+ * selected allocation (and each growth of a selected array's elements) with
+ * `nts_region_enter` and `nts_region_leave`, and holds the box after every
+ * use of what the cohort made; the box's death resets the region, once per
+ * activation, on every path. Only the bracketed operations allocate here:
+ * every other allocation in the activation keeps its own home. */
+NtsHeader *nts_region_cohort(void) {
+  /* The box is a heap object: made in an active region it would be immortal
+   * and never reset. The compiler brackets only allocations, never this. */
+  if (nts_env->region) {
+    fprintf(stderr, "nts: a cohort's handle was made inside an active "
+                    "region\n");
+    abort();
+  }
+  NtsBoxed *box = (NtsBoxed *)nts_object_new(&nts_desc_boxed);
+  box->boxed = nts_region_new();
+  box->free = nts_region_box_free;
+  box->data = 0;
+  return (NtsHeader *)box;
+}
+
+void nts_region_enter(NtsHeader *box) {
+  nts_region_activate((NtsRegion *)((NtsBoxed *)box)->boxed);
+}
+
+void nts_region_leave(NtsHeader *box) {
+  nts_region_suspend((NtsRegion *)((NtsBoxed *)box)->boxed);
+}
+
+#if NTS_POISON
+static const NtsRegion *nts_region_audited;
+
+static void nts_region_audit_child(NtsHeader *child) {
+  if (child != NULL && nts_region_owns(nts_region_audited, child)) {
+    fprintf(stderr, "nts: a region was reset while a buffered cycle "
+                    "candidate still points into it\n");
+    abort();
+  }
+}
+
+static void nts_region_audit_collector(const NtsRegion *region) {
+  nts_region_audited = region;
+  for (size_t index = 0; index < nts_env->roots_len; index++) {
+    NtsHeader *root = nts_env->roots[index];
+    if (nts_region_owns(region, root)) {
+      fprintf(stderr, "nts: a region was reset while one of its objects is a "
+                      "buffered cycle candidate\n");
+      abort();
+    }
+    if ((root->flags & NTS_DYING) == 0) {
+      nts_each_reference(root, nts_region_audit_child, NTS_EDGES_TRACED);
+    }
+  }
+  nts_region_audited = NULL;
+}
+#endif
 #else
 NtsHeader *nts_region_begin(void) { return NULL; }
 void nts_region_end_call(NtsHeader *box) { (void)box; }
@@ -246,6 +308,9 @@ void nts_region_keep(NtsHeader *box, NtsHeader *value) {
   (void)box;
   (void)value;
 }
+NtsHeader *nts_region_cohort(void) { return NULL; }
+void nts_region_enter(NtsHeader *box) { (void)box; }
+void nts_region_leave(NtsHeader *box) { (void)box; }
 #endif
 
 /* Nothing, and that is the point: a use of the box that the backends render as

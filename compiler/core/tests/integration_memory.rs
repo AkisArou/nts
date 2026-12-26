@@ -7,6 +7,9 @@ mod scratch;
 #[path = "allocation_placement.rs"]
 mod allocation_placement;
 
+#[path = "cohort_sites.rs"]
+mod cohort_sites;
+
 #[path = "collection_contents.rs"]
 mod collection_contents;
 

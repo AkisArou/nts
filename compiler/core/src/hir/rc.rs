@@ -197,8 +197,24 @@ fn ordered(
                 || (map.owns(*value) && own::counted(func, layouts, *value))
         })
         .collect();
-    counted_values.sort_unstable();
+    sort_releases(func, &mut counted_values);
     counted_values
+}
+
+/// The order of releases at one point: by value, and a region's handle
+/// last. A handle's death resets its region, and another value dying at the
+/// same point may be an object that region holds, whose own release reads its
+/// header (`regions::place_cohorts`).
+fn sort_releases(func: &Func, values: &mut [ValueId]) {
+    values.sort_unstable_by_key(|value| {
+        (
+            matches!(
+                func.values[value.0 as usize].ty,
+                HirType::Managed(ManagedType::Region)
+            ),
+            *value,
+        )
+    });
 }
 
 /// What an inert function still owes: a reference on whatever it hands back.
@@ -598,7 +614,7 @@ fn release_at_last_use(
     let mut released: rustc_hash::FxHashSet<ValueId> = pending.iter().copied().collect();
     let mut rebuilt = Vec::with_capacity(ops.len() + after.len());
     let mut on_entry: Vec<ValueId> = pending.into_iter().collect();
-    on_entry.sort_unstable();
+    sort_releases(func, &mut on_entry);
     for value in on_entry {
         release_value(func, block.layouts, map, at, &mut rebuilt, value, report);
     }
@@ -607,7 +623,7 @@ fn release_at_last_use(
         if Some(op) != block.terminal_call
             && let Some(mut dying) = after.remove(&index)
         {
-            dying.sort_unstable();
+            sort_releases(func, &mut dying);
             for value in dying {
                 released.insert(value);
                 release_value(func, block.layouts, map, at, &mut rebuilt, value, report);
