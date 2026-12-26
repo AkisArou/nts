@@ -136,31 +136,43 @@ export function changedProjectMember(source:string,projects:readonly ProjectMatc
  * request at the committed base and attribute removed matches to the deleted
  * paths, never to a raw directory listing or an unrelated dirty path. */
 export function removedProjectMatches<R extends ProjectMatch>(source:string,rows:Iterable<R>,changes:readonly MetadataChange[],revision:string):Map<R,string[]>{
-  const deleted=changes.filter(change=>change.deleted),affected=new Map<R,string[]>();
-  if(!deleted.length)return affected;
+  if(!changes.some(change=>change.deleted))return new Map();
+  return withRemovedProjectMatches(source,revision,ask=>ask(rows,changes));
+}
+
+type RemovedProjectMatches=<R extends ProjectMatch>(rows:Iterable<R>,changes:readonly MetadataChange[])=>Map<R,string[]>;
+
+/** Reuse the committed matches and source identities across independent
+ * questions. A query only contributes subjects from its own deletions. */
+export function withRemovedProjectMatches<T>(source:string,revision:string,operation:(ask:RemovedProjectMatches)=>T):T{
   const owner=projectDiscoveryOwner(source),queries=new Map<string,ProjectMatch>(),paths=committedProjectPaths({tree:source,revision});
-  try{for(const row of rows){
-    // A newly declared config is already an exact byte input of its reader;
-    // it supplies no discovery request at the old source. Nor does a
-    // generated project whose directory the change adds: the base tree, read
-    // at the committed revision, proves no project there to have matched a
-    // deleted path. A failed read refuses rather than skipping.
-    if(!existsSync(resolve(source,row.request.path)))continue;
-    if(row.request.kind==='generated'&&paths.provenAbsent(row.request.directory))continue;
-    const key=JSON.stringify(row.request);
-    let before=queries.get(key);if(!before){before=owner.read(row.request);queries.set(key,before);}
-    const current=new Set(row.files),subjects=new Set<string>();
-    const under=(path:string,file:string)=>file===path||file.startsWith(path+'/');
-    for(const file of before.files){
-      // A retargeted alias can retain a logical filename while replacing its
-      // physical source. Resolve such names at the base, independently of tip
-      // aliases or unrelated working dirt. Unchanged non-alias SDK roots need
-      // no repository identity.
-      if(current.has(file)&&!deleted.some(change=>under(change.path,file))&&!paths.hasAlias(file))continue;
-      const names=paths.identity(file);
-      for(const change of deleted)if(names.some(name=>under(change.path,name)))subjects.add(change.path);
+  try{return operation(function ask<R extends ProjectMatch>(rows:Iterable<R>,changes:readonly MetadataChange[]):Map<R,string[]>{
+    const deleted=changes.filter(change=>change.deleted),affected=new Map<R,string[]>();
+    if(!deleted.length)return affected;
+    for(const row of rows){
+      // A newly declared config is already an exact byte input of its reader.
+      // A generated directory the committed base proves absent owns no matches.
+      const key=JSON.stringify(row.request);
+      let before=queries.get(key);
+      if(!before){
+        if(!existsSync(resolve(source,row.request.path)))continue;
+        if(row.request.kind==='generated'&&paths.provenAbsent(row.request.directory))continue;
+        before=owner.read(row.request);
+        queries.set(key,before);
+      }
+      const current=new Set(row.files),subjects=new Set<string>();
+      const under=(path:string,file:string)=>file===path||file.startsWith(path+'/');
+      for(const file of before.files){
+        // A retargeted alias can retain a logical filename while replacing its
+        // physical source. Resolve such names at the base, independently of tip
+        // aliases or unrelated working dirt. Unchanged non-alias SDK roots need
+        // no repository identity.
+        if(current.has(file)&&!deleted.some(change=>under(change.path,file))&&!paths.hasAlias(file))continue;
+        const names=paths.identity(file);
+        for(const change of deleted)if(names.some(name=>under(change.path,name)))subjects.add(change.path);
+      }
+      if(subjects.size)affected.set(row,[...subjects]);
     }
-    if(subjects.size)affected.set(row,[...subjects]);
-  }}finally{owner.close();}
-  return affected;
+    return affected;
+  });}finally{owner.close();}
 }

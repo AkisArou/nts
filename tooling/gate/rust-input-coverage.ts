@@ -37,7 +37,7 @@ import {readRustInputValidation,decodeRustInputSubject} from './rust-input-repor
 import {readRustTestExecution} from './rust-test-execution.ts';
 import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {durableRecord} from './durable-record.ts';
-import {owingRulesByReach,selectorObservations,targetsOwing} from './owed.mjs';
+import {withReachBatch} from './owed.mjs';
 import {withCoverageSelector} from './owed-range.ts';
 
 /** One repository path a test opened without a claim of its target. */
@@ -271,7 +271,7 @@ export async function coverageOfCaptures(options:{root:string;captures:readonly 
     await candidates(options.root,job.output,options.tracked,found);
   }
   const candidates_=sorted(found);
-  const result=options.reach?decide(candidates_,options.tracked,options.reach):decideCoverage(options.root,candidates_,options.tracked);
+  const result=options.reach?decide(candidates_,options.tracked,options.reach):decideCoverage(options.root,candidates_,options.tracked,options.pool?.width);
   durableRecord(join(options.reports,'candidates.json'),{version:1,captures,candidates:candidates_});
   return {...result,captures};
 }
@@ -333,18 +333,10 @@ export function declaredRustInputs(root:string):Map<string,RuntimeTargetInputs>{
 }
 
 /** Keep the selector and its answers for one decision, after report collection. */
-export function decideCoverage(root:string,candidates:readonly CoverageCandidate[],tracked:TrackedPaths):Decisions&{acceptedRevision:string}{
+export function decideCoverage(root:string,candidates:readonly CoverageCandidate[],tracked:TrackedPaths,projectSlots?:number):Decisions&{acceptedRevision:string}{
   return withCoverageSelector(root,(trust,acceptedRevision)=>{
-    const observations=selectorObservations(trust);
-    const selected=new Map<string,ReturnType<typeof owingRulesByReach>>();
-    // Each change is selected once, whichever targets ask about it.
-    const reach:TestReach=(changes,target)=>{
-      const key=JSON.stringify(changes);
-      let rules=selected.get(key);
-      if(!rules){rules=owingRulesByReach(changes,'tests',trust,observations);selected.set(key,rules);}
-      return targetsOwing(rules,'tests',target);
-    };
-    return {...decide(candidates,tracked,reach),acceptedRevision};
+    const options=projectSlots===undefined?trust:{...trust,projectSlots};
+    return withReachBatch(options,'tests',reach=>({...decide(candidates,tracked,reach),acceptedRevision}));
   });
 }
 

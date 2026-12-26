@@ -91,11 +91,12 @@ import {lintsPath} from "./test-code.ts";
 import { STEP_SUCCESSORS } from "./step-successors.ts";
 import { STEPS, stepPrerequisites } from "./step-table.mjs";
 import { programOracleConsumers } from "./program-oracle-consumers.ts";
-import { moduleGraph } from "./module-closure.ts";
+import { closeModuleGraphOwners, moduleGraph } from "./module-closure.ts";
+import { projectInputBatch } from "./project-input-batch.ts";
 import { corpusProjectsFor } from "./corpus-region.ts";
 import { installationPins } from "../inputs/dependency-inputs.ts";
 import {readerObservationDependency,readerObservationIndex,readerDependencyIndex} from './reader-observations.ts';
-import {removedProjectMatches} from './project-discovery.ts';
+import {removedProjectMatches,withRemovedProjectMatches} from './project-discovery.ts';
 import {rustSelectorTrust,RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
 import {bindRustRuntimeDeclarations,readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {withRustSelectorSource} from './rust-selector-write.ts';
@@ -112,8 +113,9 @@ export {parseNameStatus} from "./change-paths.ts";
  * (corpus-region.ts), as a selection chose it from its changes (corpusMode);
  * absent, every Program is built and no region applies. `corpusChanges`: a
  * declared selection's changed paths, whose own compiled-program declarations
- * are new to this graph and so are read checked.
- * @typedef {import('./rust-selector-selection.ts').RustSelectorOptions&{readonly projectBase?:Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>;readonly corpusProjects?:import('./corpus-region.ts').CorpusProjects;readonly corpusChanges?:readonly string[]}} StepSelectorOptions */
+ * are new to this graph and so are read checked. `projectSlots` is a grant
+ * the calling step already holds for project reads.
+ * @typedef {import('./rust-selector-selection.ts').RustSelectorOptions&{readonly projectBase?:Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>;readonly corpusProjects?:import('./corpus-region.ts').CorpusProjects;readonly corpusChanges?:readonly string[];readonly projectSlots?:number}} StepSelectorOptions */
 /** @typedef {import('./module-closure.ts').InputSnapshot['projectMatches'][number]&{steps:Set<string>}} StepProjectMatch */
 
 const USAGE = `usage: node tooling/gate/owed.mjs [--since <rev> | --range <base>..<tip>] [--run]
@@ -2039,7 +2041,8 @@ function stepInputGraph(options) {
       } finally { forward.close(); }
     };
     const readers = changed ? changedReach(changed) : undefined;
-    const modules = moduleGraph({sourceRoot:selectorTree(),dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative',corpusProjects,...(readers?{corpusReaders:readers}:{})});
+    const projectInputs=projectInputBatch({source:selectorTree(),dependencyCatalog:trust.dependencyCatalog??null},options?.projectSlots);
+    const modules = moduleGraph({sourceRoot:selectorTree(),dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative',corpusProjects,projectInputs,...(readers?{corpusReaders:readers}:{})});
     /** The tooling test files each structural fact was read for, beside its
      * steps (`entries` is a membership row's own field).
      * @param {{steps:Set<string>,testFiles?:Set<string>,rustSources?:Set<string>}} fact @param {string|undefined} entry @param {string} step */
@@ -2214,7 +2217,7 @@ function stepInputGraph(options) {
     if(catalogue.has('tests')){
       const declarations=bindRustRuntimeDeclarations(readRustRuntimeManifest(join(selectorTree(),RUST_RUNTIME_DECLARATIONS)),rustRuntimeTargets());
       // A changed declaration list may declare any of its projects anew.
-      const rust=moduleGraph({sourceRoot:selectorTree(),declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative',corpusProjects,
+      const rust=moduleGraph({sourceRoot:selectorTree(),declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative',corpusProjects,projectInputs,
         ...(readers?{corpusReaders:readers,declarationSource:RUST_RUNTIME_DECLARATIONS}:{})});
       try{
         // One description per declaring source, so each reached path keeps
@@ -2247,7 +2250,7 @@ function stepInputGraph(options) {
       observationIndex:observations.size?readerObservationIndex(selectorTree(),observations.values(),trackedFiles(),modules.membershipIndex()):undefined,
       projectedIndex:projectedDependencies.size?readerDependencyIndex(projectedDependencies.values(),row=>row.dependency,trackedFiles(),modules.membershipIndex()):undefined,
       membershipIndex:memberships.size?modules.membershipIndex():undefined,tracked:new Set(trackedFiles()) };
-    });} finally {modules.close();}
+    });} finally {closeModuleGraphOwners([{name:'step module graph',close:modules.close},{name:'selector project inputs',close:projectInputs.close}]);}
   });
 }
 
@@ -2448,8 +2451,8 @@ export function corpusMode(changes, options) {
 /** The accepted-source trust with the selection's corpus mode and changes,
  * which rustSelectorTrust does not carry. @param {StepSelectorOptions} [options] */
 function selectorTrust(options) {
-  const corpusProjects=options?.corpusProjects,corpusChanges=options?.corpusChanges;
-  return {...rustSelectorTrust(selectorTree(),options),...(corpusProjects?{corpusProjects}:{}),...(corpusChanges?{corpusChanges}:{})};
+  const {corpusProjects,corpusChanges,projectSlots}=options??{};
+  return {...rustSelectorTrust(selectorTree(),options),...(corpusProjects?{corpusProjects}:{}),...(corpusChanges?{corpusChanges}:{}),...(projectSlots===undefined?{}:{projectSlots})};
 }
 
 /**
@@ -2775,6 +2778,29 @@ export function owingByReach(changes, step, options, target) {
 export function owingRulesByReach(changes, step, options, observations) {
   const rules = /** @type {{name:string,full?:boolean,steps:readonly string[],rust?:string[]|"all"}[]} */ (owed(changes, options, observations));
   return rules.filter(rule => rule.name !== ALWAYS.name && !rule.name.startsWith('installation inputs unknown') && (rule.full || rule.steps.includes(step)));
+}
+
+/** A batch of reach questions uses one graph, one set of committed project
+ * matches and one rule answer per change set, even across several targets.
+ * The caller may short-circuit dependent questions within the batch.
+ * @template T
+ * @param {StepSelectorOptions} options
+ * @param {string} step
+ * @param {(reach:(changes:Parameters<typeof owingRulesByReach>[0],target?:string)=>string[])=>T} decide
+ * @param {SelectorObservations} [observations] */
+export function withReachBatch(options,step,decide,observations=selectorObservations(options)) {
+  /** @type {Map<string,ReturnType<typeof owingRulesByReach>>} */
+  const selected=new Map();
+  const answer=(/** @type {SelectorObservations} */ view)=>decide((changes,target)=>{
+    const key=JSON.stringify(changes);
+    let rules=selected.get(key);
+    if(!rules){rules=owingRulesByReach(changes,step,options,view);selected.set(key,rules);}
+    return targetsOwing(rules,step,target);
+  });
+  const base=options.projectBase??options.committedSource;
+  return base
+    ?withRemovedProjectMatches(base.tree,base.revision,removedProjects=>answer({...observations,removedProjects}))
+    :answer(observations);
 }
 
 /** The names of `rules` that owe `target` of `step` (every one without a target).

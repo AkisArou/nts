@@ -3690,20 +3690,17 @@ death; an absent timestamp remains explicit after forced termination.
   member/default-config recipe; other populations retain normal discovery
   ([log](records/notebooks/decisions-log.md#2026-11-16-check-benchmark-compile-identities-at-landing-546)).
 
-- **Project reads belong to one selection run.** The ordinary JS step graph
-  uses one synchronous discovery batch across its three description sites.
-  Each complete request, entry and namespace key is resolved once within the
-  graph's fixed source, installation and catalog view. Independent cases keep
-  independent Programs; the Rust selector retains its independent batch.
-  The complete request key includes whether it performs compiled-program
-  nearest-config lookups. Each fresh Program transaction produces its canonical
-  reader identities once, before snapshots attach reader and target provenance.
-  Validation preserves observations, source ownership and populations before
-  returning. The scoped callback closes when its body returns, and its query
-  answers clear on success or failure. Endpoint views cannot share answers
-  through relative config names. Standalone descriptions retain fresh reads
-  ([scope log](records/notebooks/decisions-log.md#project-reads-belong-to-one-selection-run-11-18),
-  [identity log](records/notebooks/decisions-log.md#program-transactions-produce-reader-identities-once-11-22)).
+- **Project reads belong to one selection run.** The canonical step graph and
+  the Rust declaration walk share physical answers within one source, installed
+  TypeScript and dependency catalog view. The complete project recipe keys each
+  read in that view, including its config or generated inputs, compiled-program
+  nearest-config lookups and corpus policy. Each Program has its own filesystem
+  transaction. Each reader validates the shared answer in its own scope and
+  attaches its own reader and target provenance. Batch dispatch uses the
+  caller's granted slots, with one slot running inline. Each lane lazily
+  authenticates its installed TypeScript once. The selection releases its
+  answers on success or failure. Standalone descriptions retain fresh reads
+  ([log](records/notebooks/decisions-log.md#selection-walks-share-physical-project-reads-12-27)).
 
 - **Rust publication belongs to one owner.** `nts-publication` stages files,
   links and immutable directories in an exclusively acquired sibling claim

@@ -6677,3 +6677,20 @@ between placement and verification of outlined bodies. A terminal
 `nts_uncaught` can read its payload in the outlined frame until exit.
 A library or Node addon can be called with a `NtsLanding`. It keeps the
 payload past the frame and must use heap storage. [Memory](../../foundations/memory.md#decisions)
+## Selection walks share physical project reads (12-27)
+
+#1806 profiled decision time on the retained wide Rust input trace. Serial
+native Program builds dominated the selector graph. The canonical step graph
+and Rust declaration walk now share reads of the same project recipe within
+one source, installed TypeScript and dependency catalog view. For example,
+`example-refusals` and `compiler/core/tests/member_names.rs` both declare
+`tests/programs/accessors/tsconfig.json`. They share its physical answer and
+each retains its own validation and provenance. The caller supplies the slot
+grant. A one-slot caller runs inline. Each lane lazily authenticates the
+installation once and opens a separate Program transaction for each request.
+This updates the
+[11-18 scope decision](#project-reads-belong-to-one-selection-run-11-18)
+and keeps the
+[11-22 reader identity boundary](#program-transactions-produce-reader-identities-once-11-22).
+[Workflow](../../workflow.md#decisions)
+

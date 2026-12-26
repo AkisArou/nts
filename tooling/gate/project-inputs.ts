@@ -92,10 +92,10 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
     }});
   }
   /** `checked`: a declared owner reads this compiled request checked anyway. */
-  return {read(entries:readonly ProjectRequest[],compiled=false,checked=false):ProjectInputs{
+  return {read(entries:readonly ProjectRequest[],compiled=false,checked=false,regionPolicy=corpus):ProjectInputs{
     if(closed)throw Error('project input owner is closed');
     if(active)throw Error('project input owner already has an active transaction');
-    const policy=!compiled?undefined:checked&&corpus?'checked':corpus;
+    const policy=!compiled?undefined:checked&&regionPolicy?'checked':regionPolicy;
     const subject=entries.length===1?(entries[0]!.kind==='generated'?entries[0]!.directory:entries[0]!.path):entries.map(entry=>entry.path).join(', ');
     /** A corpus read outside the region refuses the change, by path. */
     const region=(path:string,how:string):void=>{

@@ -18,6 +18,10 @@ import {gitArguments} from './git-arguments/main.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {fixtureInput} from './reader-inputs/main.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
+import {owingRulesByReach,targetsOwing,withReachBatch} from './owed.mjs';
+import {membershipIndex} from './reader-metadata.ts';
+import {removedProjectMatches} from './project-discovery.ts';
+import {selectorFixture} from './selector-observations-fixture.ts';
 
 const snapshot=(files:string[]):InputSnapshot=>({files,ownedFiles:files,moduleFiles:[],hostFiles:[],placingFiles:files,stagingFiles:files,directories:[],optionalFiles:[],memberships:[],projectMatches:[],observations:[]});
 const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
@@ -499,21 +503,18 @@ import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 export const sessions=[];
-export function selectorObservations(trust){
+export function withReachBatch(trust,step,decide){
+  assert.equal(step,'tests');
   const observed={trust,calls:[]};
   sessions.push(observed);
-  return observed;
+  return decide(changes=>{
+    for(const change of changes){
+      if(change.deleted)assert.ok(existsSync(join(trust.projectBase.tree,change.path)));
+      observed.calls.push(change);
+    }
+    return ['session '+sessions.length];
+  });
 }
-export function owingRulesByReach(changes,_step,trust,observed){
-  assert.equal(observed,sessions.at(-1));
-  assert.equal(observed.trust,trust);
-  for(const change of changes){
-    if(change.deleted)assert.ok(existsSync(join(trust.projectBase.tree,change.path)));
-    observed.calls.push(change);
-  }
-  return ['session '+sessions.length];
-}
-export function targetsOwing(rules){return rules;}
 `));
   writeFiles(root,['cases/a','cases/b']);
   const git=(...args:string[])=>{
@@ -533,19 +534,60 @@ const candidates=['first.rs','second.rs'].map(source=>({
   path:'cases',tracked:'directory',kind:'endpoint',source,phase:'test-runtime',requirements:['enumeration'],reason:null,
 }));
 for(const index of [1,2]){
-  const result=decideCoverage(process.cwd(),candidates,tracked);
+  const result=decideCoverage(process.cwd(),candidates,tracked,8);
   assert.equal(result.acceptedRevision,${JSON.stringify(revision)});
   assert.match(describeCoverage({...result,captures:[]}).join('\\n'),/accepted main at ${revision}/);
   assert.deepEqual(result.reached.map(row=>row.reachedBy),['session '+index,'session '+index]);
   assert.equal(sessions.length,index);
   const {trust,calls}=sessions.at(-1);
+  assert.equal(trust.projectSlots,8);
   assert.equal(trust.acceptedRustRecordBlob,null);
   assert.equal(existsSync(trust.projectBase.tree),false);
-  assert.deepEqual(calls.map(change=>change.path),['cases/nts-rust-input-coverage-probe','cases/a','cases/b']);
+  const paths=['cases/nts-rust-input-coverage-probe','cases/a','cases/b'];
+  assert.deepEqual(calls.map(change=>change.path),[...paths,...paths]);
 }
 assert.notEqual(sessions[0].trust.projectBase.tree,sessions[1].trust.projectBase.tree);
 `],{cwd:root,env,encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
+});
+
+test('a selector batch preserves overlapping project deletions and each directory membership change',t=>{
+  const root=testScratch(t,'coverage-overlapping-deletions'),env=fixtureEnvironment(t);
+  const left='docs/listing/child/left.md',right='docs/listing/child/right.md',matched='src/match.ts';
+  const tracked=[left,right,matched,'tsconfig.json'];
+  writeFiles(root,tracked);
+  writeFileSync(join(root,matched),'export {};');
+  writeFileSync(join(root,'tsconfig.json'),'{"compilerOptions":{"types":[]},"files":["src/match.ts"]}');
+  const git=(...args:string[])=>{
+    const answer=spawnTest('git',gitArguments(args),{cwd:root,env,encoding:'utf8'});
+    assert.equal(answer.status,0,answer.stderr);
+    return answer.stdout.trim();
+  };
+  git('init','-q','-b','main');
+  git('add','--',...tracked);
+  git('commit','-qm','coverage project and listing');
+  const revision=git('rev-parse','HEAD');
+  const observations=selectorFixture();
+  const context={entry:'<entry>',dataNamespaces:{}};
+  observations.graph.membershipIndex=membershipIndex(tracked);
+  observations.graph.memberships.set('listing',{reader:'listing.ts',directory:'docs/listing',entries:[{name:'child',type:'directory'}],context,steps:new Set(['tests'])});
+  observations.graph.projectMatches.set('project',{reader:'project.ts',request:{kind:'config',path:'tsconfig.json'},files:[matched],context,steps:new Set(['tests'])});
+  observations.removedProjects=(rows,changes)=>removedProjectMatches(root,rows,changes,revision);
+  const options={acceptedRustRecordBlob:null,projectBase:{tree:root,revision}};
+  const remove=(path:string)=>({path,added:false,deleted:true});
+  const questions=[
+    [remove(left)],
+    [remove(left),remove(right)],
+    [remove(left),remove(matched)],
+    [remove(right),{path:'docs/listing/child/added.md',added:true}],
+  ];
+  const individual=questions.map(changes=>targetsOwing(owingRulesByReach(changes,'tests',options,observations),'tests'));
+  const batch=withReachBatch(options,'tests',reach=>questions.map(changes=>reach(changes)),observations);
+  assert.deepEqual(batch,individual);
+  assert.ok(!batch[0]?.includes('directory membership read by listing.ts'));
+  assert.ok(batch[1]?.includes('directory membership read by listing.ts'));
+  assert.ok(batch[2]?.includes('project matches read by project.ts'));
+  assert.ok(!batch[3]?.includes('project matches read by project.ts'));
 });
 
 test('a lookup of an absent path a commit could add owes the tests on that addition; an ignored one is reported',()=>{
