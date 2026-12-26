@@ -6,15 +6,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use camino::Utf8Path;
+use camino::Utf8PathBuf;
+
+use crate::repo_input;
 use nts_core::hir::{self, Memory, memory::Home};
 
 fn prepared() -> hir::Prepared {
-    let tsconfig = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/programs/loop-iterations-a-region-could-own/tsconfig.json")
-        .canonicalize_utf8()
-        .expect("the cohort fixture is checked in");
-    let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    let project = Utf8PathBuf::try_from(repo_input::project(
+        "tests/programs/loop-iterations-a-region-could-own",
+    ))
+    .expect("a UTF-8 fixture path");
+    let tsconfig = project.join("tsconfig.json");
+    let snapshot = nts_frontend_ts::Frontend::new(project)
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&tsconfig)
         .expect("the fixture typechecks");

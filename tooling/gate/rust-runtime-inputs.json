@@ -9276,6 +9276,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/memory/build/cohort.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/memory/build/comparison_tests.rs",
       "declarations": {
         "imports": [],
@@ -9321,6 +9328,13 @@
     },
     {
       "source": "compiler/core/src/hir/memory/census.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/memory/cohort.rs",
       "declarations": {
         "imports": [],
         "assets": []
@@ -10459,6 +10473,19 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "programs/closure-results/tsconfig.json"
+          }
+        ]
+      }
+    },
+    {
+      "source": "compiler/core/tests/cohort_sites.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/loop-iterations-a-region-could-own/tsconfig.json"
           }
         ]
       }
