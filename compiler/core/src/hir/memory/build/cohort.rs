@@ -27,7 +27,7 @@ use rustc_hash::FxHashSet;
 use crate::hir::memory::cohort::{Cohort, Member, Plan, Witness};
 use crate::hir::{BlockId, Callee, Func, Memory, OpKind, ValueId, loops, regions, runtime, verify};
 
-use super::super::events::Origin;
+use super::super::events::{Origin, Store};
 use super::{Bound, Builder, Object, Reason, Slot, Storage, roots};
 
 /// Growth helpers that append one element and reserve by doubling
@@ -210,7 +210,7 @@ impl Builder<'_> {
         for ((owner, slot), node) in &self.graph.slots {
             let contents = &self.graph.values[*node].objects;
             budget.take(1 + contents.len())?;
-            for &object in contents.iter() {
+            for &object in contents {
                 held_in
                     .entry(object)
                     .or_default()
@@ -221,7 +221,7 @@ impl Builder<'_> {
         for (at, store) in self.graph.stores.iter().enumerate() {
             let contents = &self.graph.values[store.version].objects;
             budget.take(1 + contents.len())?;
-            for &object in contents.iter() {
+            for &object in contents {
                 stored.entry(object).or_default().push(at);
             }
         }
@@ -492,7 +492,7 @@ impl Builder<'_> {
                         let Some(&node) = self.contexts[context].values.get(&value) else {
                             continue;
                         };
-                        for &object in self.graph.values[node].objects.iter() {
+                        for &object in &self.graph.values[node].objects {
                             if let Some(key) = object_key(object) {
                                 removed.entry(key).or_insert_with(|| why.clone());
                             }
@@ -671,8 +671,7 @@ impl Builder<'_> {
         for &value in &named {
             for &user in places.uses.get(&value).into_iter().flatten() {
                 let fine = match &func.value(user).kind {
-                    OpKind::ArrayGet { array, .. } => *array == value,
-                    OpKind::Length(array) => *array == value,
+                    OpKind::ArrayGet { array, .. } | OpKind::Length(array) => *array == value,
                     OpKind::Call {
                         callee: Callee::External(name),
                         args,
@@ -776,48 +775,10 @@ impl Builder<'_> {
                     witness.push(format!("appended once by %{}", store.origin.value.0));
                 }
                 Slot::Field(name) => {
-                    let bases = &self.graph.values[store.base].objects;
-                    budget.take(1 + bases.len())?;
-                    for &base in bases.iter() {
-                        let Some(holder) = object_key(base) else {
-                            return Ok(Err(format!(
-                                "{} holds it, outside the cohort",
-                                self.graph.label(base)
-                            )));
-                        };
-                        let Some(&(holder_block, holder_position)) = places.at.get(&holder.1)
-                        else {
-                            return Ok(Err("its holder is in no block".to_owned()));
-                        };
-                        let holder_contexts: BTreeSet<usize> = self
-                            .allocations
-                            .iter()
-                            .enumerate()
-                            .filter(|(row, _)| index.key_of[*row] == holder)
-                            .map(|(_, allocation)| allocation.context)
-                            .collect();
-                        if !self.once_per(
-                            budget,
-                            function,
-                            places,
-                            &holder_contexts,
-                            holder_block,
-                            holder_position,
-                            store.origin,
-                        )? {
-                            return Ok(Err(format!(
-                                "%{} may write {name} of {} more than once",
-                                store.origin.value.0,
-                                self.graph.label(base)
-                            )));
-                        }
-                        let writers = self.field_writers(budget, base, name)?;
-                        if writers > 1 {
-                            return Ok(Err(format!(
-                                "{writers} operations write {name} of {}: an overwritten instance would stay in the region",
-                                self.graph.label(base)
-                            )));
-                        }
+                    if let Err(why) =
+                        self.written_once(budget, index, function, places, store, name, object_key)?
+                    {
+                        return Ok(Err(why));
                     }
                     witness.push(format!(
                         "written once into {name} by %{}",
@@ -832,6 +793,67 @@ impl Builder<'_> {
         witness.sort();
         witness.dedup();
         Ok(Ok(Retention::Repeated(witness.join("; "))))
+    }
+
+    /// Whether the only write of field `name` holding a cohort instance
+    /// happens once per holder, the holder itself a cohort member.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one store over the solved tables"
+    )]
+    fn written_once(
+        &self,
+        budget: &mut Budget,
+        index: &Index,
+        function: usize,
+        places: &Places,
+        store: &Store,
+        name: &str,
+        object_key: &dyn Fn(Object) -> Option<Key>,
+    ) -> Result<Result<(), String>, String> {
+        let bases = &self.graph.values[store.base].objects;
+        budget.take(1 + bases.len())?;
+        for &base in bases {
+            let Some(holder) = object_key(base) else {
+                return Ok(Err(format!(
+                    "{} holds it, outside the cohort",
+                    self.graph.label(base)
+                )));
+            };
+            let Some(&(holder_block, holder_position)) = places.at.get(&holder.1) else {
+                return Ok(Err("its holder is in no block".to_owned()));
+            };
+            let holder_contexts: BTreeSet<usize> = self
+                .allocations
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| index.key_of[*row] == holder)
+                .map(|(_, allocation)| allocation.context)
+                .collect();
+            if !self.once_per(
+                budget,
+                function,
+                places,
+                &holder_contexts,
+                holder_block,
+                holder_position,
+                store.origin,
+            )? {
+                return Ok(Err(format!(
+                    "%{} may write {name} of {} more than once",
+                    store.origin.value.0,
+                    self.graph.label(base)
+                )));
+            }
+            let writers = self.field_writers(budget, base, name)?;
+            if writers > 1 {
+                return Ok(Err(format!(
+                    "{writers} operations write {name} of {}: an overwritten instance would stay in the region",
+                    self.graph.label(base)
+                )));
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// How many store operations may write field `name` of `object`.

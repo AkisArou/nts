@@ -56,10 +56,3 @@ pub(in crate::hir) struct Cohort {
 pub(in crate::hir) struct Plan {
     pub cohorts: Vec<Cohort>,
 }
-
-impl Plan {
-    #[must_use]
-    pub(in crate::hir) fn is_empty(&self) -> bool {
-        self.cohorts.is_empty()
-    }
-}

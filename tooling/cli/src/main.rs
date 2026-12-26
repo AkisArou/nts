@@ -3336,6 +3336,35 @@ enum MemoryView {
     Comparison,
 }
 
+/// The call-region rewrite's tally: its refusal reasons by count, then each
+/// call it served or refused.
+fn print_region_calls(regions: &hir::regions::Report) {
+    println!(
+        "{} candidate(s), {} site(s), {} of them raising",
+        regions.candidates, regions.sites, regions.raising
+    );
+    let mut reasons: Vec<(&String, &usize)> = regions.refused.iter().collect();
+    reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    for (reason, count) in reasons {
+        println!("  {count:>5}  {reason}");
+    }
+    for call in &regions.calls {
+        match &call.verdict {
+            // The legacy call-region rewrite's own placements: the memory
+            // analysis's plan does not yet own a call's arrival, so each is
+            // listed with that reason rather than left implicit.
+            Ok(()) => println!(
+                "legacy   {} -> {}: served by the call-region rewrite; the memory plan owns no call arrival",
+                call.caller, call.callee
+            ),
+            Err(refusal) => println!(
+                "refused  {} -> {}: {} (in {})",
+                call.caller, call.callee, refusal.reason, refusal.function
+            ),
+        }
+    }
+}
+
 fn dump_regions(tsconfig: &CompilationProject, view: MemoryView) -> Result<()> {
     let snapshot = typechecked_snapshot(tsconfig)?;
     let mut locations = SourceLocations::new(&snapshot.sources);
@@ -3389,30 +3418,7 @@ fn dump_regions(tsconfig: &CompilationProject, view: MemoryView) -> Result<()> {
         return Ok(());
     }
     let regions = &prepared.regions;
-    println!(
-        "{} candidate(s), {} site(s), {} of them raising",
-        regions.candidates, regions.sites, regions.raising
-    );
-    let mut reasons: Vec<(&String, &usize)> = regions.refused.iter().collect();
-    reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-    for (reason, count) in reasons {
-        println!("  {count:>5}  {reason}");
-    }
-    for call in &regions.calls {
-        match &call.verdict {
-            // The legacy call-region rewrite's own placements: the memory
-            // analysis's plan does not yet own a call's arrival, so each is
-            // listed with that reason rather than left implicit.
-            Ok(()) => println!(
-                "legacy   {} -> {}: served by the call-region rewrite; the memory plan owns no call arrival",
-                call.caller, call.callee
-            ),
-            Err(refusal) => println!(
-                "refused  {} -> {}: {} (in {})",
-                call.caller, call.callee, refusal.reason, refusal.function
-            ),
-        }
-    }
+    print_region_calls(regions);
     println!(
         "{} allocation/storage candidate(s), {} operation visit(s)",
         regions.placement.sites.len(),

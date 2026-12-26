@@ -371,6 +371,7 @@ mod tests {
             string_frame_units: None,
             obligations: Vec::new(),
             candidate_owner: None,
+            cohort: None,
             proofs: Vec::new(),
             legacy: today.iter().map(|home| (*home).to_owned()).collect(),
             legacy_variants: today
