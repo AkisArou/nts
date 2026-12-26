@@ -1,5 +1,5 @@
 // A module binding or a field read twice is one read only while nothing
-// between the two may write it (`hir::cse`, `slot_reads_once`). Each pair
+// between the two may write it (`hir::cse::same_slot_reads`). Each pair
 // below reads the binding, does one thing that writes it, and reads it again;
 // its control does the same without the write between. Every export must
 // answer as node does.

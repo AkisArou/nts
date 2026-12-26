@@ -29,7 +29,7 @@
 
 use super::facts::Facts;
 use super::flow::Analysis;
-use super::{BlockId, Callee, Func, HirType, OpKind, Program, TypeId, ValueId};
+use super::{BlockId, Callee, Func, HirType, OpKind, Program, ValueId};
 
 /// What the whole program says about lengths that one function cannot see for
 /// itself: how long the arrays its fields point at are, and whether a typed
@@ -41,14 +41,10 @@ pub struct ProgramLengths {
     /// of its own has that length for its whole life. `Default` says it may
     /// not, which proves nothing.
     pub views_hold: bool,
-    /// Which storage each object type's fields name, so a field write through
-    /// one type is known to miss a field read through another. `Default`
-    /// knows none, and then every field write may store every field.
-    pub storage: FieldStorage,
-    /// What may write a module binding or a field, so two reads of one slot
+    /// What may store a module binding or a field, so two reads of one slot
     /// are known to load one array ([`Reads`]). `Default` says every call
-    /// may.
-    pub(super) writes: super::cse::SlotWrites,
+    /// may, and every field write may store every field.
+    pub(super) effects: super::slot_effects::SlotEffects,
 }
 
 impl ProgramLengths {
@@ -57,53 +53,7 @@ impl ProgramLengths {
         Self {
             fields: super::fields::lengths(program, analyses),
             views_hold: !buffers_can_move(program),
-            storage: FieldStorage::of(program),
-            writes: super::cse::SlotWrites::of(program),
-        }
-    }
-}
-
-/// The storage a field of an object type names, numbered: one number for
-/// every `(type, field)` that names the same slot of an object
-/// ([`super::memory::field_storage`]). A class's field and the same field
-/// read through a subclass, an interface view or an anonymous object type
-/// share a number, so a write through any of them may replace what a read
-/// through another returned.
-#[derive(Debug, Default)]
-pub struct FieldStorage {
-    keys: rustc_hash::FxHashMap<(TypeId, u32), usize>,
-}
-
-impl FieldStorage {
-    fn of(program: &Program) -> Self {
-        let mut named = std::collections::BTreeMap::new();
-        let mut keys = rustc_hash::FxHashMap::default();
-        for layout in &program.layouts {
-            for (index, field) in layout.fields.iter().enumerate() {
-                let next = named.len();
-                let key = *named
-                    .entry(super::memory::field_storage(field))
-                    .or_insert(next);
-                for &ty in &layout.types {
-                    keys.insert((ty, u32::try_from(index).unwrap_or(u32::MAX)), key);
-                }
-            }
-        }
-        Self { keys }
-    }
-
-    /// Whether a write of `field` of a `written` object may store the slot a
-    /// read of `field` of a `read` object loads. Yes unless both name a known
-    /// storage and the two differ: a type this table does not lay out may be
-    /// anything.
-    fn may_store(&self, written: (&HirType, u32), read: (&HirType, u32)) -> bool {
-        let key = |(ty, field): (&HirType, u32)| match ty {
-            HirType::Managed(super::ManagedType::Object(id)) => self.keys.get(&(*id, field)),
-            _ => None,
-        };
-        match (key(written), key(read)) {
-            (Some(one), Some(two)) => one == two,
-            _ => true,
+            effects: super::slot_effects::SlotEffects::of(program),
         }
     }
 }
@@ -729,9 +679,7 @@ struct Reads {
 impl Reads {
     fn of(func: &Func, lengths: &ProgramLengths) -> Self {
         Self {
-            answered: super::cse::same_slot_reads(func, &lengths.writes, &|written, read| {
-                lengths.storage.may_store(written, read)
-            }),
+            answered: super::cse::same_slot_reads(func, &lengths.effects),
         }
     }
 

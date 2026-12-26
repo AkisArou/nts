@@ -38,6 +38,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::reachable::Roots;
 use super::simplify::{substitute, substitute_terminator};
+use super::slot_effects::{self, Around, Effect, SlotEffects, effect};
 use super::{BlockId, Func, HirType, ManagedType, OpKind, Program, ValueId};
 
 /// What makes two reads one: the operation, its operands, and the type it
@@ -366,162 +367,6 @@ enum Kept {
     Existing(ValueId),
 }
 
-/// What the program around a function says about its calls: whether its
-/// entry ends the process on an uncaught throw, and whether giving up a value
-/// can run foreign code. The same two facts ownership asks
-/// ([`super::own::mutating`]).
-#[derive(Clone, Copy)]
-struct Around {
-    exit: super::memory::outcomes::Exit,
-    foreign_counts: bool,
-}
-
-impl Around {
-    fn of(program: &Program) -> Self {
-        Self {
-            exit: super::memory::outcomes::Exit::of(program),
-            foreign_counts: super::own::holds_foreign_counts(program),
-        }
-    }
-}
-
-/// What an operation may do to a slot a read made before it loaded.
-///
-/// One vocabulary for every read this file makes once: a settled field read
-/// ([`settled_reads_once`]) asks only whether a helper may store through what
-/// it is handed and whether the function suspends, since nothing but an
-/// initializer stores a settled slot; a module binding or field read
-/// ([`same_slot_reads`]) asks all of it.
-enum Effect<'f> {
-    /// Writes no slot: a read across it still answers.
-    Nothing,
-    /// Stores this module binding, and nothing else.
-    Global(u32),
-    /// Stores these fields, each through an object of the type given.
-    Fields(Vec<(HirType, u32)>),
-    /// Calls a function of this program, which writes what its body and its
-    /// callees store ([`super::own::mutating`] says whether any of them does).
-    Calls(&'f str),
-    /// A runtime helper that may store, handed an object or an erased value:
-    /// it could write a field through it, which no `FieldSet` in the program
-    /// shows, or run the program's code (an implicit `toString`, a getter, a
-    /// comparator).
-    Through,
-    /// Code nothing here can see runs: a dispatch or a closure call, whose
-    /// callee is not one function; a native function; a helper that may store
-    /// and is handed nothing to store through, which may still call back into
-    /// the program (a job queue, a timer); a store through a native pointer;
-    /// a release; a validation that stays effectful.
-    Runs,
-    /// Other code runs before the function goes on: an `await`, a `yield`, a
-    /// suspension.
-    Suspends,
-}
-
-fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
-    let kind = &func.values[op.0 as usize].kind;
-    match kind {
-        OpKind::GlobalSet { global, .. } => Effect::Global(*global),
-        OpKind::FieldSet { object, field, .. } => {
-            Effect::Fields(vec![(func.values[object.0 as usize].ty.clone(), *field)])
-        }
-        OpKind::OpenFieldSet { arms, .. } => Effect::Fields(
-            arms.iter()
-                .map(|arm| (HirType::Managed(ManagedType::Object(arm.ty)), arm.field))
-                .collect(),
-        ),
-        OpKind::Call { callee, args, .. } => match callee {
-            super::Callee::Direct(name) => Effect::Calls(name),
-            super::Callee::External(name) => {
-                if around.exit.terminates(kind)
-                    || super::runtime::leaves_slots_untouched(name, around.foreign_counts)
-                {
-                    Effect::Nothing
-                } else if args.iter().any(|arg| {
-                    matches!(
-                        func.values[arg.0 as usize].ty,
-                        HirType::Erased | HirType::Managed(ManagedType::Object(_))
-                    )
-                }) {
-                    Effect::Through
-                } else {
-                    Effect::Runs
-                }
-            }
-            super::Callee::Native(_)
-            | super::Callee::Virtual { .. }
-            | super::Callee::Closure { .. } => Effect::Runs,
-        },
-        OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. } => Effect::Suspends,
-        OpKind::NativeStore { .. }
-        | OpKind::NativeBitStore { .. }
-        | OpKind::NativeCopy { .. }
-        | OpKind::NativeFree { .. }
-        | OpKind::Release { .. }
-        | OpKind::Validation { .. }
-        | OpKind::PromiseSubscribe { .. } => Effect::Runs,
-        // Every other operation stores no slot and runs no code. Listed, so a
-        // new operation has to be placed here before it compiles. An element
-        // store writes an element, which no read here loads.
-        OpKind::StringFragment { .. }
-        | OpKind::ConcatParts { .. }
-        | OpKind::Optional { .. }
-        | OpKind::OptionalDefined { .. }
-        | OpKind::OptionalPayload { .. }
-        | OpKind::ConstHandle { .. }
-        | OpKind::NativeLoad { .. }
-        | OpKind::NativeLocal { .. }
-        | OpKind::ObjcClass { .. }
-        | OpKind::ObjcSelector { .. }
-        | OpKind::NativeSizeOf { .. }
-        | OpKind::NativeMalloc { .. }
-        | OpKind::NativePointerBits { .. }
-        | OpKind::NativeStringView { .. }
-        | OpKind::NativeIndexAddress { .. }
-        | OpKind::NativeFieldAddress { .. }
-        | OpKind::NativeBitLoad { .. }
-        | OpKind::NativeBridge { .. }
-        | OpKind::NativeBlock { .. }
-        | OpKind::DelegateInvoke { .. }
-        | OpKind::Param { .. }
-        | OpKind::BlockParam { .. }
-        | OpKind::ConstInt { .. }
-        | OpKind::ConstFloat { .. }
-        | OpKind::DispatchSlot { .. }
-        | OpKind::ConstBool { .. }
-        | OpKind::ConstString { .. }
-        | OpKind::RegExpMatcher { .. }
-        | OpKind::Provided { .. }
-        | OpKind::ConstTemplate { .. }
-        | OpKind::Erase { .. }
-        | OpKind::TagOf { .. }
-        | OpKind::Unerase { .. }
-        | OpKind::Binary { .. }
-        | OpKind::Unary { .. }
-        | OpKind::Convert { .. }
-        | OpKind::FieldView { .. }
-        | OpKind::Return { .. }
-        | OpKind::ArrayNew { .. }
-        | OpKind::Length { .. }
-        | OpKind::ArrayGet { .. }
-        | OpKind::Retain { .. }
-        | OpKind::StringUnitAt { .. }
-        | OpKind::GlobalGet { .. }
-        | OpKind::ConstNull
-        | OpKind::ConstUndefined
-        | OpKind::RefusedString
-        | OpKind::ObjectNew { .. }
-        | OpKind::CellReady { .. }
-        | OpKind::ClosureStatic
-        | OpKind::InstanceOf { .. }
-        | OpKind::ViewOfClass { .. }
-        | OpKind::FieldGet { .. }
-        | OpKind::SharedFieldGet { .. }
-        | OpKind::OpenFieldGet { .. }
-        | OpKind::ArraySet { .. } => Effect::Nothing,
-    }
-}
-
 /// Whether `op` calls a runtime helper that may store and is handed an
 /// object or an erased value: it could write a field through it, which no
 /// `FieldSet` in the program shows.
@@ -832,10 +677,6 @@ fn apply(func: &mut Func, plans: Vec<Plan>) -> usize {
     rename(func, &replaced)
 }
 
-/// Whether a field store through the first `(type, field)` may store the
-/// field read through the second.
-pub(super) type MayStore<'s> = dyn Fn((&HirType, u32), (&HirType, u32)) -> bool + 's;
-
 /// Which reads of a module binding or a field load what an earlier one did.
 ///
 /// **Two reads of one slot are two values.** `for (let k = 0; k <
@@ -847,16 +688,16 @@ pub(super) type MayStore<'s> = dyn Fn((&HirType, u32), (&HirType, u32)) -> bool 
 /// and this answers.
 ///
 /// A read is answered by an identical one made before it on every path, with
-/// nothing between that may write the slot ([`Effect`]):
+/// nothing between that may store the slot ([`SlotEffects`]):
 ///
 /// - a store to that binding, or to a field whose storage the read's may
-///   share (the caller's `may_store`: a store through a base layout lands in
-///   every layout sharing its prefix);
-/// - a call into the program whose callee, or a callee of its, stores
-///   anything at all ([`super::own::mutating`], the summary ownership asks);
-/// - a dispatch, a closure call, a native function, or a runtime helper that
-///   may store, which may run code that stores (an implicit `toString`, a
-///   getter, a comparator);
+///   share (a store through a base layout lands in every layout sharing its
+///   prefix);
+/// - a call into the program, or a dispatch, whose callee's closure may store
+///   that binding or that field's storage;
+/// - a closure call, a native function, or a runtime helper that may store,
+///   which may run code that stores (an implicit `toString`, a getter, a
+///   comparator);
 /// - an `await`, a `yield` or a suspension, after which other code has run;
 ///   and a handler an `await` rejects into starts with nothing read.
 ///
@@ -878,60 +719,8 @@ pub(super) type MayStore<'s> = dyn Fn((&HirType, u32), (&HirType, u32)) -> bool 
 /// of a loop (`awfy-richards`' `this.currentTask`, `json-stringify-doc`'s
 /// `value.kind`). What a later pass needs is to know the two are one, and
 /// that is what this says.
-pub(super) fn same_slot_reads(
-    func: &Func,
-    writes: &SlotWrites,
-    may_store: &MayStore<'_>,
-) -> FxHashMap<ValueId, ValueId> {
-    Slots::of(func).map_or_else(FxHashMap::default, |slots| {
-        slots.answered(func, &Writers { writes, may_store })
-    })
-}
-
-/// What may write a slot, across the whole program: the effect vocabulary's
-/// facts about the program, and which of its functions may store.
-pub(super) struct SlotWrites {
-    around: Around,
-    /// The functions whose call may store ([`super::own::mutating`]); `None`
-    /// where nobody asked, and then every call into the program may.
-    mutates: Option<FxHashSet<String>>,
-}
-
-impl SlotWrites {
-    pub(super) fn of(program: &Program) -> Self {
-        let around = Around::of(program);
-        Self {
-            around,
-            mutates: Some(super::own::mutating(program, around.exit, around.foreign_counts).0),
-        }
-    }
-
-    fn calls_may_store(&self, name: &str) -> bool {
-        self.mutates
-            .as_ref()
-            .is_none_or(|mutates| mutates.contains(name))
-    }
-}
-
-/// Without a program, every call may store and an uncaught throw may resume.
-impl Default for SlotWrites {
-    fn default() -> Self {
-        Self {
-            around: Around {
-                exit: super::memory::outcomes::Exit::Unknown,
-                foreign_counts: true,
-            },
-            mutates: None,
-        }
-    }
-}
-
-impl std::fmt::Debug for SlotWrites {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SlotWrites")
-            .field("mutates", &self.mutates.as_ref().map(FxHashSet::len))
-            .finish_non_exhaustive()
-    }
+pub(super) fn same_slot_reads(func: &Func, effects: &SlotEffects) -> FxHashMap<ValueId, ValueId> {
+    Slots::of(func).map_or_else(FxHashMap::default, |slots| slots.answered(func, effects))
 }
 
 /// A slot a read loads: a module binding, or a field of one object, with the
@@ -949,14 +738,6 @@ fn slot_of(func: &Func, op: ValueId) -> Option<Slot> {
         OpKind::FieldGet { object, field } => Some(Slot::Field(object, field, value.ty.clone())),
         _ => None,
     }
-}
-
-/// What decides whether an operation writes a slot: the program's facts, and
-/// whether a field store through one type may store a field read through
-/// another.
-struct Writers<'w> {
-    writes: &'w SlotWrites,
-    may_store: &'w MayStore<'w>,
 }
 
 /// The slots one function reads more than once, numbered, and its control
@@ -1010,7 +791,15 @@ impl Slots {
     }
 
     /// Each read an identical one answers, by the read that answers it.
-    fn answered(&self, func: &Func, writers: &Writers<'_>) -> FxHashMap<ValueId, ValueId> {
+    fn answered(&self, func: &Func, effects: &SlotEffects) -> FxHashMap<ValueId, ValueId> {
+        let keys: Vec<slot_effects::Key> = self
+            .tracked
+            .iter()
+            .map(|slot| match slot {
+                Slot::Global(global, _) => slot_effects::Key::Global(*global),
+                Slot::Field(object, field, _) => effects.field(func, *object, *field),
+            })
+            .collect();
         let blocks = func.blocks.len();
         let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); blocks];
         // A handler an `await` rejects into is entered from the middle of a
@@ -1042,7 +831,7 @@ impl Slots {
                 let Some(held) = entering(block, &fresh, &predecessors, &leaves) else {
                     continue;
                 };
-                let left = self.through(func, block, held, writers, &mut |_, _| {});
+                let left = self.through(func, block, held, effects, &keys, &mut |_, _| {});
                 if leaves[block.0 as usize].as_ref() != Some(&left) {
                     leaves[block.0 as usize] = Some(left);
                     changed = true;
@@ -1052,7 +841,7 @@ impl Slots {
         let mut answered = FxHashMap::default();
         for &block in &order {
             if let Some(held) = entering(block, &fresh, &predecessors, &leaves) {
-                self.through(func, block, held, writers, &mut |read, by| {
+                self.through(func, block, held, effects, &keys, &mut |read, by| {
                     answered.insert(read, by);
                 });
             }
@@ -1067,7 +856,8 @@ impl Slots {
         func: &Func,
         block: BlockId,
         mut held: Held,
-        writers: &Writers<'_>,
+        effects: &SlotEffects,
+        keys: &[slot_effects::Key],
         answer: &mut dyn FnMut(ValueId, ValueId),
     ) -> Held {
         for &op in &func.blocks[block.0 as usize].ops {
@@ -1078,27 +868,11 @@ impl Slots {
                 }
                 continue;
             }
-            match effect(func, op, writers.writes.around) {
-                Effect::Nothing => {}
-                Effect::Global(global) => held.retain(|&(at, _)| {
-                    !matches!(self.tracked[at as usize], Slot::Global(read, _) if read == global)
-                }),
-                Effect::Fields(stores) => held.retain(|&(at, _)| {
-                    let Slot::Field(object, field, _) = &self.tracked[at as usize] else {
-                        return true;
-                    };
-                    let read = (&func.values[object.0 as usize].ty, *field);
-                    !stores
-                        .iter()
-                        .any(|(ty, stored)| (writers.may_store)((ty, *stored), read))
-                }),
-                Effect::Calls(name) => {
-                    if writers.writes.calls_may_store(name) {
-                        held.clear();
-                    }
-                }
-                Effect::Through | Effect::Runs | Effect::Suspends => held.clear(),
+            if held.is_empty() {
+                continue;
             }
+            let stores = effects.access(func, op).stores;
+            held.retain(|&(at, _)| !effects.reaches(&stores, keys[at as usize]));
         }
         held
     }
@@ -1330,7 +1104,7 @@ mod tests {
     /// that answers it, or by itself.
     fn joined(program: &Program) -> (u32, u32) {
         let func = &program.funcs[0];
-        let answered = same_slot_reads(func, &SlotWrites::of(program), &|_, _| true);
+        let answered = same_slot_reads(func, &SlotEffects::of(program));
         let Some(OpKind::Binary { lhs, rhs, .. }) = func.values.last().map(|value| &value.kind)
         else {
             panic!("fixture join")

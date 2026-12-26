@@ -1,0 +1,17 @@
+ideal 1
+allocated 2
+because `a-module-binding-append-is-taken`'s floor, with a callee between the
+because load of `out` and the append that reads `out` and stores nothing.
+because
+because One operation: `out = ""` gives up the string the last run left in the
+because binding. Each `out = out + ...` loads the binding by taking its
+because reference (`own::taking`); `lengthOfOut` then reads the binding while the
+because string the load took is still to be appended to, so the binding names
+because a live string and the callee sees what node sees. It stores nothing, so
+because the take stands ([`slot_effects`]: a load ends a take only once the
+because taken value has died), and the append writes in place.
+because
+because Two allocations, capacity 16 and capacity 32, as `string-append` has.
+because Ending the take at every call that reads the binding made the load copy
+because its reference, and every append copied the whole string: 18 operations
+because and 17 allocations.

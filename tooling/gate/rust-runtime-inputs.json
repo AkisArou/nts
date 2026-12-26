@@ -9597,6 +9597,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/slot_effects.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/small_dispatch.rs",
       "declarations": {
         "imports": [],

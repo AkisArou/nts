@@ -209,15 +209,18 @@ fn a_store_before_the_last_read_still_ends_the_borrow() {
     for (after, before, kept, copied) in [
         // `beforeBranches`, `beforeLoop` and `beforeCarried` count fewer than
         // they did (14, 10 and 9): an edge into a throw that ends the process
-        // gives nothing back (#1711).
-        ("afterBranches", "beforeBranches", 5, 13),
+        // gives nothing back (#1711). `beforeBranches`, `beforeLoop` and
+        // `beforeThrow` take the slot's reference across `chain`, which
+        // reaches no array element, rather than retaining what they read and
+        // releasing what the store replaced (#1591).
+        ("afterBranches", "beforeBranches", 5, 11),
         ("afterCall", "beforeCall", 2, 5),
         // `before`'s exit where `next.next` is null releases nothing: its
         // own test proves the reference null on that edge.
         ("afterEarlyExit", "beforeEarlyExit", 4, 9),
-        ("afterLoop#whole", "beforeLoop#whole", 4, 8),
+        ("afterLoop#whole", "beforeLoop#whole", 4, 6),
         ("afterCarried#whole", "beforeCarried#whole", 3, 8),
-        ("afterThrow", "beforeThrow", 4, 9),
+        ("afterThrow", "beforeThrow", 4, 7),
     ] {
         assert_eq!(counting_in(&prepared, after), kept, "{after}");
         assert_eq!(counting_in(&prepared, before), copied, "{before}");

@@ -122,6 +122,9 @@ pub struct Summaries {
     foreign_counts: bool,
     /// The product's contract at an uncaught throw.
     pub(super) exit: Exit,
+    /// What each operation may load and store, for a take
+    /// ([`super::slot_effects`]).
+    effects: super::slot_effects::SlotEffects,
 }
 
 impl Summaries {
@@ -347,6 +350,13 @@ pub(super) fn summarize_with_foreign_counts(
     let (mutates, mutating_slots) = mutating(program, exit, foreign_counts);
     Summaries {
         exit,
+        effects: super::slot_effects::SlotEffects::with(
+            program,
+            super::slot_effects::Around {
+                exit,
+                foreign_counts,
+            },
+        ),
         settled_globals: settled_globals(program),
         foreign_counts,
         starts_zero: program
@@ -854,6 +864,7 @@ fn classify(
             foreign_counts: summaries.foreign_counts,
             exit: summaries.exit,
             settled_globals: &summaries.settled_globals,
+            effects: &summaries.effects,
         };
         // Read once, by the first value in the block that asks.
         let windows = std::cell::OnceCell::new();
@@ -2790,6 +2801,7 @@ fn slot_ownership(
             foreign_counts: summaries.foreign_counts,
             exit: summaries.exit,
             settled_globals: &summaries.settled_globals,
+            effects: &summaries.effects,
         };
         taking(func, layouts, &summaries.harmless, &around)
     } else {
@@ -3293,6 +3305,8 @@ struct Surroundings<'a> {
     exit: Exit,
     /// The globals whose one write ends no borrow ([`settled_globals`]).
     settled_globals: &'a rustc_hash::FxHashSet<u32>,
+    /// What each operation may load and store ([`super::slot_effects`]).
+    effects: &'a super::slot_effects::SlotEffects,
 }
 
 /// The operations `func`'s blocks hold: what it does, where its value arena
@@ -3305,7 +3319,7 @@ fn held_ops(func: &Func) -> impl Iterator<Item = &OpKind> {
 }
 
 /// Whether `object` is an object or array its own function allocates.
-fn allocated_here(func: &Func, object: ValueId) -> bool {
+pub(super) fn allocated_here(func: &Func, object: ValueId) -> bool {
     matches!(
         func.values[object.0 as usize].kind,
         OpKind::ObjectNew { .. } | OpKind::ArrayNew { .. }
@@ -3324,7 +3338,7 @@ fn allocated_here(func: &Func, object: ValueId) -> bool {
 /// A store into an object this activation allocated overwrites no such slot:
 /// the object did not exist when the caller read the borrow. That is the
 /// error a throw builds before it leaves (`RangeError`'s message and name).
-pub(super) fn mutating(
+fn mutating(
     program: &Program,
     exit: Exit,
     foreign_counts: bool,
@@ -3877,13 +3891,6 @@ enum Slot {
     Global(u32),
 }
 
-impl Slot {
-    /// Whether this is an element rather than a field or a global.
-    fn is_element(self) -> bool {
-        matches!(self, Self::At(..) | Self::Through(..))
-    }
-}
-
 /// The pending takes that reach a block, agreed across every way in.
 ///
 /// A predecessor must either carry the take, or say the value is not there on
@@ -4042,8 +4049,40 @@ fn taking(
             &known_absent,
             around.exit,
         );
-        for &value in &block.ops {
-            match &func.values[value.0 as usize].kind {
+        for (position, &value) in block.ops.iter().enumerate() {
+            let kind = &func.values[value.0 as usize].kind;
+            // A store gives the slot it overwrites to the most recent load of
+            // it, before anything else is asked of it.
+            match kind {
+                OpKind::FieldSet {
+                    object,
+                    field,
+                    value: stored,
+                    ..
+                } => pair(
+                    &mut held,
+                    &mut pairs,
+                    Slot::Field(*object, *field),
+                    value,
+                    *stored,
+                ),
+                OpKind::ArraySet {
+                    array,
+                    index,
+                    value: stored,
+                    ..
+                } => {
+                    let slot = element(func, *array, *index);
+                    pair(&mut held, &mut pairs, slot, value, *stored);
+                }
+                OpKind::GlobalSet {
+                    global,
+                    value: stored,
+                } => pair(&mut held, &mut pairs, Slot::Global(*global), value, *stored),
+                _ => {}
+            }
+            ends_takes(func, harmless, around, &mut held, (at, position), value);
+            match kind {
                 OpKind::FieldGet { object, field, .. } => {
                     if counted(func, layouts, value) {
                         held.insert(Slot::Field(*object, *field), value);
@@ -4054,50 +4093,6 @@ fn taking(
                         held.insert(element(func, *array, *index), value);
                     }
                 }
-                OpKind::FieldSet {
-                    object,
-                    field,
-                    value: stored,
-                    ..
-                } => {
-                    pair(
-                        &mut held,
-                        &mut pairs,
-                        Slot::Field(*object, *field),
-                        value,
-                        *stored,
-                    );
-                }
-                OpKind::ArraySet {
-                    array,
-                    index,
-                    value: stored,
-                    ..
-                } => {
-                    let slot = element(func, *array, *index);
-                    pair(&mut held, &mut pairs, slot, value, *stored);
-                    // Every element read so far gives up, whatever array it came
-                    // from. Two arrays are told apart here by the *value* naming
-                    // them, and two loads of `this.slots` are two values naming one
-                    // array -- so a store through either can overwrite a slot read
-                    // through the other, and taking from it afterwards would give
-                    // away a reference the store had already given up.
-                    //
-                    // The old code kept slots of other arrays for exactly this
-                    // reason and was wrong about it too, at constant indices; the
-                    // hazard was just rarer. A field store cannot reach an element,
-                    // so fields stay.
-                    held.retain(|held_slot, _| !held_slot.is_element());
-                }
-                // A call that only initializes cannot reach a slot this is
-                // watching. Clearing for one lost the take in every constructor
-                // shaped like `x = o.f; o.f = new T(...)`, which is most of them:
-                // the allocation is fine and the constructor call between the load
-                // and the store is what threw the pairing away.
-                OpKind::Call {
-                    callee: super::Callee::Direct(name),
-                    ..
-                } if harmless.contains(name) => {}
                 // A settled global's load is a borrow already, and its one
                 // store replaces a null ([`settled_globals`]): nothing to take.
                 OpKind::GlobalGet(global) => {
@@ -4105,40 +4100,14 @@ fn taking(
                         held.insert(Slot::Global(*global), value);
                     }
                 }
-                OpKind::GlobalSet {
-                    global,
-                    value: stored,
-                } => {
-                    pair(&mut held, &mut pairs, Slot::Global(*global), value, *stored);
-                    // Another global's store writes no other global. It gives
-                    // up what that global held, which may be the container a
-                    // held field or element was read out of, so those give up
-                    // as they did before globals could be taken.
+                // A store to a module binding, or an open field store, gives
+                // up what the slot held, which may be the container a held
+                // field or element was read out of, so those give up as they
+                // did before globals could be taken.
+                OpKind::GlobalSet { .. } | OpKind::OpenFieldSet { .. } => {
                     held.retain(|held_slot, _| matches!(held_slot, Slot::Global(_)));
                 }
-                // An open field store writes a field it names at run time, so
-                // every field and element may be the one; it writes no global.
-                OpKind::OpenFieldSet { .. } => {
-                    held.retain(|held_slot, _| matches!(held_slot, Slot::Global(_)));
-                }
-                // A call gives up exactly what it can overwrite, by the one
-                // answer the borrows read ([`Ends::of`]): a callee that stores
-                // nothing anywhere it reaches, a dispatch none of whose
-                // implementations does, and a runtime helper that leaves slots
-                // alone ([`HelperEffect`]) overwrite none. An element helper
-                // overwrites elements only. Clearing at every call lost the
-                // take in `out += String.fromCodePoint(cp)`, where the helper
-                // making the piece sits between the load and the store, and
-                // that copied the whole string on every append.
-                OpKind::Call { .. } => {
-                    match Ends::of(&func.values[value.0 as usize].kind, around) {
-                        Ends::Nothing => {}
-                        Ends::UnlessAParameterField => {
-                            held.retain(|held_slot, _| !held_slot.is_element());
-                        }
-                        Ends::Every | Ends::Store { .. } => held.clear(),
-                    }
-                }
+                OpKind::FieldSet { .. } | OpKind::ArraySet { .. } | OpKind::Call { .. } => {}
                 other => {
                     if !writes_no_slot(other) {
                         held.clear();
@@ -4149,6 +4118,70 @@ fn taking(
         leaving[at] = held;
     }
     pairs
+}
+
+/// End every take `op` may reach before the store that would complete it.
+///
+/// A take leaves its slot naming a reference the slot no longer holds, so
+/// the slot must neither be stored nor read until that store, and what may
+/// do either is the one answer [`super::slot_effects`] gives for every pass:
+///
+/// - **A store of the slot ends the take.** A store through another value
+///   naming the same object, or a callee whose closure stores that binding
+///   or that field's storage, would give up the reference the take moved out.
+///   Every element store ends every element take: two values naming arrays may
+///   name one array. A call that only initializes stores no counted slot
+///   (`initializing_only`), which is what keeps the take in `x = o.f; o.f = new
+///   T(...)`.
+/// - **A load of the slot ends the take once the taken value has died.**
+///   While the value is still used after the load, or is what the operation
+///   reads through, the string the slot names is alive and the load sees what
+///   JavaScript does: `out = out + String.fromCodePoint(cp)` keeps its take
+///   across the helper, and `text = text + describe()` across a callee that
+///   reads `text`. After its last use released the value, or an append
+///   consumed it, the slot names freed memory, and a callee reading it --
+///   `peekAfter(n)` reading the binding the load took -- read the next
+///   allocation there. A call handed the value as its last use may consume
+///   it, so it counts as after the death.
+///
+/// Exceptional edges need no rule here: each is an explicit edge out of the
+/// block, and [`arriving_at`] drops a take on any edge that leaves it behind
+/// unless the program ends there.
+fn ends_takes(
+    func: &Func,
+    harmless: &rustc_hash::FxHashSet<String>,
+    around: &Surroundings<'_>,
+    held: &mut rustc_hash::FxHashMap<Slot, ValueId>,
+    (at, position): (usize, usize),
+    op: ValueId,
+) {
+    if held.is_empty() {
+        return;
+    }
+    let effects = around.effects;
+    let kind = &func.values[op.0 as usize].kind;
+    let access = effects.access(func, op);
+    let initializes = matches!(
+        kind,
+        OpKind::Call {
+            callee: super::Callee::Direct(name),
+            ..
+        } if harmless.contains(name)
+    );
+    let calls = matches!(kind, OpKind::Call { .. });
+    held.retain(|slot, taken| {
+        let key = match *slot {
+            Slot::Global(global) => super::slot_effects::Key::Global(global),
+            Slot::Field(object, field) => effects.field(func, object, field),
+            Slot::At(..) | Slot::Through(..) => super::slot_effects::Key::Element,
+        };
+        if !initializes && effects.reaches(&access.stores, key) {
+            return false;
+        }
+        !effects.reaches(&access.loads, key)
+            || !dies_at(func, around.live, at, position, *taken)
+            || (!calls && super::operands_of(kind).contains(taken))
+    });
 }
 
 /// Whether an operation other than a load, a store or a call leaves every
@@ -6094,6 +6127,7 @@ mod tests {
             foreign_counts: summaries.foreign_counts,
             exit: summaries.exit,
             settled_globals: &settled,
+            effects: &summaries.effects,
         };
         let ends = |kind: OpKind| super::Ends::of(&kind, &around);
         let (object, value) = (ValueId(0), ValueId(1));

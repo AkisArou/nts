@@ -70,6 +70,7 @@ pub mod possibly_undefined;
 pub mod presence;
 pub mod reference_presence;
 mod settled;
+mod slot_effects;
 mod small_dispatch;
 pub mod string_limit;
 mod string_storage;
