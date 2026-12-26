@@ -1309,7 +1309,7 @@ impl StringFormat {
 
 /// What is proved about an int32 fragment's input wherever the fragment
 /// runs: its sign, and how many decimal digits its magnitude has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digits {
     pub sign: DigitSign,
     /// The fewest and most digits of the magnitude, `1..=10`.
@@ -1317,7 +1317,7 @@ pub struct Digits {
     pub max: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DigitSign {
     NonNegative,
     Negative,
@@ -9959,9 +9959,19 @@ fn prepare_late(
         let lengths = bounds::ProgramLengths::of(program, &analyses);
         for (func, analysis) in program.funcs.iter_mut().zip(&analyses) {
             checks_removed += bounds::eliminate_checks(func, analysis, &lengths);
-            concat::format_int32_fragments(func, analysis);
         }
-        checkpoint!("bounds::eliminate_checks");
+        if checks_removed != 0 {
+            checkpoint!("bounds::eliminate_checks");
+        }
+        let formatted = program
+            .funcs
+            .iter_mut()
+            .zip(&analyses)
+            .map(|(func, analysis)| concat::format_int32_fragments(func, analysis))
+            .sum::<usize>();
+        if formatted != 0 {
+            checkpoint!("concat::format_int32_fragments");
+        }
         // **This pass narrows, so something has to reconcile after it.**
         //
         // Removing a bounds check is not only removing a branch: an unchecked
