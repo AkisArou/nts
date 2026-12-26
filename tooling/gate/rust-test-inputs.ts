@@ -5,12 +5,12 @@ import {randomUUID} from 'node:crypto';
 import {constants as osConstants} from 'node:os';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {basename,isAbsolute,join,relative,resolve,sep} from 'node:path';
-import {durableRecord,durableRecordStream} from './durable-record.ts';
+import {durableRecord} from './durable-record.ts';
 import {emptyPathDescriptorArgument} from './rust-input-abi.ts';
-import {byteFact,byteFactText,canceledLifetime,fileObserverBirth,imageReaderRecipeValid,MAX_OBSERVATION_ROW_BYTES,LEGACY_OBSERVATION_ROW_BYTES,readCompressedRecords,readFileObservation,readObservationRow,retainedFileObserverReceipt,type ByteFact,type InputAttempt,type InheritedDescriptor,type ObservationEnd,type FileObserverReceipt,type CaptureArtifact,type ExecEntry} from './file-input-observer.ts';
+import {byteFactText,canceledLifetime,fileObserverBirth,readFileObservation,retainedFileObserverReceipt,type ByteFact,type InputAttempt,type InheritedDescriptor,type ObservationEnd,type FileObserverReceipt,type CaptureArtifact,type ExecEntry} from './file-input-observer.ts';
 import type {CapturedPathResolution} from './rust-input-provenance.ts';
 import {canonicalCapturedPath,validProcfsTaskAnchor,validProcfsTaskComponent} from './captured-path.ts';
-import {childLoaderFact,execEnvironment,type ChildLoaderObservation} from './rust-loader.ts';
+import {execEnvironment,type ChildLoaderObservation} from './rust-loader.ts';
 import type {ImageReaderEnd} from './file-input-observer.ts';
 
 export type RustTarget={package:string;name:string;kind:string[];source:string};
@@ -133,7 +133,11 @@ export class RustInputPhases{
   private readonly argvFacts=new Map<string,string>();
   private readonly requests=new Map<string,InputIndexExecRequest>();
   private nextImage=0;
+  private binding:InputIndexExecRequest|undefined;
   get imageCount():number{return this.nextImage;}
+  /** The exec request the last observed image transition bound, if any: its
+   * stopped environment is read only while that image is emitted. */
+  get boundRequest():InputIndexExecRequest|undefined{return this.binding;}
   private root:number|undefined;
   private readonly calls=new Map<string,DoctestCall>();
   private readonly entered=new Set<string>();
@@ -168,6 +172,7 @@ export class RustInputPhases{
       try{if(byteFactText(pending.entry.target,'requested executable')===path)request=pending;}catch{/* retain the undecodable request, without a binding */}
     }
     const actualArgv=request?'request:'+request.attempt:row.argvRead?row.argv.hex:changed?'':this.argvFacts.get(identity)??'';
+    this.binding=undefined;
     if(previous?.path===path&&previous.cwd===cwd&&this.argvFacts.get(identity)===actualArgv)return previous;
     // A chdir changes later pathname anchors, not the source argument already
     // bound when this invocation entered. Actual image/argv changes rebind it.
@@ -190,7 +195,7 @@ export class RustInputPhases{
     }
     const image:Image={id:++this.nextImage,parent:previous?.id??parent?.id??0,pid:row.tgid,birth:row.birth,path,cwd,args,argvSource,phase,
       reason:!previous?'first-observation':previous.path!==path?'actual-image':invocationChanged?'actual-argv':'actual-cwd'};
-    this.tasks.set(identity,image);this.argvFacts.set(identity,actualArgv);return image;
+    this.tasks.set(identity,image);this.argvFacts.set(identity,actualArgv);this.binding=request;return image;
   }
   finish():void{for(const identity of this.calls.keys())if(!this.entered.has(identity))fail('recorded doctest has no matching entered image: '+identity);}
 }
@@ -199,9 +204,7 @@ function factPath(value:ByteFact,purpose:string):string|undefined{
   if(value.null)return;
   return byteFactText(value,purpose);
 }
-export type InputIndexStart={kind:'index-start';version:5|6|7|8|9|10;mechanism:'seccomp-user-notification';outcomes:'unknown';target:RustTarget|null;observer:FileObserverReceipt|null};
-const INPUT_INDEX_ROW_BOUNDS=new Map([[5,LEGACY_OBSERVATION_ROW_BYTES],[6,LEGACY_OBSERVATION_ROW_BYTES],
-  [7,LEGACY_OBSERVATION_ROW_BYTES],[8,LEGACY_OBSERVATION_ROW_BYTES],[9,LEGACY_OBSERVATION_ROW_BYTES],[10,MAX_OBSERVATION_ROW_BYTES]]);
+export type InputIndexStart={kind:'index-start';mechanism:'seccomp-user-notification';outcomes:'unknown';target:RustTarget|null;observer:FileObserverReceipt|null};
 export type InputIndexExecution={kind:'execution'}&Omit<Image,'args'|'argvSource'>&{argvRaw:string;argvSource?:ArgvSource;imageLoader?:ChildLoaderObservation};
 export type InputIndexObservation={kind:'observation'}&RuntimeObservation;
 export type InputIndexCounts={images:number;attempts:number;observations:number;probes:number;terminalFacts:number;inherited:number;execRequests:number};
@@ -210,15 +213,27 @@ export type InputIndexRow=InputIndexStart|InputIndexExecution|InputIndexExecRequ
 const emptyCounts=():InputIndexCounts=>({images:0,attempts:0,observations:0,probes:0,terminalFacts:0,inherited:0,execRequests:0});
 
 export type InputTraceDerivation={raw:string;cwd:string;root:string;target?:RustTarget;doctestCalls?:readonly DoctestCall[];observer?:FileObserverReceipt};
-/** The one bounded raw-to-index transform. Publication and independent
- * authentication consume identical records; neither retains the full trace. */
+/** A child loader receipt binds only to the image it was taken for, and a
+ * captured one only to the stopped exec request that image transition bound,
+ * whose environment must agree with the loader's library path. */
+function imageLoaderBound(loader:ChildLoaderObservation,image:Image,request:InputIndexExecRequest|undefined){
+  const fact=loader.capture;
+  if(fact.pid!==image.pid||fact.birth!==image.birth||fact.path!==image.path||fact.cwd!==image.cwd)fail('image loader receipt differs from its observed image');
+  if(fact.state!=='captured')return;
+  if(image.argvSource.kind!=='request'||image.argvSource.attempt!==fact.request||image.reason!=='actual-image'||request?.attempt!==fact.request)
+    fail('image loader receipt has no bound exec request');
+  if(fact.loader.libraryPath!==(execEnvironment(request.entry.environment,byteFactText).LD_LIBRARY_PATH??null))fail('image loader environment differs from its stopped exec request');
+}
+/** The one bounded transform of a raw capture into attributed rows, read once
+ * by its consumer straight from the raw, which is the authority. Nothing of
+ * the full trace is retained or written. */
 export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:InputIndexRow)=>void|Promise<void>):Promise<void>{
   if(!isAbsolute(options.raw))fail('raw capture path must be absolute');
   const observer=options.observer?retainedFileObserverReceipt(options.observer):null;
   if(observer&&observer.abi!==options.observer?.abi)fail('observer ABI receipt mismatch');
   const phases=new RustInputPhases(options.root,options.target,options.doctestCalls),counts=emptyCounts();
   let root:number|undefined,observerBound=false;
-  await emit({kind:'index-start',version:10,mechanism:'seccomp-user-notification',outcomes:'unknown',target:options.target??null,observer});
+  await emit({kind:'index-start',mechanism:'seccomp-user-notification',outcomes:'unknown',target:options.target??null,observer});
   const capture=await readFileObservation(options.raw,async row=>{
     if(row.kind==='start'&&(row.imageReaderRecipe??null)!==(observer?.imageReader?.sha256??null))fail('raw image-reader recipe differs from observer receipt');
     if(row.kind==='image-reader-end'){await emit(row);return;}
@@ -236,6 +251,7 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
       counts.images++;
       const {args,...context}=image;
       void args;
+      if(row.imageLoader)imageLoaderBound(row.imageLoader,image,phases.boundRequest);
       await emit({kind:'execution',...context,argvRaw:row.argvRead?row.argv.hex:'',...(row.imageLoader?{imageLoader:row.imageLoader}:{})});
     }
     const request=phases.request(row,image);if(request){counts.execRequests++;await emit(request);}
@@ -302,37 +318,14 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
   phases.finish();await emit({kind:'index-complete',terminal:capture.terminal,raw:{path:options.raw,...capture.artifact},counts});
 }
 
-/** Versioned line records keep both publication and consumption independent of
- * total size. The output batch has a 64 KiB flush target; each row is bounded
- * by its format version. The lossless native record remains separately retained. */
-export async function publishInputTrace(options:InputTraceDerivation&{output:string}):Promise<InputIndexEnd>{
-  let complete:InputIndexEnd|undefined;
-  await durableRecordStream(options.output,async append=>{
-    let batch:string[]=[],batchBytes=0;
-    const flush=async()=>{if(batchBytes){const bytes=batch.join('');batch=[];batchBytes=0;await append(bytes);}};
-    await deriveInputTrace(options,async row=>{
-      if(row.kind==='index-complete')complete=row;
-      const line=JSON.stringify(row)+'\n',size=Buffer.byteLength(line);
-      if(row.kind==='index-start'&&size>LEGACY_OBSERVATION_ROW_BYTES)fail('index header exceeds bounded header size');
-      if(size>MAX_OBSERVATION_ROW_BYTES)fail('index row exceeds bounded row size');
-      batch.push(line);batchBytes+=size;if(batchBytes>=64*1024)await flush();
-    });
-    await flush();
-  },{gzip:true});
-  if(!complete)fail('trace publication has no completion');
-  return complete;
-}
 
 function indexObject(value:unknown):Record<string,unknown>{
-  if(!value||typeof value!=='object'||Array.isArray(value))fail('malformed input index record');
+  if(!value||typeof value!=='object'||Array.isArray(value))fail('malformed input record');
   return value as Record<string,unknown>;
 }
 const integer=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value);
 const hex=(value:unknown):value is string=>typeof value==='string'&&/^(?:[0-9a-f]{2})*$/.test(value);
-const phaseValid=(row:Record<string,unknown>)=>['cargo-setup','rustdoc-setup','doctest-runtime','test-runtime'].includes(String(row.phase))
-  &&(row.source===undefined||typeof row.source==='string')&&(!['doctest-runtime','test-runtime'].includes(String(row.phase))||typeof row.source==='string');
 const absolute=(value:unknown):value is string=>typeof value==='string'&&isAbsolute(value)&&!value.includes('\0');
-const digestValid=(value:unknown)=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
 const position=(value:unknown):value is number=>integer(value)&&value>=0&&value<6;
 function readSubject(value:unknown,cwd:string,args:readonly string[],request:{syscall:string;operation:string},observer:FileObserverReceipt|null,task:{tid:number;tgid:number}):InputSubject{
   const row=indexObject(value);
@@ -385,126 +378,6 @@ function readProbe(value:unknown):InputIndexProbe{
   const row=indexObject(value);
   if(typeof row.probeKind!=='string'||!hex(row.raw)||row.rawPath!==undefined&&!hex(row.rawPath)||!integer(row.error)||row.error<0||row.fd!==undefined&&!integer(row.fd))fail('malformed input probe');
   return row as InputIndexProbe;
-}
-function receiptValid(value:unknown):value is FileObserverReceipt{
-  const row=indexObject(value);
-  return row.version===1&&absolute(row.observedPath)&&absolute(row.artifactPath)&&digestValid(row.sha256)&&digestValid(row.sourceSha256)
-    &&(row.imageReader===undefined||imageReaderRecipeValid(row.imageReader))
-    &&['linux-x86_64-v1','linux-aarch64-v1'].includes(String(row.abi));
-}
-/** Visits bounded attempts and returns only after the raw-artifact receipt,
- * counts, footer, gzip CRC and final close are checked. A coverage consumer
- * authenticates that receipt against its retained raw artifact independently.
- * No partial visit is accepted.
- * A legacy normalized index must be rederived from its retained raw capture. */
-export async function readInputTraceIndex(file:string,visit:(row:InputIndexRow)=>void|Promise<void>):Promise<{header:InputIndexStart;complete:InputIndexEnd}>{
-  const counts=emptyCounts();let header:InputIndexStart|undefined,complete:InputIndexEnd|undefined,firstImage:{pid:number;path:string}|undefined,readerEnded=false;
-  // Keep only each task's current attribution, never its historical argv rows.
-  const tasks=new Map<string,{id:number;cwd:string;path:string;argvSource?:ArgvSource;phase:TracePhase['phase'];source?:string}>();
-  const requests=new Map<string,InputIndexExecRequest>(),requestIds=new Set<string>();
-  await readCompressedRecords(file,async value=>{
-    const row=indexObject(value);
-    if(complete)fail('data after input index completion');
-    if(!header){
-      if(row.kind!=='index-start')fail('missing input index header');
-      if(typeof row.version!=='number'||!INPUT_INDEX_ROW_BOUNDS.has(row.version))fail('unsupported input index version '+String(row.version)+'; rederive legacy normalized indices from raw captures');
-      const target=row.target;
-      if(row.mechanism!=='seccomp-user-notification'||row.outcomes!=='unknown'||target!==null&&(!target||typeof target!=='object'))fail('malformed input index header');
-      if(row.observer!==null&&!receiptValid(row.observer))fail('malformed observer receipt');
-      if(target!==null){
-        const entry=indexObject(target);
-        if(typeof entry.package!=='string'||typeof entry.name!=='string'||typeof entry.source!=='string'||!Array.isArray(entry.kind)||entry.kind.some(part=>typeof part!=='string'))fail('malformed input index target');
-      }
-      header=row as InputIndexStart;
-    }else if(row.kind==='execution'){
-      if(!integer(row.id)||row.id!==counts.images+1||!integer(row.parent)||row.parent<0||row.parent>=row.id
-        ||!integer(row.pid)||row.pid<1||typeof row.birth!=='string'||!/^\d+$/.test(row.birth)||row.birth==='0'||!absolute(row.path)
-        ||!absolute(row.cwd)||!hex(row.argvRaw)||!phaseValid(indexObject(row.phase))
-        ||!['first-observation','actual-image','actual-argv','actual-cwd'].includes(String(row.reason)))fail('malformed input index execution');
-      firstImage??={pid:row.pid,path:row.path};counts.images++;
-      if(row.imageLoader!==undefined){
-        const loader=indexObject(row.imageLoader),fact=loader.capture;
-        if(!header.observer?.imageReader||typeof loader.namespaceStable!=='boolean'||!childLoaderFact(fact)||fact.pid!==row.pid||fact.birth!==row.birth||fact.path!==row.path||fact.cwd!==row.cwd)
-          fail('image loader receipt differs from its observed image');
-        if(fact.state==='captured'&&(!row.argvSource||indexObject(row.argvSource).kind!=='request'||indexObject(row.argvSource).attempt!==fact.request||row.reason!=='actual-image'))
-          fail('image loader receipt has no bound exec request');
-      }
-      const phase=indexObject(row.phase);
-      const identity=key(row.pid,row.birth),previous=tasks.get(identity);
-      if(header.version>=6){
-        const argv=indexObject(row.argvSource);
-        if(argv.kind==='request'){
-          if(typeof argv.attempt!=='string')fail('malformed exec argument reference');
-          if(row.reason==='actual-cwd'){
-            if(previous?.path!==row.path||JSON.stringify(previous.argvSource)!==JSON.stringify(argv))fail('cwd cannot create a new exec argument binding');
-          }else{
-            const request=requests.get(identity);
-            if(row.reason!=='actual-image'||!previous||previous.path===row.path||request?.attempt!==argv.attempt||request.image!==previous.id
-              ||!readable(request.entry.target)||byteFactText(request.entry.target,'requested executable')!==row.path)
-              fail('exec arguments have no matching request and actual image transition');
-            if(argv.state!==(readable(request.entry.argv)?'observed':'missing'))fail('exec argument state differs from its request');
-            if(row.imageLoader){
-              const fact=(row.imageLoader as ChildLoaderObservation).capture;
-              if(fact.state==='captured'){
-                const env=execEnvironment(request.entry.environment,byteFactText);
-                if(fact.loader.libraryPath!==(env.LD_LIBRARY_PATH??null))fail('image loader environment differs from its stopped exec request');
-              }
-            }
-          }
-        }else if(argv.kind==='missing'){
-          if(typeof argv.reason!=='string'||!argv.reason)fail('missing exec arguments need their reason');
-        }else if(argv.kind!=='legacy-proc')fail('unknown exec argument provenance');
-      }
-      if(previous?.path!==row.path)requests.delete(identity);
-      tasks.set(identity,{id:row.id,cwd:row.cwd,path:row.path,...(row.argvSource?{argvSource:row.argvSource as ArgvSource}:{}),phase:phase.phase as TracePhase['phase'],...(typeof phase.source==='string'?{source:phase.source}:{})});
-    }else if(row.kind==='image-reader-end'){
-      if(readObservationRow(row).kind!=='image-reader-end'||!header.observer?.imageReader||readerEnded)fail('unbound image reader completion');readerEnded=true;
-    }else if(row.kind==='exec-request'){
-      const entry=indexObject(row.entry);
-      if(typeof row.attempt!=='string'||!/^\d{1,20}$/.test(row.attempt)||requestIds.has(row.attempt)||!integer(row.image)||!integer(row.pid)
-        ||typeof row.birth!=='string'||!/^\d+$/.test(row.birth)||!absolute(row.cwd)||typeof row.canceled!=='boolean'||!['execve','execveat'].includes(String(row.syscall))
-        ||entry.source!=='syscall-entry'||!byteFact(entry.argv)||!byteFact(entry.target))fail('malformed exec request');
-      if(entry.environment!==undefined&&!byteFact(entry.environment))fail('malformed stopped exec environment');
-      const context=tasks.get(key(row.pid,row.birth));
-      if(!context||context.id!==row.image||context.cwd!==row.cwd)fail('exec request differs from its actual source image');
-      requestIds.add(row.attempt);requests.delete(key(row.pid,row.birth));
-      if(!row.canceled)requests.set(key(row.pid,row.birth),row as InputIndexExecRequest);counts.execRequests++;
-    }else if(row.kind==='observation'){
-      if(!integer(row.image)||row.image<1||row.image>counts.images||!phaseValid(row)||!absolute(row.cwd)
-        ||typeof row.operation!=='string'||typeof row.syscall!=='string'||row.outcome!=='unknown'||typeof row.canceled!=='boolean'
-        ||!Array.isArray(row.args)||row.args.length!==6||row.args.some(value=>typeof value!=='string'||!/^[0-9a-f]{1,16}$/.test(value))
-        ||!Array.isArray(row.subjects)||!Array.isArray(row.probes))fail('malformed attributed input attempt');
-      const attempt=indexObject(row.attempt);
-      if(typeof attempt.id!=='string'||!/^\d{1,20}$/.test(attempt.id)||['tid','tgid','ppid'].some(field=>!integer(attempt[field]))
-        ||!integer(attempt.tid)||attempt.tid<1||!integer(attempt.tgid)||attempt.tgid<1||!integer(attempt.ppid)||attempt.ppid<0
-        ||typeof attempt.birth!=='string'||!/^\d+$/.test(attempt.birth)||attempt.birth==='0'||typeof attempt.parentBirth!=='string'||!/^\d+$/.test(attempt.parentBirth))fail('malformed raw attempt identity');
-      const context=tasks.get(key(attempt.tgid,attempt.birth));
-      if(!context||context.id!==row.image||context.cwd!==row.cwd||context.phase!==row.phase||context.source!==row.source)
-        fail('input attempt differs from its current execution context');
-      for(const value of row.subjects)readSubject(value,row.cwd,row.args,{syscall:row.syscall,operation:row.operation},header.observer,{tid:attempt.tid,tgid:attempt.tgid});
-      for(const value of row.probes)readProbe(value);
-      counts.attempts++;counts.observations+=row.subjects.length;counts.probes+=row.probes.length;
-    }else if(row.kind==='inherited'){
-      if(readObservationRow(row).kind!=='inherited')fail('malformed inherited input index record');counts.inherited++;
-    }else if(row.kind==='terminal-fact'){
-      const fact=readObservationRow(row.fact);
-      if(fact.kind!=='attempt'||!canceledLifetime(fact))fail('terminal fact contains a filesystem candidate');counts.terminalFacts++;counts.attempts++;
-    }else if(row.kind==='index-complete'){
-      if(!!header.observer?.imageReader!==readerEnded)fail('missing image-reader completion');
-      const terminal=readObservationRow(row.terminal),reported=indexObject(row.counts),raw=indexObject(row.raw);
-      if(terminal.kind!=='complete'||!terminal.complete||!terminal.drainComplete||terminal.errors||terminal.attempts!==counts.attempts||counts.images>counts.attempts)fail('incomplete native input index');
-      if(!absolute(raw.path)||!digestValid(raw.sha256)||!integer(raw.bytes)||raw.bytes<1)fail('missing raw capture artifact binding');
-      if(header.observer&&(!firstImage||firstImage.pid!==terminal.root||firstImage.path!==header.observer.observedPath))fail('observer receipt has no matching raw root image');
-      for(const field of Object.keys(counts) as (keyof InputIndexCounts)[]){
-        if(field==='execRequests'&&header.version===5&&reported[field]===undefined&&counts[field]===0)continue;
-        if(reported[field]!==counts[field])fail('input index count mismatch: '+field);
-      }
-      complete=row as InputIndexEnd;
-    }else fail('unexpected input index record '+String(row.kind));
-    await visit(row as InputIndexRow);
-  },header=>INPUT_INDEX_ROW_BOUNDS.get(Number(indexObject(header).version))!);
-  if(!header||!complete)fail('incomplete input index');
-  return {header,complete};
 }
 
 export const readTestArtifactTargets=(path:string,root:string)=>testArtifactTargets(JSON.parse(readFileSync(path,'utf8')) as unknown,root);

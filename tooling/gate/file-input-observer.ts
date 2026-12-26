@@ -145,6 +145,41 @@ export function readObservationRow(value:unknown):ObservationRow{
   return row as ObservationRow;
 }
 
+/** A raw capture's own terminal record and artifact receipt, in one streaming
+ * pass: it hashes the compressed bytes and parses only the header and the last
+ * record, materializing none between them. It decides nothing about the census
+ * those records hold: the capture's one consumer, the coverage validator,
+ * checks every attempt through readFileObservation. */
+export async function readObservationTerminal(file:string):Promise<{terminal:ObservationEnd;artifact:CaptureArtifact}>{
+  let header=false,limit=LEGACY_OBSERVATION_ROW_BYTES,pending:Buffer[]=[],pendingBytes=0,last:Buffer|undefined,bytes=0;
+  const digest=createHash('sha256'),input=createReadStream(file);
+  input.on('data',(chunk:Buffer)=>{bytes+=chunk.length;digest.update(chunk);});
+  const record=(line:Buffer)=>{
+    if(line.length>limit)throw Error('file input observer: record exceeds bounded row size');
+    if(header){last=line;return;}
+    const start=readObservationRow(JSON.parse(line.toString('utf8')));
+    if(start.kind!=='start')throw Error('file input observer: missing header');
+    header=true;limit=OBSERVATION_ROW_BOUNDS.get(start.version)!;
+  };
+  const consume=(chunk:Buffer)=>{
+    const first=chunk.indexOf(10);
+    if(first<0){pending.push(chunk);pendingBytes+=chunk.length;if(pendingBytes>limit)throw Error('file input observer: record exceeds bounded row size');return;}
+    record(pending.length?Buffer.concat([...pending,chunk.subarray(0,first)],pendingBytes+first):chunk.subarray(0,first));
+    // Only the chunk's last complete record can be the capture's last; the
+    // records between are skipped unread.
+    const end=chunk.lastIndexOf(10);
+    if(end>first)record(chunk.subarray(chunk.lastIndexOf(10,end-1)+1,end));
+    pending=end+1<chunk.length?[chunk.subarray(end+1)]:[];pendingBytes=chunk.length-end-1;
+  };
+  await pipeline(input,createGunzip(),new Writable({write(chunk:Buffer,_encoding,callback){
+    try{consume(chunk);callback();}catch(error){callback(error instanceof Error?error:new Error(String(error)));}
+  }}));
+  if(pendingBytes)throw Error('file input observer: unterminated raw record');
+  const end=last?readObservationRow(JSON.parse(last.toString('utf8'))):undefined;
+  if(end?.kind==='complete'&&end.complete&&end.drainComplete&&!end.errors)return {terminal:end,artifact:{sha256:digest.digest('hex'),bytes}};
+  throw Error('file input observer: incomplete census'+(end?.kind==='complete'?' (errors '+end.errors+')':''));
+}
+
 /** A raw record is complete only after the native writer has drained every
  * filter peer and closed. Rows stay bounded by the producer's pathname/argv
  * buffers; no entire raw trace is loaded as a string. */

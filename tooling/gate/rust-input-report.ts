@@ -9,6 +9,12 @@ import type {RuntimeSubjectAssessment} from './rust-input-validation.ts';
 type Row=Record<string,unknown>;
 type Resolve=(key:string)=>unknown;
 const digest=(text:string)=>createHash('sha256').update(text).digest('hex');
+/** A table value is parsed once and shared by every row that references it:
+ * frozen, so no consumer's change can reach another row's decoding. */
+function frozen<T>(value:T):T{
+  if(value&&typeof value==='object'&&!Object.isFrozen(value)){Object.freeze(value);for(const part of Object.values(value))frozen(part);}
+  return value;
+}
 function object(value:unknown):Row{
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Rust input report: expected object');
   return value as Row;
@@ -39,37 +45,39 @@ function answer(value:unknown,resolve:Resolve):RuntimeClaimAnswer{
   if(row.kind==='uncovered'&&typeof row.reason==='string')return {kind:'uncovered',reason:row.reason};
   if(row.kind==='claimed'&&typeof row.claims==='string'){
     const claims=resolve(row.claims);if(!Array.isArray(claims))throw Error('Rust input report: claim table is not an array');
-    return {kind:'claimed',claims:structuredClone(claims) as Extract<RuntimeClaimAnswer,{kind:'claimed'}>['claims']};
+    return {kind:'claimed',claims:claims as Extract<RuntimeClaimAnswer,{kind:'claimed'}>['claims']};
   }
   throw Error('Rust input report: malformed answer');
 }
 /** Decode only when detail is consumed; aggregators can inspect reference
- * states without repeatedly expanding the same arrays. Both use this reader. */
+ * states without repeatedly expanding the same arrays. Both use this reader.
+ * A decoded row shares its table values, frozen, with every other row that
+ * references them, as the report itself does. */
 export function decodeRustInputSubject(row:Row,resolve:Resolve):Row{
   if(row.kind!=='runtime-subject')return row;
   const components=reference(row.components,resolve);
   if(!Array.isArray(components))throw Error('Rust input report: components are not an array');
   return {...row,...(row.endpoint?{endpoint:answer(row.endpoint,resolve)}:{}),
-    components:components.map(value=>{const part=object(value);return {observation:structuredClone(part.observation),answer:answer(part.answer,resolve)};}),
-    scope:structuredClone(reference(row.scope,resolve))};
+    components:components.map(value=>{const part=object(value);return {observation:part.observation,answer:answer(part.answer,resolve)};}),
+    scope:reference(row.scope,resolve)};
 }
 export async function readRustInputValidation(file:string,visit:(row:Row,resolve:Resolve)=>void|Promise<void>):Promise<void>{
   const table=new Map<string,unknown>();let version:number|undefined,complete=false,subjects=0,probes=0;
+  // Table values are parsed once from this report and shared frozen, never copied.
   const lookup:Resolve=key=>{
     if(!table.has(key))throw Error('Rust input report: missing table reference '+key);
     return table.get(key);
   };
-  const resolve:Resolve=key=>structuredClone(lookup(key));
   await readCompressedRecords(file,async value=>{
     const row=object(value);if(complete)throw Error('Rust input report: row after completion');
     if(version===undefined){
-      if(row.kind!=='validation-start'||row.version!==3&&row.version!==4&&row.version!==5&&row.version!==6)throw Error('Rust input report: unsupported report version');
+      if(row.kind!=='validation-start'||typeof row.version!=='number'||![3,4,5,6,7].includes(row.version))throw Error('Rust input report: unsupported report version');
       version=row.version;
       if(version>=4&&row.retention!=='uncovered-and-probes')throw Error('Rust input report: unsupported retention contract');
     }
     if(row.kind==='validation-table'){
       if(typeof row.key!=='string'||digest(JSON.stringify(row.value))!==row.key||table.has(row.key))throw Error('Rust input report: invalid or duplicate table hash');
-      table.set(row.key,structuredClone(row.value));return;
+      table.set(row.key,frozen(row.value));return;
     }
     if(row.kind==='runtime-subject'){
       subjects++;
@@ -106,7 +114,7 @@ export async function readRustInputValidation(file:string,visit:(row:Row,resolve
       }
       complete=true;
     }
-    await visit(row,resolve);
+    await visit(row,lookup);
   },()=>LEGACY_OBSERVATION_ROW_BYTES);
   if(version===undefined||!complete)throw Error('Rust input report: missing completion');
 }

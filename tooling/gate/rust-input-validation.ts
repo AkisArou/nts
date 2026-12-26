@@ -5,10 +5,9 @@ import {OracleFilesystem,type InputIdentity} from '../differential/oracle-filesy
 import type {HostObservation} from '../differential/oracle-runtime.ts';
 import type {InputSnapshot} from './module-closure.ts';
 import type {FileObserverReceipt} from './file-input-observer.ts';
-import type {InputIndexExecution,InputIndexExecRequest,InputIndexRow,InputSubject,RuntimeObservation} from './rust-test-inputs.ts';
+import {deriveInputTrace,type InputIndexEnd,type InputIndexExecution,type InputIndexExecRequest,type InputIndexRow,type InputSubject,type InputTraceDerivation,type RuntimeObservation} from './rust-test-inputs.ts';
 import {runtimeInputRequirement,type InputRequirement} from './rust-input-operations.ts';
 import {compileRuntimeRepositoryClaims,type RuntimeClaimAnswer} from './rust-input-claims.ts';
-import {authenticateRustInputTrace,type RustInputCapture} from './rust-input-authentication.ts';
 import {durableRecordStream} from './durable-record.ts';
 import {byteFactText,LEGACY_OBSERVATION_ROW_BYTES,type ByteFact} from './file-input-observer.ts';
 import {validateReaderSourceObservations} from './reader-observations.ts';
@@ -19,6 +18,11 @@ import type {CaptureArtifact} from './file-input-observer.ts';
 import {rustInputReportPool} from './rust-input-report.ts';
 import {readRustBuildProvenance,runtimeProvenanceClassifier,runtimeInstalledInputClassifier} from './rust-input-provenance.ts';
 import type {CapturedBoundaryFactory} from './captured-path.ts';
+
+/** One traced process tree's raw capture, with what binds it: its Cargo target
+ * or the doctest calls Cargo's capture holds, and the observer receipt. A
+ * legacy null receipt confers no ABI interpretation authority. */
+export type RustInputCapture=Omit<InputTraceDerivation,'observer'>&{observer:FileObserverReceipt|null};
 
 export type RuntimeSubjectAssessment={subject:InputSubject;requirement:InputRequirement;outcome:'unknown';
   state:'claimed'|'uncovered'|'literal';spelling?:string;identity?:InputIdentity;endpoint?:RuntimeClaimAnswer;
@@ -140,7 +144,7 @@ function linkerProbes(root:string,requests:ReadonlyMap<string,ProbeRequest>,rece
   };
 }
 
-/** Diagnostics of authenticated facts only. Continuing in the request's image
+/** Diagnostics of captured facts only. Continuing in the request's image
  * proves neither a failed exec nor a successful same-path re-exec. */
 function runtimeExecutionDiagnostics(){
   const vector=()=>({present:0,missing:0,truncated:0,unreadable:0,null:0,maxBytes:0});
@@ -168,10 +172,10 @@ function runtimeExecutionDiagnostics(){
       argv:{...argv},environment:{...environment}};
   }};
 }
-/** Matching is provisional during the exact index pass being authenticated.
- * Atomic publication waits for native/derived equality and terminal drain.
- * There is no second index read whose changed rows could inherit authority.
- * Product status and setup work remain separate from runtime coverage. */
+/** One pass over the raw capture, the authority, derives the attributed rows
+ * this validates as they arrive. The report is published atomically only once
+ * the raw's terminal drain and completion are checked. Product status and
+ * setup work remain separate from runtime coverage. */
 export async function validateRustInputCapture(options:{capture:RustInputCapture;output:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;execution?:CaptureArtifact&{path:string};build?:CaptureArtifact&{path:string};memoizeClaims?:boolean;provenanceBoundary?:CapturedBoundaryFactory}){
   const {capture}=options,validators=new Map<string,ReturnType<typeof runtimeSubjectValidator>>(),installed=new Map<string,ReturnType<typeof runtimeInstalledInputClassifier>>();
   const executions=runtimeExecutionDiagnostics();
@@ -191,7 +195,7 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
   const unresolvedByKind:Record<string,number>={};
   const repositoryCoverage=()=>counts.repositoryEndpointGaps||counts.repositoryComponentGaps?'incomplete' as const:
     counts.unresolvedSubjects||counts.probes?'unresolved' as const:'complete' as const;
-  let receipt:Awaited<ReturnType<typeof authenticateRustInputTrace>>|undefined;
+  let complete:InputIndexEnd|undefined;
   await durableRecordStream(options.output,async append=>{
     let batch:string[]=[],size=0;
     const flush=async()=>{if(size){const text=batch.join('');batch=[];size=0;await append(text);}};
@@ -201,9 +205,11 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
       batch.push(line);size+=bytes;if(size>=64*1024)await flush();
     };
     const pool=rustInputReportPool(emit);
-    await emit({kind:'validation-start',version:6,retention:'uncovered-and-probes',index:capture.index,raw:capture.raw,sourceRoot:capture.root,outcomes:'unknown',identityBasis:'capture-identity-or-labelled-history',
+    await emit({kind:'validation-start',version:7,retention:'uncovered-and-probes',raw:capture.raw,sourceRoot:capture.root,outcomes:'unknown',identityBasis:'capture-identity-or-labelled-history',
       provenance:{build:buildReference??null,execution:options.execution??null}});
-    receipt=await authenticateRustInputTrace(capture,async row=>{
+    const {observer,...derivation}=capture;
+    await deriveInputTrace({...derivation,...(observer?{observer}:{})},async row=>{
+      if(row.kind==='index-complete'){complete=row;return;}
       executions.observe(row);
       if(row.kind==='exec-request'){
         // Only a request's target and argv are read later: its environment,
@@ -264,7 +270,7 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
           counts.repositoryEndpointGaps+=scope.repositoryEndpointGaps;counts.repositoryComponentGaps+=scope.repositoryComponentGaps;
           counts.externalEndpointGaps+=scope.externalEndpointGaps;counts.externalComponentGaps+=scope.externalComponentGaps;
         }
-        // The authenticated raw stream retains every attempt. The decision
+        // The raw capture retains every attempt. The decision
         // report counts discharged subjects and keeps full evidence only
         // where a declaration or provenance obligation remains unresolved.
         if(!classification&&assessment.state==='uncovered'){
@@ -277,15 +283,15 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
       }
       if(row.probes.length)await emit({kind:'runtime-probes',source,phase:row.phase,attempt:row.attempt,probes:row.probes,outcome:'unknown'});
     });
-    if(execution&&(receipt.complete.raw.path!==execution.raw.path||receipt.complete.raw.sha256!==execution.raw.sha256
-      ||receipt.complete.raw.bytes!==execution.raw.bytes||receipt.complete.terminal.root!==execution.pid))
-      throw Error('Rust input validation: replay receipt differs from authenticated raw capture');
-    await emit({kind:'validation-complete',version:6,complete:true,coverage:counts.gaps||counts.probes?'incomplete':'complete',repositoryCoverage:repositoryCoverage(),counts,unresolvedByKind,
-      indexRowsSha256:receipt.indexRowsSha256,raw:receipt.complete.raw,terminal:receipt.complete.terminal});
+    if(!complete)throw Error('Rust input validation: raw derivation did not complete');
+    if(execution&&(complete.raw.path!==execution.raw.path||complete.raw.sha256!==execution.raw.sha256
+      ||complete.raw.bytes!==execution.raw.bytes||complete.terminal.root!==execution.pid))
+      throw Error('Rust input validation: replay receipt differs from its raw capture');
+    await emit({kind:'validation-complete',version:7,complete:true,coverage:counts.gaps||counts.probes?'incomplete':'complete',repositoryCoverage:repositoryCoverage(),counts,unresolvedByKind,
+      raw:complete.raw,terminal:complete.terminal});
     await flush();
   },{gzip:true});
-  if(!receipt)throw Error('Rust input validation: authentication did not complete');
-  return {counts,unresolvedByKind,coverage:counts.gaps||counts.probes?'incomplete' as const:'complete' as const,repositoryCoverage:repositoryCoverage(),indexRowsSha256:receipt.indexRowsSha256,
+  return {counts,unresolvedByKind,coverage:counts.gaps||counts.probes?'incomplete' as const:'complete' as const,repositoryCoverage:repositoryCoverage(),
     executions:executions.summary(),
     executionFacts:{images:[...images.values()],requests:executionRequests},
     matching:[...validators].map(([source,validator])=>({source,...validator.matchingStatistics()}))};

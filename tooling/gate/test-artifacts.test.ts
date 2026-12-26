@@ -4,8 +4,9 @@ import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {testEnvironment} from "./test-environment.ts";
 import {ENVIRONMENT_CONTEXT} from "../differential/oracle-seal/main.ts";
 import assert from "node:assert/strict";
-import {readDoctestCalls,readFailedReplayTargets,readInputTraceIndex,type InputIndexObservation,type InputSubject} from "./rust-test-inputs.ts";
-import {authenticateRustInputTrace} from './rust-input-authentication.ts';
+import {deriveInputTrace,readDoctestCalls,readFailedReplayTargets,type InputIndexEnd,type InputIndexObservation,type InputSubject,type InputTraceDerivation} from "./rust-test-inputs.ts";
+import {traceCaptures} from './rust-input-coverage.ts';
+import {validateRustInputCapture} from './rust-input-validation.ts';
 import {readFileObservation,retainedFileObserverReceipt,type InputAttempt,type ObservationEnd,type ObservationRow} from './file-input-observer.ts';
 import {framedFailureEvidence} from "./failure-identity.ts";
 import {readRustTestObservations} from "./rust-test-measurement.ts";
@@ -17,7 +18,7 @@ import { tmpdir, userInfo } from "node:os";
 import { createRequire } from 'node:module';
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { pruneTestArtifacts } from "./test-artifacts.ts";
 
 const tracedReplay=fixtureInput(new URL("./rust-inputs.ts",import.meta.url),{dataNamespaces:{}});
@@ -149,7 +150,6 @@ test('raw capture retention preserves unpublished Cargo and replay artifacts',()
     writeFileSync(join(cargo,'cargo.raw.gz.pending.41'),'unpublished Cargo bytes');
     writeFileSync(join(replay,'binary-0.raw.gz.pending.42'),'unpublished replay bytes');
     writeFileSync(join(replay,'binary-1.raw.gz'),'published replay bytes');
-    writeFileSync(join(replay,'binary-0.index.jsonl.gz'),'index bytes');
     const kept=retainRawCaptures(traces,scratch);
     assert.ok(kept);
     assert.deepEqual(readdirSync(kept).sort(),[
@@ -181,16 +181,33 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     assertHelperOutcome(result, "successful replay", 0, /1 test binaries, 1 doctest crate\(s\): 2 passed, 0 failed/);
     assert.throws(()=>readFailedReplayTargets(trace),{code:'ENOENT'});
     assertFixtureToolchain(root);
-    const cargo:{observations:InputIndexObservation[]}={observations:[]},binary:{observations:InputIndexObservation[]}={observations:[]};
-    await readInputTraceIndex(join(trace,'cargo.index.jsonl.gz'),row=>{if(row.kind==='observation')cargo.observations.push(row);});
-    const index=await readInputTraceIndex(join(trace,'binary-0.index.jsonl.gz'),row=>{if(row.kind==='observation')binary.observations.push(row);});
-    assert.equal(index.header.target?.source,'src/lib.rs');
+    // The traced run writes each raw capture and its receipts, nothing derived.
+    assert.deepEqual(readdirSync(trace).filter(name=>name.includes('.index.')),[]);
+    const derived=async(capture:InputTraceDerivation)=>{
+      const observations:InputIndexObservation[]=[];let complete:InputIndexEnd|undefined;
+      await deriveInputTrace(capture,row=>{if(row.kind==='observation')observations.push(row);if(row.kind==='index-complete')complete=row;});
+      return {observations,complete};
+    };
     const retainedCalls=readDoctestCalls(join(trace,'doctest-calls'));
     assert.equal(retainedCalls.length,1,'the actual executable doctest call survives command scratch cleanup');
     const observerReceipt=retainedFileObserverReceipt(JSON.parse(readFileSync(join(trace,'observer-receipt.json'),'utf8')));
-    const independentlyDerived=await authenticateRustInputTrace({root,cwd:root,raw:join(trace,'cargo.raw.gz'),index:join(trace,'cargo.index.jsonl.gz'),
-      observer:observerReceipt,doctestCalls:retainedCalls});
-    assert.equal(independentlyDerived.complete.terminal.complete,true);
+    const cargo=await derived({root,cwd:root,raw:join(trace,'cargo.raw.gz'),observer:observerReceipt,doctestCalls:retainedCalls});
+    assert.equal(cargo.complete?.terminal.complete,true);
+    const replayed=traceCaptures(root,trace).find(capture=>capture.file==='binary-0.raw.gz');
+    assert.ok(replayed?.execution&&replayed.capture.observer);assert.equal(replayed.capture.target?.source,'src/lib.rs');
+    const binary=await derived({...replayed.capture,observer:replayed.capture.observer});
+    // The replay receipt binds its raw capture by path, bytes and digest: the
+    // validator derives from the raw it is given and holds it to the receipt.
+    const targets=new Map([['src/lib.rs',{target:{...replayed.capture.target,unitTests:true,doctests:true},
+      snapshot:{files:[],ownedFiles:[],moduleFiles:[],hostFiles:[],placingFiles:[],stagingFiles:[],directories:[],optionalFiles:[],memberships:[],projectMatches:[],observations:[]}}]]);
+    const validate=(raw:string,output:string)=>validateRustInputCapture({capture:{...replayed.capture,raw},execution:replayed.execution!,targets,output:join(root,output)});
+    await validate(replayed.capture.raw,'bound.validation.gz');
+    const alias=join(root,'aliased.raw.gz');copyFileSync(replayed.capture.raw,alias);
+    await assert.rejects(validate(alias,'aliased.validation.gz'),/replay receipt differs from its raw capture/);
+    const changed=join(root,'changed.raw.gz');writeFileSync(changed,gzipSync(gunzipSync(readFileSync(replayed.capture.raw)),{level:1}));
+    copyFileSync(replayed.capture.raw,join(root,'bound.raw.gz'));copyFileSync(changed,replayed.capture.raw);
+    await assert.rejects(validate(replayed.capture.raw,'changed.validation.gz'),/replay receipt differs from its raw capture/);
+    copyFileSync(join(root,'bound.raw.gz'),replayed.capture.raw);
     const named=(subject:InputSubject)=>subject.kind==='descriptor'?subject.target:subject.anchor.kind==='absolute'?subject.name:subject.anchor.path+'/'+subject.name;
     assert.ok(cargo.observations.some(row=>row.phase==='doctest-runtime'&&row.source==='src/lib.rs'&&row.cwd===join(root,'runtime-data')&&row.subjects.some(subject=>subject.kind==='path'&&subject.name==='value'&&named(subject)===join(root,'runtime-data/value'))));
     assert.ok(cargo.observations.some((row:{phase:string})=>row.phase==='rustdoc-setup'));
@@ -329,7 +346,7 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     const aggregateInstrument=readStepInstrument(reportResult,reportStep.NTS_GATE_STEP,reportStep.NTS_GATE_STEP_ATTEMPT);
     assert.equal(aggregateInstrument?.verdict,"FAIL",aggregate.stderr);
     assert.equal(aggregateInstrument?.completedFailures,1);
-    for(const suffix of [".index.jsonl.gz",".execution.json"]){
+    for(const suffix of [".execution.json"]){
       rmSync(reportResult);
       const partial=runTestsHelper(root,join(root,"binary-fault"+suffix),{
         ...reportStep,REPLAY_WRITE_FAULT:"/binary-0"+suffix,

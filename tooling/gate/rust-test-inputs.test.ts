@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {testArtifactTargets,testBuildStatus,RustInputPhases,publishInputTrace,readInputTraceIndex,classifyInputOpen,type InputIndexObservation,type InputIndexProbe} from './rust-test-inputs.ts';
-import {readCompressedRecords,MAX_OBSERVATION_ROW_BYTES,type InputAttempt,type ByteFact,type FileObserverReceipt} from './file-input-observer.ts';
+import {testArtifactTargets,testBuildStatus,RustInputPhases,deriveInputTrace,classifyInputOpen,type InputIndexEnd,type InputIndexObservation,type InputIndexProbe,type InputIndexRow,type InputIndexStart,type InputTraceDerivation} from './rust-test-inputs.ts';
+import type {InputAttempt,ByteFact,FileObserverReceipt} from './file-input-observer.ts';
 import {rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {newTestScratch} from './test-scratch.ts';
 import {gzipSync} from 'node:zlib';
-import {constants} from 'node:buffer';
-import {durableRecordStream} from './durable-record.ts';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import type {CapturedPathResolution} from './rust-input-provenance.ts';
 
 const artifact={package_id:'pkg-id',executable:'/source/target/nts-dev/deps/arbitrary-hash',profile:{test:true},target:{name:'integration',kind:['test'],src_path:'/source/crate/tests/integration.rs'}};
+/** Every row the one raw derivation emits, with its header and completion. */
+async function derived(options:InputTraceDerivation){
+  const rows:InputIndexRow[]=[];await deriveInputTrace(options,row=>{rows.push(row);});
+  const header=rows[0] as InputIndexStart,complete=rows.at(-1) as InputIndexEnd;
+  assert.equal(header.kind,'index-start');assert.equal(complete.kind,'index-complete');
+  return {rows,header,complete,observations:rows.filter(row=>row.kind==='observation') as InputIndexObservation[]};
+}
 const evidence=(artifacts:unknown[]= [artifact])=>({version:1,status:0,buildFinished:true,artifacts});
 
 test('Cargo artifacts bind arbitrary binary paths to source targets without naming guesses',()=>{
@@ -135,13 +139,11 @@ test('attempt groups retain kernel path order, two-path positions and actual cha
   const after={...image(1,0,'/fixture'),id:'42',cwd:bytes('/source/moved'),syscall:'openat',operation:'open',
     args:['ffffffffffffff9c','0','0','0','0','0'],paths:[{arg:1,dirfdArg:0,value:bytes('other/../input')}],
     dirfds:[{arg:0,fd:-100,target:bytes('/source/moved')}]};
-  const raw=join(root,'raw.gz'),output=join(root,'index.gz');
+  const raw=join(root,'raw.gz');
   writeFileSync(raw,gzipSync([{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},rename,after,
     {kind:'root-exit',root:1,exit:0,signal:0},{kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:2,errors:0,drainComplete:true,observerSignal:0}].map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  await publishInputTrace({raw,output,cwd:'/source/ignored',root:'/source',target:{package:'fixture',name:'test',kind:['test'],source:'src/lib.rs'}});
-  const rows:InputIndexObservation[]=[];
-  const result=await readInputTraceIndex(output,row=>{if(row.kind==='observation')rows.push(row);});
-  assert.equal(result.header.version,10);assert.equal(result.header.observer,null,'absence of capture ABI evidence remains explicit');
+  const result=await derived({raw,cwd:'/source/ignored',root:'/source',target:{package:'fixture',name:'test',kind:['test'],source:'src/lib.rs'}}),rows=result.observations;
+  assert.equal(result.header.observer,null,'absence of capture ABI evidence remains explicit');
   assert.deepEqual(rows.map(row=>row.attempt.id),['41','42']);
   assert.deepEqual(rows[0]!.subjects,[
     {kind:'path',arg:1,dirfdArg:0,name:'link/../value',raw:bytes('link/../value').hex,anchor:{kind:'dirfd',fd:3,path:'/source/first',raw:bytes('/source/first').hex}},
@@ -151,21 +153,6 @@ test('attempt groups retain kernel path order, two-path positions and actual cha
   assert.deepEqual(rows[1]!.args,after.args);assert.equal(rows[1]!.cwd,'/source/moved');
   assert.equal(result.complete.raw.sha256,createHash('sha256').update(readFileSync(raw)).digest('hex'));
   assert.equal(result.complete.raw.bytes,readFileSync(raw).length);
-  const records:unknown[]=[];await readCompressedRecords(output,row=>{records.push(row);},()=>MAX_OBSERVATION_ROW_BYTES);
-  const current=rows[1]!;
-  const changes:InputIndexObservation[]=[
-    {...current,attempt:{...current.attempt,tgid:2}},
-    {...current,attempt:{...current.attempt,birth:'2'}},
-    {...current,phase:'cargo-setup'},
-    {...current,source:'another/source.rs'},
-    {...current,cwd:'/source/wrong',subjects:current.subjects.map(subject=>subject.kind==='path'&&subject.anchor.kind==='cwd'?{...subject,anchor:{...subject.anchor,path:'/source/wrong'}}:subject)},
-    {...current,image:rows[0]!.image},
-  ];
-  for(const [index,changed]of changes.entries()){
-    const path=join(root,'context-'+index+'.gz');
-    writeFileSync(path,gzipSync(records.map(row=>JSON.stringify((row as {kind:string;attempt?:{id:string}}).kind==='observation'&&(row as InputIndexObservation).attempt.id===current.attempt.id?changed:row)).join('\n')+'\n'));
-    await assert.rejects(readInputTraceIndex(path,()=>{}),/differs from its current execution context/);
-  }
 });
 
 test('capture identities are canonical at decode while attempted pathname spelling stays literal',async t=>{
@@ -182,19 +169,14 @@ test('capture identities are canonical at decode while attempted pathname spelli
     ].map(value=>JSON.stringify(value)).join('\n')+'\n'));return path;
   };
   const options={cwd:'/source/crate',root:'/source',target:{package:'fixture',name:'test',kind:['test'],source:'src/lib.rs'}};
-  const output=join(root,'valid.gz');await publishInputTrace({...options,raw:raw('valid',row),output});
-  const records:unknown[]=[];await readCompressedRecords(output,value=>{records.push(value);},()=>MAX_OBSERVATION_ROW_BYTES);
-  const observed=records.find(value=>(value as {kind:string}).kind==='observation') as InputIndexObservation;
+  const observed=(await derived({...options,raw:raw('valid',row)})).observations[0]!;
   assert.equal(observed.subjects[0]!.kind==='path'&&observed.subjects[0]!.name,'../link/../file');
   for(const [index,path]of ['/source//file','/source/../file'].entries()){
     const changed={...row,paths:[{...row.paths[0]!,resolution:{...proof,path:bytes(path)}}]};
-    await assert.rejects(publishInputTrace({...options,raw:raw('invalid-'+index,changed),output:join(root,'invalid-'+index+'.gz')}),/noncanonical capture-time path/);
+    await assert.rejects(deriveInputTrace({...options,raw:raw('invalid-'+index,changed)},()=>{}),/noncanonical capture-time path/);
   }
-  const changed=records.map(value=>value===observed?{...observed,subjects:observed.subjects.map(subject=>subject.kind==='path'?{
-    ...subject,resolution:{state:'resolved',path:'/source/file',finalLink:false,namespace:proof.namespace,components:[{path:'/source/./file',kind:'file',dev:'3',ino:'5'}]},
-  }:subject)}:value),bad=join(root,'invalid-index.gz');
-  writeFileSync(bad,gzipSync(changed.map(value=>JSON.stringify(value)).join('\n')+'\n'));
-  await assert.rejects(readInputTraceIndex(bad,()=>{}),/malformed capture-time resolution/);
+  const component={...row,paths:[{...row.paths[0]!,resolution:{...proof,components:[{...proof.components[0]!,path:bytes('/source/./file')}]}}]};
+  await assert.rejects(deriveInputTrace({...options,raw:raw('invalid-component',component)},()=>{}),/noncanonical capture-time path/);
 });
 
 test('derived procfs anchors bind the actual task, captured root and numeric successor',async t=>{
@@ -209,26 +191,25 @@ test('derived procfs anchors bind the actual task, captured root and numeric suc
     {path:bytes('/kernel/1/limits'),kind:'file' as const,dev:'7',ino:'11',filesystem:'procfs' as const},
   ]};
   row.paths=[{arg:1,dirfdArg:0,value:bytes('/kernel/self/limits'),resolution:proof}];
-  const raw=join(root,'raw.gz'),output=join(root,'index.gz');
-  writeFileSync(raw,gzipSync([{kind:'start',version:5,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},row,
-    {kind:'root-exit',root:1,exit:0,signal:0},{kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:1,errors:0,drainComplete:true,observerSignal:0}].map(value=>JSON.stringify(value)).join('\n')+'\n'));
-  await publishInputTrace({raw,output,cwd:'/source/crate',root:'/source',target:{package:'fixture',name:'test',kind:['test'],source:'src/lib.rs'}});
-  const records:unknown[]=[];await readCompressedRecords(output,value=>{records.push(value);},()=>MAX_OBSERVATION_ROW_BYTES);
-  await readInputTraceIndex(output,()=>{});
-  type Proof=Extract<CapturedPathResolution,{path:string}>;
+  const raw=(name:string,attempt:InputAttempt)=>{
+    const path=join(root,name+'.raw.gz');writeFileSync(path,gzipSync([{kind:'start',version:5,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},attempt,
+      {kind:'root-exit',root:1,exit:0,signal:0},{kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:1,errors:0,drainComplete:true,observerSignal:0}].map(value=>JSON.stringify(value)).join('\n')+'\n'));
+    return path;
+  };
+  const options={cwd:'/source/crate',root:'/source',target:{package:'fixture',name:'test',kind:['test'],source:'src/lib.rs'}};
+  await derived({...options,raw:raw('valid',row)});
+  // Each mutant differs from the valid raw in one captured component fact.
+  type Proof=typeof proof;
   const alter=(name:string,change:(proof:Proof)=>void)=>{
-    const values=structuredClone(records) as {kind:string}[];
-    const observed=values.find(row=>row.kind==='observation') as InputIndexObservation|undefined;assert.ok(observed);
-    const subject=observed.subjects[0];assert.ok(subject?.kind==='path'&&subject.resolution&&subject.resolution.state!=='unavailable');change(subject.resolution);
-    const path=join(root,name+'.gz');writeFileSync(path,gzipSync(values.map(value=>JSON.stringify(value)).join('\n')+'\n'));return path;
+    const changed=structuredClone(row),resolution=changed.paths[0]!.resolution as Proof;change(resolution);return raw(name,changed);
   };
   for(const [name,change]of [
     ['task',(proof:Proof)=>{proof.components[2]!.taskAnchor!.tid++;}],
     ['pid-namespace',(proof:Proof)=>{proof.components[2]!.taskAnchor!.taskPidNamespace.ino='99';}],
     ['root',(proof:Proof)=>{proof.components[2]!.taskAnchor!.procRoot.ino='99';}],
-    ['magic',(proof:Proof)=>{proof.components[2]!.path='/kernel/exe';}],
-    ['successor',(proof:Proof)=>{proof.components[3]!.path='/kernel/2';}],
-  ] as const)await assert.rejects(readInputTraceIndex(alter(name,change),()=>{}),/capture-time resolution|derived procfs anchor/);
+    ['magic',(proof:Proof)=>{proof.components[2]!.path=bytes('/kernel/exe');}],
+    ['successor',(proof:Proof)=>{proof.components[3]!.path=bytes('/kernel/2');}],
+  ] as const)await assert.rejects(deriveInputTrace({...options,raw:alter(name,change)},()=>{}),/malformed attempt record|capture-time resolution|derived procfs anchor/,name);
 });
 
 test('descriptor-backed null paths are retained and non-filesystem dirfds never invent path anchors',async t=>{
@@ -239,28 +220,19 @@ test('descriptor-backed null paths are retained and non-filesystem dirfds never 
   nullPath.dirfds=[{arg:0,fd:3,target:bytes('/source/crate/value')}];
   const socket=image(1,0,'/fixture');socket.syscall='openat';socket.operation='open';
   socket.paths=[{arg:1,dirfdArg:0,value:bytes('relative')}];socket.dirfds=[{arg:0,fd:4,target:bytes('socket:[123]')}];
-  const raw=join(root,'raw.jsonl'),output=join(root,'decoded.index.jsonl.gz');
-  writeFileSync(raw,gzipSync([{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},nullPath,socket,
-    {kind:'root-exit',root:1,exit:0,signal:0},{kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:2,errors:0,drainComplete:true,observerSignal:0}].map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  await publishInputTrace({raw,output,cwd:'/source/crate',root:'/source',target:{package:'fixture',name:'test',kind:['test'],source:'src/lib.rs'}});
-  const decoded:{observations:InputIndexObservation[];descriptorProbes:InputIndexProbe[]}={observations:[],descriptorProbes:[]};
-  await readInputTraceIndex(output,row=>{if(row.kind==='observation')decoded.observations.push(row);if(row.kind==='observation')decoded.descriptorProbes.push(...row.probes);});
+  const raw=(name:string,first:InputAttempt)=>{
+    const path=join(root,name+'.raw.gz');writeFileSync(path,gzipSync([{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},first,socket,
+      {kind:'root-exit',root:1,exit:0,signal:0},{kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:2,errors:0,drainComplete:true,observerSignal:0}].map(row=>JSON.stringify(row)).join('\n')+'\n'));
+    return path;
+  };
+  const options={cwd:'/source/crate',root:'/source',target:{package:'fixture',name:'test',kind:['test'],source:'src/lib.rs'}};
+  const {observations}=await derived({...options,raw:raw('decoded',nullPath)});
+  const decoded:{observations:InputIndexObservation[];descriptorProbes:InputIndexProbe[]}={observations,descriptorProbes:observations.flatMap(row=>row.probes)};
   assert.deepEqual(decoded.observations.flatMap(row=>row.subjects.map(subject=>[subject.kind==='descriptor'?subject.target:subject.name,row.operation,row.outcome])),[['/source/crate/value','lookup','unknown']]);
   assert.ok(decoded.descriptorProbes.some(row=>row.probeKind==='null-path'));
   assert.ok(decoded.descriptorProbes.some(row=>row.probeKind==='non-file-dirfd'&&row.raw===Buffer.from('socket:[123]').toString('hex')));
-  const rows:unknown[]=[];await readCompressedRecords(output,row=>{rows.push(row);},()=>MAX_OBSERVATION_ROW_BYTES);
-  const changed=(name:string,values:unknown[])=>{const path=join(root,name+'.gz');writeFileSync(path,gzipSync(values.map(row=>JSON.stringify(row)).join('\n')+'\n'));return path;};
-  await assert.rejects(readInputTraceIndex(changed('future',[{...(rows[0] as object),version:11},...rows.slice(1)]),()=>{}),/unsupported input index version 11/);
-  await assert.rejects(readInputTraceIndex(changed('before-empty-path',[{...(rows[0] as object),version:4},...rows.slice(1)]),()=>{}),/rederive legacy normalized indices/);
-  await assert.rejects(readInputTraceIndex(changed('legacy',[{...(rows[0] as object),version:3},...rows.slice(1)]),()=>{}),/rederive legacy normalized indices/);
-  const footer=rows.at(-1) as {counts:{observations:number}};
-  await assert.rejects(readInputTraceIndex(changed('counts',[...rows.slice(0,-1),{...footer,counts:{...footer.counts,observations:footer.counts.observations+1}}]),()=>{}),/count mismatch/);
-  await assert.rejects(readInputTraceIndex(changed('missing',rows.slice(0,-1)),()=>{}),/incomplete input index/);
-  await assert.rejects(readInputTraceIndex(changed('trailing',[...rows,rows[0]]),()=>{}),/after input index completion/);
-  await assert.rejects(readInputTraceIndex(changed('raw-binding',[...rows.slice(0,-1),{...footer,raw:undefined}]),()=>{}),/malformed input index record/);
-  const descriptorRow=rows.find(row=>(row as {kind:string}).kind==='observation') as InputIndexObservation;
-  const wrongFd={...descriptorRow,subjects:descriptorRow.subjects.map(subject=>subject.kind==='descriptor'?{...subject,fd:4}:subject)};
-  await assert.rejects(readInputTraceIndex(changed('wrong-fd',rows.map(row=>row===descriptorRow?wrongFd:row)),()=>{}),/malformed descriptor subject/);
+  // The descriptor a subject names is the one its syscall argument holds.
+  await assert.rejects(deriveInputTrace({...options,raw:raw('wrong-fd',{...nullPath,dirfds:[{...nullPath.dirfds[0]!,fd:4}]})},()=>{}),/malformed descriptor subject/);
 });
 
 test('only canceled input-free lifetime facts can remain unattributed',async t=>{
@@ -271,30 +243,11 @@ test('only canceled input-free lifetime facts can remain unattributed',async t=>
     const raw=join(root,name+'.raw.gz');
     writeFileSync(raw,gzipSync([{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},row,
       {kind:'root-exit',root:1,exit:0,signal:0},{kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:1,errors:0,drainComplete:true,observerSignal:0}].map(value=>JSON.stringify(value)).join('\n')+'\n'));
-    return {raw,output:join(root,name+'.index.gz'),cwd:'/source',root:'/source',target:{package:'fixture',name:'unit',kind:['test'],source:'src/lib.rs'}};
+    return {raw,cwd:'/source',root:'/source',target:{package:'fixture',name:'unit',kind:['test'],source:'src/lib.rs'}};
   };
-  const valid=produce('canceled',canceled);await publishInputTrace(valid);
-  const indexed:unknown[]=[];const complete=await readInputTraceIndex(valid.output,row=>{indexed.push(row);});
-  assert.equal(complete.complete.counts.terminalFacts,1);assert.equal(complete.complete.counts.images,0);assert.equal(complete.complete.counts.observations,0);
-  await assert.rejects(publishInputTrace(produce('live',{...canceled,canceled:false})),/unreadable or truncated/);
-  await assert.rejects(publishInputTrace(produce('file',{...canceled,syscall:'openat',operation:'open',paths:[{arg:1,dirfdArg:0,value:bytes('file')}]})),/unreadable or truncated/);
+  const {complete}=await derived(produce('canceled',canceled));
+  assert.equal(complete.counts.terminalFacts,1);assert.equal(complete.counts.images,0);assert.equal(complete.counts.observations,0);
+  await assert.rejects(deriveInputTrace(produce('live',{...canceled,canceled:false}),()=>{}),/unreadable or truncated/);
+  await assert.rejects(deriveInputTrace(produce('file',{...canceled,syscall:'openat',operation:'open',paths:[{arg:1,dirfdArg:0,value:bytes('file')}]}),()=>{}),/unreadable or truncated/);
 });
 
-
-test('input index publication and its typed reader exceed one string with bounded records',async t=>{
-  const root=newTestScratch('rust-input-index-scale');t.after(()=>rmSync(root,{recursive:true,force:true}));
-  assert.throws(()=>'x'.repeat(constants.MAX_STRING_LENGTH+1),RangeError);
-  const output=join(root,'scale.index.gz'),argvRaw='61'.repeat(60*1024);
-  const context={kind:'execution',id:1,parent:0,pid:1,birth:'1',path:'/fixture',cwd:'/source',phase:{phase:'test-runtime',source:'src/lib.rs'},reason:'first-observation',argvRaw};
-  const repeats=Math.ceil(constants.MAX_STRING_LENGTH/Buffer.byteLength(JSON.stringify(context)))+1;
-  let encodedBytes=0;
-  await durableRecordStream(output,async append=>{
-    const put=async(row:unknown)=>{const line=JSON.stringify(row)+'\n';encodedBytes+=Buffer.byteLength(line);await append(line);};
-    await put({kind:'index-start',version:5,mechanism:'seccomp-user-notification',outcomes:'unknown',observer:null,target:{package:'fixture',name:'unit',kind:['test'],source:'src/lib.rs'}});
-    for(let id=1;id<=repeats;id++){await put({...context,id,pid:id,birth:String(id)});await put({kind:'observation',image:id,attempt:{id:String(id),tid:id,tgid:id,ppid:0,birth:String(id),parentBirth:'0'},cwd:'/source',args:['0','0','0','0','0','0'],operation:'lifetime',syscall:'exit',outcome:'unknown',canceled:false,phase:'test-runtime',source:'src/lib.rs',subjects:[],probes:[]});}
-    await put({kind:'index-complete',terminal:{kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:repeats,errors:0,drainComplete:true,observerSignal:0},
-      raw:{path:'/private/raw.gz',sha256:'0'.repeat(64),bytes:1},counts:{images:repeats,attempts:repeats,observations:0,probes:0,terminalFacts:0,inherited:0}});
-  },{gzip:true});
-  let seen=0;const complete=await readInputTraceIndex(output,row=>{if(row.kind==='execution')seen++;});
-  assert.ok(encodedBytes>constants.MAX_STRING_LENGTH);assert.equal(seen,repeats);assert.equal(complete.complete.counts.images,repeats);
-});

@@ -8,7 +8,7 @@ import {LEGACY_OBSERVATION_ROW_BYTES,type FileObserverReceipt} from './file-inpu
 import {moduleGraph,type InputSnapshot} from './module-closure.ts';
 import {captureReaderObservations} from './reader-observations.ts';
 import {runtimeSubjectValidator,runtimeAssessmentScope,validateRustInputCapture} from './rust-input-validation.ts';
-import {publishInputTrace,type RuntimeObservation,type InputSubject,type InputIndexRow} from './rust-test-inputs.ts';
+import type {RuntimeObservation,InputSubject} from './rust-test-inputs.ts';
 import {gzipSync,gunzipSync} from 'node:zlib';
 import {testScratch} from './test-scratch.ts';
 import {readRustInputValidation,decodeRustInputSubject,rustInputReportPool} from './rust-input-report.ts';
@@ -170,8 +170,8 @@ test('raw component order and current attempt cwd survive composition without le
   assert.equal(validator.assess(request(root),subject(root,'physical/target'),null).state,'uncovered');
 });
 
-test('coverage publication waits for raw authentication and preserves named unknown requirements',async t=>{
-  const root=testScratch(t,'runtime-validation-publication'),raw=join(root,'raw.gz'),index=join(root,'index.gz'),output=join(root,'report.gz');
+test('coverage publication waits for the raw capture\'s completion and preserves named unknown requirements',async t=>{
+  const root=testScratch(t,'runtime-validation-publication'),raw=join(root,'raw.gz'),output=join(root,'report.gz');
   const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
   const native=[{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},
     {kind:'attempt',id:'1',tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',syscall:'openat',operation:'open',outcome:'unknown',
@@ -180,30 +180,32 @@ test('coverage publication waits for raw authentication and preserves named unkn
     {kind:'root-exit',root:1,exit:0,signal:0},
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:1,errors:0,drainComplete:true,observerSignal:0}];
   writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer:null};
+  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,cwd:root,root,target:{package:'fixture',...target},observer:null};
   const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot([])}]]);
-  await publishInputTrace({...capture,output:index,observer:undefined});
   const result=await validateRustInputCapture({capture,targets,output});
   assert.equal(result.coverage,'incomplete');assert.equal(result.counts.gaps,1);
   assert.equal(result.repositoryCoverage,'unresolved');assert.equal(result.counts.unresolvedSubjects,1);
   const report:Record<string,unknown>[]=[];await readRustInputValidation(output,(row,resolve)=>{report.push(decodeRustInputSubject(row,resolve));});
   const attempt=report.find(row=>row.kind==='runtime-subject');assert.ok(attempt);assert.equal(attempt.outcome,'unknown');
   assert.equal(attempt.reason,'missing authenticated capture ABI');assert.equal(report.at(-1)?.coverage,'incomplete');
-  assert.equal(report.at(-1)?.repositoryCoverage,'unresolved');assert.equal(report.at(-1)?.version,6);
-  const mutant=gunzipSync(readFileSync(index)).toString().trim().split('\n').map(line=>JSON.parse(line) as InputIndexRow);
-  const observation=mutant.find(row=>row.kind==='observation');assert.ok(observation?.kind==='observation');
-  const input=observation.subjects[0];assert.ok(input?.kind==='path');input.name='replacement';input.raw=Buffer.from(input.name).toString('hex');
-  writeFileSync(index,gzipSync(mutant.map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  const refused=join(root,'refused.gz');
-  await assert.rejects(validateRustInputCapture({capture,targets,output:refused}),/differs from authoritative raw derivation/);
-  assert.equal(existsSync(refused),false,'provisional matches cannot publish an accepted final artifact');
+  assert.equal(report.at(-1)?.repositoryCoverage,'unresolved');assert.equal(report.at(-1)?.version,7);
+  // Each mutant differs from the control raw in one record; none publishes.
+  const write=(name:string,rows:unknown[])=>{const path=join(root,name+'.raw.gz');writeFileSync(path,gzipSync(rows.map(row=>JSON.stringify(row)).join('\n')+'\n'));return path;};
+  for(const [name,rows] of [['unterminated',native.slice(0,-1)],['miscounted',[...native.slice(0,-1),{...native.at(-1),attempts:2}]],
+    ['undrained',[...native.slice(0,-1),{...native.at(-1),drainComplete:false}]]] as const){
+    const refused=join(root,name+'-report.gz');
+    await assert.rejects(validateRustInputCapture({capture:{...capture,raw:write(name,[...rows])},targets,output:refused}),/incomplete census/,name);
+    assert.equal(existsSync(refused),false,name+': rows matched before the raw completed cannot publish an accepted report');
+  }
+  await assert.rejects(validateRustInputCapture({capture:{...capture,target:{...capture.target,name:'different'}},targets,output:join(root,'different-target.gz')}),
+    /Cargo artifact target mismatch/);
   await assert.rejects(validateRustInputCapture({capture,targets:new Map(),output:join(root,'missing-owner.gz')}),/runtime source has no Cargo declaration/);
   const wrongRoute=new Map([[target.source,{target:{...target,unitTests:false,doctests:true},snapshot:snapshot([])}]]);
   await assert.rejects(validateRustInputCapture({capture,targets:wrongRoute,output:join(root,'wrong-route.gz')}),/target does not own test-runtime/);
 });
 
 test('decision reports count discharged and setup attempts while retaining every unresolved subject',async t=>{
-  const root=testScratch(t,'runtime-validation-retention'),raw=join(root,'raw.gz'),index=join(root,'index.gz'),output=join(root,'report.gz');
+  const root=testScratch(t,'runtime-validation-retention'),raw=join(root,'raw.gz'),output=join(root,'report.gz');
   writeFileSync(join(root,'declared'),'input');
   const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
   const observer:FileObserverReceipt={...basis,observedPath:process.execPath,artifactPath:process.execPath,
@@ -215,9 +217,8 @@ test('decision reports count discharged and setup attempts while retaining every
     {kind:'root-exit',root:1,exit:0,signal:0},
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:2,errors:0,drainComplete:true,observerSignal:0}];
   writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer};
+  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,cwd:root,root,target:{package:'fixture',...target},observer};
   const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot(['declared'])}]]);
-  await publishInputTrace({...capture,output:index});
   const result=await validateRustInputCapture({capture,targets,output});
   assert.equal(result.counts.subjects,2);assert.equal(result.counts.claimed,1);assert.equal(result.counts.gaps,1);assert.equal(result.counts.reportedSubjects,1);
   const rows:Record<string,unknown>[]=[];
@@ -229,14 +230,14 @@ test('decision reports count discharged and setup attempts while retaining every
   changed.at(-1).counts.claimed=0;
   const corrupt=join(root,'counts-mutant.gz');writeFileSync(corrupt,gzipSync(changed.map(row=>JSON.stringify(row)).join('\n')+'\n'));
   await assert.rejects(readRustInputValidation(corrupt,()=>{}),/discharge counts differ/);
-  const setup={raw,index:join(root,'setup-index.gz'),cwd:root,root,observer};await publishInputTrace({...setup,output:setup.index});
+  const setup={raw,cwd:root,root,observer};
   const setupOutput=join(root,'setup-report.gz'),setupResult=await validateRustInputCapture({capture:setup,targets:new Map(),output:setupOutput});
   assert.equal(setupResult.counts.setupAttempts,2);assert.equal(setupResult.counts.subjects,0);
   await readRustInputValidation(setupOutput,row=>{assert.notEqual(row.kind,'setup-attempt');assert.notEqual(row.kind,'runtime-subject');});
 });
 
-test('authenticated execution diagnostics distinguish bindings, continued images and unavailable vectors',async t=>{
-  const root=testScratch(t,'runtime-exec-diagnostics'),raw=join(root,'raw.gz'),index=join(root,'index.gz');
+test('execution diagnostics distinguish bindings, continued images and unavailable vectors',async t=>{
+  const root=testScratch(t,'runtime-exec-diagnostics'),raw=join(root,'raw.gz');
   const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
   const attempt=(id:number,image:string,exec?:{target:string;argv?:ReturnType<typeof bytes>;environment?:ReturnType<typeof bytes>})=>({
     kind:'attempt',id:String(id),tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',syscall:exec?'execve':'openat',operation:exec?'exec':'open',
@@ -250,8 +251,7 @@ test('authenticated execution diagnostics distinguish bindings, continued images
     {kind:'root-exit',root:1,exit:0,signal:0},
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:rows.length,errors:0,drainComplete:true,observerSignal:0}];
   writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer:null};
-  await publishInputTrace({...capture,output:index,observer:undefined});
+  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,cwd:root,root,target:{package:'fixture',...target},observer:null};
   const result=await validateRustInputCapture({capture,output:join(root,'report.gz'),
     targets:new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot([])}]])});
   assert.deepEqual(result.executions,{requests:4,bound:1,unbound:3,canceled:1,unboundContinuedSameImage:2,unboundWithoutObservedContinuation:1,
@@ -262,8 +262,8 @@ test('authenticated execution diagnostics distinguish bindings, continued images
   assert.deepEqual(result.executionFacts.images.find(row=>row.path==='/second')?.argvSource,{kind:'request',attempt:'1',state:'observed'});
 });
 
-test('a request\'s environment is authenticated as written, then left behind; a tampered one fails',async t=>{
-  const root=testScratch(t,'runtime-exec-environment'),raw=join(root,'raw.gz'),index=join(root,'index.gz');
+test('a request\'s environment is read from the raw, then left behind',async t=>{
+  const root=testScratch(t,'runtime-exec-environment'),raw=join(root,'raw.gz');
   const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
   const attempt=(id:number,image:string,exec?:{target:string})=>({
     kind:'attempt',id:String(id),tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',syscall:exec?'execve':'openat',operation:exec?'exec':'open',
@@ -274,18 +274,10 @@ test('a request\'s environment is authenticated as written, then left behind; a 
     {kind:'root-exit',root:1,exit:0,signal:0},
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:rows.length,errors:0,drainComplete:true,observerSignal:0}];
   writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer:null};
-  await publishInputTrace({...capture,output:index,observer:undefined});
+  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']},capture={raw,cwd:root,root,target:{package:'fixture',...target},observer:null};
   const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot([])}]]);
   const result=await validateRustInputCapture({capture,output:join(root,'report.gz'),targets});
   assert.deepEqual(result.executionFacts.requests.map(row=>Object.keys(row.entry).sort()),[['argv','target']],'only what is read later is kept');
-  // The control differs from the tampered index in one request's environment.
-  const tampered=join(root,'tampered.gz');
-  const text=gunzipSync(readFileSync(index)).toString('utf8'),written=bytes('SECRET=written\0').hex,changed=bytes('SECRET=changed\0').hex;
-  assert.ok(text.includes(written));
-  writeFileSync(tampered,gzipSync(text.replace(written,changed)));
-  await assert.rejects(validateRustInputCapture({capture:{...capture,index:tampered},output:join(root,'tampered-report.gz'),targets}),
-    /index differs from authoritative raw derivation/);
   // A capture asks only for the targets it is given: any other fails by name.
   await assert.rejects(validateRustInputCapture({capture,output:join(root,'unasked-report.gz'),targets:new Map()}),
     /runtime source has no Cargo declaration: crate\/src\/lib\.rs/);
@@ -311,7 +303,8 @@ test('one normalized report preserves every claim and component while repeated s
   await readRustInputValidation(path,(row,resolve)=>{
     if(row.kind!=='runtime-subject')return;
     const decoded=decodeRustInputSubject(row,resolve);assert.deepEqual(decoded,original);count++;
-    (decoded.endpoint as {claims:RuntimeInputClaim[]}).claims[0]!.reader='consumer mutation';
+    // Rows share their table values: frozen, a consumer's change cannot reach the next row.
+    assert.throws(()=>{(decoded.endpoint as {claims:RuntimeInputClaim[]}).claims[0]!.reader='consumer mutation';},TypeError);
   });assert.equal(count,100);
   const changed=structuredClone(rows),entry=changed.find(row=>row.kind==='validation-table')!;entry.value=['tampered'];
   const corrupt=join(root,'changed-table.gz');await write(corrupt,changed);
@@ -337,7 +330,7 @@ test('validation report versions keep the 256 KiB row bound at exactly the limit
 });
 
 test('validation publication retains its newline-inclusive 256 KiB bound',async t=>{
-  const root=testScratch(t,'validation-publication-bound'),raw=join(root,'raw.gz'),index=join(root,'index.gz');
+  const root=testScratch(t,'validation-publication-bound'),raw=join(root,'raw.gz');
   const fact=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
   const rows=[{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},
     {kind:'attempt',id:'1',tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',syscall:'openat',operation:'open',outcome:'unknown',
@@ -347,8 +340,7 @@ test('validation publication retains its newline-inclusive 256 KiB bound',async 
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:1,errors:0,drainComplete:true,observerSignal:0}];
   writeFileSync(raw,gzipSync(rows.map(row=>JSON.stringify(row)).join('\n')+'\n'));
   const publish=async(source:string,output:string)=>{
-    const target={source,name:'unit',kind:['test']},capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer:null};
-    await publishInputTrace({...capture,output:index,observer:undefined});
+    const target={source,name:'unit',kind:['test']},capture={raw,cwd:root,root,target:{package:'fixture',...target},observer:null};
     return validateRustInputCapture({capture,output,targets:new Map([[source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot([])}]])});
   };
   const baseline=join(root,'baseline.gz');await publish('s',baseline);
@@ -365,4 +357,32 @@ test('validation publication retains its newline-inclusive 256 KiB bound',async 
       assert.equal(Buffer.byteLength(retained+'\n'),LEGACY_OBSERVATION_ROW_BYTES);
     }
   }
+});
+
+test('a version 6 report as main wrote it, with its index binding, still reads; version 7 carries none',async t=>{
+  const root=testScratch(t,'validation-report-versions'),raw=join(root,'raw.gz'),output=join(root,'v7.gz');
+  const fact=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
+  writeFileSync(raw,gzipSync([{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},
+    {kind:'attempt',id:'1',tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',syscall:'openat',operation:'open',outcome:'unknown',
+      canceled:false,factsComplete:true,args:['ffffffffffffff9c','0','0','0','0','0'],cwd:fact(root),image:fact('/fixture'),argvRead:false,argv:fact(''),
+      paths:[{arg:1,dirfdArg:0,value:fact('input')}],dirfds:[{arg:0,fd:-100,target:fact(root)}]},
+    {kind:'root-exit',root:1,exit:0,signal:0},
+    {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:1,errors:0,drainComplete:true,observerSignal:0}].map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  const target={source:'crate/src/lib.rs',name:'unit',kind:['test']};
+  await validateRustInputCapture({capture:{raw,cwd:root,root,target:{package:'fixture',...target},observer:null},output,
+    targets:new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot([])}]])});
+  const rows=gunzipSync(readFileSync(output)).toString().trimEnd().split('\n').map(line=>JSON.parse(line) as Record<string,unknown>);
+  const start=rows[0]!,end=rows.at(-1)!;
+  assert.equal(start.kind,'validation-start');assert.equal(end.kind,'validation-complete');
+  for(const row of [start,end]){assert.equal(row.version,7);assert.equal('index' in row,false);assert.equal('indexRowsSha256' in row,false);}
+  // Main's version 6 named its index in the header and the index rows' hash in the footer.
+  const {kind,version,retention,...header}=start;void version;
+  const v6=[{kind,version:6,retention,index:raw.replace(/\.gz$/,'.index.jsonl.gz'),...header},...rows.slice(1,-1),{...end,version:6,indexRowsSha256:'0'.repeat(64)}];
+  const legacy=join(root,'v6.gz');writeFileSync(legacy,gzipSync(v6.map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  const read=async(file:string)=>{const decoded:Record<string,unknown>[]=[];await readRustInputValidation(file,(row,resolve)=>{decoded.push(decodeRustInputSubject(row,resolve));});return decoded;};
+  const [current,previous]=[await read(output),await read(legacy)];
+  assert.equal(previous.length,current.length);
+  assert.deepEqual(previous.slice(1,-1),current.slice(1,-1),'every subject row decodes the same under either version');
+  const future=join(root,'v8.gz');writeFileSync(future,gzipSync([{...start,version:8},...rows.slice(1)].map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  await assert.rejects(readRustInputValidation(future,()=>{}),/unsupported report version/);
 });

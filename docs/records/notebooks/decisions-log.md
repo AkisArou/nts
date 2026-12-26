@@ -6642,3 +6642,21 @@ reference hole check on a double or an `NtsValue` in `runtime/node` and
 and joined two element types only where their arrays can be one object, the
 same type or two references (e283910917).
 [Objects](../../foundations/objects.md#holes)
+
+## A Rust input capture is read once, from its raw (12-26)
+
+#1784: the wide check's rust-inputs step passed its wall bound on three runs in
+a row with flat CPU. Each traced binary's raw capture was decoded three times:
+the traced tests derived an attributed index from it and compressed it, and
+coverage read that index back and derived the raw again to authenticate the
+index, hashing every row on both sides. Only the validation pass between them
+was the coverage's own work. Nothing else read the index. Coverage now derives
+the rows straight from the raw, which needs no authentication against itself;
+the index format, its reader and the authentication pass are deleted, and the
+checks of the index reader that guarded a raw fact (child loader receipts bound
+to their image and stopped request) moved into the derivation. The traced tests
+read only each raw's terminal record and digest, in one streaming pass, for the
+replay receipt that validation holds to the raw. Validation reports are version
+7, without the index binding; version 6 reports still read. Reading reports
+back shares their parsed table values instead of copying each on every lookup.
+

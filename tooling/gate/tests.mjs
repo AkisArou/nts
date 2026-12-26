@@ -46,8 +46,8 @@ import { pruneTestArtifacts } from "./test-artifacts.ts";
 import { TestScratch,createTestScratchRoot,verifyTestScratchRoot } from "./test-scratch.ts";
 import { exitAfterOutput } from "../differential/command-entry/main.ts";
 import {assertTestLayout} from './test-layout.ts';
-import {fileObserverArguments,prepareFileObserver,readFileObservation} from './file-input-observer.ts';
-import {publishInputTrace,readTestArtifactTargets,readTestBuildStatus,readDoctestCalls,writeFailedReplayTargets} from './rust-test-inputs.ts';
+import {fileObserverArguments,prepareFileObserver,readObservationTerminal} from './file-input-observer.ts';
+import {readTestArtifactTargets,readTestBuildStatus,writeFailedReplayTargets} from './rust-test-inputs.ts';
 import {pinWorkspaceTestCompiler,publishWorkspaceTestPin,testInvocation} from './test-profile.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {cargoConfiguration} from './cargo.ts';
@@ -248,7 +248,7 @@ if(buildInstrument?.kind==='disk-full'){
 /** @type {ToolingInstrumentError|undefined} */
 let cargoTraceFailure=cargoImageFailure?traceFailure(cargoImageFailure):undefined;
 if(cargoTrace){
-  try{await publishInputTrace({raw:cargoTrace,output:join(dirname(cargoTrace),'cargo.index.jsonl.gz'),cwd:ROOT,root:ROOT,observer:fileObserver?.receipt,doctestCalls:doctestCalls?readDoctestCalls(doctestCalls):[]});}
+  try{await readObservationTerminal(cargoTrace);}
   catch(error){if(isCommandExit(error))throw error;cargoTraceFailure=traceFailure(error);}
 }
 let cargoStatus=first.status,cargoStatusKnown=!cargoTrace;
@@ -363,31 +363,22 @@ const runOne = (key) =>
       }
       const instrumentOnly=instrument?.completedFailures===0;
       if(trace){
-        let publishingIndex=false;
         try{
           await imageSession?.finish();
-          publishingIndex=true;
-          const complete=await publishInputTrace({raw:trace,output:trace.replace(/\.raw\.gz$/,'.index.jsonl.gz'),cwd:r.cwd,root:ROOT,target,observer:fileObserver?.receipt});
-          publishingIndex=false;
+          // The binary's status and the receipt's raw binding, from one
+          // streaming read of the raw's terminal. Its attempts are read once,
+          // by the coverage validator.
+          const {terminal,artifact}=await readObservationTerminal(trace);
           replayMeasured=true;
-          completedFailure=!instrumentOnly&&(complete.terminal.exit!==0||complete.terminal.signal!==0);
+          completedFailure=!instrumentOnly&&(terminal.exit!==0||terminal.signal!==0);
           if(!execution)throw Error('missing pre-spawn replay receipt');
           const path=trace.replace(/\.raw\.gz$/,'.execution.json');
-          durableRecord(path,execution.finish(complete.raw,complete.terminal.root));
+          durableRecord(path,execution.finish({path:trace,...artifact},terminal.root));
           const bytes=readFileSync(path);executionReceipts.push({path,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
         }
         catch(error){
           if(isCommandExit(error))throw error;
           traceProblems.push(traceFailure(error).message);
-          if(publishingIndex&&error instanceof Error&&'code' in error){
-            // A write can stop index derivation before it sees the terminal.
-            // Only a complete raw observation can supply the binary status.
-            try{
-              const {terminal}=await readFileObservation(trace,()=>{});
-              replayMeasured=true;
-              completedFailure=!instrumentOnly&&(terminal.exit!==0||terminal.signal!==0);
-            }catch(rawError){if(isCommandExit(rawError))throw rawError;}
-          }
           if(!replayMeasured)status=2;
         }
       }

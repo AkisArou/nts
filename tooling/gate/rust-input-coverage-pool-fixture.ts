@@ -8,7 +8,7 @@ const STAND_IN=new URL('./rust-input-coverage-worker-fixture.ts',import.meta.url
 
 /** A capture for a stand-in: `fault` 'error' makes its worker fail it. */
 export const standInJob=(file:string,fault=''):CaptureJob=>({file,output:'/nonexistent/'+file,targets:new Map(),
-  capture:{raw:fault,index:'',cwd:'/',root:'/',observer:null}});
+  capture:{raw:fault,cwd:'/',root:'/',observer:null}});
 
 /**
  * Stand-in workers, with the order captures were handed out, the order they

@@ -6,7 +6,6 @@ import {createHash} from 'node:crypto';
 import {gzipSync,gunzipSync} from 'node:zlib';
 import type {FileObserverReceipt} from './file-input-observer.ts';
 import type {InputSnapshot} from './module-closure.ts';
-import {publishInputTrace} from './rust-test-inputs.ts';
 import {validateRustInputCapture} from './rust-input-validation.ts';
 import {readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {rustRuntimeInputGraph} from './rust-runtime-inputs.ts';
@@ -29,7 +28,7 @@ async function opened(t:Parameters<typeof testScratch>[0],name:string,declared:s
   const root=testScratch(t,name),trace=join(root,'.trace');mkdirSync(trace);
   writeFiles(root,[...declared,...reads]);
   const target={source:'crate/tests/integration.rs',name:'integration',kind:['test']};
-  const capture=await tracedBinary(root,trace,0,target,reads,byChild);
+  const capture=tracedBinary(root,trace,0,target,reads,byChild);
   const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:snapshot(declared)}]]);
   return {root,trace,capture,targets};
 }
@@ -40,8 +39,8 @@ function writeFiles(root:string,files:readonly string[]){
     writeFileSync(path,file);
   }
 }
-/** The published capture of test binary `index` of `target`, opening `reads`. */
-async function tracedBinary(root:string,trace:string,index:number,target:{source:string;name:string;kind:string[]},reads:readonly string[],byChild:readonly string[]=[]){
+/** The raw capture of test binary `index` of `target`, opening `reads`. */
+function tracedBinary(root:string,trace:string,index:number,target:{source:string;name:string;kind:string[]},reads:readonly string[],byChild:readonly string[]=[]){
   const observer:FileObserverReceipt={version:1,observedPath:process.execPath,artifactPath:process.execPath,abi:'linux-x86_64-v1',
     sourceSha256:'1'.repeat(64),sha256:createHash('sha256').update(readFileSync(process.execPath)).digest('hex')};
   const attempts=reads.map((file,i)=>({kind:'attempt',id:String(i+1),...(byChild.includes(file)?{tid:2,tgid:2,ppid:1,birth:'2',parentBirth:'1'}:{tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0'}),
@@ -50,11 +49,9 @@ async function tracedBinary(root:string,trace:string,index:number,target:{source
   const native=[{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},...attempts,
     {kind:'root-exit',root:1,exit:0,signal:0},
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:attempts.length,errors:0,drainComplete:true,observerSignal:0}];
-  const raw=join(trace,`binary-${index}.raw.gz`),index_=join(trace,`binary-${index}.index.jsonl.gz`);
+  const raw=join(trace,`binary-${index}.raw.gz`);
   writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  const capture={raw,index:index_,cwd:root,root,target:{package:'fixture',...target},observer};
-  await publishInputTrace({...capture,output:index_});
-  return capture;
+  return {raw,cwd:root,root,target:{package:'fixture',...target},observer};
 }
 
 // Selection's answer, supplied: a change owes the tests only at these paths.
@@ -66,7 +63,7 @@ const probeTarget={source:'src/lib.rs',name:'fixture',kind:['lib']};
 type ProbeQuery='stat'|'access'|'content'|'readlink';
 
 /** A private observation stream with an exec request followed by the entered
- * image. The raw/index check authenticates the binding before coverage sees it. */
+ * image. Validation derives the binding from the raw before coverage sees it. */
 async function probeReport(root:string,report:string,options:{image:string;args:string[];path:string;inputs:InputSnapshot;
   cargo?:boolean;queries?:ProbeQuery[];cwd?:string;argv0?:string}){
   const {image,args,path,inputs,cargo,queries=['stat'],cwd=root,argv0=image}=options;
@@ -86,11 +83,10 @@ async function probeReport(root:string,report:string,options:{image:string;args:
     {kind:'root-exit',root:1,exit:0,signal:0},
     {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:queries.length+1,errors:0,drainComplete:true,observerSignal:0}];
   mkdirSync(report);
-  const raw=join(report,'binary-0.raw.gz'),index=join(report,'binary-0.index.jsonl.gz');
+  const raw=join(report,'binary-0.raw.gz');
   writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
   const target=probeTarget;
-  const capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer};
-  await publishInputTrace({...capture,output:index});
+  const capture={raw,cwd:root,root,target:{package:'fixture',...target},observer};
   const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:inputs}]]);
   const cargoPath=join(report,'artifacts.json'),cargoBytes=JSON.stringify({version:1,status:0,buildFinished:true,
     artifacts:[{reason:'compiler-artifact',filenames:[],executable:image}]});
@@ -407,7 +403,7 @@ async function tracedRun(t:Parameters<typeof testScratch>[0],name:string){
     [target('alpha'),['shared.json','declared.json',...many]],[target('beta'),['shared.json','a.json']],
     [target('gamma'),['b.json']],[target('alpha'),['a.json','shared.json']],[target('delta'),[...many.slice(0,50),'declared.json']]];
   const captures=[];
-  for(const [index,[entry,reads]] of binaries.entries())captures.push({file:`binary-${index}.raw.gz`,capture:await tracedBinary(root,trace,index,entry,reads)});
+  for(const [index,[entry,reads]] of binaries.entries())captures.push({file:`binary-${index}.raw.gz`,capture:tracedBinary(root,trace,index,entry,reads)});
   const targets=new Map(binaries.map(([entry])=>[entry.source,{target:{...entry,unitTests:true,doctests:false},snapshot:snapshot(['declared.json'])}]));
   const tracked=trackedFrom(['shared.json','declared.json','a.json','b.json',...many.slice(0,10)],none);
   return {root,trace,captures,targets,tracked};

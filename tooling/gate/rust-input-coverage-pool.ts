@@ -16,8 +16,7 @@
 // a cancellation that arrives until the last exit fails the call too.
 import {Worker} from 'node:worker_threads';
 import type {CaptureArtifact} from './file-input-observer.ts';
-import type {RustInputCapture} from './rust-input-authentication.ts';
-import type {RuntimeTargetInputs} from './rust-input-validation.ts';
+import type {RuntimeTargetInputs,RustInputCapture} from './rust-input-validation.ts';
 import {RUNAWAY_FACTOR} from './step-scheduling.ts';
 import type {CommandCloser} from '../differential/command-entry/main.ts';
 

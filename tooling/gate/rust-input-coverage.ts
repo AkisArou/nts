@@ -30,10 +30,9 @@ import {RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readDoctestCalls,testArtifactTargets,type RustTarget} from './rust-test-inputs.ts';
 import {retainedFileObserverReceipt} from './file-input-observer.ts';
-import type {RuntimeProbe,RuntimeTargetInputs} from './rust-input-validation.ts';
+import type {RuntimeProbe,RuntimeTargetInputs,RustInputCapture} from './rust-input-validation.ts';
 import type {Worker} from 'node:worker_threads';
 import {validateCaptures,captureCost,capturePool,type CaptureJob,type CapturePool,type CommandRegistration} from './rust-input-coverage-pool.ts';
-import type {RustInputCapture} from './rust-input-authentication.ts';
 import {readRustInputValidation,decodeRustInputSubject} from './rust-input-report.ts';
 import {readRustTestExecution} from './rust-test-execution.ts';
 import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
@@ -316,7 +315,7 @@ export function traceCaptures(root:string,trace:string):CoverageCapture[]{
   return raws.map(file=>{
     const raw=join(trace,file),execution=byRaw.get(raw);
     if(file!=='cargo.raw.gz'&&!execution)throw Error('Rust input coverage: capture has no execution receipt: '+file);
-    return {file,capture:{raw,index:raw.replace(/\.raw\.gz$/,'.index.jsonl.gz'),cwd:root,root,observer,
+    return {file,capture:{raw,cwd:root,root,observer,
       ...(execution?{target:execution.target}:{doctestCalls:calls})},...(execution?{execution:execution.reference}:{})};
   });
 }

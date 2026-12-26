@@ -3887,6 +3887,12 @@ death; an absent timestamp remains explicit after forced termination.
   Cwd changes preserve the bound invocation source. Platform flag interpretation
   requires authenticated raw and observer receipts; missing evidence stays unknown
   ([log](records/notebooks/decisions-log.md#runtime-attempts-retain-their-own-anchors-and-abi-evidence-11-14)).
+- **A Rust input capture is read once, from its raw.** The raw capture is the
+  only authority: coverage validation derives its attributed rows straight from
+  it, and no index of them is written or read back. The traced tests read only
+  each raw's terminal record and digest, for its replay receipt; validation
+  holds the receipt to the raw it derives from
+  ([log](records/notebooks/decisions-log.md#a-rust-input-capture-is-read-once-from-its-raw-12-26)).
 
 - **Test event transport gets a turn before each case.** Queued child reports
   get a serialization opportunity before later synchronous work. Completion
