@@ -624,6 +624,47 @@ fn a_grown_array_gives_its_elements_back() {
     );
 }
 
+/// The census counts storage made, grown and given back on several threads at
+/// once, as a platform host's completions and COM objects do, under
+/// thread sanitizer: a race on its table fails the run, and the counts are
+/// exact.
+#[test]
+fn the_census_counts_storage_from_every_thread() {
+    let report = run_suite_with(
+        "census_threads",
+        &[
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_MEMORY_CENSUS",
+            "-g",
+            "-fsanitize=thread",
+        ],
+        &[],
+        &["-lpthread"],
+    );
+    assert_eq!(checks(&report), 6, "every census check ran: {report}");
+}
+
+/// The libuv host's foreign queue under the census: a worker posts past the
+/// queue's first sixteen entries while the owner allocates, and the owner's
+/// run frees the batch. Against a control that posts nothing, the queue is
+/// exactly two unattributed allocations of 384 and 768 bytes, all given back,
+/// under thread sanitizer.
+#[test]
+fn the_census_counts_the_libuv_foreign_queue_across_threads() {
+    let report = run_suite_with(
+        "census_uv_foreign",
+        &[
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_MEMORY_CENSUS",
+            "-g",
+            "-fsanitize=thread",
+        ],
+        &["nts_uv_host.c"],
+        &["-luv"],
+    );
+    assert_eq!(checks(&report), 5, "every census check ran: {report}");
+}
+
 /// A date, whose whole content is a time value.
 #[test]
 fn a_date_normalises_its_argument() {

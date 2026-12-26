@@ -1,4 +1,5 @@
 #include "nts_uv_host.h"
+#include "nts_runtime_storage.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,7 +95,7 @@ static void nts_uv_activate(void);
 static void nts_uv_queue_push(NtsUvQueue *queue, NtsTask task) {
   if (queue->len == queue->capacity) {
     uint32_t capacity = queue->capacity ? queue->capacity * 2u : 16u;
-    NtsTask *items = calloc(capacity, sizeof(NtsTask));
+    NtsTask *items = nts_storage_runtime_zeroed(capacity, sizeof(NtsTask));
     if (!items) {
       nts_uv_fail("out of memory growing a task queue");
     }
@@ -102,7 +103,7 @@ static void nts_uv_queue_push(NtsUvQueue *queue, NtsTask task) {
     for (uint32_t i = 0; i < queue->len; i++) {
       items[i] = queue->items[(queue->head + i) % queue->capacity];
     }
-    free(queue->items);
+    nts_storage_free(queue->items);
     queue->items = items;
     queue->capacity = capacity;
     queue->head = 0;
@@ -131,7 +132,7 @@ static void nts_uv_queue_drop(NtsUvQueue *queue) {
     }
     nts_uv_dropped++;
   }
-  free(queue->items);
+  nts_storage_free(queue->items);
   queue->items = 0;
   queue->capacity = 0;
   queue->head = 0;
@@ -150,7 +151,8 @@ static uint32_t nts_uv_slot_claim(NtsUvTimer *timer) {
   if (nts_uv_slots_len == nts_uv_slots_capacity) {
     uint32_t capacity =
         nts_uv_slots_capacity ? nts_uv_slots_capacity * 2u : 16u;
-    NtsUvSlot *slots = realloc(nts_uv_slots, capacity * sizeof(NtsUvSlot));
+    NtsUvSlot *slots =
+        nts_storage_runtime_resize(nts_uv_slots, capacity * sizeof(NtsUvSlot));
     if (!slots) {
       nts_uv_fail("out of memory growing the timer table");
     }
@@ -254,7 +256,9 @@ static void nts_uv_post_task(void *state, NtsTask task) {
   }
 }
 
-static void nts_uv_timer_closed(uv_handle_t *handle) { free(handle->data); }
+static void nts_uv_timer_closed(uv_handle_t *handle) {
+  nts_storage_free(handle->data);
+}
 
 /* Close the handle and let go of the slot. The task is *not* dropped here:
  * whether it ran or was cancelled is the caller's to say. */
@@ -281,7 +285,7 @@ static NtsTimerId nts_uv_post_delayed(void *state, NtsTask task,
                                       double delay_ms, bool repeating) {
   (void)state;
   nts_uv_require_owner("post_delayed");
-  NtsUvTimer *timer = calloc(1, sizeof(NtsUvTimer));
+  NtsUvTimer *timer = nts_storage_runtime_zeroed(1, sizeof(NtsUvTimer));
   if (!timer) {
     nts_uv_fail("out of memory allocating a timer");
   }
@@ -350,7 +354,7 @@ static bool nts_uv_run_foreign(void) {
   while (nts_uv_queue_pop(&batch, &task)) {
     nts_task_run(task);
   }
-  free(batch.items);
+  nts_storage_free(batch.items);
   return ran;
 }
 
@@ -672,7 +676,7 @@ void nts_uv_host_shutdown(void) {
   }
 
   uv_mutex_destroy(&nts_uv_foreign_lock);
-  free(nts_uv_slots);
+  nts_storage_free(nts_uv_slots);
   nts_uv_slots = 0;
   nts_uv_slots_len = 0;
   nts_uv_slots_capacity = 0;

@@ -1,6 +1,7 @@
 #include "nts_cf_host.h"
 
 #include "nts_runtime.h"
+#include "nts_runtime_storage.h"
 #include "nts_uv_host.h"
 
 #include <Block.h>
@@ -158,7 +159,15 @@ char *nts_nserror_message(void *error) {
       (id)error, sel_registerName("localizedDescription"));
   const char *text = ((const char *(*)(id, SEL))objc_msgSend)(
       description, sel_registerName("UTF8String"));
-  return strdup(text ? text : "");
+  const char *message = text ? text : "";
+  size_t length = strlen(message);
+  char *copy = nts_storage_alloc(length + 1);
+  if (!copy) {
+    fprintf(stderr, "nts: out of memory\n");
+    abort();
+  }
+  memcpy(copy, message, length + 1);
+  return copy;
 }
 
 void *nts_nsstring_of(const NtsString *string) {
@@ -221,15 +230,16 @@ NtsString *nts_string_of_nsstring(const void *object) {
     return nts_str_alloc(units, (uint32_t)length);
   }
   UniChar small[128];
-  UniChar *buffer =
-      length <= 128 ? small : malloc((size_t)length * sizeof(UniChar));
+  UniChar *buffer = length <= 128
+                        ? small
+                        : nts_storage_alloc((size_t)length * sizeof(UniChar));
   if (!buffer) {
     abort();
   }
   CFStringGetCharacters(string, CFRangeMake(0, length), buffer);
   NtsString *out = nts_str_alloc(buffer, (uint32_t)length);
   if (buffer != small) {
-    free(buffer);
+    nts_storage_free(buffer);
   }
   return out;
 }
@@ -253,7 +263,8 @@ void *nts_nsarray_of_strings(const NtsArray *array) {
   }
   uint32_t count = array->header.length;
   void *small[64];
-  void **strings = count <= 64 ? small : malloc((size_t)count * sizeof(void *));
+  void **strings =
+      count <= 64 ? small : nts_storage_alloc((size_t)count * sizeof(void *));
   if (!strings) {
     abort();
   }
@@ -266,7 +277,7 @@ void *nts_nsarray_of_strings(const NtsArray *array) {
     CFRelease(strings[at]);
   }
   if (strings != small) {
-    free(strings);
+    nts_storage_free(strings);
   }
   return (void *)made;
 }
@@ -332,10 +343,12 @@ static void nts_dictionary_fill(NtsArray *keys, NtsArray *values,
                                 const void *dictionary, bool strings) {
   CFIndex count = (CFIndex)keys->header.length;
   const void *small[2][32];
-  const void **names =
-      count <= 32 ? small[0] : malloc((size_t)count * sizeof(void *));
+  const void **names = count <= 32
+                           ? small[0]
+                           : nts_storage_alloc((size_t)count * sizeof(void *));
   const void **objects =
-      count <= 32 ? small[1] : malloc((size_t)count * sizeof(void *));
+      count <= 32 ? small[1]
+                  : nts_storage_alloc((size_t)count * sizeof(void *));
   if (!names || !objects) {
     abort();
   }
@@ -350,8 +363,8 @@ static void nts_dictionary_fill(NtsArray *keys, NtsArray *values,
     }
   }
   if (names != small[0]) {
-    free(names);
-    free(objects);
+    nts_storage_free(names);
+    nts_storage_free(objects);
   }
 }
 
@@ -570,8 +583,8 @@ void nts_objc_register_class(const char *name, const char *superclass,
   ptrdiff_t offset =
       above ? above->offset
             : ivar_getOffset(class_getInstanceVariable(made, "nts_state"));
-  NtsObjcStateful *grown =
-      realloc(nts_objc_stateful, (nts_objc_stateful_count + 1) * sizeof *grown);
+  NtsObjcStateful *grown = nts_storage_runtime_resize(
+      nts_objc_stateful, (nts_objc_stateful_count + 1) * sizeof *grown);
   if (!grown) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -599,7 +612,7 @@ static void nts_block_carried_free(NtsBlockCarried *carried) {
     objc_release(object);
   }
   _Block_release(carried->block);
-  free(carried);
+  nts_storage_free(carried);
 }
 
 static void nts_block_carried_run(void *state) {
@@ -620,7 +633,9 @@ void nts_block_carry(const void *block, const void *arguments, size_t size,
                     "the thread that owns its closure\n");
     abort();
   }
-  NtsBlockCarried *carried = malloc(sizeof *carried + size);
+  /* Made on the calling thread and freed on the owner's, after the call: the
+   * runtime's until then, never an operation's. */
+  NtsBlockCarried *carried = nts_storage_runtime_alloc(sizeof *carried + size);
   if (!carried) {
     fprintf(stderr, "nts: out of memory\n");
     abort();

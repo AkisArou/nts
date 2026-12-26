@@ -29,7 +29,8 @@ void nts_cf_host_detach(void);
 
 /* Swift's `throws`: the message of the `NSError` a Cocoa method reported
  * through its `NSError **`, as `@ntsThrows error nts_nserror_message` names it
- * -- its `localizedDescription`, copied into memory the caller frees. The
+ * -- its `localizedDescription`, copied into runtime storage
+ * (`nts_storage_alloc`) that the compiled caller frees. The
  * error is not taken: an out-parameter's `NSError` is autoreleased. */
 char *nts_nserror_message(void *error);
 

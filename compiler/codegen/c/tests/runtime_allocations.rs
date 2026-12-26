@@ -19,7 +19,9 @@ const RAW: &[&str] = &[
 
 // Each count is a ceiling. Function keys include the allocator name so a
 // second raw operation cannot borrow an existing function's allowance. Every
-// row must match a raw call, so none outlives the code it reviewed.
+// row must match a raw call, so none outlives the code it reviewed. There is
+// no allowance for a whole file: a platform host reaches the census through
+// `nts_runtime_storage.h` like every other runtime source.
 const CORE: &[(&str, &str, &str, usize, &str)] = &[
     (
         "nts_runtime_part_allocation.h",
@@ -149,6 +151,27 @@ const CORE: &[(&str, &str, &str, usize, &str)] = &[
     ),
     (
         "nts_runtime_storage.h",
+        "nts_storage_runtime_alloc",
+        "malloc",
+        1,
+        "ordinary-only runtime-owned storage; census counts it unattributed",
+    ),
+    (
+        "nts_runtime_storage.h",
+        "nts_storage_runtime_zeroed",
+        "calloc",
+        1,
+        "ordinary-only runtime-owned storage; census counts it unattributed",
+    ),
+    (
+        "nts_runtime_storage.h",
+        "nts_storage_runtime_resize",
+        "realloc",
+        1,
+        "ordinary-only runtime-owned storage; census counts it unattributed",
+    ),
+    (
+        "nts_runtime_storage.h",
         "nts_storage_free",
         "free",
         1,
@@ -226,29 +249,6 @@ const CORE: &[(&str, &str, &str, usize, &str)] = &[
     ),
 ];
 
-const FILES: &[(&str, usize, &str)] = &[
-    (
-        "nts_cf_host.c",
-        12,
-        "platform host accounting belongs to #1301",
-    ),
-    (
-        "nts_glib_host.c",
-        1,
-        "platform host accounting belongs to #1301",
-    ),
-    (
-        "nts_uv_host.c",
-        8,
-        "platform host accounting belongs to #1301",
-    ),
-    (
-        "nts_winrt.c",
-        25,
-        "platform host accounting belongs to #1301",
-    ),
-];
-
 fn raw_calls(source: &str, mut record: impl FnMut(&str, &str, usize)) {
     walk(source, |tokens, index, owner| {
         let token = tokens[index];
@@ -274,11 +274,7 @@ fn raw_calls(source: &str, mut record: impl FnMut(&str, &str, usize)) {
 /// Which reviewed rows some raw call used. A row nothing uses is an allowance
 /// that outlived the code it reviewed, which a later function of the same name
 /// could take unreviewed: a ceiling alone never fails it.
-#[derive(Default)]
-struct Used {
-    core: BTreeSet<usize>,
-    files: BTreeSet<usize>,
-}
+type Used = BTreeSet<usize>;
 
 fn check_directory(root: &Path, directory: &Path, used: &mut Used, violations: &mut Vec<String>) {
     for entry in std::fs::read_dir(directory).unwrap() {
@@ -293,29 +289,19 @@ fn check_directory(root: &Path, directory: &Path, used: &mut Used, violations: &
             let file = std::fs::read_to_string(&path).unwrap();
             let mut counts = BTreeMap::new();
             raw_calls(&file, |function, operation, line| {
-                let file_limit = FILES
+                let limit = CORE
                     .iter()
-                    .position(|&(path, _, _)| path == name)
+                    .position(|&(path, owner, raw, _, _)| {
+                        (path, owner, raw) == (name, function, operation)
+                    })
                     .map(|row| {
-                        used.files.insert(row);
-                        let (_, limit, reason) = FILES[row];
-                        (("", ""), limit, reason)
+                        used.insert(row);
+                        let (_, _, _, limit, reason) = CORE[row];
+                        (limit, reason)
                     });
-                let limit = file_limit.or_else(|| {
-                    CORE.iter()
-                        .position(|&(path, owner, raw, _, _)| {
-                            (path, owner, raw) == (name, function, operation)
-                        })
-                        .map(|row| {
-                            used.core.insert(row);
-                            let (_, _, _, limit, reason) = CORE[row];
-                            ((function, operation), limit, reason)
-                        })
-                });
-                let (key, ceiling, reason) =
-                    limit.unwrap_or(((function, operation), 0, "no reviewed owner"));
+                let (ceiling, reason) = limit.unwrap_or((0, "no reviewed owner"));
                 let count = counts
-                    .entry((key.0.to_owned(), key.1.to_owned()))
+                    .entry((function.to_owned(), operation.to_owned()))
                     .or_insert(0);
                 *count += 1;
                 if *count > ceiling {
@@ -328,21 +314,13 @@ fn check_directory(root: &Path, directory: &Path, used: &mut Used, violations: &
 
 /// Every reviewed row no raw call used, named.
 fn unused_rows(used: &Used) -> Vec<String> {
-    let core = CORE
-        .iter()
+    CORE.iter()
         .enumerate()
-        .filter(|(row, _)| !used.core.contains(row))
+        .filter(|(row, _)| !used.contains(row))
         .map(|(_, (path, owner, raw, _, reason))| {
             format!("{path}: {owner}: {raw} (reviewed row \"{reason}\" matches no raw call)")
-        });
-    let files = FILES
-        .iter()
-        .enumerate()
-        .filter(|(row, _)| !used.files.contains(row))
-        .map(|(_, (path, _, reason))| {
-            format!("{path} (reviewed file row \"{reason}\" matches no raw call)")
-        });
-    core.chain(files).collect()
+        })
+        .collect()
 }
 
 #[test]

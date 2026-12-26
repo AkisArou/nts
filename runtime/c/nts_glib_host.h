@@ -28,8 +28,9 @@ void nts_glib_host_detach(void);
  * application's loop is waiting for, and libuv never hears of it. */
 void nts_glib_host_run(void);
 
-/* A `GError` as the message a thrown `Error` carries: a `malloc`'d copy of
- * `error->message`, and the error freed. The converter `bind-gir` names in
+/* A `GError` as the message a thrown `Error` carries: a copy of
+ * `error->message` in runtime storage (`nts_storage_alloc`), which the
+ * compiled caller frees, and the error freed. The converter `bind-gir` names in
  * `@ntsThrows error nts_gerror_take_message`: a function that reports failure
  * through `GError **error`, called without one, throws what this returns. */
 struct _GError;

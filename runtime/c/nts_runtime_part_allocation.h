@@ -17,6 +17,8 @@ size_t nts_live_bytes(void) { return NTS_TOTAL(bytes_held); }
  * census-only entry points below. A mixed link has an undefined symbol. */
 extern const uint32_t nts_census_program_site_count;
 
+#include <stdatomic.h>
+
 typedef struct NtsCensusCounter {
   uint64_t allocations;
   uint64_t allocated_bytes;
@@ -56,6 +58,41 @@ static _Noreturn void census_fail(const char *reason) {
   abort();
 }
 
+/* One lock over every census table and counter. The program runs on one
+ * thread, but a host allocates and frees on others: a completion posted from
+ * a worker grows the foreign queue, a block or delegate called off the owner
+ * copies its arguments, and a COM object ends on whichever thread drops it.
+ *
+ * Held only across census bookkeeping, which calls libc's allocator for its
+ * own metadata and never the census owner. It is not recursive: a census
+ * mutation that reached another while holding it would deadlock, so the
+ * holder is recorded (the address of a thread-local, unique per live thread)
+ * and a re-entry or a release by another thread stops with its name. */
+static atomic_uintptr_t census_holder;
+static _Thread_local unsigned char census_thread;
+
+static void census_lock(void) {
+  uintptr_t self = (uintptr_t)&census_thread;
+  if (atomic_load_explicit(&census_holder, memory_order_relaxed) == self) {
+    census_fail("the census lock was taken again by the thread holding it");
+  }
+  uintptr_t free_holder = 0;
+  while (!atomic_compare_exchange_weak_explicit(&census_holder, &free_holder,
+                                                self, memory_order_acquire,
+                                                memory_order_relaxed)) {
+    free_holder = 0;
+  }
+}
+
+static void census_unlock(void) {
+  uintptr_t self = (uintptr_t)&census_thread;
+  if (!atomic_compare_exchange_strong_explicit(&census_holder, &self, 0,
+                                               memory_order_release,
+                                               memory_order_relaxed)) {
+    census_fail("the census lock was released by a thread not holding it");
+  }
+}
+
 static void census_write_row(FILE *file, const NtsCensusCounter *row) {
   fprintf(file,
           "{\"allocations\":\"%llu\",\"allocated_bytes\":\"%llu\","
@@ -80,6 +117,8 @@ static void census_write(void) {
   if (!file) {
     census_fail("cannot open NTS_MEMORY_CENSUS_OUTPUT");
   }
+  /* A host's other threads can still be running at exit. */
+  census_lock();
   fputs("{\"schema\":1,\"total\":", file);
   census_write_row(file, &census_total);
   fputs(",\"unattributed\":", file);
@@ -99,6 +138,7 @@ static void census_write(void) {
     fputc('}', file);
   }
   fputs("]}\n", file);
+  census_unlock();
   if (ferror(file) || fclose(file) != 0) {
     census_fail("cannot write NTS_MEMORY_CENSUS_OUTPUT");
   }
@@ -206,11 +246,13 @@ void nts_census_frame(const void *slot, uint32_t site, size_t bytes,
                       uint32_t entering) {
   // The emitter's slot address identifies the pair in generated code.
   (void)slot;
+  census_lock();
   if (entering) {
     census_record(site, bytes, bytes, false);
   } else {
     census_release(site, bytes, bytes, false);
   }
+  census_unlock();
 }
 
 static NtsCensusAllocation **census_slot(const void *pointer) {
@@ -238,6 +280,7 @@ static NtsCensusAllocation *census_take(void *pointer, size_t live,
   if (!pointer) {
     return NULL;
   }
+  census_lock();
   NtsCensusAllocation **slot = census_slot(pointer);
   NtsCensusAllocation *allocation = *slot;
   if (allocation) {
@@ -262,13 +305,16 @@ static NtsCensusAllocation *census_take(void *pointer, size_t live,
   if (block) {
     census_region_attribute(block, site);
   }
+  census_unlock();
   return allocation;
 }
 
 static void census_give(const void *pointer, bool cached) {
+  census_lock();
   NtsCensusAllocation **slot = census_slot(pointer);
   NtsCensusAllocation *allocation = *slot;
   if (!allocation) {
+    census_unlock();
     return;
   }
   if (cached) {
@@ -280,6 +326,7 @@ static void census_give(const void *pointer, bool cached) {
     *slot = allocation->next;
     free(allocation);
   }
+  census_unlock();
 }
 
 static void census_resize(NtsCensusAllocation *allocation, size_t live,
@@ -455,9 +502,11 @@ static NtsRegionBlock *nts_region_block_take(size_t size) {
 #ifdef NTS_MEMORY_CENSUS
   census_start();
   block->census = (NtsCensusRegionBlock){0};
+  census_lock();
   census_region_capacity(&block->census, size);
   census_total.reserved_bytes += size;
   census_peak(&census_total);
+  census_unlock();
 #endif
   return block;
 }
@@ -476,8 +525,10 @@ static void nts_region_block_give(NtsRegionBlock *block) {
   }
 #endif
 #ifdef NTS_MEMORY_CENSUS
+  census_lock();
   census_region_capacity(&block->census, 0);
   census_total.reserved_bytes -= block->size;
+  census_unlock();
 #endif
   free(block);
 }
@@ -598,6 +649,7 @@ void nts_region_reset(NtsRegion *region) {
   NtsHeader **kept = region->kept;
   uint32_t kept_len = region->kept_len;
 #ifdef NTS_MEMORY_CENSUS
+  census_lock();
   census_region_resets++;
   for (NtsCensusAllocation *allocation = region->census_allocations;
        allocation;) {
@@ -610,6 +662,7 @@ void nts_region_reset(NtsRegion *region) {
     free(allocation);
     allocation = next;
   }
+  census_unlock();
 #endif
   NtsRegionBlock *block = region->blocks;
   while (block) {
@@ -958,19 +1011,28 @@ static inline void *nts_heap_zeroed(size_t bytes, uint32_t site) {
 static inline void *nts_heap_resize(void *block, size_t bytes, uint32_t site) {
 #ifdef NTS_MEMORY_CENSUS
   assert(bytes != 0);
-  NtsCensusAllocation *allocation = block ? census_remove(block) : NULL;
+  /* Out of the table before `realloc` can give its address to another
+   * thread's allocation, and back in under its new one after. */
+  NtsCensusAllocation *allocation = NULL;
+  if (block) {
+    census_lock();
+    allocation = census_remove(block);
+    census_unlock();
+  }
 #else
   (void)site;
 #endif
   void *moved = realloc(block, bytes);
 #ifdef NTS_MEMORY_CENSUS
   if (allocation) {
+    census_lock();
     if (moved) {
       census_relocate(allocation, moved, bytes, bytes);
     } else {
       census_relocate(allocation, block, allocation->live,
                       allocation->reserved);
     }
+    census_unlock();
   } else {
     census_take(moved, bytes, bytes, site, NULL);
   }
@@ -999,6 +1061,23 @@ void *nts_census_backing_alloc(size_t bytes) {
 
 void *nts_census_backing_resize(void *storage, size_t bytes) {
   return nts_heap_resize(storage, bytes, census_backing());
+}
+
+/* Storage the runtime keeps past any operation: unattributed, as the
+ * runtime's own queues are, whichever site is active when it grows. */
+void *nts_census_runtime_alloc(size_t bytes) {
+  return nts_heap_alloc(bytes, 0);
+}
+
+void *nts_census_runtime_zeroed(size_t count, size_t size) {
+  if (size != 0 && count > SIZE_MAX / size) {
+    return NULL;
+  }
+  return nts_heap_zeroed(count * size, 0);
+}
+
+void *nts_census_runtime_resize(void *storage, size_t bytes) {
+  return nts_heap_resize(storage, bytes, 0);
 }
 #endif
 

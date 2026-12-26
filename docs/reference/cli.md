@@ -430,9 +430,14 @@ follow allocator ownership through release or region reset. Frame slots
 count once per function activation. Reservation includes allocator block
 capacity and retained free-list blocks. Shared region capacity and
 allocations with no census site have named totals. The measurements cover
-the managed allocator, backing stores, generated native allocations and
-frame slots. Host allocations and the counters' own storage lie outside
-that accounting.
+the managed allocator, backing stores, generated native allocations,
+frame slots, and the event-loop hosts' storage (libuv, GLib, CoreFoundation
+and the Windows Runtime), whichever thread allocates or frees it. Storage a
+host keeps past any one operation (its timers, queues and tables) and
+storage made off the program's thread count as unattributed; a host's
+scratch is charged to the active site, as backing stores are. Compile each
+host source with the same definitions as the runtime. The counters' own
+storage lies outside that accounting.
 
 `nts regions <project> --compare [--rc] --backend c|llvm` projects the same
 report's comparison with today's placement, under the same envelope

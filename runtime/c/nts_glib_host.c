@@ -6,6 +6,7 @@
 #include "nts_glib_host.h"
 
 #include "nts_runtime.h"
+#include "nts_runtime_storage.h"
 #include "nts_uv_host.h"
 
 #include <glib.h>
@@ -129,7 +130,7 @@ char *nts_gerror_take_message(struct _GError *error) {
   const char *text =
       reported->message != NULL ? reported->message : "unknown GLib error";
   size_t length = strlen(text);
-  char *message = malloc(length + 1);
+  char *message = nts_storage_alloc(length + 1);
   if (message == NULL) {
     fprintf(stderr, "nts: out of memory\n");
     abort();

@@ -408,6 +408,137 @@ int main(void) {
     }
 }
 
+/// The libuv host's storage is in the census, as unattributed runtime-owned
+/// storage, and leaves it when the host shuts down.
+///
+/// Twenty timeouts and one cleared interval, driven by the host as the
+/// launcher drives a program. The host's share of the unattributed row is
+/// exact: 21 timers of 184 bytes each, and a slot table of 16 slots (256
+/// bytes) grown in place to 32 (another 256), one allocation per timer and
+/// one for the table: 22 allocations and 4,376 bytes over the runtime's own 21
+/// and 840. The program's site rows are the ones it had before the host was
+/// counted. A run that exits without shutting the host down still holds the
+/// slot table's 512 bytes; shutdown gives them back, so nothing is live.
+#[test]
+fn the_libuv_host_storage_is_counted_until_shutdown() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-uv-host");
+    let project = source_project(
+        &scratch,
+        r"let fired = 0;
+
+export function work(n: number): number {
+    for (let i = 0; i < n; i++) {
+        setTimeout(() => {
+            fired++;
+            if (fired === n) {
+                console.log(fired);
+            }
+        }, 0);
+    }
+    clearInterval(setInterval(() => {}, 1000));
+    return n;
+}
+",
+    );
+    let answer = node_answer(&scratch, "work(20)");
+    assert_eq!(answer, b"20\n20\n");
+    let dir = scratch.join("c");
+    emit(project.as_std_path(), &dir, "c", "work", true);
+    std::fs::write(
+        dir.join("driver.c"),
+        r#"#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#include <stdio.h>
+#include <string.h>
+#include "nts_runtime.h"
+#include "nts_uv_host.h"
+extern void module__init(void);
+extern double work(double);
+int main(int argc, char **argv) {
+    nts_process_start();
+    nts_uv_host_install(NULL);
+    module__init();
+    nts_enter();
+    nts_leave();
+    printf("%.0f\n", work(20));
+    fflush(stdout);
+    nts_uv_host_run();
+    if (argc < 2 || strcmp(argv[1], "held") != 0) {
+        nts_uv_host_shutdown();
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let exe = dir.join("run");
+    let libuv = bundled_libuv();
+    succeeded(
+        Command::new("clang")
+            .current_dir(&dir)
+            .args(["-std=c11", "-O1", "-D_GNU_SOURCE"])
+            .args(["-DNTS_PROVIDER_RC", "-DNTS_MEMORY_CENSUS", "-I."])
+            .args(&libuv.include_flags)
+            .args(["driver.c", "program.c", "nts_runtime.c", "nts_uv_host.c"])
+            .args(&libuv.link_flags)
+            .args(["-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap(),
+    );
+    let run = |arm: &str| {
+        let counters = dir.join(format!("{arm}.json"));
+        let output = succeeded(
+            Command::new(&exe)
+                .arg(arm)
+                .env("NTS_MEMORY_CENSUS_OUTPUT", &counters)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(output.stdout, answer, "{arm}");
+        read_json(&counters)
+    };
+    let released = run("released");
+    let held = run("held");
+    assert_eq!(released["sites"], held["sites"]);
+    let sites: Vec<&str> = released["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|site| site["counts"]["allocations"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        sites,
+        ["1", "0", "0", "0", "0", "0", "0", "20", "0", "1", "0", "0"]
+    );
+    for (arm, stats, live) in [("released", &released, "0"), ("held", &held, "512")] {
+        let row = &stats["unattributed"];
+        assert_eq!(row["allocations"], "43", "{arm}");
+        assert_eq!(row["allocated_bytes"], "5216", "{arm}");
+        assert_eq!(row["peak_live_bytes"], "5216", "{arm}");
+        assert_eq!(row["live_bytes"], live, "{arm}");
+        assert_eq!(stats["total"]["live_bytes"], live, "{arm}");
+    }
+}
+
+/// The libuv `nts build` links: the repository's bundled build, from the
+/// cache every native dependency client shares, never a system package.
+fn bundled_libuv() -> nts_build::node_deps::Artifacts {
+    let recipe = nts_build::node_deps::recipe();
+    nts_build::node_deps::ensure(&nts_build::node_deps::Request {
+        target: recipe.target.clone(),
+        compiler: vec!["clang".into()],
+        archiver: vec!["llvm-ar".into()],
+        flags: vec![],
+        libraries: vec!["uv".into()],
+        cache: nts_build::node_deps::cache_from_environment(|name| std::env::var_os(name))
+            .expect("the native dependency cache"),
+        jobs: 2,
+    })
+    .expect("the bundled libuv")
+}
+
 #[test]
 fn uri_scratch_is_attributed_and_freed_on_success_and_error() {
     let scratch = crate::scratch::ScratchDir::in_target("census-uri");

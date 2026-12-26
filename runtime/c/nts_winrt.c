@@ -6,6 +6,7 @@
  * Windows program. Everything the compiler emits calls these rather than the
  * Windows API directly, so the emitted code needs no Windows header. */
 #include "nts_runtime.h"
+#include "nts_runtime_storage.h"
 
 #include <roapi.h>
 #include <stdio.h>
@@ -54,7 +55,7 @@ void *nts_string_to_hstring(const NtsString *s) {
   NtsHstringFrame *frame = nts_hstring_free;
   if (frame != 0) {
     nts_hstring_free = frame->next;
-  } else if ((frame = malloc(sizeof *frame)) == 0) {
+  } else if ((frame = nts_storage_runtime_alloc(sizeof *frame)) == 0) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
   }
@@ -65,7 +66,8 @@ void *nts_string_to_hstring(const NtsString *s) {
   } else {
     uint16_t *into = frame->units;
     if (s->length > NTS_HSTRING_INLINE &&
-        (into = frame->heap = malloc(((size_t)s->length + 1u) * 2u)) == 0) {
+        (into = frame->heap =
+             nts_storage_alloc(((size_t)s->length + 1u) * 2u)) == 0) {
       fprintf(stderr, "nts: out of memory\n");
       abort();
     }
@@ -102,7 +104,7 @@ void nts_hstring_release(const NtsString *s, void *h) {
     NtsHstringFrame *frame = *link;
     if (frame->handle == (HSTRING)h) {
       *link = frame->next;
-      free(frame->heap);
+      nts_storage_free(frame->heap);
       frame->next = nts_hstring_free;
       nts_hstring_free = frame;
       return;
@@ -117,7 +119,7 @@ void *nts_strings_to_hstrings(const NtsArray *array) {
   if (count == 0) {
     return 0;
   }
-  void **block = malloc((size_t)count * sizeof(void *));
+  void **block = nts_storage_alloc((size_t)count * sizeof(void *));
   if (block == 0) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -135,7 +137,7 @@ void nts_hstrings_release(const NtsArray *array, void *block) {
   for (uint32_t at = 0; handles != 0 && at < array->header.length; at++) {
     nts_hstring_release(items[at], handles[at]);
   }
-  free(block);
+  nts_storage_free(block);
 }
 
 /* An HSTRING a WinRT method returned, as a `string`: copied, and the HSTRING
@@ -276,7 +278,7 @@ static void nts_delegate_free(void *self) {
   NtsDelegateObject *delegate = self;
   nts_closure_unlend(delegate->head.context);
   delegates--;
-  free(delegate);
+  nts_storage_free(delegate);
 }
 
 static ULONG STDMETHODCALLTYPE nts_delegate_add_ref(void *self) {
@@ -333,7 +335,7 @@ static void nts_carried_give_back(void *state) {
     nts_com_release(*(void **)(carried->arguments + carried->objects[at]));
   }
   nts_com_release(carried->delegate);
-  free(carried);
+  nts_storage_free(carried);
 }
 
 /* The give-back follows the call and is not skipped by it: a handler that
@@ -348,7 +350,8 @@ static void nts_carried_run(void *state) {
 void nts_com_carry(void *delegate, const void *arguments, size_t size,
                    const uint32_t *objects, uint32_t count,
                    void (*run)(void *delegate, void *arguments)) {
-  NtsCarried *carried = malloc(sizeof *carried + size);
+  /* Made on the calling thread and freed on the owner's, after the call. */
+  NtsCarried *carried = nts_storage_runtime_alloc(sizeof *carried + size);
   if (carried == 0) {
     fprintf(stderr, "nts: out of memory carrying a delegate's call\n");
     abort();
@@ -368,7 +371,7 @@ void nts_com_carry(void *delegate, const void *arguments, size_t size,
 
 void *nts_com_delegate(void *invoke, void *bridge, void *context,
                        uint64_t iid_low, uint64_t iid_high) {
-  NtsDelegateObject *delegate = malloc(sizeof *delegate);
+  NtsDelegateObject *delegate = nts_storage_runtime_alloc(sizeof *delegate);
   if (delegate == 0) {
     fprintf(stderr, "nts: out of memory making a delegate\n");
     abort();
@@ -416,7 +419,7 @@ void *nts_com_query_array(const NtsArray *array, uint64_t iid_low,
   if (count == 0) {
     return 0;
   }
-  void **block = malloc((size_t)count * sizeof(void *));
+  void **block = nts_storage_alloc((size_t)count * sizeof(void *));
   if (block == 0) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -436,7 +439,7 @@ void nts_com_release_array(const NtsArray *array, void *block) {
       nts_unknown_release(items[at]);
     }
   }
-  free(block);
+  nts_storage_free(block);
 }
 
 /* `Windows.Foundation.PropertyValue`'s statics, activated once: what boxes a
@@ -643,7 +646,7 @@ static ULONG STDMETHODCALLTYPE nts_reference_add_ref(void *self) {
 static ULONG STDMETHODCALLTYPE nts_reference_release(void *self) {
   LONG left = InterlockedDecrement(&((NtsReference *)self)->count);
   if (left == 0) {
-    free(self);
+    nts_storage_free(self);
   }
   return (ULONG)left;
 }
@@ -747,7 +750,8 @@ void *nts_winrt_reference(const void *value, double size, int32_t type,
     break;
   default: {
     size_t bytes = size > 0 ? (size_t)size : 0;
-    NtsReference *reference = malloc(sizeof(NtsReference) + bytes);
+    NtsReference *reference =
+        nts_storage_runtime_alloc(sizeof(NtsReference) + bytes);
     if (reference == 0) {
       fprintf(stderr, "nts: out of memory\n");
       abort();
@@ -1000,7 +1004,7 @@ static void nts_listening_free(NtsListening *entry) {
   if (entry->weak != 0) {
     nts_unknown_release(entry->weak);
   }
-  free(entry);
+  nts_storage_free(entry);
   listening_count--;
 }
 
@@ -1031,7 +1035,7 @@ static NtsListening **nts_listening(void *object, const IID *iid, uint32_t add,
 
 static void nts_listening_grow(void) {
   size_t buckets = listening_buckets == 0 ? 16 : listening_buckets * 2;
-  NtsListening **grown = calloc(buckets, sizeof *grown);
+  NtsListening **grown = nts_storage_runtime_zeroed(buckets, sizeof *grown);
   if (grown == 0) {
     fprintf(stderr, "nts: out of memory adding an event listener\n");
     abort();
@@ -1049,7 +1053,7 @@ static void nts_listening_grow(void) {
       *head = entry;
     }
   }
-  free(old);
+  nts_storage_free(old);
 }
 
 int32_t nts_winrt_listen(void *object, uint64_t iid_low, uint64_t iid_high,
@@ -1069,7 +1073,7 @@ int32_t nts_winrt_listen(void *object, uint64_t iid_low, uint64_t iid_high,
         *(void ***)face)[add])(face, delegate, &token);
     nts_unknown_release(face);
     if (SUCCEEDED(hr)) {
-      NtsListening *entry = malloc(sizeof *entry);
+      NtsListening *entry = nts_storage_runtime_alloc(sizeof *entry);
       if (entry == 0) {
         fprintf(stderr, "nts: out of memory adding an event listener\n");
         abort();
@@ -1204,8 +1208,9 @@ static void *nts_factory(const NtsString *class_name, const IID *wanted) {
     }
   }
   nts_winrt_initialize();
-  NtsFactory *kept = malloc(sizeof *kept);
-  uint16_t *name = malloc(((size_t)class_name->length + 1u) * 2u);
+  NtsFactory *kept = nts_storage_runtime_alloc(sizeof *kept);
+  uint16_t *name =
+      nts_storage_runtime_alloc(((size_t)class_name->length + 1u) * 2u);
   if (kept == 0 || name == 0) {
     abort();
   }
@@ -1366,7 +1371,7 @@ void *nts_com_answer_string(NtsString *s) {
     if (s->flags & NTS_TWO_BYTE) {
       units = NTS_ELEMENTS(s, uint16_t);
     } else {
-      if ((widened = malloc((size_t)s->length * 2u)) == 0) {
+      if ((widened = nts_storage_alloc((size_t)s->length * 2u)) == 0) {
         fprintf(stderr, "nts: out of memory\n");
         abort();
       }
@@ -1380,7 +1385,7 @@ void *nts_com_answer_string(NtsString *s) {
      * keeps it after this returns. */
     HRESULT hr =
         WindowsCreateString((const wchar_t *)units, s->length, &answered);
-    free(widened);
+    nts_storage_free(widened);
     if (FAILED(hr)) {
       fprintf(stderr,
               "nts: an override's string could not be answered (0x%08lx)\n",
@@ -1501,7 +1506,7 @@ uint32_t nts_com_outer_release(void *face) {
     if (outer->state != 0) {
       nts_release((NtsHeader *)outer->state);
     }
-    free(outer);
+    nts_storage_free(outer);
   }
   return (uint32_t)left;
 }
@@ -1589,8 +1594,8 @@ void *nts_com_compose(NtsComClass *cls) {
     cls->factory = nts_factory(base, &wanted);
     nts_release((NtsHeader *)base);
   }
-  NtsComOuter *outer =
-      calloc(1, sizeof *outer + (size_t)cls->count * sizeof(NtsComFace));
+  NtsComOuter *outer = nts_storage_runtime_zeroed(
+      1, sizeof *outer + (size_t)cls->count * sizeof(NtsComFace));
   if (outer == 0) {
     fprintf(stderr, "nts: out of memory composing %s\n", cls->name);
     abort();
@@ -1636,7 +1641,7 @@ typedef struct NtsComRegistered {
 static NtsComRegistered *nts_com_registered;
 
 void nts_com_register(NtsComClass *cls) {
-  NtsComRegistered *entry = malloc(sizeof *entry);
+  NtsComRegistered *entry = nts_storage_runtime_alloc(sizeof *entry);
   if (entry == 0) {
     abort();
   }
@@ -1707,7 +1712,8 @@ NtsArray *nts_winrt_received_strings(void *block, uint32_t count) {
 }
 
 /* The message an `Error` thrown for a failed HRESULT carries: the code, and
- * the system's text for it where it has one. `malloc`'d; the caller frees. */
+ * the system's text for it where it has one, in runtime storage
+ * (`nts_storage_alloc`) that the compiled caller frees. */
 char *nts_hresult_message(int32_t hr) {
   char text[512] = {0};
   DWORD written =
@@ -1718,7 +1724,7 @@ char *nts_hresult_message(int32_t hr) {
           text[written - 1] == ' ' || text[written - 1] == '.')) {
     text[--written] = 0;
   }
-  char *message = malloc(written + 32);
+  char *message = nts_storage_alloc(written + 32);
   if (message == 0) {
     abort();
   }
