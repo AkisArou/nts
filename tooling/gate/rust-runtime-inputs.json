@@ -3253,6 +3253,30 @@
         "assets": [
           {
             "kind": "file",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-accessor-row/src/main.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-accessor-row-control/src/main.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-method/src/main.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-method-control/src/main.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-refused-method/src/main.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../tests/refusals/c-unmade-field-owner-refused-method-control/src/main.ts"
+          },
+          {
+            "kind": "file",
             "path": "../../../../tsconfig.fixtures.json"
           },
           {

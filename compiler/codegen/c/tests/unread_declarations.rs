@@ -1522,3 +1522,78 @@ fn a_record_allocated_keeps_its_shape_descriptor() {
         );
     }
 }
+
+/// A class nothing makes that owns an interface field family keeps only the
+/// accessor entries the family owes, not its other methods (#1795): reading
+/// `i.p` through the face made the owner's whole row a contract, and its
+/// method -- or the refused stub that stands for it -- was emitted as a
+/// static nothing calls. Each fixture's control has no read of `i.p`. Only
+/// `g` makes the class, and lowering refuses `g` before the backend sees the
+/// program; what is left is held to the emitted-C warning policy.
+#[test]
+fn an_unmade_field_family_owner_keeps_no_method() {
+    require_clang();
+    let flags: Vec<&str> = ["-O2", "-std=c11"]
+        .into_iter()
+        .chain(nts_codegen_common::compile_flags::warnings())
+        .collect();
+    let fixtures = [
+        (
+            crate::repo_input::file(
+                "tests/refusals/c-unmade-field-owner-refused-method/src/main.ts",
+            ),
+            "nts$refused$A$",
+        ),
+        (
+            crate::repo_input::file(
+                "tests/refusals/c-unmade-field-owner-refused-method-control/src/main.ts",
+            ),
+            "nts$refused$A$",
+        ),
+        (
+            crate::repo_input::file("tests/refusals/c-unmade-field-owner-method/src/main.ts"),
+            "A__m_",
+        ),
+        (
+            crate::repo_input::file(
+                "tests/refusals/c-unmade-field-owner-method-control/src/main.ts",
+            ),
+            "A__m_",
+        ),
+        (
+            crate::repo_input::file("tests/refusals/c-unmade-field-owner-accessor-row/src/main.ts"),
+            "A__m_",
+        ),
+        (
+            crate::repo_input::file(
+                "tests/refusals/c-unmade-field-owner-accessor-row-control/src/main.ts",
+            ),
+            "A__m_",
+        ),
+    ];
+    for provider in LANES {
+        for (source, absent) in &fixtures {
+            let shown = source.display();
+            let program = std::fs::read_to_string(source).unwrap();
+            let (dir, text, _) = emit(&program, provider, "unmade-field-owner");
+            assert!(
+                !text.contains(absent),
+                "{provider:?} {shown}: an unmade owner keeps no `{absent}`:\n{text}"
+            );
+            let compiled = compile(&dir, provider, &flags);
+            assert!(
+                compiled.status.success(),
+                "{provider:?} {shown}: the emitted C meets the warning policy:\n{}",
+                String::from_utf8_lossy(&compiled.stderr)
+            );
+        }
+        // Where the family has a real accessor row, the read of `i.p` still
+        // tests for `A` and calls the accessor the family owes at it.
+        let program = std::fs::read_to_string(&fixtures[4].0).unwrap();
+        let (_, text, _) = emit(&program, provider, "unmade-field-owner-accessor");
+        assert!(
+            text.contains("&__nts_desc_NtsObj_A") && text.contains("I__get_u0020_p"),
+            "{provider:?}: the read through the face keeps its accessor:\n{text}"
+        );
+    }
+}

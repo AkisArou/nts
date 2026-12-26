@@ -31,6 +31,16 @@
 //!
 //! Only a class's or a closure's row waits; a row that is a contract is kept
 //! as the hierarchy declares it. [`Row`] is where each layout is classified.
+//!
+//! An interface field family is a contract of entries, not of rows: while
+//! its selector lives it owes an accessor at its slots in every owner's row,
+//! whether or not the owner is made ([`Rows::owed`]), and nothing else of
+//! that row. Kept whole as a
+//! contract, an owner nothing makes kept its other methods -- `A#m` behind
+//! `i.p.length + i.m()` where only a refused function makes `A` -- and C,
+//! which names an unmade class's methods from no table, emitted them as
+//! `static`s nothing calls, refused stubs (`nts$refused$A$N`) included
+//! (`-Wunused-function`; `tests/refusals/c-unmade-field-owner-method`).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -51,11 +61,11 @@ enum Row {
     /// - a face no allocation names as itself -- an interface, a function
     ///   signature's class, a record's shape: its declarations give a call
     ///   through it its ABI and a JVM interface its members;
-    /// - the owner of an interface field family: the family requires an
-    ///   accessor row at every owner, which verification checks and the JVM
-    ///   declares, though a pass may since have taken its allocation apart;
     /// - a published class: a host constructs it through its factory,
     ///   whether or not the program does.
+    ///
+    /// The owner of an interface field family is not one: the family owes
+    /// entries of its row, not the row ([`Rows::owed`]).
     Contract,
 }
 
@@ -73,14 +83,39 @@ impl Rows {
             .flat_map(|class| class.types.iter().copied())
             .collect();
         let contracts = program
+            .published_classes()
+            .filter_map(|class| layouts.of_class(class.receiver))
+            .collect();
+        Self { classes, contracts }
+    }
+
+    /// The entries an interface field family owes, whether or not anything
+    /// makes their class: each family slot (getter, setter, raising entries)
+    /// in the row of each owner. Verification checks an accessor at every
+    /// owner and the JVM declares one, though a pass may since have taken an
+    /// owner's allocation apart; the rest of an owner's row waits for an
+    /// instance, as any class's does.
+    ///
+    /// Owed while the family's selector lives: over [`Slots::Called`] an owed
+    /// entry is kept by a reached dispatch through its slot, as an active
+    /// row's is, and over [`Slots::Held`] from the start. A selector nothing
+    /// dispatches through and no field access of the family reads goes with
+    /// its declared shell, and so do its entries at unmade owners: the
+    /// verifier asks a row only of a family whose shell survives.
+    fn owed(program: &Program, layouts: &LayoutIndex) -> FxHashSet<(usize, u32)> {
+        program
             .interface_access
             .families
             .iter()
-            .flat_map(|family| family.owners.iter().copied())
-            .chain(program.published_classes().map(|class| class.receiver))
-            .filter_map(|ty| layouts.of_class(ty))
-            .collect();
-        Self { classes, contracts }
+            .flat_map(|family| {
+                family
+                    .owners
+                    .iter()
+                    .filter_map(|ty| layouts.of_class(*ty))
+                    .flat_map(move |at| family.entries().map(move |entry| (at, entry.slot)))
+            })
+            .filter(|(at, slot)| program.layouts[*at].methods.contains_key(slot))
+            .collect()
     }
 
     fn row(&self, at: usize, layout: &crate::hir::Layout) -> Row {
@@ -120,6 +155,10 @@ pub(super) struct Dispatch<'p> {
     rows: FxHashMap<u32, Vec<(usize, &'p str)>>,
     entries: FxHashMap<&'p str, Vec<usize>>,
     active: FxHashSet<usize>,
+    /// Entries kept whatever their row's state while their slot is called
+    /// (or rows are held): an interface field family's slots at its owners
+    /// ([`Rows::owed`]).
+    owed: FxHashSet<(usize, u32)>,
     used: FxHashSet<u32>,
     /// Layouts handed to the runtime, which may call any entry of their rows
     /// once an instance exists.
@@ -152,6 +191,7 @@ impl<'p> Dispatch<'p> {
             .filter(|(at, layout)| kinds.row(*at, layout) == Row::Contract)
             .map(|(at, _)| at)
             .collect();
+        let owed = Rows::owed(program, &layouts);
         Self {
             program,
             slots,
@@ -159,6 +199,7 @@ impl<'p> Dispatch<'p> {
             rows,
             entries,
             active,
+            owed,
             used: FxHashSet::default(),
             handed: FxHashSet::default(),
         }
@@ -224,9 +265,10 @@ impl<'p> Dispatch<'p> {
     }
 
     /// What a walk over [`Slots::Held`] keeps from the start: every entry of
-    /// a contract's row, and every interface field family's declarations and
-    /// selector defaults, which no row names: the default answers for every
-    /// class without a row, as a row does.
+    /// a contract's row, the entries a field family owes at its owners, and
+    /// every interface field family's declarations and selector defaults,
+    /// which no row names: the default answers for every class without a
+    /// row, as a row does.
     pub(super) fn held(&self) -> Vec<&'p str> {
         if self.slots != Slots::Held {
             return Vec::new();
@@ -237,6 +279,12 @@ impl<'p> Dispatch<'p> {
             .iter()
             .flat_map(|at| self.entries_of(*at))
             .collect();
+        held.extend(
+            self.owed
+                .iter()
+                .filter_map(|(at, slot)| program.layouts[*at].methods.get(slot))
+                .map(String::as_str),
+        );
         held.extend(
             program
                 .interface_access
@@ -259,7 +307,7 @@ impl<'p> Dispatch<'p> {
             .get(&slot)
             .into_iter()
             .flatten()
-            .filter(|(at, _)| self.active.contains(at))
+            .filter(|(at, _)| self.active.contains(at) || self.owed.contains(&(*at, slot)))
             .map(|(_, name)| *name)
             .collect()
     }
@@ -400,6 +448,113 @@ mod tests {
         let mut kept = made_first.hand(0);
         kept.sort_unstable();
         assert_eq!(kept, ["a", "a_raising"]);
+    }
+
+    /// `Base` and `Sub extends Base`, both with a row at a method slot 0 and
+    /// the getter slot 1 of a field family on face `I` that `owners` own.
+    fn family_program(sub_method: &str, owners: &[u32]) -> Program {
+        let layout = |name: &str, ty, method: &str, getter: &str| Layout {
+            name: name.to_owned(),
+            types: vec![TypeId(ty)],
+            fields: Vec::new(),
+            methods: [(0, method.to_owned()), (1, getter.to_owned())].into(),
+            interfaces: Vec::new(),
+            base: None,
+        };
+        let class = |symbol, name: &str, ty| crate::hir::ClassIdentity {
+            symbol,
+            name: name.to_owned(),
+            source: None,
+            types: vec![TypeId(ty)],
+        };
+        let mut program = Program {
+            layouts: vec![
+                layout("Base", 10, "Base#m", "Base#get p"),
+                layout("Sub", 11, sub_method, "Sub#get p"),
+            ],
+            classes: vec![class(1, "Base", 10), class(2, "Sub", 11)],
+            ..Program::default()
+        };
+        program
+            .interface_access
+            .families
+            .push(crate::hir::interface_access::Family {
+                face: TypeId(12),
+                member: nts_semantic_schema::PropertyKey::Name("p".to_owned()),
+                field: None,
+                getter: crate::hir::interface_access::Entry {
+                    slot: 1,
+                    declared: "I#get p".to_owned(),
+                },
+                setter: None,
+                raising: Vec::new(),
+                owners: owners.iter().copied().map(TypeId).collect(),
+                eager: false,
+                pending: false,
+                stored_dispatch: true,
+            });
+        program
+    }
+
+    fn sorted(mut names: Vec<&str>) -> Vec<&str> {
+        names.sort_unstable();
+        names
+    }
+
+    /// A field family owes its accessor at an owner nothing makes, and only
+    /// that: the owner's other methods wait for an instance, as any class's
+    /// do. An allocation then wakes the method.
+    #[test]
+    fn an_unmade_family_owner_keeps_its_accessor_and_not_its_methods() {
+        let program = family_program("Sub#m", &[10, 11]);
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
+        assert_eq!(dispatch.targets(0), [] as [&str; 0]);
+        assert_eq!(sorted(dispatch.targets(1)), ["Base#get p", "Sub#get p"]);
+        assert_eq!(sorted(dispatch.activate(1)), ["Sub#get p", "Sub#m"]);
+
+        let held = Dispatch::build(&program, Slots::Held);
+        assert_eq!(sorted(held.held()), ["Base#get p", "I#get p", "Sub#get p"]);
+    }
+
+    /// The base owns the family and nothing makes it; a subclass is made. The
+    /// subclass's row keeps the method it inherits and its accessor; the
+    /// base's own accessor is still owed.
+    #[test]
+    fn a_made_subclass_keeps_what_it_inherits_from_an_unmade_owner() {
+        let program = family_program("Base#m", &[10, 11]);
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
+        assert_eq!(dispatch.activate(1), [] as [&str; 0]);
+        assert_eq!(dispatch.targets(0), ["Base#m"]);
+        assert_eq!(sorted(dispatch.targets(1)), ["Base#get p", "Sub#get p"]);
+        assert!(!dispatch.active.contains(&0));
+    }
+
+    /// The subclass owns the family (an own field or an override) and nothing
+    /// makes it; the base is made. The base keeps its methods; the subclass
+    /// keeps only the accessor the family owes.
+    #[test]
+    fn a_made_base_keeps_its_methods_beside_an_unmade_owning_subclass() {
+        let program = family_program("Sub#m", &[11]);
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
+        assert_eq!(dispatch.activate(0), [] as [&str; 0]);
+        assert_eq!(dispatch.targets(0), ["Base#m"]);
+        assert_eq!(sorted(dispatch.targets(1)), ["Base#get p", "Sub#get p"]);
+        assert!(!dispatch.active.contains(&1));
+    }
+
+    /// An owner nothing makes is handed to the runtime (an error it prints),
+    /// and nothing dispatches through the family's slot: the selector is
+    /// dead, so the owner keeps neither its row nor its accessor. Kept whole
+    /// as a contract, the handed row kept both (`runtime/node/http`'s
+    /// `ERR_INVALID_RETURN_VALUE`). A dispatch through the slot then wakes
+    /// the accessors the family owes, and only those.
+    #[test]
+    fn an_unmade_handed_owner_keeps_nothing_through_a_dead_selector() {
+        let program = family_program("Sub#m", &[10, 11]);
+        let mut dispatch = Dispatch::build(&program, Slots::Called);
+        assert_eq!(dispatch.hand(1), [] as [&str; 0]);
+        assert_eq!(dispatch.targets(0), [] as [&str; 0]);
+        assert_eq!(sorted(dispatch.targets(1)), ["Base#get p", "Sub#get p"]);
     }
 
     /// A contract's row is kept at once: a face no allocation names, whose

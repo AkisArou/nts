@@ -10,7 +10,6 @@
 # any that neither declines any more, and that row is removed (a decline pinned
 # only by a blocker or a crate test belongs to that fixture, not here).
 # shape<TAB>verdict<TAB>why -- shapes are normalised (ClosureN, $N$, FnN, TypeN).
-ChildWritable._write (Lnts/rt/NtsViewU8;Ljava/lang/String;Lnts/gen/erased/Callable;)V over (Lnts/rt/NtsValue;Ljava/lang/String;Lnts/gen/erased/Callable;)V	refused-everywhere	a narrowed parameter read at an erased argument: was SIGSEGV on C, refused by lowering since b09c3e6f6 -- a-writable-override-narrowing-an-erased-chunk (child_process, cluster)
 PerformanceNodeTiming.toJSON ()Lnts/gen/PerformanceNodeTimingJSON; over ()Lnts/gen/PerformanceEntryJSON$Face;	jvm-only	a covariant record repeating the base's fields in its order: a-covariant-record-that-repeats-the-base (reordered would be live: a-covariant-record-with-the-base-fields-reordered)
 
 # Shared assignment checks now count storage refusals too. Each row's native
