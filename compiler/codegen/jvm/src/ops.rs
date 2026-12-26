@@ -4145,7 +4145,7 @@ impl Emitter<'_> {
                 }
                 Ok(Placed::OnStack)
             }
-            OpKind::Unerase { value, failure } if self.unboxed.contains(value) => {
+            OpKind::Unerase { value, failure, .. } if self.unboxed.contains(value) => {
                 // Refused before the test is written, so a body this declines
                 // leaves nothing behind: the test's message reached the
                 // constant pool before the refusal discarded the code, and five
@@ -4162,7 +4162,7 @@ impl Emitter<'_> {
                 }
                 Ok(Placed::OnStack)
             }
-            OpKind::Unerase { value, failure } => {
+            OpKind::Unerase { value, failure, .. } => {
                 // Before the test, as in the arm above.
                 self.refuse_impossible_cast(ty)?;
                 self.test_held_cast(code, pool, *value, ty, failure.as_deref(), origin)?;

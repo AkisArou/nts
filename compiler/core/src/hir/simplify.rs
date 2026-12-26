@@ -323,6 +323,11 @@ fn erased_tags(func: &mut Func) -> usize {
         let OpKind::Erase { value: source, .. } = func.values[value.0 as usize].kind else {
             continue;
         };
+        // A collection claim's type is not yet its payload's: until the
+        // contents proof resolves it, its tag is the read's (`hir::claims`).
+        if super::claims::is_claim(&func.values[source.0 as usize].kind) {
+            continue;
+        }
         let tag = match func.values[source.0 as usize].ty {
             HirType::Float { .. } | HirType::Int { .. } => super::tags::NUMBER,
             HirType::Bool => super::tags::BOOLEAN,

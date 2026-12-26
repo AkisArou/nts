@@ -100,6 +100,42 @@ impl FuncBuilder<'_> {
             })
     }
 
+    /// `typeof` of a collection read bound to a name of this frame (`for
+    /// (const key of map.keys())`). The read is a claim until the contents
+    /// proof licenses it (`hir::claims`), so the view's type does not answer:
+    /// the payload's tag does, and the contents step folds that tag back to a
+    /// constant where the proof gives the read one. A captured, written name
+    /// reads its cell, which a claim reaches only through a store: that store
+    /// is a use the claim tests.
+    fn claimed_read_typeof(&mut self, id: NodeId, operand: NodeId) -> Option<ValueId> {
+        let symbol = self.node(self.through_parentheses(operand)).symbol?;
+        if self.cell_of(symbol.0).is_some() {
+            return None;
+        }
+        let bound = &self.values[self.bindings.get(&symbol.0)?.0 as usize].kind;
+        let OpKind::Unerase { value: read, .. } = *bound else {
+            return None;
+        };
+        if !crate::hir::claims::is_claim(bound) {
+            return None;
+        }
+        let origin = self.origin(id);
+        let tag = self.push(
+            OpKind::TagOf { value: read },
+            HirType::Int {
+                bits: 32,
+                signed: false,
+            },
+            origin.clone(),
+        );
+        Some(self.runtime_call(
+            "nts_tag_name",
+            vec![tag],
+            HirType::Managed(ManagedType::String),
+            origin,
+        ))
+    }
+
     /// The expression inside any number of parentheses.
     ///
     /// `(((x)))` is `x` for every question this compiler asks of an operand, and a
@@ -331,16 +367,31 @@ impl FuncBuilder<'_> {
             .or_else(|| self.declared_name(declaration))
     }
 
+    /// The `typeof` answers the operand's type does not give: a guarded
+    /// `var`, a literal's method, and a collection claim's payload.
+    fn typeof_before_the_type(
+        &mut self,
+        id: NodeId,
+        operand: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        if let Some(result) = self.guarded_var_typeof(id, operand) {
+            return Some(result);
+        }
+        match self.literal_method_typeof(id, operand) {
+            Ok(Some(kind)) => return Some(Ok(kind)),
+            Err(error) => return Some(Err(error)),
+            Ok(None) => {}
+        }
+        self.claimed_read_typeof(id, operand).map(Ok)
+    }
+
     pub(super) fn lower_typeof(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         let operand = *self
             .children(id)
             .first()
             .ok_or_else(|| self.unsupported(id, "`typeof` with no operand"))?;
-        if let Some(result) = self.guarded_var_typeof(id, operand) {
-            return result;
-        }
-        if let Some(kind) = self.literal_method_typeof(id, operand)? {
-            return Ok(kind);
+        if let Some(answered) = self.typeof_before_the_type(id, operand) {
+            return answered;
         }
         // A read the checker calls a number -- a string record's entry, a
         // `!` -- is `undefined` where nothing is there: it arrives erased, and

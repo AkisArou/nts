@@ -625,6 +625,7 @@ impl FuncBuilder<'_> {
             OpKind::Unerase {
                 value: object,
                 failure: Some(cast_field_failure(self.hierarchy, face, member)),
+                licence: crate::hir::Licence::Proved,
             },
             HirType::Managed(ManagedType::Object(face)),
             origin.clone(),

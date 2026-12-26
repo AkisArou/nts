@@ -81,7 +81,7 @@ export function {name}(n: number, step: number): number {{
   }}
   const found = values.get(+0);
   if (Object.is(found, -0)) answer += 16;
-  if (typeof (found as unknown) === "string") answer += 8;
+  if (typeof (values.get(2) as unknown) === "string") answer += 8;
   if (values.has(1)) answer += 32;
   return answer + 64 * values.size;
 }}
@@ -372,7 +372,9 @@ fn actual_writers_and_executed_cleanup_agree_on_both_native_emitters() {
     let raw = growth_arm("rawGrowth", "");
     let tagged = growth_arm(
         "taggedGrowth",
-        "const wider: Map<number, unknown> = values; wider.set(0, 'not a number');",
+        // The string stands where the narrow loop never takes a number: a
+        // narrow use of it would stop by name (`hir::claims`).
+        "const wider: Map<number, unknown> = values; wider.set(2, 'not a number');",
     );
     std::fs::write(
         dir.join("main.ts"),

@@ -1110,12 +1110,17 @@ impl FuncBuilder<'_> {
     ) -> Result<Vec<ValueId>, Diagnostic> {
         // A table read comes back erased, because that is what the table
         // stores. Where the element type is concrete the payload is read back
-        // here, so the body sees a `Socket` rather than sixteen bytes.
+        // here, so the body sees a `Socket` rather than sixteen bytes -- as a
+        // claim: the view's element type licenses nothing, since a wider
+        // alias may have stored anything, and preparation resolves it from
+        // the contents proof (`hir::claims`).
         let unerased = |lower: &mut Self, slot: ValueId, want: &HirType| {
-            // A counted handle is its family's tag, which `Unerase` checks.
             if *want == HirType::Erased {
                 slot
+            } else if crate::hir::claims::claimed_tag(want).is_some() {
+                lower.push(OpKind::claimed_unerase(slot), want.clone(), origin.clone())
             } else {
+                // A counted handle is its family's tag, which `Unerase` checks.
                 lower.push(OpKind::unerase(slot), want.clone(), origin.clone())
             }
         };
@@ -1188,14 +1193,7 @@ impl FuncBuilder<'_> {
             }
             Walk::Table { read, element } => {
                 let slot = self.call_runtime(read, vec![sequence, at], HirType::Erased, origin);
-                // The table stores erased values. Where the element type is
-                // concrete the payload is read back here, so the body sees a
-                // `Socket` rather than sixteen bytes it has to unpack itself.
-                if *element == HirType::Erased {
-                    slot
-                } else {
-                    self.push(OpKind::unerase(slot), element.clone(), origin.clone())
-                }
+                unerased(self, slot, element)
             }
             Walk::Text => {
                 let width = self.call_runtime(

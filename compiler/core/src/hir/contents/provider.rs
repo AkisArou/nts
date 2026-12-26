@@ -409,6 +409,7 @@ mod tests {
                 OpKind::Unerase {
                     value: ValueId(6),
                     failure: None,
+                    licence: crate::hir::Licence::Proved,
                 },
                 map(HirType::Erased),
             ),

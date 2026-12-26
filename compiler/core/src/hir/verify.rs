@@ -447,6 +447,9 @@ pub enum Invalid {
     MissingNativeColumn { func: String, slot: u32 },
     /// A native map is not an injective, compact projection of logical IDs.
     InvalidNativeDispatch { reason: String },
+    /// A collection read's claim reached the prepared program unresolved, so
+    /// a backend would read its payload with no licence (`hir::claims`).
+    UnresolvedClaim { func: String, value: ValueId },
 }
 
 /// Check a whole program.

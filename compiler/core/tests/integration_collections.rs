@@ -1,8 +1,14 @@
 // Case ownership is checked by tooling/gate/test-layout.ts.
 // Add a case module here; Cargo never discovers one binary per file.
 
+#[path = "support/repo_input.rs"]
+mod repo_input;
+
 #[path = "callback_index.rs"]
 mod callback_index;
+
+#[path = "collection_claims.rs"]
+mod collection_claims;
 
 #[path = "length_bound.rs"]
 mod length_bound;

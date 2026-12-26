@@ -183,6 +183,14 @@ impl<'p> Contents<'p> {
                 // Native layout selection reads the proof at every access a
                 // raw column can rewrite, wherever its receiver came from.
                 required |= native_layouts && tables::needs_native_column_proof(function, id);
+                // A cursor read claimed at its view's type is licensed only by
+                // this proof, on every backend (`hir::claims`).
+                required |= super::claims::is_claim(&function.value(id).kind);
+                // So is the constant `typeof` of a claimed read folds to.
+                required |= matches!(
+                    function.value(id).kind,
+                    OpKind::TagOf { value } if super::claims::reads_a_cursor(function, value)
+                );
                 match ContentsConsumer::of(function, id) {
                     Some(ContentsConsumer::ColumnAllocation) => {
                         required |= counting || native_layouts;

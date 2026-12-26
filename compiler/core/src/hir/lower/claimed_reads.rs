@@ -43,20 +43,10 @@ use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator, UnOp,
     ValueId, syntax,
 };
-use crate::hir::tags;
-
-/// What a claimed read's consumer does with it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Use {
-    /// Asks only whether it is there, from the tag.
-    Asks,
-    /// Applies `ToNumber` to it.
-    Numeric,
-    /// Compares it with a number.
-    Equal,
-    /// Anything else, which would see `undefined` as it is.
-    Other,
-}
+use crate::hir::{
+    claims::{Use, declined},
+    tags,
+};
 
 /// The erased `read` produced at `at`, where the checker claims `at` is a
 /// scalar, as its consumer takes it: a string record's entry, or a non-null
@@ -70,16 +60,15 @@ pub(super) fn narrowed(
     let (Some((tag, what)), HirType::Erased) = (scalar, &builder.values[read.0 as usize].ty) else {
         return builder.narrowed(at, read);
     };
-    let null_is = match use_of(builder, at) {
-        Use::Asks => return Ok(read),
-        Use::Numeric if tag == tags::NUMBER => 0.0,
-        Use::Equal if tag == tags::NUMBER => f64::NAN,
-        _ => {
-            let held = tag_of(builder, at, read);
-            let other = compare(builder, at, held, BinOp::Ne, tag);
-            super::assertions::decline_when(builder, at, other, what);
-            return builder.narrowed(at, read);
-        }
+    let use_ = use_of(builder, at);
+    if use_ == Use::Asks {
+        return Ok(read);
+    }
+    let Some(null_is) = use_.null_reads_as(tag) else {
+        let held = tag_of(builder, at, read);
+        let other = compare(builder, at, held, BinOp::Ne, tag);
+        super::assertions::decline_when(builder, at, other, what);
+        return builder.narrowed(at, read);
     };
     let number = to_number(builder, at, read, (null_is, what));
     match builder.type_of(at) {
@@ -113,12 +102,10 @@ pub(super) fn family_read(
         "the field `{member}` read through structural cast {} with a result of a different kind",
         builder.hierarchy.cast_descriptions[&face]
     );
-    if want == HirType::NUMBER {
-        match use_of(builder, at) {
-            Use::Numeric => return Ok(to_number(builder, at, read, (0.0, &what))),
-            Use::Equal => return Ok(to_number(builder, at, read, (f64::NAN, &what))),
-            _ => {}
-        }
+    if want == HirType::NUMBER
+        && let Some(null_is) = use_of(builder, at).null_reads_as(tags::NUMBER)
+    {
+        return Ok(to_number(builder, at, read, (null_is, &what)));
     }
     let simple = matches!(
         want,
@@ -255,14 +242,8 @@ fn claimed(builder: &FuncBuilder<'_>, read: NodeId) -> bool {
 /// a scalar with no room for an absence.
 fn scalar(builder: &FuncBuilder<'_>, at: NodeId) -> Option<(u32, &'static str)> {
     match builder.type_of(at)? {
-        HirType::Float { .. } | HirType::Int { .. } => Some((
-            tags::NUMBER,
-            "an erased value read as a number, which it is not",
-        )),
-        HirType::Bool => Some((
-            tags::BOOLEAN,
-            "an erased value read as a boolean, which it is not",
-        )),
+        HirType::Float { .. } | HirType::Int { .. } => Some((tags::NUMBER, declined(tags::NUMBER))),
+        HirType::Bool => Some((tags::BOOLEAN, declined(tags::BOOLEAN))),
         _ => None,
     }
 }

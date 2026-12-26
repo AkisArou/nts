@@ -29,16 +29,16 @@ fn materialize_func(func: &mut Func) {
                 OpKind::Erase { value, .. }
                     if op.ty == HirType::Erased && func.value(value).ty == HirType::BigInt =>
                 {
-                    Some((true, value))
+                    Some((true, value, super::Licence::Proved))
                 }
-                OpKind::Unerase { value, .. }
+                OpKind::Unerase { value, licence, .. }
                     if op.ty == HirType::BigInt && func.value(value).ty == HirType::Erased =>
                 {
-                    Some((false, value))
+                    Some((false, value, licence))
                 }
                 _ => None,
             };
-            if let Some((erase, value)) = boundary {
+            if let Some((erase, value, licence)) = boundary {
                 let origin = op.origin.clone();
                 let storage = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
                 func.values.push(Op {
@@ -49,7 +49,13 @@ fn materialize_func(func: &mut Func) {
                             frame: None,
                         }
                     } else {
-                        OpKind::unerase(value)
+                        // A claim stays one: the boxed payload is what it
+                        // claims to read (`hir::claims`).
+                        OpKind::Unerase {
+                            value,
+                            failure: None,
+                            licence,
+                        }
                     },
                     ty: HirType::Managed(ManagedType::BoxedBigInt),
                     origin,

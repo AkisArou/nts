@@ -31,6 +31,7 @@ pub mod bounds;
 mod boxing;
 pub mod builtin;
 pub mod cfg;
+pub mod claims;
 mod class_sets;
 pub mod cold_regions;
 mod view_classes;
@@ -1133,8 +1134,33 @@ impl OpKind {
         Self::Unerase {
             value,
             failure: None,
+            licence: Licence::Proved,
         }
     }
+
+    /// A collection cursor's payload at the view's element type: a claim
+    /// that [`claims::resolve`] licenses from the contents proof or checks.
+    #[must_use]
+    pub const fn claimed_unerase(value: ValueId) -> Self {
+        Self::Unerase {
+            value,
+            failure: None,
+            licence: Licence::CollectionClaim,
+        }
+    }
+}
+
+/// What lets an [`OpKind::Unerase`] read its payload without a test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Licence {
+    /// Narrowing licensed it: a tag test on the path that reaches it, or a
+    /// proof of every value that can arrive.
+    Proved,
+    /// A `Map` or `Set` cursor read at its view's element type. A view's type
+    /// argument is not a licence: a wider alias may have stored anything
+    /// (`docs/language/types.md#decisions`). Raw HIR only; preparation
+    /// resolves every claim before a backend sees the program.
+    CollectionClaim,
 }
 
 /// A parameter a bridge receives as a boxed record's pointer: its index among
@@ -1701,6 +1727,9 @@ pub enum OpKind {
         /// view. A backend must use it instead of exposing a host cast error.
         /// Ordinary projections whose representation is proved carry none.
         failure: Option<String>,
+        /// Why reading the payload unchecked is sound, or that it is still a
+        /// claim to resolve.
+        licence: Licence,
     },
     Binary {
         op: BinOp,
@@ -7062,6 +7091,10 @@ impl Prepared {
         if let Some(failure) = &self.collector_descriptor_failure {
             return Err(Unprepared::Invalid(vec![failure.clone()]));
         }
+        let unresolved = claims::unresolved(&self.program);
+        if !unresolved.is_empty() {
+            return Err(Unprepared::Invalid(unresolved));
+        }
         if self.untested.is_empty() {
             Ok(())
         } else {
@@ -9189,6 +9222,9 @@ fn optimize_contents(
         .filter(|_| provider == Memory::ReferenceCounting)
         .map_or_else(contents::Inputs::default, contents::Inputs::of);
     let numeric = candidates.plan(program, facts.as_ref());
+    // Decided on the same proof, applied last: an unproved claim's uses take
+    // the read's own payload, which neither rewrite above touches.
+    let claims = claims::Plan::of(program, facts.as_ref());
     let changed_layouts = !layouts.is_empty();
     let accumulators = numeric.apply(program);
     if accumulators.rewritten != 0
@@ -9197,13 +9233,23 @@ fn optimize_contents(
         seal.checkpoint(program, "accumulators::Plan::apply");
     }
     let rewritten = layouts.apply(program);
-    if changed_layouts && let Some(seal) = cycle_seal {
+    if changed_layouts && let Some(seal) = cycle_seal.as_deref_mut() {
         seal.checkpoint(program, "tables::NativeLayouts::apply");
     }
     if provider == Memory::ReferenceCounting {
         inputs.map_raw_reads(rewritten);
     }
-    (accumulators, inputs, changed_layouts)
+    let claimed = claims.apply(program);
+    if claimed.proved + claimed.unproved != 0
+        && let Some(seal) = cycle_seal
+    {
+        seal.checkpoint(program, "claims::Plan::apply");
+    }
+    (
+        accumulators,
+        inputs,
+        changed_layouts || claimed.unproved > 0,
+    )
 }
 
 fn elide_contents(

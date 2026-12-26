@@ -2699,6 +2699,7 @@ export function work(n: number) {{
                 kind: OpKind::Unerase {
                     value: ValueId(6),
                     failure: None,
+                    licence: nts_core::hir::Licence::Proved,
                 },
                 origin: origin(),
             },

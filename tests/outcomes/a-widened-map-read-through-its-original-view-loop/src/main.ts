@@ -1,5 +1,9 @@
 // run: check
-// A wide alias stores a string; this reads through the original numeric view.
+// A guard. A wide alias stores a string; this reads it back through the
+// original numeric view, in a loop. The view's `number` is a claim no proof
+// licenses (a writer stored a string), so the read keeps its run-time type and
+// `String(value)` answers from its tag, as node does (`hir::claims`). It used
+// to unerase at the view's type and print the string's address as a double.
 // Control: tests/programs/array-from-widened-map-values, directOriginalViewLoop.
 // Only the allocation's declared value type changes in that control.
 // Observe equality, so a misread pointer's address does not enter the record.

@@ -100,7 +100,11 @@ impl Stamp {
                 absent,
                 slots,
             } => (value, absent, slots).hash(&mut self.0),
-            OpKind::Unerase { value, failure } => (value, failure).hash(&mut self.0),
+            OpKind::Unerase {
+                value,
+                failure,
+                licence,
+            } => (value, failure, licence).hash(&mut self.0),
             OpKind::Unary { op, operand } => (op, operand).hash(&mut self.0),
             OpKind::Binary { op, lhs, rhs } => (op, lhs, rhs).hash(&mut self.0),
             OpKind::Return(value) => value.hash(&mut self.0),

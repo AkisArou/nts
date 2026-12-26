@@ -5863,13 +5863,11 @@ tests/typescript/map-set-contents/enumeration-set-keys-reinsert.ts	{"kind":"wron
 tests/typescript/map-set-contents/enumeration-set-spread-snapshot.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: compareArray"}}
 tests/typescript/map-set-contents/enumeration-set-values-live.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: compareArray"}}
 tests/typescript/map-set-contents/enumeration-set-values-reinsert.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: compareArray"}}
-tests/typescript/map-set-contents/keys-map-bigint-parameter.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGSEGV","output":""}}
 tests/typescript/map-set-contents/keys-map-nan-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/map-set-contents/keys-map-object-identity-parameter.ts	{"kind":"pass"}
 tests/typescript/map-set-contents/keys-map-signed-zero-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/map-set-contents/keys-map-string-number-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/map-set-contents/keys-map-symbol-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/map-set-contents/keys-set-bigint-parameter.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGSEGV","output":""}}
 tests/typescript/map-set-contents/keys-set-nan-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/map-set-contents/keys-set-object-identity-parameter.ts	{"kind":"pass"}
 tests/typescript/map-set-contents/keys-set-signed-zero-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}

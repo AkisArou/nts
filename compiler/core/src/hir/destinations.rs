@@ -886,16 +886,31 @@ fn eligible_appending(func: &Func, call: ValueId) -> Option<(usize, ValueId, Val
 /// `nts_str_append_json_quoted(out, s)`. Each takes `out` over
 /// (`own::consumes`) and keeps its method's rules.
 fn fused(helper: &str) -> Option<&'static str> {
-    Some(match helper {
-        "nts_number_to_string" => "nts_str_append_number",
-        "nts_str_at" => "nts_str_append_at",
-        "nts_str_char_at" => "nts_str_append_char_at",
-        "nts_string_from_char_code" => "nts_str_append_char_code",
-        "nts_str_slice" => "nts_str_append_slice",
-        "nts_json_quote" => "nts_str_append_json_quoted",
-        _ => return None,
-    })
+    FUSED
+        .iter()
+        .find(|&&(made, _)| made == helper)
+        .map(|&(_, writer)| writer)
 }
+
+/// The helper whose answer `writer` appends: [`fused`]'s inverse, for a pass
+/// that has to see the conversion again (`claims`).
+pub(super) fn unfused(writer: &str) -> Option<&'static str> {
+    FUSED
+        .iter()
+        .find(|&&(_, appends)| appends == writer)
+        .map(|&(made, _)| made)
+}
+
+/// Each runtime helper whose answer can be appended where it is made, and the
+/// helper that appends it.
+const FUSED: &[(&str, &str)] = &[
+    ("nts_number_to_string", "nts_str_append_number"),
+    ("nts_str_at", "nts_str_append_at"),
+    ("nts_str_char_at", "nts_str_append_char_at"),
+    ("nts_string_from_char_code", "nts_str_append_char_code"),
+    ("nts_str_slice", "nts_str_append_slice"),
+    ("nts_json_quote", "nts_str_append_json_quoted"),
+];
 
 /// Send each runtime-helper call in `func` whose answer is only appended to
 /// the helper that appends it: `lhs + nts_number_to_string(n)` becomes

@@ -42,6 +42,7 @@ fn selected(stored: Op) -> Func {
             OpKind::Unerase {
                 value: ValueId(9),
                 failure: None,
+                licence: crate::hir::Licence::Proved,
             },
             number(),
         ), // 19
@@ -227,6 +228,7 @@ fn many_narrowed_uses_fit_the_provider_budget() {
             OpKind::Unerase {
                 value: read,
                 failure: None,
+                licence: crate::hir::Licence::Proved,
             },
             number(),
         )

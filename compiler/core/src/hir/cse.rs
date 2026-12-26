@@ -46,7 +46,7 @@ use super::{BlockId, Func, HirType, ManagedType, OpKind, Program, ValueId};
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Read {
     /// An erased value read as one representation.
-    Unerase(ValueId, HirType, Option<String>),
+    Unerase(ValueId, HirType, Option<String>, super::Licence),
     /// One code unit of a string. Checked and unchecked reads stay apart, so a
     /// read proven in range never takes the answer of one that may be `NaN`.
     Unit {
@@ -70,7 +70,13 @@ fn read_of(func: &Func, op: ValueId, of: impl Fn(ValueId) -> ValueId) -> Option<
         OpKind::Unerase {
             value: erased,
             ref failure,
-        } => Some(Read::Unerase(of(erased), value.ty.clone(), failure.clone())),
+            licence,
+        } => Some(Read::Unerase(
+            of(erased),
+            value.ty.clone(),
+            failure.clone(),
+            licence,
+        )),
         OpKind::StringUnitAt {
             string,
             index,
@@ -940,6 +946,7 @@ mod tests {
                 OpKind::Unerase {
                     value: ValueId(0),
                     failure: failure.map(str::to_owned),
+                    licence: super::super::Licence::Proved,
                 },
                 HirType::Managed(ManagedType::Object(nts_semantic_schema::TypeId(1))),
             )

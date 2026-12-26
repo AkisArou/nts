@@ -262,6 +262,24 @@ pub fn payload_is_a_reference(ty: &super::HirType) -> bool {
         || matches!(ty, super::HirType::Managed(ManagedType::BoxedBigInt))
 }
 
+/// What `typeof` answers for a value carrying exactly `tag`: the inverse of
+/// [`of_spelling`] for the tags that name one spelling. `None` for a handle,
+/// whose family the runtime spells.
+#[must_use]
+pub const fn spelling(tag: u32) -> Option<&'static str> {
+    match tag {
+        UNDEFINED => Some("undefined"),
+        BOOLEAN => Some("boolean"),
+        NUMBER => Some("number"),
+        STRING => Some("string"),
+        FUNCTION => Some("function"),
+        SYMBOL => Some("symbol"),
+        OBJECT | NULL => Some("object"),
+        BIGINT => Some("bigint"),
+        _ => None,
+    }
+}
+
 /// The tag a `typeof` comparison against this literal is asking about.
 ///
 /// `None` for a spelling no tag can produce. Such a comparison is *not*

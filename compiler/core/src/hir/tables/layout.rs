@@ -449,6 +449,7 @@ fn rewrite_access(
                     OpKind::Unerase {
                         value,
                         failure: None,
+                        licence: super::super::Licence::Proved,
                     }
                 } else {
                     OpKind::Convert(value)

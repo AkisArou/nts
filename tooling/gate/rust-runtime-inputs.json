@@ -7341,6 +7341,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/claims.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/class_sets.rs",
       "declarations": {
         "imports": [],
@@ -10353,6 +10360,29 @@
       "declarations": {
         "imports": [],
         "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/tests/collection_claims.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/outcomes/a-string-in-a-widened-number-map-stops-at-arithmetic/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/outcomes/a-widened-map-read-through-its-original-view-loop/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-widened-map-read-answers-typeof-by-its-payload/tsconfig.json"
+          }
+        ]
       }
     },
     {

@@ -3863,6 +3863,11 @@ fn render_erasure(index: usize, ty: &str, kind: &OpKind, value: nts_core::hir::V
         } => "erase.or.undefined",
         OpKind::Erase { .. } => "erase",
         OpKind::TagOf { .. } => "tag.of",
+        // Raw HIR only: preparation resolves every claim (`hir::claims`).
+        OpKind::Unerase {
+            licence: nts_core::hir::Licence::CollectionClaim,
+            ..
+        } => "unerase.claim",
         _ => "unerase",
     };
     let mut rendered = format!("%{index} = {verb} %{} : {ty}", value.0);
