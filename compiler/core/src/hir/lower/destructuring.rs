@@ -1037,6 +1037,7 @@ impl FuncBuilder<'_> {
         value: ValueId,
         scope: PatternScope,
     ) -> Result<(), Diagnostic> {
+        self.require_array_destination(value, at, at)?;
         if matches!(scope, PatternScope::Module)
             && let Some(global) = self.module.variables.get(&symbol).copied()
         {

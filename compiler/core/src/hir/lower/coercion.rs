@@ -2,8 +2,8 @@
 
 use super::{
     Absent, Declares, Diagnostic, Field, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin,
-    Place, PropertyKey, TypeId, ValueId, assertions, callable_fields, class_symbol, erasable,
-    is_a_generic_declaration, literal_methods, representation_mismatch, syntax,
+    Place, PropertyKey, TypeId, TypeKind, ValueId, assertions, callable_fields, class_symbol,
+    erasable, is_a_generic_declaration, literal_methods, representation_mismatch, syntax,
 };
 
 pub(super) fn readable_back(ty: &HirType) -> bool {
@@ -151,6 +151,77 @@ impl NotAPrefix {
 }
 
 impl FuncBuilder<'_> {
+    /// Coerce a declaration's initializer using the initializer's absence facts.
+    /// A null pointer in `const v: string | null | undefined = maybeNull` has
+    /// the meaning given by `maybeNull`, whose type can name a single absence.
+    pub(super) fn coerce_declared(
+        &mut self,
+        value: ValueId,
+        declared: Option<HirType>,
+        annotation: Option<NodeId>,
+        name: NodeId,
+        declaration: NodeId,
+        initializer: Option<NodeId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let Some(declared) = declared else {
+            // Only a written type claims a destination: an inferred one is
+            // the initializer's own (`const xs = [[]]`, a `never[][]`).
+            if let Some(annotation) = annotation {
+                self.require_array_destination(value, name, annotation)?;
+            }
+            return Ok(value);
+        };
+        self.coerce_from(
+            value,
+            &declared,
+            declaration,
+            initializer.unwrap_or(declaration),
+        )
+    }
+
+    /// **An array cannot be bound where an array type with no representation
+    /// is wanted.** The binding would keep the source's storage -- its element
+    /// representation and its descriptor -- under a type that licenses writing
+    /// any element: `const wide: Object[] = parts` over a `string[]`, then
+    /// `wide.push(holder)`, stored a pointer to an object in a string slot, and
+    /// `parts[2]` read it back as a string. A copy is not the answer either,
+    /// because the language makes both names one array. So the destination is
+    /// refused, the way a representable but different element already is in
+    /// [`Self::coerce`] ("the two hold different widths").
+    ///
+    /// The one rule every binding entry asks: a declared local, a pattern's
+    /// name, an assignment to a name, and an `as` assertion. Each of those
+    /// keeps its value unchanged when the destination has no representation,
+    /// which is what makes the alias. Decided by the destination's checker
+    /// type: an array of anything with no representation (`Object[]`,
+    /// `Function[]`, `readonly String[]`, nested or absent-able), but not a
+    /// read-only view such as `Iterable<string>`, through which nothing can be
+    /// written, nor a tuple, whose shape decides its own storage.
+    pub(super) fn require_array_destination(
+        &self,
+        value: ValueId,
+        destination: NodeId,
+        at: NodeId,
+    ) -> Result<(), Diagnostic> {
+        let HirType::Managed(ManagedType::Array(element)) = &self.values[value.0 as usize].ty
+        else {
+            return Ok(());
+        };
+        let Some(&wanted) = self.snapshot.node_types.get(&destination) else {
+            return Ok(());
+        };
+        if !wants_array_storage(self.snapshot, wanted) || self.type_of(destination).is_some() {
+            return Ok(());
+        }
+        Err(self.unsupported(
+            at,
+            &format!(
+                "an array of {element:?} where {} is wanted, whose representation is unknown",
+                self.describe_node(destination),
+            ),
+        ))
+    }
+
     /// A value where a slot of a possibly different type expects it.
     ///
     /// Only erasure today. Every other pair either already matches or is a
@@ -867,6 +938,14 @@ impl FuncBuilder<'_> {
         {
             self.oblige(value, kind, crate::hir::obligations::Into::Assertion, id);
         }
+        // `parts as Object[]` names a destination as a declaration does;
+        // `satisfies` keeps the operand's own type, and `x!` only narrows.
+        if matches!(
+            self.kind_of(id),
+            Some(syntax::AS_EXPRESSION | syntax::TYPE_ASSERTION_EXPRESSION)
+        ) {
+            self.require_array_destination(value, id, id)?;
+        }
         assertions::lower(self, id, value)
     }
 
@@ -1003,6 +1082,11 @@ impl FuncBuilder<'_> {
             return self.coerce_element(id, array, value);
         }
         let Some(want) = self.slot_type(id, place)? else {
+            // A name whose declared type has no representation keeps what it
+            // is given, as its declaration did.
+            if let Place::Binding { at, .. } = *place {
+                self.require_array_destination(value, at, id)?;
+            }
             return Ok(value);
         };
         // **A setter's parameter says what it wants, and where that came
@@ -1187,5 +1271,25 @@ impl FuncBuilder<'_> {
             origin,
         );
         Ok(Some((receiver, present)))
+    }
+}
+
+/// Whether a value of `ty` is an array a write may store an element into:
+/// an array type, or a union of one with the absences.
+fn wants_array_storage(snapshot: &super::SemanticSnapshot, ty: TypeId) -> bool {
+    match snapshot.types.get(ty.0 as usize).map(|record| &record.kind) {
+        // An evolving array (`const xs = []`) has no element type yet: the
+        // checker settles it from the writes, so it names no destination.
+        Some(TypeKind::Array(element)) => !matches!(
+            snapshot
+                .types
+                .get(element.0 as usize)
+                .map(|record| &record.kind),
+            Some(TypeKind::Evolving)
+        ),
+        Some(TypeKind::Union(members)) => members
+            .iter()
+            .any(|member| wants_array_storage(snapshot, *member)),
+        _ => false,
     }
 }

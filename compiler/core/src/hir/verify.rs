@@ -2216,9 +2216,54 @@ fn verify_func(func: &Func, problems: &mut Vec<Invalid>) {
     }
 
     check_operands(func, problems);
+    check_string_array_writes(func, problems);
     check_string_fragments(func, problems);
     check_dominance(func, &reachable, problems);
     super::possibly_undefined::verify(func, &reachable, problems);
+}
+
+/// A string-array slot stores a string or its typed null. The generic
+/// reference helpers only see a pointer, so their operands must establish
+/// what later reads and the array's descriptor assume about that pointer.
+fn check_string_array_writes(func: &Func, problems: &mut Vec<Invalid>) {
+    let string = HirType::Managed(super::ManagedType::String);
+    for op in func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .map(|&value| func.value(value))
+    {
+        let (array, value, what) = match &op.kind {
+            OpKind::ArraySet { array, value, .. } => (*array, *value, "an array element"),
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } if matches!(
+                name.as_str(),
+                "nts_array_push_ref" | "nts_array_unshift_ref"
+            ) =>
+            {
+                let [array, value] = args.as_slice() else {
+                    continue;
+                };
+                (*array, *value, "a reference inserted into an array")
+            }
+            _ => continue,
+        };
+        let found = &func.value(value).ty;
+        if matches!(&func.value(array).ty, HirType::Managed(super::ManagedType::Array(element))
+            if **element == string)
+            && *found != string
+        {
+            problems.push(Invalid::StoreType {
+                func: func.name.clone(),
+                what,
+                expected: string.clone(),
+                found: found.clone(),
+            });
+        }
+    }
 }
 
 fn check_string_fragments(func: &Func, problems: &mut Vec<Invalid>) {
@@ -3796,6 +3841,75 @@ mod tests {
         let object =
             |id: u32| HirType::Managed(ManagedType::Object(nts_semantic_schema::TypeId(id)));
         assert!(compatible(&object(1), &object(2)));
+    }
+
+    #[test]
+    fn a_string_array_write_requires_a_string_value() {
+        use crate::hir::ManagedType;
+
+        let string = HirType::Managed(ManagedType::String);
+        let object = HirType::Managed(ManagedType::Object(nts_semantic_schema::TypeId(1)));
+        let value = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin(),
+        };
+        for kind in [
+            OpKind::ArraySet {
+                array: ValueId(0),
+                index: ValueId(3),
+                value: ValueId(1),
+                checked: true,
+            },
+            OpKind::Call {
+                callee: Callee::External("nts_array_push_ref".to_owned()),
+                args: vec![ValueId(0), ValueId(1)],
+                frame: None,
+            },
+            OpKind::Call {
+                callee: Callee::External("nts_array_unshift_ref".to_owned()),
+                args: vec![ValueId(0), ValueId(1)],
+                frame: None,
+            },
+        ] {
+            let result = if matches!(kind, OpKind::ArraySet { .. }) {
+                HirType::Void
+            } else {
+                HirType::NUMBER
+            };
+            let mut program = func(
+                vec![
+                    value(
+                        OpKind::Param(0),
+                        HirType::Managed(ManagedType::Array(Box::new(string.clone()))),
+                    ),
+                    value(OpKind::Param(1), string.clone()),
+                    value(OpKind::Param(2), object.clone()),
+                    op(OpKind::ConstFloat(0.0)),
+                    value(kind, result),
+                ],
+                vec![block(
+                    vec![],
+                    (0..5).map(ValueId).collect(),
+                    Terminator::Return(Some(ValueId(3))),
+                )],
+            );
+            assert_eq!(verify(&program), Ok(()));
+            match &mut program.funcs[0].values[4].kind {
+                OpKind::ArraySet { value, .. } => *value = ValueId(2),
+                OpKind::Call { args, .. } => args[1] = ValueId(2),
+                _ => unreachable!(),
+            }
+            assert!(
+                verify(&program)
+                    .expect_err("object in a string slot")
+                    .iter()
+                    .any(|problem| {
+                        matches!(problem, Invalid::StoreType { expected, found, .. }
+                    if *expected == string && *found == object)
+                    })
+            );
+        }
     }
 
     /// A store the function runs is checked; one no block lists is not.

@@ -605,7 +605,9 @@ impl FuncBuilder<'_> {
         // one of them turning an optional or an erased value into a flag to
         // store.
         if primitive == Some(PrimitiveBuiltin::Boolean) {
-            let value = match self.lower_expression(*argument) {
+            // `ToBoolean` takes any value, so `Boolean(null)` is an erased
+            // absence, exactly as `String(null)` is.
+            let value = match self.lower_expecting(*argument, &HirType::Erased) {
                 Ok(value) => value,
                 Err(problem) => return Some(Err(problem)),
             };

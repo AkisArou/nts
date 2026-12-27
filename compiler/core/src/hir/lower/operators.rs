@@ -540,6 +540,17 @@ impl FuncBuilder<'_> {
             [value.0 as usize]
             .ty
         {
+            // `-`, `*`, `/` and `%` are `ToNumber` on any operand, so an erased
+            // one whose type admits only primitives converts by its tag:
+            // `null` is 0 and `undefined` is NaN. `+` may concatenate and a
+            // relational operator may compare strings, so those keep the
+            // representation check below.
+            HirType::Erased
+                if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+                    && builder.only_primitives(operand) =>
+            {
+                builder.coerce_to_number(id, operand, value)
+            }
             HirType::Erased => builder.coerce(value, &HirType::NUMBER, id),
             // A scalar source copy can expose a string at an arithmetic
             // operand. Use the same ToNumber as Number() and unary +.
@@ -824,7 +835,7 @@ impl FuncBuilder<'_> {
                     current = lhs_node;
                     continue;
                 }
-                let lhs = self.lower_expression(lhs_node)?;
+                let lhs = self.lower_operand(operands[1], lhs_node)?;
                 if self.kind_of(rhs_node) == Some(syntax::BINARY_EXPRESSION) {
                     pending.push(Pending::Right {
                         id: current,
@@ -834,7 +845,7 @@ impl FuncBuilder<'_> {
                     current = rhs_node;
                     continue;
                 }
-                let rhs = self.lower_expression(rhs_node)?;
+                let rhs = self.lower_operand(operands[1], rhs_node)?;
                 self.lower_binary_values(current, operands, lhs, rhs)?
             };
 
@@ -852,7 +863,7 @@ impl FuncBuilder<'_> {
                             current = rhs_node;
                             continue 'descend;
                         }
-                        let rhs = self.lower_expression(rhs_node)?;
+                        let rhs = self.lower_operand(operands[1], rhs_node)?;
                         value = self.lower_binary_values(id, operands, value, rhs)?;
                     }
                     Some(Pending::Right { id, operands, lhs }) => {
@@ -860,6 +871,25 @@ impl FuncBuilder<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// One operand of an ordinary binary operator.
+    ///
+    /// `-`, `*`, `/` and `%` apply `ToNumber` to each operand, which takes any
+    /// value, so an absence there (`"b" * null`) is the erased value whose tag
+    /// `numeric_operands` converts. What the whole expression is expected to be
+    /// says nothing about its operands: a number is no more a string because
+    /// `String(...)` is its consumer.
+    fn lower_operand(&mut self, operator: NodeId, operand: NodeId) -> Result<ValueId, Diagnostic> {
+        match self.kind_of(operator) {
+            Some(
+                syntax::MINUS_TOKEN
+                | syntax::ASTERISK_TOKEN
+                | syntax::SLASH_TOKEN
+                | syntax::PERCENT_TOKEN,
+            ) => self.lower_expecting(operand, &HirType::Erased),
+            _ => self.lower_expression(operand),
         }
     }
 

@@ -323,7 +323,10 @@ impl FuncBuilder<'_> {
     /// String conversion of a source operand may reach authored hooks even
     /// when its lowered representation selects a primitive formatter.
     pub(super) fn lower_string_conversion(&mut self, from: NodeId) -> Result<ValueId, Diagnostic> {
-        let value = self.lower_expression(from)?;
+        // `ToString` takes any value, so an absence handed to it (`String(null)`,
+        // `` `${undefined}` ``, the `null` in `"b" * null`) is the erased value
+        // whose tag says which it was, not a refusal.
+        let value = self.lower_expecting(from, &HirType::Erased)?;
         self.record_cut_native_primitive(from, from, value);
         self.as_string(from, value)
     }

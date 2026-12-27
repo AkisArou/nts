@@ -1,29 +1,22 @@
-// expect: NTS1003 `renderStatus` cannot be compiled because it calls `renderWith`, which this program compiles only as instantiations
+// expect: NTS1001 `null` or `undefined` where what it stands in for is not a reference
 //
-// **A generic function called with `null` for its type-parameter arguments
-// is refused through a cascade with no root.** `renderWith<P, S>` is called
-// twice: from `renderLabelled` with an object and a number, which compiles,
-// and from `renderStatus` with `null` and `null`, so `P` and `S` are `null`.
-// No copy is made for that call and nothing says why: `renderStatus` is
-// refused because `renderWith` "compiles only as instantiations
-// (renderWith<objN,f64>)", there is no NTS1001 beneath it, and integrity's
-// cascade-has-root rule reports `renderWith` as blamed with no refusal of its
-// own. The program prints nothing; node prints `a1 pending`.
+// **A generic function called with `null` for its type-parameter arguments.**
+// `renderWith<P, S>` is called twice: from `renderLabelled` with an object and
+// a number, which compiles, and from `renderStatus` with `null` and `null`, so
+// `P` and `S` are `null`, a type with no representation. The `null` argument
+// is refused where it is written, and `renderStatus` with it. The program
+// prints nothing; node prints `a1 pending`.
 //
-// **What the missing root is**, from a variant, measured and not kept here:
-// give `Status` the parameters the call implies, `(props: null, second:
-// null)`, and the refusal appears where it belongs -- "a parameter of
-// unrepresentable type (null)". So the copy `renderWith<null, null>` is
-// refused for a `null`-typed parameter, and that refusal is not recorded.
-// Writing the type arguments out, `renderWith<null, null>(...)`, changes
-// nothing.
+// **The refusal used to have no root.** The `as string` around the call
+// leaked its expectation into the arguments, so each `null` was lowered as a
+// null string; the copy `renderWith<null, null>` was then refused for a
+// `null`-typed parameter without recording why, and `renderStatus` blamed
+// `renderWith` with no refusal of its own. A call no longer passes its
+// expectation to its arguments (#1817), so the refusal now names its root.
 //
 // **Control**, measured and not kept in this file: the same call with
 // `undefined, undefined`, a one-line difference. It compiles with nothing
 // refused and prints node's line, as does `"x", "y"`.
-//
-// **Measured the same** on 2e8eedb17, 80615a9aa, da4a2a4a8, efc71ad44 and
-// bcf750d4b.
 //
 // **Found by the React lane.** ReactFiberHooks.ts:861 is this call:
 // `renderTransitionAwareHostComponentWithHooks` calls

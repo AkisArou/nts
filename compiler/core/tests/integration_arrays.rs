@@ -1,6 +1,9 @@
 // Case ownership is checked by tooling/gate/test-layout.ts.
 // Add a case module here; Cargo never discovers one binary per file.
 
+#[path = "support/repo_input.rs"]
+mod repo_input;
+
 #[path = "a_sort_comparator_crosses_a_try.rs"]
 mod a_sort_comparator_crosses_a_try;
 

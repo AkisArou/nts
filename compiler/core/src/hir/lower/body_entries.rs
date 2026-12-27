@@ -1186,8 +1186,16 @@ impl FuncBuilder<'_> {
             Some(syntax::BIGINT_LITERAL) => self.lower_bigint(id),
             Some(syntax::STRING_LITERAL) => self.lower_string(id),
             Some(syntax::BINARY_EXPRESSION) => self.lower_binary(id),
+            // What the call's value is expected to be is not what its receiver
+            // or arguments are: `same([...set].map(f), ["symbol"])` expected a
+            // `string[]` of the map, and the spread of a `Set<symbol>` was
+            // built as that string array, holding symbols. Each argument is
+            // lowered expecting its own parameter, and a receiver its own type.
             Some(syntax::CALL_EXPRESSION | syntax::TAGGED_TEMPLATE_EXPRESSION) => {
-                self.lower_call(id)
+                let outer = self.expecting.take();
+                let call = self.lower_call(id);
+                self.expecting = outer;
+                call
             }
             // Parentheses group; they compute nothing. Lowering the inner
             // expression is the whole of it — the grouping already happened when

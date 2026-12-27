@@ -5918,11 +5918,11 @@ tests/typescript/map-set-contents/widening-map-array-element.ts	{"kind":"refused
 tests/typescript/map-set-contents/widening-map-class-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/map-set-contents/widening-map-conditional-view.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/map-set-contents/widening-map-generic-reader-instantiations.ts	{"kind":"pass"}
-tests/typescript/map-set-contents/widening-map-generic-union-reinsert.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/map-set-contents/widening-map-generic-union-reinsert.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a bulk numeric read over a collection holding an entry of tag 3"}}
 tests/typescript/map-set-contents/widening-map-generic-writer-instantiations.ts	{"kind":"pass"}
 tests/typescript/map-set-contents/widening-map-interface-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/map-set-contents/widening-map-readonly-live-view.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: compareArray"}}
-tests/typescript/map-set-contents/widening-map-union-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/map-set-contents/widening-map-union-parameter.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: a bulk numeric read over a collection holding an entry of tag 3"}}
 tests/typescript/map-set-contents/widening-map-unknown-overwrite-presence.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: compareArray"}}
 tests/typescript/map-set-contents/widening-map-unknown-read-narrowing.ts	{"kind":"pass"}
 tests/typescript/map-set-contents/widening-set-array-element.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}

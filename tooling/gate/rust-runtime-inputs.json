@@ -10050,6 +10050,36 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/refusals/a-choice-keeps-the-holes-check-through-a-generic/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/a-destructuring-annotation-widens-existing-array-storage/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/a-string-array-widened-to-hold-a-cycle/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/a-string-array-widened-to-hold-a-cycle-control/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/an-array-annotation-needs-an-element-representation/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/an-array-assertion-widens-to-unrepresentable-storage/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/an-assignment-widens-existing-array-storage/tsconfig.json"
           }
         ]
       }

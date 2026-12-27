@@ -617,6 +617,55 @@ impl FuncBuilder<'_> {
         self.evolving_storage(self.node(name).symbol?.0)
     }
 
+    /// The type an argument at position `argument` fills in `signature`.
+    ///
+    /// A rest parameter is filled by each argument from its position on, so
+    /// each wants one *element*: the first `undefined` of
+    /// `xs.push(undefined, "e")` was typed as the whole array and handed to the
+    /// helper as an array pointer in a string slot.
+    fn parameter_filled_by(
+        &self,
+        signature: nts_semantic_schema::SignatureId,
+        argument: usize,
+    ) -> Option<HirType> {
+        let signature = self.snapshot.signatures.get(signature.0 as usize)?;
+        let parameter = signature.parameters.get(argument).or_else(|| {
+            signature
+                .parameters
+                .last()
+                .filter(|parameter| parameter.rest)
+        })?;
+        if !parameter.rest {
+            return self.represent_passed(parameter.ty);
+        }
+        let from = signature.parameters.len() - 1;
+        match &self.snapshot.types.get(parameter.ty.0 as usize)?.kind {
+            TypeKind::Array(element) => self.represent_passed(*element),
+            TypeKind::Tuple(tuple) => {
+                self.represent_passed(*tuple.elements.get(argument.checked_sub(from)?)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the member access `parent`, read off receiver `id`, answers
+    /// that receiver's own type -- directly, or as the call it is the callee
+    /// of. Only then is the context of the whole the receiver's context:
+    /// `new Array(6).fill(0)` is the array its context wants, and
+    /// `[...set].map(f)` is another array. Taking the map's `string[]` built
+    /// the spread of a `Set<symbol>` as a string array holding symbols (an
+    /// `ArrayStoreException` on the JVM).
+    fn member_answers_its_receiver(&self, id: NodeId, parent: NodeId) -> bool {
+        let whole = self
+            .operand_parent(parent)
+            .filter(|call| {
+                self.invocation(*call)
+                    .is_some_and(|site| site.callee == parent)
+            })
+            .unwrap_or(parent);
+        self.snapshot.node_types.get(&id) == self.snapshot.node_types.get(&whole)
+    }
+
     pub(super) fn contextual_type(&self, id: NodeId, depth: u32) -> Option<HirType> {
         if depth > 8 {
             return None;
@@ -747,9 +796,7 @@ impl FuncBuilder<'_> {
                             _ => None,
                         }
                     })?;
-                let signature = self.snapshot.signatures.get(signature.0 as usize)?;
-                let parameter = signature.parameters.get(argument)?;
-                self.represent_passed(parameter.ty)
+                self.parameter_filled_by(signature, argument)
             }
             // The receiver of `x.m()`, for the same reason.
             // `{ signals: {} }` -- an object literal's property value, whose
@@ -774,6 +821,9 @@ impl FuncBuilder<'_> {
                 if self.children(parent).first() != Some(&id) {
                     return None;
                 }
+                if !self.member_answers_its_receiver(id, parent) {
+                    return None;
+                }
                 self.contextual_type(parent, depth + 1)
             }
             // Grouping and assertions carry the context through unchanged.
@@ -790,7 +840,8 @@ impl FuncBuilder<'_> {
             Some(
                 syntax::PARENTHESIZED_EXPRESSION
                 | syntax::AS_EXPRESSION
-                | syntax::SATISFIES_EXPRESSION,
+                | syntax::SATISFIES_EXPRESSION
+                | syntax::NON_NULL_EXPRESSION,
             ) => self.contextual_type(parent, depth + 1),
             _ => None,
         }
