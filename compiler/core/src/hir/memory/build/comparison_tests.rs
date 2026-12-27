@@ -18,7 +18,10 @@ fn model(n: usize, recursive: bool) -> (Report, Program, rustc_hash::FxHashMap<S
     );
     let mut factory = function(
         "factory".to_owned(),
-        vec![OpKind::ObjectNew { frame: false }],
+        vec![OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        }],
     );
     factory.values[0].ty = HirType::Managed(ManagedType::Object(nts_semantic_schema::TypeId(1)));
     if recursive {
@@ -146,7 +149,10 @@ fn comparison_exhaustion_is_named_for_every_site() {
 #[test]
 fn frame_storage_in_a_clone_keeps_its_physical_frame_home() {
     let (mut report, mut program, clones) = model(1, false);
-    program.funcs[2].values[0].kind = OpKind::ObjectNew { frame: true };
+    program.funcs[2].values[0].kind = OpKind::ObjectNew {
+        frame: true,
+        region: None,
+    };
     verify::verify(&program).expect("the framed actual clone verifies");
     report.compare_legacy(&program, Memory::ReferenceCounting, &clones, &[], &[]);
     assert_eq!(report.sites[0].legacy, ["frame"]);
@@ -175,7 +181,10 @@ fn a_consuming_entry_resolves_the_moved_body_without_region_ownership() {
     let (mut report, mut program, clones) = model(4, false);
     let mut body = program.funcs[1].clone();
     body.name = "@consuming:factory".to_owned();
-    body.values[0].kind = OpKind::ObjectNew { frame: true };
+    body.values[0].kind = OpKind::ObjectNew {
+        frame: true,
+        region: None,
+    };
     program.funcs[1] = function(
         "factory".to_owned(),
         vec![OpKind::Call {
@@ -215,7 +224,10 @@ fn slot_entry_lineage_keeps_heap_and_frame_without_region_authority() {
     use crate::hir::contents::slots::versioning::Lineage;
     for frame in [false, true] {
         let (mut report, mut program, _) = model(4, false);
-        program.funcs[2].values[0].kind = OpKind::ObjectNew { frame };
+        program.funcs[2].values[0].kind = OpKind::ObjectNew {
+            frame,
+            region: None,
+        };
         let slots = [Lineage {
             function: program.funcs[2].name.clone(),
             source: "factory".into(),
@@ -272,7 +284,10 @@ fn copied_calls_and_allocations_keep_their_source_operation_identity() {
             vec![ValueId(1)]
         };
         let mut allocation = program.funcs[2].values[0].clone();
-        allocation.kind = OpKind::ObjectNew { frame: true };
+        allocation.kind = OpKind::ObjectNew {
+            frame: true,
+            region: None,
+        };
         program.funcs[2].values.push(allocation);
         program.funcs[2].blocks[0].ops = vec![ValueId(1)];
         let slots = [

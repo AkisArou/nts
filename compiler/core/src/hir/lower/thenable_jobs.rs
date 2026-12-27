@@ -514,7 +514,10 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> ValueId {
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(closure_type(index))),
             origin.clone(),
         );
@@ -1039,7 +1042,10 @@ impl FuncBuilder<'_> {
         let erased = self.erased(promise, Absent::Impossible, origin);
         let promise = self.push(OpKind::unerase(erased), erased_promise(), origin.clone());
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(closure_type(job))),
             origin.clone(),
         );

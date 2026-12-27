@@ -12,7 +12,8 @@ use nts_core::hir::{Func, HirType, ManagedType, OpKind, ValueId};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
 
-/// `new C(...)`, on the heap or in the frame.
+/// `new C(...)`, on the heap, in the frame, or in the cohort region its
+/// `region` names.
 ///
 /// **The descriptor is the class being constructed, not the shape it shares.**
 /// The two differ only where several classes have one layout, and there the
@@ -23,6 +24,7 @@ fn allocate_object(
     op: &nts_core::hir::Op,
     name: &str,
     frame: bool,
+    region: Option<ValueId>,
     context: &Context<'_>,
 ) -> Result<String, Diagnostic> {
     let layout = layout_of(context.program, &op.ty, &op.origin)?;
@@ -37,9 +39,13 @@ fn allocate_object(
         start_frame_object(writer, &op.origin, name, &descriptor, layout);
         return Ok(format!("{name} = &{name}_frame;"));
     }
-    Ok(format!(
-        "{name} = ({type_name} *)nts_object_new(&{descriptor});"
-    ))
+    Ok(match region {
+        Some(region) => format!(
+            "{name} = ({type_name} *)nts_object_new_in({}, &{descriptor});",
+            value_name(region)
+        ),
+        None => format!("{name} = ({type_name} *)nts_object_new(&{descriptor});"),
+    })
 }
 
 /// The C spelling of an array's element type.
@@ -381,7 +387,9 @@ pub(super) fn memory_op(
             &name,
             context,
         )?,
-        OpKind::ObjectNew { frame } => allocate_object(writer, op, &name, *frame, context)?,
+        OpKind::ObjectNew { frame, region } => {
+            allocate_object(writer, op, &name, *frame, *region, context)?
+        }
         OpKind::FieldGet { object, field } => {
             field_load(func, op, *object, *field, &name, context)?
         }
@@ -396,19 +404,31 @@ pub(super) fn memory_op(
         OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. } => {
             suspension(op, &name, context.program)?
         }
-        OpKind::ArrayNew { length, fill } => {
+        OpKind::ArrayNew {
+            length,
+            fill,
+            region,
+        } => {
             // Two entry points rather than a flag argument, so the branch is
-            // taken here rather than once per allocation at run time.
+            // taken here rather than once per allocation at run time; each
+            // with a form that names the cohort region it allocates in.
             let allocate = if fill.zeroed() {
                 "nts_array_new"
             } else {
                 "nts_array_new_uninitialized"
             };
-            format!(
-                "{name} = {allocate}(&{}, {});",
-                element_descriptor(&op.ty, &op.origin, context)?,
-                value_name(*length)
-            )
+            let descriptor = element_descriptor(&op.ty, &op.origin, context)?;
+            match region {
+                Some(region) => format!(
+                    "{name} = {allocate}_in({}, &{descriptor}, {});",
+                    value_name(*region),
+                    value_name(*length)
+                ),
+                None => format!(
+                    "{name} = {allocate}(&{descriptor}, {});",
+                    value_name(*length)
+                ),
+            }
         }
         OpKind::Length(fragment)
             if matches!(

@@ -307,6 +307,26 @@ NtsHeader *nts_object_new(const NtsDescriptor *descriptor) {
   return object;
 }
 
+/* `nts_object_new` from a cohort's region: the site names the region's box
+ * (`OpKind::ObjectNew`'s `region`), and the object is immortal until the
+ * region's reset. */
+#ifdef NTS_PROVIDER_RC
+NtsHeader *nts_object_new_in(NtsHeader *box, const NtsDescriptor *descriptor) {
+  NtsRegion *region = nts_region_of_box(box);
+  NtsHeader *object = (NtsHeader *)nts_alloc_in(region, descriptor->size);
+  memset(object, 0, descriptor->size);
+  object->descriptor = descriptor;
+  object->reserved = (uintptr_t)NTS_IMMORTAL;
+  nts_note_allocation_in(region);
+  return object;
+}
+#else
+NtsHeader *nts_object_new_in(NtsHeader *box, const NtsDescriptor *descriptor) {
+  (void)box;
+  return nts_object_new(descriptor);
+}
+#endif
+
 /* Reference counting. The count lives in the header's
  * provider-reserved word, which is unused under NoGC and is this under RC.
  *

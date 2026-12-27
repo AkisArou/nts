@@ -18,7 +18,7 @@
 //! | named by a value reference counting may release late | each value naming a member is a member, or a field or element load out of one |
 //! | suspended in an await or a yield | its function never suspends |
 //! | dropped or overwritten before the iteration ends | a repeated site is stored once per instance, by an append or the only write of a field made once per holder |
-//! | an array shrunk, overwritten or grown outside a window | every operation on a member array is a read, a length or a member append, and no other function names it |
+//! | an array shrunk, overwritten or grown on the heap | every operation on a member array is a read, a length or a member append naming the allocation itself, every member append grows a member array, and no other function names it |
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,14 +30,14 @@ use crate::hir::{BlockId, Callee, Func, Memory, OpKind, ValueId, loops, regions,
 use super::super::events::{Origin, Store};
 use super::{Bound, Builder, Object, Reason, Slot, Storage, roots};
 
-/// Growth helpers that append one element and reserve by doubling
-/// (`nts_array_reserve`): the backings a member array leaves behind as it
-/// grows sum to less than its last.
-const APPENDS: &[&str] = &[
-    "nts_array_push",
-    "nts_array_push_ref",
-    "nts_array_push_value",
-];
+/// Whether `name` appends one element, growing by doubling: the appends a
+/// member array may take, each of which then grows it in the region
+/// (`regions::REGION_APPENDS`).
+fn appends(name: &str) -> bool {
+    regions::REGION_APPENDS
+        .iter()
+        .any(|(heap, _)| *heap == name)
+}
 
 /// One site over all its contexts: its function, operation and storage.
 type Key = (usize, ValueId, Storage);
@@ -249,7 +249,7 @@ impl Builder<'_> {
             Storage::CallStorage => {
                 rows.iter().all(|&row| self.allocations[row].backing)
                     && matches!(&op.kind, OpKind::Call { callee: Callee::External(name), .. }
-                        if APPENDS.contains(&name.as_str()))
+                        if appends(name))
             }
             Storage::String | Storage::Native | Storage::CallResult => false,
         };
@@ -427,9 +427,16 @@ impl Builder<'_> {
                     removed.insert(key, why);
                     continue;
                 }
+                if key.2 == Storage::CallStorage
+                    && let Some(why) = Self::grown_array(func, key, &members)
+                {
+                    removed.insert(key, why);
+                    continue;
+                }
                 if key.2 == Storage::Array
-                    && let Some(why) =
-                        self.array_uses(budget, function, func, places, &contexts, &mine, &members)?
+                    && let Some(why) = self.array_uses(
+                        budget, function, func, places, &contexts, key.1, &mine, &members,
+                    )?
                 {
                     removed.insert(key, why);
                     continue;
@@ -636,10 +643,23 @@ impl Builder<'_> {
         Ok(Ok(()))
     }
 
+    /// Why a member append may not grow its array in the region: the array
+    /// it names must be a member allocation, named as that allocation itself,
+    /// for the append to name the same home (`regions::name_region_appends`).
+    fn grown_array(func: &Func, key: Key, members: &BTreeMap<Key, &[usize]>) -> Option<String> {
+        let OpKind::Call { args, .. } = &func.value(key.1).kind else {
+            return Some("an append is a call".to_owned());
+        };
+        let array = *args.first()?;
+        (!members.contains_key(&(key.0, array, Storage::Array)))
+            .then(|| format!("%{} is not a member allocation named as itself", array.0))
+    }
+
     /// A member array is only read, measured and appended to by a member
-    /// append: nothing shrinks or overwrites it, which would leave dead
-    /// elements in the region, and nothing grows it outside a window, which
-    /// would free a region block. No other function names it.
+    /// append that names the allocation itself: nothing shrinks or overwrites
+    /// it, which would leave dead elements in the region, and nothing grows it
+    /// on the heap, which would free a region block. No other function names
+    /// it.
     #[expect(
         clippy::too_many_arguments,
         reason = "one array's uses over the function's contexts"
@@ -651,6 +671,7 @@ impl Builder<'_> {
         func: &Func,
         places: &Places,
         contexts: &[usize],
+        allocation: ValueId,
         mine: &[Object],
         members: &BTreeMap<Key, &[usize]>,
     ) -> Result<Option<String>, String> {
@@ -677,7 +698,8 @@ impl Builder<'_> {
                         args,
                         ..
                     } => {
-                        (APPENDS.contains(&name.as_str())
+                        (appends(name)
+                            && value == allocation
                             && args.first() == Some(&value)
                             && !args[1..].contains(&value)
                             && members.contains_key(&(function, user, Storage::CallStorage)))
@@ -687,7 +709,7 @@ impl Builder<'_> {
                 };
                 if !fine {
                     return Ok(Some(format!(
-                        "%{} may shrink, overwrite or grow it outside a window",
+                        "%{} may shrink, overwrite or grow it outside the region",
                         user.0
                     )));
                 }
@@ -725,7 +747,9 @@ impl Builder<'_> {
         }
         if key.2 == Storage::CallStorage {
             return Ok(Ok(Retention::Repeated(format!(
-                "backing of the array %{} appends to, grown by doubling",
+                "backing of the array %{} appends to, grown by doubling in the region: \
+                 the backings it abandons sum to less than its last, so the array keeps \
+                 under twice its final backing per activation",
                 key.1.0
             ))));
         }
@@ -763,7 +787,7 @@ impl Builder<'_> {
                         OpKind::Call {
                             callee: Callee::External(name),
                             ..
-                        } => APPENDS.contains(&name.as_str()),
+                        } => appends(name),
                         _ => false,
                     };
                     if !appends {

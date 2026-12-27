@@ -207,7 +207,16 @@ fn fresh_ring(n: usize, observed: bool) -> Func {
         nts_semantic_schema::TypeId(1),
     ));
     let objects: Vec<_> = (0..n)
-        .map(|_| typed(&mut func, OpKind::ObjectNew { frame: false }, ty.clone()))
+        .map(|_| {
+            typed(
+                &mut func,
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                ty.clone(),
+            )
+        })
         .collect();
     let mut ops = objects.clone();
     for at in 0..n {

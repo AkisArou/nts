@@ -68,7 +68,10 @@ fn program(fields: usize) -> Program {
     caller.blocks[0].ops.clear();
     let made = push(
         &mut caller,
-        OpKind::ObjectNew { frame: true },
+        OpKind::ObjectNew {
+            frame: true,
+            region: None,
+        },
         object.clone(),
     );
     call(&mut caller, made);
@@ -151,7 +154,14 @@ fn first_arrival_is_separate_from_the_occupied_backedge() {
         known: hir::facts::Facts::TOP,
         written: None,
     }];
-    let busy = push(caller, OpKind::ObjectNew { frame: true }, object);
+    let busy = push(
+        caller,
+        OpKind::ObjectNew {
+            frame: true,
+            region: None,
+        },
+        object,
+    );
     let text = push(
         caller,
         OpKind::ConstString("payload".into()),
@@ -266,7 +276,10 @@ fn initializing_a_local_object_does_not_erase_the_private_entrys_gain() {
     let callee = &mut program.funcs[0];
     let local = push(
         callee,
-        OpKind::ObjectNew { frame: false },
+        OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        },
         HirType::Managed(ManagedType::Object(TypeId(1))),
     );
     let mut before = vec![ValueId(0), ValueId(1), local];
@@ -333,7 +346,10 @@ fn with_shapes(fields: usize, masks: &[u32]) -> Program {
     for mask in masks {
         let base = push(
             caller,
-            OpKind::ObjectNew { frame: true },
+            OpKind::ObjectNew {
+                frame: true,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(TypeId(1))),
         );
         for field in 0..fields {

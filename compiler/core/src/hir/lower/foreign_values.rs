@@ -543,6 +543,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             ty,
             origin.clone(),
@@ -806,6 +807,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(key_ty.clone())),
             origin.clone(),
@@ -814,6 +816,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(value_ty.clone())),
             origin.clone(),

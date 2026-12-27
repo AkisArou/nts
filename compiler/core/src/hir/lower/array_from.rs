@@ -104,6 +104,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length: zero,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             ty,
             origin.clone(),
@@ -331,6 +332,7 @@ impl FuncBuilder<'_> {
                 length: start,
                 // Filled: `Array.from`'s walk: a counted one stores exactly its length's elements, an uncounted one starts empty and appends, and no code the source wrote runs inside the loop.
                 fill: ArrayFill::Filled,
+                region: None,
             },
             ty.clone(),
             origin.clone(),
@@ -430,6 +432,7 @@ impl FuncBuilder<'_> {
                 length: live,
                 // Filled: the call writes every slot before anything reads one.
                 fill: ArrayFill::Filled,
+                region: None,
             },
             ty.clone(),
             origin.clone(),

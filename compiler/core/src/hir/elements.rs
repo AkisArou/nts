@@ -518,6 +518,7 @@ mod tests {
                 OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 numbers(),
             ),

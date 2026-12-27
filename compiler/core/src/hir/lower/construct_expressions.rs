@@ -670,7 +670,14 @@ impl FuncBuilder<'_> {
         self.layout_of(id, type_id)?;
 
         let origin = self.origin(id);
-        let object = self.push(OpKind::ObjectNew { frame: false }, ty, origin);
+        let object = self.push(
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            ty,
+            origin,
+        );
 
         self.run_the_constructor(id, object, type_id, callee, class)
     }

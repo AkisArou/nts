@@ -85,6 +85,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(Box::new(SLOT))),
             origin.clone(),
@@ -244,6 +245,7 @@ impl Sort<'_, '_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(Box::new(SLOT))),
         )

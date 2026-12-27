@@ -367,17 +367,29 @@ otherwise keeps the heap with the obstacle named in the memory report:
 | named by a value reference counting could release after the reset | each value naming a member is a member or a field or element load from one |
 | suspended in an await or a yield | its function does not suspend; a generator's state crosses a yield only in its frame object, which the iteration did not make |
 | dropped or overwritten before the iteration ends | a site repeated within the iteration is stored once per instance: appended, or the only write of a field made once per holder |
-| an array shrunk, overwritten, or grown outside its window | a member array is only read, measured and appended to by a member append, and no other function names it |
+| an array shrunk, overwritten, or grown on the heap | a member array is only read, measured and appended to by a member append that names the allocation itself, every member append grows a member array, and no other function names it |
 
-A backing store a member array grows is bounded by doubling growth. An
-iteration with no repeated site stays on the heap: one object's region costs
-more than its free. Placement makes the region's handle first in the block each
-iteration enters once, brackets each member's allocation in a window that
-makes it the active region, and holds the handle after the last read of
-anything a member made; reference counting's release of the handle is the
-reset, on every normal and exceptional path. A value that names a member is
-immortal to ownership, so no release follows the reset. A function holding a
-cohort is never also a call region's callee.
+A backing store a member array grows is bounded by doubling growth: an
+append in the region never frees the backing it outgrows, and the backings
+one array abandons sum to less than its last, so the array keeps under twice
+its final backing per activation. An iteration with no repeated site stays on
+the heap: one object's region costs more than its free.
+
+Each selected site names its own home, as a frame allocation does: placement
+makes the region's handle first in the block each iteration enters once and
+hands it to each member allocation as an operand (`nts_object_new_in`,
+`nts_array_new_in`); once counting is placed, each append to a member array
+names the handle too (`nts_array_push_in` and its `_ref` and `_value` forms)
+and grows the array there. Nothing switches where other allocations go: the
+region is never the active one, so no heap object is made in it and no member
+on the heap, whatever runs between two members. The verifier holds every
+named home to a cohort's handle that dominates it, and every append in a
+region to an array made in that region. Placement holds the handle after the
+last read of anything a member made; reference counting's release of the
+handle is the reset, on every normal and exceptional path. A value that names
+a member is immortal to ownership, so no release follows the reset. A function
+holding a cohort is never also a call region's callee, and throw-only code
+that names a cohort's region stays in its function.
 
 A site's home is fixed at compile time. A run-time quota that sent a region
 site to the heap when full would need both homes' counting code at every use,

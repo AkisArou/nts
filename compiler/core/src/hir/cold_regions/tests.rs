@@ -327,7 +327,10 @@ fn a_region_reading_frame_storage_stays() {
     // The message reads an object the caller placed in its frame.
     let object = value(
         &mut func,
-        OpKind::ObjectNew { frame: true },
+        OpKind::ObjectNew {
+            frame: true,
+            region: None,
+        },
         HirType::Managed(crate::hir::ManagedType::String),
     );
     func.blocks[0].ops.insert(0, object);
@@ -379,7 +382,10 @@ fn an_outlined_payload_needs_storage_past_a_resuming_entry_only() {
     let error_type = crate::hir::TypeId(1);
     let error = value(
         &mut func,
-        OpKind::ObjectNew { frame: true },
+        OpKind::ObjectNew {
+            frame: true,
+            region: None,
+        },
         HirType::Managed(ManagedType::Object(error_type)),
     );
     let tag = value(

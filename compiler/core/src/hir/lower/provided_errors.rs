@@ -285,7 +285,14 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         let object = HirType::Managed(ManagedType::Object(ty));
         self.materialize(id, &object)?;
-        let error = self.push(OpKind::ObjectNew { frame: false }, object, origin.clone());
+        let error = self.push(
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            object,
+            origin.clone(),
+        );
         for (field, value) in [("message", message), ("name", name)] {
             let Some(at) = layout.index_of(field) else {
                 continue;

@@ -1347,6 +1347,14 @@ mod tests {
         })
     }
 
+    /// An object made on the heap.
+    fn heap_object() -> OpKind {
+        OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        }
+    }
+
     fn object() -> HirType {
         HirType::Managed(ManagedType::Object(TypeId(1)))
     }
@@ -1506,8 +1514,8 @@ mod tests {
                 }
             };
             let values = vec![
-                op(OpKind::ObjectNew { frame: false }, object()),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
+                op(heap_object(), object()),
                 op(store, HirType::Void),
                 op(OpKind::ConstBool(true), HirType::Bool),
             ];
@@ -1583,10 +1591,10 @@ mod tests {
                 if prior { "prior" } else { "current" },
                 0,
                 vec![
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(heap_object(), object()),
                     op(OpKind::BlockParam(0), object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(heap_object(), object()),
+                    op(heap_object(), object()),
                     op(
                         OpKind::FieldSet {
                             object: ValueId(2),
@@ -1658,7 +1666,7 @@ mod tests {
             vec![
                 op(OpKind::Param(0), object()),
                 op(OpKind::BlockParam(0), object()),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::FieldGet {
                         object: ValueId(1),
@@ -1673,7 +1681,7 @@ mod tests {
                     },
                     HirType::NUMBER,
                 ),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::FieldSet {
                         object: ValueId(5),
@@ -1801,7 +1809,7 @@ mod tests {
             "forwarded",
             0,
             vec![
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::Call {
                         callee: Callee::Direct("identity".to_owned()),
@@ -1819,7 +1827,7 @@ mod tests {
                     HirType::NUMBER,
                 ),
                 op(OpKind::ConstBool(true), HirType::Bool),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::FieldSet {
                         object: ValueId(0),
@@ -1953,8 +1961,7 @@ mod tests {
     fn exhausted_carry_work_refuses_repeated_allocations_only() {
         let mut body = carried_holder(false, None);
         let initial = ValueId(u32::try_from(body.values.len()).expect("small fixture"));
-        body.values
-            .push(op(OpKind::ObjectNew { frame: false }, object()));
+        body.values.push(op(heap_object(), object()));
         body.blocks[0].ops.push(initial);
         let repeated = repeats(&body).expect("the control has a valid CFG");
         let live = liveness::analyze(&body).expect("complete liveness");
@@ -1986,8 +1993,8 @@ mod tests {
                 "merged",
                 0,
                 vec![
-                    op(OpKind::ObjectNew { frame: false }, object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(heap_object(), object()),
+                    op(heap_object(), object()),
                     op(OpKind::BlockParam(0), object()),
                     op(
                         OpKind::FieldSet {
@@ -2179,7 +2186,7 @@ mod tests {
             "caller",
             0,
             vec![
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::Call {
                         callee: Callee::Direct("reader".to_owned()),
@@ -2188,7 +2195,7 @@ mod tests {
                     },
                     HirType::NUMBER,
                 ),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::Call {
                         callee: Callee::Direct("keeper".to_owned()),
@@ -2270,8 +2277,8 @@ mod tests {
             "caller",
             0,
             vec![
-                op(OpKind::ObjectNew { frame: false }, object()),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::Call {
                         callee: Callee::Direct("keeper".to_owned()),
@@ -2363,7 +2370,7 @@ mod tests {
             1,
             vec![
                 op(OpKind::Param(0), object()),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::Call {
                         callee: Callee::Direct("keeper".to_owned()),
@@ -2400,7 +2407,7 @@ mod tests {
             "stash",
             0,
             vec![
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::Erase {
                         value: ValueId(0),
@@ -2471,7 +2478,7 @@ mod tests {
             "caller",
             0,
             vec![
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::Erase {
                         value: ValueId(0),
@@ -2570,8 +2577,8 @@ mod tests {
             "caller",
             0,
             vec![
-                op(OpKind::ObjectNew { frame: false }, object()),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(heap_object(), object()),
+                op(heap_object(), object()),
                 op(
                     OpKind::FieldSet {
                         object: ValueId(0),
@@ -2615,7 +2622,7 @@ mod tests {
             funcs: vec![func(
                 "make",
                 0,
-                vec![op(OpKind::ObjectNew { frame: false }, object())],
+                vec![op(heap_object(), object())],
                 vec![Block {
                     params: Vec::new(),
                     ops: vec![ValueId(0)],
@@ -2641,8 +2648,8 @@ mod tests {
                 "make",
                 0,
                 vec![
-                    op(OpKind::ObjectNew { frame: false }, object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(heap_object(), object()),
+                    op(heap_object(), object()),
                     op(
                         OpKind::FieldSet {
                             object: ValueId(0),
@@ -2678,8 +2685,8 @@ mod tests {
                 "make",
                 0,
                 vec![
-                    op(OpKind::ObjectNew { frame: false }, object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(heap_object(), object()),
+                    op(heap_object(), object()),
                     op(
                         OpKind::FieldSet {
                             object: ValueId(0),
@@ -2744,8 +2751,8 @@ mod tests {
                     "caller",
                     0,
                     vec![
-                        op(OpKind::ObjectNew { frame: false }, object()),
-                        op(OpKind::ObjectNew { frame: false }, object()),
+                        op(heap_object(), object()),
+                        op(heap_object(), object()),
                         op(
                             OpKind::FieldSet {
                                 object: ValueId(0),
@@ -2813,10 +2820,11 @@ mod tests {
                         OpKind::ArrayNew {
                             length: ValueId(0),
                             fill: ArrayFill::Uninitialized,
+                            region: None,
                         },
                         HirType::Managed(ManagedType::Array(Box::new(object()))),
                     ),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(heap_object(), object()),
                     op(
                         OpKind::ArraySet {
                             array: ValueId(1),
@@ -2855,8 +2863,8 @@ mod tests {
                 "make",
                 0,
                 vec![
-                    op(OpKind::ObjectNew { frame: false }, object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(heap_object(), object()),
+                    op(heap_object(), object()),
                     op(
                         OpKind::FieldSet {
                             object: ValueId(0),

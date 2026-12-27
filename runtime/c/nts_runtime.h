@@ -2044,17 +2044,30 @@ void nts_region_end_call(NtsHeader *box);
 void nts_region_keep(NtsHeader *box, NtsHeader *value);
 void nts_region_hold(const NtsHeader *box);
 /* A cohort's region (`hir::memory`'s cohort plan): one box per proved
- * activation, made inactive; only the allocations the compiler brackets go to
- * it.
+ * activation, never active; only the allocation sites handed the box
+ * allocate in it.
  *
- *   nts_region_cohort     a box on the heap holding a new, inactive region
- *   nts_region_enter      before a selected allocation: the region is active
- *   nts_region_leave      right after it: allocation goes back where it was
+ *   nts_region_cohort               a box on the heap holding a new region
+ *   nts_object_new_in               `nts_object_new` in the box's region
+ *   nts_array_new_in                `nts_array_new` in the box's region
+ *   nts_array_new_uninitialized_in  `nts_array_new_uninitialized` there
+ *   nts_array_push_in               an append to an array made there: it
+ *   nts_array_push_ref_in           grows there, never freeing a block, and
+ *   nts_array_push_value_in         the `_ref` form consumes as its heap form
  *
  * The box's death, after its last hold on each path, resets the region. */
 NtsHeader *nts_region_cohort(void);
-void nts_region_enter(NtsHeader *box);
-void nts_region_leave(NtsHeader *box);
+NTS_ALLOCATES NtsHeader *nts_object_new_in(NtsHeader *box,
+                                           const NtsDescriptor *descriptor);
+NTS_ALLOCATES NtsArray *nts_array_new_in(NtsHeader *box,
+                                         const NtsDescriptor *descriptor,
+                                         double length);
+NTS_ALLOCATES NtsArray *
+nts_array_new_uninitialized_in(NtsHeader *box, const NtsDescriptor *descriptor,
+                               double length);
+double nts_array_push_in(NtsHeader *box, NtsArray *a, double value);
+double nts_array_push_ref_in(NtsHeader *box, NtsArray *a, void *value);
+double nts_array_push_value_in(NtsHeader *box, NtsArray *a, NtsValue value);
 /* The stack-overflow error a call region bumped, moved to the heap the throw
  * reaches (`nts_region_detach`, beside `nts_stack_exhausted`). */
 NtsHeader *nts_region_detach(NtsHeader *object);

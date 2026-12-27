@@ -68,7 +68,7 @@ pub(in crate::hir) fn frame_names(
                 .filter(|root| {
                     matches!(
                         func.values[root.0 as usize].kind,
-                        OpKind::ObjectNew { frame: true }
+                        OpKind::ObjectNew { frame: true, .. }
                     )
                 })
                 .collect();
@@ -167,7 +167,7 @@ impl<'a, 'f> Leaning<'a, 'f> {
         let frame = |value: &ValueId| {
             matches!(
                 func.values[value.0 as usize].kind,
-                OpKind::ObjectNew { frame: true }
+                OpKind::ObjectNew { frame: true, .. }
             )
         };
         let mut moved_into = Values::default();

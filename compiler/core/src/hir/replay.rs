@@ -93,8 +93,12 @@ impl Stamp {
             | OpKind::TagOf { value }
             | OpKind::Yield { value } => value.hash(&mut self.0),
             OpKind::Optional { defined, payload } => (defined, payload).hash(&mut self.0),
-            OpKind::ObjectNew { frame } => frame.hash(&mut self.0),
-            OpKind::ArrayNew { length, fill } => (length, fill).hash(&mut self.0),
+            OpKind::ObjectNew { frame, region } => (frame, region).hash(&mut self.0),
+            OpKind::ArrayNew {
+                length,
+                fill,
+                region,
+            } => (length, fill, region).hash(&mut self.0),
             OpKind::Erase {
                 value,
                 absent,

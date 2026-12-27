@@ -50,7 +50,7 @@ impl FramePlan {
             let Some(storage) = storage else { continue };
             let op = &mut program.funcs[function].values[value.0 as usize];
             match (&mut op.kind, storage) {
-                (OpKind::ObjectNew { frame }, FrameStorage::Object) => *frame = true,
+                (OpKind::ObjectNew { frame, .. }, FrameStorage::Object) => *frame = true,
                 (OpKind::Call { frame, .. }, FrameStorage::String { units }) => {
                     *frame = Some(units);
                 }

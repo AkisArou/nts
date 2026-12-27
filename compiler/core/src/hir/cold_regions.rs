@@ -67,6 +67,9 @@
 //!   [`verify`] checks the boundary from both sides ([`frame_leaks`]).
 //! - Native stack storage (`NativeLocal`, a native block): its pointers have
 //!   their own lifetime checks, written for the function that declared them.
+//! - An allocation or append that names a cohort's region: its home is an
+//!   operand the verifier holds to the handle its function made
+//!   (`regions::place_cohorts`).
 //! - A live-in array allocated by the caller: a call taking it would end the
 //!   caller's proof that the array keeps its allocated length
 //!   ([`super::allocated_length_is_exact`]), which the hot code reads. An
@@ -302,7 +305,7 @@ pub fn bound_to_its_frame(kind: &OpKind) -> bool {
 pub fn places_in_frame(kind: &OpKind) -> bool {
     matches!(
         kind,
-        OpKind::ObjectNew { frame: true }
+        OpKind::ObjectNew { frame: true, .. }
             | OpKind::Call { frame: Some(_), .. }
             | OpKind::NativeLocal { .. }
             | OpKind::NativeBlock { .. }
@@ -536,6 +539,7 @@ fn stays_in_the_caller(func: &Func, value: ValueId, frame: &FxHashSet<ValueId>) 
 /// An operation a region holding it cannot leave its function with.
 fn stays_in_its_function(kind: &OpKind) -> bool {
     bound_to_its_frame(kind)
+        || super::regions::named_region(kind).is_some()
         || matches!(
             kind,
             OpKind::Await { .. }

@@ -245,7 +245,10 @@ fn thrown_frame_object(entry: hir::EntryUnwind, invalid: bool) {
     let object = hir::ValueId(u32::try_from(cold.values.len()).expect("fits"));
     let origin = cold.origin.clone();
     cold.values.push(hir::Op {
-        kind: OpKind::ObjectNew { frame: true },
+        kind: OpKind::ObjectNew {
+            frame: true,
+            region: None,
+        },
         ty: hir::HirType::Erased,
         origin,
     });

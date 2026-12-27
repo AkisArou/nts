@@ -557,7 +557,7 @@ fn emit_body(
                 census.map(|_| 0),
             );
         }
-        if let OpKind::ObjectNew { frame: true } = op.kind {
+        if let OpKind::ObjectNew { frame: true, .. } = op.kind {
             let layout = layout_of(context.program, &op.ty, &op.origin)?;
             frames.declare(
                 writer,

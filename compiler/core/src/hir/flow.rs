@@ -3736,6 +3736,7 @@ mod tests {
         let mut array = op(OpKind::ArrayNew {
             length: ValueId(0),
             fill: super::super::ArrayFill::Holes,
+            region: None,
         });
         array.ty = HirType::Managed(super::super::ManagedType::Array(Box::new(HirType::NUMBER)));
         let mut index = op(OpKind::ConstInt(0));
@@ -4167,6 +4168,7 @@ mod tests {
         let mut array = op(OpKind::ArrayNew {
             length: ValueId(0),
             fill: super::super::ArrayFill::Holes,
+            region: None,
         });
         array.ty = HirType::Managed(super::super::ManagedType::Array(Box::new(byte.clone())));
         let mut read = op(OpKind::ArrayGet {

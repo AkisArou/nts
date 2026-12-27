@@ -240,7 +240,10 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let boxed = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(ty)),
             origin.clone(),
         );
@@ -326,7 +329,14 @@ impl FuncBuilder<'_> {
         let origin = self.origin(at);
         let cell_ty = HirType::Managed(ManagedType::Object(cell_type(index)));
         self.layouts.push(self.cell_layout(index, ty));
-        let cell = self.push(OpKind::ObjectNew { frame: false }, cell_ty, origin.clone());
+        let cell = self.push(
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            cell_ty,
+            origin.clone(),
+        );
         self.field_set(cell, 0, value, &origin);
         // Opened here, by its declaration, so written as it is made: a guarded
         // cell's flag says so at once. Until a nested function could be built
@@ -436,7 +446,10 @@ impl FuncBuilder<'_> {
         self.layouts.push(self.cell_layout(index, ty));
         let id = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));
         self.values.push(Op {
-            kind: OpKind::ObjectNew { frame: false },
+            kind: OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty: HirType::Managed(ManagedType::Object(cell_type(index))),
             origin,
         });
@@ -462,7 +475,10 @@ impl FuncBuilder<'_> {
         self.layouts.push(self.cell_layout(index, HirType::Bool));
         let cell = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));
         self.values.push(Op {
-            kind: OpKind::ObjectNew { frame: false },
+            kind: OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty: HirType::Managed(ManagedType::Object(cell_type(index))),
             origin: self.origin(at),
         });
@@ -810,7 +826,14 @@ impl FuncBuilder<'_> {
 
         let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
         let origin = self.origin(id);
-        let object = self.push(OpKind::ObjectNew { frame: false }, ty, origin.clone());
+        let object = self.push(
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            ty,
+            origin.clone(),
+        );
         let fields = self.store_captures(object, &info, &origin)?;
         // The body's builder produces the same field types and order.
         self.layouts.push(self.closure_layout(index, fields));

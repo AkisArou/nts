@@ -1044,7 +1044,7 @@ fn erased_storage(
         OpKind::FieldSet { value, .. } if erased(*value) => "a field write",
         OpKind::ArraySet { value, .. } if erased(*value) => "an element write",
         OpKind::GlobalSet { value, .. } if erased(*value) => "a global write",
-        OpKind::ObjectNew { frame: true } => {
+        OpKind::ObjectNew { frame: true, .. } => {
             let HirType::Managed(ManagedType::Object(class)) = &op.ty else {
                 return None;
             };

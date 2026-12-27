@@ -885,7 +885,10 @@ impl FuncBuilder<'_> {
         }
         let origin = self.origin(member);
         let environment = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(ty)),
             origin.clone(),
         );

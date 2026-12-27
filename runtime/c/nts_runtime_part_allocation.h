@@ -591,6 +591,47 @@ static void *census_region_take(NtsRegion *region, size_t live, size_t bytes,
 }
 #endif
 
+/* Allocation that names its region (`nts_object_new_in` and its family): a
+ * cohort's members, whose sites the compiler hands the region's box. The
+ * environment's counters move as for any allocation, and the region's by the
+ * same amounts, so the reset gives back exactly what the region took; nothing
+ * else is made active, so every other allocation keeps its own home. */
+static inline NtsRegion *nts_region_of_box(NtsHeader *box) {
+  return (NtsRegion *)((NtsBoxed *)box)->boxed;
+}
+
+/* `nts_alloc`, from `region`. */
+static void *nts_alloc_in(NtsRegion *region, size_t bytes) {
+#ifdef NTS_MEMORY_CENSUS
+  size_t requested = bytes;
+#endif
+  bytes = (bytes + 15u) & ~(size_t)15u;
+  nts_env->bytes_held += bytes;
+  region->bytes += bytes;
+#ifdef NTS_MEMORY_CENSUS
+  return census_region_take(region, requested, bytes, 16u, census_result());
+#else
+  return nts_region_take(region, bytes, 16u);
+#endif
+}
+
+/* `nts_note_allocation`, counted to `region` too. */
+static void nts_note_allocation_in(NtsRegion *region) {
+  nts_note_allocation();
+  region->allocated++;
+}
+
+/* An element block from `region`; the caller counts its bytes, as growth does
+ * for the heap's. */
+static void *nts_elements_alloc_in(NtsRegion *region, size_t bytes) {
+#ifdef NTS_MEMORY_CENSUS
+  return census_region_take(region, bytes, bytes, NTS_ELEMENT_ALIGN,
+                            census_backing());
+#else
+  return nts_region_take(region, bytes, NTS_ELEMENT_ALIGN);
+#endif
+}
+
 /* A region nothing allocates from yet: its first block, holding the region
  * itself, and no window. */
 static NtsRegion *nts_region_new(void) {

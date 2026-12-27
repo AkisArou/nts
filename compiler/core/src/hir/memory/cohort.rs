@@ -28,7 +28,7 @@ pub struct Witness {
     pub runtime: String,
 }
 
-/// One selected allocation site: the operation placement brackets.
+/// One selected allocation site: the operation placement hands the region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::hir) struct Member {
     pub value: ValueId,

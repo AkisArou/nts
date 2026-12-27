@@ -826,7 +826,10 @@ fn origin() -> nts_semantic_schema::Origin {
 /// an `Erase` and an `Unerase` when `erasure`, else through a `Convert`.
 fn cast(from: HirType, to: HirType, erasure: bool) -> Func {
     let mut values = vec![Op {
-        kind: OpKind::ObjectNew { frame: false },
+        kind: OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        },
         ty: from,
         origin: origin(),
     }];
@@ -874,7 +877,13 @@ fn subscribe(state: HirType, frame: bool) -> Func {
     };
     let values = [
         (OpKind::ConstNull, promise),
-        (OpKind::ObjectNew { frame: false }, state),
+        (
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            state,
+        ),
         (subscription, HirType::Void),
     ]
     .into_iter()

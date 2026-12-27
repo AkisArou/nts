@@ -282,6 +282,7 @@ impl FuncBuilder<'_> {
                 OpKind::ArrayNew {
                     length,
                     fill: ArrayFill::Filled,
+                    region: None,
                 },
                 source_ty,
                 origin.clone(),
@@ -420,6 +421,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             ty.clone(),
             origin,
@@ -447,6 +449,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             ty.clone(),
             origin.clone(),
@@ -508,6 +511,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length: total,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             ty.clone(),
             origin.clone(),
@@ -1125,6 +1129,7 @@ impl FuncBuilder<'_> {
                 length,
                 // Filled: an array literal: no code the source wrote can name it until every element is stored -- an element that throws leaves it unreachable.
                 fill: ArrayFill::Filled,
+                region: None,
             },
             ty,
             origin.clone(),
@@ -1232,6 +1237,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             ty,
             origin,
@@ -1415,6 +1421,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length: total,
                 fill: ArrayFill::Uninitialized,
+                region: None,
             },
             ty.clone(),
             origin.clone(),

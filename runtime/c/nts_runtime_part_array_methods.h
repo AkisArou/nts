@@ -364,6 +364,15 @@ double nts_array_push_value(NtsArray *a, NtsValue value) {
   return (double)a->header.length;
 }
 
+/* `nts_array_push_value` on an array a cohort's region made: it grows
+ * there. */
+double nts_array_push_value_in(NtsHeader *box, NtsArray *a, NtsValue value) {
+  nts_array_reserve_in(box, a);
+  NTS_ITEMS(a, NtsValue)[a->header.length] = value;
+  a->header.length++;
+  return (double)a->header.length;
+}
+
 /* `xs.concat(ys)`, one argument.
  *
  * Uninitialized, like `slice` and `splice` beside it: every slot of the result

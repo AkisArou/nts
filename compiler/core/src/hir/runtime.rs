@@ -366,8 +366,20 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_new_in",
+        Some(&[None, None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_new_uninitialized",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_new_uninitialized_in",
+        Some(&[None, None, Some(HirType::Float { bits: 64 })]),
         None,
         Raising::NoRaise,
     ),
@@ -387,9 +399,23 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    // An append to an array a cohort's region made, growing it there
+    // (`regions::REGION_APPENDS`): the region's box first.
+    (
+        "nts_array_push_in",
+        Some(&[None, None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
     (
         "nts_array_push_ref",
         Some(&[None, None]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_push_ref_in",
+        Some(&[None, None, None]),
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
@@ -399,6 +425,12 @@ static SIGNATURES: &[Declared] = &[
     (
         "nts_array_push_value",
         Some(&[None, None]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_push_value_in",
+        Some(&[None, None, None]),
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
@@ -1964,6 +1996,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_objc_register_class", None, None, Raising::NoRaise),
     ("nts_objc_state", None, None, Raising::NoRaise),
     ("nts_object_new", None, None, Raising::NoRaise),
+    ("nts_object_new_in", None, None, Raising::NoRaise),
     ("nts_object_reclaim", None, None, Raising::NoRaise),
     ("nts_object_to_string", None, None, Raising::NoRaise),
     ("nts_parse_float", None, None, Raising::NoRaise),
@@ -2263,10 +2296,8 @@ static SIGNATURES: &[Declared] = &[
     ("nts_region_cohort", None, None, Raising::NoRaise),
     (REGION_DETACH, None, None, Raising::NoRaise),
     ("nts_region_end_call", None, None, Raising::NoRaise),
-    ("nts_region_enter", None, None, Raising::NoRaise),
     ("nts_region_hold", None, None, Raising::NoRaise),
     ("nts_region_keep", None, None, Raising::NoRaise),
-    ("nts_region_leave", None, None, Raising::NoRaise),
     ("nts_region_open", None, None, Raising::NoRaise),
     ("nts_region_owns", None, None, Raising::NoRaise),
     ("nts_region_reset", None, None, Raising::NoRaise),
@@ -3760,9 +3791,12 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         "nts_promise_reference" | "nts_array_hole_read" | "nts_array_hole_checked" => FromPayload,
         "nts_alloc" | "nts_string_to_owned_cstring" | "nts_strings_to_cstrings" => Unmanaged,
         "nts_array_new"
+        | "nts_array_new_in"
         | "nts_array_new_uninitialized"
+        | "nts_array_new_uninitialized_in"
         | "nts_array_from_handles"
-        | "nts_object_new" => PassedIn,
+        | "nts_object_new"
+        | "nts_object_new_in" => PassedIn,
         "nts_array_concat"
         | "nts_array_concat_foreign"
         | "nts_array_concat_ref"
@@ -4612,9 +4646,9 @@ pub fn writes_only_its_table(name: &str) -> bool {
 }
 
 /// What `regions::rewrite` puts around a call it serves, and what a cohort's
-/// placement (`regions::place_cohorts`) puts around the allocations it
-/// selects. None stores into the program: they make, open and close the
-/// runtime's own region, retain an argument into its kept list, or do
+/// placement (`regions::place_cohorts`) makes for the allocations it
+/// selects to name. None stores into the program: they make, open and close
+/// the runtime's own region, retain an argument into its kept list, or do
 /// nothing at all (`nts_region_hold`). A call that may store would break
 /// every borrow across it, and the caller's walk of the result -- the whole
 /// point -- is borrows.
@@ -4622,10 +4656,8 @@ pub const REGION_CALLS: &[&str] = &[
     "nts_region_begin",
     "nts_region_cohort",
     "nts_region_end_call",
-    "nts_region_enter",
     "nts_region_hold",
     "nts_region_keep",
-    "nts_region_leave",
 ];
 
 #[cfg(test)]

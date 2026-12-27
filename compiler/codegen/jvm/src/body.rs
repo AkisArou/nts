@@ -1023,7 +1023,13 @@ mod tests {
     fn object_crosses(to_bool: OpKind) -> bool {
         let object = HirType::Managed(ManagedType::Object(nts_semantic_schema::TypeId(0)));
         let values = vec![
-            op(OpKind::ObjectNew { frame: false }, object.clone()),
+            op(
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                object.clone(),
+            ),
             op(OpKind::ConstFloat(80.0), HirType::Float { bits: 64 }),
             op(to_bool, HirType::Bool),
             op(
@@ -1087,6 +1093,7 @@ mod tests {
                 OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 HirType::Managed(ManagedType::Array(Box::new(element))),
             )
@@ -1206,7 +1213,10 @@ mod tests {
             let func = one_block(
                 vec![
                     op(
-                        OpKind::ObjectNew { frame: false },
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
                         HirType::Managed(ManagedType::Object(TypeId(1))),
                     ),
                     op(

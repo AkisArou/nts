@@ -3,9 +3,8 @@
 #error "Include this file through nts_runtime.c"
 #endif
 
-/* The shared part: everything but deciding what the elements start as. */
-static NtsArray *nts_array_allocate(const NtsDescriptor *descriptor,
-                                    double length) {
+/* A valid array length as a count: refused past it. */
+static uint32_t nts_array_count(double length) {
   /* **2^31 - 1, not 2^32 - 1**, and the narrower bound is what makes the
    * compiler's type for a length honest rather than convenient.
    *
@@ -29,15 +28,22 @@ static NtsArray *nts_array_allocate(const NtsDescriptor *descriptor,
     fprintf(stderr, NTS_REFUSED "%g is not a valid array length\n", length);
     abort();
   }
-  uint32_t count = (uint32_t)length;
-  /* `nts_alloc` aligns to 16, so 16 more bytes always hold the step up to the
-   * next `NTS_ELEMENT_ALIGN` boundary. */
-  size_t bytes = sizeof(NtsArray) + (NTS_ELEMENT_ALIGN - 16u) +
-                 (size_t)count * descriptor->size;
-  NtsArray *array = (NtsArray *)nts_alloc(bytes);
-  array->header.descriptor = descriptor;
-  array->header.reserved = nts_fresh_count();
-  nts_note_allocation();
+  return (uint32_t)length;
+}
+
+/* `nts_alloc` aligns to 16, so 16 more bytes always hold the step up to the
+ * next `NTS_ELEMENT_ALIGN` boundary. */
+static size_t nts_array_bytes(const NtsDescriptor *descriptor, uint32_t count) {
+  return sizeof(NtsArray) + (NTS_ELEMENT_ALIGN - 16u) +
+         (size_t)count * descriptor->size;
+}
+
+/* An array's shape in its own block, the header's descriptor and count
+ * already set: `count` elements, inline. The caller notes the allocation
+ * between the two, where the environment's address is still at hand: noted
+ * after these stores, it is loaded again (`sort-objects-shuffled`'s count
+ * rose 0.02% with the note moved below them). */
+static void nts_array_shape(NtsArray *array, uint32_t count) {
   array->header.flags = 0;
   array->header.length = count;
   array->capacity = count;
@@ -45,6 +51,17 @@ static NtsArray *nts_array_allocate(const NtsDescriptor *descriptor,
    * its header and reads them with the locality inline storage had -- at the
    * first `NTS_ELEMENT_ALIGN` boundary there. */
   array->elements = nts_array_inline_elements(array);
+}
+
+/* The shared part: everything but deciding what the elements start as. */
+static NtsArray *nts_array_allocate(const NtsDescriptor *descriptor,
+                                    double length) {
+  uint32_t count = nts_array_count(length);
+  NtsArray *array = (NtsArray *)nts_alloc(nts_array_bytes(descriptor, count));
+  array->header.descriptor = descriptor;
+  array->header.reserved = nts_fresh_count();
+  nts_note_allocation();
+  nts_array_shape(array, count);
   return array;
 }
 
@@ -261,6 +278,57 @@ NtsArray *nts_array_new_uninitialized(const NtsDescriptor *descriptor,
   return array;
 }
 
+/* `nts_array_new` and `nts_array_new_uninitialized` from a cohort's region:
+ * the site names the region's box (`OpKind::ArrayNew`'s `region`). Its
+ * appends name the box too (`nts_array_push_in`), so it grows inside the
+ * region and never frees a block there. */
+#ifdef NTS_PROVIDER_RC
+static NtsArray *nts_array_allocate_in(NtsHeader *box,
+                                       const NtsDescriptor *descriptor,
+                                       double length) {
+  NtsRegion *region = nts_region_of_box(box);
+  uint32_t count = nts_array_count(length);
+  NtsArray *array =
+      (NtsArray *)nts_alloc_in(region, nts_array_bytes(descriptor, count));
+  array->header.descriptor = descriptor;
+  array->header.reserved = (uintptr_t)NTS_IMMORTAL;
+  nts_note_allocation_in(region);
+  nts_array_shape(array, count);
+  return array;
+}
+
+NtsArray *nts_array_new_in(NtsHeader *box, const NtsDescriptor *descriptor,
+                           double length) {
+  NtsArray *array = nts_array_allocate_in(box, descriptor, length);
+  memset(array->elements, 0, (size_t)array->header.length * descriptor->size);
+  return array;
+}
+
+NtsArray *nts_array_new_uninitialized_in(NtsHeader *box,
+                                         const NtsDescriptor *descriptor,
+                                         double length) {
+  NtsArray *array = nts_array_allocate_in(box, descriptor, length);
+#if NTS_POISON
+  memset(array->elements, 0xA5,
+         (size_t)array->header.length * descriptor->size);
+#endif
+  return array;
+}
+#else
+NtsArray *nts_array_new_in(NtsHeader *box, const NtsDescriptor *descriptor,
+                           double length) {
+  (void)box;
+  return nts_array_new(descriptor, length);
+}
+
+NtsArray *nts_array_new_uninitialized_in(NtsHeader *box,
+                                         const NtsDescriptor *descriptor,
+                                         double length) {
+  (void)box;
+  return nts_array_new_uninitialized(descriptor, length);
+}
+#endif
+
 /* Where a relative index lands, or -1 for out of range. Negative counts from
  * the end.
  *
@@ -363,6 +431,46 @@ static inline void nts_array_reserve(NtsArray *a) {
   }
 }
 
+/* `nts_array_grow` for an array a cohort's region made: the new block comes
+ * from the region and the old one stays there until the reset, which is the
+ * slack the cohort's retention witness counts (doubling: under the final
+ * block again). Counted as the heap's growth is, to the region as well. */
+#ifdef NTS_PROVIDER_RC
+static NTS_NOINLINE void nts_array_grow_in(NtsHeader *box, NtsArray *a) {
+  NtsRegion *region = nts_region_of_box(box);
+  uint32_t wanted = a->capacity ? a->capacity * 2u : 4u;
+  size_t bytes = (size_t)wanted * a->header.descriptor->size;
+  size_t block =
+      (bytes + (NTS_ELEMENT_ALIGN - 1u)) & ~(size_t)(NTS_ELEMENT_ALIGN - 1u);
+  void *moved = nts_elements_alloc_in(region, block);
+  memcpy(moved, a->elements,
+         (size_t)a->header.length * a->header.descriptor->size);
+  nts_env->bytes_held += bytes;
+  region->bytes += bytes;
+  nts_note_allocation_in(region);
+  if (!nts_array_is_inline(a)) {
+    size_t old = (size_t)a->capacity * a->header.descriptor->size;
+    nts_env->bytes_held -= old;
+    region->bytes -= old;
+    nts_env->reclaimed++;
+    region->reclaimed++;
+  }
+  a->elements = moved;
+  a->capacity = wanted;
+}
+
+static inline void nts_array_reserve_in(NtsHeader *box, NtsArray *a) {
+  if (a->header.length == a->capacity) {
+    nts_array_grow_in(box, a);
+  }
+}
+#else
+static inline void nts_array_reserve_in(NtsHeader *box, NtsArray *a) {
+  (void)box;
+  nts_array_reserve(a);
+}
+#endif
+
 /* The out-of-line half of `nts_slot_or_grow`. Only index == length
  * appends, since other out-of-range writes would create holes or properties.
  * A counted store reads the previous contents before replacing them. A
@@ -406,6 +514,15 @@ __attribute__((always_inline)) double nts_array_push(NtsArray *a,
   return (double)a->header.length;
 }
 
+/* `nts_array_push` on an array a cohort's region made: it grows there. */
+__attribute__((always_inline)) double
+nts_array_push_in(NtsHeader *box, NtsArray *a, double value) {
+  nts_array_reserve_in(box, a);
+  NTS_ITEMS(a, double)[a->header.length] = value;
+  a->header.length++;
+  return (double)a->header.length;
+}
+
 /* The same methods on an array of references.
  *
  * Every one of the twenty-two profile sites that wanted an array method on a
@@ -438,6 +555,15 @@ __attribute__((always_inline)) double nts_array_push(NtsArray *a,
  * as it would for a store. */
 double nts_array_push_ref(NtsArray *a, void *value) {
   nts_array_reserve(a);
+  NTS_ITEMS(a, void *)[a->header.length] = value;
+  a->header.length++;
+  return (double)a->header.length;
+}
+
+/* `nts_array_push_ref` on an array a cohort's region made: it grows there,
+ * and consumes the reference as the heap's form does. */
+double nts_array_push_ref_in(NtsHeader *box, NtsArray *a, void *value) {
+  nts_array_reserve_in(box, a);
   NTS_ITEMS(a, void *)[a->header.length] = value;
   a->header.length++;
   return (double)a->header.length;

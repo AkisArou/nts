@@ -257,6 +257,15 @@ pub enum Invalid {
     },
     /// Frame-backed formatted text may feed exactly one concatenation copy.
     EscapingStringFragment { func: String, value: ValueId },
+    /// An allocation or append that names a cohort region it may not: the
+    /// region is not a cohort's handle, the object is also framed, or an
+    /// append names a region its array was not made in. See
+    /// `regions::place_cohorts` and `regions::name_region_appends`.
+    RegionHome {
+        func: String,
+        value: ValueId,
+        reason: &'static str,
+    },
     /// A binary operation whose two operands are different types.
     ///
     /// **Nothing checked this**, and the check above deliberately skips `Eq` and
@@ -2218,6 +2227,7 @@ fn verify_func(func: &Func, problems: &mut Vec<Invalid>) {
     check_operands(func, problems);
     check_string_array_writes(func, problems);
     check_string_fragments(func, problems);
+    check_region_homes(func, problems);
     check_dominance(func, &reachable, problems);
     super::possibly_undefined::verify(func, &reachable, problems);
 }
@@ -2249,6 +2259,17 @@ fn check_string_array_writes(func: &Func, problems: &mut Vec<Invalid>) {
                 };
                 (*array, *value, "a reference inserted into an array")
             }
+            // The same append, grown in the cohort region it names first.
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } if name == "nts_array_push_ref_in" => {
+                let [_, array, value] = args.as_slice() else {
+                    continue;
+                };
+                (*array, *value, "a reference inserted into an array")
+            }
             _ => continue,
         };
         let found = &func.value(value).ty;
@@ -2262,6 +2283,96 @@ fn check_string_array_writes(func: &Func, problems: &mut Vec<Invalid>) {
                 expected: string.clone(),
                 found: found.clone(),
             });
+        }
+    }
+}
+
+/// Each allocation that names a region names a cohort's handle, which the
+/// dominance check holds to dominate it, and is not framed too; each append
+/// that grows in a region grows an array made in that same region. So an
+/// allocation's home is its own operand, and nothing allocates in a region
+/// that did not name it.
+fn check_region_homes(func: &Func, problems: &mut Vec<Invalid>) {
+    let handle = |value: ValueId| {
+        func.values.get(value.0 as usize).is_some_and(|op| {
+            op.ty == HirType::Managed(ManagedType::Region)
+                && matches!(&op.kind, OpKind::Call {
+                    callee: Callee::External(name), args, ..
+                } if name == "nts_region_cohort" && args.is_empty())
+        })
+    };
+    // Across blocks the dominance check holds each named home to dominate
+    // its user; within one, it must come first.
+    let mut made_in: rustc_hash::FxHashMap<ValueId, usize> = rustc_hash::FxHashMap::default();
+    for (at, block) in func.blocks.iter().enumerate() {
+        for &value in &block.ops {
+            if handle(value) {
+                made_in.insert(value, at);
+            }
+        }
+    }
+    for (at, block) in func.blocks.iter().enumerate() {
+        let mut earlier: FxHashSet<ValueId> = FxHashSet::default();
+        for &value in &block.ops {
+            let Some(op) = func.values.get(value.0 as usize) else {
+                continue;
+            };
+            let later = super::regions::named_region(&op.kind).is_some_and(|region| {
+                made_in.get(&region) == Some(&at) && !earlier.contains(&region)
+            });
+            let reason = match &op.kind {
+                _ if later => Some("the region it names is made after it"),
+                OpKind::ObjectNew {
+                    frame: true,
+                    region: Some(_),
+                } => Some("an object is made in its frame or in a region, not both"),
+                OpKind::ObjectNew {
+                    region: Some(region),
+                    ..
+                }
+                | OpKind::ArrayNew {
+                    region: Some(region),
+                    ..
+                } if !handle(*region) => Some("the region it names is not a cohort's handle"),
+                OpKind::Call {
+                    callee: Callee::External(name),
+                    args,
+                    ..
+                } if super::regions::REGION_APPENDS
+                    .iter()
+                    .any(|(_, grows_in)| grows_in == name) =>
+                {
+                    let home =
+                        args.get(1)
+                            .and_then(|array| match func.values.get(array.0 as usize) {
+                                Some(super::Op {
+                                    kind:
+                                        OpKind::ArrayNew {
+                                            region: Some(region),
+                                            ..
+                                        },
+                                    ..
+                                }) => Some(*region),
+                                _ => None,
+                            });
+                    match (args.first(), home) {
+                        (Some(region), _) if !handle(*region) => {
+                            Some("the region it names is not a cohort's handle")
+                        }
+                        (Some(region), Some(home)) if *region == home => None,
+                        _ => Some("it grows an array not made in the region it names"),
+                    }
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                problems.push(Invalid::RegionHome {
+                    func: func.name.clone(),
+                    value,
+                    reason,
+                });
+            }
+            earlier.insert(value);
         }
     }
 }
@@ -3210,13 +3321,15 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
-        | OpKind::ObjectNew { .. }
         | OpKind::GlobalGet(_)
         | OpKind::NativeLocal { .. }
         | OpKind::NativeSizeOf(_)
         | OpKind::ObjcClass { .. }
         | OpKind::ObjcSelector { .. }
         | OpKind::DelegateInvoke { .. } => Reads::None,
+        // The cohort's handle is a use like any other: the site reads it, so
+        // it is defined there and alive (`regions::place_cohorts`).
+        OpKind::ObjectNew { region, .. } => region.map_or(Reads::None, Reads::One),
         OpKind::StringUnitAt { string, index, .. } => Reads::Two(*string, *index),
         OpKind::Binary { lhs, rhs, .. } => Reads::Two(*lhs, *rhs),
         // A view's string is an operand like a converted value's, and for the
@@ -3228,7 +3341,9 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::FieldView { value: operand, .. } => Reads::One(*operand),
         OpKind::StringFragment { input, .. } => Reads::One(*input),
         OpKind::ConcatParts(parts) => Reads::List(parts),
-        OpKind::ArrayNew { length, .. } => Reads::One(*length),
+        OpKind::ArrayNew { length, region, .. } => {
+            region.map_or(Reads::One(*length), |region| Reads::Two(*length, region))
+        }
         OpKind::Length(array) | OpKind::Retain(array) | OpKind::Release(array) => {
             Reads::One(*array)
         }
@@ -3433,6 +3548,185 @@ mod tests {
             }
         }
         assert_eq!(operands(&kinds[4]), [ValueId(3), ValueId(1), ValueId(2)]);
+    }
+
+    /// A cohort's handle, an array and an object made in it, and an append
+    /// that grows the array there: `%0` the handle, `%2` the array, `%3` the
+    /// append, `%4` the object, `%5` a second handle.
+    fn region_fixture() -> Program {
+        let value = |kind, ty| {
+            let mut value = op(kind);
+            value.ty = ty;
+            value
+        };
+        let region = HirType::Managed(ManagedType::Region);
+        let array = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
+        let cohort = || OpKind::Call {
+            callee: Callee::External("nts_region_cohort".to_owned()),
+            args: Vec::new(),
+            frame: None,
+        };
+        func(
+            vec![
+                value(cohort(), region.clone()),
+                value(OpKind::ConstFloat(0.0), HirType::NUMBER),
+                value(
+                    OpKind::ArrayNew {
+                        length: ValueId(1),
+                        fill: crate::hir::ArrayFill::Holes,
+                        region: Some(ValueId(0)),
+                    },
+                    array,
+                ),
+                value(
+                    OpKind::Call {
+                        callee: Callee::External("nts_array_push_in".to_owned()),
+                        args: vec![ValueId(0), ValueId(2), ValueId(1)],
+                        frame: None,
+                    },
+                    HirType::NUMBER,
+                ),
+                value(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: Some(ValueId(0)),
+                    },
+                    HirType::Erased,
+                ),
+                value(cohort(), region),
+            ],
+            vec![block(
+                vec![],
+                (0..6).map(ValueId).collect(),
+                Terminator::Return(Some(ValueId(3))),
+            )],
+        )
+    }
+
+    fn region_home(program: &Program, at: u32) -> bool {
+        verify(program).is_err_and(|problems| {
+            problems.iter().any(|problem| {
+                matches!(problem, Invalid::RegionHome { value, .. } if *value == ValueId(at))
+            })
+        })
+    }
+
+    #[test]
+    fn a_region_home_is_its_cohorts_handle() {
+        let control = region_fixture();
+        assert!(
+            !region_home(&control, 2) && !region_home(&control, 3) && !region_home(&control, 4)
+        );
+        // A handle by its type alone is not a cohort's.
+        let mut forged = control.clone();
+        forged.funcs[0].values[0].kind = OpKind::ConstNull;
+        assert!(region_home(&forged, 2) && region_home(&forged, 3) && region_home(&forged, 4));
+        // Nor is a cohort call of another type.
+        let mut untyped = control.clone();
+        untyped.funcs[0].values[0].ty = HirType::Erased;
+        assert!(region_home(&untyped, 2) && region_home(&untyped, 4));
+    }
+
+    #[test]
+    fn a_region_home_dominates_what_it_makes() {
+        let mut late = region_fixture();
+        late.funcs[0].blocks[0].ops = [1, 0, 2, 3, 4, 5].map(ValueId).to_vec();
+        assert_eq!(
+            verify(&late),
+            Ok(()),
+            "the order is sound: the handle comes first"
+        );
+        late.funcs[0].blocks[0].ops = [1, 2, 0, 3, 4, 5].map(ValueId).to_vec();
+        assert!(
+            region_home(&late, 2),
+            "the array names a handle made after it"
+        );
+        assert!(!region_home(&late, 3) && !region_home(&late, 4));
+        // In a block the handle's does not dominate.
+        let mut apart = region_fixture();
+        apart.funcs[0].values[1] = {
+            let mut cond = op(OpKind::ConstBool(true));
+            cond.ty = HirType::Bool;
+            cond
+        };
+        apart.funcs[0].values.push(op(OpKind::ConstFloat(0.0)));
+        if let OpKind::ArrayNew { length, .. } = &mut apart.funcs[0].values[2].kind {
+            *length = ValueId(6);
+        }
+        if let OpKind::Call { args, .. } = &mut apart.funcs[0].values[3].kind {
+            args[2] = ValueId(6);
+        }
+        let jump = || Terminator::Jump {
+            target: BlockId(3),
+            args: vec![],
+        };
+        apart.funcs[0].blocks = vec![
+            block(
+                vec![],
+                vec![ValueId(1), ValueId(6)],
+                Terminator::Branch {
+                    cond: ValueId(1),
+                    then_target: BlockId(1),
+                    then_args: vec![],
+                    else_target: BlockId(2),
+                    else_args: vec![],
+                },
+            ),
+            block(vec![], vec![ValueId(0), ValueId(5)], jump()),
+            block(vec![], vec![], jump()),
+            block(
+                vec![],
+                vec![ValueId(2), ValueId(3), ValueId(4)],
+                Terminator::Return(Some(ValueId(3))),
+            ),
+        ];
+        let found = verify(&apart).expect_err("the array names a handle one path skips");
+        assert!(
+            found.iter().any(|problem| matches!(
+                problem,
+                Invalid::NotDominated {
+                    value: ValueId(0),
+                    ..
+                }
+            )),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_object_is_framed_or_in_a_region_not_both() {
+        let mut both = region_fixture();
+        both.funcs[0].values[4].kind = OpKind::ObjectNew {
+            frame: true,
+            region: Some(ValueId(0)),
+        };
+        assert!(region_home(&both, 4));
+    }
+
+    #[test]
+    fn a_region_append_grows_only_an_array_made_in_that_region() {
+        let control = region_fixture();
+        assert_eq!(verify(&control), Ok(()));
+        // Another cohort's handle.
+        let mut other = control.clone();
+        if let OpKind::Call { args, .. } = &mut other.funcs[0].values[3].kind {
+            args[0] = ValueId(5);
+        }
+        assert!(region_home(&other, 3));
+        // An array made on the heap.
+        let mut heap = control.clone();
+        heap.funcs[0].values[2].kind = OpKind::ArrayNew {
+            length: ValueId(1),
+            fill: crate::hir::ArrayFill::Holes,
+            region: None,
+        };
+        assert!(region_home(&heap, 3));
+        // An array named through anything but its allocation.
+        let mut copied = control;
+        if let OpKind::Call { args, .. } = &mut copied.funcs[0].values[3].kind {
+            args[1] = ValueId(4);
+        }
+        assert!(region_home(&copied, 3));
     }
 
     #[test]
@@ -3947,7 +4241,10 @@ mod tests {
 
         // %0 the object, %1 an f64, %2 the store of %1 into an i32 field.
         let object = Op {
-            kind: OpKind::ObjectNew { frame: false },
+            kind: OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty: HirType::Managed(ManagedType::Object(TypeId(1))),
             origin: origin(),
         };
@@ -4040,7 +4337,10 @@ mod tests {
         // %0 the object, %1 the read of its `i32` field, typed `f64`.
         let values = vec![
             Op {
-                kind: OpKind::ObjectNew { frame: false },
+                kind: OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 ty: HirType::Managed(ManagedType::Object(TypeId(1))),
                 origin: origin(),
             },
@@ -4401,7 +4701,10 @@ mod tests {
                     origin: origin(),
                 },
                 Op {
-                    kind: OpKind::ObjectNew { frame: false },
+                    kind: OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
                     ty: HirType::Managed(ManagedType::Object(TypeId(1))),
                     origin: origin(),
                 },
@@ -4510,7 +4813,10 @@ mod tests {
 
         let built = |layouts: Vec<Layout>, read: HirType| {
             let values = vec![
-                op(OpKind::ObjectNew { frame: false }),
+                op(OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                }),
                 Op {
                     kind: OpKind::OpenFieldGet {
                         object: ValueId(0),

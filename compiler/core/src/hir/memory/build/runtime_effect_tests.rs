@@ -10,6 +10,7 @@ fn allocate() -> OpKind {
     OpKind::ArrayNew {
         length: ValueId(0),
         fill: ArrayFill::Holes,
+        region: None,
     }
 }
 
@@ -485,7 +486,13 @@ fn return_publication_reaches_an_array_inside_an_object_inside_an_array() {
             (OpKind::ConstFloat(1.0), HirType::NUMBER),
             (OpKind::ConstFloat(0.0), HirType::NUMBER),
             (OpKind::GlobalGet(1), numbers.clone()),
-            (OpKind::ObjectNew { frame: false }, object.clone()),
+            (
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                object.clone(),
+            ),
             (
                 OpKind::FieldSet {
                     object: ValueId(3),

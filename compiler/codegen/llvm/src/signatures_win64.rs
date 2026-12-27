@@ -389,9 +389,21 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_new_in",
+        returns: "noalias nonnull ptr",
+        params: &["ptr", "ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_new_uninitialized",
         returns: "noalias nonnull ptr",
         params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_new_uninitialized_in",
+        returns: "noalias nonnull ptr",
+        params: &["ptr", "ptr", "double"],
         attributes: &[],
     },
     Signature {
@@ -434,15 +446,33 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_push_in",
+        returns: "double",
+        params: &["ptr", "ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_push_ref",
         returns: "double",
         params: &["ptr", "ptr"],
         attributes: &[],
     },
     Signature {
+        name: "nts_array_push_ref_in",
+        returns: "double",
+        params: &["ptr", "ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_push_value",
         returns: "double",
         params: &["ptr", "ptr align 8 dead_on_return"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_push_value_in",
+        returns: "double",
+        params: &["ptr", "ptr", "ptr align 8 dead_on_return"],
         attributes: &[],
     },
     Signature {
@@ -2317,6 +2347,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_object_new_in",
+        returns: "noalias nonnull ptr",
+        params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_object_reclaim",
         returns: "void",
         params: &["ptr"],
@@ -2701,12 +2737,6 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
-        name: "nts_region_enter",
-        returns: "void",
-        params: &["ptr"],
-        attributes: &[],
-    },
-    Signature {
         name: "nts_region_hold",
         returns: "void",
         params: &["ptr"],
@@ -2716,12 +2746,6 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_region_keep",
         returns: "void",
         params: &["ptr", "ptr"],
-        attributes: &[],
-    },
-    Signature {
-        name: "nts_region_leave",
-        returns: "void",
-        params: &["ptr"],
         attributes: &[],
     },
     Signature {

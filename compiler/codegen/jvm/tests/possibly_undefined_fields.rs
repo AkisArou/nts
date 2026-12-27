@@ -158,7 +158,14 @@ fn fixture() -> Program {
         parents: [(TypeId(3), vec![])].into(),
     });
     let mut factory = function("makeHolder", &[], object(2));
-    let made = push(&mut factory, OpKind::ObjectNew { frame: false }, object(2));
+    let made = push(
+        &mut factory,
+        OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        },
+        object(2),
+    );
     let yes = push(&mut factory, OpKind::ConstBool(true), HirType::Bool);
     push(
         &mut factory,

@@ -234,6 +234,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length: count,
                 fill: ArrayFill::Uninitialized,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER))),
             origin.clone(),

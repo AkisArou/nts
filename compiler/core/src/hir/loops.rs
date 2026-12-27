@@ -1607,6 +1607,7 @@ mod tests {
         let xs = f.op(OpKind::ArrayNew {
             length: zero,
             fill: crate::hir::ArrayFill::Holes,
+            region: None,
         });
         let first = f.op(OpKind::Param(0));
         f.jump(Vec::new(), 1, vec![first]);

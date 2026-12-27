@@ -61,7 +61,7 @@ fn the_long_and_short_chain_owners_both_allocate_on_the_heap() {
             .iter()
             .flat_map(|block| &block.ops)
             .filter_map(|id| match owner.values[id.0 as usize].kind {
-                OpKind::ObjectNew { frame } => Some(frame),
+                OpKind::ObjectNew { frame, .. } => Some(frame),
                 _ => None,
             })
             .collect();

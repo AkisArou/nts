@@ -1783,6 +1783,11 @@ pub enum OpKind {
         length: ValueId,
         /// What the slots hold before the program writes them: see [`ArrayFill`].
         fill: ArrayFill,
+        /// The cohort region this array is made in: its handle
+        /// (`nts_region_cohort`), as [`OpKind::ObjectNew`]'s `region`. Every
+        /// append to it names the handle too (`nts_array_push_in`), so it
+        /// grows there.
+        region: Option<ValueId>,
     },
     /// The element count of a variable-length managed object.
     ///
@@ -1880,6 +1885,11 @@ pub enum OpKind {
     RefusedString,
     ObjectNew {
         frame: bool,
+        /// The cohort region this object is made in: the handle the cohort's
+        /// placement made (`nts_region_cohort`, `regions::place_cohorts`).
+        /// Like `frame`, the site names its own home; nothing switches where
+        /// other allocations go. Never with `frame`.
+        region: Option<ValueId>,
     },
     /// Stop if a cell is read before its declaration filled it.
     ///
@@ -10095,6 +10105,12 @@ fn prepare_late(
         },
     );
     checkpoint!("drop_unread_global_stores");
+    // Each append to a cohort's array names its region, once counting is
+    // placed: no pass before reads an append under a second name.
+    if options.provider == Memory::ReferenceCounting {
+        regions::name_region_appends(program);
+        checkpoint!("regions::name_region_appends");
+    }
     let checks_kept = program
         .funcs
         .iter()
@@ -11049,7 +11065,10 @@ mod tests {
         let program = |arms: Vec<FieldArm>| {
             let values = vec![
                 Op {
-                    kind: OpKind::ObjectNew { frame: false },
+                    kind: OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
                     ty: HirType::Erased,
                     origin: origin(),
                 },
@@ -11112,16 +11131,19 @@ mod tests {
         // `Plain` swaps its two fields and `Tagged` swaps its two, so `count`
         // goes 0 -> 1 in the first and 1 -> 0 in the second.
         let moved = vec![vec![1, 0], vec![1, 0]];
-        let mut subject = program(vec![
-            FieldArm {
-                ty: TypeId(1),
-                field: 0,
-            },
-            FieldArm {
-                ty: TypeId(2),
-                field: 1,
-            },
-        ]);
+        let both_arms = || {
+            vec![
+                FieldArm {
+                    ty: TypeId(1),
+                    field: 0,
+                },
+                FieldArm {
+                    ty: TypeId(2),
+                    field: 1,
+                },
+            ]
+        };
+        let mut subject = program(both_arms());
         remap_field_accesses(&mut subject, &moved);
         let OpKind::OpenFieldGet { arms, .. } = &subject.funcs[0].values[1].kind else {
             panic!("the op is still an open read");
@@ -11131,16 +11153,7 @@ mod tests {
 
         // **The control.** An identity permutation must leave the op alone, or
         // the assertions above would pass over a rewrite that always fires.
-        let mut untouched = program(vec![
-            FieldArm {
-                ty: TypeId(1),
-                field: 0,
-            },
-            FieldArm {
-                ty: TypeId(2),
-                field: 1,
-            },
-        ]);
+        let mut untouched = program(both_arms());
         remap_field_accesses(&mut untouched, &[vec![0, 1], vec![0, 1]]);
         let OpKind::OpenFieldGet { arms, .. } = &untouched.funcs[0].values[1].kind else {
             panic!("the op is still an open read");
@@ -11184,6 +11197,7 @@ mod tests {
                 kind: OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 ty: numbers.clone(),
                 origin: origin(),
@@ -11322,12 +11336,16 @@ mod tests {
                 kind: OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 ty: numbers.clone(),
                 origin: origin(),
             },
             Op {
-                kind: OpKind::ObjectNew { frame: true },
+                kind: OpKind::ObjectNew {
+                    frame: true,
+                    region: None,
+                },
                 ty: HirType::Erased,
                 origin: origin(),
             },
@@ -11366,7 +11384,10 @@ mod tests {
                 origin: origin(),
             },
             Op {
-                kind: OpKind::ObjectNew { frame: true },
+                kind: OpKind::ObjectNew {
+                    frame: true,
+                    region: None,
+                },
                 ty: HirType::Erased,
                 origin: origin(),
             },
@@ -11409,6 +11430,7 @@ mod tests {
                 kind: OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 ty: numbers.clone(),
                 origin: origin(),
@@ -11417,6 +11439,7 @@ mod tests {
                 kind: OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 ty: numbers.clone(),
                 origin: origin(),
@@ -11558,7 +11581,13 @@ mod tests {
                 vec![
                     op(OpKind::ConstInt(i128::from(kind)), tables::KIND_TYPE),
                     op(call("nts_map_new", vec![ValueId(0)]), map.clone()),
-                    op(OpKind::ObjectNew { frame: false }, object(1)),
+                    op(
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
+                        object(1),
+                    ),
                     erase(2),
                     op(OpKind::ConstFloat(2.5), HirType::NUMBER),
                     erase(4),
@@ -11612,7 +11641,13 @@ mod tests {
         };
         let mut program = one_function(
             vec![
-                op(OpKind::ObjectNew { frame: false }, object(1)),
+                op(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    object(1),
+                ),
                 op(
                     OpKind::Erase {
                         value: ValueId(0),

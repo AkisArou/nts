@@ -2338,8 +2338,20 @@ mod sealed_outcomes {
             "caller#init",
             None,
             vec![
-                (tree.clone(), OpKind::ObjectNew { frame: false }),
-                (tree.clone(), OpKind::ObjectNew { frame: false }),
+                (
+                    tree.clone(),
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                ),
+                (
+                    tree.clone(),
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                ),
                 (
                     HirType::Void,
                     OpKind::FieldSet {
@@ -2574,7 +2586,13 @@ mod sealed_outcomes {
                 "optional_property",
                 None,
                 vec![
-                    (object(RECEIVER), OpKind::ObjectNew { frame: false }),
+                    (
+                        object(RECEIVER),
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
+                    ),
                     (bits.clone(), OpKind::ConstInt(0)),
                     (bits, OpKind::ConstInt(1)),
                     (HirType::Void, presence("nts_presence_init", 0, 2)),
@@ -2658,7 +2676,13 @@ mod sealed_outcomes {
                 "object_truthiness",
                 None,
                 vec![
-                    (object(RECEIVER), OpKind::ObjectNew { frame: false }),
+                    (
+                        object(RECEIVER),
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
+                    ),
                     (
                         HirType::Bool,
                         OpKind::Unary {
@@ -2781,8 +2805,20 @@ export function work(n: number) {{
             "root#init",
             None,
             vec![
-                (object(CELL), OpKind::ObjectNew { frame: false }),
-                (object(RECEIVER), OpKind::ObjectNew { frame: false }),
+                (
+                    object(CELL),
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                ),
+                (
+                    object(RECEIVER),
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                ),
                 (
                     HirType::Void,
                     OpKind::FieldSet {

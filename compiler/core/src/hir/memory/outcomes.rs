@@ -394,10 +394,12 @@ fn closed_raise_block(
         let closed = |value| confined.contains_key(&value) || literal(&body.value(value).kind);
         let carries = match &op.kind {
             kind if literal(kind) => false,
-            OpKind::ObjectNew { frame: false } => true,
+            OpKind::ObjectNew { frame: false, .. } => true,
             OpKind::FieldSet { object, value, .. }
-                if matches!(body.value(*object).kind, OpKind::ObjectNew { frame: false })
-                    && confined.contains_key(object)
+                if matches!(
+                    body.value(*object).kind,
+                    OpKind::ObjectNew { frame: false, .. }
+                ) && confined.contains_key(object)
                     && closed(*value) =>
             {
                 false

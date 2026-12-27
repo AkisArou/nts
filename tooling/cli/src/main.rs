@@ -4139,7 +4139,7 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
             "%{index} = field.view %{} obj#{} -> obj#{} : {ty}",
             value.0, source.0, face.0
         ),
-        OpKind::ArrayNew { length, fill } => {
+        OpKind::ArrayNew { length, fill, .. } => {
             // Printed, because "not zeroed" and "never seen with a hole" are
             // claims about what the rest of the function does and are worth
             // being able to read back.
@@ -4172,7 +4172,7 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
         OpKind::GlobalSet { global, value } => {
             format!("global.set {global} = %{}", value.0)
         }
-        OpKind::ObjectNew { frame } => {
+        OpKind::ObjectNew { frame, .. } => {
             let where_ = if *frame { "frame" } else { "heap" };
             format!("%{index} = object.new {where_} : {ty}")
         }

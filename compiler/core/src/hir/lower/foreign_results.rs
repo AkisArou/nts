@@ -203,7 +203,10 @@ impl FuncBuilder<'_> {
         };
         let layout = self.layout_of(id, type_id)?;
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(type_id)),
             origin.clone(),
         );
@@ -564,6 +567,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length: size,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             ty,
             origin.clone(),

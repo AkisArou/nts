@@ -1595,7 +1595,7 @@ int main(void) {{
                     let hir::HirType::Managed(hir::ManagedType::Object(ty)) = &op.ty else {
                         return false;
                     };
-                    matches!(op.kind, hir::OpKind::ObjectNew { frame: true })
+                    matches!(op.kind, hir::OpKind::ObjectNew { frame: true, .. })
                         && program.layouts.iter().any(|layout| {
                             layout.types.contains(ty)
                                 && layout.fields.iter().any(|field| {

@@ -626,7 +626,10 @@ fn overflow(func: &mut Func, error: &ErrorLayout, route: Route) -> Block {
     let object = append(
         func,
         &mut ops,
-        OpKind::ObjectNew { frame: false },
+        OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        },
         HirType::Managed(ManagedType::Object(error.ty)),
     );
     for &(field, text) in &error.fields {

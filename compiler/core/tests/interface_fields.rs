@@ -506,7 +506,7 @@ fn a_field_view_outlives_its_replaced_owner_under_reference_counting() {
                 .program
                 .layout(ty)
                 .is_some_and(|layout| layout.name == "Reordered")
-                && matches!(op.kind, OpKind::ObjectNew { frame: false })
+                && matches!(op.kind, OpKind::ObjectNew { frame: false, .. })
         }),
         "an object returned only through its view must escape its allocating frame"
     );

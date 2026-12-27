@@ -203,6 +203,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             array_ty,
             origin.clone(),

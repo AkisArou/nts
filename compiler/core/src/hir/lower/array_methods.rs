@@ -1208,6 +1208,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             ty,
             origin.clone(),

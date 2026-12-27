@@ -159,6 +159,7 @@ impl FuncBuilder<'_> {
                         length,
                         // Filled: a tuple literal: every element is stored before the tuple is bound to anything.
                         fill: ArrayFill::Filled,
+                        region: None,
                     },
                     represented,
                     origin.clone(),
@@ -187,7 +188,10 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Object(layout_ty)) => {
                 let layout = self.layout_of(id, layout_ty)?;
                 let object = self.push(
-                    OpKind::ObjectNew { frame: false },
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
                     represented,
                     origin.clone(),
                 );
@@ -237,7 +241,10 @@ impl FuncBuilder<'_> {
         }
         let origin = self.origin(id);
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty.clone(),
             origin.clone(),
         );

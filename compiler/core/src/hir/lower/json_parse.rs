@@ -796,6 +796,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length: one,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(Box::new(STRING))),
             origin.clone(),
@@ -1246,7 +1247,10 @@ impl FuncBuilder<'_> {
         }
         let object_ty = HirType::Managed(ManagedType::Object(ty));
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             object_ty,
             origin.clone(),
         );
@@ -1289,6 +1293,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length: count,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             returns.clone(),
             origin.clone(),

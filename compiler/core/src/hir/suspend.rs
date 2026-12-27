@@ -1030,7 +1030,13 @@ fn entry_function(
     }
     // `frame: false` -- on the heap, and that is the point. The whole reason
     // this object exists is to outlive the C frame that made it.
-    let frame = build.push(OpKind::ObjectNew { frame: false }, frame_ty.clone());
+    let frame = build.push(
+        OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        },
+        frame_ty.clone(),
+    );
     let zero = build.constant(0);
     build.set(frame, FIELD_STATE, zero);
 

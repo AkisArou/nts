@@ -219,6 +219,7 @@ fn pending_sources(func: &Func, purpose: Purpose) -> FxHashMap<ValueId, Length> 
                 OpKind::ArrayNew {
                     length,
                     fill: ArrayFill::Holes,
+                    ..
                 } => Length {
                     value: Some(*length),
                     constant: constant_length(func, *length),
@@ -673,6 +674,7 @@ mod tests {
                 OpKind::ArrayNew {
                     length,
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 HirType::Managed(ManagedType::Array(Box::new(F64))),
             )
@@ -955,6 +957,7 @@ mod tests {
             OpKind::ArrayNew {
                 length: two,
                 fill: ArrayFill::Filled,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(Box::new(F64))),
         );
@@ -1073,7 +1076,14 @@ mod tests {
             let mut b = Build::new(1);
             let length = b.int(2);
             let array_ty = HirType::Managed(ManagedType::Array(Box::new(F64)));
-            let array = b.op(OpKind::ArrayNew { length, fill }, array_ty.clone());
+            let array = b.op(
+                OpKind::ArrayNew {
+                    length,
+                    fill,
+                    region: None,
+                },
+                array_ty.clone(),
+            );
             let zero = b.int(0);
             let one = b.int(1);
             let stored = b.op(OpKind::ConstFloat(17.0), F64);

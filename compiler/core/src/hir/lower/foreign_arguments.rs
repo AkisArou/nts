@@ -605,7 +605,10 @@ impl FuncBuilder<'_> {
             let layout = self.layout_of(name_node, type_id)?;
             let origin = self.origin(name_node);
             let object = self.push(
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 object_ty,
                 origin.clone(),
             );

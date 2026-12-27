@@ -315,6 +315,7 @@ impl FuncBuilder<'_> {
                 length,
                 // Filled: the `Promise.all` result: the runtime fills it as the promises settle, and the program receives it only once every one has; a rejection delivers the reason instead.
                 fill: ArrayFill::Filled,
+                region: None,
             },
             HirType::Managed(ManagedType::Array(collected.clone())),
             origin.clone(),

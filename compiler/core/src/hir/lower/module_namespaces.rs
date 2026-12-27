@@ -717,7 +717,10 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let job = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(closure_type(index))),
             origin.clone(),
         );

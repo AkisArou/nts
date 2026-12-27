@@ -323,7 +323,7 @@ impl<'p> Index<'p> {
                 continue;
             };
             // A frame allocation inside a region clone still belongs to its frame.
-            let home = if matches!(op.kind, OpKind::ObjectNew { frame: true })
+            let home = if matches!(op.kind, OpKind::ObjectNew { frame: true, .. })
                 || matches!(op.kind, OpKind::Call { frame: Some(_), .. })
             {
                 "frame"

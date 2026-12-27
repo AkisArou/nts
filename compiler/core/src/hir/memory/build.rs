@@ -115,6 +115,7 @@ mod tests {
         let allocate = || OpKind::ArrayNew {
             length: ValueId(0),
             fill: crate::hir::ArrayFill::Holes,
+            region: None,
         };
         let store = |field, value| OpKind::FieldSet {
             object: ValueId(1),
@@ -125,7 +126,10 @@ mod tests {
             name.to_owned(),
             vec![
                 OpKind::ConstFloat(2.0),
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 allocate(),
                 allocate(),
                 store(0, 2),
@@ -312,12 +316,16 @@ mod tests {
             OpKind::ArrayNew {
                 length: ValueId(1),
                 fill: crate::hir::ArrayFill::Holes,
+                region: None,
             },
         ];
         for kind in 0..kinds {
             let object = ValueId(3 + 3 * kind);
             kinds_ops.extend([
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldSet {
                     object,
                     field: 0,
@@ -462,7 +470,10 @@ mod tests {
                     absent: Absent::Impossible,
                     slots: Absent::Impossible,
                 },
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldSet {
                     object: ValueId(2),
                     field: 0,
@@ -640,8 +651,14 @@ mod tests {
         let mut caller = function(
             "caller#init".to_owned(),
             vec![
-                OpKind::ObjectNew { frame: false },
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldSet {
                     object: ValueId(0),
                     field: 0,
@@ -774,7 +791,10 @@ mod tests {
         let mut caller = function(
             "caller#init".to_owned(),
             vec![
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::Call {
                     callee: Callee::External("nts_raise".to_owned()),
                     args: vec![ValueId(0)],
@@ -815,7 +835,10 @@ mod tests {
         let mut recursive = function(
             "recursive".to_owned(),
             vec![
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::Call {
                     callee: Callee::Direct("recursive".to_owned()),
                     args: Vec::new(),
@@ -893,7 +916,10 @@ mod tests {
         ];
         let mut factory = function(
             "factory".to_owned(),
-            vec![OpKind::ObjectNew { frame: false }],
+            vec![OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            }],
         );
         factory.values[0].ty = object.clone();
         factory.return_type = object;
@@ -1066,7 +1092,10 @@ mod tests {
         let mut parse = function(
             "parse".to_owned(),
             vec![
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldGet {
                     object: ValueId(0),
                     field: 0,
@@ -1102,7 +1131,10 @@ mod tests {
         let mut parse = looping(
             "parse",
             vec![
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldGet {
                     object: ValueId(1),
                     field: 0,
@@ -1152,7 +1184,13 @@ mod tests {
         parse.values[1].ty = HirType::NUMBER;
         let mut make = function(
             "make".to_owned(),
-            vec![OpKind::ObjectNew { frame: false }, call("make")],
+            vec![
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                call("make"),
+            ],
         );
         make.values[0].ty = object.clone();
         make.values[1].ty = object.clone();
@@ -1192,7 +1230,10 @@ mod tests {
     fn literals_in_a_field_leave_a_fresh_string_its_own_lifetime() {
         let text = HirType::Managed(ManagedType::String);
         let (object, layout) = boxed(text.clone());
-        let mut kinds = vec![OpKind::ObjectNew { frame: false }];
+        let mut kinds = vec![OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        }];
         for at in 0..9 {
             kinds.push(OpKind::ConstString(format!("literal {at}").as_str().into()));
             kinds.push(OpKind::FieldSet {
@@ -1256,7 +1297,10 @@ mod tests {
     /// A function that allocates a `Box` and returns it, calling `calls` first.
     fn returning(name: &str, calls: &[&str]) -> Func {
         let (object, _) = boxed(HirType::NUMBER);
-        let mut kinds = vec![OpKind::ObjectNew { frame: false }];
+        let mut kinds = vec![OpKind::ObjectNew {
+            frame: false,
+            region: None,
+        }];
         kinds.extend(calls.iter().map(|callee| call(callee)));
         let mut func = function(name.to_owned(), kinds);
         for op in &mut func.values {
@@ -1428,9 +1472,16 @@ mod tests {
                 OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: super::super::super::ArrayFill::Filled,
+                    region: None,
                 },
-                OpKind::ObjectNew { frame: false },
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldSet {
                     object: ValueId(2),
                     field: 0,
@@ -1443,7 +1494,10 @@ mod tests {
                     value: ValueId(2),
                     checked: false,
                 },
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
             ],
         );
         root.values[0].ty = HirType::NUMBER;
@@ -1575,8 +1629,14 @@ mod tests {
             let mut body = function(
                 "root#init".to_owned(),
                 vec![
-                    OpKind::ObjectNew { frame: false },
-                    OpKind::ObjectNew { frame: false },
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
                     if suspension {
                         OpKind::Suspend {
                             promise: Some(ValueId(0)),
@@ -1631,14 +1691,20 @@ mod tests {
                 let mut body = function(
                     "root#init".to_owned(),
                     vec![
-                        OpKind::ObjectNew { frame: false },
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
                         OpKind::ConstInt(1),
                         OpKind::FieldSet {
                             object: ValueId(0),
                             field: 0,
                             value: ValueId(1),
                         },
-                        OpKind::ObjectNew { frame: false },
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
                         OpKind::FieldSet {
                             object: ValueId(3),
                             field: 0,
@@ -1759,7 +1825,10 @@ mod tests {
                     }),
                 },
                 OpKind::BlockParam(0),
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::ConstInt(3),
                 OpKind::FieldSet {
                     object: ValueId(3),
@@ -1920,8 +1989,14 @@ mod tests {
         let mut body = function(
             "operand#init".to_owned(),
             vec![
-                OpKind::ObjectNew { frame: false },
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldSet {
                     object: ValueId(0),
                     field: 0,
@@ -2083,8 +2158,14 @@ mod tests {
             "global#init".to_owned(),
             vec![
                 OpKind::Param(0),
-                OpKind::ObjectNew { frame: false },
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldSet {
                     object: ValueId(1),
                     field: 0,
@@ -2299,7 +2380,10 @@ mod tests {
         let mut body = function(
             "edge#init".to_owned(),
             vec![
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::BlockParam(0),
                 OpKind::ConstInt(7),
             ],
@@ -2537,9 +2621,18 @@ mod tests {
         let mut root = function(
             "root#init".to_owned(),
             vec![
-                OpKind::ObjectNew { frame: false },
-                OpKind::ObjectNew { frame: false },
-                OpKind::ObjectNew { frame: false },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                },
                 OpKind::FieldSet {
                     object: ValueId(0),
                     field: 0,
@@ -2886,7 +2979,10 @@ mod tests {
     fn review_late_budget_failure_cannot_publish_completed_frame_witnesses() {
         let mut body = function(
             "budget#init".to_owned(),
-            vec![OpKind::ObjectNew { frame: false }],
+            vec![OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            }],
         );
         body.values[0].ty = HirType::Managed(ManagedType::Object(super::super::super::TypeId(7)));
         let program = Program {

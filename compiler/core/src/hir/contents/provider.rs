@@ -822,7 +822,10 @@ mod tests {
                 let object = push(
                     &mut body,
                     op(
-                        OpKind::ObjectNew { frame: false },
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
                         HirType::Managed(ManagedType::Object(holder)),
                     ),
                 );

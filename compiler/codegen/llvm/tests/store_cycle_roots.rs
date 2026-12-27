@@ -75,7 +75,7 @@ fn abandoned_callback_cycles_leave_no_live_storage() {
             .unwrap();
         assert!(
             func.values.iter().any(
-                |op| matches!(op.kind, OpKind::ObjectNew { frame: actual } if actual == frame)
+                |op| matches!(op.kind, OpKind::ObjectNew { frame: actual, .. } if actual == frame)
             ),
             "{name} must exercise its storage mode"
         );

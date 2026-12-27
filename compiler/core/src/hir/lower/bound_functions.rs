@@ -489,7 +489,10 @@ impl FuncBuilder<'_> {
         }
         self.used_closures.push(index);
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(closure_type(index))),
             origin.clone(),
         );
@@ -1168,7 +1171,10 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty.clone(),
             origin.clone(),
         );

@@ -480,7 +480,7 @@ fn frame_names(
             control.take(1)?;
             has_frame |= matches!(
                 func.values[id.0 as usize].kind,
-                OpKind::ObjectNew { frame: true }
+                OpKind::ObjectNew { frame: true, .. }
             );
         }
     }
@@ -493,7 +493,7 @@ fn frame_names(
                 .filter(|id| {
                     matches!(
                         func.values[id.0 as usize].kind,
-                        OpKind::ObjectNew { frame: true }
+                        OpKind::ObjectNew { frame: true, .. }
                     )
                 })
                 .collect();
@@ -1253,7 +1253,10 @@ pub(in crate::hir) mod tests {
     fn aliases_cross_more_than_1024_reverse_ordered_conversions_and_a_cycle() {
         let mut func = branching();
         func.params.clear();
-        func.values = vec![op(OpKind::ObjectNew { frame: true })];
+        func.values = vec![op(OpKind::ObjectNew {
+            frame: true,
+            region: None,
+        })];
         for at in 1..=1100 {
             func.values.push(op(OpKind::Convert(ValueId(at - 1))));
         }
@@ -1288,7 +1291,10 @@ pub(in crate::hir) mod tests {
         func.params.clear();
         func.return_type = object.clone();
         func.values = vec![Op {
-            kind: OpKind::ObjectNew { frame: true },
+            kind: OpKind::ObjectNew {
+                frame: true,
+                region: None,
+            },
             ty: object.clone(),
             origin: origin(),
         }];
@@ -1374,8 +1380,11 @@ pub(in crate::hir) mod tests {
     /// the one `undominated_names` exists for.
     pub(in crate::hir) fn joining() -> Func {
         let values = vec![
-            op(OpKind::Param(0)),                  // %0
-            op(OpKind::ObjectNew { frame: true }), // %1  thrown from one arm
+            op(OpKind::Param(0)), // %0
+            op(OpKind::ObjectNew {
+                frame: true,
+                region: None,
+            }), // %1  thrown from one arm
             op(OpKind::Erase {
                 value: ValueId(1),
                 absent: super::super::Absent::Impossible,
@@ -1386,13 +1395,16 @@ pub(in crate::hir) mod tests {
                 lhs: ValueId(0),
                 rhs: ValueId(0),
             }), // %3
-            op(OpKind::ObjectNew { frame: true }), // %4  thrown from the other
+            op(OpKind::ObjectNew {
+                frame: true,
+                region: None,
+            }), // %4  thrown from the other
             op(OpKind::Erase {
                 value: ValueId(4),
                 absent: super::super::Absent::Impossible,
                 slots: super::super::Absent::Impossible,
             }), // %5
-            op(OpKind::unerase(ValueId(6))),       // %7  read in the handler
+            op(OpKind::unerase(ValueId(6))), // %7  read in the handler
         ];
         let mut values = values;
         values.insert(6, op(OpKind::BlockParam(0))); // %6  the handler's parameter
@@ -1503,8 +1515,20 @@ pub(in crate::hir) mod tests {
         let mut func = joining();
         func.params = Vec::new();
         func.values = vec![
-            typed(OpKind::ObjectNew { frame: true }, &object), // %0  the holder
-            typed(OpKind::ObjectNew { frame: true }, &object), // %1  the item
+            typed(
+                OpKind::ObjectNew {
+                    frame: true,
+                    region: None,
+                },
+                &object,
+            ), // %0  the holder
+            typed(
+                OpKind::ObjectNew {
+                    frame: true,
+                    region: None,
+                },
+                &object,
+            ), // %1  the item
             typed(
                 OpKind::Call {
                     callee: crate::hir::Callee::Direct("Holder#constructor".to_owned()),

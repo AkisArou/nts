@@ -804,7 +804,7 @@ fn handing_over(
                 .filter(|arg| {
                     !matches!(
                         func.values[arg.0 as usize].kind,
-                        OpKind::ObjectNew { frame: true }
+                        OpKind::ObjectNew { frame: true, .. }
                     )
                 })
                 .collect();
@@ -2411,7 +2411,7 @@ fn costs_nothing(
         OpKind::ConstNull
         | OpKind::RefusedString
         | OpKind::ConstUndefined
-        | OpKind::ObjectNew { frame: true }
+        | OpKind::ObjectNew { frame: true, .. }
         | OpKind::ConstString(_)
         | OpKind::ConstTemplate { .. }
         | OpKind::ClosureStatic
@@ -3007,7 +3007,7 @@ impl Transfers<'_> {
         };
         let op = self.func.value(source);
         dead && op.ty.counting().is_none()
-            && !matches!(op.kind, OpKind::ObjectNew { frame: true })
+            && !matches!(op.kind, OpKind::ObjectNew { frame: true, .. })
             && counted(self.func, self.layouts, source)
     }
 }
@@ -3466,7 +3466,10 @@ fn counted_from(
         // that teardown, and liveness follows every name through the reads
         // that keep its fields alive.
         if let Some(inner) = renamed_from(&op.kind) {
-            if matches!(func.value(inner).kind, OpKind::ObjectNew { frame: true }) {
+            if matches!(
+                func.value(inner).kind,
+                OpKind::ObjectNew { frame: true, .. }
+            ) {
                 return false;
             }
             value = inner;
@@ -3537,7 +3540,7 @@ fn counted_here(func: &Func, layouts: &[Layout], value: ValueId) -> bool {
         // `free` on a stack address. But it still *ends*, and if it holds
         // references they have to be given up then. So it is tracked exactly
         // like anything else, and only the release differs.
-        OpKind::ObjectNew { frame: true } => !reference_fields(func, layouts, value).is_empty(),
+        OpKind::ObjectNew { frame: true, .. } => !reference_fields(func, layouts, value).is_empty(),
         _ => true,
     }
 }
@@ -3805,6 +3808,8 @@ const RUNTIME_CONSUMES: &[(&str, usize)] = &[
     ("nts_array_push_ref", 1),
     ("nts_array_unshift_ref", 1),
     ("nts_array_push_value", 1),
+    ("nts_array_push_ref_in", 2),
+    ("nts_array_push_value_in", 2),
     ("nts_raise", 0),
     ("nts_uncaught", 0),
     ("nts_str_append_at", 0),
@@ -6191,7 +6196,10 @@ mod tests {
         builds.name = "builds".to_owned();
         let fresh = super::ValueId(u32::try_from(builds.values.len()).expect("five values"));
         builds.values.push(crate::hir::Op {
-            kind: super::OpKind::ObjectNew { frame: false },
+            kind: super::OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty: builds.values[0].ty.clone(),
             origin: builds.origin.clone(),
         });

@@ -254,7 +254,7 @@ pub(super) fn prologue(program: &Emission<'_>, func: &Func, cold_copies: &ColdCo
                 OpKind::PromiseSubscribe { .. } => {
                     return Some(Slot::task(value, program.census.is_some()));
                 }
-                OpKind::ObjectNew { frame: true } => {
+                OpKind::ObjectNew { frame: true, .. } => {
                     let placed = object_placement(program, &op.ty)?;
                     (u64::from(placed.size), placed.align)
                 }

@@ -383,7 +383,7 @@ impl Uses {
             let detach = ValueId(u32::try_from(index).unwrap_or(u32::MAX));
             let made = matches!(
                 func.values[object.0 as usize].kind,
-                OpKind::ObjectNew { frame: false }
+                OpKind::ObjectNew { frame: false, .. }
             );
             let only_filled = self.of_value(*object).iter().all(|found| match *found {
                 Use::Op(reader) if reader == detach => true,
@@ -1128,7 +1128,7 @@ impl<'p, 's> Facts<'p, 's> {
     /// allocates repeatedly.
     fn allocating(&self, kind: &OpKind) -> (bool, bool) {
         match kind {
-            OpKind::ObjectNew { frame: false }
+            OpKind::ObjectNew { frame: false, .. }
             | OpKind::ArrayNew { .. }
             | OpKind::ConcatParts(_)
             | OpKind::Binary {
@@ -1885,11 +1885,12 @@ fn serve(func: &mut Func, site: &Site, root: &str) {
 }
 
 /// Place each cohort the memory analysis proved (`memory::cohort`): its
-/// handle made first in the block every iteration enters once, each selected
-/// allocation bracketed by `nts_region_enter` and `nts_region_leave` so it
-/// alone allocates in the region, and a hold in each block where what the
+/// handle made first in the block every iteration enters once, handed to each
+/// selected allocation as the home it names (`OpKind::ObjectNew` and
+/// `OpKind::ArrayNew`'s `region`), and held in each block where what the
 /// cohort made is last alive. Reference counting releases the handle after
-/// its last hold on every path, and that release is the reset.
+/// its last hold on every path, and that release is the reset. A selected
+/// append names the handle once counting is placed ([`name_region_appends`]).
 ///
 /// Applied to the revision the plan was solved on, before anything renumbers
 /// it. Returns how many allocations it placed.
@@ -1921,20 +1922,13 @@ pub(super) fn place_cohorts(program: &mut Program, plan: super::memory::CohortPl
         );
         func.blocks[cohort.open.0 as usize].ops.insert(0, handle);
         for member in &cohort.members {
-            let enter = push(func, "nts_region_enter", vec![handle], HirType::Void);
-            let leave = push(func, "nts_region_leave", vec![handle], HirType::Void);
-            let block = func
-                .blocks
-                .iter_mut()
-                .find(|block| block.ops.contains(&member.value))
-                .expect("a cohort member is an operation of its function");
-            let at = block
-                .ops
-                .iter()
-                .position(|op| *op == member.value)
-                .expect("found above");
-            block.ops.insert(at + 1, leave);
-            block.ops.insert(at, enter);
+            match &mut func.values[member.value.0 as usize].kind {
+                OpKind::ObjectNew { region, .. } | OpKind::ArrayNew { region, .. } => {
+                    *region = Some(handle);
+                }
+                // An append: it names the array it grows, a member above.
+                _ => {}
+            }
             placed += 1;
         }
         let read: FxHashSet<ValueId> = cohort.read.iter().copied().collect();
@@ -1958,30 +1952,105 @@ pub(super) fn place_cohorts(program: &mut Program, plan: super::memory::CohortPl
     placed
 }
 
+/// The appends that grow an array a cohort's region made, by name: each
+/// helper's form that names the region, which grows the array there. Each
+/// grows by doubling from four elements, and never frees the backing it
+/// leaves: the backings one array abandons sum to less than its last, which
+/// bounds what the region keeps for it (`memory::cohort`'s retention).
+pub const REGION_APPENDS: &[(&str, &str)] = &[
+    ("nts_array_push", "nts_array_push_in"),
+    ("nts_array_push_ref", "nts_array_push_ref_in"),
+    ("nts_array_push_value", "nts_array_push_value_in"),
+];
+
+/// The cohort region an operation names as its home: an allocation's
+/// `region`, which placement handed it, or the handle an append in the region
+/// names first.
+pub(super) fn named_region(kind: &OpKind) -> Option<ValueId> {
+    match kind {
+        OpKind::ObjectNew { region, .. } | OpKind::ArrayNew { region, .. } => *region,
+        OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            ..
+        } if REGION_APPENDS.iter().any(|(_, grows_in)| grows_in == name) => args.first().copied(),
+        _ => None,
+    }
+}
+
+/// Name the region on every append to an array a cohort's region made: the
+/// helper becomes its `_in` form, handed the handle first. Once counting is
+/// placed, so no pass before it has to learn a second name for an append
+/// (`own`'s consumed argument, the element and flow facts); the cohort's proof
+/// made every append to a member array name the allocation itself
+/// (`memory::cohort`), and the verifier holds every one to this form.
+/// Answers how many it named.
+pub(super) fn name_region_appends(program: &mut Program) -> usize {
+    let mut named = 0;
+    for func in &mut program.funcs {
+        let homes: FxHashMap<ValueId, ValueId> = func
+            .values
+            .iter()
+            .enumerate()
+            .filter_map(|(at, op)| match op.kind {
+                OpKind::ArrayNew {
+                    region: Some(region),
+                    ..
+                } => Some((ValueId(u32::try_from(at).unwrap_or(u32::MAX)), region)),
+                _ => None,
+            })
+            .collect();
+        if homes.is_empty() {
+            continue;
+        }
+        for op in &mut func.values {
+            let OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } = &mut op.kind
+            else {
+                continue;
+            };
+            let Some(&(_, named_in)) = REGION_APPENDS.iter().find(|(heap, _)| heap == name) else {
+                continue;
+            };
+            let Some(&region) = args.first().and_then(|array| homes.get(array)) else {
+                continue;
+            };
+            named_in.clone_into(name);
+            args.insert(0, region);
+            named += 1;
+        }
+    }
+    named
+}
+
 /// The values of a function that name only what a cohort's region made: each
-/// allocation between `nts_region_enter` and `nts_region_leave`, and each
-/// load out of one. A cohort's objects hold only each other
-/// (`memory::cohort`), so a load from one is one too. They are immortal:
+/// allocation that names a region (`OpKind::ObjectNew` and `OpKind::ArrayNew`'s
+/// `region`), and each load out of one. A cohort's objects hold only each
+/// other (`memory::cohort`), so a load from one is one too. They are immortal:
 /// ownership gives them no count, and nothing releases one, which could
 /// otherwise come after the region's reset.
 pub(super) fn region_local(func: &Func) -> FxHashSet<ValueId> {
-    let mut local = FxHashSet::default();
-    let is = |op: &ValueId, name: &str| {
-        matches!(&func.values[op.0 as usize].kind,
-            OpKind::Call { callee: Callee::External(called), .. } if called == name)
-    };
-    for block in &func.blocks {
-        let mut inside = false;
-        for op in &block.ops {
-            if is(op, "nts_region_enter") {
-                inside = true;
-            } else if is(op, "nts_region_leave") {
-                inside = false;
-            } else if inside && func.values[op.0 as usize].ty.is_counted() {
-                local.insert(*op);
-            }
-        }
-    }
+    let mut local: FxHashSet<ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .copied()
+        .filter(|op| {
+            matches!(
+                func.values[op.0 as usize].kind,
+                OpKind::ObjectNew {
+                    region: Some(_),
+                    ..
+                } | OpKind::ArrayNew {
+                    region: Some(_),
+                    ..
+                }
+            )
+        })
+        .collect();
     if local.is_empty() {
         return local;
     }
@@ -2086,7 +2155,13 @@ mod tests {
             ] {
                 let values = vec![
                     op(OpKind::Param(0), object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
+                        object(),
+                    ),
                     op(
                         OpKind::Erase {
                             value: ValueId(1),
@@ -2178,8 +2253,20 @@ mod tests {
         for filling in ["immortal", "region", "argument"] {
             let values = vec![
                 op(OpKind::Param(0), object()),
-                op(OpKind::ObjectNew { frame: false }, object()),
-                op(OpKind::ObjectNew { frame: false }, object()),
+                op(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    object(),
+                ),
+                op(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    object(),
+                ),
                 op(
                     OpKind::ConstString("Maximum call stack size exceeded".into()),
                     HirType::Managed(ManagedType::String),
@@ -2303,8 +2390,20 @@ mod tests {
             for fresh in [false, true] {
                 let values = vec![
                     op(OpKind::Param(0), object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
-                    op(OpKind::ObjectNew { frame: false }, object()),
+                    op(
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
+                        object(),
+                    ),
+                    op(
+                        OpKind::ObjectNew {
+                            frame: false,
+                            region: None,
+                        },
+                        object(),
+                    ),
                     op(
                         OpKind::Call {
                             callee: Callee::External(helper.to_owned()),

@@ -672,6 +672,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             ty,
             origin.clone(),
@@ -991,7 +992,10 @@ impl FuncBuilder<'_> {
             ));
         }
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty.clone(),
             origin.clone(),
         );

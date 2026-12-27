@@ -460,8 +460,8 @@ fn named(word: &str, kind: &OpKind) -> bool {
         return matches!(kind, OpKind::Call { callee: hir::Callee::External(name), .. } if name == helper);
     }
     match (word, kind) {
-        ("object.new.heap", OpKind::ObjectNew { frame }) => !frame,
-        ("object.new.frame", OpKind::ObjectNew { frame }) => *frame,
+        ("object.new.heap", OpKind::ObjectNew { frame, .. }) => !frame,
+        ("object.new.frame", OpKind::ObjectNew { frame, .. }) => *frame,
         (
             "str.fragment.int32",
             OpKind::StringFragment {

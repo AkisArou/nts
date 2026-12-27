@@ -688,6 +688,7 @@ mod tests {
                     OpKind::ArrayNew {
                         length: ValueId(1),
                         fill: ArrayFill::Holes,
+                        region: None,
                     },
                     HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER))),
                 ),

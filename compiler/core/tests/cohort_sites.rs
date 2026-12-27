@@ -81,6 +81,47 @@ fn makes_a_handle(prepared: &hir::Prepared, function: &str) -> bool {
         })
 }
 
+/// Whether an operation names a cohort's region as its home.
+fn names_a_region(kind: &hir::OpKind) -> bool {
+    match kind {
+        hir::OpKind::ObjectNew { region, .. } | hir::OpKind::ArrayNew { region, .. } => {
+            region.is_some()
+        }
+        hir::OpKind::Call {
+            callee: hir::Callee::External(name),
+            ..
+        } => hir::regions::REGION_APPENDS
+            .iter()
+            .any(|(_, grows_in)| grows_in == name),
+        _ => false,
+    }
+}
+
+/// For each body of `function`: how many allocations and how many appends
+/// name its cohort's region. No operation anywhere switches where other
+/// allocations go: the ambient region is the call regions' alone.
+fn homes(prepared: &hir::Prepared, function: &str) -> Vec<(usize, usize)> {
+    prepared
+        .program
+        .funcs
+        .iter()
+        .filter(|func| func.name == function || func.name.starts_with(&format!("{function}#")))
+        .map(|func| {
+            let kinds = || {
+                func.blocks
+                    .iter()
+                    .flat_map(|block| &block.ops)
+                    .map(|op| &func.values[op.0 as usize].kind)
+                    .filter(|kind| names_a_region(kind))
+            };
+            let appends = kinds()
+                .filter(|kind| matches!(kind, hir::OpKind::Call { .. }))
+                .count();
+            (kinds().count() - appends, appends)
+        })
+        .collect()
+}
+
 /// Every considered site of `function` stays on the heap, at least one for
 /// `obstacle`, and the function makes no handle.
 fn refused(prepared: &hir::Prepared, function: &str, obstacle: &str) {
@@ -106,6 +147,11 @@ fn a_batch_read_and_dropped_each_round_is_owned_by_its_round() {
     assert_eq!(verdicts.len(), 5, "{verdicts:#?}");
     assert!(verdicts.iter().all(Result::is_ok), "{verdicts:#?}");
     assert!(makes_a_handle(&prepared, "readsEachBatch"));
+    // Each member names the region it is made in: the array, each pair and
+    // both leaves, and the append that grows the array.
+    let homes = homes(&prepared, "readsEachBatch");
+    assert!(!homes.is_empty(), "{homes:?}");
+    assert!(homes.iter().all(|home| *home == (4, 1)), "{homes:?}");
 }
 
 #[test]
@@ -117,6 +163,9 @@ fn a_throw_out_of_a_batch_still_leaves_its_round_owned() {
         "{verdicts:#?}"
     );
     assert!(makes_a_handle(&prepared, "stopsInsideABatch"));
+    let homes = homes(&prepared, "stopsInsideABatch");
+    assert!(!homes.is_empty(), "{homes:?}");
+    assert!(homes.iter().all(|&(made, _)| made > 0), "{homes:?}");
 }
 
 #[test]
@@ -201,16 +250,17 @@ fn a_function_a_cohort_owns_is_never_also_a_served_call() {
         "{:?}",
         call.verdict
     );
-    // No call region's clone holds a cohort's window: one owner per site.
+    // No call region's clone allocates in a cohort's region: one owner per
+    // site.
     for func in &prepared.program.funcs {
-        let windows = func.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-            matches!(&func.values[op.0 as usize].kind,
-                    hir::OpKind::Call { callee: hir::Callee::External(name), .. }
-                    if name == "nts_region_enter")
-        });
+        let named = func
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .any(|op| names_a_region(&func.values[op.0 as usize].kind));
         assert!(
-            !(windows && func.name.contains("#region")),
-            "{} is a call region's clone with a cohort window",
+            !(named && func.name.contains("#region")),
+            "{} is a call region's clone with a cohort's allocation",
             func.name
         );
     }

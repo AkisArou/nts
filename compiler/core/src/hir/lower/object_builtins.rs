@@ -164,6 +164,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             ty,
             origin.clone(),
@@ -304,6 +305,7 @@ impl FuncBuilder<'_> {
                 OpKind::ArrayNew {
                     length,
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 element.clone(),
                 origin.clone(),
@@ -339,7 +341,10 @@ impl FuncBuilder<'_> {
         };
         let slots = [first.ty.clone(), second.ty.clone()];
         let built = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             element.clone(),
             origin.clone(),
         );
@@ -1045,6 +1050,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
+                region: None,
             },
             ty.clone(),
             origin.clone(),

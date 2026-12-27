@@ -523,7 +523,7 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         | OpKind::RefusedString
         | OpKind::ConstUndefined
         | OpKind::ClosureStatic
-        | OpKind::ObjectNew { .. }
+        | OpKind::ObjectNew { region: None, .. }
         | OpKind::GlobalGet(_)
         | OpKind::NativeLocal { .. }
         | OpKind::NativeSizeOf(_)
@@ -560,7 +560,16 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         OpKind::Retain(object) | OpKind::Release(object) | OpKind::Length(object) => {
             *object = of(*object);
         }
-        OpKind::ArrayNew { length, .. } => *length = of(*length),
+        OpKind::ObjectNew {
+            region: Some(region),
+            ..
+        } => *region = of(*region),
+        OpKind::ArrayNew { length, region, .. } => {
+            *length = of(*length);
+            if let Some(region) = region {
+                *region = of(*region);
+            }
+        }
         OpKind::FieldGet { object, .. } => *object = of(*object),
         OpKind::FieldSet { object, value, .. } => {
             *object = of(*object);

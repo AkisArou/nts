@@ -627,7 +627,10 @@ impl FuncBuilder<'_> {
         self.this = None;
         self.returns = ty.clone();
         let state = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             ty.clone(),
             origin.clone(),
         );

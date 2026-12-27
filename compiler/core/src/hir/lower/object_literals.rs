@@ -339,7 +339,14 @@ impl FuncBuilder<'_> {
         let ty = HirType::Managed(ManagedType::Object(type_id));
         let layout = self.layout_of(id, type_id)?;
         let origin = self.origin(id);
-        let object = self.push(OpKind::ObjectNew { frame: false }, ty, origin.clone());
+        let object = self.push(
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            ty,
+            origin.clone(),
+        );
 
         // Source order, since an initializer may have effects and they happen
         // where the author wrote them. The *field index* is what puts them in

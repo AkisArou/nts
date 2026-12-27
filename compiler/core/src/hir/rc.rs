@@ -825,7 +825,7 @@ fn count_ops(
                 // already given up what it held.
             } else if matches!(
                 func.values[stored.0 as usize].kind,
-                OpKind::ObjectNew { frame: true }
+                OpKind::ObjectNew { frame: true, .. }
             ) {
                 // Neither: its fields are released where its frame ends.
             } else if (own::owned(func, layouts, *stored) || map.owns(*stored))
@@ -1449,7 +1449,7 @@ fn release_value(
     }
     if !matches!(
         func.values[value.0 as usize].kind,
-        OpKind::ObjectNew { frame: true }
+        OpKind::ObjectNew { frame: true, .. }
     ) {
         release(func, ops, value, report);
         return;
@@ -1615,7 +1615,13 @@ mod tests {
         let values = vec![
             op(OpKind::Param(0), number()),                           // %0
             call("nts_number_to_string", vec![ValueId(0)], string()), // %1  owned
-            op(OpKind::ObjectNew { frame: true }, cell.clone()),      // %2  the cell
+            op(
+                OpKind::ObjectNew {
+                    frame: true,
+                    region: None,
+                },
+                cell.clone(),
+            ), // %2  the cell
             op(
                 OpKind::FieldSet {
                     object: ValueId(2),
@@ -1723,7 +1729,13 @@ mod tests {
         func.values = vec![
             op(OpKind::Param(0), number()),
             call("nts_number_to_string", vec![ValueId(0)], string()),
-            op(OpKind::ObjectNew { frame: true }, cell.clone()),
+            op(
+                OpKind::ObjectNew {
+                    frame: true,
+                    region: None,
+                },
+                cell.clone(),
+            ),
             op(
                 OpKind::FieldSet {
                     object: ValueId(2),
@@ -1736,6 +1748,7 @@ mod tests {
                 OpKind::ArrayNew {
                     length: ValueId(0),
                     fill: ArrayFill::Holes,
+                    region: None,
                 },
                 array,
             ),
@@ -2547,9 +2560,27 @@ mod tests {
             let func = &mut program.funcs[0];
             func.values = vec![
                 op(OpKind::Param(0), number()),
-                op(OpKind::ObjectNew { frame: false }, node.clone()),
-                op(OpKind::ObjectNew { frame: false }, node.clone()),
-                op(OpKind::ObjectNew { frame: false }, node.clone()),
+                op(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    node.clone(),
+                ),
+                op(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    node.clone(),
+                ),
+                op(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    node.clone(),
+                ),
                 op(
                     OpKind::FieldSet {
                         object: ValueId(2),

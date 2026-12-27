@@ -693,7 +693,10 @@ mod tests {
                 vec![
                     OpKind::Param(0),
                     OpKind::ConstString("Invalid string length".into()),
-                    OpKind::ObjectNew { frame: false },
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
                     OpKind::FieldSet {
                         object: ValueId(2),
                         field: 0,

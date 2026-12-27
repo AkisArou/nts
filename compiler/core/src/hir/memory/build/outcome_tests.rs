@@ -13,6 +13,14 @@ fn transfer_program(transfers: bool) -> Program {
     transfer_program_for(transfers, crate::hir::EntryUnwind::Resuming)
 }
 
+/// An object made on the heap.
+fn heap_object() -> OpKind {
+    OpKind::ObjectNew {
+        frame: false,
+        region: None,
+    }
+}
+
 fn transfer_program_for(transfers: bool, unwind: crate::hir::EntryUnwind) -> Program {
     let cell_id = TypeId(SYNTHETIC_CELLS);
     let env_id = TypeId(SYNTHETIC_CLOSURES);
@@ -23,20 +31,20 @@ fn transfer_program_for(transfers: bool, unwind: crate::hir::EntryUnwind) -> Pro
     let mut caller = function(
         "root#init".into(),
         vec![
-            OpKind::ObjectNew { frame: false },
-            OpKind::ObjectNew { frame: false },
+            heap_object(),
+            heap_object(),
             OpKind::FieldSet {
                 object: ValueId(0),
                 field: 0,
                 value: ValueId(1),
             },
-            OpKind::ObjectNew { frame: false },
+            heap_object(),
             OpKind::FieldSet {
                 object: ValueId(3),
                 field: 0,
                 value: ValueId(0),
             },
-            OpKind::ObjectNew { frame: false },
+            heap_object(),
             OpKind::Erase {
                 value: ValueId(0),
                 absent: Absent::Impossible,

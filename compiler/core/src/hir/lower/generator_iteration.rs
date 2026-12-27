@@ -559,7 +559,10 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let object = self.push(
-            OpKind::ObjectNew { frame: false },
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
             HirType::Managed(ManagedType::Object(result)),
             origin.clone(),
         );

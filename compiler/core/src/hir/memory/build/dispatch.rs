@@ -436,7 +436,10 @@ mod tests {
         };
         let mut kinds = Vec::new();
         for call in 0..calls {
-            kinds.push(OpKind::ObjectNew { frame: false });
+            kinds.push(OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            });
             kinds.push(OpKind::Call {
                 callee: callee.clone(),
                 args: vec![ValueId(u32::try_from(2 * call).expect("test value"))],

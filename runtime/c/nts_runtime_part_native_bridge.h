@@ -245,15 +245,16 @@ void nts_region_keep(NtsHeader *box, NtsHeader *value) {
  * The compiler proves that every object a set of allocation sites makes in
  * one activation (one iteration of a loop) dies together, and that nothing
  * outlives the activation's end that could reach one (`hir::memory`'s cohort
- * plan). It makes this box where the activation begins, brackets each
- * selected allocation (and each growth of a selected array's elements) with
- * `nts_region_enter` and `nts_region_leave`, and holds the box after every
- * use of what the cohort made; the box's death resets the region, once per
- * activation, on every path. Only the bracketed operations allocate here:
- * every other allocation in the activation keeps its own home. */
+ * plan). It makes this box where the activation begins, hands it to each
+ * selected allocation site (`nts_object_new_in`, `nts_array_new_in` and the
+ * appends that grow a selected array, `nts_array_push_in` and its family),
+ * and holds the box after every use of what the cohort made; the box's death
+ * resets the region, once per activation, on every path. The region is never
+ * active: only the sites that name it allocate there, and every other
+ * allocation in the activation keeps its own home. */
 NtsHeader *nts_region_cohort(void) {
   /* The box is a heap object: made in an active region it would be immortal
-   * and never reset. The compiler brackets only allocations, never this. */
+   * and never reset. */
   if (nts_env->region) {
     fprintf(stderr, "nts: a cohort's handle was made inside an active "
                     "region\n");
@@ -264,14 +265,6 @@ NtsHeader *nts_region_cohort(void) {
   box->free = nts_region_box_free;
   box->data = 0;
   return (NtsHeader *)box;
-}
-
-void nts_region_enter(NtsHeader *box) {
-  nts_region_activate((NtsRegion *)((NtsBoxed *)box)->boxed);
-}
-
-void nts_region_leave(NtsHeader *box) {
-  nts_region_suspend((NtsRegion *)((NtsBoxed *)box)->boxed);
 }
 
 #if NTS_POISON
@@ -309,8 +302,6 @@ void nts_region_keep(NtsHeader *box, NtsHeader *value) {
   (void)value;
 }
 NtsHeader *nts_region_cohort(void) { return NULL; }
-void nts_region_enter(NtsHeader *box) { (void)box; }
-void nts_region_leave(NtsHeader *box) { (void)box; }
 #endif
 
 /* Nothing, and that is the point: a use of the box that the backends render as

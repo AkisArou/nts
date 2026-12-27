@@ -4234,6 +4234,9 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     // writes rather than from a call in the program.
     "nts_program_start",
     "nts_array_new",
+    // The forms that name a cohort's region (`OpKind::ArrayNew`'s `region`).
+    "nts_array_new_in",
+    "nts_array_new_uninitialized_in",
     // Length of erased array storage is emitted directly from the operation.
     "nts_array_length",
     // The view trio. Emitted as raw IR from `index_lines` rather than as HIR
@@ -4274,6 +4277,7 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     "nts_index_fn",
     "nts_is_class",
     "nts_object_new",
+    "nts_object_new_in",
     // The end of a typed release's death (`typed_releases`).
     "nts_object_reclaim",
     "nts_max_fn",
@@ -6063,16 +6067,22 @@ fn allocation(
     let op = &func.values[value.0 as usize];
     let out = out.to_owned();
     Ok(match &op.kind {
-        OpKind::ArrayNew { length, fill } => {
+        OpKind::ArrayNew {
+            length,
+            fill,
+            region,
+        } => {
             let HirType::Managed(nts_core::hir::ManagedType::Array(element)) = &op.ty else {
                 return Err(refuse(func, "an array of something with no element type"));
             };
             // Two entry points rather than a flag, so the branch is taken here
-            // rather than once per allocation at run time.
-            let allocate = if fill.zeroed() {
-                "@nts_array_new"
-            } else {
-                "@nts_array_new_uninitialized"
+            // rather than once per allocation at run time; each with a form
+            // that names the cohort region it allocates in.
+            let allocate = match (fill.zeroed(), region.is_some()) {
+                (true, false) => "@nts_array_new",
+                (false, false) => "@nts_array_new_uninitialized",
+                (true, true) => "@nts_array_new_in",
+                (false, true) => "@nts_array_new_uninitialized_in",
             };
             let descriptor = if let Some(at) = typed_array_element(program, element) {
                 typed_array_descriptor(&program.layouts[at])
@@ -6092,21 +6102,27 @@ fn allocation(
                 format!("@nts_desc_arr_{}", element_tag(element))
             };
             let mut before = Vec::new();
+            let mut operands: Vec<Operand<'_>> = region
+                .iter()
+                .map(|region| Operand::new("ptr", name(*region)))
+                .collect();
+            operands.push(Operand::new("ptr", descriptor));
             let count = helper_operand(
                 func,
                 &out,
                 allocate.trim_start_matches('@'),
-                1,
+                operands.len(),
                 *length,
                 &mut before,
             )?;
+            operands.push(count);
             before.push(format!(
                 "{out} = {}",
                 runtime_call::call(
                     Site::function(func),
                     platform,
                     allocate.trim_start_matches('@'),
-                    &[Operand::new("ptr", descriptor), count]
+                    &operands
                 )?
             ));
             before.join("\n  ")
@@ -6169,7 +6185,7 @@ fn allocation(
         | OpKind::PromiseSubscribe { .. } => {
             return suspension(program, func, value, &out, platform);
         }
-        OpKind::ObjectNew { frame } => {
+        OpKind::ObjectNew { frame, region } => {
             let HirType::Managed(nts_core::hir::ManagedType::Object(id)) = &op.ty else {
                 return Err(refuse(
                     func,
@@ -6185,18 +6201,27 @@ fn allocation(
                 .ok_or_else(|| refuse(func, "an object whose fields cannot be placed"))?;
             // The class being constructed, not the shape it shares.
             let tag = descriptor_for(program, layout, Some(*id));
-            if *frame {
-                frame_object(func, layout, &placed, &tag, &out)?
-            } else {
-                format!(
-                    "{out} = {runtime_0}",
-                    runtime_0 = runtime_call::call(
+            let descriptor = Operand::new("ptr", format!("@nts_desc_{tag}"));
+            match region {
+                _ if *frame => frame_object(func, layout, &placed, &tag, &out)?,
+                Some(region) => format!(
+                    "{out} = {}",
+                    runtime_call::call(
+                        Site::function(func),
+                        platform,
+                        "nts_object_new_in",
+                        &[Operand::new("ptr", name(*region)), descriptor]
+                    )?
+                ),
+                None => format!(
+                    "{out} = {}",
+                    runtime_call::call(
                         Site::function(func),
                         platform,
                         "nts_object_new",
-                        &[Operand::new("ptr", format!("@nts_desc_{tag}"))]
+                        &[descriptor]
                     )?
-                )
+                ),
             }
         }
         other => {

@@ -89,6 +89,14 @@ pub(super) fn fixture() -> Func {
     func
 }
 
+/// An object on the heap: neither in the frame nor in a cohort's region.
+fn heap_object() -> OpKind {
+    OpKind::ObjectNew {
+        frame: false,
+        region: None,
+    }
+}
+
 fn observe(state: &mut Fresh, func: &Func, id: u32) {
     let id = ValueId(id);
     state.observe(
@@ -114,7 +122,7 @@ fn explicit_null_is_killed_by_a_write_through_an_unknown_alias() {
 #[test]
 fn a_confined_allocation_write_keeps_a_parameters_null_field() {
     let mut func = fixture();
-    func.values[1].kind = OpKind::ObjectNew { frame: false };
+    func.values[1].kind = heap_object();
     let mut state = Fresh::default();
     observe(&mut state, &func, 1);
     observe(&mut state, &func, 3);
@@ -127,7 +135,7 @@ fn a_confined_allocation_write_keeps_a_parameters_null_field() {
 
 fn an_alias_of_a_confined_allocation_loses_its_null(phi: bool) {
     let mut func = fixture();
-    func.values[1].kind = OpKind::ObjectNew { frame: false };
+    func.values[1].kind = heap_object();
     if phi {
         func.blocks = vec![
             Block {
@@ -183,7 +191,7 @@ fn a_phi_alias_of_a_confined_allocation_loses_its_null() {
 #[test]
 fn storing_an_allocation_into_a_parameter_ends_its_confinement() {
     let mut func = fixture();
-    func.values[1].kind = OpKind::ObjectNew { frame: false };
+    func.values[1].kind = heap_object();
     for kind in [
         OpKind::FieldSet {
             object: ValueId(0),
@@ -314,7 +322,7 @@ fn a_phi_rebinds_the_fact_and_drops_the_previous_iterations_value() {
 
 fn forwarded_fresh_fixture() -> Func {
     let mut func = fixture();
-    func.values[0].kind = OpKind::ObjectNew { frame: false };
+    func.values[0].kind = heap_object();
     func.values[4].kind = OpKind::FieldSet {
         object: ValueId(5),
         field: 0,
@@ -399,7 +407,7 @@ fn field_write(object: u32) -> OpKind {
 #[test]
 fn simultaneous_phi_swap_carries_the_old_identities_before_rebinding() {
     let mut func = two_phi_fixture();
-    func.values[1].kind = OpKind::ObjectNew { frame: false };
+    func.values[1].kind = heap_object();
     let ceiling = Aliases::of(&func);
     let mut state = Fresh::default();
     observe(&mut state, &func, 0);
@@ -454,7 +462,7 @@ fn reallocating_one_view_preserves_the_other_views_old_identity() {
 #[test]
 fn a_branch_allocation_meeting_an_occupied_older_alias_keeps_its_release() {
     let mut func = two_phi_fixture();
-    func.values[1].kind = OpKind::ObjectNew { frame: false };
+    func.values[1].kind = heap_object();
     // The join's first parameter can be either allocation.
     func.blocks[0].terminator = Terminator::Branch {
         cond: ValueId(6),
@@ -537,6 +545,7 @@ fn advancing_array() -> Func {
             OpKind::ArrayNew {
                 length: ValueId(0),
                 fill: hir::ArrayFill::Holes,
+                region: None,
             },
             array,
         ),
@@ -551,7 +560,7 @@ fn advancing_array() -> Func {
             },
             HirType::Bool,
         ),
-        (OpKind::ObjectNew { frame: false }, entry),
+        (heap_object(), entry),
         (
             OpKind::ArraySet {
                 array: ValueId(1),
@@ -1095,7 +1104,7 @@ fn an_erased_globals_old_type_can_reenter_when_the_new_value_is_managed() {
 #[test]
 fn an_identity_preserving_view_cannot_leave_original_freshness_authoritative() {
     let mut func = fixture();
-    func.values[0].kind = OpKind::ObjectNew { frame: false };
+    func.values[0].kind = heap_object();
     func.values[5].kind = OpKind::Convert(ValueId(0));
     func.values[4].kind = field_write(5);
     let mut state = Fresh::default();

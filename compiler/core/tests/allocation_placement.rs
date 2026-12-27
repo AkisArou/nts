@@ -67,7 +67,7 @@ fn placements(program: &hir::Program, export: &str) -> Vec<bool> {
         .iter()
         .flat_map(|block| &block.ops)
         .filter_map(|value| match func.values[value.0 as usize].kind {
-            OpKind::ObjectNew { frame } => Some(frame),
+            OpKind::ObjectNew { frame, .. } => Some(frame),
             _ => None,
         })
         .collect()

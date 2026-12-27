@@ -49,7 +49,7 @@ fn host_gc_keeps_logical_layouts_without_native_placement_or_counting() {
             assert!(
                 !matches!(
                     op.kind,
-                    OpKind::ObjectNew { frame: true }
+                    OpKind::ObjectNew { frame: true, .. }
                         | OpKind::Call { frame: Some(_), .. }
                         | OpKind::Retain(_)
                         | OpKind::Release(_)
