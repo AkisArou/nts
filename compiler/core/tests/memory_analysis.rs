@@ -1282,6 +1282,211 @@ fn inline_for(name: &str, source: &str, provider: Memory) -> Report {
     report
 }
 
+fn assert_merged_planner_home(prepared: &hir::Prepared, frame: bool) -> &hir::memory::Site {
+    prepared.check().expect("the planner verifies");
+    let report = prepared.memory.as_ref().expect("requested report");
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    let sites: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|site| {
+            site.id.function == "execute" && site.id.storage == hir::memory::Storage::Object
+        })
+        .collect();
+    let dedicated = Limits::default().contexts_per_function;
+    assert_eq!(sites.len(), dedicated + 1);
+    let site = sites
+        .into_iter()
+        .find(|site| report.context(site.context_id).unwrap().merged)
+        .expect("arrivals exceeded the context limit");
+    let entry = report
+        .context_views()
+        .find(|context| context.root && context.function == "work")
+        .expect("work has an entry context");
+    let work = prepared
+        .program
+        .funcs
+        .iter()
+        .find(|f| f.name == "work")
+        .unwrap();
+    let calls: Vec<_> = work
+        .blocks
+        .iter()
+        .flat_map(|block| block.ops.iter().copied())
+        .filter(|&op| {
+            matches!(&work.value(op).kind, hir::OpKind::Call {
+                callee: hir::Callee::Direct(target), ..
+            } if target == "execute")
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        dedicated + 2,
+        "two calls exceed the context limit"
+    );
+    let merged_calls: Vec<_> = report
+        .context_arrivals()
+        .filter(|arrival| arrival.parent == entry.id && arrival.child == site.context_id)
+        .map(|arrival| arrival.operation)
+        .collect();
+    assert_eq!(merged_calls.len(), 2);
+    assert!(
+        calls[dedicated..]
+            .iter()
+            .all(|op| merged_calls.contains(op))
+    );
+    if frame {
+        assert_eq!(site.home, Home::Frame, "{site:?}");
+    } else {
+        assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
+    }
+
+    let execute = prepared
+        .program
+        .funcs
+        .iter()
+        .find(|function| function.name == site.id.function)
+        .expect("the planner body was emitted");
+    assert!(
+        matches!(
+            execute.value(hir::ValueId(site.id.value)).kind,
+            hir::OpKind::ObjectNew { frame: actual, .. } if actual == frame
+        ),
+        "{site:?}"
+    );
+    site
+}
+
+#[test]
+fn a_merged_planner_context_frames_scratch_until_an_override_publishes_it() {
+    for (fixture, frame) in [
+        ("a-virtual-callback-in-a-planner-loop-keeps-its-frame", true),
+        (
+            "a-virtual-callback-in-a-planner-loop-keeps-its-frame-control",
+            false,
+        ),
+    ] {
+        let snapshot = snapshot(fixture);
+        for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+            let prepared = prepare_memory_snapshot(&snapshot, Memory::ReferenceCounting, backend);
+            let site = assert_merged_planner_home(&prepared, frame);
+            let execute = prepared
+                .program
+                .funcs
+                .iter()
+                .find(|function| function.name == site.id.function)
+                .unwrap();
+            assert!(
+                execute
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.ops)
+                    .any(|&op| {
+                        matches!(
+                            execute.value(op).kind,
+                            hir::OpKind::Call {
+                                callee: hir::Callee::Virtual { .. },
+                                ..
+                            }
+                        )
+                    }),
+                "the planner must still make a virtual call"
+            );
+            if !frame {
+                assert!(
+                    site.obligations.iter().any(|reason| {
+                        matches!(reason, Reason::Outside(place) if place.starts_with("module slot "))
+                    }),
+                    "{site:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_second_merged_arrival_can_publish_scratch_through_its_holder() {
+    for (last_holder, frame) in [("null", true), ("published", false)] {
+        let source = format!(
+            "{LOOP_BOX}
+class Holder {{
+  scratch: Box | null = null;
+}}
+const published = new Holder();
+
+function read(scratch: Box, n: number): number {{
+  let total = 0;
+  for (let i = 0; i < n; i++) total += scratch.value + (i & 1);
+  return total;
+}}
+
+function execute(n: number, holder: Holder | null): number {{
+  const scratch = new Box(n);
+  if (holder !== null) holder.scratch = scratch;
+  return read(scratch, 2 + (n & 1));
+}}
+
+export function work(n: number): number {{
+  const total = execute(n, null) + execute(n + 1, null) + execute(n + 2, null)
+    + execute(n + 3, null) + execute(n + 4, null) + execute(n + 5, {last_holder});
+  const seen = published.scratch;
+  published.scratch = null;
+  return total + (seen === null ? 0 : seen.value);
+}}
+"
+        );
+        let snapshot = inline_snapshot("merged-planner-holder", &source);
+        for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+            let prepared = prepare_memory_snapshot(&snapshot, Memory::NoGc, backend);
+            let site = assert_merged_planner_home(&prepared, frame);
+            if !frame {
+                assert!(site.obligations.iter().any(|reason| {
+                    matches!(reason, Reason::Outside(place) if place.starts_with("module slot "))
+                }), "{site:?}");
+                let report = prepared.memory.as_ref().unwrap();
+                for dedicated in report.sites.iter().filter(|candidate| {
+                    candidate.id == site.id && candidate.context_id != site.context_id
+                }) {
+                    assert_eq!(dedicated.home, Home::Frame, "{dedicated:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_merged_planner_context_keeps_a_site_with_an_older_live_instance_on_the_heap() {
+    let source = format!(
+        "{LOOP_BOX}
+function execute(n: number): number {{
+  let last: Box | null = null;
+  let total = 0;
+  for (let i = 0; i < n; i++) {{
+    const made = new Box(i);
+    if (last !== null) total += last.value;
+    last = made;
+  }}
+  return total;
+}}
+
+export function work(n: number): number {{
+  return execute(n) + execute(n + 1) + execute(n + 2)
+    + execute(n + 3) + execute(n + 4) + execute(n + 5);
+}}
+"
+    );
+    let snapshot = inline_snapshot("merged-planner-overlap", &source);
+    for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+        let prepared = prepare_memory_snapshot(&snapshot, Memory::NoGc, backend);
+        let site = assert_merged_planner_home(&prepared, false);
+        assert_eq!(site.retention_frontier, format!("frame {}", site.context));
+        assert!(
+            site.obligations.contains(&Reason::RepeatedInstances),
+            "{site:?}"
+        );
+    }
+}
+
 const ACTIVATION_WALK: &str = r"
 class Item {
     next: Item | null = null;
@@ -1605,13 +1810,21 @@ fn inline_prepared(
     backend: hir::backend::Backend,
 ) -> hir::Prepared {
     let snapshot = inline_snapshot(name, source);
+    prepare_memory_snapshot(&snapshot, provider, backend)
+}
+
+fn prepare_memory_snapshot(
+    snapshot: &nts_semantic_schema::SemanticSnapshot,
+    provider: Memory,
+    backend: hir::backend::Backend,
+) -> hir::Prepared {
     let roots = ["work".to_owned(), hir::lower::MODULE_INIT.to_owned()];
     let options = hir::Options {
         provider,
         roots: hir::reachable::Roots::Entry(&roots),
         ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
     };
-    hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
+    hir::RawProgram::lower(snapshot, options.entry_files, options.foreign)
         .into_unverified_with_memory(&hir::PreparationOptions::from(&options))
 }
 

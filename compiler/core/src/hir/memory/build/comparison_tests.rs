@@ -78,15 +78,19 @@ fn model(n: usize, recursive: bool) -> (Report, Program, rustc_hash::FxHashMap<S
     )
 }
 
+fn merged_site(report: &Report) -> &super::super::Site {
+    report
+        .sites
+        .iter()
+        .find(|site| report.context(site.context_id).unwrap().merged)
+        .expect("third and fourth arrivals merge")
+}
+
 #[test]
 fn merged_context_keeps_all_actual_variants() {
     let (mut report, program, clones) = model(4, false);
     report.compare_legacy(&program, Memory::ReferenceCounting, &clones, &[], &[]);
-    let merged = report
-        .sites
-        .iter()
-        .find(|site| site.obligations.contains(&Reason::ContextBudget))
-        .expect("third/fourth arrivals merge");
+    let merged = merged_site(&report);
     assert_eq!(merged.legacy, ["call-region", "heap"]);
     assert_eq!(merged.legacy_variants.len(), 2);
     assert!(merged.legacy_unknown.is_none());
@@ -101,11 +105,7 @@ fn missing_arrival_does_not_erase_a_known_variant() {
     };
     *callee = Callee::Direct("unavailable-body".to_owned());
     report.compare_legacy(&program, Memory::ReferenceCounting, &clones, &[], &[]);
-    let merged = report
-        .sites
-        .iter()
-        .find(|site| site.obligations.contains(&Reason::ContextBudget))
-        .expect("merged context");
+    let merged = merged_site(&report);
     assert_eq!(merged.legacy_variants.len(), 1);
     assert_eq!(merged.legacy_variants[0].home, "call-region");
     assert!(
@@ -192,11 +192,7 @@ fn a_consuming_entry_resolves_the_moved_body_without_region_ownership() {
     program.funcs.push(body);
     verify::verify(&program).expect("the borrowed adapter and its moved body verify");
     report.compare_legacy(&program, Memory::ReferenceCounting, &clones, &entries, &[]);
-    let merged = report
-        .sites
-        .iter()
-        .find(|site| site.obligations.contains(&Reason::ContextBudget))
-        .unwrap();
+    let merged = merged_site(&report);
     assert_eq!(merged.legacy, ["call-region", "frame"]);
     assert!(
         merged
@@ -246,11 +242,7 @@ fn slot_entry_lineage_keeps_heap_and_frame_without_region_authority() {
                 .all(|variant| variant.home != "call-region")
         );
         assert_eq!(report.legacy_clones, []);
-        let merged = report
-            .sites
-            .iter()
-            .find(|site| site.obligations.contains(&Reason::ContextBudget))
-            .unwrap();
+        let merged = merged_site(&report);
         assert_eq!(
             merged.legacy,
             if frame {

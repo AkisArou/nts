@@ -1,0 +1,5 @@
+ideal 20
+allocated 15
+because The planner releases each of the 15 scratch objects.
+because The publishing override retains its argument and releases the old slot twice.
+because The caller releases the last published object after reading it.

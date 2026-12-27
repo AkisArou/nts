@@ -5810,11 +5810,9 @@ impl<'p> Builder<'p> {
                 }
             }
         }
-        // Context merging unions every known caller's actual arguments. It
-        // does not create a foreign entry or an unseen writer. Allocations in
-        // the merged context still receive Heap(ContextBudget), and no return
-        // from it grants a caller-specific lifetime promise: at most the
-        // callers' longest common chain bounds it (`merged_chains`).
+        // Context merging unions every known caller's actual arguments.
+        // A return is bounded by at most their longest common chain
+        // (`merged_chains`).
         at
     }
 
@@ -8934,7 +8932,12 @@ impl<'p> Builder<'p> {
         for ((allocation, reasons), repetition) in
             self.allocations.iter().zip(&mut reasons).zip(&repetitions)
         {
-            if allocation.fallback {
+            // A merged context can prove a frame without a caller-specific
+            // lifetime promise. Its union must still prove activation
+            // locality and, for a loop, that its instances do not overlap.
+            if allocation.fallback
+                && (repetition.is_some() || !activation.contains(&allocation.activation_key()))
+            {
                 reasons.insert(Reason::ContextBudget);
             }
             if repetition.is_some() {

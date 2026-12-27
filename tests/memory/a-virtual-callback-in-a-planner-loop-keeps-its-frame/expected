@@ -1,0 +1,3 @@
+ideal 0
+allocated 0
+because The planner's scratch object dies before the next iteration on every arrival.
