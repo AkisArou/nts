@@ -181,7 +181,7 @@ claim reads the wrong bytes. Today's behaviour, case by case:
 | a key never written, read from a `Record<string, T>` | `undefined` | read as a present `T`: `=== undefined` answers false (`tests/outcomes/an-absent-record-key-compares-as-present`), and a number or boolean read stops by name | L4 |
 | a `var` read before its assignment | `undefined` | at module scope a wrong answer (`tests/outcomes/a-var-read-before-its-declaration`); through a closure, a stop by name | L4 |
 | a `Sub[]` widened to `Base[]`, then given a `Base` | the `Base` behaves as a `Base` | widening between different element layouts is refused (NTS1001) on every backend; between equal layouts, C and LLVM call the `Base` as a `Sub` (`tests/outcomes/a-base-pushed-through-a-covariant-array-dispatches-as-the-subclass`), and the JVM declines (NTS4001) | L5, [decided](#decisions) |
-| a `Map<K, number>` passed as a `Map<K, unknown>`, which stores a string | the string reads back as a string | read back through the narrow type as a number, on every backend and in every way a Map or Set is read (`tests/outcomes/a-string-stored-through-a-widened-number-map-reads-as-a-number`) | [decided](#decisions) |
+| a `Map<K, number>` passed as a `Map<K, unknown>`, which stores a string | the string reads back as a string | a read in a walk (`forEach`, `for`-`of`, `keys`, `values`, `entries`) is a claim the contents proof must license: proved, it reads at the narrow type; not proved, it keeps its run-time type, so `String` and `typeof` answer from its tag (`tests/outcomes/a-string-stored-through-a-widened-number-map-reads-as-a-number`), and a use that needs the narrow type, such as arithmetic or a `number` parameter, tests the tag and stops by name (`tests/outcomes/a-string-in-a-widened-number-map-stops-at-arithmetic`, `tests/outcomes/a-string-in-a-widened-number-map-stops-at-a-number-parameter`). A `get` narrowed past its `undefined` test, and an array copied out of the walk (`tests/outcomes/a-widened-map-read-through-its-original-view-copy`), still read the payload as the narrow type | [decided](#decisions) |
 | an erased value asserted to the wrong type, by `as`, a type predicate or an assertion function | reads on | `TypeError` or a stop by name (casts, above) | L6, [decided](#decisions) |
 | a `this` that is not the declared `this:` type | reads on | stops by name ([functions.md](functions.md#this)) | L14, [decided](errors.md#decisions) |
 
@@ -226,7 +226,9 @@ Until each case meets the policy, a wrong answer that runs is recorded under
   once the `Map` and `Set` version has landed and its cost is measured: a
   `number[]` widened to `unknown[]` is then accepted, its storage chosen after
   every alias is seen, and the NTS1001 refusal goes (10-28,
-  [log](../records/notebooks/decisions-log.md#language-10-28)). Not built.
+  [log](../records/notebooks/decisions-log.md#language-10-28)). Built for a
+  `Map` or `Set` walk's reads; not built for `get`, a copy into an array, or
+  arrays.
 - **A member read on `any` or `unknown` by a key known only at run time** goes
   through a table of member names per type, found through the value's
   run-time descriptor, while typed code stays direct; it is what untyped JSON
