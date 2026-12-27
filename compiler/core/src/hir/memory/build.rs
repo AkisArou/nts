@@ -9291,6 +9291,7 @@ impl<'p> Builder<'p> {
             verdicts: cohort_verdicts,
         } = self.cohorts(
             provider,
+            &fences,
             &lifetimes.bounds,
             &site_reasons,
             &held,

@@ -12,6 +12,10 @@ use crate::repo_input;
 use nts_core::hir::{self, Memory, memory::Home};
 
 fn prepared() -> hir::Prepared {
+    prepared_for(hir::backend::Backend::C)
+}
+
+fn prepared_for(backend: hir::backend::Backend) -> hir::Prepared {
     let project = Utf8PathBuf::try_from(repo_input::project(
         "tests/programs/loop-iterations-a-region-could-own",
     ))
@@ -24,10 +28,7 @@ fn prepared() -> hir::Prepared {
     let options = hir::Options {
         provider: Memory::ReferenceCounting,
         roots: hir::reachable::Roots::EveryExport,
-        ..hir::Options::new(
-            nts_core::hir::backend::Backend::C,
-            nts_core::hir::EntryUnwind::Terminal,
-        )
+        ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
     };
     let prepared = hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
         .into_unverified_with_memory(&hir::PreparationOptions::from(&options));
@@ -166,6 +167,30 @@ fn a_throw_out_of_a_batch_still_leaves_its_round_owned() {
     let homes = homes(&prepared, "stopsInsideABatch");
     assert!(!homes.is_empty(), "{homes:?}");
     assert!(homes.iter().all(|&(made, _)| made > 0), "{homes:?}");
+}
+
+#[test]
+fn every_repeated_instance_needs_a_guaranteed_store_into_its_batch() {
+    for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+        let prepared = prepared_for(backend);
+        assert!(makes_a_handle(&prepared, "readsEachBatch"));
+        refused(&prepared, "skipsOneLeafStore", "may be skipped");
+        refused(
+            &prepared,
+            "catchesBeforeStore",
+            "unsealed body outcome: beforeStore",
+        );
+        refused(
+            &prepared,
+            "joinsBeforeStore",
+            "outside the allocation's straight-line block",
+        );
+        refused(
+            &prepared,
+            "dropsIndependentBatches",
+            "independent batch arrays",
+        );
+    }
 }
 
 #[test]

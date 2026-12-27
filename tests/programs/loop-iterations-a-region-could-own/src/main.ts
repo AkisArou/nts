@@ -25,6 +25,16 @@ class Pair {
   ) {}
 }
 
+class ConditionalPair {
+  left!: Leaf;
+  right: Leaf;
+
+  constructor(left: Leaf, right: Leaf, keepLeft: boolean) {
+    if (keepLeft) this.left = left;
+    this.right = right;
+  }
+}
+
 class Holder {
   batch: Pair[] = [];
 }
@@ -44,6 +54,89 @@ export function readsEachBatch(count: number): number {
     for (let i = 0; i < xs.length; i++) {
       total = (total + xs[i]!.left.value + xs[i]!.right.value) | 0;
     }
+  }
+  return total;
+}
+
+// The same batch as readsEachBatch, but the left leaf can die in the constructor.
+export function skipsOneLeafStore(count: number): number {
+  const size = bounded(count);
+  let total = 0;
+  for (let round = 0; round < 4; round++) {
+    const xs: ConditionalPair[] = [];
+    for (let i = 0; i < size; i++) {
+      xs.push(new ConditionalPair(new Leaf(round + i), new Leaf(round - i), (i & 1) === 0));
+    }
+    for (let i = 0; i < xs.length; i++) {
+      total = (total + xs[i]!.right.value + ((i & 1) === 0 ? xs[i]!.left.value : 0)) | 0;
+    }
+  }
+  return total;
+}
+
+function rejectsOddIndex(index: number): void {
+  if ((index & 1) !== 0) throw new RangeError("skip pair");
+}
+
+function beforeStore(index: number): void {
+  rejectsOddIndex(index);
+}
+
+// The exceptional edge through beforeStore skips the append but continues
+// building the same batch, so it cannot reset the batch's region.
+export function catchesBeforeStore(count: number): number {
+  const size = bounded(count);
+  let total = 0;
+  for (let round = 0; round < 4; round++) {
+    const xs: Pair[] = [];
+    for (let i = 0; i < size; i++) {
+      const pair = new Pair(new Leaf(round + i), new Leaf(round - i));
+      try {
+        beforeStore(i);
+        xs.push(pair);
+      } catch {
+        total++;
+      }
+    }
+    for (let i = 0; i < xs.length; i++) {
+      total = (total + xs[i]!.left.value + xs[i]!.right.value) | 0;
+    }
+  }
+  return total;
+}
+
+// Both arms reach the append. The retention proof only certifies a store
+// in the allocating block, so a store after this join stays on the heap.
+export function joinsBeforeStore(count: number): number {
+  const size = bounded(count);
+  let total = 0;
+  for (let round = 0; round < 4; round++) {
+    const xs: Pair[] = [];
+    for (let i = 0; i < size; i++) {
+      const pair = new Pair(new Leaf(round + i), new Leaf(round - i));
+      if ((i & 1) === 0) total = (total + round) | 0;
+      else total = (total - i) | 0;
+      xs.push(pair);
+    }
+    for (let i = 0; i < xs.length; i++) {
+      total = (total + xs[i]!.left.value + xs[i]!.right.value) | 0;
+    }
+  }
+  return total;
+}
+
+// The first array's whole batch can die before the second array is built.
+export function dropsIndependentBatches(count: number): number {
+  const size = bounded(count);
+  let total = 0;
+  for (let round = 0; round < 4; round++) {
+    const first: Leaf[] = [];
+    for (let i = 0; i < size; i++) first.push(new Leaf(round + i));
+    for (let i = 0; i < first.length; i++) total = (total + first[i]!.value) | 0;
+
+    const second: Leaf[] = [];
+    for (let i = 0; i < size; i++) second.push(new Leaf(round - i));
+    for (let i = 0; i < second.length; i++) total = (total + second[i]!.value) | 0;
   }
   return total;
 }

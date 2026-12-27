@@ -17,7 +17,7 @@
 //! | carried to the next iteration or past the loop in a value | no value naming a member is live into the block each iteration opens; holds dominate |
 //! | named by a value reference counting may release late | each value naming a member is a member, or a field or element load out of one |
 //! | suspended in an await or a yield | its function never suspends |
-//! | dropped or overwritten before the iteration ends | a repeated site is stored once per instance, by an append or the only write of a field made once per holder |
+//! | dropped or overwritten before the iteration ends | each fresh instance is guaranteed a store into a fresh holder on its way to one batch array; the array is live at the common frontier |
 //! | an array shrunk, overwritten or grown on the heap | every operation on a member array is a read, a length or a member append naming the allocation itself, every member append grows a member array, and no other function names it |
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,7 @@ use crate::hir::memory::cohort::{Cohort, Member, Plan, Witness};
 use crate::hir::{BlockId, Callee, Func, Memory, OpKind, ValueId, loops, regions, runtime, verify};
 
 use super::super::events::{Origin, Store};
+use super::super::outcomes::Fences;
 use super::{Bound, Builder, Object, Reason, Slot, Storage, roots};
 
 /// Whether `name` appends one element, growing by doubling: the appends a
@@ -69,13 +70,15 @@ impl Budget {
 }
 
 /// Facts the proof indexes once from the solved graph.
-struct Index {
+struct Index<'a> {
     /// Each object's holders: the slot owners whose slot may hold it.
     held_in: BTreeMap<Object, Vec<(Object, Slot)>>,
     /// The stores that may write each object, as indices into the graph's.
     stored: BTreeMap<Object, Vec<usize>>,
     /// The site of each row.
     key_of: Vec<Key>,
+    /// Exceptional outcomes from the same solve that supplies the lifetimes.
+    fences: &'a Fences,
 }
 
 /// One function's view: where each operation is.
@@ -84,14 +87,18 @@ struct Places {
     at: BTreeMap<ValueId, (BlockId, usize)>,
     /// The operations reading each value.
     uses: BTreeMap<ValueId, Vec<ValueId>>,
+    /// Values read by terminators cannot be block-local borrows.
+    terminator_reads: BTreeSet<ValueId>,
 }
 
 impl Places {
     fn of(func: &Func) -> Self {
         let mut at = BTreeMap::new();
         let mut uses: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+        let mut terminator_reads = BTreeSet::new();
         for (index, block) in func.blocks.iter().enumerate() {
             let here = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            terminator_reads.extend(crate::hir::operands_of_terminator(&block.terminator));
             for (position, op) in block.ops.iter().enumerate() {
                 at.insert(*op, (here, position));
                 for operand in verify::operands(&func.value(*op).kind) {
@@ -99,14 +106,25 @@ impl Places {
                 }
             }
         }
-        Self { at, uses }
+        Self {
+            at,
+            uses,
+            terminator_reads,
+        }
     }
 }
 
 /// A selected member's retention witness, or why it has none.
 enum Retention {
     Once,
-    Repeated(String),
+    Backing {
+        array: Key,
+        repeated: bool,
+    },
+    Held {
+        holders: BTreeSet<Key>,
+        witness: String,
+    },
 }
 
 impl Builder<'_> {
@@ -114,6 +132,7 @@ impl Builder<'_> {
     pub(super) fn cohorts(
         &mut self,
         provider: Memory,
+        fences: &Fences,
         bounds: &[Bound],
         reasons: &[BTreeSet<Reason>],
         held: &[Option<roots::Held>],
@@ -159,7 +178,7 @@ impl Builder<'_> {
         if considered.is_empty() {
             return Cohorts { plan, verdicts };
         }
-        let outcome = self.index(&mut budget, key_of).and_then(|index| {
+        let outcome = self.index(&mut budget, key_of, fences).and_then(|index| {
             let mut by_function: BTreeMap<usize, BTreeMap<Key, Vec<usize>>> = BTreeMap::new();
             for (key, rows) in &considered {
                 by_function
@@ -205,7 +224,15 @@ impl Builder<'_> {
         Cohorts { plan, verdicts }
     }
 
-    fn index(&self, budget: &mut Budget, key_of: Vec<Key>) -> Result<Index, String> {
+    fn index<'a>(
+        &self,
+        budget: &mut Budget,
+        key_of: Vec<Key>,
+        fences: &'a Fences,
+    ) -> Result<Index<'a>, String> {
+        if fences.len() != self.program.funcs.len() {
+            return Err("the cohort proof has no complete exceptional outcomes".to_owned());
+        }
         let mut held_in: BTreeMap<Object, Vec<(Object, Slot)>> = BTreeMap::new();
         for ((owner, slot), node) in &self.graph.slots {
             let contents = &self.graph.values[*node].objects;
@@ -229,6 +256,7 @@ impl Builder<'_> {
             held_in,
             stored,
             key_of,
+            fences,
         })
     }
 
@@ -292,7 +320,7 @@ impl Builder<'_> {
     fn function_cohorts(
         &self,
         budget: &mut Budget,
-        index: &Index,
+        index: &Index<'_>,
         function: usize,
         sites: &BTreeMap<Key, Vec<usize>>,
         bounds: &[Bound],
@@ -389,7 +417,7 @@ impl Builder<'_> {
     fn loop_cohort(
         &self,
         budget: &mut Budget,
-        index: &Index,
+        index: &Index<'_>,
         func: &Func,
         function: usize,
         places: &Places,
@@ -446,7 +474,6 @@ impl Builder<'_> {
                     index,
                     func,
                     places,
-                    function,
                     key,
                     rows,
                     &mine,
@@ -517,42 +544,50 @@ impl Builder<'_> {
                             .collect(),
                     });
                 }
-                if !retained
-                    .values()
-                    .any(|retention| matches!(retention, Retention::Repeated(_)))
-                {
-                    let why =
-                        "one object per iteration: its own region would cost more than the heap"
-                            .to_owned();
-                    let mut verdicts: BTreeMap<Key, Result<Witness, String>> = rejected
-                        .into_iter()
-                        .map(|(key, why)| (key, Err(why)))
-                        .collect();
-                    for key in members.keys() {
-                        verdicts.insert(*key, Err(why.clone()));
-                    }
-                    return Ok(LoopCohort {
-                        cohort: None,
-                        verdicts,
-                    });
+                if !retained.values().any(|retention| {
+                    matches!(
+                        retention,
+                        Retention::Held { .. } | Retention::Backing { repeated: true, .. }
+                    )
+                }) {
+                    return Ok(LoopCohort::refused(
+                        &members,
+                        rejected,
+                        "no repeated member: a region would cost more than the heap",
+                    ));
                 }
                 let read: Vec<ValueId> = read.into_iter().collect();
                 let holds = match flow.holds_from(open.0 as usize, &read) {
                     Ok(holds) => holds,
-                    Err(why) => {
-                        let mut verdicts: BTreeMap<Key, Result<Witness, String>> = rejected
-                            .into_iter()
-                            .map(|(key, why)| (key, Err(why)))
-                            .collect();
-                        for key in members.keys() {
-                            verdicts.insert(*key, Err(why.to_owned()));
-                        }
-                        return Ok(LoopCohort {
-                            cohort: None,
-                            verdicts,
-                        });
-                    }
+                    Err(why) => return Ok(LoopCohort::refused(&members, rejected, why)),
                 };
+                let anchor = match batch_array(budget, &retained)? {
+                    Ok(array) => array,
+                    Err(why) => return Ok(LoopCohort::refused(&members, rejected, why)),
+                };
+                if !flow
+                    .holds_from(open.0 as usize, &[anchor])
+                    .is_ok_and(|frontier| frontier == holds)
+                {
+                    return Ok(LoopCohort::refused(
+                        &members,
+                        rejected,
+                        "the batch array and its members have different last-use frontiers",
+                    ));
+                }
+                for &value in &read {
+                    if matches!(
+                        func.value(value).kind,
+                        OpKind::FieldGet { .. } | OpKind::ArrayGet { .. }
+                    ) && !local_read(budget, places, func, value)?
+                    {
+                        return Ok(LoopCohort::refused(
+                            &members,
+                            rejected,
+                            "a member load can outlive its block-local borrow of the batch array",
+                        ));
+                    }
+                }
                 let mut verdicts: BTreeMap<Key, Result<Witness, String>> = rejected
                     .into_iter()
                     .map(|(key, why)| (key, Err(why)))
@@ -572,8 +607,18 @@ impl Builder<'_> {
                                 open.0
                             ),
                             retention: match retention {
-                                Retention::Once => "one instance per iteration".to_owned(),
-                                Retention::Repeated(witness) => witness,
+                                Retention::Once if key.2 == Storage::Array => {
+                                    "one append-only batch array, live to the common frontier".to_owned()
+                                }
+                                Retention::Once => "one fixed-layout body per iteration".to_owned(),
+                                Retention::Backing { array, .. } => format!(
+                                    "growth of %{} doubles in the region; abandoned backing is less than final backing",
+                                    array.1.0
+                                ),
+                                Retention::Held { witness, .. } => format!(
+                                    "{witness}; every instance reaches batch array %{} until the common frontier",
+                                    anchor.0
+                                ),
                             },
                             runtime: "holds and is held by cohort objects only; no collector root"
                                 .to_owned(),
@@ -606,7 +651,7 @@ impl Builder<'_> {
     fn edges(
         &self,
         budget: &mut Budget,
-        index: &Index,
+        index: &Index<'_>,
         mine: &[Object],
         members: &FxHashSet<Object>,
     ) -> Result<Result<(), String>, String> {
@@ -718,21 +763,20 @@ impl Builder<'_> {
         Ok(None)
     }
 
-    /// Why the region keeps no more than the heap would have until the
-    /// iteration ends: one instance per iteration, or each instance stored
-    /// once where it stays -- appended, or the only write of a field made
-    /// once per holder -- or, for a backing, growth by doubling.
+    /// A fixed-layout object can contribute one body's worth of dead storage.
+    /// A repeated object needs a guaranteed store of each fresh instance, and
+    /// a backing needs the same live array throughout its doubling growth.
     #[expect(
         clippy::too_many_arguments,
-        reason = "one site's stores over the solved tables"
+        clippy::too_many_lines,
+        reason = "the obligations on a repeated member over the existing store and outcome tables"
     )]
     fn retention(
         &self,
         budget: &mut Budget,
-        index: &Index,
+        index: &Index<'_>,
         func: &Func,
         places: &Places,
-        function: usize,
         key: Key,
         rows: &[usize],
         mine: &[Object],
@@ -742,18 +786,27 @@ impl Builder<'_> {
         let Some(&(block, position)) = places.at.get(&key.1) else {
             return Ok(Err("the allocation is in no block".to_owned()));
         };
-        if !loops::revisits_without(func, block, Some(header)) {
+        let repeated = loops::revisits_without(func, block, Some(header));
+        if key.2 == Storage::CallStorage {
+            if let OpKind::Call { args, .. } = &func.value(key.1).kind
+                && let Some(&array) = args.first()
+            {
+                return Ok(Ok(Retention::Backing {
+                    array: (key.0, array, Storage::Array),
+                    repeated,
+                }));
+            }
+            return Ok(Err("the backing has no array operand".to_owned()));
+        }
+        if !repeated {
             return Ok(Ok(Retention::Once));
         }
-        if key.2 == Storage::CallStorage {
-            return Ok(Ok(Retention::Repeated(format!(
-                "backing of the array %{} appends to, grown by doubling in the region: \
-                 the backings it abandons sum to less than its last, so the array keeps \
-                 under twice its final backing per activation",
-                key.1.0
-            ))));
+        if key.2 == Storage::Array {
+            return Ok(Err(
+                "the batch array can be made twice per iteration".to_owned()
+            ));
         }
-        let at: BTreeSet<usize> = rows
+        let contexts: BTreeSet<usize> = rows
             .iter()
             .map(|&row| self.allocations[row].context)
             .collect();
@@ -762,125 +815,238 @@ impl Builder<'_> {
             .flat_map(|object| index.stored.get(object).into_iter().flatten().copied())
             .collect();
         budget.take(1 + stores.len())?;
-        if stores.is_empty() {
-            return Ok(Err(
-                "repeated in the iteration and never stored: the heap frees each instance sooner"
-                    .to_owned(),
-            ));
-        }
-        let mut witness = Vec::new();
+        let mut stored_in = BTreeSet::new();
+        let mut holders = BTreeSet::new();
+        let mut witness = BTreeSet::new();
         for store in stores {
             let store = &self.graph.stores[store];
-            if !self.once_per(budget, function, places, &at, block, position, store.origin)? {
+            let (origin, [receiver, value]) =
+                match self.direct_store(budget, index, store, &contexts)? {
+                    Ok(site) => site,
+                    Err(why) => return Ok(Err(why)),
+                };
+            if value != key.1 {
                 return Ok(Err(format!(
-                    "%{} in {} may store it more than once per instance",
-                    store.origin.value.0, self.contexts[store.origin.context].key
+                    "%{} may store an older instance",
+                    origin.value.0
                 )));
             }
-            let origin = &self.program.funcs[self.contexts[store.origin.context].function]
-                .value(store.origin.value)
-                .kind;
-            match &store.slot {
-                Slot::Elements => {
-                    let appends = match origin {
-                        OpKind::ArrayNew { .. } => true,
-                        OpKind::Call {
-                            callee: Callee::External(name),
-                            ..
-                        } => appends(name),
-                        _ => false,
-                    };
-                    if !appends {
-                        return Ok(Err(format!(
-                            "%{} may overwrite the element holding it",
-                            store.origin.value.0
-                        )));
-                    }
-                    witness.push(format!("appended once by %{}", store.origin.value.0));
-                }
-                Slot::Field(name) => {
-                    if let Err(why) =
-                        self.written_once(budget, index, function, places, store, name, object_key)?
-                    {
-                        return Ok(Err(why));
-                    }
-                    witness.push(format!(
-                        "written once into {name} by %{}",
-                        store.origin.value.0
-                    ));
-                }
-                slot => {
-                    return Ok(Err(format!("held in {slot:?}, which may drop it early")));
-                }
+            let limit = places
+                .at
+                .get(&origin.value)
+                .filter(|&&(here, at)| here == block && at > position)
+                .map(|&(_, at)| at);
+            let ops = &func.blocks[block.0 as usize].ops;
+            let between = &ops[position + 1..limit.map_or(ops.len(), |at| at + 1)];
+            if let Some(why) = next_fence(budget, index, key.0, between)? {
+                return Ok(Err(why));
             }
+            let Some(limit) = limit else {
+                return Ok(Err(format!(
+                    "store %{} is outside the allocation's straight-line block",
+                    origin.value.0
+                )));
+            };
+            let bases = &self.graph.values[store.base].objects;
+            budget.take(1 + bases.len())?;
+            if bases.is_empty() {
+                return Ok(Err("the retaining store has no known holder".to_owned()));
+            }
+            for &base in bases {
+                let Some(holder) = object_key(base) else {
+                    return Ok(Err(format!(
+                        "{} holds it, outside the cohort",
+                        self.graph.label(base)
+                    )));
+                };
+                if receiver != holder.1 || holder == key {
+                    return Ok(Err(format!("%{} does not name a fresh holder", receiver.0)));
+                }
+                match &store.slot {
+                    Slot::Elements if holder.2 == Storage::Array => {
+                        witness.insert(format!(
+                            "appended by %{} into %{}",
+                            origin.value.0, receiver.0
+                        ));
+                    }
+                    Slot::Field(name) if holder.2 == Storage::Object => {
+                        if !places
+                            .at
+                            .get(&receiver)
+                            .is_some_and(|&(here, at)| here == block && at < limit)
+                        {
+                            return Ok(Err(format!(
+                                "field {name} has no fresh holder in the store's block"
+                            )));
+                        }
+                        let writers = self.field_writers(budget, base, name)?;
+                        if writers > 1 {
+                            return Ok(Err(format!(
+                                "{writers} operations write {name} of {}: an overwritten instance would stay in the region",
+                                self.graph.label(base)
+                            )));
+                        }
+                        witness.insert(format!(
+                            "written to {name} of %{} by %{}",
+                            receiver.0, origin.value.0
+                        ));
+                    }
+                    slot => return Ok(Err(format!("held in {slot:?}, which may drop it early"))),
+                }
+                holders.insert(holder);
+            }
+            stored_in.insert(origin.context);
         }
-        witness.sort();
-        witness.dedup();
-        Ok(Ok(Retention::Repeated(witness.join("; "))))
+        if stored_in != contexts {
+            return Ok(Err(
+                "a repeated instance has no guaranteed store in every context".to_owned(),
+            ));
+        }
+        Ok(Ok(Retention::Held {
+            holders,
+            witness: witness.into_iter().collect::<Vec<_>>().join("; "),
+        }))
     }
 
-    /// Whether the only write of field `name` holding a cohort instance
-    /// happens once per holder, the holder itself a cohort member.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one store over the solved tables"
-    )]
-    fn written_once(
+    /// Lift a store and its exact operands through direct calls in entry
+    /// blocks. A later callee block can be skipped. An outcome before the
+    /// store can skip it even within an entry block. Formal-to-actual mapping
+    /// proves which instance is stored and which concrete allocation holds it;
+    /// the solved may-alias set alone cannot distinguish an older instance.
+    fn direct_store(
         &self,
         budget: &mut Budget,
-        index: &Index,
-        function: usize,
-        places: &Places,
+        index: &Index<'_>,
         store: &Store,
-        name: &str,
-        object_key: &dyn Fn(Object) -> Option<Key>,
-    ) -> Result<Result<(), String>, String> {
-        let bases = &self.graph.values[store.base].objects;
-        budget.take(1 + bases.len())?;
-        for &base in bases {
-            let Some(holder) = object_key(base) else {
+        contexts: &BTreeSet<usize>,
+    ) -> Result<Result<(Origin, [ValueId; 2]), String>, String> {
+        let mut at = store.origin;
+        let body = &self.program.funcs[self.contexts[at.context].function];
+        let mut values = match &body.value(at.value).kind {
+            OpKind::FieldSet { object, value, .. } => [*object, *value],
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } if appends(name) => {
+                let &[receiver, value] = args.as_slice() else {
+                    return Ok(Err("an append needs a receiver and an element".to_owned()));
+                };
+                [receiver, value]
+            }
+            OpKind::Call {
+                callee: Callee::Direct(name),
+                args,
+                ..
+            } => {
+                let Some(values) = self.summary_store_operands(store, name, args) else {
+                    return Ok(Err(
+                        "the retaining call did not prove a direct store of its actuals".to_owned(),
+                    ));
+                };
+                values
+            }
+            _ => {
                 return Ok(Err(format!(
-                    "{} holds it, outside the cohort",
-                    self.graph.label(base)
-                )));
-            };
-            let Some(&(holder_block, holder_position)) = places.at.get(&holder.1) else {
-                return Ok(Err("its holder is in no block".to_owned()));
-            };
-            let holder_contexts: BTreeSet<usize> = self
-                .allocations
-                .iter()
-                .enumerate()
-                .filter(|(row, _)| index.key_of[*row] == holder)
-                .map(|(_, allocation)| allocation.context)
-                .collect();
-            if !self.once_per(
-                budget,
-                function,
-                places,
-                &holder_contexts,
-                holder_block,
-                holder_position,
-                store.origin,
-            )? {
-                return Ok(Err(format!(
-                    "%{} may write {name} of {} more than once",
-                    store.origin.value.0,
-                    self.graph.label(base)
+                    "%{} may overwrite the slot holding it",
+                    at.value.0
                 )));
             }
-            let writers = self.field_writers(budget, base, name)?;
-            if writers > 1 {
+        };
+        while !contexts.contains(&at.context) {
+            budget.take(1)?;
+            let context = &self.contexts[at.context];
+            let function = context.function;
+            let body = &self.program.funcs[function];
+            let entry = BlockId(0);
+            if context.fallback
+                || context.repeats.own
+                || self.value_blocks[function].get(&at.value) != Some(&entry)
+                || !self.cycles[function]
+                    .as_ref()
+                    .is_ok_and(|cycles| cycles.is_cyclic(entry) == Some(false))
+            {
                 return Ok(Err(format!(
-                    "{writers} operations write {name} of {}: an overwritten instance would stay in the region",
-                    self.graph.label(base)
+                    "the retaining store may be skipped or repeated in {}",
+                    body.name
                 )));
             }
+            let ops = &body.blocks[0].ops;
+            budget.take(ops.len())?;
+            let Some(prefix) = ops.iter().position(|op| *op == at.value) else {
+                return Ok(Err(
+                    "the retaining store is not placed in the callee entry".to_owned()
+                ));
+            };
+            if let Some(why) = next_fence(budget, index, function, &ops[..=prefix])? {
+                return Ok(Err(why));
+            }
+            let (Some(parent), Some(call)) = (context.parent, context.call) else {
+                return Ok(Err("the retaining store has no direct caller".to_owned()));
+            };
+            let caller = &self.program.funcs[self.contexts[parent].function];
+            let OpKind::Call {
+                callee: Callee::Direct(name),
+                args,
+                ..
+            } = &caller.value(call).kind
+            else {
+                return Ok(Err("the retaining store has no direct caller".to_owned()));
+            };
+            if *name != body.name {
+                return Ok(Err("the retaining store has no fixed callee".to_owned()));
+            }
+            for value in &mut values {
+                let OpKind::Param(argument) = body.value(*value).kind else {
+                    return Ok(Err(
+                        "the retaining store does not name its caller's instances".to_owned(),
+                    ));
+                };
+                let Some(&arg) = args.get(argument as usize) else {
+                    return Ok(Err(
+                        "the retaining store is missing a caller argument".to_owned()
+                    ));
+                };
+                *value = arg;
+            }
+            at = Origin {
+                context: parent,
+                value: call,
+            };
         }
-        Ok(Ok(()))
+        Ok(Ok((at, values)))
     }
 
-    /// How many store operations may write field `name` of `object`.
+    /// Parametric leaf summaries execute one straight-line body and record
+    /// their stores at the call's origin. The exact actual nodes identify both
+    /// operands, including a distinct store-version node in a report solve.
+    fn summary_store_operands(
+        &self,
+        store: &Store,
+        name: &str,
+        args: &[ValueId],
+    ) -> Option<[ValueId; 2]> {
+        let summary = self.summaries[*self.by_name.get(name)?].as_ref()?;
+        if !summary
+            .parameters
+            .iter()
+            .all(|slot| args.get(*slot as usize).is_some())
+        {
+            return None;
+        }
+        let context = &self.contexts[store.origin.context];
+        let mut actuals = args
+            .iter()
+            .filter_map(|&arg| context.values.get(&arg).map(|&node| (arg, node)));
+        let (receiver, _) = actuals.clone().find(|&(_, node)| node == store.base)?;
+        let (value, _) = actuals.find(|&(_, node)| {
+            node == store.version || self.graph.flow_from(node).0.contains(store.version)
+        })?;
+        Some([receiver, value])
+    }
+
+    /// How many stores may write field `name` of `object`, including each
+    /// store in a parametric summary that shares the call's origin.
     fn field_writers(
         &self,
         budget: &mut Budget,
@@ -888,69 +1054,19 @@ impl Builder<'_> {
         name: &str,
     ) -> Result<usize, String> {
         let class = self.graph.class_members(self.graph.representative(object));
-        let mut origins = BTreeSet::new();
         budget.take(self.graph.stores.len())?;
-        for store in &self.graph.stores {
-            if matches!(&store.slot, Slot::Field(field) if field == name)
-                && self.graph.values[store.base]
-                    .objects
-                    .iter()
-                    .any(|base| class.contains(base))
-            {
-                origins.insert(store.origin);
-            }
-        }
-        Ok(origins.len())
-    }
-
-    /// Whether `origin` runs at most once each time the allocation at
-    /// `(block, position)` of `function` runs, in one of `contexts`: after it
-    /// in its block, or in an acyclic block of a callee that is not
-    /// recursive, called (transitively) from there.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "an operation's position against an allocation's"
-    )]
-    fn once_per(
-        &self,
-        budget: &mut Budget,
-        function: usize,
-        places: &Places,
-        contexts: &BTreeSet<usize>,
-        block: BlockId,
-        position: usize,
-        origin: Origin,
-    ) -> Result<bool, String> {
-        let mut at = origin;
-        loop {
-            budget.take(1)?;
-            let context = &self.contexts[at.context];
-            if context.function == function && contexts.contains(&at.context) {
-                return Ok(places
-                    .at
-                    .get(&at.value)
-                    .is_some_and(|&(here, index)| here == block && index >= position));
-            }
-            if context.fallback || context.repeats.own {
-                return Ok(false);
-            }
-            let Ok(cycles) = &self.cycles[context.function] else {
-                return Ok(false);
-            };
-            let Some(here) = self.value_blocks[context.function].get(&at.value) else {
-                return Ok(false);
-            };
-            if cycles.is_cyclic(*here) != Some(false) {
-                return Ok(false);
-            }
-            let (Some(parent), Some(call)) = (context.parent, context.call) else {
-                return Ok(false);
-            };
-            at = Origin {
-                context: parent,
-                value: call,
-            };
-        }
+        Ok(self
+            .graph
+            .stores
+            .iter()
+            .filter(|store| {
+                matches!(&store.slot, Slot::Field(field) if field == name)
+                    && self.graph.values[store.base]
+                        .objects
+                        .iter()
+                        .any(|base| class.contains(base))
+            })
+            .count())
     }
 }
 
@@ -959,6 +1075,136 @@ impl Builder<'_> {
 struct LoopCohort {
     cohort: Option<Cohort>,
     verdicts: BTreeMap<Key, Result<Witness, String>>,
+}
+
+impl LoopCohort {
+    fn refused(
+        members: &BTreeMap<Key, &[usize]>,
+        rejected: BTreeMap<Key, String>,
+        why: &str,
+    ) -> Self {
+        Self {
+            cohort: None,
+            verdicts: rejected
+                .into_iter()
+                .map(|(key, why)| (key, Err(why)))
+                .chain(members.keys().map(|&key| (key, Err(why.to_owned()))))
+                .collect(),
+        }
+    }
+}
+
+/// A batch has one growing root. Prove chains from the root outward so a
+/// cycle of retaining stores cannot stand as its own lifetime proof.
+fn batch_array(
+    budget: &mut Budget,
+    retained: &BTreeMap<Key, Retention>,
+) -> Result<Result<ValueId, &'static str>, String> {
+    let mut arrays = retained
+        .keys()
+        .copied()
+        .filter(|key| key.2 == Storage::Array);
+    let Some(array) = arrays.next() else {
+        return Ok(Err("the repeated members have no append-only batch array"));
+    };
+    if arrays.next().is_some() {
+        return Ok(Err(
+            "independent batch arrays may die at different frontiers",
+        ));
+    }
+    let mut attached = BTreeSet::from([array]);
+    loop {
+        let before = attached.len();
+        for (&key, retention) in retained {
+            budget.take(1)?;
+            let holds = match retention {
+                Retention::Once => false,
+                Retention::Backing { array, .. } => attached.contains(array),
+                Retention::Held { holders, .. } => {
+                    budget.take(holders.len())?;
+                    holders.iter().all(|holder| attached.contains(holder))
+                }
+            };
+            if holds {
+                attached.insert(key);
+            }
+        }
+        if attached.len() == before {
+            break;
+        }
+    }
+    if retained
+        .iter()
+        .any(|(key, retention)| !matches!(retention, Retention::Once) && !attached.contains(key))
+    {
+        return Ok(Err(
+            "a repeated member does not stay attached to the batch array",
+        ));
+    }
+    Ok(Ok(array.1))
+}
+
+/// The part of a member's lifetime after its last load from the array must
+/// stay in that load's block. A chain of slot reads without an intervening
+/// writer or call borrows from its container through the last reader, as it
+/// does under ordinary reference counting.
+fn local_read(
+    budget: &mut Budget,
+    places: &Places,
+    func: &Func,
+    value: ValueId,
+) -> Result<bool, String> {
+    let Some(&(block, first)) = places.at.get(&value) else {
+        return Ok(false);
+    };
+    if places.terminator_reads.contains(&value) {
+        return Ok(false);
+    }
+    let mut last = first;
+    for user in places.uses.get(&value).into_iter().flatten() {
+        budget.take(1)?;
+        let Some(&(here, at)) = places.at.get(user) else {
+            return Ok(false);
+        };
+        let reads_through = match func.value(*user).kind {
+            OpKind::FieldGet { object, .. } => value == object,
+            OpKind::ArrayGet { array, index, .. } => value == array && value != index,
+            OpKind::Length(container) => container == value,
+            _ => false,
+        };
+        if here != block || !reads_through {
+            return Ok(false);
+        }
+        last = last.max(at);
+    }
+    budget.take(last - first)?;
+    Ok(func.blocks[block.0 as usize].ops[first..=last]
+        .iter()
+        .all(|op| {
+            !matches!(
+                func.value(*op).kind,
+                OpKind::Call { .. }
+                    | OpKind::GlobalSet { .. }
+                    | OpKind::FieldSet { .. }
+                    | OpKind::OpenFieldSet { .. }
+                    | OpKind::ArraySet { .. }
+                    | OpKind::Release(_)
+            )
+        }))
+}
+
+fn next_fence(
+    budget: &mut Budget,
+    index: &Index<'_>,
+    function: usize,
+    ops: &[ValueId],
+) -> Result<Option<String>, String> {
+    budget.take(ops.len())?;
+    Ok(ops.iter().find_map(|op| {
+        index.fences[function]
+            .get(op)
+            .map(|fence| format!("%{} can skip the retaining store: {}", op.0, fence.reason))
+    }))
 }
 
 /// The block each iteration enters once: the header's only successor in the

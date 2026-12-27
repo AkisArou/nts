@@ -366,14 +366,27 @@ otherwise keeps the heap with the obstacle named in the memory report:
 | carried to the next iteration or past the loop in a value | no value naming a member is live into the block each iteration enters, and the block dominates every hold |
 | named by a value reference counting could release after the reset | each value naming a member is a member or a field or element load from one |
 | suspended in an await or a yield | its function does not suspend; a generator's state crosses a yield only in its frame object, which the iteration did not make |
-| dropped or overwritten before the iteration ends | a site repeated within the iteration is stored once per instance: appended, or the only write of a field made once per holder |
+| dropped or overwritten before the iteration ends | every repeated instance reaches one append-only batch array through a guaranteed append or a unique store into a fresh holder |
 | an array shrunk, overwritten, or grown on the heap | a member array is only read, measured and appended to by a member append that names the allocation itself, every member append grows a member array, and no other function names it |
 
-A backing store a member array grows is bounded by doubling growth: an
-append in the region never frees the backing it outgrows, and the backings
-one array abandons sum to less than its last, so the array keeps under twice
-its final backing per activation. An iteration with no repeated site stays on
-the heap: one object's region costs more than its free.
+A retaining store follows the allocation in the same straight-line block.
+A direct callee can supply the store through its acyclic entry block when
+its actual operands name the fresh objects. A parametric leaf summary
+provides the same guarantee for stores of its actual arguments. The shared
+exceptional-outcome facts must seal the path to the store. A conditional
+store, a store after a join, and a caught exception that can continue the
+batch after skipping a store leave the affected sites on the heap.
+
+One array anchors every repeated object until the common last-use frontier.
+It is made once per activation, retains each appended instance, and shares
+the cohort's exit frontier. Member loads borrow through block-local slot
+reads. Independent batches may die at different frontiers. Other fixed-layout
+objects can add at most one body per site per activation.
+
+An append in a region leaves its previous backing there. Doubling bounds the
+abandoned backing below the final backing, separately from the live array
+and its objects. An iteration with no repeated site stays on the heap because
+opening and resetting a region would cost more than freeing its objects.
 
 Each selected site names its own home, as a frame allocation does: placement
 makes the region's handle first in the block each iteration enters once and
