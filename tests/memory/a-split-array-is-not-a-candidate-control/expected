@@ -1,0 +1,12 @@
+ideal 14
+allocated 8
+candidates 2
+
+Both calls have the same six operations as the split case's calls. Each
+input array also releases its one Knot when the caller's ownership ends.
+There are eight allocations: two input arrays, two Knots, two holders and
+two empty replacement arrays.
+
+The caller still owns each input array when the holder overwrites its
+field. Each input array's descriptor is cyclic, so each overwrite adds
+one candidate.

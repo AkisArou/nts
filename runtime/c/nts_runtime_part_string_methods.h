@@ -284,7 +284,7 @@ NtsArray *nts_str_split(const NtsString *s, const NtsString *sep) {
   NTS_NOT_REFUSED(s);
   NTS_NOT_REFUSED(sep);
   if (sep->length == 0) {
-    NtsArray *out = nts_array_new(&nts_desc_ref, (double)s->length);
+    NtsArray *out = nts_array_new(&nts_desc_ref_acyclic, (double)s->length);
     for (uint32_t at = 0; at < s->length; at++) {
       NTS_ITEMS(out, NtsHeader *)
       [at] = nts_str_slice(s, (double)at, (double)(at + 1));
@@ -304,7 +304,7 @@ NtsArray *nts_str_split(const NtsString *s, const NtsString *sep) {
     }
   }
 
-  NtsArray *out = nts_array_new(&nts_desc_ref, (double)pieces);
+  NtsArray *out = nts_array_new(&nts_desc_ref_acyclic, (double)pieces);
   uint32_t written = 0;
   uint32_t from = 0;
   while (written + 1 < pieces) {

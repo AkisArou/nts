@@ -1313,7 +1313,8 @@ static bool nts_array_index_key(const NtsString *key, uint32_t *out) {
 }
 
 NtsArray *nts_map_keys_str(const NtsMap *map) {
-  NtsArray *out = nts_array_new(&nts_desc_ref, (double)map->header.length);
+  NtsArray *out =
+      nts_array_new(&nts_desc_ref_acyclic, (double)map->header.length);
   uint32_t written = 0;
   /* Two passes, because JavaScript's own-property order is not insertion
      order: every key that is an array index comes first, **ascending**, and the

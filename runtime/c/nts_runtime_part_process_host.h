@@ -121,7 +121,7 @@ static void nts_command_line_make_arguments(NtsArray **argv,
                                             NtsString **argv0) {
   int count = nts_captured_argc;
   uint32_t length = (uint32_t)(count > 0 ? count : 1) + 1u;
-  NtsArray *answer = nts_array_new(&nts_desc_ref, (double)length);
+  NtsArray *answer = nts_array_new(&nts_desc_ref_acyclic, (double)length);
   NTS_ITEMS(answer, NtsHeader *)[0] = nts_exec_path();
   NtsString *invoked = count > 0 && nts_captured_argv[0] != NULL
                            ? nts_command_line_string(nts_captured_argv[0])
@@ -152,7 +152,7 @@ static void nts_command_line_make(void) {
   size_t before = nts_live_count();
   nts_command_line_make_arguments(&nts_env->command_line_argv,
                                   &nts_env->command_line_argv0);
-  nts_env->command_line_exec_argv = nts_array_new(&nts_desc_ref, 0);
+  nts_env->command_line_exec_argv = nts_array_new(&nts_desc_ref_acyclic, 0);
   size_t held = nts_live_count() - before;
   nts_env->command_line_held = held;
   nts_env->permanent += held;

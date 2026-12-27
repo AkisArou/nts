@@ -269,7 +269,7 @@ NtsArray *nts_strings_from_cstrings(const char *const *c, bool required) {
     }
     count++;
   }
-  NtsArray *array = nts_array_new(&nts_desc_ref, count);
+  NtsArray *array = nts_array_new(&nts_desc_ref_acyclic, count);
   for (uint32_t at = 0; at < count; at++) {
     NTS_ITEMS(array, NtsString *)[at] = nts_string_from_cstring(c[at]);
   }

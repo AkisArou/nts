@@ -1702,7 +1702,7 @@ void *nts_winrt_alloc(double bytes) {
 void nts_winrt_free(void *block) { CoTaskMemFree(block); }
 
 NtsArray *nts_winrt_received_strings(void *block, uint32_t count) {
-  NtsArray *strings = nts_array_new(&nts_desc_ref, count);
+  NtsArray *strings = nts_array_new(&nts_desc_ref_acyclic, count);
   void **handles = block;
   for (uint32_t at = 0; at < count; at++) {
     NTS_ITEMS(strings, NtsString *)[at] = nts_string_from_hstring(handles[at]);

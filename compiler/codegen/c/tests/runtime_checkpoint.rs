@@ -238,6 +238,22 @@ fn reference_arrays_release_their_slots_through_the_shared_callback() {
 }
 
 #[test]
+fn runtime_string_arrays_are_never_cycle_candidates() {
+    for flags in [
+        vec!["-DNTS_PROVIDER_RC"],
+        vec![
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_POISON=1",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ],
+    ] {
+        let report = run_suite("string_arrays", &flags);
+        assert_eq!(checks(&report), 10, "{report}");
+    }
+}
+
+#[test]
 fn collector_progress_and_candidate_indices() {
     for flags in [
         vec!["-DNTS_PROVIDER_RC"],

@@ -3780,13 +3780,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_array_splice_ref"
         | "nts_array_writable"
         | "nts_region_detach" => FirstArgument,
-        "nts_command_line_argv"
-        | "nts_command_line_exec_argv"
-        | "nts_map_keys_str"
-        | "nts_str_split"
-        | "nts_strings_from_cstrings"
-        | "nts_winrt_received_strings"
-        | "nts_map_new"
+        "nts_map_new"
         | "nts_map_new_f64"
         | "nts_map_copy"
         | "nts_set_new"
@@ -3814,9 +3808,25 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_dataview_over"
         | "nts_dataview_part" => Acyclic,
         _ if returns_acyclic_string(name) => Acyclic,
+        _ if STRING_ARRAY_PRODUCERS.contains(&name) => Acyclic,
         _ => return None,
     })
 }
+
+/// The helpers that make a fresh array whose every element is a string:
+/// `split`, `Object.keys`, the command line, and C and `WinRT` string arrays.
+/// Each carries the descriptor [`super::Cycles::array`] gives `string[]`, the
+/// acyclic `nts_desc_ref_acyclic`: a string holds no reference, so the array
+/// is never buffered on its own. The descriptor agreement test checks both
+/// the emitted header and that `Cycles::array` still answers no for strings.
+pub const STRING_ARRAY_PRODUCERS: &[&str] = &[
+    "nts_command_line_argv",
+    "nts_command_line_exec_argv",
+    "nts_map_keys_str",
+    "nts_str_split",
+    "nts_strings_from_cstrings",
+    "nts_winrt_received_strings",
+];
 
 /// The string-returning helpers: each allocates a fresh acyclic string.
 fn returns_acyclic_string(name: &str) -> bool {

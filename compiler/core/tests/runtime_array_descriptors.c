@@ -61,7 +61,7 @@ int main(int argc, NtsCommandLineChar **argv) {
   NtsArray *foreign = nts_array_new(&foreign_descriptor, 0);
   NtsArray *erased = nts_array_new(&erased_descriptor, 0);
   NtsArray *strings = nts_array_new(&nts_desc_ref_acyclic, 0);
-  NtsArray *cyclic = nts_str_split(text, comma);
+  NtsArray *cyclic = nts_array_new(&nts_desc_ref, 0);
   NtsMap *map = nts_map_new(NTS_KEY_STRING);
   const char *items[] = {"x", NULL};
 

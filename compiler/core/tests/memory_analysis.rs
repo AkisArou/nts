@@ -3693,22 +3693,61 @@ fn string_call_storage_counts_utf16_units_and_requires_a_bound() {
 }
 
 #[test]
-fn a_split_array_keeps_a_proved_string_out_of_the_reference_counted_frame() {
-    for (producer, provider, buffered) in [
-        (r#""a,b".split(separator)"#, Memory::ReferenceCounting, true),
-        (r#"["a", "b"]"#, Memory::ReferenceCounting, false),
-        (r#""a,b".split(separator)"#, Memory::NoGc, false),
+fn a_proved_string_stays_in_the_frame_unless_a_buffered_container_holds_it() {
+    const ARRAY: &str =
+        "container[0] = value; return container[0]!.charCodeAt(0) + container.length;";
+    const SET: &str = "container.add(value); return value.charCodeAt(0) + container.size;";
+    const MARKER: &str = "/*container*/";
+    for (producer, use_container, provider, buffered) in [
+        (
+            r#""a,b".split(separator)"#,
+            ARRAY,
+            Memory::ReferenceCounting,
+            false,
+        ),
+        (r#"["a", "b"]"#, ARRAY, Memory::ReferenceCounting, false),
+        (r#""a,b".split(separator)"#, ARRAY, Memory::NoGc, false),
+        ("new Set<string>()", SET, Memory::ReferenceCounting, true),
     ] {
         let source = format!(
             "export function work(seed: number, separator: string): number {{
-                const array = {producer};
+                const container = {MARKER}{producer};
                 const value = /*string*/String.fromCharCode(seed);
-                array[0] = value;
-                return array[0]!.charCodeAt(0) + array.length;
+                {use_container}
             }}"
         );
-        let report = inline_for("string-collector-root", &source, provider);
-        for site in string_sites(&report, &source) {
+        let prepared = inline_prepared(
+            "string-collector-root",
+            &source,
+            provider,
+            hir::backend::Backend::C,
+        );
+        let report = prepared.memory.as_ref().expect("requested report");
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let at = source.find(MARKER).expect("the container marker") + MARKER.len();
+        let container = report
+            .sites
+            .iter()
+            .find(|site| {
+                site.id.storage != hir::memory::Storage::CallStorage
+                    && site.origin.location.span.start as usize == at
+            })
+            .expect("the container allocation");
+        let work = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|function| function.name == "work")
+            .expect("the work function");
+        assert_eq!(
+            prepared
+                .program
+                .cycles()
+                .buffers_allocation(work, hir::ValueId(container.id.value)),
+            buffered,
+            "{container:?}"
+        );
+        for site in string_sites(report, &source) {
             assert_eq!(site.string_frame_units, Some(1), "{site:?}");
             if buffered {
                 assert!(matches!(site.home, Home::Heap(_)), "{site:?}");
@@ -3945,12 +3984,12 @@ fn check_runtime_array_descriptors() {
         .and_then(|(_, tail)| tail.split_once("\n}"))
         .expect("the WinRT string array producer");
     assert!(
-        body.contains("nts_array_new(&nts_desc_ref, count)"),
+        body.contains("nts_array_new(&nts_desc_ref_acyclic, count)"),
         "{body}"
     );
     assert_eq!(
         allocation_descriptor("nts_winrt_received_strings"),
-        Some(AllocationDescriptor::Cyclic)
+        Some(AllocationDescriptor::Acyclic)
     );
     checked.insert("nts_winrt_received_strings");
 
@@ -3973,8 +4012,24 @@ fn check_runtime_array_descriptors() {
 /// the backend emits answers yes for its producer. Under `NoGc` there is no root at all.
 #[test]
 fn collector_roots_agree_with_the_emitted_descriptors() {
+    use hir::runtime::{AllocationDescriptor, STRING_ARRAY_PRODUCERS, allocation_descriptor};
+
     #[cfg(target_os = "linux")]
     check_runtime_array_descriptors();
+    let strings = hir::HirType::Managed(hir::ManagedType::String);
+    let string_array_descriptor = if hir::Program::default().cycles().array(&strings) {
+        AllocationDescriptor::Cyclic
+    } else {
+        AllocationDescriptor::Acyclic
+    };
+    for &producer in STRING_ARRAY_PRODUCERS {
+        assert_eq!(
+            allocation_descriptor(producer),
+            Some(string_array_descriptor),
+            "{producer} disagrees with Cycles::array(string)"
+        );
+    }
+
     let cases = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory");
     let mut names: Vec<String> = std::fs::read_dir(&cases)
         .expect("the corpus")

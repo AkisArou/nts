@@ -1,0 +1,14 @@
+ideal 20
+allocated 6
+candidates 0
+
+Each replacement takes one retain for the holder's field. It releases the
+previous global holder (null), the overwritten field, the holder, and its
+empty replacement array. The caller then releases its input array. That is
+six operations per replacement, plus one release per split string (three
+for the comma separator and five for the empty separator).
+
+The two split arrays, two holders and two empty replacements are the six
+allocations. The one-character strings use the runtime's immortal strings.
+At each overwrite the caller still owns the array. Its acyclic descriptor
+keeps that release out of the candidate buffer.
