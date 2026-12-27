@@ -32,7 +32,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {UPKEEP_OWNERS, upkeepOwner, type UpkeepEffects} from "./upkeep.ts";
 import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync,type Reach} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
@@ -55,7 +55,7 @@ import {CENSUS_RETIREMENTS_TRAILER, rebaseOnto} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
 import {assertNoObservedProcessUsers} from "../landing/tree-users.ts";
 import {treeProcessFixture} from "../landing/tree-users-fixture.ts";
-import {composeReverts, Git, LANDING_SPAN, recordedRevertSpan, revertsIn, type RevertSpan} from "./git.ts";
+import {composeReverts, Git, LANDING_SPAN, recordedRevertSpan, revertedBy, revertsIn, revertTree, type RevertSpan} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
 import {censusFailureIdentity,interopFailureIdentity,measurementResult,newMeasurement,readFailureIdentities,readMeasuredRun,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
@@ -3105,6 +3105,77 @@ test("recovery recomposes a held revert when the conflict's pin has moved", asyn
   assert.equal(repo.git.commit(`${replacement.sha}^1`), main);
   assert.deepEqual(submitted, [revert.sha, replacement.sha]);
   assert.equal(fx.told.filter(row => row.comment.includes("no longer applies on main")).length, 0);
+});
+
+test("an operator recomposes a refused culprit revert on newest main, and it verifies as a culprit revert", async t => {
+  const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t);
+  const ask = () => requestRecompose(repo.layout, repo.git, fx.queue, revert.sha, fx.now());
+  assert.throws(ask, /is still queued/);
+  queue.answer(queue.take()!, { state: "refused", message: "red: records FAIL" });
+  await cycle(fx);
+  const stood = readState(repo.layout.state).culprits[0]!;
+  assert.equal(stood.revert, null, "a refused revert stands its culprit down");
+  assert.equal(stood.revertCommit, undefined);
+  const main = repo.commit({ "later.txt": "another landing\n" }, "main advances");
+  assert.match(ask(), new RegExp(`requested: the controller recomposes revert ${revert.sha} of ${culprit} \\(landing answer refused\\)`));
+  assert.match(ask(), /already waits for the controller/);
+  await cycle(fx);
+  assert.equal(existsSync(repo.layout.recompose), false, "the controller took the request");
+  const replacement = queue.waiting()[0]!;
+  assert.deepEqual(submitted, [revert.sha, replacement.sha]);
+  assert.equal(repo.git.commit(`${replacement.sha}^1`), main);
+  const message = repo.git.run(["log", "-1", "--format=%B", replacement.sha]);
+  assert.match(message, new RegExp(`^Full-check-replaces-revert: ${revert.sha}$`, "m"));
+  const held = readState(repo.layout.state).culprits[0]!;
+  assert.equal(held.revertCommit, replacement.sha);
+  assert.ok(fx.told.some(row => row.n === 42 && row.comment.includes(`recomposed revert ${revert.sha}`) && row.comment.includes(replacement.sha)), fx.told.map(row => row.comment).join("\n"));
+  // What the landing verifies (count-driver-identity.ts fullCheckCulpritRevert): its trailers, and main's tree with the culprit's diff reversed.
+  assert.match(message, /^Full-check-run: \S/m);
+  assert.match(message, /^Full-check-step: \S/m);
+  assert.deepEqual(revertedBy(message), [culprit]);
+  assert.deepEqual(revertTree(repo.git, main, { parent: repo.git.firstParent(culprit)!, tip: culprit }),
+    { tree: repo.git.run(["rev-parse", `${replacement.sha}^{tree}`]), conflict: false });
+  assert.throws(() => requestRecompose(repo.layout, repo.git, fx.queue, replacement.sha, fx.now()), /is still queued/);
+});
+
+test("a refused revert the controller has not stood down yet is recomposed in place of its stand-down", async t => {
+  const { repo, fx, queue, revert, submitted } = await culpritLandingFixture(t);
+  queue.answer(queue.take()!, { state: "refused", message: "red: records FAIL" });
+  const main = repo.commit({ "later.txt": "another landing\n" }, "main advances");
+  requestRecompose(repo.layout, repo.git, fx.queue, revert.sha, fx.now());
+  await cycle(fx);
+  const replacement = queue.waiting()[0]!;
+  assert.deepEqual(submitted, [revert.sha, replacement.sha]);
+  assert.equal(repo.git.commit(`${replacement.sha}^1`), main);
+  assert.equal(readState(repo.layout.state).culprits[0]?.revertCommit, replacement.sha);
+  assert.equal(fx.told.filter(row => row.comment.includes("forward")).length, 0, "nothing tells the issue to fix it forward");
+});
+
+test("a recompose is refused for a landed or held revert and for a culprit fixed forward", async t => {
+  await t.test("landed", async t => {
+    const { repo, fx, queue, revert } = await culpritLandingFixture(t);
+    repo.git.run(["cherry-pick", revert.sha]);
+    queue.answer(queue.take()!, { state: "landed", message: "landed", tip: repo.git.commit("HEAD")! });
+    assert.throws(() => requestRecompose(repo.layout, repo.git, fx.queue, revert.sha, fx.now()), new RegExp(`revert ${revert.sha.slice(0, 12)} landed`));
+  });
+  await t.test("held", async t => {
+    const { repo, fx, revert, hold } = await culpritLandingFixture(t);
+    hold();
+    assert.throws(() => requestRecompose(repo.layout, repo.git, fx.queue, revert.sha, fx.now()), /recomposes a held revert itself/);
+  });
+  await t.test("fixed forward, at the request and again when the controller takes it", async t => {
+    const { repo, fx, queue, culprit, revert, submitted } = await culpritLandingFixture(t);
+    queue.answer(queue.take()!, { state: "refused", message: "red: records FAIL" });
+    await cycle(fx);
+    requestRecompose(repo.layout, repo.git, fx.queue, revert.sha, fx.now());
+    const fix = repo.commit({ "x.txt": "fixed\n" }, "fix the culprit\n\nPart of #42");
+    assert.throws(() => requestRecompose(repo.layout, repo.git, fx.queue, revert.sha, fx.now()), new RegExp(`fixed forward by ${fix.slice(0, 12)}`));
+    await cycle(fx);
+    assert.equal(existsSync(repo.layout.recompose), false);
+    assert.deepEqual(submitted, [revert.sha], "nothing is recomposed or submitted");
+    const tasks = readState(repo.layout.state).tasks.map(task => task.line);
+    assert.ok(tasks.some(line => line === `- The requested recompose of revert ${revert.sha} was refused: culprit ${culprit.slice(0, 12)} is fixed forward by ${fix.slice(0, 12)}.`), tasks.join("\n"));
+  });
 });
 
 test("a live foreign attempt keeps the culprit pending and neither entry is withdrawn", async t => {

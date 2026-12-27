@@ -24,10 +24,13 @@ import {OracleFilesystem} from '../differential/oracle-filesystem.ts';
 import {captureReaderObservations,validateReaderBatchObservations} from '../gate/reader-observations.ts';
 import type {InputSnapshot,ReaderObservation} from '../gate/module-closure.ts';
 import {provenanceOf} from '../conformance/pin-provenance.ts';
+import {CENSUS_STORE,censusRecord} from './memory-census-paths.ts';
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const pathOf=(url:URL)=>relative(ROOT,fileURLToPath(url));
-/** The census store, repository-relative. Fixtures name it from this declaration. */
-export const CENSUS_STORE=pathOf(conservativeDirectory(new URL('../../results/memory-census/',import.meta.url)));
+/** The census store this module reads: the one memory-census-paths.ts names. */
+const STORE=pathOf(conservativeDirectory(new URL('../../results/memory-census/',import.meta.url)));
+assert.equal(STORE,CENSUS_STORE,'memory census store declaration');
+export {CENSUS_STORE,censusRecord};
 const ACCEPTED=acceptedRevisionData(new URL('../../results/memory-census/',import.meta.url));
 const CASES=pathOf(dataDirectory(new URL('../../benchmarks/cases/',import.meta.url)));
 // Selection owns this instrument's exact static recipe. Compiler implementation
@@ -38,7 +41,6 @@ const GENERATED_CONFIG=pathOf(fileInput(new URL('../../tsconfig.fixtures.json',i
 export const CENSUS_RECORD_VERSION=2;
 const MEASURED_CENSUS_RECORD_VERSION=3;
 export const CENSUS_VERSION=2;
-export const censusRecord=(name:string)=>{assert.match(name,/^[a-z0-9]+(?:-[a-z0-9]+)*$/);return `${CENSUS_STORE}/${name}.json`;};
 const sha=(text:string|Uint8Array)=>createHash('sha256').update(text).digest('hex');
 const hash=(value:unknown)=>sha(JSON.stringify(value));
 const hex=(value:unknown)=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);

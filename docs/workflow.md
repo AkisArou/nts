@@ -1214,6 +1214,18 @@ What follows from a run:
   that names no issue leaves a task line in the full check's status, for an
   issue. The controller saves the culprit decision and exact revert before
   submitting or withdrawing it. Recovery uses that same queue action.
+  A revert the landing check refused, or that was withdrawn, stands its
+  culprit down to await a fix forward. When the refusal was the revert's own
+  fault and the full check's composition has since been fixed, an operator
+  asks for it again with `node tooling/full-check/service.ts
+  --recompose-revert <refused revert>`. The command checks, and the controller
+  checks again when it takes the request at its next cycle, that the culprit
+  is still on main, still held by the full check with no other revert queued
+  or reserved, that the landing check's answer for that revert is `refused`
+  or `withdrawn` (a held revert the controller recomposes itself), and that
+  no fix forward has landed. The controller then recomposes the revert on
+  newest main, saves it as its decision and submits it through the same queue
+  action, and tells the culprit's issue. A refused request becomes a task line.
   The revert passes the landing check like any change, with one route of its
   own. A count driver change settles each native count approval at accepted
   main's driver identity (native counts, above), and an automatic revert
@@ -1221,7 +1233,14 @@ What follows from a run:
   A commit counts as a full-check culprit revert only when it carries the
   controller's `Full-check-run` and `Full-check-step` trailers and its tree is
   accepted main's with the named culprit's diff reversed, verified from the
-  trees, never the message. Such a revert passes `benchmark-identities` and
+  trees, never the message. That inverse has one exception, shared by
+  composition and verification (`revertTree`): a record file whose absence
+  the records check lists as pending (oracle counts and memory censuses,
+  `tooling/records/pending-when-absent.ts`) that the culprit deleted stays as
+  main has it, absent unless recorded again. Restored, it would carry its
+  source identity from before the culprit, which the records check rightly
+  refuses as foreign; absent, its case stays pending. Every other path is
+  reversed exactly, so a revert that carries any other change does not verify. Such a revert passes `benchmark-identities` and
   names each approval it strands at the reverted identity, with its decision,
   issue and remedy by verified's driver: usually a re-base, since verified
   never passed the culprit. Native counts stay red on those rows until the
@@ -4536,7 +4555,9 @@ death; an absent timestamp remains explicit after forced termination.
   the same commit when verified's snapshot is at another driver, and re-bases
   it with a fresh count when verified is at the new one; the landing refuses
   one left behind, comparing identities under one host's tools. A full-check
-  culprit revert, verified by its trailers and its tree, passes and names the
+  culprit revert, verified by its trailers and its tree (main's with the
+  culprit's diff reversed, a deleted pending-when-absent record left absent),
+  passes and names the
   approvals it strands and their remedy for the reopened culprit's task
   ([log](records/notebooks/decisions-log.md#a-count-driver-change-settles-its-approvals-12-09)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing

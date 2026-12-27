@@ -144,6 +144,7 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
     await followCulpritAction(fx, state);
     tellWithheldRecords(fx, state);
     await followHeldCulpritAction(fx, state);
+    await followRecomposeRequest(fx, state);
     if (state.measurement) {
       const active = state.measurement;
       const m = measurementResult(active, fx.units, fx.now());
@@ -1713,25 +1714,128 @@ function fixedForward(fx: Effects, state: State, part: Part, tip: string): Map<C
   const blockers = new Map<Culprit, string>();
   state.culprits = state.culprits.filter(culprit => {
     if (culprit.part !== part || culprit.revert !== null || culprit.reservation || culprit.cleared ||
-        !culprit.found_on || !fx.git.isAncestor(culprit.found_on, tip)) return true;
-    const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit.commit]));
-    for (const sha of firstParents(fx.git, culprit.found_on, tip)) {
-      const [body = "", trailers = ""] = fx.git.output(["log", "-1", "--format=%B%x00%(trailers:key=Fix-forward-of,valueonly,unfold=true)", sha]).split("\0");
-      const linked = trailers.trim().split("\n").includes(culprit.commit);
-      const named = issuesNamed(body).filter(n => issues.includes(n));
-      if (linked || named.length) {
-        // Keep the link discoverable if the controller restarts during the
-        // case-targeted search. This owner does not participate in aim.
-        if (part === "core" && culprit.steps.includes("blockers")) {
-          blockers.set(culprit, sha);
-        }
-        fx.log(`${short(culprit.commit)} is fixed forward by ${short(sha)}${linked ? " (Fix-forward-of)" : `, which names #${named.join(", #")}`}`);
-        return blockers.has(culprit);
-      }
-    }
-    return true;
+        !culprit.found_on) return true;
+    const fix = fixForward(fx.git, culprit.commit, culprit.found_on, tip);
+    if (!fix) return true;
+    // Keep the link discoverable if the controller restarts during the
+    // case-targeted search. This owner does not participate in aim.
+    if (part === "core" && culprit.steps.includes("blockers")) blockers.set(culprit, fix.sha);
+    fx.log(`${short(culprit.commit)} is fixed forward by ${short(fix.sha)}${fix.linked ? " (Fix-forward-of)" : `, which names #${fix.named.join(", #")}`}`);
+    return blockers.has(culprit);
   });
   return blockers;
+}
+
+/** The first commit after `from` up to `tip` that fixes `culprit` forward: a Fix-forward-of trailer, or a body naming its issue. */
+function fixForward(git: Git, culprit: string, from: string, tip: string): { sha: string; linked: boolean; named: number[] } | undefined {
+  if (!git.isAncestor(from, tip)) return undefined;
+  const issues = issuesNamed(git.run(["log", "-1", "--format=%B", culprit]));
+  for (const sha of firstParents(git, from, tip)) {
+    const [body = "", trailers = ""] = git.output(["log", "-1", "--format=%B%x00%(trailers:key=Fix-forward-of,valueonly,unfold=true)", sha]).split("\0");
+    const linked = trailers.trim().split("\n").includes(culprit);
+    const named = issuesNamed(body).filter(n => issues.includes(n));
+    if (linked || named.length) return { sha, linked, named };
+  }
+  return undefined;
+}
+
+/**
+ * An operator's request to recompose a culprit revert the landing check
+ * refused, or that was withdrawn, on newest main (`--recompose-revert`). The
+ * command line checks it and saves it; the controller, the only writer of
+ * culprit decisions, takes it at its next cycle, checks it again, and saves
+ * the new revert as a decision before submitting it, as for a held revert.
+ */
+export type RecomposeRequest = { revert: string; at: string };
+type RecomposeTarget = { culprit: Culprit; prior: string; answer: LandingAnswer; main: string };
+
+/** Why `revert` cannot be recomposed now, or what recomposing it replaces. */
+function recomposeTarget(git: Git, queue: LandingQueue, state: State, revert: string): RecomposeTarget | { refused: string } {
+  const prior = git.commit(revert);
+  if (!prior) return { refused: `${revert} names no commit` };
+  const message = readRevertMessage(git, prior);
+  const named = revertedBy(message)[0];
+  if (!/^Full-check-run: \S/m.test(message) || !/^Full-check-step: \S/m.test(message) || !named)
+    return { refused: `${short(prior)} is not a full-check culprit revert` };
+  const culprit = state.culprits.find(c => c.commit === named);
+  if (!culprit) return { refused: `the full check holds no culprit ${short(named)}, which ${short(prior)} reverts` };
+  if (culprit.cleared) return { refused: `culprit ${short(named)} was cleared: ${culprit.reason ?? "green"}` };
+  if (culprit.reservation) return { refused: `culprit ${short(named)} already has revert ${short(culprit.reservation.commit)} to submit` };
+  if (culprit.revertCommit && culprit.revertCommit !== prior)
+    return { refused: `culprit ${short(named)}'s revert is ${short(culprit.revertCommit)}, not ${short(prior)}` };
+  const answer = queue.answer(culprit.revertCommit === prior && culprit.revert ? culprit.revert : prior, { wake: false });
+  if (answer === "waiting") return { refused: `revert ${short(prior)} is still queued` };
+  if (!answer) return { refused: `the landing queue has no answer for revert ${short(prior)}` };
+  if (answer.state === "landed") return { refused: `revert ${short(prior)} landed` };
+  if (answer.state === "held") return { refused: `revert ${short(prior)} is held, and the controller recomposes a held revert itself` };
+  const main = git.commit("refs/heads/main");
+  if (!main) return { refused: "current main is unavailable" };
+  const onMain = culpritOnMain(git, named, main);
+  if (onMain !== "present") return { refused: `culprit ${short(named)} is ${onMain === "reverted" ? "already reverted" : "absent"} on main ${short(main)}` };
+  const from = culprit.found_on ?? git.firstParent(prior);
+  const fix = from ? fixForward(git, named, from, main) : undefined;
+  if (fix) return { refused: `culprit ${short(named)} is fixed forward by ${short(fix.sha)}` };
+  return { culprit, prior, answer, main };
+}
+
+/** The command line's half: check the request against the state and queue, then save it for the controller. */
+export function requestRecompose(layout: Layout, git: Git, queue: LandingQueue, revert: string, now: Date): string {
+  // The state's lock orders this writer with the controller's publications and other requests.
+  return withStateLock(layout.state, () => {
+    const target = recomposeTarget(git, queue, readState(layout.state), revert);
+    if ("refused" in target) throw Error(`cannot recompose revert ${revert}: ${target.refused}`);
+    const saved = readRecomposeRequest(layout.recompose);
+    if (saved !== null) {
+      if (saved === "malformed" || saved.revert !== target.prior) throw Error(`another recompose request waits for the controller: ${layout.recompose}`);
+      return `the recompose of revert ${target.prior} already waits for the controller`;
+    }
+    const request: RecomposeRequest = { revert: target.prior, at: now.toISOString() };
+    writeFileSync(layout.recompose, JSON.stringify(request) + "\n");
+    return `requested: the controller recomposes revert ${target.prior} of ${target.culprit.commit} (landing answer ${target.answer.state}) on newest main at its next cycle; --status shows its new revert`;
+  });
+}
+
+function readRecomposeRequest(file: string): RecomposeRequest | null | "malformed" {
+  let text: string;
+  try { text = readFileSync(file, "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  try {
+    const value = JSON.parse(text) as Partial<RecomposeRequest>;
+    if (typeof value.revert === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.revert) && typeof value.at === "string") return { revert: value.revert, at: value.at };
+  } catch { /* malformed below */ }
+  return "malformed";
+}
+
+/** The controller's half: recompose and save the decision, then submit it with the culprit's other reservations. */
+async function followRecomposeRequest(fx: Effects, state: State): Promise<void> {
+  const request = readRecomposeRequest(fx.layout.recompose);
+  if (!request) return;
+  const settle = (line?: string) => {
+    if (line) taskOnce(fx, state, `- ${line}`);
+    writeState(fx.layout.state, state);
+    rmSync(fx.layout.recompose, { force: true });
+  };
+  if (request === "malformed") return settle(`The recompose request ${fx.layout.recompose} is malformed and was dropped.`);
+  // A controller stopped after saving its decision has already replaced it.
+  const replaces = `Full-check-replaces-revert: ${request.revert}`;
+  if (state.culprits.some(c => [c.reservation?.commit, c.revertCommit].some(sha => sha && readRevertMessage(fx.git, sha).split("\n").includes(replaces))))
+    return settle();
+  const target = recomposeTarget(fx.git, fx.queue, state, request.revert);
+  if ("refused" in target) return settle(`The requested recompose of revert ${request.revert} was refused: ${target.refused}.`);
+  const { culprit, prior, answer, main } = target;
+  const next = composeReplacement(fx, main, culprit, prior, readRevertMessage(fx.git, prior));
+  if ("conflict" in next) return settle(`The requested recompose of revert ${prior} does not apply on main ${short(main)}: ${next.conflict}.`);
+  const notice = culpritNotice(fx.git, culprit.commit, readRevertMessage(fx.git, next.commit), commits => {
+    const line = `The full check recomposed revert ${prior} of ${landingSpanLabel(commits) ?? culprit.commit}, ${answer.state} by the landing check, as ${next.commit} on main ${short(main)}, as an operator asked.`;
+    return { comment: line, task: `- ${line}` };
+  });
+  if (!publishCulpritDecision(fx, culprit, main, () => {
+    reserveCulpritRevert(culprit, next.commit, notice);
+    writeState(fx.layout.state, state);
+  })) return; // Main moved or a revert of it went live: the next cycle checks the request again.
+  rmSync(fx.layout.recompose, { force: true });
+  fx.log(`recomposed revert ${short(prior)} of ${short(culprit.commit)} as ${short(next.commit)} on main ${short(main)}`);
+  await followCulpritAction(fx, state);
 }
 
 /** Probes and core runs advancing stale verified share this rank; chosen per run. */
@@ -4127,6 +4231,8 @@ export type Options = {
   /** The one upkeep owner `--count-upkeep <owner>` runs, and whether by hand as an inventory only. */
   upkeep: { owner: MaintenanceOwner; inventoryOnly: boolean; outcome?: string } | null;
   answer: { id: string; answer: TaskAnswer } | null;
+  /** `--recompose-revert <sha>`: a refused culprit revert the controller recomposes on newest main. */
+  recompose: string | null;
   /** A records unit's work (--record), or the benchmarks unit's (--benchmarks). */
   record: RecordJob | null; benchmarks: MeasureJob | null;
   schedule: Schedule; ignored: string[];
@@ -4143,7 +4249,7 @@ type JobValue = (typeof JOB_VALUES)[number];
 export function parseOptions(argv: readonly string[]): Options {
   const schedule = { ...DEFAULT_SCHEDULE };
   let once = false, status = false, json = false, benchmarks = false, part: Part | undefined;
-  let count: Options["count"] = null, upkeep: Options["upkeep"] = null, inventoryOnly = false;
+  let count: Options["count"] = null, upkeep: Options["upkeep"] = null, inventoryOnly = false, recompose: string | null = null;
   const ignored: string[] = [], values: Partial<Record<JobValue, string>> = {};
   const response: Partial<Record<'answer'|'issue'|'reason',string>> = {};
   const value = (arg: string, name: JobValue) => {
@@ -4181,6 +4287,12 @@ export function parseOptions(argv: readonly string[]): Options {
       }
     }
     else if (arg === "--inventory-only") inventoryOnly = true;
+    else if (arg === "--recompose-revert") {
+      const revert = argv[++index];
+      if (!revert || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(revert)) throw Error("--recompose-revert takes the full name of a refused culprit revert");
+      if (recompose) throw Error("--recompose-revert was given twice");
+      recompose = revert;
+    }
     else if (/^--record=(?:core|wide)$/.test(arg)) part = arg.slice(9) as Part;
     else if (arg === "--benchmarks") benchmarks = true;
     else if (new RegExp(`^--(?:${JOB_VALUES.join("|")})=`).test(arg)) value(arg, arg.slice(2, arg.indexOf("=")) as JobValue);
@@ -4193,7 +4305,7 @@ export function parseOptions(argv: readonly string[]): Options {
       if (!nightly || rest.length) throw new Error("--nightly-at takes one time of day");
       schedule.nightly = nightly;
     } else throw new Error(`unknown argument ${arg}; usage: service.ts [--once | --status [--json] | --count | --count-upkeep <owner> [--inventory-only] | --record=<part> --commit=<sha> --run=<dir> --pin=<nts> --outcome=<file>`
-      + ` | --benchmarks --commit=<sha> --run=<dir> --bench=<nts-bench> --history=<dir> --outcome=<file> | --answer <id> (--issue <N> | --reason <text>)] [--nightly-at=HH:MM]`);
+      + ` | --benchmarks --commit=<sha> --run=<dir> --bench=<nts-bench> --history=<dir> --outcome=<file> | --answer <id> (--issue <N> | --reason <text>) | --recompose-revert <sha>] [--nightly-at=HH:MM]`);
   }
   let answer: Options['answer'] = null;
   if (Object.keys(response).length) {
@@ -4220,8 +4332,8 @@ export function parseOptions(argv: readonly string[]): Options {
     delete values.outcome;
   }
   if (!record && !measure && Object.keys(values).length) throw new Error(`${Object.keys(values).map(name => `--${name}`).join(", ")} are for --record or --benchmarks`);
-  if ([once, status, count, !!record || !!measure, !!answer].filter(Boolean).length > 1) throw new Error("--once, --status, --count, --count-upkeep, --record, --benchmarks and --answer are each a command of its own");
-  return { once, status, json, count, upkeep, answer, record, benchmarks: measure, schedule, ignored };
+  if ([once, status, count, !!record || !!measure, !!answer, !!recompose].filter(Boolean).length > 1) throw new Error("--once, --status, --count, --count-upkeep, --record, --benchmarks, --answer and --recompose-revert are each a command of its own");
+  return { once, status, json, count, upkeep, answer, recompose, record, benchmarks: measure, schedule, ignored };
 }
 
 /** The command owner clears a pending nap during shutdown. Leaving the body
@@ -4246,6 +4358,10 @@ async function main(argv: readonly string[]): Promise<number> {
   if (options.answer) {
     const task = answerTask(layout.state,options.answer.id,options.answer.answer,new Date());
     console.log(`answered ${task.id}: ${task.answer!.issue !== undefined ? `issue #${task.answer!.issue}` : task.answer!.reason}`);
+    return 0;
+  }
+  if (options.recompose) {
+    console.log(requestRecompose(layout, new Git(ROOT), landingQueue(), options.recompose, new Date()));
     return 0;
   }
   if (options.status) {

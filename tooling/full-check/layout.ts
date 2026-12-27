@@ -56,6 +56,8 @@ export type Layout = {
    */
   counts: string;
   lock: string;
+  /** An operator's request to recompose a refused culprit revert, until the controller takes it. */
+  recompose: string;
 };
 
 export function layout(cache = join(homedir(), ".cache")): Layout {
@@ -84,6 +86,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     pinCitations: join(home, "pin-citations.json"),
     counts: join(home, "counts"),
     lock: join(home, "service.lock"),
+    recompose: join(home, "recompose-revert.json"),
   };
 }
 

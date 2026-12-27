@@ -12,6 +12,8 @@ import { Queue, readLandedSpan } from "../landing/queue.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { compareCounts, verdictOf, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
+import { recordPath } from "../differential/oracle-record-paths.ts";
+import { censusRecord } from "../records/memory-census-paths.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 // The host tools under which the full check measured these identities.
@@ -168,6 +170,33 @@ test("benchmark approvals accept the receipt-backed driver span with current gen
   const forgedClaim = fullCheckCulpritRevert(repo.root, forged, main, lookup);
   assert.ok(forgedClaim && "refused" in forgedClaim);
   assert.match(forgedClaim.refused, /but its tree is not accepted main .* with the landing span's diff reversed/);
+});
+
+test("a culprit revert that leaves a deleted census record absent verifies; one that restores it or drops another file does not", t => {
+  const repo = scratchRepo(t, "census-revert"), git = new Git(repo.root, repo.env);
+  const census = censusRecord("objects"), counts = recordPath("tests/programs/views");
+  repo.commit({ source: "good\n", kept: "kept\n", [census]: "{\"identity\":\"before\"}\n", [counts]: "{}\n" }, "accepted records");
+  const culprit = repo.commit({ source: "red\n", [census]: null, [counts]: null }, "culprit re-requests its records");
+  const main = repo.commit({ later: "later\n" }, "later landing");
+  const run = "/runs/red";
+  const message = `Revert "culprit"\n\nThis reverts commit ${culprit}.\n\nFull-check-run: ${run}\nFull-check-step: integrity-runtime\n`;
+  const made = composeReverts(git, main, [culprit], () => message);
+  assert.ok("commit" in made, JSON.stringify(made));
+  const files = git.run(["ls-tree", "-r", "--name-only", made.commit]).split("\n");
+  assert.ok(!files.includes(census) && !files.includes(counts) && files.includes("kept"));
+  const none = () => undefined;
+  assert.deepEqual(fullCheckCulpritRevert(repo.root, made.commit, main, none), { revert: { culprit, run } });
+
+  const forge = (files: Record<string, string | null>) => {
+    git.run(["checkout", "-q", "--detach", made.commit]);
+    return repo.commit(files, message);
+  };
+  // The shape the landing refused: the record back at its culprit's parent identity.
+  for (const forged of [forge({ [census]: "{\"identity\":\"before\"}\n" }), forge({ kept: null }), forge({ later: null })]) {
+    const claim = fullCheckCulpritRevert(repo.root, forged, main, none);
+    assert.ok(claim && "refused" in claim, forged);
+    assert.match(claim.refused, /but its tree is not accepted main .* with that commit's diff reversed/);
+  }
 });
 
 test("after a revert restores verified's driver, a stranded approval stays red until it is re-based there with a fresh count", () => {
