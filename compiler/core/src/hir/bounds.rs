@@ -505,13 +505,9 @@ fn provably_in_bounds(
 ) -> bool {
     // Asked *at this block*, since what proves an index in bounds is usually
     // the guard that let control in rather than anything about its definition.
-    let facts = analysis.get_at(at, index);
-    // The index has to name a slot at all: a whole number, not NaN, not
-    // negative. `-0` would be a valid slot but the flag means "may be", and a
-    // may-be is not a proof.
-    if facts.is_bottom() || !facts.integral() || facts.maybe_nan || facts.lo < 0.0 {
+    let Some(facts) = slot_index(analysis, at, index) else {
         return false;
-    }
+    };
 
     // Where the length is known, the interval settles it. The *smallest*
     // possible length is what has to exceed the index, since a larger one only
@@ -540,6 +536,12 @@ fn provably_in_bounds(
         && analysis.guarded_by(at, index, |candidate| {
             names_the_length_of(func, reads, readers, growable, array, candidate)
         })
+}
+
+/// An index that names a slot if the array is long enough.
+pub(super) fn slot_index(analysis: &Analysis, at: BlockId, index: ValueId) -> Option<Facts> {
+    let facts = analysis.get_at(at, index);
+    (!facts.is_bottom() && facts.integral() && !facts.maybe_nan && facts.lo >= 0.0).then_some(facts)
 }
 
 /// Whether an op may change an array's length: what a guard at the top of its
@@ -749,7 +751,7 @@ fn names_the_length_of(
 /// widened (`i < data.length` over a view, whose count is a double). A
 /// narrowing conversion is not seen through: a typed array may be longer than
 /// an `int32` holds, and the wrapped value would bound nothing.
-fn widened_from(func: &Func, value: ValueId) -> ValueId {
+pub(super) fn widened_from(func: &Func, value: ValueId) -> ValueId {
     match (
         &func.values[value.0 as usize].kind,
         &func.values[value.0 as usize].ty,

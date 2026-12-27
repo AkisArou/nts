@@ -40,6 +40,53 @@ fn capture(source: &str) -> nts_semantic_schema::SemanticSnapshot {
 }
 
 #[test]
+fn removing_elements_after_the_push_loop_keeps_the_absence_fact() {
+    use hir::contents::{Tags, ValueFact};
+
+    let options = hir::Options {
+        provider: Memory::ReferenceCounting,
+        ..hir::Options::new(Backend::C, hir::EntryUnwind::Terminal)
+    };
+    for (mutation, expected) in [
+        ("", Tags::STRING),
+        ("words.pop();", Tags::STRING.union(Tags::UNDEFINED)),
+        ("words.splice(4, 4);", Tags::STRING.union(Tags::UNDEFINED)),
+    ] {
+        let snapshot = capture(&format!(
+            r"
+            export function read(seed: number): number {{
+                const words: string[] = [];
+                for (let i = 0; i < 8; i++) words.push('word' + i);
+                {mutation}
+                const map = new Map<string, number>();
+                map.set(words[seed & 7], seed);
+                let total = 0;
+                for (const [key, value] of [...map.entries()]) total += key.length + value;
+                return total;
+            }}
+            "
+        ));
+        // Inspect the same revision that licenses claims, after loop and
+        // index analysis have made the bounds available.
+        let prepared = hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
+            .into_unverified_with_contents(&hir::PreparationOptions::from(&options));
+        let map = prepared
+            .contents
+            .allocations
+            .iter()
+            .find(|row| {
+                prepared.program.funcs[row.function].name == "read" && !row.key_writers.is_empty()
+            })
+            .expect("read writes keys to its Map");
+        assert!(
+            matches!(map.key, ValueFact::Known { tags, .. } if tags == expected),
+            "{mutation}: {:?}",
+            map.key
+        );
+    }
+}
+
+#[test]
 fn preparation_names_each_memory_solve_revision() {
     let scalar = capture("export function scalar(n: number): number { return n + 1; }");
     let map = capture(

@@ -7390,6 +7390,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/contents/presence.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/contents/provider.rs",
       "declarations": {
         "imports": [],

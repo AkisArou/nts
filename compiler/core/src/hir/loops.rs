@@ -1100,13 +1100,53 @@ impl LeastLengths {
             .sum();
         Some(grown.allocated + pushed)
     }
+
+    /// Visit each reachable block with all lower bounds at its entry. Walking
+    /// the dominator tree accumulates push credits once, even when many reads
+    /// in a function ask about different arrays.
+    pub(super) fn walk(&self, mut visit: impl FnMut(BlockId, &FxHashMap<ValueId, f64>)) {
+        if self.idom.is_empty() {
+            return;
+        }
+        let mut lengths = FxHashMap::default();
+        let mut credits = vec![Vec::new(); self.idom.len()];
+        let mut children = vec![Vec::new(); self.idom.len()];
+        for (at, parent) in self.idom.iter().enumerate() {
+            if let Some(parent) = parent {
+                children[parent.0 as usize].push(BlockId(u32::try_from(at).unwrap_or(u32::MAX)));
+            }
+        }
+        for (&array, grown) in &self.arrays {
+            lengths.insert(array, grown.allocated);
+            for push in &grown.pushed {
+                credits[push.from.0 as usize].push((array, push.count, push.after));
+            }
+        }
+        let mut stack = vec![(BlockId(0), false)];
+        while let Some((block, leaving)) = stack.pop() {
+            let at = block.0 as usize;
+            if leaving {
+                for &(array, count, _) in &credits[at] {
+                    *lengths.entry(array).or_default() -= count;
+                }
+                continue;
+            }
+            for &(array, count, _) in credits[at].iter().filter(|credit| !credit.2) {
+                *lengths.entry(array).or_default() += count;
+            }
+            visit(block, &lengths);
+            for &(array, count, _) in credits[at].iter().filter(|credit| credit.2) {
+                *lengths.entry(array).or_default() += count;
+            }
+            stack.push((block, true));
+            stack.extend(children[at].iter().map(|&child| (child, false)));
+        }
+    }
 }
 
 /// Build [`LeastLengths`] for one function.
 pub(super) fn least_lengths(func: &Func, analysis: &Analysis) -> LeastLengths {
-    let idom = immediate_dominators(func);
-    let dominates = |over: BlockId, under: BlockId| dominated(&idom, over, under);
-    let mut arrays: FxHashMap<ValueId, Grown> = FxHashMap::default();
+    let mut arrays = Vec::new();
     // Asked of every allocated array, so the arrays' readers are read once.
     let readers = super::ArrayReaders::new();
     for (index, op) in func.values.iter().enumerate() {
@@ -1119,25 +1159,49 @@ pub(super) fn least_lengths(func: &Func, analysis: &Analysis) -> LeastLengths {
             continue;
         }
         if only_grows_here(func, &readers, array) {
-            arrays.insert(
-                array,
-                Grown {
-                    allocated: allocated.lo,
-                    pushed: Vec::new(),
-                },
-            );
+            arrays.push((array, allocated.lo));
         }
     }
+    least_lengths_for(func, analysis, arrays, pushed_array)
+}
+
+/// Count the pushes for known append-only allocations. The caller supplies
+/// their starting lengths and can resolve a receiver through a module slot.
+pub(super) fn least_lengths_for(
+    func: &Func,
+    analysis: &Analysis,
+    arrays: impl IntoIterator<Item = (ValueId, f64)>,
+    push: impl Fn(&OpKind) -> Option<ValueId>,
+) -> LeastLengths {
+    let idom = immediate_dominators(func);
+    let dominates = |over: BlockId, under: BlockId| dominated(&idom, over, under);
+    let mut arrays: FxHashMap<_, _> = arrays
+        .into_iter()
+        .map(|(array, allocated)| {
+            (
+                array,
+                Grown {
+                    allocated,
+                    pushed: Vec::new(),
+                },
+            )
+        })
+        .collect();
     if arrays.is_empty() {
         return LeastLengths { arrays, idom };
     }
 
     // Where each candidate is pushed.
     let mut pushes: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
+    let mut allocations = FxHashMap::default();
     for (index, block) in func.blocks.iter().enumerate() {
         let at = BlockId(u32::try_from(index).unwrap_or(0));
         for op in &block.ops {
-            if let Some(array) = pushed_array(&func.values[op.0 as usize].kind)
+            let kind = &func.value(*op).kind;
+            if matches!(kind, OpKind::ArrayNew { .. }) && arrays.contains_key(op) {
+                allocations.insert(*op, at);
+            }
+            if let Some(array) = push(kind)
                 && arrays.contains_key(&array)
             {
                 pushes.entry(array).or_default().push(at);
@@ -1184,6 +1248,14 @@ pub(super) fn least_lengths(func: &Func, analysis: &Analysis) -> LeastLengths {
         }
         let members = natural_loop(&edges, header, &loop_shape);
         for (array, blocks) in &pushes {
+            // A fresh allocation inside the loop cannot inherit any of its
+            // previous iterations' appends.
+            if allocations
+                .get(array)
+                .is_none_or(|owner| members.contains(owner))
+            {
+                continue;
+            }
             let every_trip = blocks.iter().any(|at| {
                 members.contains(at)
                     && loop_shape
@@ -1205,7 +1277,7 @@ pub(super) fn least_lengths(func: &Func, analysis: &Analysis) -> LeastLengths {
 
 /// The array a `push` adds to, when the op is one: the `push` family, with
 /// the array as its receiver and in no other argument.
-fn pushed_array(kind: &OpKind) -> Option<ValueId> {
+pub(super) fn pushed_array(kind: &OpKind) -> Option<ValueId> {
     let OpKind::Call {
         callee: super::Callee::External(name),
         args,
@@ -1215,7 +1287,11 @@ fn pushed_array(kind: &OpKind) -> Option<ValueId> {
         return None;
     };
     let (receiver, rest) = args.split_first()?;
-    (name.starts_with("nts_array_push") && !rest.contains(receiver)).then_some(*receiver)
+    (matches!(
+        name.as_str(),
+        "nts_array_push" | "nts_array_push_ref" | "nts_array_push_value"
+    ) && !rest.contains(receiver))
+    .then_some(*receiver)
 }
 
 /// Whether every use of `array` leaves its length to this function, and none

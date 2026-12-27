@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact};
+use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact, presence::Presence};
 use super::super::{
     BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator,
     TypeId, UnOp, ValueId, cfg, facts, liveness, own, reachable, regions, runtime, tables, verify,
@@ -3263,6 +3263,7 @@ struct Builder<'p> {
     /// fields, so one object serves them all without costing alias precision.
     immortal: Option<Object>,
     purpose: Purpose,
+    array_presence: Presence,
     collection_allocations: BTreeMap<ValueSite, &'p HirType>,
     collection_instances: Vec<Object>,
     contents_open: BTreeMap<ContentsOpen, BTreeSet<Node>>,
@@ -3355,12 +3356,12 @@ pub(super) fn contents(
     limits: Limits,
     foreign_counts: bool,
 ) -> ContentsProjection {
-    let mut build = solve(Builder::with_foreign_counts(
-        program,
-        limits,
-        Purpose::Contents,
-        foreign_counts.into(),
-    ));
+    let mut build =
+        Builder::with_foreign_counts(program, limits, Purpose::Contents, foreign_counts.into());
+    if !build.invalid_input && !build.unsupported_phase && !build.contents_failed() {
+        build.array_presence = Presence::of(program);
+    }
+    let mut build = solve(build);
     match build.project_contents() {
         Some(mut projection) => {
             projection.work = build.graph.work;
@@ -5670,6 +5671,7 @@ impl<'p> Builder<'p> {
             block: None,
             immortal: None,
             purpose,
+            array_presence: Presence::default(),
             collection_allocations: BTreeMap::new(),
             collection_instances: Vec::new(),
             contents_open: BTreeMap::new(),
@@ -6654,8 +6656,14 @@ impl<'p> Builder<'p> {
                 } else {
                     self.graph
                         .load(self.value(context, *array), Slot::Elements, into);
-                    // An element payload fact is not a presence/density proof.
-                    self.graph.payload(into, ValueFact::undefined());
+                    // This is the absence alternative, separate from an
+                    // undefined payload actually stored by a writer.
+                    if !self
+                        .array_presence
+                        .holds(self.contexts[context].function, id)
+                    {
+                        self.graph.payload(into, ValueFact::undefined());
+                    }
                 }
             }
             OpKind::ArraySet { array, value, .. } => {

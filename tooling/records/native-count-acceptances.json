@@ -60,30 +60,6 @@
       "sha256": "f1c4ff64002a46303c145c971550e84e47e8f3f537e6e7fd1c3a9d057afe205d",
       "decision": "Owner accepted this rise on #1045 (2026-12-22). Confirmed with the new count driver on 2026-12-23. Follow-up #1770. Re-stamped under driver f33ec2f8, parity table 9f509da7. The delta stays inside its approved band. Re-measured under driver 966487f6 per Signalbox message 632 within the approved rise.",
       "issue": 1045
-    },
-    {
-      "path": "benchmarks/cases/map-entries-top-k",
-      "backend": "c",
-      "perOp": 275192,
-      "source": "a05f4387bd9afe9abd376160d84a2ea87876253a5641c02458d764e60edc6e18",
-      "driver": "966487f6569bd8aaa9706ec63fd2f18c4e524d26112924d5a41da4afa9b6550a",
-      "commit": "73e84088b72d7c812b051623e42d1bd8013f2f6a",
-      "evidence": "~/.cache/nts-scratch/1048/counts-73e84088.log",
-      "sha256": "a030972a240cd6ade8860947ead258789516f3d112ae180ef703593f60686a77",
-      "decision": "Accepted by the owner on 2026-12-26 (Signalbox question count-rise-1048-map-entries-top-k, answer recorded on #1048): the check is #1048's soundness fix for an unproven key claim; #1808 removes it and deletes this row.",
-      "issue": 1048
-    },
-    {
-      "path": "benchmarks/cases/map-entries-top-k",
-      "backend": "llvm",
-      "perOp": 277287,
-      "source": "a05f4387bd9afe9abd376160d84a2ea87876253a5641c02458d764e60edc6e18",
-      "driver": "966487f6569bd8aaa9706ec63fd2f18c4e524d26112924d5a41da4afa9b6550a",
-      "commit": "73e84088b72d7c812b051623e42d1bd8013f2f6a",
-      "evidence": "~/.cache/nts-scratch/1048/counts-73e84088.log",
-      "sha256": "a030972a240cd6ade8860947ead258789516f3d112ae180ef703593f60686a77",
-      "decision": "Accepted by the owner on 2026-12-26 (Signalbox question count-rise-1048-map-entries-top-k, answer recorded on #1048): the check is #1048's soundness fix for an unproven key claim; #1808 removes it and deletes this row.",
-      "issue": 1048
     }
   ]
 }

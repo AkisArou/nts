@@ -203,13 +203,15 @@ impl Analysis {
         value: ValueId,
         accept: impl Fn(ValueId) -> bool,
     ) -> bool {
+        self.strict_bounds(block)
+            .iter()
+            .any(|&(lesser, greater)| lesser == value && accept(greater))
+    }
+
+    pub(super) fn strict_bounds(&self, block: BlockId) -> &[(ValueId, ValueId)] {
         self.less_than
             .get(block.0 as usize)
-            .is_some_and(|relations| {
-                relations
-                    .iter()
-                    .any(|(lesser, greater)| *lesser == value && accept(*greater))
-            })
+            .map_or(&[], Vec::as_slice)
     }
 
     /// What is known about a value *at a particular block*.

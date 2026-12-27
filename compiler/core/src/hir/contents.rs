@@ -8,6 +8,7 @@
 
 use super::facts::Facts;
 
+pub(super) mod presence;
 mod provider;
 pub(in crate::hir) mod slots;
 pub(super) use provider::{FunctionFacts, scalar};
