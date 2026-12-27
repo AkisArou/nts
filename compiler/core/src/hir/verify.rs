@@ -4206,6 +4206,72 @@ mod tests {
         }
     }
 
+    /// The append a cohort's region grows (`nts_array_push_ref_in`, the
+    /// handle first) stores into the slot `nts_array_push_ref` does, and is
+    /// held to the same string value.
+    #[test]
+    fn a_string_array_append_in_a_region_requires_a_string_value() {
+        use crate::hir::ManagedType;
+
+        let string = HirType::Managed(ManagedType::String);
+        let object = HirType::Managed(ManagedType::Object(nts_semantic_schema::TypeId(1)));
+        let value = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin(),
+        };
+        let mut program = func(
+            vec![
+                value(OpKind::Param(0), string.clone()),
+                value(OpKind::Param(1), object.clone()),
+                value(
+                    OpKind::Call {
+                        callee: Callee::External("nts_region_cohort".to_owned()),
+                        args: Vec::new(),
+                        frame: None,
+                    },
+                    HirType::Managed(ManagedType::Region),
+                ),
+                op(OpKind::ConstFloat(0.0)),
+                value(
+                    OpKind::ArrayNew {
+                        length: ValueId(3),
+                        fill: crate::hir::ArrayFill::Holes,
+                        region: Some(ValueId(2)),
+                    },
+                    HirType::Managed(ManagedType::Array(Box::new(string.clone()))),
+                ),
+                value(
+                    OpKind::Call {
+                        callee: Callee::External("nts_array_push_ref_in".to_owned()),
+                        args: vec![ValueId(2), ValueId(4), ValueId(0)],
+                        frame: None,
+                    },
+                    HirType::NUMBER,
+                ),
+            ],
+            vec![block(
+                vec![],
+                (0..6).map(ValueId).collect(),
+                Terminator::Return(Some(ValueId(3))),
+            )],
+        );
+        assert_eq!(verify(&program), Ok(()), "a string appended in the region");
+        let OpKind::Call { args, .. } = &mut program.funcs[0].values[5].kind else {
+            unreachable!()
+        };
+        args[2] = ValueId(1);
+        assert!(
+            verify(&program)
+                .expect_err("object appended to a string array in the region")
+                .iter()
+                .any(|problem| {
+                    matches!(problem, Invalid::StoreType { expected, found, .. }
+                    if *expected == string && *found == object)
+                })
+        );
+    }
+
     /// A store the function runs is checked; one no block lists is not.
     ///
     /// Both arms, because the change that added the second one is the

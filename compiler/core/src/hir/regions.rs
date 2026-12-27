@@ -1984,6 +1984,9 @@ pub(super) fn named_region(kind: &OpKind) -> Option<ValueId> {
 /// (`own`'s consumed argument, the element and flow facts); the cohort's proof
 /// made every append to a member array name the allocation itself
 /// (`memory::cohort`), and the verifier holds every one to this form.
+/// The presence proof at array reads (`contents::presence`) must run before
+/// this: it does not know an `_in` append, so after it the array's reads
+/// would lose their proof, soundly but at a count rise.
 /// Answers how many it named.
 pub(super) fn name_region_appends(program: &mut Program) -> usize {
     let mut named = 0;
