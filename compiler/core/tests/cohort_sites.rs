@@ -140,6 +140,30 @@ fn refused(prepared: &hir::Prepared, function: &str, obstacle: &str) {
     assert!(!makes_a_handle(prepared, function), "{function}");
 }
 
+/// Every site of `function` stays on the heap before the cohort proof: an
+/// obligation names `outcome`, and the function makes no handle.
+fn unsealed(prepared: &hir::Prepared, function: &str, outcome: &str) {
+    let report = prepared.memory.as_ref().expect("requested report");
+    let sites: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|site| site.id.function == function)
+        .collect();
+    assert!(
+        !sites.is_empty() && sites.iter().all(|site| matches!(site.home, Home::Heap(_))),
+        "{function}: {sites:#?}"
+    );
+    assert!(
+        sites
+            .iter()
+            .any(|site| site.obligations.iter().any(|reason| {
+                matches!(reason, hir::memory::Reason::MissingOutcome(why) if why.contains(outcome))
+            })),
+        "{function} names `{outcome}`: {sites:#?}"
+    );
+    assert!(!makes_a_handle(prepared, function), "{function}");
+}
+
 #[test]
 fn a_batch_read_and_dropped_each_round_is_owned_by_its_round() {
     let prepared = prepared();
@@ -175,10 +199,20 @@ fn every_repeated_instance_needs_a_guaranteed_store_into_its_batch() {
         let prepared = prepared_for(backend);
         assert!(makes_a_handle(&prepared, "readsEachBatch"));
         refused(&prepared, "skipsOneLeafStore", "may be skipped");
-        refused(
+        // A raise caught inside the iteration continues the batch past the
+        // skipped append: the shared outcome analysis leaves the frame's
+        // frontier unsealed, so no site of the batch is even a candidate.
+        unsealed(
             &prepared,
             "catchesBeforeStore",
             "unsealed body outcome: beforeStore",
+        );
+        // The fence is beforeStore's: rejectsOddIndex raises, and its outcome
+        // reaches the loop through that transitive direct call.
+        refused(
+            &prepared,
+            "catchesAfterTheRounds",
+            "can skip the retaining store: unsealed body outcome: beforeStore",
         );
         refused(
             &prepared,

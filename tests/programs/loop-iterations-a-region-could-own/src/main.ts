@@ -105,6 +105,30 @@ export function catchesBeforeStore(count: number): number {
   return total;
 }
 
+// The raise through beforeStore leaves the batch before its append and is
+// caught after the rounds, so the activation goes on: the fence on the call
+// keeps every site of the batch on the heap.
+export function catchesAfterTheRounds(count: number): number {
+  const size = bounded(count);
+  let total = 0;
+  try {
+    for (let round = 0; round < 4; round++) {
+      const xs: Pair[] = [];
+      for (let i = 0; i < size; i++) {
+        const pair = new Pair(new Leaf(round + i), new Leaf(round - i));
+        beforeStore(i);
+        xs.push(pair);
+      }
+      for (let i = 0; i < xs.length; i++) {
+        total = (total + xs[i]!.left.value + xs[i]!.right.value) | 0;
+      }
+    }
+  } catch {
+    total++;
+  }
+  return total;
+}
+
 // Both arms reach the append. The retention proof only certifies a store
 // in the allocating block, so a store after this join stays on the heap.
 export function joinsBeforeStore(count: number): number {
