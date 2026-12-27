@@ -1,6 +1,9 @@
 // A parent owns the persistent image reader independently of the stopped
 // subject. Its protocol pipes are passed explicitly to the native observer;
 // subject execs never inherit them, and completion waits for both processes.
+// The observer is the reader's only writer, so the reader drains only once the
+// observer has ended: the observer's owner joins the observer within its
+// bound, then calls finish(), which joins the reader within its own.
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {closeSync,openSync,readFileSync,mkdirSync,rmSync,constants} from 'node:fs';
@@ -10,7 +13,7 @@ import {moduleGraph} from './module-closure.ts';
 import {executableModuleSource} from './reader-inputs/main.ts';
 import {ToolingInstrumentError} from './step-result.ts';
 import type {FileObserverReceipt} from './file-input-observer.ts';
-import {registerCommandCloser} from '../differential/command-entry/main.ts';
+import {producer} from './producer-stop.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
 
 const ENTRY=new URL('./rust-child-loader.ts',import.meta.url),ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
@@ -50,6 +53,7 @@ export function observerImageSession(prepared:ReturnType<typeof prepareObserverI
     const descriptor=openSync(log,'wx');cleanups.push(()=>closeSync(descriptor));
     const child=spawn(process.execPath,[...(options.execArgv??[]),fileURLToPath(ENTRY)],{env,stdio:[readerInput,readerOutput,descriptor]});
     closeSync(readerInput);readerInputOpen=false;closeSync(readerOutput);readerOutputOpen=false;
+    const reader=producer(child,'filesystem image reader');
     const ended=new Promise<{status:number|null;signal:NodeJS.Signals|null}>((done,reject)=>{
       child.once('error',reject);child.once('close',(status,signal)=>done({status,signal}));
     });
@@ -59,12 +63,11 @@ export function observerImageSession(prepared:ReturnType<typeof prepareObserverI
       let primary:unknown;
       // The caller has awaited observer exit. Its one writer owns the close
       // handshake; closing our descriptor now exposes EOF on an incomplete run.
-      try{closeSync(input);inputOpen=false;const result=await ended;
+      try{closeSync(input);inputOpen=false;await reader.joined();const result=await ended;
         if(result.status!==0||result.signal)throw Error('image reader did not drain: '+JSON.stringify(result));prepared.verify();
       }catch(error){primary=error;}
       cleanup(primary);
     })();
-    cleanups.push(registerCommandCloser('filesystem image reader',{close:finish}));
     const bound:FileObserverReceipt={...receipt,imageReader:prepared.recipe};
     return {receipt:bound,input,output,arguments(record:string,command:string,args:readonly string[]){return [record,'--image-reader',prepared.recipe.sha256,'--',command,...args];},finish};
   }catch(error){return cleanup(error) as never;}

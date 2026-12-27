@@ -14,8 +14,14 @@ import {readRustBuildProvenance,runtimeProvenanceClassifier} from './rust-input-
 import {capturedPathBoundary} from './captured-path.ts';
 
 type Provenance={sourceRoot:string;sourceIdentity:{dev:string;ino:string};window:{start:number;end:number};roots:TestScratchReceipt[]};
-export type RustTestExecution={version:1|2;target:RustTarget;executable:Executable;cwd:string;argv:string[];loader:Loader;
-  cargo:CaptureArtifact&{path?:string};raw:CaptureArtifact&{path:string};pid:number;provenance?:Provenance};
+/** What a replay is bound to before it runs. */
+export type ExecutionContext={version:1|2;target:RustTarget;executable:Executable;cwd:string;argv:string[];loader:Loader;
+  cargo:CaptureArtifact&{path?:string};provenance?:Provenance};
+export type RustTestExecution=ExecutionContext&{raw:CaptureArtifact&{path:string};pid:number};
+/** The receipt published before the replay is spawned: its context, with the
+ * window so far. Its replay's finished receipt differs from it only in its
+ * raw, its root PID and the window's end (finishedFrom). */
+export type PreparedRustTestExecution=ExecutionContext&{version:2;provenance:Provenance};
 function fail(why:string):never{throw Error('Rust test execution: '+why);}
 const sha=(bytes:string|Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
@@ -35,25 +41,31 @@ export function prepareRustTestExecution(options:{artifacts:string;root:string;c
   if(!same(executable,fingerprint(executable.path)))fail('executable changed during loader capture');
   const context={version:2 as const,target,executable,cwd,argv:[...argv],loader,cargo:{path:artifacts,sha256:sha(cargoBytes),bytes:cargoBytes.length}};
   readRustBuildProvenance(context.cargo);
-  return {finish(raw:RustTestExecution['raw'],pid:number):RustTestExecution{
+  const sourceFacts={sourceRoot,sourceIdentity:{dev:String(sourceIdentity.dev),ino:String(sourceIdentity.ino)}};
+  const receipt:PreparedRustTestExecution={...structuredClone(context),provenance:{...sourceFacts,window:{start,end:hostObservations().wallNow()},roots:structuredClone(roots)}};
+  return {receipt,finish(raw:RustTestExecution['raw'],pid:number):RustTestExecution{
     if(!Number.isSafeInteger(pid)||pid<1)fail('missing observed root PID');
     if(!same(executable,fingerprint(executable.path))||!same(loaderExecutable,fingerprint(loaderPath)))fail('executable changed during replay');
     if(sha(readFileSync(artifacts))!==context.cargo.sha256)fail('Cargo artifact inventory changed during replay');
     for(const receipt of roots)verifyTestScratchRoot(receipt);
     const after=lstatSync(sourceRoot,{bigint:true});if(after.dev!==sourceIdentity.dev||after.ino!==sourceIdentity.ino||realpathSync(root)!==sourceRoot)fail('source root changed during replay');
-    const provenance:Provenance={sourceRoot,sourceIdentity:{dev:String(sourceIdentity.dev),ino:String(sourceIdentity.ino)},window:{start,end:hostObservations().wallNow()},roots};
+    const provenance:Provenance={...sourceFacts,window:{start,end:hostObservations().wallNow()},roots};
     runtimeProvenanceClassifier({...provenance,...readRustBuildProvenance(context.cargo)});
     return {...structuredClone(context),raw:{...raw},pid,provenance};
   }};
 }
 
+const digest=(row:CaptureArtifact)=>row&&/^[0-9a-f]{64}$/.test(row.sha256)&&Number.isSafeInteger(row.bytes)&&row.bytes>0;
 /** Analysis validates the capture-time receipt, never today's target tree. */
 function validatedExecution(value:RustTestExecution):RustTestExecution{
-  const digest=(row:CaptureArtifact)=>row&&/^[0-9a-f]{64}$/.test(row.sha256)&&Number.isSafeInteger(row.bytes)&&row.bytes>0;
-  if(value.version!==1&&value.version!==2||!Number.isSafeInteger(value.pid)||value.pid<1||!isAbsolute(value.cwd)
+  if(!Number.isSafeInteger(value.pid)||value.pid<1||!digest(value.raw)||!isAbsolute(value.raw.path))fail('malformed replay receipt');
+  return validatedContext(value);
+}
+function validatedContext<T extends ExecutionContext>(value:T):T{
+  if(value.version!==1&&value.version!==2||!isAbsolute(value.cwd)
     ||!Array.isArray(value.argv)||!value.argv.length||value.argv.some(arg=>typeof arg!=='string')
     ||value.argv[0]!==value.executable?.path||!digest(value.executable)||!isAbsolute(value.executable.path)||!isAbsolute(value.executable.physical)
-    ||!digest(value.cargo)||!digest(value.raw)||!isAbsolute(value.raw.path)
+    ||!digest(value.cargo)
     ||!value.target||typeof value.target.source!=='string'||typeof value.target.name!=='string'||typeof value.target.package!=='string'
     ||!Array.isArray(value.target.kind)||value.target.kind.some(kind=>typeof kind!=='string')
     ||!value.loader||!digest(value.loader.executable)||!isAbsolute(value.loader.executable.path)||!isAbsolute(value.loader.executable.physical)
@@ -69,17 +81,36 @@ function validatedExecution(value:RustTestExecution):RustTestExecution{
   }
   return value;
 }
-export function readRustTestExecution(reference:CaptureArtifact&{path:string}):RustTestExecution{
+function receiptBytes(reference:CaptureArtifact&{path:string}):unknown{
   const bytes=readFileSync(reference.path);
   if(bytes.length!==reference.bytes||sha(bytes)!==reference.sha256)fail('replay receipt differs from manifest SHA/length');
-  return validatedExecution(JSON.parse(bytes.toString('utf8')) as RustTestExecution);
+  return JSON.parse(bytes.toString('utf8'));
+}
+export function readRustTestExecution(reference:CaptureArtifact&{path:string}):RustTestExecution{
+  return validatedExecution(receiptBytes(reference) as RustTestExecution);
+}
+export function readPreparedRustTestExecution(reference:CaptureArtifact&{path:string}):PreparedRustTestExecution{
+  const value=receiptBytes(reference) as PreparedRustTestExecution&{raw?:unknown;pid?:unknown};
+  if(value.version!==2||!value.provenance||value.raw!==undefined||value.pid!==undefined)fail('malformed prepared replay receipt');
+  return validatedContext(value);
+}
+/** A finished receipt is its prepared one's replay: the same context, source,
+ * roots and window start, with a window that ends no earlier. What a
+ * validation bound to the prepared receipt consumed is then exactly what the
+ * finished receipt says. */
+export function finishedFrom(prepared:PreparedRustTestExecution,finished:RustTestExecution):void{
+  const bound=({version,target,executable,cwd,argv,loader,cargo,provenance}:ExecutionContext)=>JSON.stringify({version,target,executable,cwd,argv,loader,cargo,
+    provenance:provenance&&{sourceRoot:provenance.sourceRoot,sourceIdentity:provenance.sourceIdentity,roots:provenance.roots,start:provenance.window.start}});
+  if(bound(prepared)!==bound(finished)||!finished.provenance||finished.provenance.window.end<prepared.provenance.window.end)
+    fail('replay receipt differs from its prepared receipt');
 }
 
 export type RuntimeExecutionClass={kind:'emitted-executable';path:string;sha256:string}|{kind:'loader-probe';path:string;directory:string;origin:string;library?:string;loaderSha256:string;needed:string[]};
 /** Classification describes a potential input of this exact execution. It
  * never supplies a historical return value or general directory authority. */
-export function rustTestExecutionClassifier(execution?:RustTestExecution,sourceRoot=execution?.provenance?.sourceRoot){
-  if(execution)validatedExecution(execution);
+/** `execution` is the replay's context with the root PID its capture names. */
+export function rustTestExecutionClassifier(execution?:ExecutionContext&{pid:number},sourceRoot=execution?.provenance?.sourceRoot){
+  if(execution){validatedContext(execution);if(!Number.isSafeInteger(execution.pid)||execution.pid<1)fail('malformed replay receipt');}
   const source=sourceRoot?capturedPathBoundary(sourceRoot):undefined;
   type Context={pid:number;birth:string;path:string;loader:Loader;search:ReturnType<typeof loaderSearch>;directories:Map<string,string>;ended:boolean};
   const contexts=new Map<number,Context>();let rootBirth:string|undefined,rootImage:number|undefined;

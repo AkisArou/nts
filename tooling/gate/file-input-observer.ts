@@ -1,10 +1,12 @@
 // The native supervisor records attempted operations and actual task facts.
 // It never substitutes a syscall result or claims a path was opened.
 import {createReadStream,mkdirSync,readFileSync,realpathSync} from 'node:fs';
-import {join,isAbsolute} from 'node:path';
+import {open,readdir,stat,type FileHandle} from 'node:fs/promises';
+import {basename,dirname,join,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createGunzip} from 'node:zlib';
-import {Writable} from 'node:stream';
+import {Readable,Writable} from 'node:stream';
+import {setTimeout as sleep} from 'node:timers/promises';
 import {pipeline} from 'node:stream/promises';
 import {createHash} from 'node:crypto';
 import {infrastructureProbe} from './infrastructure-probe.ts';
@@ -151,8 +153,9 @@ export function readObservationRow(value:unknown):ObservationRow{
  * pass: it hashes the compressed bytes and parses only the header and the last
  * record, materializing none between them. It decides nothing about the census
  * those records hold: the capture's one consumer, the coverage validator,
- * checks every attempt through readFileObservation. */
-export async function readObservationTerminal(file:string):Promise<{terminal:ObservationEnd;artifact:CaptureArtifact}>{
+ * checks every attempt through readFileObservation. Aborted, it stops between
+ * chunks and rejects with the abort. */
+export async function readObservationTerminal(file:string,signal?:AbortSignal):Promise<{terminal:ObservationEnd;artifact:CaptureArtifact}>{
   let header=false,limit=LEGACY_OBSERVATION_ROW_BYTES,pending:Buffer[]=[],pendingBytes=0,last:Buffer|undefined,bytes=0;
   const digest=createHash('sha256'),input=createReadStream(file);
   input.on('data',(chunk:Buffer)=>{bytes+=chunk.length;digest.update(chunk);});
@@ -175,18 +178,85 @@ export async function readObservationTerminal(file:string):Promise<{terminal:Obs
   };
   await pipeline(input,createGunzip(),new Writable({write(chunk:Buffer,_encoding,callback){
     try{consume(chunk);callback();}catch(error){callback(error instanceof Error?error:new Error(String(error)));}
-  }}));
+  }}),...(signal?[{signal}]:[]));
   if(pendingBytes)throw Error('file input observer: unterminated raw record');
   const end=last?readObservationRow(JSON.parse(last.toString('utf8'))):undefined;
   if(end?.kind==='complete'&&end.complete&&end.drainComplete&&!end.errors)return {terminal:end,artifact:{sha256:digest.digest('hex'),bytes}};
   throw Error('file input observer: incomplete census'+(end?.kind==='complete'?' (errors '+end.errors+')':''));
 }
 
+/**
+ * Where a raw capture's bytes are read from: its published record, or a
+ * record its observer is still writing. A followed capture is read through
+ * one descriptor as it grows: the observer's own pending file
+ * (file-input-observer.c writes `<record>.pending.<its pid>` and renames it
+ * to the record only once compression has closed), or the record itself once
+ * published. Its end is the publication of the very file read; `closed`
+ * settles once the observer's process has ended, so a writer that ends
+ * unpublished fails the read rather than leaving it waiting. `consumed`
+ * hears each read: the file it was read from and how much of it is read.
+ */
+export type CaptureSource=string|FollowedCapture;
+export type FollowedRead={path:string;bytes:number};
+export type FollowedCapture={record:string;closed:Promise<unknown>;consumed?:(read:FollowedRead)=>void};
+const PENDING=/^\.pending\.[1-9]\d*$/;
+/** How often a follower at the end of what is written looks again. */
+const FOLLOW_INTERVAL_MS=100;
+
+const missing=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
+/** The record if published, else the observer's one pending file, else none yet. */
+async function openWritten(record:string):Promise<{handle:FileHandle;path:string}|undefined>{
+  try{return {handle:await open(record,'r'),path:record};}catch(error){if(!missing(error))throw error;}
+  const name=basename(record),pending=(await readdir(dirname(record))).filter(entry=>entry.startsWith(name)&&PENDING.test(entry.slice(name.length)));
+  if(pending.length>1)throw Error('file input observer: '+pending.length+' writers of '+record);
+  if(!pending.length)return;
+  const path=join(dirname(record),pending[0]!);
+  try{return {handle:await open(path,'r'),path};}catch(error){if(missing(error))return;throw error;}
+}
+/** Whether the file read is the record, published: every byte is written. */
+async function published(record:string,handle:FileHandle):Promise<boolean>{
+  let named;
+  try{named=await stat(record,{bigint:true});}catch(error){if(missing(error))return false;throw error;}
+  const read=await handle.stat({bigint:true});
+  if(named.dev!==read.dev||named.ino!==read.ino)throw Error('file input observer: the published record is not the file followed: '+record);
+  return true;
+}
+async function* followed({record,closed,consumed}:FollowedCapture):AsyncGenerator<Buffer>{
+  let ended=false;
+  const end=closed.then(()=>{ended=true;},()=>{ended=true;});
+  const pause=()=>Promise.race([sleep(FOLLOW_INTERVAL_MS),end]);
+  let written=await openWritten(record);
+  while(!written){
+    if(ended){written=await openWritten(record);if(written)break;throw Error('file input observer: its observer ended without writing '+record);}
+    await pause();written=await openWritten(record);
+  }
+  const {handle,path}=written;
+  try{
+    let at=0,complete=false;
+    for(;;){
+      const buffer=Buffer.allocUnsafe(1<<20),{bytesRead}=await handle.read(buffer,0,buffer.length,at);
+      if(bytesRead){at+=bytesRead;consumed?.({path,bytes:at});yield buffer.subarray(0,bytesRead);continue;}
+      if(complete)return;
+      // Published after its last write: one more read reaches its end.
+      if(await published(record,handle)){complete=true;continue;}
+      if(ended){
+        if(await published(record,handle)){complete=true;continue;}
+        throw Error('file input observer: its observer ended without publishing '+record);
+      }
+      await pause();
+    }
+  }
+  finally{await handle.close();}
+}
+/** The compressed bytes of a capture, published or followed. */
+export function captureBytes(source:CaptureSource):Readable{
+  return typeof source==='string'?createReadStream(source):Readable.from(followed(source),{objectMode:false});
+}
 /** A raw record is complete only after the native writer has drained every
  * filter peer and closed. Rows stay bounded by the producer's pathname/argv
  * buffers; no entire raw trace is loaded as a string. */
 export type CaptureArtifact={sha256:string;bytes:number};
-export async function readFileObservation(file:string,visit:(row:ObservationRow)=>void|Promise<void>):Promise<{terminal:ObservationEnd;artifact:CaptureArtifact}>{
+export async function readFileObservation(file:CaptureSource,visit:(row:ObservationRow)=>void|Promise<void>):Promise<{terminal:ObservationEnd;artifact:CaptureArtifact}>{
   let start=false,version:ObservationStart['version']|undefined,end:ObservationEnd|undefined,attempts=0,root:number|undefined,exited:RootExit|undefined;
   let readerRecipe:string|null|undefined,readerEnded=false,unreadableAttempt=false;
   const consume=(value:unknown):void|Promise<void>=>{
@@ -235,9 +305,9 @@ export async function readFileObservation(file:string,visit:(row:ObservationRow)
 }
 
 /** Shared bounded codec for native records and attributed census indices. */
-export async function readCompressedRecords(file:string,visit:(value:unknown)=>void|Promise<void>,rowBound:(header:unknown)=>number):Promise<CaptureArtifact>{
+export async function readCompressedRecords(file:CaptureSource,visit:(value:unknown)=>void|Promise<void>,rowBound:(header:unknown)=>number):Promise<CaptureArtifact>{
   let pending:Buffer[]=[],pendingBytes=0,bytes=0,limit=LEGACY_OBSERVATION_ROW_BYTES,header=true;
-  const digest=createHash('sha256'),input=createReadStream(file);
+  const digest=createHash('sha256'),input=captureBytes(file);
   input.on('data',(chunk:Buffer)=>{bytes+=chunk.length;digest.update(chunk);});
   const consumeChunk=async(chunk:Buffer)=>{
     let start=0;

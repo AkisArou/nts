@@ -11,7 +11,7 @@ import {byteFactText,canceledLifetime,fileObserverBirth,readFileObservation,reta
 import type {CapturedPathResolution} from './rust-input-provenance.ts';
 import {canonicalCapturedPath,validProcfsTaskAnchor,validProcfsTaskComponent} from './captured-path.ts';
 import {execEnvironment,type ChildLoaderObservation} from './rust-loader.ts';
-import type {ImageReaderEnd} from './file-input-observer.ts';
+import type {FollowedCapture,ImageReaderEnd} from './file-input-observer.ts';
 
 export type RustTarget={package:string;name:string;kind:string[];source:string};
 const inside=(root:string,path:string)=>{const part=relative(root,path);return !isAbsolute(part)&&part!=='..'&&!part.startsWith('..'+sep);};
@@ -209,10 +209,17 @@ export type InputIndexExecution={kind:'execution'}&Omit<Image,'args'|'argvSource
 export type InputIndexObservation={kind:'observation'}&RuntimeObservation;
 export type InputIndexCounts={images:number;attempts:number;observations:number;probes:number;terminalFacts:number;inherited:number;execRequests:number};
 export type InputIndexEnd={kind:'index-complete';terminal:ObservationEnd;counts:InputIndexCounts;raw:CaptureArtifact&{path:string}};
-export type InputIndexRow=InputIndexStart|InputIndexExecution|InputIndexExecRequest|InputIndexObservation|InheritedDescriptor|ImageReaderEnd|{kind:'terminal-fact';fact:InputAttempt}|InputIndexEnd;
+/** The traced root process, before any attempt: the capture's own answer to
+ * which process its receipt's executable ran as. */
+export type InputIndexRoot={kind:'root';pid:number};
+export type InputIndexRow=InputIndexStart|InputIndexRoot|InputIndexExecution|InputIndexExecRequest|InputIndexObservation|InheritedDescriptor|ImageReaderEnd|{kind:'terminal-fact';fact:InputAttempt}|InputIndexEnd;
 const emptyCounts=():InputIndexCounts=>({images:0,attempts:0,observations:0,probes:0,terminalFacts:0,inherited:0,execRequests:0});
 
-export type InputTraceDerivation={raw:string;cwd:string;root:string;target?:RustTarget;doctestCalls?:readonly DoctestCall[];observer?:FileObserverReceipt};
+/** `raw` names the published capture. With `closed`, the capture is read
+ * while its observer still writes it, and `closed` settles once that observer
+ * has ended; `consumed` hears each read (file-input-observer.ts's FollowedCapture). */
+export type InputTraceDerivation={raw:string;cwd:string;root:string;target?:RustTarget;doctestCalls?:readonly DoctestCall[];observer?:FileObserverReceipt;closed?:Promise<unknown>;
+  consumed?:FollowedCapture['consumed']};
 /** A child loader receipt binds only to the image it was taken for, and a
  * captured one only to the stopped exec request that image transition bound,
  * whose environment must agree with the loader's library path. */
@@ -234,10 +241,10 @@ export async function deriveInputTrace(options:InputTraceDerivation,emit:(row:In
   const phases=new RustInputPhases(options.root,options.target,options.doctestCalls),counts=emptyCounts();
   let root:number|undefined,observerBound=false;
   await emit({kind:'index-start',mechanism:'seccomp-user-notification',outcomes:'unknown',target:options.target??null,observer});
-  const capture=await readFileObservation(options.raw,row=>{
+  const capture=await readFileObservation(options.closed?{record:options.raw,closed:options.closed,...(options.consumed?{consumed:options.consumed}:{})}:options.raw,row=>{
     if(row.kind==='start'&&(row.imageReaderRecipe??null)!==(observer?.imageReader?.sha256??null))fail('raw image-reader recipe differs from observer receipt');
     if(row.kind==='image-reader-end')return emit(row);
-    if(row.kind==='root-start'){root=row.root;phases.start(row.root);return;}
+    if(row.kind==='root-start'){root=row.root;phases.start(row.root);return emit({kind:'root',pid:row.root});}
     if(row.kind==='inherited'){counts.inherited++;return emit(row);}
     if(row.kind!=='attempt')return;
     counts.attempts++;

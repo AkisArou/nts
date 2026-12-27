@@ -71,7 +71,7 @@ export async function readRustInputValidation(file:string,visit:(row:Row,resolve
   await readCompressedRecords(file,async value=>{
     const row=object(value);if(complete)throw Error('Rust input report: row after completion');
     if(version===undefined){
-      if(row.kind!=='validation-start'||typeof row.version!=='number'||![3,4,5,6,7].includes(row.version))throw Error('Rust input report: unsupported report version');
+      if(row.kind!=='validation-start'||typeof row.version!=='number'||![3,4,5,6,7,8].includes(row.version))throw Error('Rust input report: unsupported report version');
       version=row.version;
       if(version>=4&&row.retention!=='uncovered-and-probes')throw Error('Rust input report: unsupported retention contract');
     }

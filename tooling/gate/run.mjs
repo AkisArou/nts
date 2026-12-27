@@ -88,6 +88,9 @@ import {FAIL_FAST_STOP} from './fail-fast.ts';
 //   NTS_GATE_STEP_MEMORY_BYTES what its tools size their workers by: the step's
 //                         runaway bound, never below one census worker's own
 //                         cap
+//   NTS_GATE_STEP_FORECAST_BYTES the peak the line admitted the step with: the
+//                         tree's own, else the machine's largest (unset when
+//                         no history measured the step)
 //   NTS_GATE_COSTS_DIR    the run's history and cost files (<target>/gate-costs,
 //                         unless the launcher's code owns another, as a test does)
 
@@ -545,6 +548,11 @@ function stepEnv(step, slots, scope, startupDirectory) {
   // What its tools size their workers by. Separately capped supervisor and
   // worker subtrees share the step's retained accounting root.
   e.NTS_GATE_STEP_MEMORY_BYTES = String(stepBudget(step, slots));
+  // The peak it is admitted with, the tree's own or borrowed: a tool that
+  // grows within the step stays inside it (rust-input-coverage-pool.ts).
+  const admitted = admissionForecast(step, slots).peak;
+  if (admitted === undefined) delete e.NTS_GATE_STEP_FORECAST_BYTES;
+  else e.NTS_GATE_STEP_FORECAST_BYTES = String(admitted);
   if (step.elastic && tokenAddr) e.NTS_GATE_TOKENS = tokenAddr;
   else e.NTS_GATE_TOKEN_HELD = "1";
   const s = String(slots);

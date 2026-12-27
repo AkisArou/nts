@@ -12,8 +12,10 @@ import {framedFailureEvidence} from "./failure-identity.ts";
 import {readRustTestObservations} from "./rust-test-measurement.ts";
 import {completedStep,DIAGNOSTIC_ONLY_PREFIX,readStepInstrument} from "./step-result.ts";
 import {fixtureInput} from "./reader-inputs/main.ts";
-import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {spawnTest,waitFor} from "./test-wait.ts";
+import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
+import {liveProcessStat,readProcessStat,unreadableIsAbsent} from "../differential/process-stat/main.ts";
+import { appendFileSync, closeSync, copyFileSync, existsSync, openSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { createRequire } from 'node:module';
 import { dirname, join } from "node:path";
@@ -46,7 +48,7 @@ function testsFixture(root: string): void {
   assert.equal(initialized.status, 0, initialized.stderr);
 }
 
-function runTestsHelper(root: string, destination: string, owned: NodeJS.ProcessEnv = {}, route:"tests"|"rust-inputs"="tests", nativeTail=false): SpawnSyncReturns<string> {
+function testsHelper(root: string, destination: string, owned: NodeJS.ProcessEnv, route:"tests"|"rust-inputs", nativeTail: boolean): {args:string[];env:NodeJS.ProcessEnv} {
   const env=testEnvironment({
     // This workspace exercises Cargo replay and never invokes the compiler.
     NTS_BIN: join(root, "unused-nts"),
@@ -62,11 +64,24 @@ function runTestsHelper(root: string, destination: string, owned: NodeJS.Process
     env.NTS_GATE_RUN_DIR=destination;
     env.NTS_GATE_STEP_DISK=JSON.stringify({path:join(temporary,route),id:"receipt-fault"});
   }
-  return spawnSync(process.execPath, [join(root, "tooling/gate",route==="tests"?"tests.mjs":"rust-inputs.ts"),...(nativeTail?["--native-tail"]:[])], {
-    cwd: root,
-    encoding: "utf8",
-    env,
-  });
+  return {args:[join(root, "tooling/gate",route==="tests"?"tests.mjs":"rust-inputs.ts"),...(nativeTail?["--native-tail"]:[])],env};
+}
+function runTestsHelper(root: string, destination: string, owned: NodeJS.ProcessEnv = {}, route:"tests"|"rust-inputs"="tests", nativeTail=false): SpawnSyncReturns<string> {
+  const {args,env}=testsHelper(root,destination,owned,route,nativeTail);
+  return spawnSync(process.execPath, args, {cwd: root, encoding: "utf8", env});
+}
+/** runTestsHelper's run, started: the test acts while it runs. */
+/** The helper's run: `ended` once its output has closed, which a process it
+ * left running delays; `exited` and `output` without waiting for that. */
+function startTestsHelper(root: string, destination: string, owned: NodeJS.ProcessEnv, route:"tests"|"rust-inputs"): {child:ChildProcess;
+  ended:Promise<{status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string}>;exited:()=>boolean;closed:()=>boolean;output:()=>string} {
+  const {args,env}=testsHelper(root,destination,owned,route,false);
+  const child=spawn(process.execPath, args, {cwd: root, env, stdio: ["ignore","pipe","pipe"]});
+  let stdout="",stderr="",closed=false;
+  child.stdout.on("data",chunk=>{stdout+=chunk;});child.stderr.on("data",chunk=>{stderr+=chunk;});
+  const ended=new Promise<{status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string}>((resolve,reject)=>{
+    child.once("error",reject);child.once("close",(status,signal)=>{closed=true;resolve({status,signal,stdout,stderr});});});
+  return {child,ended,exited:()=>child.exitCode!==null||child.signalCode!==null,closed:()=>closed,output:()=>stdout+stderr};
 }
 
 function assertHelperOutcome(result: SpawnSyncReturns<string>, arm: string, status: number | "nonzero", outcome: RegExp): string {
@@ -359,6 +374,17 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
       assert.equal(partialInstrument?.verdict,"FAIL",partial.stderr);
       assert.equal(completedStep(partial.status,partial.signal,partial.stdout+partial.stderr,partialInstrument).verdict,"FAIL");
     }
+    // A green replay whose prepared receipt cannot be written: the step's
+    // disk is full, which its owner retries, never a held setup failure.
+    {
+      const red=readFileSync(lib,"utf8");writeFileSync(lib,cleanLib);rmSync(reportResult,{force:true});
+      const prepared=runTestsHelper(root,join(root,"prepared-fault"),{...reportStep,REPLAY_WRITE_FAULT:"/binary-0.prepared.json"},"rust-inputs");
+      const preparedInstrument=readStepInstrument(reportResult,reportStep.NTS_GATE_STEP,reportStep.NTS_GATE_STEP_ATTEMPT);
+      assert.equal(preparedInstrument?.kind,"disk-full",prepared.stdout+prepared.stderr);
+      assert.equal(preparedInstrument?.verdict,"INSTRUMENT");
+      assert.match(preparedInstrument?.reason??"",/No space left on device writing .*\/binary-0\.prepared\.json/);
+      writeFileSync(lib,red);rmSync(reportResult,{force:true});
+    }
     // The tests route can also record per-unit scheduling observations.
     // Keep its publisher, while the private fixture owns the subprocesses.
     const measurement=join(root,"tooling/gate/rust-test-measurement.ts"),measurementSource=readFileSync(measurement,"utf8");
@@ -384,6 +410,255 @@ test("the gate tests helper replays Cargo's environment from incremental nts-dev
     writeFileSync(measurement,measurementSource);
     writeFileSync(writer,source);
     writeFileSync(costs,costSource);
+    // The step validates a replayed binary's capture while that replay still
+    // runs: tests.mjs announces each capture as its binary starts. The live
+    // test below runs until the fixture releases it, which it does only once
+    // a coverage worker holds that binary's capture as followed. Without the
+    // announcement, no capture is ever followed: each is validated once the
+    // tests end. After a red replay, the step hands what it read and validated
+    // to its reporter, which reads and validates nothing again. A signal to
+    // the step while a replay runs reaches that replay, and the step ends
+    // only once it has. The staged worker marks each capture it is handed,
+    // with its process; the staged declarations name the fixture's one
+    // target, with no inputs, and mark each process that reads them.
+    {
+      const red=readFileSync(lib,"utf8"),overlap=join(root,"overlap");
+      const liveTest='\n#[test] fn live_replay() {\n    let overlap = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/overlap"));\n    if !overlap.exists() { return; }\n    std::fs::write(overlap.join("live"), "").unwrap();\n    while !overlap.join("release").exists() { std::thread::yield_now(); }\n}\n'.replace('std::fs::write(overlap.join("live"), "")','std::fs::write(overlap.join("live"), std::process::id().to_string())');
+      const worker=join(root,"tooling/gate/rust-input-coverage-worker.ts"),workerSource=readFileSync(worker,"utf8");
+      const handed="  reply({started:job.file});";
+      assert.equal(workerSource.split(handed).length,2,"mark the capture a worker is handed once");
+      writeFileSync(worker,"import {existsSync as overlapExists,writeFileSync as overlapMark} from 'node:fs';\n"+workerSource.replace(handed,
+        "  if(overlapExists(job.capture.root+'/overlap'))overlapMark(job.capture.root+'/overlap/'+job.file+(job.follow?'.followed.':'.complete.')+process.pid,'');\n"+handed));
+      const declarations=join(root,"tooling/gate/rust-input-declarations.ts"),declarationsSource=readFileSync(declarations,"utf8");
+      writeFileSync(declarations,"import {existsSync,writeFileSync} from 'node:fs';\n"
+        +"export function declaredRustInputs(root){if(existsSync(root+'/overlap'))writeFileSync(root+'/overlap/declarations.'+process.pid,'');"
+        +"return new Map(JSON.parse(process.env.OVERLAP_DECLARATIONS));}\n");
+      const tests=join(root,"tooling/gate/tests.mjs"),testsSource=readFileSync(tests,"utf8");
+      const announcement="announce?.({kind:'capture-open',file,prepared})";
+      assert.equal(testsSource.split(announcement).length,2,"one announcement of a capture as its binary starts");
+      const owned={
+        // Room for a capture beside the tests: a bound the forecast cannot reach.
+        NTS_GATE_STEP_MEMORY_BYTES:String(2**50),
+        OVERLAP_DECLARATIONS:JSON.stringify([...targets]),
+      };
+      const followed=(file:string)=>/^binary-\d+\.raw\.gz\.followed\.\d+$/.test(file);
+      const validatedMark=(file:string)=>/\.raw\.gz\.(followed|complete)\.\d+$/.test(file);
+      const read=(file:string)=>/^declarations\.\d+$/.test(file);
+      const liveReplay=()=>{const text=existsSync(join(overlap,"live"))?readFileSync(join(overlap,"live"),"utf8"):"";return text?Number(text):undefined;};
+      const alive=(pid:number)=>readProcessStat(pid,liveProcessStat,unreadableIsAbsent)?.live===true;
+      const arm=async(name:string,source:string,announced:boolean)=>{
+        rmSync(overlap,{recursive:true,force:true});mkdirSync(overlap);
+        writeFileSync(lib,source+liveTest);
+        writeFileSync(tests,announced?testsSource:testsSource.replace(announcement,"void 0"));
+        const run=startTestsHelper(root,join(root,name),owned,"rust-inputs").ended;
+        const release=()=>writeFileSync(join(overlap,"release"),"");
+        let live:string[];
+        try{
+          await waitFor(name+": the live replay running",()=>liveReplay()!==undefined,{timeoutMs:300_000});
+          if(announced)await waitFor(name+": a coverage worker following the live replay's capture",()=>readdirSync(overlap).some(followed),{timeoutMs:120_000});
+          live=readdirSync(overlap).filter(followed);
+        }catch(error){
+          // A failed wait still ends the live replay, so the run it belongs to ends with the test.
+          release();await run;throw error;
+        }
+        release();
+        const result=await run;
+        assert.equal(result.signal,null,result.stdout+result.stderr);
+        const marks=readdirSync(overlap).filter(validatedMark).sort(),reads=readdirSync(overlap).filter(read);
+        return {live,marks,reads,status:result.status,output:result.stdout+result.stderr};
+      };
+      const announced=await arm("overlap-announced",cleanLib,true);
+      assert.equal(announced.live.length,1,"the live replay's capture was followed while it ran\n"+announced.output);
+      const silent=await arm("overlap-unannounced",cleanLib,false);
+      assert.deepEqual(silent.live,[],silent.output);
+      assert.equal(silent.marks.filter(followed).length,0,"no capture followed without its announcement\n"+silent.output);
+      assert.ok(silent.marks.some(file=>file.startsWith("binary-0.raw.gz.complete.")),"validated once the tests ended\n"+silent.marks.join(" ")+"\n"+silent.output);
+      // A red replay: each capture is validated once, by the step, and its reporter decides from those.
+      const redRun=await arm("overlap-red",red,true);
+      assert.equal(redRun.status,1,redRun.output);
+      assert.match(redRun.output,/test real_failure \.\.\. FAILED/);
+      const processes=new Set(redRun.marks.map(file=>file.slice(file.lastIndexOf(".")+1)));
+      assert.equal(processes.size,1,"only the step validated: "+redRun.marks.join(" ")+"\n"+redRun.output);
+      assert.deepEqual(redRun.marks.map(file=>file.slice(0,file.lastIndexOf("."))),["binary-0.raw.gz.followed","cargo.raw.gz.complete"],
+        "each capture validated once\n"+redRun.output);
+      assert.deepEqual(redRun.reads.map(file=>file.slice(file.lastIndexOf(".")+1)),[...processes],
+        "only the step read the declarations: its reporter decides from those it was handed\n"+redRun.output);
+      // A signal to the step: it reaches each producer writing the trace, and
+      // the step ends, its trace removed, only once each has ended or been
+      // killed within its bound. `ready` names the step's processes to
+      // signal it beside, and `check` judges its exit. Whatever happens, the
+      // fixture's live processes are released and the run ends with the test.
+      const awaitPid=async(what:string,file:string)=>{
+        let pid:number|undefined;
+        await waitFor(what,()=>{const text=existsSync(join(overlap,file))?readFileSync(join(overlap,file),"utf8"):"";pid=text?Number(text):undefined;return pid!==undefined;},{timeoutMs:300_000});
+        return pid!;
+      };
+      // `prepare` makes what the fixture holds before the run, and returns its
+      // release; `during` acts between the signal and the step's exit.
+      const terminated=async(name:string,source:string,ready:(destination:string)=>Promise<number[]>,check:(destination:string,output:string)=>void,prepare?:()=>()=>void,during?:(exited:()=>boolean,output:()=>string)=>Promise<void>)=>{
+        rmSync(overlap,{recursive:true,force:true});mkdirSync(overlap);
+        writeFileSync(lib,source);
+        const hold=prepare?.();
+        const destination=join(root,name);
+        const {child,ended,exited,closed,output}=startTestsHelper(root,destination,owned,"rust-inputs");
+        let live:number[]=[],failure:{error:unknown}|undefined;
+        try{
+          // What the step said, if it never reached the state the arm signals it in.
+          live=await ready(destination).catch((error:unknown)=>{throw new Error(String(error)+"\n"+output(),{cause:error});});
+          child.kill("SIGTERM");
+          await during?.(exited,output);
+          // Its exit, not its output's close: a producer it left running holds
+          // that open, and a live fixture process ends only on the release below.
+          await waitFor(name+": the step ending after its SIGTERM",exited,{timeoutMs:180_000});
+          assert.equal(child.exitCode,143,output());
+          check(destination,output());
+          assert.equal(existsSync(join(destination,"tmp","rust-inputs")),false,"the capture is removed once its producers ended\n"+output());
+        }catch(error){failure={error};}
+        try{
+          writeFileSync(join(overlap,"release"),"");hold?.();
+          for(const pid of live)await waitFor(name+": fixture process "+pid+" ended",()=>!alive(pid),{timeoutMs:120_000});
+          await waitFor(name+": the step's output closed",closed,{timeoutMs:300_000});
+          await ended;
+        }catch(error){
+          if(!failure)throw error;
+          t.diagnostic(name+" cleanup: "+String(error));
+        }
+        if(failure)throw failure.error;
+      };
+      // A replay that ends on its signal is joined: the step ends after it.
+      await terminated("overlap-terminated",cleanLib+liveTest,async()=>{
+        const replay=await awaitPid("overlap-terminated: the live replay running","live");
+        await waitFor("overlap-terminated: a coverage worker following the live replay's capture",()=>readdirSync(overlap).some(followed),{timeoutMs:120_000});
+        return [replay];
+      },(_,output)=>{
+        assert.equal(alive(Number(readFileSync(join(overlap,"live"),"utf8"))),false,"the step ended before the replay it ran\n"+output);
+        assert.doesNotMatch(output,/not closed/,output);
+      });
+      // A replay whose binary leaves a descendant running past its signal
+      // keeps its observer draining: the replay's own bound kills the
+      // observer and names the replay, before its image reader is waited
+      // for, and well inside the step's bound on tests.mjs. The descendant
+      // reads a FIFO the fixture holds open, and ends once the fixture
+      // closes it, whether or not its observer is still there.
+      const lingering='\n#[test] fn lingering_replay() {\n    let overlap = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/overlap"));\n    if !overlap.exists() { return; }\n'
+        +'    let descendant = std::process::Command::new("cat").arg(overlap.join("hold")).stdout(std::process::Stdio::null()).spawn().unwrap();\n'
+        +'    std::fs::write(overlap.join("descendant"), descendant.id().to_string()).unwrap();\n    std::fs::write(overlap.join("live"), std::process::id().to_string()).unwrap();\n'
+        +'    while !overlap.join("release").exists() { std::thread::yield_now(); }\n}\n';
+      // Released by the fixture, or once its observer is gone and a lookup is refused.
+      const released='\nfn released() {\n    let release = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/overlap/release"));\n'
+        +'    while let Err(error) = std::fs::metadata(release) { if error.kind() != std::io::ErrorKind::NotFound { return; } std::thread::yield_now(); }\n}\n';
+      let descendant:number|undefined;
+      await terminated("overlap-lingering",cleanLib+lingering,async()=>{
+        descendant=await awaitPid("overlap-lingering: the replay's descendant running","descendant");
+        return [await awaitPid("overlap-lingering: the live replay running","live"),descendant];
+      },(_,output)=>{
+        assert.match(output,/Rust test replay \S+: not closed 30 s after its SIGTERM; killed/,"the replay's own bound names it (its descendant "+(alive(descendant!)?"running":"ended")+")\n"+output);
+        assert.doesNotMatch(output,/rust-inputs traced tests: not closed/,"tests.mjs ends within the step's bound\n"+output);
+      },()=>{
+        const fifo=join(overlap,"hold"),made=spawnTest("mkfifo",[fifo],{env:testEnvironment(),encoding:"utf8"});
+        assert.equal(made.status,0,String(made.stderr));
+        const held=openSync(fifo,"r+");
+        return ()=>closeSync(held);
+      });
+      // A signal while Cargo's doctests run: tests.mjs passes it to the
+      // build's observer, which writes cargo.raw.gz.pending.<its pid>, and
+      // joins it before the trace is removed.
+      const doctest='\n/// ```\n/// let overlap = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("overlap");\n/// if overlap.exists() {\n'
+        +'///     std::fs::write(overlap.join("cargo-live"), std::process::id().to_string()).unwrap();\n///     gate_build_env::nts_overlap_released();\n/// }\n/// ```\npub fn cargo_live() {}\n'
+        +'#[doc(hidden)] pub fn nts_overlap_released() { released(); }\n';
+      let observer:number|undefined;
+      const pendingCargo=(destination:string)=>{
+        try{
+          const capture=join(destination,"tmp","rust-inputs");
+          for(const trace of readdirSync(capture).filter(entry=>entry.startsWith("trace-"))){
+            const pending=readdirSync(join(capture,trace)).find(entry=>/^cargo\.raw\.gz\.pending\.\d+$/.test(entry));
+            if(pending)return Number(pending.slice(pending.lastIndexOf(".")+1));
+          }
+        }catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;}
+        return undefined;
+      };
+      await terminated("overlap-cargo-terminated",cleanLib+released+doctest,async destination=>{
+        const doctestPid=await awaitPid("overlap-cargo-terminated: the doctest running","cargo-live");
+        await waitFor("overlap-cargo-terminated: the build's pending capture",()=>(observer=pendingCargo(destination))!==undefined,{timeoutMs:120_000});
+        return [doctestPid];
+      },(_,output)=>{
+        assert.equal(alive(observer!),false,"the build's observer is joined before the step ends\n"+output);
+        assert.equal(alive(Number(readFileSync(join(overlap,"cargo-live"),"utf8"))),false,"the doctest ends with its build\n"+output);
+        assert.doesNotMatch(output,/not closed/,output);
+      });
+      // A signal once the build has ended, while its image reader still
+      // drains: the build's closer owns the reader until it has joined, so the
+      // step ends only after it, the trace removed. The first reader to close
+      // holds on a FIFO the fixture owns, released once the signal is sent.
+      const loader=join(root,"tooling/gate/rust-child-loader.ts"),loaderSource=readFileSync(loader,"utf8");
+      const handshake="process.stdin.destroy();return 0;";
+      assert.equal(loaderSource.split(handshake).length,2,"one drain handshake in the image reader");
+      writeFileSync(loader,"import {closeSync as overlapClose,existsSync as overlapExists,openSync as overlapOpen,readFileSync as overlapRead,writeSync as overlapWrite} from 'node:fs';\n"
+        +"function overlapHeld(){const directory=import.meta.dirname+'/../../overlap/',gate=directory+'reader-gate';if(!overlapExists(gate))return;let mark;"
+        +"try{mark=overlapOpen(directory+'reader-held','wx');}catch{return;}overlapWrite(mark,String(process.pid));overlapClose(mark);overlapRead(gate);}\n"
+        +loaderSource.replace(handshake,"process.stdin.destroy();overlapHeld();return 0;"));
+      const builtDoctest='\n/// ```\n/// let overlap = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("overlap");\n/// if overlap.exists() {\n'
+        +'///     std::fs::write(overlap.join("cargo-live"), std::process::id().to_string()).unwrap();\n///     gate_build_env::nts_overlap_built();\n/// }\n/// ```\npub fn cargo_built() {}\n'
+        +'#[doc(hidden)] pub fn nts_overlap_built() {\n    let release = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/overlap/built"));\n'
+        +'    while let Err(error) = std::fs::metadata(release) { if error.kind() != std::io::ErrorKind::NotFound { return; } std::thread::yield_now(); }\n}\n';
+      let reader:number|undefined,readerAtExit:boolean|undefined;
+      let releaseReader=()=>{};
+      await terminated("overlap-reader-draining",cleanLib+builtDoctest,async destination=>{
+        const doctestPid=await awaitPid("overlap-reader-draining: the doctest running","cargo-live");
+        await waitFor("overlap-reader-draining: the build's pending capture",()=>(observer=pendingCargo(destination))!==undefined,{timeoutMs:120_000});
+        writeFileSync(join(overlap,"built"),"");
+        reader=await awaitPid("overlap-reader-draining: the build's image reader held after its handshake","reader-held");
+        await waitFor("overlap-reader-draining: the build's observer ended",()=>!alive(observer!),{timeoutMs:120_000});
+        return [doctestPid];
+      },(_,output)=>{
+        assert.equal(readerAtExit,undefined,"the step ended while its image reader still drained (reader "+(readerAtExit?"running":"ended")+")\n"+output);
+        assert.equal(alive(reader!),false,"the build's image reader is joined before the step ends\n"+output);
+        assert.doesNotMatch(output,/not closed/,output);
+      },()=>{
+        const fifo=join(overlap,"reader-gate"),made=spawnTest("mkfifo",[fifo],{env:testEnvironment(),encoding:"utf8"});
+        assert.equal(made.status,0,String(made.stderr));
+        const held=openSync(fifo,"r+");let open=true;
+        releaseReader=()=>{if(open){open=false;closeSync(held);}};
+        return releaseReader;
+      },async exited=>{
+        // Held, the reader keeps the step draining: an exit now left it running.
+        await waitFor("overlap-reader-draining: the step ending while its image reader is held",exited,{timeoutMs:5_000})
+          .then(()=>{readerAtExit=alive(reader!);},(error:unknown)=>{if(!/test hung waiting/.test(String(error)))throw error;});
+        releaseReader();
+      });
+      // A signal while a replay's receipt reads its published capture's
+      // terminal: a cancelled run gives no verdict, so the read stops between
+      // chunks and is joined, and the step ends well inside its bound. The
+      // read of a replay's capture holds on its first chunk until released.
+      const observerModule=join(root,"tooling/gate/file-input-observer.ts"),observerModuleSource=readFileSync(observerModule,"utf8");
+      const terminalPipeline="await pipeline(input,createGunzip(),new Writable(";
+      const terminalRead=observerModuleSource.indexOf("export async function readObservationTerminal("),terminalAt=observerModuleSource.indexOf(terminalPipeline,terminalRead);
+      assert.ok(terminalRead>=0&&terminalAt>terminalRead,"the terminal read's pipeline");
+      writeFileSync(observerModule,"import {PassThrough as OverlapPass,Transform as OverlapTransform} from 'node:stream';\n"
+        +"import {existsSync as overlapExists,watch as overlapWatch,writeFileSync as overlapMark} from 'node:fs';\n"
+        +"function overlapTerminalGate(file){const directory=import.meta.dirname+'/../../overlap/';\n"
+        +"  if(!/\\/binary-\\d+\\.raw\\.gz$/.test(file)||!overlapExists(directory+'terminal-gate'))return new OverlapPass();\n"
+        +"  let watcher,released;\n"
+        +"  return new OverlapTransform({transform(chunk,_encoding,done){\n"
+        +"    released??=new Promise(resolve=>{overlapMark(directory+'terminal-reading',String(process.pid));\n"
+        +"      const free=()=>{if(overlapExists(directory+'terminal-release')){watcher?.close();resolve();}};watcher=overlapWatch(directory,free);free();});\n"
+        +"    void released.then(()=>done(null,chunk));},\n"
+        +"    destroy(error,done){watcher?.close();done(error);}});\n}\n"
+        +observerModuleSource.slice(0,terminalAt)+"await pipeline(input,overlapTerminalGate(file),createGunzip(),new Writable("
+        +observerModuleSource.slice(terminalAt+terminalPipeline.length));
+      await terminated("overlap-receipt-cancelled",cleanLib,async()=>{
+        await awaitPid("overlap-receipt-cancelled: a replay's terminal read running","terminal-reading");
+        return [];
+      },(_,output)=>{
+        assert.doesNotMatch(output,/not closed/,"the terminal read stops on the signal, within the step's bound\n"+output);
+      },()=>{
+        writeFileSync(join(overlap,"terminal-gate"),"");
+        return ()=>writeFileSync(join(overlap,"terminal-release"),"");
+      });
+      writeFileSync(loader,loaderSource);writeFileSync(observerModule,observerModuleSource);
+      writeFileSync(tests,testsSource);writeFileSync(worker,workerSource);writeFileSync(declarations,declarationsSource);
+      rmSync(overlap,{recursive:true,force:true});writeFileSync(lib,red);
+    }
     // Break the first pass census before replay. The child explains its early end on stderr.
     const incompleteDrain=before.replace(completion,'drained = false;\n  '+completion);
     writeFileSync(observer,incompleteDrain);

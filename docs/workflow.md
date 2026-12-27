@@ -1797,9 +1797,41 @@ temporary under ~/.cache, which the runner admits by statfs before the step's
 slots and memory (the step table's `ownTemporary`, above). The step proves
 its runner admitted exactly that temporary, and the capture is removed when the step ends
 whatever its verdict; `rust-inputs.coverage.json` in the run keeps the
-decision. A local capture from `check.ts rerun ... --trace-rust-inputs`
+decision. The step validates each capture while its binary writes it, so its
+coverage ends about when its slowest binary does: `tests.mjs` announces each
+capture over an IPC channel (`rust-input-capture-events.ts`) with the receipt
+its replay was prepared under, and the step's coverage pool follows the
+observer's pending file beside the tests, below their CPU priority, starting a
+capture only while the step's live charge and the captures in flight stay
+within the forecast the line admitted the step with (the tree's own peak, else
+one borrowed from the machine's histories). The declared targets are read beside the tests too, and
+neither they nor the pool's workers hold the step's instrument. Once the tests
+end, the manifest's captures are taken in their order: one validated beside the
+tests is kept when it is the manifest's own capture (the same raw, observer,
+target, declarations, prepared receipt and finished receipt, which must be that
+prepared receipt's replay) and its validation succeeded; a followed capture not
+started by then, any other, or any capture never announced, is validated then
+from its file. A followed capture still waiting for its close takes the
+manifest's finished receipt; one the manifest has no receipt for fails then, by
+its name, since no close will come. A disk-full failure of a validation is the step's,
+never a capture's to validate again. A report binds its prepared receipt at its
+start and its finished receipt at its end, so it is the same bytes whenever its
+capture was read. After a red replay the step validates the manifest's captures
+the same way and hands those validations, with the declarations it read, to its
+separate reporter, which alone may publish a verdict: it validates only a
+capture it was not handed, reads the declarations only if none were handed, and
+decides. A signal to the step reaches `tests.mjs` and its replays, and the
+trace is removed only once they have drained. Each producer has a bound to
+drain in (`producer-stop.ts`): the traced Cargo build or a replay still running
+past it is killed, as is `tests.mjs` past twice that, and the drain fails naming
+it. An observer's image reader is joined after the observer, its only writer,
+within a bound of its own. A trace whose producers `tests.mjs` did not join is
+kept, and the step fails naming it. The pool's workers
+have a bound to exit in once the session finishes, past which the session fails
+naming their captures.
+A local capture from `check.ts rerun ... --trace-rust-inputs`
 holds Cargo's and each test binary's raw capture (`*.raw.gz`), the binaries'
-execution receipts and their manifest (`executions.json`), Cargo's artifact
+prepared and finished execution receipts and their manifest (`executions.json`), Cargo's artifact
 report, the doctest calls and the observer receipt, and no index. It is checked with `node tooling/gate/rust-input-coverage.ts <trace> <reports>`,
 and decided again from its reports with `--reports <reports>`.
 

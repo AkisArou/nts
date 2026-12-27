@@ -20,23 +20,23 @@
 // they cannot be owed. A host's own excludes never widen that namespace.
 // The second form decides again from the validation reports of an earlier run.
 import {readFileSync,readdirSync,existsSync,mkdirSync,lstatSync,statSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {dirname,join,relative,isAbsolute,sep} from 'node:path';
 import {runAsCommand,exitCommand,registerCommandCloser} from '../differential/command-entry/main.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
 import {gitArguments} from './git-arguments/main.ts';
-import {rustRuntimeInputGraph} from './rust-runtime-inputs.ts';
-import {readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
-import {cargoRuntimeTargets} from './cargo-inputs.ts';
-import {readDoctestCalls,testArtifactTargets,type RustTarget} from './rust-test-inputs.ts';
-import {retainedFileObserverReceipt} from './file-input-observer.ts';
+import {readDoctestCalls,testArtifactTargets,type DoctestCall,type RustTarget} from './rust-test-inputs.ts';
+import {retainedFileObserverReceipt,type CaptureArtifact,type FileObserverReceipt} from './file-input-observer.ts';
+import {captureKey,expectedCaptureCost,type CaptureHistory} from './rust-input-capture-history.ts';
 import type {RuntimeProbe,RuntimeTargetInputs,RustInputCapture} from './rust-input-validation.ts';
 import type {Worker} from 'node:worker_threads';
-import {validateCaptures,captureCost,capturePool,type CaptureJob,type CapturePool,type CommandRegistration} from './rust-input-coverage-pool.ts';
+import {captureSession,capturePool,type CaptureJob,type CapturePool,type CaptureSession,type CaptureValidation,type CommandRegistration} from './rust-input-coverage-pool.ts';
 import {readRustInputValidation,decodeRustInputSubject} from './rust-input-report.ts';
-import {readRustTestExecution} from './rust-test-execution.ts';
-import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {declaredRustInputs} from './rust-input-declarations.ts';
+import {finishedFrom,readPreparedRustTestExecution,readRustTestExecution} from './rust-test-execution.ts';
 import {durableRecord} from './durable-record.ts';
+import {diskFull} from './step-result.ts';
 import {withReachBatch} from './owed.mjs';
 import {withCoverageSelector} from './owed-range.ts';
 
@@ -251,24 +251,92 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
   return {missed,reached,untracked,explained};
 }
 
-export type CoverageCapture={file:string;capture:RustInputCapture;execution?:{path:string;sha256:string;bytes:number}};
-/** Validate each capture against its target's declarations, then decide.
- * The pool validates the captures at once (rust-input-coverage-pool.ts); once
- * every one is validated, their reports are read in the captures' own order,
- * so the result does not depend on the pool's width. Without a pool, one
- * worker. A command passes `register` so its signal drains the pool first. */
-export async function coverageOfCaptures(options:{root:string;captures:readonly CoverageCapture[];reports:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;tracked:TrackedPaths;reach?:TestReach;
-  pool?:CapturePool;create?:()=>Worker;register?:CommandRegistration}):Promise<CoverageResult>{
+type Receipt=CaptureArtifact&{path:string};
+export type CoverageCapture={file:string;capture:RustInputCapture;execution?:Receipt;prepared?:Receipt};
+/** A capture's validation job: its report beside the others, and only the
+ * targets its validation can ask for. */
+const reportOf=(reports:string,file:string)=>join(reports,file.replace(/\.raw\.gz$/,'')+'.validation.jsonl.gz');
+export function captureJob(reports:string,targets:ReadonlyMap<string,RuntimeTargetInputs>,{file,capture,execution,prepared}:CoverageCapture):CaptureJob{
+  return {file,capture,targets:askable(capture,targets),output:reportOf(reports,file),
+    ...(prepared?{prepared}:{}),...(execution?{execution}:{})};
+}
+/** What a capture's validation is expected to hold at most: from its history,
+ * and, once its raw is complete, by its size (rust-input-capture-history.ts).
+ * A followed capture's raw is not complete, so its history alone decides. */
+export const captureJobCost=(history:CaptureHistory)=>(job:CaptureJob)=>
+  expectedCaptureCost(history,captureKey(job.capture),job.follow?undefined:statSync(job.capture.raw).size).bytes;
+/** What a capture's report is bound to: its raw, observer, target and
+ * doctest calls, its prepared and finished receipts, the declarations its
+ * validation could ask for and where its report is. Two validations with the
+ * same identity write the same report, byte for byte. */
+function validationIdentity(job:Pick<CaptureJob,'capture'|'prepared'|'execution'|'output'|'targets'>):string{
+  const targets=createHash('sha256').update(JSON.stringify([...job.targets])).digest('hex');
+  return JSON.stringify([job.capture,job.prepared??null,job.execution??null,job.output,targets]);
+}
+/** A manifest capture's validation, which a later decision may take in place
+ * of validating it again: the step's reporter after a red replay is handed
+ * the validations the step made. `identity` is validationIdentity's. */
+export type ValidatedCapture={file:string;identity:string;value:CaptureValidation};
+/** Validate each capture against its target's declarations, and give each
+ * one's validation in the captures' own order, whatever the pool's width.
+ * Without a pool, one worker. A command passes `register` so its signal
+ * drains the pool first.
+ *
+ * A capture validated earlier is taken when it is this capture (the same
+ * validationIdentity) and its validation succeeded: one `validated` names,
+ * or, with `session`, one the session that followed the captures while the
+ * tests ran validated. That session's capture still followed is closed with
+ * the manifest's finished receipt, and one the manifest does not have fails
+ * (closesEnded). Any other capture, a followed one whose
+ * follow failed or drifted included, is validated now, from its file. Either
+ * way its report is the one its file gives, so the result does not depend on
+ * when or where a capture was validated. A disk-full failure of an earlier
+ * validation is the step's own, never a capture's to validate again. The
+ * caller owns `session` and closes it. */
+export async function validateCoverageCaptures(options:{captures:readonly CoverageCapture[];reports:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;
+  pool?:CapturePool;create?:()=>Worker;register?:CommandRegistration;session?:CaptureSession;history?:CaptureHistory;validated?:readonly ValidatedCapture[]}):Promise<ValidatedCapture[]>{
   mkdirSync(options.reports,{recursive:true});
-  const jobs:CaptureJob[]=options.captures.map(({file,capture,execution})=>({file,capture,targets:askable(capture,options.targets),
-    output:join(options.reports,file.replace(/\.raw\.gz$/,'')+'.validation.jsonl.gz'),...(execution?{execution}:{})}));
-  const checked=await validateCaptures({jobs,pool:options.pool??{width:1,memoryBytes:Number.POSITIVE_INFINITY},
-    cost:job=>captureCost(statSync(job.capture.raw).size),...(options.create?{create:options.create}:{}),...(options.register?{register:options.register}:{})});
+  const jobs=options.captures.map(capture=>captureJob(options.reports,options.targets,capture));
+  if(new Set(jobs.map(job=>job.file)).size!==jobs.length)throw Error('rust-inputs coverage: two captures share a file name');
+  const handed=new Map((options.validated??[]).map(row=>[row.file,row]));
+  const create=options.create;
+  const session=options.session??captureSession({pool:options.pool??{width:1,memoryBytes:Number.POSITIVE_INFINITY},cost:captureJobCost(options.history??new Map()),
+    ...(create?{create:()=>create()}:{}),...(options.register?{register:options.register}:{})});
+  // The manifest's finished receipts are every close the session's followed
+  // captures will get: one it does not close fails by its name, never waits.
+  for(const job of jobs){
+    const early=session.added(job.file);
+    if(early?.job.follow&&early.closed===undefined)session.closed(job.file,job.execution??null);
+  }
+  session.closesEnded();
+  const validated=async(job:CaptureJob)=>{
+    const identity=validationIdentity(job),prior=handed.get(job.file);
+    if(prior?.identity===identity)return prior.value;
+    const early=session.added(job.file);
+    if(early){
+      // An early validation that is not this capture's, or that failed, ends before this one starts.
+      const outcome=await early.result.then(value=>({value}),(error:unknown)=>({error}));
+      if('error' in outcome){if(diskFull(outcome.error))throw outcome.error;}
+      else if(validationIdentity({...early.job,execution:(early.job.follow?early.closed:early.job.execution)??undefined})===identity)return outcome.value;
+    }
+    return session.add(job);
+  };
+  let checked;
+  try{
+    checked=await Promise.all(jobs.map(validated));
+    if(!options.session){await session.close();if(session.failure)throw session.failure;}
+  }
+  finally{if(!options.session)await session.close();}
+  return jobs.map((job,index)=>({file:job.file,identity:validationIdentity(job),value:checked[index]!}));
+}
+/** Validate each capture (validateCoverageCaptures), then decide from their
+ * reports, read in the captures' own order. */
+export async function coverageOfCaptures(options:Parameters<typeof validateCoverageCaptures>[0]&{root:string;tracked:TrackedPaths;reach?:TestReach}):Promise<CoverageResult>{
+  const validated=await validateCoverageCaptures(options);
   const found=new Map<string,CoverageCandidate>(),captures:CaptureReport[]=[];
-  for(const [index,job] of jobs.entries()){
-    const {repositoryCoverage,counts}=checked[index]!;
-    captures.push({file:job.file,target:job.capture.target?.source??null,repositoryCoverage,counts});
-    await candidates(options.root,job.output,options.tracked,found);
+  for(const [index,{file,value:{repositoryCoverage,counts}}] of validated.entries()){
+    captures.push({file,target:options.captures[index]!.capture.target?.source??null,repositoryCoverage,counts});
+    await candidates(options.root,reportOf(options.reports,file),options.tracked,found);
   }
   const candidates_=sorted(found);
   const result=options.reach?decide(candidates_,options.tracked,options.reach):decideCoverage(options.root,candidates_,options.tracked,options.pool?.width);
@@ -296,40 +364,38 @@ export async function coverageOfReports(options:{root:string;reports:string;trac
   return {...result,captures:prior};
 }
 
+/** The observer a traced run's captures were written by. */
+export const traceObserver=(trace:string)=>retainedFileObserverReceipt(JSON.parse(readFileSync(join(trace,'observer-receipt.json'),'utf8')));
+/** One capture of a traced run, bound to its Cargo target or, for Cargo's own,
+ * to its doctest calls. Built the same way from the run's manifest and from an
+ * announcement, so a capture validated while it was written is recognised as
+ * the manifest's own (validationIdentity). */
+export function traceCapture(root:string,trace:string,file:string,observer:FileObserverReceipt,binding:{target:RustTarget}|{doctestCalls:DoctestCall[]}):RustInputCapture{
+  return {raw:join(trace,file),cwd:root,root,observer,...binding};
+}
 /** Every capture of one traced run, bound to its Cargo target by its receipt. */
 export function traceCaptures(root:string,trace:string):CoverageCapture[]{
-  const observer=retainedFileObserverReceipt(JSON.parse(readFileSync(join(trace,'observer-receipt.json'),'utf8')));
+  const observer=traceObserver(trace);
   const calls=readDoctestCalls(join(trace,'doctest-calls'));
   const artifacts=testArtifactTargets(JSON.parse(readFileSync(join(trace,'artifacts.json'),'utf8')) as unknown,root);
-  const manifest=JSON.parse(readFileSync(join(trace,'executions.json'),'utf8')) as {version:number;executions:{path:string;sha256:string;bytes:number}[]};
+  const manifest=JSON.parse(readFileSync(join(trace,'executions.json'),'utf8')) as {version:number;executions:(Receipt&{prepared?:Receipt})[]};
   if(manifest.version!==1||!Array.isArray(manifest.executions))throw Error('Rust input coverage: unreadable execution manifest');
-  const byRaw=new Map<string,{reference:{path:string;sha256:string;bytes:number};target:RustTarget}>();
-  for(const reference of manifest.executions){
+  const byRaw=new Map<string,{reference:Receipt;prepared?:Receipt;target:RustTarget}>();
+  for(const {prepared,...reference} of manifest.executions){
     const receipt=readRustTestExecution(reference),raw=receipt.raw.path;
     if(dirname(raw)!==trace)throw Error('Rust input coverage: execution receipt outside its trace: '+raw);
     if(JSON.stringify(artifacts.get(receipt.executable.path))!==JSON.stringify(receipt.target))throw Error('Rust input coverage: receipt target differs from Cargo artifact: '+raw);
-    byRaw.set(raw,{reference,target:receipt.target});
+    if(prepared)finishedFrom(readPreparedRustTestExecution(prepared),receipt);
+    byRaw.set(raw,{reference,...(prepared?{prepared}:{}),target:receipt.target});
   }
   const raws=readdirSync(trace).filter(name=>/^(cargo|binary-\d+)\.raw\.gz$/.test(name)).sort();
   if(raws.length!==byRaw.size+1||!raws.includes('cargo.raw.gz'))throw Error(`Rust input coverage: ${raws.length} captures for ${byRaw.size} replayed binaries and Cargo`);
   return raws.map(file=>{
     const raw=join(trace,file),execution=byRaw.get(raw);
     if(file!=='cargo.raw.gz'&&!execution)throw Error('Rust input coverage: capture has no execution receipt: '+file);
-    return {file,capture:{raw,cwd:root,root,observer,
-      ...(execution?{target:execution.target}:{doctestCalls:calls})},...(execution?{execution:execution.reference}:{})};
+    return {file,capture:traceCapture(root,trace,file,observer,execution?{target:execution.target}:{doctestCalls:calls}),
+      ...(execution?{execution:execution.reference}:{}),...(execution?.prepared?{prepared:execution.prepared}:{})};
   });
-}
-
-/** The declared runtime inputs of every Cargo target in this tree: the same
- * canonical graph selection reads. */
-export function declaredRustInputs(root:string):Map<string,RuntimeTargetInputs>{
-  const shared=dirname(git(root,['rev-parse','--path-format=absolute','--git-common-dir']).trim());
-  const graph=rustRuntimeInputGraph({sourceRoot:root,dependencyCatalog:installationCatalogTrust(shared,root),inventory:cargoRuntimeTargets(root),
-    manifest:readRustRuntimeManifest(join(root,RUST_RUNTIME_DECLARATIONS)),nodeMajor:26});
-  const targets=new Map<string,RuntimeTargetInputs>();
-  try{for(const row of graph.describeAll())targets.set(row.target.source,{target:row.target,snapshot:row.snapshot});graph.assertComplete();}
-  finally{graph.close();}
-  return targets;
 }
 
 /** Keep the selector and its answers for one decision, after report collection. */

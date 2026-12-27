@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {durableRecord} from './durable-record.ts';
 import {testScratch,TestScratch} from './test-scratch.ts';
 import {testEnvironment} from './test-environment.ts';
-import {loaderSearch,prepareRustTestExecution,readRustTestExecution,rustTestExecutionClassifier} from './rust-test-execution.ts';
+import {finishedFrom,loaderSearch,prepareRustTestExecution,readPreparedRustTestExecution,readRustTestExecution,rustTestExecutionClassifier} from './rust-test-execution.ts';
 import {runtimeSubjectValidator} from './rust-input-validation.ts';
 import type {InputIndexExecution,InputSubject,RuntimeObservation} from './rust-test-inputs.ts';
 import type {FileObserverReceipt} from './file-input-observer.ts';
@@ -127,4 +127,24 @@ test('capture binds creator-owned scratch identities and leaves historical recei
   const file=join(f.root,'owned-execution.json');durableRecord(file,receipt);const bytes=readFileSync(file),reference={path:file,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
   assert.deepEqual(scratch.finish(),[]);assert.deepEqual(readRustTestExecution(reference),receipt);
   assert.throws(()=>prepared.finish(f.receipt.raw,42),/ENOENT|replaced/,'a capture-time replacement or disappearance cannot publish');
+});
+
+test('a replay\'s prepared receipt reads as one, and its finished receipt is its replay only with the same context, source, roots and start',t=>{
+  const f=fixture(t),file=join(f.root,'prepared.json');
+  durableRecord(file,f.prepared.receipt);
+  const bytes=readFileSync(file),prepared=readPreparedRustTestExecution({path:file,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});
+  assert.deepEqual(prepared,f.prepared.receipt);
+  assert.equal('raw' in prepared||'pid' in prepared,false,'a prepared receipt binds no capture yet');
+  assert.throws(()=>readPreparedRustTestExecution(f.reference),/malformed prepared replay receipt/,'a finished receipt is not a prepared one');
+  const finished=readRustTestExecution(f.reference);
+  finishedFrom(prepared,finished);
+  assert.ok(finished.provenance!.window.end>=prepared.provenance.window.end);
+  for(const [name,drifted] of [
+    ['argv',{...finished,argv:[...finished.argv,'--another']}],
+    ['cwd',{...finished,cwd:'/elsewhere'}],
+    ['target',{...finished,target:{...finished.target,name:'another'}}],
+    ['window start',{...finished,provenance:{...finished.provenance!,window:{...finished.provenance!.window,start:finished.provenance!.window.start-1}}}],
+    ['window end',{...finished,provenance:{...finished.provenance!,window:{...finished.provenance!.window,end:prepared.provenance.window.end-1}}}],
+    ['roots',{...finished,provenance:{...finished.provenance!,roots:[...finished.provenance!.roots,{path:'/elsewhere'}]}}],
+  ] as const)assert.throws(()=>finishedFrom(prepared,drifted as typeof finished),/replay receipt differs from its prepared receipt/,name);
 });

@@ -188,7 +188,7 @@ test('coverage publication waits for the raw capture\'s completion and preserves
   const report:Record<string,unknown>[]=[];await readRustInputValidation(output,(row,resolve)=>{report.push(decodeRustInputSubject(row,resolve));});
   const attempt=report.find(row=>row.kind==='runtime-subject');assert.ok(attempt);assert.equal(attempt.outcome,'unknown');
   assert.equal(attempt.reason,'missing authenticated capture ABI');assert.equal(report.at(-1)?.coverage,'incomplete');
-  assert.equal(report.at(-1)?.repositoryCoverage,'unresolved');assert.equal(report.at(-1)?.version,7);
+  assert.equal(report.at(-1)?.repositoryCoverage,'unresolved');assert.equal(report.at(-1)?.version,8);
   // Each mutant differs from the control raw in one record; none publishes.
   const write=(name:string,rows:unknown[])=>{const path=join(root,name+'.raw.gz');writeFileSync(path,gzipSync(rows.map(row=>JSON.stringify(row)).join('\n')+'\n'));return path;};
   for(const [name,rows] of [['unterminated',native.slice(0,-1)],['miscounted',[...native.slice(0,-1),{...native.at(-1),attempts:2}]],
@@ -359,8 +359,8 @@ test('validation publication retains its newline-inclusive 256 KiB bound',async 
   }
 });
 
-test('a version 6 report as main wrote it, with its index binding, still reads; version 7 carries none',async t=>{
-  const root=testScratch(t,'validation-report-versions'),raw=join(root,'raw.gz'),output=join(root,'v7.gz');
+test('version 6 and 7 reports as main wrote them still read; version 8 binds its prepared receipt at its start and its finished one at its end',async t=>{
+  const root=testScratch(t,'validation-report-versions'),raw=join(root,'raw.gz'),output=join(root,'v8.gz');
   const fact=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,truncated:false,null:false});
   writeFileSync(raw,gzipSync([{kind:'start',version:2,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},
     {kind:'attempt',id:'1',tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',syscall:'openat',operation:'open',outcome:'unknown',
@@ -374,15 +374,23 @@ test('a version 6 report as main wrote it, with its index binding, still reads; 
   const rows=gunzipSync(readFileSync(output)).toString().trimEnd().split('\n').map(line=>JSON.parse(line) as Record<string,unknown>);
   const start=rows[0]!,end=rows.at(-1)!;
   assert.equal(start.kind,'validation-start');assert.equal(end.kind,'validation-complete');
-  for(const row of [start,end]){assert.equal(row.version,7);assert.equal('index' in row,false);assert.equal('indexRowsSha256' in row,false);}
+  for(const row of [start,end]){assert.equal(row.version,8);assert.equal('index' in row,false);assert.equal('indexRowsSha256' in row,false);}
+  assert.deepEqual(start.provenance,{build:null,prepared:null},'a capture with no replay receipts binds none');
+  assert.equal(end.execution,null);
+  const {kind,version,retention,provenance,...header}=start;void version;void provenance;
+  // Main's version 7 bound the finished receipt at its start and nothing at its end.
+  const {execution,...ended}=end;void execution;
+  const v7=[{kind,version:7,retention,...header,provenance:{build:null,execution:null}},...rows.slice(1,-1),{...ended,version:7}];
   // Main's version 6 named its index in the header and the index rows' hash in the footer.
-  const {kind,version,retention,...header}=start;void version;
-  const v6=[{kind,version:6,retention,index:raw.replace(/\.gz$/,'.index.jsonl.gz'),...header},...rows.slice(1,-1),{...end,version:6,indexRowsSha256:'0'.repeat(64)}];
-  const legacy=join(root,'v6.gz');writeFileSync(legacy,gzipSync(v6.map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  const v6=[{kind,version:6,retention,index:raw.replace(/\.gz$/,'.index.jsonl.gz'),...header,provenance:{build:null,execution:null}},...rows.slice(1,-1),{...ended,version:6,indexRowsSha256:'0'.repeat(64)}];
+  const legacy=(name:string,report:unknown[])=>{const file=join(root,name+'.gz');writeFileSync(file,gzipSync(report.map(row=>JSON.stringify(row)).join('\n')+'\n'));return file;};
   const read=async(file:string)=>{const decoded:Record<string,unknown>[]=[];await readRustInputValidation(file,(row,resolve)=>{decoded.push(decodeRustInputSubject(row,resolve));});return decoded;};
-  const [current,previous]=[await read(output),await read(legacy)];
-  assert.equal(previous.length,current.length);
-  assert.deepEqual(previous.slice(1,-1),current.slice(1,-1),'every subject row decodes the same under either version');
-  const future=join(root,'v8.gz');writeFileSync(future,gzipSync([{...start,version:8},...rows.slice(1)].map(row=>JSON.stringify(row)).join('\n')+'\n'));
-  await assert.rejects(readRustInputValidation(future,()=>{}),/unsupported report version/);
+  const current=await read(output);
+  for(const [name,report] of [['v7',v7],['v6',v6]] as const){
+    const previous=await read(legacy(name,report));
+    assert.equal(previous.length,current.length,name);
+    assert.deepEqual(previous.slice(1,-1),current.slice(1,-1),name+': every subject row decodes the same under either version');
+    assert.equal(previous.at(-1)?.repositoryCoverage,current.at(-1)?.repositoryCoverage,name);
+  }
+  await assert.rejects(readRustInputValidation(legacy('v9',[{...start,version:9},...rows.slice(1)]),()=>{}),/unsupported report version/);
 });

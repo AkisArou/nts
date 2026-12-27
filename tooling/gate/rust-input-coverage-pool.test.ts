@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {EventEmitter} from 'node:events';
+import type {Worker} from 'node:worker_threads';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {validateCaptures,captureWidth,capturePool,captureCost,WORKER_BASE_BYTES,type CaptureJob,type CommandRegistration} from './rust-input-coverage-pool.ts';
-import {standIns,standInJob as job} from './rust-input-coverage-pool-fixture.ts';
-import {RUNAWAY_FACTOR} from './step-scheduling.ts';
+import {validateCaptures,captureSession,captureWidth,capturePool,captureCost,WORKER_BASE_BYTES,type CaptureJob,type CommandRegistration} from './rust-input-coverage-pool.ts';
+import {followedJob,standIns,standInJob as job} from './rust-input-coverage-pool-fixture.ts';
+import {RUNAWAY_FACTOR,admissionPeaks,runawayBound,stepForecast,type CostHistory} from './step-scheduling.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {waitFor} from './test-wait.ts';
 import type {CommandCloser} from '../differential/command-entry/main.ts';
@@ -172,18 +174,175 @@ test('a cancellation while the workers end after the last result fails the call'
   assert.equal(pool.alive(),0);
 });
 
+test('beside the tests, captures start in the order they arrive, a complete one never overtaken by later followed ones, in workers below the tests\' priority',async t=>{
+  const pool=standIns({hold:true});
+  const session=captureSession({pool:unbounded(2),cost:entry=>entry.file==='big'?100:1,create:pool.create,beside:true});
+  t.after(async()=>{await pool.stop();await session.close();});
+  const results=[session.add(job('big')),session.add(followedJob('binary-2')),session.add(followedJob('binary-1'))];
+  await waitFor('two captures started',()=>pool.started.length===2);
+  assert.deepEqual(pool.dispatched,['big','binary-2'],'in the order they arrived: the complete capture announced first is not overtaken');
+  assert.equal(pool.lowered(),2,'workers made beside the tests run below them');
+  // A close reaches the worker that holds its capture; the capture ends only once released and closed.
+  session.closed('binary-2',{path:'/trace/binary-2.execution.json',sha256:'a'.repeat(64),bytes:1});
+  pool.release('binary-2');
+  assert.equal((await results[1])?.counts.closed,1);
+  await waitFor('the last followed capture started',()=>pool.started.length===3);
+  assert.deepEqual(pool.dispatched,['big','binary-2','binary-1']);
+  // The tests end: a followed capture still running waits for its close,
+  // which the run's manifest gives; one its manifest has no receipt for is abandoned, and fails by its name.
+  session.testsEnded();
+  pool.release('binary-1');
+  assert.deepEqual(pool.closes,['binary-2'],'the end of the tests closes nothing');
+  session.closed('binary-1',null);
+  await assert.rejects(results[2]!,/rust-inputs coverage of binary-1: its replay was abandoned before its receipt/);
+  assert.deepEqual(pool.closes,['binary-2','binary-1 abandoned']);
+  pool.drain();
+  assert.equal((await results[0])?.counts.lowered,1,'a capture already running keeps its worker');
+  await waitFor('workers made beside the tests retired',()=>pool.lowered()===0);
+  // After the tests, a new capture runs at the tests' own priority.
+  assert.equal((await session.add(job('after'))).counts.lowered,0);
+  await session.close();
+  assert.equal(pool.alive(),0);
+  assert.equal(session.failure,undefined);
+});
+
+test('once the tests end, a followed capture that never started is left to its file: no worker reads it as followed',async t=>{
+  const pool=standIns();
+  // No room beside the tests: the followed capture stays queued, and its close never arrives.
+  const session=captureSession({pool:{width:2,memoryBytes:1,charge:()=>1},cost:()=>1,create:pool.create,beside:true});
+  t.after(async()=>{await pool.stop();await session.close();});
+  const followed=session.add(followedJob('binary-37'));
+  session.testsEnded();
+  await assert.rejects(followed,/rust-inputs coverage of binary-37: not started beside the tests/);
+  assert.deepEqual(pool.dispatched,[],'never handed to a worker as followed');
+  await session.close();
+  assert.equal(session.failure,undefined);
+});
+
+test('once every close is given, a followed capture still without one fails by its name and frees its worker; a closed one is validated',async t=>{
+  const pool=standIns({hold:true});
+  const session=captureSession({pool:unbounded(2),cost:()=>1,create:pool.create,beside:true});
+  t.after(async()=>{await pool.stop();await session.close();});
+  const lost=session.add(followedJob('binary-6')),closed=session.add(followedJob('binary-37'));
+  await waitFor('both followed captures started',()=>pool.started.length===2);
+  session.testsEnded();
+  session.closed('binary-37',{path:'/trace/binary-37.execution.json',sha256:'d'.repeat(64),bytes:1});
+  session.closesEnded();
+  await assert.rejects(lost,/rust-inputs coverage of binary-6: its close never came: the tests have ended and their manifest has no finished receipt for it$/);
+  await waitFor('the lost capture\'s worker ended',()=>pool.exited.length===1);
+  pool.release('binary-37');
+  assert.equal((await closed).counts.closed,1,'a capture its close reached is validated');
+  const next=session.add(job('binary-0'));
+  await waitFor('the next capture started on a free worker',()=>pool.started.includes('binary-0'));
+  pool.release('binary-0');
+  assert.equal((await next).file,'binary-0');
+  await session.close();
+  assert.equal(session.failure,undefined,'one capture\'s lost close is that capture\'s failure');
+});
+
+test('a session whose workers do not exit once it finishes fails by their captures\' names, within its bound',async()=>{
+  // A worker that takes its capture and never ends, whatever it is told.
+  class Wedged extends EventEmitter{postMessage(){}terminate(){return new Promise<number>(()=>{});}}
+  const session=captureSession({pool:unbounded(2),cost:()=>1,create:()=>new Wedged() as unknown as Worker,drainMs:50});
+  void session.add(job('binary-6'));
+  await new Promise(resolve=>setImmediate(resolve));
+  await assert.rejects(session.close(),/^Error: rust-inputs coverage: 1 workers not exited 0\.05 s after the session finished: binary-6$/);
+});
+
+test('a close that arrives before its capture starts is handed over with it; a second close, or one for no followed capture, is ignored',async t=>{
+  const pool=standIns();
+  const session=captureSession({pool:unbounded(1),cost:()=>1,create:pool.create,beside:true});
+  t.after(async()=>{await pool.stop();await session.close();});
+  const first=session.add(followedJob('binary-1'));
+  const second=session.add(followedJob('binary-2'));
+  session.closed('binary-2',{path:'/trace/binary-2.execution.json',sha256:'b'.repeat(64),bytes:1});
+  session.closed('binary-2',null);
+  session.closed('cargo.raw.gz',null);
+  session.closed('binary-1',{path:'/trace/binary-1.execution.json',sha256:'c'.repeat(64),bytes:1});
+  assert.equal((await first).counts.closed,1);
+  assert.equal((await second).counts.closed,1,'the first close of a capture is its close');
+  assert.equal(session.added('binary-2')?.closed?.sha256,'b'.repeat(64));
+  await session.close();
+});
+
+test('beside the tests, a capture waits while what the step holds leaves it no room, then starts; alone after them, any capture runs',async t=>{
+  const pool=standIns();let held=100,looked=0,lookedAgain!:()=>void;
+  const again=new Promise<void>(resolve=>{lookedAgain=resolve;});
+  // The step's charge sits at its envelope: nothing starts beside the tests,
+  // not even a capture alone, until the charge falls.
+  const charge=()=>{if(++looked===2)lookedAgain();return held;};
+  const session=captureSession({pool:{width:4,memoryBytes:100,charge},cost:()=>10,create:pool.create,beside:true});
+  t.after(async()=>{await pool.stop();await session.close();});
+  const waiting=session.add(job('waits'));
+  // The session reads the charge only to look for room: a second reading is its retry.
+  await again;
+  assert.deepEqual(pool.dispatched,[],'no room within the forecast: the capture waits, and looks again');
+  held=90;
+  assert.equal((await waiting).file,'waits');
+  // After the tests nothing else is in flight: a capture runs alone, whatever the charge.
+  held=1000;
+  session.testsEnded();
+  assert.equal((await session.add(job('alone'))).file,'alone');
+  await session.close();
+  assert.equal(session.failure,undefined);
+});
+
 test('the width is the step\'s slots',()=>{
   assert.equal(captureWidth({NTS_GATE_JOBS:'6'}),6);
   assert.equal(captureWidth({}),1,'a run the gate did not size is one worker wide');
   assert.throws(()=>captureWidth({NTS_GATE_JOBS:'0'}),/positive integer/);
 });
 
-test('the pool expects no more than the step\'s forecast less what its process holds',()=>{
-  // The step's bound is RUNAWAY_FACTOR times its forecast.
-  assert.deepEqual(capturePool({NTS_GATE_STEP_MEMORY_BYTES:'8000',NTS_GATE_JOBS:'4'},1000),{width:4,memoryBytes:8000/RUNAWAY_FACTOR-1000});
-  assert.deepEqual(capturePool({NTS_GATE_STEP_MEMORY_BYTES:'8000',NTS_GATE_JOBS:'4'},8000),{width:4,memoryBytes:0},'past it, each capture runs alone');
-  assert.throws(()=>capturePool({NTS_GATE_STEP_MEMORY_BYTES:'many',NTS_GATE_JOBS:'4'},0),/positive byte count/);
-  assert.deepEqual(capturePool({NTS_GATE_JOBS:'4'},0),{width:1,memoryBytes:0},'with no forecast to stay inside, one worker');
+test('the pool stays within the forecast its step was admitted with, counting what the step holds now',()=>{
+  const charge=()=>1000;
+  assert.deepEqual(capturePool({NTS_GATE_STEP_MEMORY_BYTES:'8000',NTS_GATE_STEP_FORECAST_BYTES:'4000',NTS_GATE_JOBS:'4'},charge),{width:4,memoryBytes:4000,charge});
+  assert.deepEqual(capturePool({NTS_GATE_STEP_MEMORY_BYTES:'8000',NTS_GATE_STEP_FORECAST_BYTES:'9000',NTS_GATE_JOBS:'4'},charge),{width:4,memoryBytes:8000,charge},
+    'never past the runaway bound');
+  assert.deepEqual(capturePool({NTS_GATE_STEP_MEMORY_BYTES:'8000',NTS_GATE_JOBS:'4'},charge),{width:4,memoryBytes:8000/RUNAWAY_FACTOR,charge},
+    'admitted with no forecast: the runaway bound\'s share of it');
+  assert.throws(()=>capturePool({NTS_GATE_STEP_MEMORY_BYTES:'many',NTS_GATE_JOBS:'4'},charge),/NTS_GATE_STEP_MEMORY_BYTES must be a positive byte count/);
+  assert.throws(()=>capturePool({NTS_GATE_STEP_MEMORY_BYTES:'8000',NTS_GATE_STEP_FORECAST_BYTES:'0',NTS_GATE_JOBS:'4'},charge),/NTS_GATE_STEP_FORECAST_BYTES must be a positive byte count/);
+  assert.deepEqual(capturePool({NTS_GATE_JOBS:'4'},charge),{width:1,memoryBytes:0},'with no bound to stay inside, one worker at a time');
+});
+
+test('a tree that never measured the step stays within the peak its line borrowed, not within the unmeasured bound\'s share',async t=>{
+  // Tree 3 had no rust-inputs peak: the line admitted the step at 8.87 GB
+  // from the full check's history, while run.mjs bounds a step the tree never
+  // measured at half the machine.
+  const GB=1e9,capacity=31.16*GB,borrowed=8.87*GB;
+  const own:CostHistory={steps:new Map(),jobs:new Map()};
+  const fullCheck:CostHistory={steps:new Map([['rust-inputs',{memory:{unit:'step',peaks:[borrowed]}}]]),jobs:new Map()};
+  const admitted=admissionPeaks(own,[{file:'full-check',history:fullCheck}]).step('rust-inputs',{unit:'step'});
+  assert.deepEqual(admitted,{peak:borrowed,borrowed:['full-check']});
+  const bound=runawayBound(stepForecast(own,'rust-inputs',{unit:'step'}),capacity);
+  assert.ok(bound/RUNAWAY_FACTOR<borrowed,'the bound\'s share is below the admitted forecast');
+  // The step holds 7.4 GB as its replays run; a capture is expected to hold 600 MB.
+  const env={NTS_GATE_STEP_MEMORY_BYTES:String(bound),NTS_GATE_STEP_FORECAST_BYTES:String(admitted!.peak),NTS_GATE_JOBS:'8'};
+  const held=()=>7.4*GB;
+  const pool=standIns({hold:true});
+  // The session looks for room as the capture arrives: one that fits is
+  // handed to its worker at that first look, one that does not waits.
+  let firstLook!:()=>void;
+  const first=new Promise<void>(resolve=>{firstLook=resolve;});
+  const session=captureSession({pool:capturePool(env,()=>{firstLook();return held();}),cost:()=>600e6,create:pool.create,beside:true});
+  t.after(async()=>{await pool.stop();await session.close();});
+  const followed=session.add(followedJob('binary-37'));
+  await first;
+  assert.deepEqual(pool.dispatched,['binary-37'],'within the forecast it was admitted with, the capture starts at the first look');
+  await waitFor('the capture started beside the tests',()=>pool.started.length===1);
+  // The control: the same charge within the bound's share leaves no room.
+  let looked=0,lookedAgain!:()=>void;
+  const again=new Promise<void>(resolve=>{lookedAgain=resolve;});
+  const unforecast=captureSession({pool:capturePool({...env,NTS_GATE_STEP_FORECAST_BYTES:undefined},()=>{if(++looked===2)lookedAgain();return held();}),
+    cost:()=>600e6,create:pool.create,beside:true});
+  t.after(()=>unforecast.close());
+  const waiting=unforecast.add(followedJob('binary-6'));
+  await again;
+  assert.deepEqual(pool.dispatched,['binary-37'],'within the bound\'s share, the capture waits for room');
+  unforecast.testsEnded();
+  await assert.rejects(waiting,/not started beside the tests/);
+  session.closed('binary-37',null);pool.release('binary-37');
+  await assert.rejects(followed,/abandoned/);
 });
 
 test('a capture\'s expected cost grows with its raw observation from the worker\'s own',()=>{

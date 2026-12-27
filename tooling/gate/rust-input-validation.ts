@@ -13,8 +13,8 @@ import {byteFactText,LEGACY_OBSERVATION_ROW_BYTES,type ByteFact} from './file-in
 import {validateReaderSourceObservations} from './reader-observations.ts';
 import type {RustRuntimeTarget} from './rust-runtime-declarations.ts';
 import {runtimeSourceAnchor} from './rust-source-anchor.ts';
-import {readRustTestExecution,rustTestExecutionClassifier} from './rust-test-execution.ts';
-import type {CaptureArtifact} from './file-input-observer.ts';
+import {finishedFrom,readPreparedRustTestExecution,readRustTestExecution,rustTestExecutionClassifier} from './rust-test-execution.ts';
+import type {CaptureArtifact,FollowedCapture} from './file-input-observer.ts';
 import {rustInputReportPool} from './rust-input-report.ts';
 import {readRustBuildProvenance,runtimeProvenanceClassifier,runtimeInstalledInputClassifier} from './rust-input-provenance.ts';
 import type {CapturedBoundaryFactory} from './captured-path.ts';
@@ -173,23 +173,44 @@ function runtimeExecutionDiagnostics(){
       argv:{...argv},environment:{...environment}};
   }};
 }
+type Receipt=CaptureArtifact&{path:string};
 /** One pass over the raw capture, the authority, derives the attributed rows
  * this validates as they arrive. The report is published atomically only once
  * the raw's terminal drain and completion are checked. Product status and
- * setup work remain separate from runtime coverage. */
-export async function validateRustInputCapture(options:{capture:RustInputCapture;output:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;execution?:CaptureArtifact&{path:string};build?:CaptureArtifact&{path:string};memoizeClaims?:boolean;provenanceBoundary?:CapturedBoundaryFactory}){
+ * setup work remain separate from runtime coverage.
+ *
+ * A test binary's capture is bound from its start to the receipt its replay
+ * published before it ran (`prepared`), and at its end to its replay's
+ * finished receipt (`execution`), which must be that prepared receipt's
+ * (finishedFrom). Given `closed` instead of `execution`, the capture is read
+ * while its observer still writes it; `closed` settles with the finished
+ * receipt once its binary has closed, or with null when the replay was
+ * abandoned, which fails the validation; `consumed` hears each read of it
+ * (file-input-observer.ts's FollowedCapture). Either way the report is the same,
+ * byte for byte: nothing it holds depends on when the capture was read. A
+ * capture with no prepared receipt (one traced before they existed) is bound
+ * to its finished receipt throughout. */
+export async function validateRustInputCapture(options:{capture:RustInputCapture;output:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;
+  prepared?:Receipt;execution?:Receipt;closed?:Promise<Receipt|null>;consumed?:FollowedCapture['consumed'];build?:Receipt;memoizeClaims?:boolean;provenanceBoundary?:CapturedBoundaryFactory}){
   const {capture}=options,validators=new Map<string,RuntimeSubjectValidator>(),installed=new Map<string,ReturnType<typeof runtimeInstalledInputClassifier>>();
+  if(options.closed&&(options.execution||!options.prepared))throw Error('Rust input validation: a capture read as it is written is bound to its prepared receipt alone');
   const executions=runtimeExecutionDiagnostics();
   const executionRequests:ProbeRequest[]=[],requestsByAttempt=new Map<string,ProbeRequest>(),recentRequests=new Map<string,string>();
-  const execution=options.execution?readRustTestExecution(options.execution):undefined,classifier=rustTestExecutionClassifier(execution,capture.root),images=new Map<number,InputIndexExecution>();
-  const buildReference=options.build??(execution?.cargo.path?{...execution.cargo,path:execution.cargo.path}:undefined);
+  const prepared=options.prepared?readPreparedRustTestExecution(options.prepared):undefined;
+  const finished=options.execution?readRustTestExecution(options.execution):undefined;
+  if(prepared&&finished)finishedFrom(prepared,finished);
+  // What the replay was bound to when it ran: its prepared receipt, else its finished one.
+  const context=prepared??finished,images=new Map<number,InputIndexExecution>();
+  // A replay's classifier needs its root, which its capture names first.
+  let classifier=context?undefined:rustTestExecutionClassifier(undefined,capture.root),root:number|undefined;
+  const buildReference=options.build??(context?.cargo.path?{...context.cargo,path:context.cargo.path}:undefined);
   const build=buildReference?readRustBuildProvenance(buildReference):{artifacts:[],outputDirectories:[]};
   const probeOf=linkerProbes(capture.root,requestsByAttempt,recentRequests);
-  if(execution?.provenance&&execution.provenance.sourceRoot!==capture.root)throw Error('Rust input validation: capture provenance has a different source root');
-  const provenance=runtimeProvenanceClassifier({sourceRoot:capture.root,...build,roots:execution?.provenance?.roots??[],...(execution?.provenance?{window:execution.provenance.window}:{})},{boundary:options.provenanceBoundary});
-  if(execution&&buildReference&&(buildReference.sha256!==execution.cargo.sha256||buildReference.bytes!==execution.cargo.bytes))
+  if(context?.provenance&&context.provenance.sourceRoot!==capture.root)throw Error('Rust input validation: capture provenance has a different source root');
+  const provenance=runtimeProvenanceClassifier({sourceRoot:capture.root,...build,roots:context?.provenance?.roots??[],...(context?.provenance?{window:context.provenance.window}:{})},{boundary:options.provenanceBoundary});
+  if(context&&buildReference&&(buildReference.sha256!==context.cargo.sha256||buildReference.bytes!==context.cargo.bytes))
     throw Error('Rust input validation: Cargo provenance differs from replay receipt');
-  if(execution&&JSON.stringify(execution.target)!==JSON.stringify(capture.target))throw Error('Rust input validation: replay receipt has a different Cargo target');
+  if(context&&JSON.stringify(context.target)!==JSON.stringify(capture.target))throw Error('Rust input validation: replay receipt has a different Cargo target');
   const counts={runtimeAttempts:0,subjects:0,reportedSubjects:0,claimed:0,literals:0,gaps:0,probes:0,setupAttempts:0,terminalFacts:0,
     emittedExecutables:0,loaderProbes:0,ownedOutputs:0,buildArtifacts:0,buildScriptOutputs:0,hostEnvironment:0,buildNamespace:0,installedDependencies:0,
     repositorySubjects:0,externalSubjects:0,unresolvedSubjects:0,repositoryEndpointGaps:0,repositoryComponentGaps:0,externalEndpointGaps:0,externalComponentGaps:0};
@@ -207,8 +228,8 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
       batch.push(line);size+=bytes;if(size>=64*1024)return flush();
     };
     const pool=rustInputReportPool(emit);
-    await emit({kind:'validation-start',version:7,retention:'uncovered-and-probes',raw:capture.raw,sourceRoot:capture.root,outcomes:'unknown',identityBasis:'capture-identity-or-labelled-history',
-      provenance:{build:buildReference??null,execution:options.execution??null}});
+    await emit({kind:'validation-start',version:8,retention:'uncovered-and-probes',raw:capture.raw,sourceRoot:capture.root,outcomes:'unknown',identityBasis:'capture-identity-or-labelled-history',
+      provenance:{build:buildReference??null,prepared:options.prepared??null}});
     const {observer,...derivation}=capture;
     const opened=async(source:string,inputs:RuntimeTargetInputs):Promise<RuntimeSubjectValidator>=>{
       validateReaderSourceObservations(inputs.snapshot,capture.root);
@@ -216,7 +237,7 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
         await emit({kind:'project-host-observation',source,observation:fact.observation,environment:fact.environment,scope:'host-environment'});
       for(const fact of inputs.snapshot.observations)if(fact.dependency)
         await emit({kind:'project-installed-observation',source,observation:fact.observation,dependency:fact.dependency,scope:'installed-dependency'});
-      const validator=runtimeSubjectValidator(capture.root,inputs.snapshot,{capturedIdentities:execution?.version===2||build.buildNamespace!==undefined,memoizeClaims:options.memoizeClaims??true});validators.set(source,validator);
+      const validator=runtimeSubjectValidator(capture.root,inputs.snapshot,{capturedIdentities:context?.version===2||build.buildNamespace!==undefined,memoizeClaims:options.memoizeClaims??true});validators.set(source,validator);
       installed.set(source,runtimeInstalledInputClassifier(capture.root,inputs.snapshot));
       return validator;
     };
@@ -224,7 +245,8 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
     // only one that leaves report rows awaits their interning and writing.
     const runtime=(row:RuntimeObservation,source:string,validator:RuntimeSubjectValidator):void|Promise<void>=>{
       counts.runtimeAttempts++;counts.probes+=row.probes.length;
-      const image=images.get(row.image);if(image)classifier?.observe(row,image);
+      if(!classifier)throw Error('Rust input validation: an attempt precedes its capture\'s root');
+      const image=images.get(row.image);if(image)classifier.observe(row,image);
       const reported:{assessment:RuntimeSubjectAssessment;scope:ReturnType<typeof runtimeAssessmentScope>;processProbe:ReturnType<typeof probeOf>}[]=[];
       for(const subject of row.subjects){
         counts.subjects++;
@@ -241,7 +263,7 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
           continue;
         }
         const assessment=validator.assess(row,subject,capture.observer);
-        const classification=image?classifier?.classify(row,image,assessment):undefined;
+        const classification=image?classifier.classify(row,image,assessment):undefined;
         if(classification?.kind==='emitted-executable')counts.emittedExecutables++;
         else if(classification?.kind==='loader-probe')counts.loaderProbes++;
         else if(assessment.state==='claimed')counts.claimed++;else if(assessment.state==='literal')counts.literals++;else counts.gaps++;
@@ -269,8 +291,14 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
         if(row.probes.length)await emit({kind:'runtime-probes',source,phase:row.phase,attempt:row.attempt,probes:row.probes,outcome:'unknown'});
       })();
     };
-    await deriveInputTrace({...derivation,...(observer?{observer}:{})},row=>{
+    const closed=options.closed;
+    await deriveInputTrace({...derivation,...(observer?{observer}:{}),...(closed?{closed,...(options.consumed?{consumed:options.consumed}:{})}:{})},row=>{
       if(row.kind==='index-complete'){complete=row;return;}
+      if(row.kind==='root'){
+        if(root!==undefined)throw Error('Rust input validation: a capture names two roots');
+        root=row.pid;if(context)classifier=rustTestExecutionClassifier({...context,pid:root},capture.root);
+        return;
+      }
       executions.observe(row);
       if(row.kind==='exec-request'){
         // Only a request's target and argv are read later: its environment,
@@ -297,11 +325,17 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
       return validator?runtime(row,source,validator):opened(source,inputs).then(opened=>runtime(row,source,opened));
     });
     if(!complete)throw Error('Rust input validation: raw derivation did not complete');
+    let reference=options.execution,execution=finished;
+    if(closed){
+      reference=await closed??undefined;
+      if(!reference)throw Error('Rust input validation: its replay was abandoned before its receipt');
+      execution=readRustTestExecution(reference);finishedFrom(prepared!,execution);
+    }
     if(execution&&(complete.raw.path!==execution.raw.path||complete.raw.sha256!==execution.raw.sha256
-      ||complete.raw.bytes!==execution.raw.bytes||complete.terminal.root!==execution.pid))
+      ||complete.raw.bytes!==execution.raw.bytes||complete.terminal.root!==execution.pid||root!==execution.pid))
       throw Error('Rust input validation: replay receipt differs from its raw capture');
-    await emit({kind:'validation-complete',version:7,complete:true,coverage:counts.gaps||counts.probes?'incomplete':'complete',repositoryCoverage:repositoryCoverage(),counts,unresolvedByKind,
-      raw:complete.raw,terminal:complete.terminal});
+    await emit({kind:'validation-complete',version:8,complete:true,coverage:counts.gaps||counts.probes?'incomplete':'complete',repositoryCoverage:repositoryCoverage(),counts,unresolvedByKind,
+      raw:complete.raw,terminal:complete.terminal,execution:reference??null});
     await flush();
   },{gzip:true});
   return {counts,unresolvedByKind,coverage:counts.gaps||counts.probes?'incomplete' as const:'complete' as const,repositoryCoverage:repositoryCoverage(),

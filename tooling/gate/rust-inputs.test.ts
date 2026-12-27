@@ -66,8 +66,22 @@ switch(process.env.REPLAY_FIXTURE){
 }
 `));
   writeFileSync(join(tooling,"rust-input-coverage.ts"),generatedJavaScript(`
-import {publishToolingFailure,ToolingInstrumentError} from "./step-result.ts";
 export function traceCaptures(){return [];}
+export function traceObserver(){throw Error("fixture runs announce no capture");}
+export function traceCapture(){throw Error("fixture runs announce no capture");}
+export function captureJob(){throw Error("fixture runs announce no capture");}
+export function captureJobCost(){return ()=>0;}
+export async function validateCoverageCaptures(){return [];}
+export function trackedPaths(){return {};}
+export function testReach(){return [];}
+export function describeCoverage(){return [];}
+export async function coverageOfCaptures(){
+  const paths=JSON.parse(process.env.COVERAGE_FIXTURE);
+  return {missed:paths.map(path=>({path})),reached:[],untracked:[],explained:[],captures:[]};
+}
+`));
+  writeFileSync(join(tooling,"rust-input-declarations.ts"),generatedJavaScript(`
+import {ToolingInstrumentError,publishToolingFailure} from "./step-result.ts";
 export function declaredRustInputs(){
   if(JSON.parse(process.env.COVERAGE_FIXTURE)===null){
     const error=new ToolingInstrumentError("tooling-setup","fixture coverage declaration is missing\\nNo space left on device writing validation evidence");
@@ -80,13 +94,6 @@ export function declaredRustInputs(){
     throw error;
   }
   return new Map();
-}
-export function trackedPaths(){return {};}
-export function testReach(){return [];}
-export function describeCoverage(){return [];}
-export async function coverageOfCaptures(){
-  const paths=JSON.parse(process.env.COVERAGE_FIXTURE);
-  return {missed:paths.map(path=>({path})),reached:[],untracked:[],explained:[],captures:[]};
 }
 `));
   function run(arm:string,replay:string,paths:string[]|null,options:{stale?:true;writeFault?:"ENOSPC"|"EACCES";instrumentFault?:true;nestedPublication?:true}={}){
@@ -134,7 +141,11 @@ export async function coverageOfCaptures(){
   assert.equal(replayWithCoverageFault.instrument?.completedFailures,2);
   assert.equal(completedStep(replayWithCoverageFault.status,replayWithCoverageFault.signal,
     replayWithCoverageFault.stdout+replayWithCoverageFault.stderr,replayWithCoverageFault.instrument).verdict,"FAIL");
-  assert.match(replayWithCoverageFault.stderr,/fixture coverage credentials: \[\]/);
+  // Its setup fails twice: beside the tests, in a worker that holds no step
+  // instrument, and again in the reporter. Neither publishes; the reporter's
+  // completed regression is the only verdict.
+  assert.ok(replayWithCoverageFault.stderr.split("\n").some(line=>line.startsWith(DIAGNOSTIC_ONLY_PREFIX+"rust-inputs: nothing is validated beside the tests: ")),replayWithCoverageFault.stderr);
+  assert.deepEqual(replayWithCoverageFault.stderr.match(/fixture coverage credentials: \S+/g),["fixture coverage credentials: []","fixture coverage credentials: []"]);
   assert.deepEqual(replayWithCoverageFault.stderr.match(/fixture instrument written: \S+/g),["fixture instrument written: completed-regression"]);
   const coverageFault=run("green-coverage-fault","green",null);
   assert.equal(coverageFault.status,2,coverageFault.stderr);

@@ -51,9 +51,11 @@ import {readTestArtifactTargets,readTestBuildStatus,writeFailedReplayTargets} fr
 import {pinWorkspaceTestCompiler,publishWorkspaceTestPin,testInvocation} from './test-profile.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {cargoConfiguration} from './cargo.ts';
-import {DIAGNOSTIC_ONLY_PREFIX,ToolingInstrumentError,publishStepInstrument,publishToolingFailure,readStepInstrument} from './step-result.ts';
+import {DIAGNOSTIC_ONLY_PREFIX,DiskFullError,ToolingInstrumentError,diskFull,publishStepInstrument,publishToolingFailure,readStepInstrument} from './step-result.ts';
 import {durableRecord} from './durable-record.ts';
 import {prepareRustTestExecution} from './rust-test-execution.ts';
+import {captureAnnouncer} from './rust-input-capture-events.ts';
+import {joinedThen,producer} from './producer-stop.ts';
 import {prepareObserverImageReader,observerImageSession} from './file-input-observer-session.ts';
 import {createHash} from 'node:crypto';
 import {narrowReplay,owedRustTargets} from './rust-target-reach.ts';
@@ -62,7 +64,10 @@ import {rustTestCommands,writeRustTestObservations} from './rust-test-measuremen
 import {RUST_TEST_INSTRUMENTS,rustTestInstruments} from './rust-test-instruments.ts';
 
 /** @param {unknown} error */
-function traceFailure(error){return new ToolingInstrumentError('tooling-setup','Rust test inputs: '+String(error),{cause:error});}
+/** A trace this run cannot measure. A full disk keeps its own kind, which
+ * its owner retries, rather than holding the step as a setup failure.
+ * @param {unknown} error */
+function traceFailure(error){return diskFull(error)?new DiskFullError(error):new ToolingInstrumentError('tooling-setup','Rust test inputs: '+String(error),{cause:error});}
 
 /** @param {string} text */
 function replayDiagnostic(text){return text.split('\n').map(line=>DIAGNOSTIC_ONLY_PREFIX+line).join('\n');}
@@ -213,6 +218,13 @@ let owedTargets;
 try{owedTargets=owedRustTargets(process.env.NTS_RUST_TARGETS);}
 catch(error){if(isCommandExit(error))throw error;console.log('  NOT MEASURED: '+String(error));exitCommand(2);}
 const started = Date.now();
+// The rust-inputs step validates each capture while its binary runs: it hears
+// of captures through this process's IPC channel, and validates any it did not
+// hear of from its file once the tests end. Without the channel (the `tests`
+// step) nothing is announced.
+const announce=captureAnnouncer();
+/** A durable record's manifest reference. */
+const recordReference=(/** @type {string} */ path)=>{const bytes=readFileSync(path);return {path,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length};};
 // Cargo's artifact report names each binary's target: the replay and its
 // recorded costs are keyed by the target's root source, which the landing
 // reads to estimate a narrowed run.
@@ -224,18 +236,45 @@ const cargoStdio=/** @type {import('node:child_process').StdioOptions} */(cargoI
 const workspace=rustTestCommand(RUST_TEST_COMMON,fileObserver?.executable??process.execPath,
   cargoTrace?(cargoImageSession?cargoImageSession.arguments(cargoTrace,process.execPath,[TEST_OWNER,...ownerArgs]):fileObserverArguments(cargoTrace,process.execPath,[TEST_OWNER,...ownerArgs])):[TEST_OWNER,...ownerArgs],
   {...process.env,[runnerVar]:recorder});
-const first = spawnSync(workspace.command,workspace.args, {
-  cwd: ROOT,
-  env: workspace.env,
-  encoding: "utf8",
-  maxBuffer: 1 << 28,
-  stdio:cargoStdio,
+// A cancelled run gives no verdict: once this command is stopped, no receipt
+// is read or written, and a terminal read in flight stops between its chunks
+// (its owner still joins it before the trace is removed).
+const cancellation=new AbortController();
+registerCommandCloser('Rust test receipts',{cancel:()=>cancellation.abort(),close:()=>{}});
+// The Cargo build, its doctests, their observer and its image reader write
+// the trace: this command's signal or failure reaches them, and its drain
+// joins the observer, then its image reader, each within its bound
+// (producer-stop.ts). The closer owns them until the reader has joined, on a
+// normal end as on a stopped one. Stopped, the build's result is never read
+// on: the drain ends the process.
+/** @type {()=>Promise<{status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string;image:PromiseSettledResult<void>}>} */
+const workspaceBuild=()=>new Promise((resolve)=>{
+  const child=spawn(workspace.command,workspace.args,{cwd:ROOT,env:workspace.env,stdio:cargoStdio});
+  const build=producer(child,'Rust test build');
+  let stopped=false,settled=false,stdout='',stderr='';
+  const unregister=registerCommandCloser('Rust test build',{
+    cancel:(reason)=>{stopped=true;build.stop(reason.kind==='signal'?reason.signal:'SIGTERM');},
+    close:()=>joinedThen(build,cargoImageSession?.finish),
+  });
+  /** @type {(status:number|null,signal:NodeJS.Signals|null)=>void} */
+  const ended=(status,signal)=>{
+    if(settled)return;settled=true;
+    // The reader's outcome is the caller's to classify.
+    void Promise.allSettled([cargoImageSession?.finish()]).then(([image])=>{
+      if(stopped)return;
+      unregister();resolve({status,signal,stdout,stderr,image});
+    });
+  };
+  child.stdout?.setEncoding('utf8').on('data',(chunk)=>{stdout+=chunk;});
+  child.stderr?.setEncoding('utf8').on('data',(chunk)=>{stderr+=chunk;});
+  child.once('error',(error)=>{stderr+=`error: ${error.message}\n`;ended(null,null);});
+  child.once('close',ended);
 });
+const first=await workspaceBuild();
 retainMeasurement(workspace,first.status===0);
 publishMeasurements();
-/** @type {unknown} */
-let cargoImageFailure;
-try{await cargoImageSession?.finish();}catch(error){if(isCommandExit(error))throw error;cargoImageFailure=error;}
+if(first.image.status==='rejected'&&isCommandExit(first.image.reason))throw first.image.reason;
+const cargoImageFailure=first.image.status==='rejected'?first.image.reason:undefined;
 const firstOut = `${first.stdout ?? ""}${first.stderr ?? ""}`;
 // A build its disk stopped (ENOSPC, published by its owner as disk-full)
 // emitted no Cargo artifact. Preserve that receipt before a missing artifact
@@ -248,7 +287,7 @@ if(buildInstrument?.kind==='disk-full'){
 /** @type {ToolingInstrumentError|undefined} */
 let cargoTraceFailure=cargoImageFailure?traceFailure(cargoImageFailure):undefined;
 if(cargoTrace){
-  try{await readObservationTerminal(cargoTrace);}
+  try{await readObservationTerminal(cargoTrace,cancellation.signal);if(!cargoTraceFailure)announce?.({kind:'capture-complete',file:'cargo.raw.gz'});}
   catch(error){if(isCommandExit(error))throw error;cargoTraceFailure=traceFailure(error);}
 }
 let cargoStatus=first.status,cargoStatusKnown=!cargoTrace;
@@ -310,11 +349,41 @@ let next = 0;
 let active=0,peakActive=0;
 /** @type {string[]} */
 const traceFailures=[];
-/** @type {{path:string;sha256:string;bytes:number}[]} */
+/** Whether a replay's trace failed for a full disk (traceFailure). */
+let traceDiskFull=false;
+/** @param {unknown} error */
+const traceProblem=(error)=>{const failure=traceFailure(error);if(failure instanceof DiskFullError)traceDiskFull=true;return failure.message;};
+/** @type {{path:string;sha256:string;bytes:number;prepared:{path:string;sha256:string;bytes:number}}[]} */
 const executionReceipts=[];
+// A signal or failure of this command ends its replays: each running binary
+// is sent the signal and joined, with the receipts its close writes, before
+// the scratch and captures it writes are removed (their closers are
+// registered earlier, so they drain later). No replay starts once it stops.
+// One not closed within its bound is killed, and the drain fails naming it.
+/** @type {Map<import('node:child_process').ChildProcess,{producer:import('./producer-stop.ts').Producer;image:{finish:()=>Promise<void>}|undefined;closed:Promise<void>}>} */
+const replays=new Map();
+/** @type {NodeJS.Signals|undefined} */
+let replayStop;
+registerCommandCloser('Rust test replays',{
+  cancel:(reason)=>{replayStop=reason.kind==='signal'?reason.signal:'SIGTERM';for(const replay of replays.values())replay.producer.stop(replayStop);},
+  close:async()=>{
+    // Each observer is joined within its bound, then its image reader, whose
+    // only writer it is, then its close: stopped, that close makes no receipt
+    // and a terminal read in flight stops between chunks. A killed replay's
+    // close may never come: its receipts are not waited for.
+    const joins=await Promise.allSettled([...replays.values()].map(async replay=>{
+      await joinedThen(replay.producer,replay.image?.finish);
+      await replay.closed;
+    }));
+    const problems=joins.flatMap(join=>join.status==='rejected'?[String(join.reason)]:[]);
+    if(problems.length)throw Error(problems.join('\n'));
+  },
+});
 /** @type {(key:string)=>Promise<void>} */
 const runOne = (key) =>
   new Promise((done) => {
+    // Stopped: this replay never starts, and the process exits once its drain ends.
+    if(replayStop)return;
     const r = keyed.get(key);
     const target=artifactTargets?.get(r.argv[0]);
     if(artifactTargets&&!target)throw traceFailure('Cargo named no target for '+r.argv[0]);
@@ -330,26 +399,39 @@ const runOne = (key) =>
     assignOwnedValues(replayEnvironment,{[RUST_TEST_INSTRUMENTS]:instruments});
     /** @type {ReturnType<typeof prepareRustTestExecution>|undefined} */
     let execution;
-    try{execution=trace&&artifactFile?prepareRustTestExecution({artifacts:artifactFile,root:ROOT,cwd:r.cwd,argv:r.argv,env:replayEnvironment,
-      roots:[workRoot.receipt,scratch.receipt],runStart:workRoot.startedAt}):undefined;}
+    /** @type {ReturnType<typeof recordReference>|undefined} */
+    let prepared;
+    try{
+      execution=trace&&artifactFile?prepareRustTestExecution({artifacts:artifactFile,root:ROOT,cwd:r.cwd,argv:r.argv,env:replayEnvironment,
+        roots:[workRoot.receipt,scratch.receipt],runStart:workRoot.startedAt}):undefined;
+      // The receipt a validation reads while the replay runs; its finished
+      // receipt must be this one's replay (finishedFrom).
+      if(execution&&trace){const path=trace.replace(/\.raw\.gz$/,'.prepared.json');durableRecord(path,execution.receipt);prepared=recordReference(path);}
+    }
     catch(error){
       if(isCommandExit(error))throw error;
-      const failure=traceFailure(error);traceFailures.push(failure.message);
+      const failure=traceProblem(error);traceFailures.push(failure);
       const leftovers=scratch.finish();
-      results.set(key,{status:2,signal:null,out:leftovers.join('\n'),traceProblems:[failure.message],replayMeasured:false,seconds:0});
+      results.set(key,{status:2,signal:null,out:leftovers.join('\n'),traceProblems:[failure],replayMeasured:false,seconds:0});
       done();return;
     }
     const imageSession=trace&&imageReader&&fileObserver?observerImageSession(imageReader,fileObserver.receipt,trace.replace(/\.raw\.gz$/,'.image-reader.log'),replayEnvironment):undefined;
     const invocation=rustTestCommand(key,fileObserver?.executable??r.argv[0],
       trace?(imageSession?imageSession.arguments(trace,r.argv[0],r.argv.slice(1)):fileObserverArguments(trace,r.argv[0],r.argv.slice(1))):r.argv.slice(1),replayEnvironment);
     const child = spawn(invocation.command,invocation.args,{cwd:r.cwd,env:invocation.env,stdio:["ignore","pipe","pipe",...(imageSession?[imageSession.input,imageSession.output]:[])]});
-    child.once('spawn',()=>{active++;peakActive=Math.max(peakActive,active);});
+    /** @type {()=>void} */
+    let joined=()=>{};
+    replays.set(child,{producer:producer(child,'Rust test replay '+r.argv[0]),image:imageSession,closed:new Promise(resolve=>{joined=resolve;})});
+    const file=trace?trace.slice(trace.lastIndexOf('/')+1):undefined;
+    child.once('spawn',()=>{active++;peakActive=Math.max(peakActive,active);if(file&&prepared)announce?.({kind:'capture-open',file,prepared});});
     if(!child.stdout||!child.stderr)throw traceFailure('replay output pipes unavailable');
     let out = "";
     child.stdout.on("data", (c) => (out += c));
     child.stderr.on("data", (c) => (out += c));
     child.on("error", (e) => { out += `error: ${e.message}\n`; });
-    child.on("close", async (status, signal) => {
+    child.on("close", (status, signal) => {void replayClosed(status,signal).finally(()=>{replays.delete(child);joined();});});
+    /** @type {(status:number|null,signal:NodeJS.Signals|null)=>Promise<void>} */
+    const replayClosed=async(status,signal)=>{
       if(child.pid!==undefined)active--;
       const traceProblems=[];
       let completedFailure=false;
@@ -364,22 +446,27 @@ const runOne = (key) =>
       const instrumentOnly=instrument?.completedFailures===0;
       if(trace){
         try{
+          // Stopped, the run has no verdict: its receipt is never made.
+          cancellation.signal.throwIfAborted();
           await imageSession?.finish();
           // The binary's status and the receipt's raw binding, from one
           // streaming read of the raw's terminal. Its attempts are read once,
           // by the coverage validator.
-          const {terminal,artifact}=await readObservationTerminal(trace);
+          const {terminal,artifact}=await readObservationTerminal(trace,cancellation.signal);
           replayMeasured=true;
           completedFailure=!instrumentOnly&&(terminal.exit!==0||terminal.signal!==0);
           if(!execution)throw Error('missing pre-spawn replay receipt');
           const path=trace.replace(/\.raw\.gz$/,'.execution.json');
           durableRecord(path,execution.finish({path:trace,...artifact},terminal.root));
-          const bytes=readFileSync(path);executionReceipts.push({path,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
+          if(!prepared)throw Error('missing prepared replay receipt');
+          const finished=recordReference(path);executionReceipts.push({...finished,prepared});
+          if(file)announce?.({kind:'capture-closed',file,execution:finished});
         }
         catch(error){
           if(isCommandExit(error))throw error;
-          traceProblems.push(traceFailure(error).message);
+          traceProblems.push(cancellation.signal.aborted?'Rust test inputs: '+file+' not measured: the run was stopped before its receipt':traceProblem(error));
           if(!replayMeasured)status=2;
+          if(file)announce?.({kind:'capture-closed',file,execution:null});
         }
       }
       cost[key] = (Date.now() - began) / 1000;
@@ -395,7 +482,7 @@ const runOne = (key) =>
       results.set(key, { status: leftovers.length ? 1 : status, signal, out, traceProblems, completedFailure,
         replayMeasured, seconds: cost[key], instrumentOnly: instrumentOnly&&!leftovers.length, unmeasured: instrument?.cases??[] });
       done();
-    });
+    };
   });
 const plannedWidth=Math.min(JOBS,queue.length);
 await Promise.all(Array.from({ length: plannedWidth }, async () => {
@@ -511,7 +598,7 @@ if(instrumentFailures.length&&!completedRed){
   exitCommand(2);
 }
 // An incomplete census cannot judge the product, or erase a completed failed assertion.
-if(traceFailures.length&&!completedRed)publishToolingFailure(new ToolingInstrumentError('tooling-setup',traceFailures.join('\n')));
+if(traceFailures.length&&!completedRed)publishToolingFailure(new ToolingInstrumentError(traceDiskFull?'disk-full':'tooling-setup',traceFailures.join('\n')));
 if(nativeTail&&!traceFailures.length&&!bad.length){
   const native=rustTestCommand(RUST_TEST_NATIVE,'bash',[fileURLToPath(new URL('../conformance/c-tests.sh',import.meta.url))],process.env);
   const result=spawnSync(native.command,native.args,{cwd:ROOT,env:native.env,stdio:'inherit'});
