@@ -211,8 +211,21 @@ fn generator_constructor(func: &Func) -> &str {
 /// drift apart into a link error.
 #[must_use]
 pub fn resume_name(function: &str) -> String {
-    format!("{function}__resume")
+    format!("{function}{RESUME_SUFFIX}")
 }
+
+/// The function [`resume_name`] was given, read back from the name it made.
+///
+/// Only a spelling: a source function may be called `x__resume` too, so a
+/// reader that needs the generator confirms where the stepped frame came from
+/// (`refused::missing_callee`).
+#[must_use]
+pub fn resumed_function(name: &str) -> Option<&str> {
+    name.strip_suffix(RESUME_SUFFIX)
+        .filter(|function| !function.is_empty())
+}
+
+const RESUME_SUFFIX: &str = "__resume";
 
 /// Every value that is still needed on the far side of a suspension.
 ///
@@ -2361,4 +2374,23 @@ fn dispatch_chain(
         terminator,
     });
     blocks
+}
+
+#[cfg(test)]
+mod resume_name_tests {
+    use super::{resume_name, resumed_function};
+
+    #[test]
+    fn a_resumption_reads_back_as_the_function_it_resumes() {
+        for function in ["g", "g@raises", "a__b", "R<str>#m", "a__resume_b"] {
+            assert_eq!(
+                resumed_function(&resume_name(function)),
+                Some(function),
+                "{function}"
+            );
+        }
+        for name in ["g", "__resume", "g__resumed", "g__resume@raises"] {
+            assert_eq!(resumed_function(name), None, "{name}");
+        }
+    }
 }

@@ -7,7 +7,7 @@ use nts_semantic_schema::{Origin, TypeId};
 use super::{guard_slots, missing_callee};
 use crate::hir::{
     Absent, Block, Callee, Func, HirType, Layout, ManagedType, Op, OpKind, Param, ParamShape,
-    Program, Terminator, facts::Facts,
+    Program, Terminator, ValueId, facts::Facts,
 };
 
 const ORIGINAL: &str = "Derived#run";
@@ -102,8 +102,18 @@ fn message(func: &Func) -> &str {
 fn assert_original_absent(program: &Program) {
     assert!(!program.funcs.iter().any(|func| func.name == ORIGINAL));
     let present = program.funcs.iter().map(|func| func.name.clone()).collect();
+    let mut caller = contract("caller");
+    caller.values.push(Op {
+        kind: OpKind::Call {
+            callee: Callee::Direct(ORIGINAL.into()),
+            args: vec![ValueId(0)],
+            frame: None,
+        },
+        ty: HirType::Void,
+        origin: caller.origin.clone(),
+    });
     assert_eq!(
-        missing_callee(&Callee::Direct(ORIGINAL.into()), &present),
+        missing_callee(&caller, ValueId(1), &present),
         Some(ORIGINAL)
     );
     assert!(

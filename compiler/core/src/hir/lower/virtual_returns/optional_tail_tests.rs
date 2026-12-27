@@ -535,12 +535,12 @@ fn rejected_tail_calls_take_the_existing_missing_direct_callee_boundary() {
     assert_eq!(program.layouts[0].methods.get(&0), Some(&refused));
     assert_eq!(program.uncompiled.len(), 1);
     assert_eq!(program.uncompiled[0].name, refused);
-    let OpKind::Call { callee, .. } = &program.funcs[0].values[0].kind else {
+    let OpKind::Call { .. } = &program.funcs[0].values[0].kind else {
         panic!("call lost")
     };
     let present = rustc_hash::FxHashSet::from_iter(["caller".into()]);
     assert_eq!(
-        crate::hir::refused::missing_callee(callee, &present),
+        crate::hir::refused::missing_callee(&program.funcs[0], crate::hir::ValueId(0), &present),
         Some(refused.as_str()),
         "normal cascade must recognize this exact call"
     );
@@ -926,7 +926,7 @@ fn actual_table_adaptation_rejects_unlicensed_tail_without_poisoning_other_slots
         .iter()
         .find(|func| func.name == "table_caller")
         .unwrap();
-    let OpKind::Call { callee, .. } = &caller.values[2].kind else {
+    let OpKind::Call { .. } = &caller.values[2].kind else {
         panic!("affected call lost")
     };
     let present = rejected
@@ -935,7 +935,7 @@ fn actual_table_adaptation_rejects_unlicensed_tail_without_poisoning_other_slots
         .map(|func| func.name.clone())
         .collect();
     assert_eq!(
-        crate::hir::refused::missing_callee(callee, &present),
+        crate::hir::refused::missing_callee(caller, crate::hir::ValueId(2), &present),
         Some(refused.as_str()),
         "actual pass must register and rewrite the rejected slot call"
     );

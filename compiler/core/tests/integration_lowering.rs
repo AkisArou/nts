@@ -28,5 +28,8 @@ mod raw_preparation;
 #[path = "regexp_literals.rs"]
 mod regexp_literals;
 
+#[path = "resumption_refusals.rs"]
+mod resumption_refusals;
+
 #[path = "runtime_helper_use.rs"]
 mod runtime_helper_use;

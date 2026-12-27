@@ -122,12 +122,11 @@ pub(in crate::hir) fn stop_missing(lowered: &mut Lowered, present: &FxHashSet<St
             lowered.arrivals.module_statements.contains_key(&func.name),
         ) {
             if let Some((at, name)) = body.ops.iter().enumerate().find_map(|(at, value)| {
-                if sites.contains_key(value)
-                    && let OpKind::Call { callee, .. } = &func.value(*value).kind
-                {
-                    return refused::missing_callee(callee, present).map(|name| (at, name));
-                }
-                None
+                sites
+                    .contains_key(value)
+                    .then(|| refused::missing_callee(func, *value, present))
+                    .flatten()
+                    .map(|name| (at, name))
             }) {
                 let why = why_a_callee_is_missing(&lowered.program, name);
                 function_cuts.push((block, at, format!("it calls `{name}`, {why}")));

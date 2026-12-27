@@ -8248,9 +8248,10 @@ fn doomed_values(
         // reported having excised something, the initializer survived with the
         // allocation intact, and the next round found it again. `nts check
         // runtime/node` ran for ten minutes at 100% and never finished.
+        let called = ValueId(u32::try_from(index).unwrap_or(u32::MAX));
         let absent = match &op.kind {
-            OpKind::Call { callee, .. } if refused::missing_callee(callee, present).is_some() => {
-                refused::missing_callee(callee, present).map(str::to_owned)
+            OpKind::Call { .. } if refused::missing_callee(func, called, present).is_some() => {
+                refused::missing_callee(func, called, present).map(str::to_owned)
             }
             OpKind::ClosureStatic | OpKind::ObjectNew { .. } => match &op.ty {
                 HirType::Managed(ManagedType::Object(ty)) => uncallable.get(ty).cloned(),
@@ -8811,13 +8812,10 @@ fn drop_callers_of_refused(lowered: &mut lower::Lowered) {
             .flat_map(|(_, block)| block.ops.iter())
             .find_map(|value| {
                 let op = &func.values[value.0 as usize];
+                if let Some(name) = refused::missing_callee(func, *value, &owned) {
+                    return Some((name.to_owned(), op.origin.clone()));
+                }
                 match &op.kind {
-                    OpKind::Call { callee, .. }
-                        if refused::missing_callee(callee, &owned).is_some() =>
-                    {
-                        refused::missing_callee(callee, &owned)
-                            .map(|name| (name.to_owned(), op.origin.clone()))
-                    }
                     // Holding a closure whose method was refused is as
                     // fatal as calling the function directly, and quieter:
                     // the call would not link, and this compiles.

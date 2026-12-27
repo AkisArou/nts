@@ -42,16 +42,54 @@ pub(super) fn stop_at_call(func: &mut Func, block: usize, at: usize, message: St
 }
 
 /// The existing direct-call dependency rule, shared by cascade and initializer
-/// excision. Missing virtual declarations keep their backend refusal: changing
-/// that frontier also changes which callers are pruned.
+/// excision: the name the direct call `value` of `func` depends on, when it is
+/// not `present`. Missing virtual declarations keep their backend refusal:
+/// changing that frontier also changes which callers are pruned.
+///
+/// **A resumption depends on its generator.** A `for...of` over a generator
+/// made in the same body calls `g`, then `g__resume` on the frame `g` made
+/// (`lower::generator_iteration`). The resumption is no declaration of its
+/// own: it is a second name `g` provides while `g` is here
+/// (`suspend::provides`), so it has no refusal row, and once `g` is refused
+/// the call to it is missing too. Which of the two calls a scan meets first is
+/// block order, which a stack check's split changes. Named as the resumption,
+/// a cascade had no root; named as the generator, it rests on `g`'s own row.
+/// A source function that is merely spelled `x__resume` keeps its own name:
+/// only a frame some call of `x` made, and typed as a generator's frame, is
+/// stepped by `x`'s resumption.
 pub(super) fn missing_callee<'a>(
-    callee: &'a Callee,
+    func: &'a Func,
+    value: ValueId,
     present: &FxHashSet<String>,
 ) -> Option<&'a str> {
-    let Callee::Direct(name) = callee else {
+    let OpKind::Call {
+        callee: Callee::Direct(name),
+        args,
+        ..
+    } = &func.value(value).kind
+    else {
         return None;
     };
-    (!present.contains(name)).then_some(name)
+    if present.contains(name) {
+        return None;
+    }
+    Some(resumed_generator(func, name, args).unwrap_or(name))
+}
+
+/// The generator whose frame the call `name(args)` steps, when it is one.
+fn resumed_generator<'a>(func: &'a Func, name: &str, args: &[ValueId]) -> Option<&'a str> {
+    let generator = super::suspend::resumed_function(name)?;
+    let frame = func.value(*args.first()?);
+    let HirType::Managed(ManagedType::Object(ty)) = frame.ty else {
+        return None;
+    };
+    match &frame.kind {
+        OpKind::Call {
+            callee: Callee::Direct(made),
+            ..
+        } if made == generator && super::is_generator_frame(ty) => Some(made),
+        _ => None,
+    }
 }
 
 /// Fill each refused ordinary receiver's slot at the slot's declared ABI.
@@ -249,6 +287,9 @@ pub(super) fn retain_guarded(program: &mut Program) {
 
 #[cfg(test)]
 mod entry_reuse_tests;
+
+#[cfg(test)]
+mod resumption_tests;
 
 /// A declared contract for a slot with no surviving ancestor signature. Keep
 /// virtual-call declarations first, followed by source-order layout entries.
