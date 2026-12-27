@@ -68,6 +68,11 @@ int main(int argc, NtsCommandLineChar **argv) {
   EXPLICIT(nts_array_new, &nts_desc_ref, &nts_desc_ref, 0);
   EXPLICIT(nts_array_new_uninitialized, &nts_desc_ref_acyclic,
            &nts_desc_ref_acyclic, 0);
+  NtsHeader *cohort = nts_region_cohort();
+  EXPLICIT(nts_array_new_in, &nts_desc_ref, cohort, &nts_desc_ref, 1);
+  EXPLICIT(nts_array_new_uninitialized_in, &nts_desc_ref_acyclic, cohort,
+           &nts_desc_ref_acyclic, 1);
+  nts_release(cohort);
   EXPLICIT(nts_array_from_handles, &foreign_descriptor, NULL, 0,
            &foreign_descriptor);
   FIXED(nts_array_of_numbers, 0);

@@ -5547,6 +5547,8 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     "nts_array_concat_value",
     "nts_array_new",
     "nts_array_new_uninitialized",
+    "nts_array_new_in",
+    "nts_array_new_uninitialized_in",
     // Join string or number elements into a new string, or answer null past
     // the string limit. No element is converted by program code or released.
     "nts_array_join_num_bounded",
@@ -5566,6 +5568,10 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     "nts_array_push",
     "nts_array_push_ref",
     "nts_array_push_value",
+    // Appends write only new elements and grow the array in its own region.
+    "nts_array_push_in",
+    "nts_array_push_ref_in",
+    "nts_array_push_value_in",
     "nts_array_pop",
     "nts_array_shift",
     "nts_array_shift_ref",
@@ -10759,6 +10765,8 @@ mod tests {
             "nts_array_slice_value",
             "nts_array_new",
             "nts_array_new_uninitialized",
+            "nts_array_new_in",
+            "nts_array_new_uninitialized_in",
             "nts_array_from",
             // In-place, same length.
             "nts_array_fill",
