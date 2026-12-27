@@ -15439,10 +15439,30 @@
         "imports": [
           "../count-driver.ts",
           "../host-columns.ts",
+          "../run-session.ts",
+          "../source-identity.ts",
+          "../../bootstrap/awfy.ts",
+          "../../gate/case-bound.ts",
           "../../../benchmarks/cases/fib/case.ts",
           "../../../benchmarks/common/bench.mjs"
         ],
         "assets": [
+          {
+            "kind": "data",
+            "path": "../../../node_modules/@types/"
+          },
+          {
+            "kind": "file",
+            "path": "../../../tsconfig.fixtures.json"
+          },
+          {
+            "kind": "file",
+            "path": "../../../benchmarks/package.json"
+          },
+          {
+            "kind": "file",
+            "path": "../comparators.json"
+          },
           {
             "kind": "generated-project",
             "role": "compiled-program",
@@ -15465,6 +15485,10 @@
           {
             "kind": "file",
             "path": "../../../results/benchmarks/count-bands.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../results/benchmarks/count-settle-warmups.json"
           },
           {
             "kind": "optional-file",

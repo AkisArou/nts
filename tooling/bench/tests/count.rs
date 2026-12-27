@@ -2,6 +2,20 @@
 //! the agreement two runs of an unchanged build stay inside.
 
 use anyhow::{Context, Result, ensure};
+use camino::{Utf8Path, Utf8PathBuf};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_directory;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir as symlink_directory;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use crate::scratch::ScratchDir;
+
+const REPO_INPUT_MANIFEST_DEPTH: usize = 2;
+#[path = "../../../compiler/test-support/repo_input.rs"]
+mod repo_input;
 
 struct Row {
     names: Vec<String>,
@@ -19,41 +33,227 @@ fn refuses(a: u64, b: u64, band: u64, native: bool) -> bool {
     native && u128::from(a.abs_diff(b)) * 10_000 > u128::from(a.min(b)) * u128::from(band)
 }
 
-fn root() -> Result<camino::Utf8PathBuf> {
+fn workspace() -> Result<Utf8PathBuf> {
     camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize_utf8()
         .context("workspace root")
 }
 
-fn count(args: &[&str]) -> Result<std::process::Output> {
-    count_lanes(None, args)
+fn clear_git_environment(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
 }
 
-fn count_lanes(lanes: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
-    let root = root()?;
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nts-bench"));
+fn command_text(output: Output, command: &str) -> Result<String> {
+    ensure!(
+        output.status.success(),
+        "{command}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+const IDENTITY_SOURCE: &str = "fixture-source.ts";
+const SOURCE_RECIPE: &str = "tooling/cli/source-roots.txt";
+const RUN_SESSION: &str = "tooling/bench/run-session.ts";
+const CLEAN_SOURCE: &str = "export const value = 1;\n";
+
+struct CountCheckout {
+    scratch: ScratchDir,
+    root: Utf8PathBuf,
+}
+
+impl CountCheckout {
+    fn new() -> Result<Self> {
+        let scratch = ScratchDir::in_target("benchmark-count");
+        let root = scratch.join("checkout");
+        fs::create_dir(&root)?;
+        let checkout = Self { scratch, root };
+        let workspace = workspace()?;
+
+        for source in [
+            repo_input::file("tsconfig.fixtures.json"),
+            repo_input::file("benchmarks/package.json"),
+            repo_input::file("benchmarks/common/bench.mjs"),
+            repo_input::file("benchmarks/common/Bench.java"),
+            repo_input::file("benchmarks/common/main.cpp"),
+            repo_input::file("benchmarks/common/harness.h"),
+            repo_input::file("benchmarks/cases/fib/case.ts"),
+            repo_input::file("benchmarks/cases/fib/ref.cpp"),
+            repo_input::file("benchmarks/cases/fib/ref.java"),
+            repo_input::file("benchmarks/cases/fib/ref.provenance.json"),
+            repo_input::file("tooling/bench/comparators.json"),
+            repo_input::file("results/benchmarks/count-bands.json"),
+        ] {
+            fs::copy(&source, checkout.stage_path(&workspace, &source)?)?;
+        }
+        for source in [
+            repo_input::file("benchmarks/cases/fib/driver.cpp"),
+            repo_input::file("benchmarks/cases/fib/driver.java"),
+            repo_input::file("benchmarks/cases/fib/driver.mjs"),
+            repo_input::file("benchmarks/cases/fib/driver.ts"),
+            repo_input::file("results/benchmarks/count-settle-warmups.json"),
+        ] {
+            if source.try_exists()? {
+                fs::copy(&source, checkout.stage_path(&workspace, &source)?)?;
+            }
+        }
+        let node_types = repo_input::directory("node_modules/@types");
+        symlink_directory(
+            node_types.as_path(),
+            checkout.stage_path(&workspace, node_types.as_path())?,
+        )?;
+
+        for (source, uses_git) in [
+            (repo_input::file("tooling/bench/run-session.ts"), true),
+            (repo_input::file("tooling/bootstrap/awfy.ts"), true),
+            (repo_input::file("tooling/bench/count-driver.ts"), false),
+            (repo_input::file("tooling/bench/host-columns.ts"), false),
+            (repo_input::file("tooling/gate/case-bound.ts"), false),
+        ] {
+            checkout.stage_entrypoint(&workspace, &source, uses_git)?;
+        }
+
+        let recipe = checkout.root.join(SOURCE_RECIPE);
+        fs::create_dir_all(recipe.parent().context("fixture source recipe parent")?)?;
+        fs::write(recipe, format!("nts-bench: {IDENTITY_SOURCE}\n"))?;
+        fs::write(checkout.root.join(IDENTITY_SOURCE), CLEAN_SOURCE)?;
+        fs::write(
+            checkout.root.join(".gitignore"),
+            "/benchmarks/\n/node_modules/\n/results/\n/target/\n/tsconfig.fixtures.json\n/tooling/*\n!/tooling/cli/\n",
+        )?;
+        checkout.git(&["init", "--quiet", "--template="])?;
+        checkout.git(&["add", "--", ".gitignore", IDENTITY_SOURCE, SOURCE_RECIPE])?;
+        checkout.git(&[
+            "-c",
+            "user.name=Benchmark fixture",
+            "-c",
+            "user.email=benchmark-fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "Count fixture",
+        ])?;
+        Ok(checkout)
+    }
+
+    fn stage_path(&self, workspace: &Utf8Path, source: &Path) -> Result<Utf8PathBuf> {
+        let relative = source.strip_prefix(workspace.as_std_path())?;
+        let destination = self
+            .root
+            .join(Utf8Path::from_path(relative).context("fixture input path must be UTF-8")?);
+        fs::create_dir_all(destination.parent().context("fixture input parent")?)?;
+        Ok(destination)
+    }
+
+    fn stage_entrypoint(&self, workspace: &Utf8Path, source: &Path, uses_git: bool) -> Result<()> {
+        let source_name =
+            serde_json::to_string(source.to_str().context("tool path must be UTF-8")?)?;
+        let environment = if uses_git {
+            let isolated =
+                serde_json::to_string(&std::collections::BTreeMap::from(self.git_settings()))?;
+            format!("Object.assign(process.env, {isolated});\n")
+        } else {
+            String::new()
+        };
+        // The script keeps the fixture cwd and arguments. Only the module
+        // name is resolved back to the real command so its imports work.
+        let entrypoint = format!(
+            "import {{ pathToFileURL }} from 'node:url';\n{environment}\
+             process.argv[1] = {source_name};\nawait import(pathToFileURL(process.argv[1]).href);\n"
+        );
+        let path = self.stage_path(workspace, source)?;
+        fs::write(&path, &entrypoint)?;
+        assert_eq!(fs::read_to_string(&path)?, entrypoint, "{path}");
+        Ok(())
+    }
+
+    fn git_settings(&self) -> [(&'static str, &str); 5] {
+        [
+            ("HOME", self.scratch.as_str()),
+            ("XDG_CONFIG_HOME", self.scratch.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            // Git reads system attributes separately from system config.
+            ("GIT_ATTR_NOSYSTEM", "1"),
+        ]
+    }
+
+    fn git_environment(&self, command: &mut Command) {
+        clear_git_environment(command);
+        command.envs(self.git_settings());
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        let mut command = Command::new("git");
+        self.git_environment(&mut command);
+        command_text(
+            command
+                .arg("--no-optional-locks")
+                .args(args)
+                .current_dir(&self.root)
+                .output()?,
+            &format!("fixture git {}", args.join(" ")),
+        )
+    }
+
+    fn counted_at(&self, digest: &str) -> Result<serde_json::Value> {
+        let mut command = Command::new("node");
+        self.git_environment(&mut command);
+        let text = command_text(
+            command
+                .arg(self.root.join(RUN_SESSION))
+                .arg("counted-at")
+                .arg(&self.root)
+                .arg(digest)
+                .current_dir(&self.root)
+                .output()?,
+            "fixture counted-at",
+        )?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    fn source_digest(&self, head: &str) -> Result<String> {
+        let mut command = Command::new("node");
+        self.git_environment(&mut command);
+        command_text(
+            command
+                .args([
+                    "--input-type=module",
+                    "--eval",
+                    "import { pathToFileURL } from 'node:url';\n\
+                     const [module, root, head] = process.argv.slice(1);\n\
+                     const { sourceDigest } = await import(pathToFileURL(module).href);\n\
+                     process.stdout.write(sourceDigest(root, head, 'nts-bench'));",
+                    "--",
+                ])
+                .arg(repo_input::file("tooling/bench/source-identity.ts"))
+                .arg(&self.root)
+                .arg(head)
+                .current_dir(&self.root)
+                .output()?,
+            "fixture source digest",
+        )
+    }
+}
+
+fn count_lanes(root: &Utf8Path, lanes: Option<&str>, args: &[&str]) -> Result<Output> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nts-bench"));
+    clear_git_environment(&mut command);
     command
         .arg("--root")
         .arg(root.as_str())
         .args(args)
-        .current_dir(&root)
+        .current_dir(root)
         .env_remove("NTS_BENCH_LANES");
     if let Some(lanes) = lanes {
         command.env("NTS_BENCH_LANES", lanes);
     }
     command.output().context("running nts-bench --count")
-}
-
-/// The tree's `target/bench` that every counted run here writes: a row's
-/// config, programs and phase record are files named by the row, so two
-/// counts of `fib` at once (this harness runs its cases in parallel) read
-/// each other's half-written files. A test holds this for its runs and for
-/// reading what they wrote.
-fn bench_tree() -> std::sync::MutexGuard<'static, ()> {
-    static TREE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    TREE.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// perf is the instrument; where it cannot count, there is nothing to
@@ -69,8 +269,8 @@ fn perf_counts() -> bool {
     counts
 }
 
-fn counted_row(args: &[&str]) -> Result<Row> {
-    let output = count(args)?;
+fn counted_row(root: &Utf8Path, args: &[&str]) -> Result<Row> {
+    let output = count_lanes(root, None, args)?;
     ensure!(
         output.status.success(),
         "nts-bench --count fib failed: {}",
@@ -147,7 +347,11 @@ fn supplied_counts_refuse_native_drift_but_never_a_jit_tiering_draw() {
 
 #[test]
 fn an_unknown_group_refuses_before_setup() -> Result<()> {
-    let output = count(&["--count", "--group", "no-such-group"])?;
+    let output = count_lanes(
+        &workspace()?,
+        None,
+        &["--count", "--group", "no-such-group"],
+    )?;
     ensure!(!output.status.success(), "an unknown group was accepted");
     ensure!(
         String::from_utf8_lossy(&output.stderr).contains("unknown benchmark group"),
@@ -158,21 +362,57 @@ fn an_unknown_group_refuses_before_setup() -> Result<()> {
 }
 
 #[test]
+fn count_provenance_distinguishes_clean_tracked_dirty_and_untracked_checkouts() -> Result<()> {
+    let checkout = CountCheckout::new()?;
+    let head = checkout.git(&["rev-parse", "HEAD"])?;
+    let digest = checkout.source_digest(&head)?;
+    assert_eq!(
+        checkout.counted_at(&digest)?,
+        serde_json::json!({"commit": head})
+    );
+
+    let short_head = &head[..12];
+    let tracked = checkout.root.join(IDENTITY_SOURCE);
+    fs::write(&tracked, "export const value = 2;\n")?;
+    assert_eq!(
+        checkout.counted_at(&digest)?,
+        serde_json::json!({
+            "commit": null,
+            "why": format!("the checkout differs from {short_head} at {IDENTITY_SOURCE}"),
+        })
+    );
+
+    fs::write(&tracked, CLEAN_SOURCE)?;
+    fs::write(checkout.root.join("extra.ts"), "\n")?;
+    assert_eq!(
+        checkout.counted_at(&digest)?,
+        serde_json::json!({
+            "commit": null,
+            "why": format!("the checkout differs from {short_head} at extra.ts"),
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn real_count_wiring_checks_every_column_and_only_native_repeatability() -> Result<()> {
     if !perf_counts() {
         return Ok(());
     }
-    let _tree = bench_tree();
-    let first = counted_row(&["--count", "fib"])?;
+    let checkout = CountCheckout::new()?;
+    let first = counted_row(&checkout.root, &["--count", "fib"])?;
     // The same build directory, named relative to the cwd (the root): the host
     // columns run from a workspace of their own, where a relative path handed
     // to a child (perf's FIFOs, Bun's executable) would name another place.
     let relative = first
         .out
-        .strip_prefix(root()?)
+        .strip_prefix(&checkout.root)
         .context("the default build directory lies below the root")?
         .to_owned();
-    let second = counted_row(&["--count", "--out", relative.as_str(), "fib"])?;
+    let second = counted_row(
+        &checkout.root,
+        &["--count", "--out", relative.as_str(), "fib"],
+    )?;
     assert_eq!(second.out, first.out, "one build directory, however named");
     assert_eq!(
         first.counts.len(),
@@ -287,8 +527,8 @@ fn a_c_lane_count_captures_once_and_does_only_the_c_lanes_work() -> Result<()> {
     if !perf_counts() {
         return Ok(());
     }
-    let _tree = bench_tree();
-    let output = count_lanes(Some("c"), &["--count", "fib"])?;
+    let checkout = CountCheckout::new()?;
+    let output = count_lanes(&checkout.root, Some("c"), &["--count", "fib"])?;
     ensure!(
         output.status.success(),
         "NTS_BENCH_LANES=c nts-bench --count fib failed: {}",
@@ -363,9 +603,13 @@ fn a_structured_count_writes_its_rows_and_builds_in_its_own_directory() -> Resul
     if !perf_counts() {
         return Ok(());
     }
-    let scratch = crate::scratch::ScratchDir::in_target("structured-count");
-    let (out, counts) = (scratch.join("build"), scratch.join("fib.jsonl"));
+    let checkout = CountCheckout::new()?;
+    let (out, counts) = (
+        checkout.scratch.join("build"),
+        checkout.scratch.join("fib.jsonl"),
+    );
     let output = count_lanes(
+        &checkout.root,
         Some("c,llvm"),
         &[
             "--count",
