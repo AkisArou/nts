@@ -6520,6 +6520,17 @@ impl<'p> Builder<'p> {
             {
                 self.graph.number_view(self.value(context, *value), into);
             }
+            // A claim's erasure stores the read itself: an unproved claim
+            // gives it the tagged payload as it is (`hir::claims`), so the
+            // writer stores what the read holds, not the view's number.
+            OpKind::Erase { value, .. }
+                if self.purpose == Purpose::Contents
+                    && op.ty == HirType::Erased
+                    && super::super::claims::claimed_read(function, *value).is_some() =>
+            {
+                let read = super::super::claims::claimed_read(function, *value).unwrap_or(*value);
+                self.graph.copy(self.value(context, read), into);
+            }
             OpKind::Erase { value, .. }
                 if self.purpose == Purpose::Contents
                     && function.value(*value).ty == HirType::NUMBER =>

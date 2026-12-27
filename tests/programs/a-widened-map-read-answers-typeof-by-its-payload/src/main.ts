@@ -66,3 +66,30 @@ export function aStringKeyHeld(n: number): string {
   }
   return kinds;
 }
+
+// The read stored as a second map's key: the unproved claim's erasure is the
+// payload itself, so the second map holds a string, and its own reads are no
+// more proved than the first's. Before, the proof took the claim's `number`
+// for what reached the writer, licensed the second map's key read, and
+// `typeof` folded to "number" for a string.
+export function aStringValueForwarded(n: number): string {
+  const narrow = new Map<string, number>();
+  const wide: Map<string, unknown> = narrow;
+  wide.set("key", "s" + String(n));
+  const other = new Map<number, string>();
+  for (const value of narrow.values()) other.set(value, "copy");
+  let result = "";
+  for (const key of other.keys()) result += String(key) + ":" + typeof key + ";";
+  return result;
+}
+
+export function aNumberValueForwarded(n: number): string {
+  const narrow = new Map<string, number>();
+  const wide: Map<string, unknown> = narrow;
+  wide.set("key", n);
+  const other = new Map<number, string>();
+  for (const value of narrow.values()) other.set(value, "copy");
+  let result = "";
+  for (const key of other.keys()) result += String(key) + ":" + typeof key + ";";
+  return result;
+}

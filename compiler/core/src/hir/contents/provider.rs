@@ -194,7 +194,7 @@ fn propagated(
 ) -> Result<Option<ValueFact>, ()> {
     Ok(match &func.value(id).kind {
         OpKind::Erase { value, .. } => values[value.0 as usize].map(|fact| {
-            if matches!(func.value(*value).ty, HirType::Managed(_))
+            let fact = if matches!(func.value(*value).ty, HirType::Managed(_))
                 && matches!(fact, ValueFact::Known { tags, .. }
                     if tags.intersects(Tags::NULL.union(Tags::UNDEFINED)))
             {
@@ -206,6 +206,10 @@ fn propagated(
                 })
             } else {
                 fact
+            };
+            match unlicensed_read(func, id, *value, values) {
+                Some(read) => fact.join(read),
+                None => fact,
             }
         }),
         OpKind::Convert(value) | OpKind::Unerase { value, .. }
@@ -245,6 +249,25 @@ fn propagated(
         }
         _ => Some(ValueFact::Unknown(Unknown::ExternalValue)),
     })
+}
+
+/// The read an unproved claim's erasure becomes: `hir::claims` gives that
+/// erasure the tagged payload as it is, so its fact is the read's, not the
+/// claim's narrow one. A writer storing it into another collection must not
+/// license that collection's reads with a tag the payload may not carry.
+fn unlicensed_read(
+    func: &Func,
+    erase: ValueId,
+    claim: ValueId,
+    values: &[Option<ValueFact>],
+) -> Option<ValueFact> {
+    let read = hir::claims::claimed_read(func, claim)?;
+    if func.value(erase).ty != HirType::Erased {
+        return None;
+    }
+    // Undecided, the read is unknown, and so is what reaches the writer.
+    let fact = values[read.0 as usize].unwrap_or(ValueFact::Unknown(Unknown::NotAnalysed));
+    (!hir::claims::licensed(&func.value(claim).ty, &fact)).then_some(fact)
 }
 
 fn join_ready(arriving: &[ValueId], values: &[Option<ValueFact>]) -> Option<ValueFact> {

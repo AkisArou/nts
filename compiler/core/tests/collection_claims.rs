@@ -256,3 +256,29 @@ fn typeof_of_a_proved_read_is_a_constant() {
         );
     }
 }
+
+#[test]
+fn an_unproved_claim_stored_elsewhere_carries_its_payloads_tag() {
+    let snapshot = asked();
+    let spells = |family: &[Func], tag: &str| {
+        live(family).any(|kind| *kind == OpKind::ConstString(tag.into()))
+    };
+    for route in ROUTES {
+        // The first map's read is a string claimed a number: its erasure into
+        // the second map is the string, so the second map's key is one too.
+        let forwarded = prepared(&snapshot, route, "aStringValueForwarded");
+        assert!(
+            spells(&forwarded, "string"),
+            "{route:?}: the key is the payload"
+        );
+        assert!(
+            !spells(&forwarded, "number"),
+            "{route:?}: not the view's type"
+        );
+        let control = prepared(&snapshot, route, "aNumberValueForwarded");
+        assert!(
+            spells(&control, "number"),
+            "{route:?}: a proved number stays one"
+        );
+    }
+}

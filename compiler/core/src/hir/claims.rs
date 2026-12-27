@@ -122,6 +122,28 @@ fn accepted_tags(tag: u32) -> Option<Tags> {
     union
 }
 
+/// Whether the proof's fact for a claim's read licenses the claim at `ty`:
+/// the read has only the claimed tag. One rule for [`Plan::of`] and the
+/// contents proof, which models what an unproved claim's erasure becomes.
+pub(crate) fn licensed(ty: &HirType, read: &super::contents::ValueFact) -> bool {
+    claimed_tag(ty)
+        .and_then(accepted_tags)
+        .is_some_and(|tags| read.has_only(tags))
+}
+
+/// The cursor read `value` claims, where `value` is a claim still to resolve.
+#[must_use]
+pub(crate) fn claimed_read(func: &Func, value: ValueId) -> Option<ValueId> {
+    match func.value(value).kind {
+        OpKind::Unerase {
+            value: read,
+            licence: Licence::CollectionClaim,
+            ..
+        } => Some(read),
+        _ => None,
+    }
+}
+
 /// Whether `op` is a claim still to resolve.
 #[must_use]
 pub(crate) const fn is_claim(op: &OpKind) -> bool {
@@ -166,13 +188,9 @@ impl Plan {
                     let OpKind::Unerase { value: read, .. } = op.kind else {
                         unreachable!("a claim is an unerase")
                     };
-                    let tag = claimed_tag(&op.ty).and_then(accepted_tags);
                     let proved = contents
-                        .zip(tag)
-                        .and_then(|(contents, tag)| {
-                            contents.read(index, read).map(|fact| fact.has_only(tag))
-                        })
-                        .unwrap_or(false);
+                        .and_then(|contents| contents.read(index, read))
+                        .is_some_and(|fact| licensed(&op.ty, &fact));
                     Decision { claim, proved }
                 })
                 .collect();
