@@ -92,6 +92,32 @@ mod tests {
         assert_ne!(classes[0], classes[1]);
     }
 
+    /// Every literal string points at the immortal sentinel. A sentinel never
+    /// joins a weak class, so nothing migrates its users and none are kept;
+    /// an ordinary object still records each user.
+    #[test]
+    fn a_sentinel_keeps_no_users_and_an_ordinary_object_keeps_each() {
+        let mut graph = Graph::new(10_000, 1_000);
+        let (literal, immortal) = allocated(&mut graph, "immortal");
+        graph.sentinel(immortal);
+        let (owner, object) = allocated(&mut graph, "owner");
+        let strings: Vec<_> = (0..20).map(|_| graph.node()).collect();
+        for &string in &strings {
+            graph.insert(string, immortal);
+            graph.insert(string, object);
+        }
+        graph.copy(literal, owner);
+        graph.solve();
+        assert!(graph.users[immortal].is_empty());
+        assert!(graph.users[OUTSIDE].is_empty());
+        for &string in &strings {
+            assert!(graph.values[string].objects.contains(immortal));
+            assert!(graph.users[object].contains(string));
+        }
+        assert!(graph.users[object].contains(owner));
+        assert!(graph.values[owner].objects.contains(immortal));
+    }
+
     #[test]
     fn loads_discover_late_stores_and_an_unseen_writer_poisons_old_facts() {
         let mut graph = Graph::new(10_000, 1_000);
@@ -245,7 +271,7 @@ mod tests {
                     .objects
                     .iter()
                     .all(|object| graph.representative(*object) == *object
-                        && graph.users[*object].contains(node))
+                        && (graph.sentinels[*object] || graph.users[*object].contains(node)))
             );
         }
     }
@@ -766,6 +792,7 @@ impl Graph {
     pub(super) fn sentinel(&mut self, object: Object) {
         debug_assert!(self.sentinels.iter().filter(|it| **it).count() < SENTINELS);
         self.sentinels[object] = true;
+        self.users[object] = IdSet::new();
     }
 
     pub(super) fn insert(&mut self, value: Node, object: Object) {
@@ -801,15 +828,16 @@ impl Graph {
         if self.values[value].opened {
             self.pending.push_back(Event::Open(object));
         }
-        if weak {
+        // A sentinel never joins a weak class, so nothing migrates its users.
+        if !sentinel {
             self.users[object].insert(value);
-            self.pending.push_back(Event::Object(value, object));
+        }
+        self.pending.push_back(Event::Object(value, object));
+        if weak {
             self.make_weak(value, object);
             self.unify(object, object);
         } else {
             self.changed(value, 1);
-            self.users[object].insert(value);
-            self.pending.push_back(Event::Object(value, object));
         }
     }
 
@@ -860,6 +888,8 @@ impl Graph {
     }
 
     fn migrate_users(&mut self, from: Object, into: Object) -> bool {
+        // A sentinel keeps no user set (`insert`): migrating it would lose its users.
+        debug_assert!(!self.sentinels[from] && !self.sentinels[into]);
         for value in std::mem::take(&mut self.users[from]) {
             if !self.charge() {
                 return false;
@@ -950,6 +980,7 @@ impl Graph {
             {
                 std::mem::swap(&mut into, &mut from);
             }
+            debug_assert!(!self.sentinels[into] && !self.sentinels[from]);
             let first_users: Vec<_> = if self.members[into].len() == 1 {
                 self.users[into].iter().copied().collect()
             } else {

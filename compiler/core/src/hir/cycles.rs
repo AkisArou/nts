@@ -266,8 +266,24 @@ impl<'a> ErasedSources<'a> {
 /// a provided error's erased `cause` cannot make every container of erased
 /// values cyclic on its own.
 pub(super) fn raised_only(func: &Func) -> FxHashSet<ValueId> {
-    let mut raised = FxHashSet::default();
-    let mut used = FxHashSet::default();
+    // The candidates first: most bodies raise nothing, and then no operand
+    // needs reading.
+    let mut raised: FxHashSet<ValueId> = func
+        .values
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } if name == "nts_uncaught" => args.first().copied(),
+            _ => None,
+        })
+        .filter(|value| matches!(func.value(*value).kind, OpKind::Erase { .. }))
+        .collect();
+    if raised.is_empty() {
+        return raised;
+    }
     for op in &func.values {
         match &op.kind {
             OpKind::Call {
@@ -275,21 +291,23 @@ pub(super) fn raised_only(func: &Func) -> FxHashSet<ValueId> {
                 args,
                 ..
             } if name == "nts_uncaught" => {
-                if let Some((value, rest)) = args.split_first() {
-                    raised.insert(*value);
-                    used.extend(rest.iter().copied());
+                for value in args.iter().skip(1) {
+                    raised.remove(value);
                 }
             }
             OpKind::Retain(_) | OpKind::Release(_) => {}
-            kind => used.extend(super::operands_of(kind)),
+            kind => {
+                for value in super::operands_of(kind) {
+                    raised.remove(&value);
+                }
+            }
         }
     }
     for block in &func.blocks {
-        used.extend(super::operands_of_terminator(&block.terminator));
+        for value in super::operands_of_terminator(&block.terminator) {
+            raised.remove(&value);
+        }
     }
-    raised.retain(|value| {
-        !used.contains(value) && matches!(func.value(*value).kind, OpKind::Erase { .. })
-    });
     raised
 }
 
@@ -1135,5 +1153,170 @@ fn holds_foreign(ty: &HirType) -> bool {
         | HirType::Int { .. }
         | HirType::Float { .. }
         | HirType::BigInt => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::raised_only;
+    use crate::hir::{Absent, Block, Callee, Func, HirType, Op, OpKind, Terminator, ValueId};
+    use nts_diagnostics::{Location, SourceId, Span};
+    use nts_semantic_schema::Origin;
+    use rustc_hash::FxHashSet;
+
+    fn body(kinds: Vec<OpKind>) -> Func {
+        let origin = Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        });
+        let ops = (0..kinds.len())
+            .map(|at| ValueId(u32::try_from(at).expect("test value")))
+            .collect();
+        Func {
+            name: "f".to_owned(),
+            params: Vec::new(),
+            return_type: HirType::Void,
+            written_return: None,
+            written_return_elements: Vec::new(),
+            validation: None,
+            result_absent: Absent::Impossible,
+            values: kinds
+                .into_iter()
+                .map(|kind| Op {
+                    kind,
+                    ty: HirType::Void,
+                    origin: origin.clone(),
+                })
+                .collect(),
+            blocks: vec![Block {
+                params: Vec::new(),
+                ops,
+                terminator: Terminator::Unreachable,
+            }],
+            origin,
+            exported: false,
+            raises: false,
+            initializes_receiver: false,
+            abstract_declaration: false,
+            async_result: None,
+            frame: None,
+            obligations: Vec::new(),
+            exact: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    fn erase(value: u32) -> OpKind {
+        OpKind::Erase {
+            value: ValueId(value),
+            absent: Absent::Impossible,
+            slots: Absent::Impossible,
+        }
+    }
+
+    fn external(name: &str, args: &[u32]) -> OpKind {
+        OpKind::Call {
+            callee: Callee::External(name.to_owned()),
+            args: args.iter().copied().map(ValueId).collect(),
+            frame: None,
+        }
+    }
+
+    /// The implementation this replaced, kept as the oracle: it collected
+    /// every operand of the body before looking for a raise.
+    fn raised_only_by_used_set(func: &Func) -> FxHashSet<ValueId> {
+        let mut raised = FxHashSet::default();
+        let mut used = FxHashSet::default();
+        for op in &func.values {
+            match &op.kind {
+                OpKind::Call {
+                    callee: Callee::External(name),
+                    args,
+                    ..
+                } if name == "nts_uncaught" => {
+                    if let Some((value, rest)) = args.split_first() {
+                        raised.insert(*value);
+                        used.extend(rest.iter().copied());
+                    }
+                }
+                OpKind::Retain(_) | OpKind::Release(_) => {}
+                kind => used.extend(crate::hir::operands_of(kind)),
+            }
+        }
+        for block in &func.blocks {
+            used.extend(crate::hir::operands_of_terminator(&block.terminator));
+        }
+        raised.retain(|value| {
+            !used.contains(value) && matches!(func.value(*value).kind, OpKind::Erase { .. })
+        });
+        raised
+    }
+
+    fn agrees(func: &Func, expected: &[u32]) {
+        let expected: FxHashSet<ValueId> = expected.iter().copied().map(ValueId).collect();
+        assert_eq!(raised_only_by_used_set(func), expected, "oracle");
+        assert_eq!(raised_only(func), expected);
+    }
+
+    #[test]
+    fn a_body_that_raises_nothing_has_no_raised_values() {
+        agrees(
+            &body(vec![OpKind::ConstNull, erase(0), external("nts_log", &[1])]),
+            &[],
+        );
+    }
+
+    #[test]
+    fn an_erasure_read_elsewhere_is_struck() {
+        agrees(
+            &body(vec![
+                OpKind::ConstNull,
+                erase(0),
+                external("nts_uncaught", &[1]),
+                external("nts_log", &[1]),
+            ]),
+            &[],
+        );
+    }
+
+    #[test]
+    fn an_erasure_read_only_by_its_raise_is_kept() {
+        // A retain or release is no read; a non-erasure is never kept.
+        agrees(
+            &body(vec![
+                OpKind::ConstNull,
+                erase(0),
+                external("nts_uncaught", &[1]),
+                OpKind::Retain(ValueId(1)),
+                external("nts_uncaught", &[0]),
+            ]),
+            &[1],
+        );
+    }
+
+    #[test]
+    fn two_raises_sharing_a_value_keep_it() {
+        agrees(
+            &body(vec![
+                OpKind::ConstNull,
+                erase(0),
+                external("nts_uncaught", &[1]),
+                external("nts_uncaught", &[1]),
+            ]),
+            &[1],
+        );
+    }
+
+    #[test]
+    fn a_value_passed_beside_a_raised_one_is_struck() {
+        agrees(
+            &body(vec![
+                OpKind::ConstNull,
+                erase(0),
+                erase(0),
+                external("nts_uncaught", &[1, 2]),
+                external("nts_uncaught", &[2]),
+            ]),
+            &[1],
+        );
     }
 }
