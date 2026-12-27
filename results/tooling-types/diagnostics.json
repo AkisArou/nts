@@ -998,6 +998,8 @@
         "tooling/gate/process-group.ts",
         "tooling/gate/process-stat-audit.test.ts",
         "tooling/gate/process-stat-audit.ts",
+        "tooling/gate/producer-stop.test.ts",
+        "tooling/gate/producer-stop.ts",
         "tooling/gate/program-oracle-consumers.ts",
         "tooling/gate/project-dependencies.test.ts",
         "tooling/gate/project-dependencies.ts",
@@ -1052,6 +1054,10 @@
         "tooling/gate/rust-executable-writes.test.ts",
         "tooling/gate/rust-executable-writes.ts",
         "tooling/gate/rust-input-abi.ts",
+        "tooling/gate/rust-input-capture-events.test.ts",
+        "tooling/gate/rust-input-capture-events.ts",
+        "tooling/gate/rust-input-capture-history.test.ts",
+        "tooling/gate/rust-input-capture-history.ts",
         "tooling/gate/rust-input-claims.test.ts",
         "tooling/gate/rust-input-claims.ts",
         "tooling/gate/rust-input-coverage-command-fixture.ts",
@@ -1062,6 +1068,9 @@
         "tooling/gate/rust-input-coverage-worker.ts",
         "tooling/gate/rust-input-coverage.test.ts",
         "tooling/gate/rust-input-coverage.ts",
+        "tooling/gate/rust-input-declarations-worker.ts",
+        "tooling/gate/rust-input-declarations.ts",
+        "tooling/gate/rust-input-follow.test.ts",
         "tooling/gate/rust-input-operations.test.ts",
         "tooling/gate/rust-input-operations.ts",
         "tooling/gate/rust-input-provenance.test.ts",
@@ -1597,7 +1606,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:e1e2e67f90ce99483552593d7bff18ab98a8473acea7ddcbe67017539585b2d6"
+      "source": "sha256:bcd0d4e2b0d909d00b1042e77bafb51697a06207666b8d2209fc4952e95085c5"
     }
   }
 }
