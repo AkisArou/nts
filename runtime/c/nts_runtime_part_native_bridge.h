@@ -268,7 +268,7 @@ NtsHeader *nts_region_cohort(void) {
 }
 
 #if NTS_POISON
-static const NtsRegion *nts_region_audited;
+static _Thread_local const NtsRegion *nts_region_audited;
 
 static void nts_region_audit_child(NtsHeader *child) {
   if (child != NULL && nts_region_owns(nts_region_audited, child)) {
@@ -279,6 +279,13 @@ static void nts_region_audit_child(NtsHeader *child) {
 }
 
 static void nts_region_audit_collector(const NtsRegion *region) {
+  for (size_t index = 0; index < nts_env->work_len; index++) {
+    if (nts_region_owns(region, nts_env->work[index])) {
+      fprintf(stderr, "nts: a region was reset while its object was on the "
+                      "collector worklist\n");
+      abort();
+    }
+  }
   nts_region_audited = region;
   for (size_t index = 0; index < nts_env->roots_len; index++) {
     NtsHeader *root = nts_env->roots[index];

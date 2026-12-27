@@ -692,9 +692,9 @@ void nts_region_suspend(NtsRegion *region) {
 }
 
 #if NTS_POISON
-/* The collector's candidate buffer is walked later than any reset: under
- * `NTS_POISON`, refuse a reset while a buffered root lies in the region or
- * points into it (`nts_runtime_part_native_bridge.h`). */
+/* Under `NTS_POISON`, refuse a reset while the collector has a root in the
+ * region, a root pointing into it, or a worklist entry in it
+ * (`nts_runtime_part_native_bridge.h`). */
 static void nts_region_audit_collector(const NtsRegion *region);
 #endif
 
