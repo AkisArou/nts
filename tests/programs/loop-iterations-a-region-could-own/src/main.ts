@@ -7,11 +7,12 @@
 // `compiler/core/tests/cohort_sites.rs` asserts each verdict; here node checks
 // that the program means what it says.
 
-// At most this many pairs a batch, whatever the pool passes.
+// At least two and at most this many pairs a batch, whatever the pool
+// passes: each arm reads the batch's first two pairs.
 const BOUND = 64;
 
 function bounded(count: number): number {
-  return count > 0 && count < BOUND ? count | 0 : 8;
+  return count >= 2 && count < BOUND ? count | 0 : 8;
 }
 
 class Leaf {
@@ -254,15 +255,13 @@ export function keepsTheBatchInAnOlderField(count: number): number {
 
 // A closure capturing the batch is returned from the round's last iteration.
 function makesAReader(size: number): () => number {
-  let reader = (): number => 0;
-  for (let round = 0; round < 4; round++) {
+  for (let round = 0; ; round++) {
     const xs: Pair[] = [];
     for (let i = 0; i < size; i++) {
       xs.push(new Pair(new Leaf(round + i), new Leaf(round - i)));
     }
-    reader = () => xs.length + xs[0]!.left.value;
+    if (round === 3) return () => xs.length + xs[0]!.left.value;
   }
-  return reader;
 }
 
 export function returnsAClosureOverTheBatch(count: number): number {
@@ -295,7 +294,7 @@ export async function awaitsInTheRound(count: number): Promise<number> {
     for (let i = 0; i < size; i++) {
       xs.push(new Pair(new Leaf(round + i), new Leaf(round - i)));
     }
-    await null;
+    await Promise.resolve(round);
     total = (total + xs[0]!.left.value) | 0;
   }
   return total;
