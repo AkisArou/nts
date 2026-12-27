@@ -18,8 +18,11 @@
 //! * **Unproved:** the payload keeps its run-time type. Each use takes it by
 //!   [`Use`], the rule `lower::claimed_reads` applies to an erased read the
 //!   checker claims is a scalar:
-//!   - a conversion to a string answers what JavaScript does
-//!     (`nts_value_to_string`), and an erasure takes the tagged value as it is;
+//!   - an erasure takes the tagged value as it is. A conversion to a string
+//!     is one: lowering converts a claim as the erased value it is
+//!     (`lower::string_builtins`), with its printers' exception wiring and
+//!     `ToString`'s symbol test where the conversion is implicit, and a proved
+//!     claim's tag test and conversion fold back to the narrow ones here;
 //!   - a numeric use reads a number, NaN for `undefined` and 0 for `null`; a
 //!     comparison with a number reads NaN for both;
 //!   - every other use needs the narrow representation, and its tag is
@@ -222,24 +225,37 @@ impl Plan {
         }
     }
 
-    /// Licence the proved claims; give every unproved one's uses the
-    /// payload as it is. Before counting, which sees the new uses.
+    /// Licence the proved claims, and fold what lowering converted of each
+    /// as an erased value back to its narrow form. Before the rewrites that
+    /// replace a licensed read (`tables::NativeLayouts`), which carry these
+    /// folds to the raw read with every other use.
+    pub(super) fn license(&self, program: &mut Program) -> Report {
+        let mut report = Report::default();
+        for (index, decisions) in &self.functions {
+            let func = &mut program.funcs[*index];
+            for decision in decisions.iter().filter(|decision| decision.proved) {
+                if let OpKind::Unerase { licence, .. } =
+                    &mut func.values[decision.claim.0 as usize].kind
+                {
+                    *licence = Licence::Proved;
+                }
+                report.folded += proved(func, decision.claim);
+                report.proved += 1;
+            }
+        }
+        report
+    }
+
+    /// Give every unproved claim's uses the payload as it is, and answer the
+    /// tag reads the proof gives one tag. Last, and before counting, which
+    /// sees the new uses.
     pub(super) fn apply(self, program: &mut Program) -> Report {
         let mut report = Report::default();
         for (index, decisions) in self.functions {
             let func = &mut program.funcs[index];
-            for decision in decisions {
-                if decision.proved {
-                    if let OpKind::Unerase { licence, .. } =
-                        &mut func.values[decision.claim.0 as usize].kind
-                    {
-                        *licence = Licence::Proved;
-                    }
-                    report.proved += 1;
-                } else {
-                    unproved(func, decision.claim);
-                    report.unproved += 1;
-                }
+            for decision in decisions.into_iter().filter(|decision| !decision.proved) {
+                unproved(func, decision.claim);
+                report.unproved += 1;
             }
         }
         for (index, reads) in self.tag_reads {
@@ -321,6 +337,9 @@ fn answer_tags(func: &mut Func, reads: &[(ValueId, u32)]) {
 pub struct Report {
     pub proved: usize,
     pub unproved: usize,
+    /// Tag reads and conversions of a proved claim's erasure folded to the
+    /// claimed type's own.
+    pub folded: usize,
 }
 
 fn block_id(at: usize) -> BlockId {
@@ -344,52 +363,85 @@ fn use_at(func: &Func, id: ValueId, tag: u32) -> Use {
     }
 }
 
-/// Whether the operation at `id` converts `claim` to a string and nothing
-/// else: the form JavaScript's own `ToString` answers for any tag.
-fn converts_to_string(func: &Func, id: ValueId, claim: ValueId) -> bool {
-    match &func.value(id).kind {
-        OpKind::Call {
-            callee: Callee::External(helper),
-            args,
-            ..
-        } => {
-            matches!(
-                helper.as_str(),
-                "nts_number_to_string" | "nts_bool_to_string"
-            ) && args.as_slice() == [claim]
-        }
-        OpKind::StringFragment { input, format } => {
-            *input == claim
-                && matches!(
-                    format,
-                    super::StringFormat::Number | super::StringFormat::Bool
-                )
-        }
-        _ => false,
-    }
-}
-
-/// The string `id` appends `claim`'s conversion onto, where counting's
-/// `destinations` fused `out + String(claim)` into one append.
-fn appends_as_string(func: &Func, id: ValueId, claim: ValueId) -> Option<ValueId> {
-    let OpKind::Call {
-        callee: Callee::External(helper),
-        args,
-        ..
-    } = &func.value(id).kind
-    else {
-        return None;
+/// A claim the proof licensed reads at its view's type, and so does what
+/// lowering converted as the erased value a claim is
+/// (`lower::string_builtins`): its tag is the claimed one, and its text is
+/// the narrow conversion lowering writes for a typed value, as a fragment
+/// where `concat` already folded the conversion into one concatenation.
+/// Answers how many operations folded; their decided branches are left to
+/// the caller.
+fn proved(func: &mut Func, claim: ValueId) -> usize {
+    let ty = func.value(claim).ty.clone();
+    let Some(tag) = claimed_tag(&ty) else {
+        return 0;
     };
-    match args.as_slice() {
-        &[out, converted]
-            if converted == claim
-                && out != claim
-                && super::destinations::unfused(helper) == Some("nts_number_to_string") =>
-        {
-            Some(out)
+    let one_tag = accepted(tag).len() == 1;
+    let readers = |func: &Func, value: ValueId| -> Vec<ValueId> {
+        func.blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .copied()
+            .filter(|&id| verify::reads(&func.value(id).kind).contains(value))
+            .collect()
+    };
+    let erasures: Vec<ValueId> = readers(func, claim)
+        .into_iter()
+        .filter(|&id| {
+            func.value(id).ty == HirType::Erased
+                && matches!(func.value(id).kind, OpKind::Erase { value, .. } if value == claim)
+        })
+        .collect();
+    let mut folded = 0;
+    for erased in erasures {
+        for id in readers(func, erased) {
+            match &func.value(id).kind {
+                OpKind::TagOf { value } if *value == erased && one_tag => {
+                    func.values[id.0 as usize].kind = OpKind::ConstInt(i128::from(tag));
+                    folded += 1;
+                }
+                OpKind::Call {
+                    callee: Callee::External(helper),
+                    args,
+                    ..
+                } if helper == "nts_value_to_string" && args.as_slice() == [erased] => {
+                    let (format, narrow) = match ty {
+                        HirType::Float { bits: 64 } => {
+                            (super::StringFormat::Number, "nts_number_to_string")
+                        }
+                        HirType::Bool => (super::StringFormat::Bool, "nts_bool_to_string"),
+                        HirType::Managed(ManagedType::String) => {
+                            replace_uses(func, id, claim);
+                            folded += 1;
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let into_one_concatenation = matches!(
+                        readers(func, id).as_slice(),
+                        [only] if matches!(&func.value(*only).kind,
+                            OpKind::ConcatParts(parts) if parts.iter().filter(|&&part| part == id).count() == 1)
+                    );
+                    let op = &mut func.values[id.0 as usize];
+                    if into_one_concatenation {
+                        op.kind = OpKind::StringFragment {
+                            input: claim,
+                            format,
+                        };
+                        op.ty = super::concat::FRAGMENT;
+                    } else {
+                        op.kind = OpKind::Call {
+                            callee: Callee::External(narrow.to_owned()),
+                            args: vec![claim],
+                            frame: None,
+                        };
+                    }
+                    folded += 1;
+                }
+                _ => {}
+            }
         }
-        _ => None,
     }
+    folded
 }
 
 /// A claim no proof licensed: its uses take the read's own payload, and only
@@ -409,33 +461,7 @@ fn unproved(func: &mut Func, claim: ValueId) {
         .filter(|&id| verify::reads(&func.value(id).kind).contains(claim))
         .collect();
     for id in users {
-        if converts_to_string(func, id, claim) {
-            let op = &mut func.values[id.0 as usize];
-            op.kind = to_string(read);
-            op.ty = HirType::Managed(ManagedType::String);
-        } else if let Some(out) = appends_as_string(func, id, claim) {
-            // Unfused: the conversion, then the concatenation counting
-            // spells as it would have before `destinations`.
-            let converted = func.values.len();
-            func.values.push(Op {
-                kind: to_string(read),
-                ty: HirType::Managed(ManagedType::String),
-                origin: func.value(id).origin.clone(),
-            });
-            let converted = ValueId(u32::try_from(converted).expect("HIR value limit"));
-            let block = func
-                .blocks
-                .iter_mut()
-                .find(|block| block.ops.contains(&id))
-                .expect("a use is placed");
-            let at = block.ops.iter().position(|&op| op == id).unwrap_or(0);
-            block.ops.insert(at, converted);
-            func.values[id.0 as usize].kind = OpKind::Binary {
-                op: BinOp::Concat,
-                lhs: out,
-                rhs: converted,
-            };
-        } else if matches!(func.value(id).kind, OpKind::Erase { value, .. } if value == claim)
+        if matches!(func.value(id).kind, OpKind::Erase { value, .. } if value == claim)
             && func.value(id).ty == HirType::Erased
         {
             replace_uses(func, id, read);
@@ -463,14 +489,6 @@ fn unproved(func: &mut Func, claim: ValueId) {
                 replace,
             );
         }
-    }
-}
-
-fn to_string(read: ValueId) -> OpKind {
-    OpKind::Call {
-        callee: Callee::External("nts_value_to_string".to_owned()),
-        args: vec![read],
-        frame: None,
     }
 }
 

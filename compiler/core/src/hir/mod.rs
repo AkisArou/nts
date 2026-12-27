@@ -9222,9 +9222,23 @@ fn optimize_contents(
         .filter(|_| provider == Memory::ReferenceCounting)
         .map_or_else(contents::Inputs::default, contents::Inputs::of);
     let numeric = candidates.plan(program, facts.as_ref());
-    // Decided on the same proof, applied last: an unproved claim's uses take
-    // the read's own payload, which neither rewrite above touches.
+    // Claims are decided on the same proof. A proved one is licensed before
+    // the rewrites, and what lowering converted of it as an erased value
+    // folds back to its narrow form, which they carry to the raw read with
+    // its other uses; an unproved one's uses take the read's own payload
+    // last, which neither rewrite touches.
     let claims = claims::Plan::of(program, facts.as_ref());
+    let licensed = claims.license(program);
+    // A proved claim's tag tests are constants now; what they guarded (a
+    // symbol's `TypeError`) is unreachable.
+    if licensed.folded != 0 && fold::decided_branches(program) != 0 {
+        dce::prune_unreachable_blocks(program);
+    }
+    if licensed.proved != 0
+        && let Some(seal) = cycle_seal.as_deref_mut()
+    {
+        seal.checkpoint(program, "claims::Plan::license");
+    }
     let changed_layouts = !layouts.is_empty();
     let accumulators = numeric.apply(program);
     if accumulators.rewritten != 0
@@ -9240,7 +9254,7 @@ fn optimize_contents(
         inputs.map_raw_reads(rewritten);
     }
     let claimed = claims.apply(program);
-    if claimed.proved + claimed.unproved != 0
+    if claimed.unproved != 0
         && let Some(seal) = cycle_seal
     {
         seal.checkpoint(program, "claims::Plan::apply");

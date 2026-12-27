@@ -10381,6 +10381,16 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-widened-map-read-answers-typeof-by-its-payload/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-widened-map-read-printer-throws-under-string/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-widened-map-read-symbol-throws-in-a-template/tsconfig.json"
           }
         ]
       }

@@ -32,6 +32,23 @@ fn asked() -> nts_semantic_schema::SemanticSnapshot {
     ))
 }
 
+/// `String(value)` where a wide alias stored an object whose `toString`
+/// throws (`aNumberMapPrinted`).
+fn printed() -> nts_semantic_schema::SemanticSnapshot {
+    capture(repo_input::project(
+        "tests/programs/a-widened-map-read-printer-throws-under-string",
+    ))
+}
+
+/// `${value}` where a wide alias stored a symbol (`aSymbolInterpolated`), the
+/// same read under `String` (`aSymbolSpelled`), and a proved number
+/// (`aNumberInterpolated`).
+fn interpolated() -> nts_semantic_schema::SemanticSnapshot {
+    capture(repo_input::project(
+        "tests/programs/a-widened-map-read-symbol-throws-in-a-template",
+    ))
+}
+
 fn capture(project: std::path::PathBuf) -> nts_semantic_schema::SemanticSnapshot {
     let project = Utf8PathBuf::try_from(project).expect("a UTF-8 fixture path");
     let snapshot = Frontend::new(&project)
@@ -279,6 +296,49 @@ fn an_unproved_claim_stored_elsewhere_carries_its_payloads_tag() {
         assert!(
             spells(&control, "number"),
             "{route:?}: a proved number stays one"
+        );
+    }
+}
+
+#[test]
+fn an_unproved_claims_printer_can_raise_into_its_handler() {
+    let snapshot = printed();
+    for route in ROUTES {
+        let probe = prepared(&snapshot, route, "aNumberMapPrinted");
+        assert!(
+            calls(&probe, "nts_value_to_string").count() >= 1,
+            "{route:?}: the payload converts as an erased value"
+        );
+        assert!(
+            calls(&probe, "nts_raising").count() >= 1,
+            "{route:?}: a printer that throws is tested for, as lowering tests it"
+        );
+    }
+}
+
+#[test]
+fn an_implicit_conversion_of_a_claim_throws_for_a_symbol() {
+    let snapshot = interpolated();
+    for route in ROUTES {
+        // The `catch` takes no binding, so the `TypeError` itself is not
+        // built: the tag test leading to the handler is what is observable.
+        let interpolated = prepared(&snapshot, route, "aSymbolInterpolated");
+        assert!(
+            tests_a_tag(&interpolated),
+            "{route:?}: `ToString` tests for a symbol"
+        );
+        let spelled = prepared(&snapshot, route, "aSymbolSpelled");
+        assert!(
+            !tests_a_tag(&spelled),
+            "{route:?}: `String` spells a symbol"
+        );
+        // Proved a number: the number's own text, no symbol test.
+        let proved = prepared(&snapshot, route, "aNumberInterpolated");
+        assert!(!tests_a_tag(&proved), "{route:?}");
+        assert_eq!(
+            calls(&proved, "nts_value_to_string").count(),
+            0,
+            "{route:?}"
         );
     }
 }

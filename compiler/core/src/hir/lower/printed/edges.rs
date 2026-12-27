@@ -200,6 +200,11 @@ impl Plan {
         }
     }
 
+    /// Every printer: what an erased value may reach.
+    pub(in crate::hir::lower) fn for_erased(&self) -> Rc<[usize]> {
+        self.all.clone()
+    }
+
     pub(in crate::hir::lower) fn for_conversion(
         &self,
         probe: &FuncBuilder<'_>,

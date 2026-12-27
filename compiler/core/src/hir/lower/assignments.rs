@@ -323,8 +323,8 @@ impl FuncBuilder<'_> {
                 let (op, current, addend) = if matches!(op, BinOp::Add) && ty.is_managed() {
                     (
                         BinOp::Concat,
-                        self.as_string(lhs_node, current)?,
-                        self.as_string(rhs_node, addend)?,
+                        self.as_implicit_string(lhs_node, current)?,
+                        self.as_implicit_string(rhs_node, addend)?,
                     )
                 } else {
                     (op, current, addend)

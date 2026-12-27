@@ -19,9 +19,6 @@ const FORMS: [(&str, &str); 4] = [
     ("NFKD", "nts_str_normalize_nfkd"),
 ];
 
-/// `ToString` of a symbol form, in V8's words.
-const SYMBOL_FORM: &str = "Cannot convert a Symbol value to a string";
-
 /// V8's message, which test262 does not fix and node prints.
 const UNKNOWN_FORM: &str = "The normalization form should be one of NFC, NFD, NFKC, NFKD.";
 
@@ -165,7 +162,11 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Symbol) => {
                 // What follows the throw is unreachable; it names NFC only so
                 // the call has a form to be.
-                self.throw_provided_error(node, "TypeError", SYMBOL_FORM)?;
+                self.throw_provided_error(
+                    node,
+                    "TypeError",
+                    super::string_builtins::SYMBOL_TO_STRING,
+                )?;
                 let unreachable = self.new_block();
                 if !self.is_terminated() {
                     self.terminate(Terminator::Jump {
@@ -233,23 +234,7 @@ impl FuncBuilder<'_> {
         });
 
         self.switch_to(present);
-        let throwing = self.new_block();
-        let converts = self.new_block();
-        let symbol = is(self, crate::hir::tags::SYMBOL);
-        self.terminate(Terminator::Branch {
-            cond: symbol,
-            then_target: throwing,
-            then_args: Vec::new(),
-            else_target: converts,
-            else_args: Vec::new(),
-        });
-        self.switch_to(throwing);
-        self.throw_provided_error(node, "TypeError", SYMBOL_FORM)?;
-        if !self.is_terminated() {
-            self.terminate(Terminator::Unreachable);
-        }
-
-        self.switch_to(converts);
+        self.throw_if_symbol(node, form)?;
         let converted = self.printer_text(node, form)?;
         if !self.is_terminated() {
             self.terminate(Terminator::Jump {

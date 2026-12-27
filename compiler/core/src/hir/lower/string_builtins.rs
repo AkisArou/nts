@@ -6,6 +6,9 @@ use super::{
     claimed_reads, printed, syntax,
 };
 
+/// `ToString` of a symbol, in V8's words.
+pub(super) const SYMBOL_TO_STRING: &str = "Cannot convert a Symbol value to a string";
+
 impl FuncBuilder<'_> {
     /// Cooked literal pieces in source order. An empty piece
     /// is a real string; raw-string access remains a separate named boundary.
@@ -83,7 +86,9 @@ impl FuncBuilder<'_> {
                     let [expression, literal] = pieces.as_slice() else {
                         return Err(self.unsupported(part, "a template span of unexpected shape"));
                     };
-                    let value = self.lower_string_conversion(*expression)?;
+                    let value = self.lower_expression(*expression)?;
+                    self.record_cut_native_primitive(*expression, *expression, value);
+                    let value = self.as_implicit_string(*expression, value)?;
                     result = Some(self.checked_join(part, result, value)?);
 
                     let literal_text = self.node(*literal).text.clone().unwrap_or_default();
@@ -146,15 +151,26 @@ impl FuncBuilder<'_> {
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
         let mut represented = value;
+        let mut claimed = false;
         while let OpKind::Erase { value: inner, .. } = self.values[represented.0 as usize].kind {
+            // A collection claim's view type is not its payload's, and neither
+            // is the checker's type of the node (`hir::claims`): the erased
+            // value is what is printed, so its printers are any erased value's.
+            if crate::hir::claims::is_claim(&self.values[inner.0 as usize].kind) {
+                claimed = true;
+                break;
+            }
             represented = inner;
         }
         if let HirType::Managed(ManagedType::Object(ty)) = self.values[represented.0 as usize].ty {
             self.require_ordinary_primitive_conversion(from, ty)?;
         }
-        let candidates =
+        let candidates = if claimed {
+            self.printers.for_erased()
+        } else {
             self.printers
-                .for_conversion(self, from, &self.values[represented.0 as usize].ty);
+                .for_conversion(self, from, &self.values[represented.0 as usize].ty)
+        };
         let entries = self.printers.raising_entries(&candidates, self.throwing);
         let origin = self.origin(from);
         let text = self.runtime_call(
@@ -220,6 +236,90 @@ impl FuncBuilder<'_> {
         Ok(text)
     }
 
+    /// A collection cursor read claimed at its view's type converts as the
+    /// erased value it is until the contents proof licenses the claim
+    /// (`hir::claims`): what a wider alias stored decides its text, and a
+    /// printer it reaches may throw. Lowering owns that conversion and its
+    /// exception wiring; a proved claim's narrow conversion is a fold of it
+    /// (`hir::claims`).
+    fn claim_as_erased(&mut self, from: NodeId, value: ValueId) -> ValueId {
+        if !crate::hir::claims::is_claim(&self.values[value.0 as usize].kind) {
+            return value;
+        }
+        let origin = self.origin(from);
+        self.push(
+            OpKind::Erase {
+                value,
+                absent: Absent::Impossible,
+                slots: Absent::Impossible,
+            },
+            HirType::Erased,
+            origin,
+        )
+    }
+
+    /// `ToString` where the language converts implicitly: a template's
+    /// substitution and `+` with a string. It is `String(value)` except for a
+    /// symbol, which only `String` spells and which throws a `TypeError`
+    /// here (ECMA-262 7.1.17). A typed symbol never reaches this, since the
+    /// checker refuses it; an erased value is tested.
+    pub(super) fn as_implicit_string(
+        &mut self,
+        from: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let value = self.claim_as_erased(from, value);
+        if self.values[value.0 as usize].ty == HirType::Erased {
+            self.throw_if_symbol(from, value)?;
+        }
+        self.as_string(from, value)
+    }
+
+    /// Throw `ToString`'s `TypeError` where the erased `value` is a symbol,
+    /// and carry on in a block where it is not.
+    pub(super) fn throw_if_symbol(
+        &mut self,
+        node: NodeId,
+        value: ValueId,
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(node);
+        let int = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        let tag = self.push(OpKind::TagOf { value }, int.clone(), origin.clone());
+        let wanted = self.push(
+            OpKind::ConstInt(i128::from(crate::hir::tags::SYMBOL)),
+            int,
+            origin.clone(),
+        );
+        let symbol = self.push(
+            OpKind::Binary {
+                op: BinOp::Eq,
+                lhs: tag,
+                rhs: wanted,
+            },
+            HirType::Bool,
+            origin,
+        );
+        let throwing = self.new_block();
+        let converts = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: symbol,
+            then_target: throwing,
+            then_args: Vec::new(),
+            else_target: converts,
+            else_args: Vec::new(),
+        });
+        self.switch_to(throwing);
+        self.throw_provided_error(node, "TypeError", SYMBOL_TO_STRING)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Unreachable);
+        }
+        self.switch_to(converts);
+        Ok(())
+    }
+
     /// String conversion of a source operand may reach authored hooks even
     /// when its lowered representation selects a primitive formatter.
     pub(super) fn lower_string_conversion(&mut self, from: NodeId) -> Result<ValueId, Diagnostic> {
@@ -233,6 +333,7 @@ impl FuncBuilder<'_> {
         from: NodeId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
+        let value = self.claim_as_erased(from, value);
         let text = HirType::Managed(ManagedType::String);
         match self.values[value.0 as usize].ty {
             // A `string | null` is one pointer and the null in it is not a

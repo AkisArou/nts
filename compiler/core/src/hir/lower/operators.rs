@@ -1053,8 +1053,8 @@ impl FuncBuilder<'_> {
         // synthesized one would be deciding a semantic question.
         let (lhs, rhs) = if token == syntax::PLUS_TOKEN && ty.is_managed() {
             (
-                self.as_string(lhs_node, lhs)?,
-                self.as_string(rhs_node, rhs)?,
+                self.as_implicit_string(lhs_node, lhs)?,
+                self.as_implicit_string(rhs_node, rhs)?,
             )
         } else {
             (lhs, rhs)
