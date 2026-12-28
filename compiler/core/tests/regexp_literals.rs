@@ -332,6 +332,157 @@ fn ignore_case_keeps_unsupported_comparisons_refused() {
 }
 
 #[test]
+fn unicode_sets_classes_compute_their_operations() {
+    // `v` reads code points as `u` does.
+    assert_eq!(consumed(r"/\p{L}/v"), consumed(r"/\p{L}/u"));
+    assert_eq!(consumed("/[^a]/v"), consumed("/[^a]/u"));
+    assert!(regexp::literal(&JsText::from("/a/v")).unwrap().unicode());
+    assert_eq!(
+        consumed(r"/[\p{ASCII}&&\p{L}]/v"),
+        vec![vec![(0x41, 0x5B), (0x61, 0x7B)]]
+    );
+    assert_eq!(
+        consumed(r"/[[a-z]--[aeiou]]/v"),
+        vec![vec![
+            (0x62, 0x65),
+            (0x66, 0x69),
+            (0x6A, 0x6F),
+            (0x70, 0x75),
+            (0x76, 0x7B)
+        ]]
+    );
+    assert_eq!(
+        consumed(r"/[[a-c][x-z]\q{m}]/v"),
+        vec![vec![(0x61, 0x64), (0x6D, 0x6E), (0x78, 0x7B)]]
+    );
+    assert_eq!(
+        consumed(r"/[\-\&]/v"),
+        vec![vec![(0x26, 0x27), (0x2D, 0x2E)]]
+    );
+    // Under `i` a `v` class complements folded characters, so `\P` and a
+    // negated class agree, where under `u` they do not.
+    let has = |token, point| {
+        consumed(token)[0]
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&point))
+    };
+    for point in ['a', 'A'].map(u32::from) {
+        assert!(!has(r"/\P{Ll}/iv", point));
+        assert!(!has(r"/[^\p{Ll}]/iv", point));
+        assert!(has(r"/\p{Ll}/iv", point));
+        assert!(has(r"/\P{Ll}/iu", point));
+    }
+    for point in ['k', 'K', '\u{212A}'].map(u32::from) {
+        assert!(has(r"/[\w--\q{k}]/iv", 0x61));
+        assert!(!has(r"/[\w--\q{K}]/iv", point));
+        assert!(!has(r"/\W/iv", point));
+        assert!(has(r"/[\p{Lu}&&k]/iv", point));
+    }
+}
+
+#[test]
+fn unicode_sets_classes_try_strings_longest_first() {
+    let shape_of = |token| shape(&regexp::parse_literal(&JsText::from(token)).unwrap().expr);
+    // A trie: each continuation before its end, then the single
+    // characters, then the empty string.
+    assert_eq!(
+        shape_of(r"/[\q{abc|d||ef|ab}xa]/v"),
+        json!([
+            "alternatives",
+            [
+                "sequence",
+                ["set", 97, 98],
+                [
+                    "alternatives",
+                    [
+                        "sequence",
+                        ["set", 98, 99],
+                        ["alternatives", ["set", 99, 100], ["empty"]]
+                    ],
+                    ["empty"]
+                ]
+            ],
+            ["sequence", ["set", 101, 102], ["set", 102, 103]],
+            ["set", 100, 101, 120, 121],
+            ["empty"]
+        ])
+    );
+    // Strings take part in the operations, and folding under `i`.
+    assert_eq!(
+        shape_of(r"/[\q{ab|cd}--\q{ab}]/v"),
+        json!(["sequence", ["set", 99, 100], ["set", 100, 101]])
+    );
+    assert_eq!(
+        shape_of(r"/[\q{AB}&&\q{ab}]/iv"),
+        json!(["sequence", ["set", 65, 66, 97, 98], ["set", 66, 67, 98, 99]])
+    );
+    // A property of strings: one branch per first code point, each a
+    // single consume of the second.
+    let parsed = regexp::parse_literal(&JsText::from(r"/^\p{RGI_Emoji_Flag_Sequence}$/v")).unwrap();
+    let regexp::Expr::Sequence(terms) = &parsed.expr else {
+        panic!("a sequence");
+    };
+    let regexp::Expr::Alternatives(arms) = &terms[1] else {
+        panic!("a class with strings is a choice: {:?}", terms[1]);
+    };
+    let (_, sequences) = nts_unicode::string_property("RGI_Emoji_Flag_Sequence").unwrap();
+    let firsts: std::collections::BTreeSet<u32> = sequences.iter().map(|s| s[0]).collect();
+    assert_eq!(arms.len(), firsts.len());
+    assert!(arms.iter().all(|arm| matches!(
+        arm,
+        regexp::Expr::Sequence(pair) if pair.len() == 2
+    )));
+    assert!(
+        regexp::literal(&JsText::from(r"/\p{RGI_Emoji}+/v"))
+            .unwrap()
+            .unicode_data
+    );
+}
+
+#[test]
+fn unicode_sets_syntax_errors() {
+    for token in [
+        r"/[^\q{ab}]/v",
+        r"/[^\p{RGI_Emoji}]/v",
+        r"/\P{RGI_Emoji}/v",
+        r"/\p{RGI_Emoji}/u",
+        r"/[a&&b--c]/v",
+        r"/[ab&&c]/v",
+        r"/[a&&bc]/v",
+        r"/[a-z&&b]/v",
+        r"/[a&&&b]/v",
+        r"/[a&&]/v",
+        "/[(]/v",
+        "/[a-]/v",
+        "/[-a]/v",
+        "/[a!!b]/v",
+        r"/[\q{\d}]/v",
+        r"/[\q{ab]/v",
+        r"/[\d-z]/v",
+        "/[z-a]/v",
+        "/a/uv",
+    ] {
+        assert!(
+            matches!(
+                regexp::literal(&JsText::from(token)),
+                Err(regexp::Error::Syntax(_))
+            ),
+            "{token}: {:?}",
+            regexp::literal(&JsText::from(token))
+        );
+    }
+    for token in [
+        r"/[^\q{a|b}]/v",
+        r"/[^[\q{a}--b]]/v",
+        "/[&!]/v",
+        "/[]/v",
+        "/[^]/v",
+    ] {
+        assert!(regexp::literal(&JsText::from(token)).is_ok(), "{token}");
+    }
+}
+
+#[test]
 fn unicode_prefilters_search_the_units_a_character_begins_with() {
     let matcher = regexp::literal(&JsText::from(r"/[\u{10400}-\u{1044F}é]x/u")).unwrap();
     // Deseret's lead surrogate stands for its whole block.

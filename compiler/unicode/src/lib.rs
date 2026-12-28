@@ -25,7 +25,9 @@ mod folding;
 pub mod normalization;
 mod properties;
 
-pub use folding::{Canonicalization, canonicalize, case_closure, case_orbit};
+pub use folding::{
+    Canonicalization, canonicalize, case_closure, case_orbit, simple_fold, simple_fold_fixed_points,
+};
 pub use properties::{StringProperty, property_escape, string_property};
 
 #[cfg(test)]

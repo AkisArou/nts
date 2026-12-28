@@ -82,7 +82,8 @@ const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
     reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
     failures: jvmRegExpDeclines("matches", ["letters", "lettersControl", "negated", "aliases", "pairs",
       "pairsControl", "searches", "searchesControl", "sticky", "runs", "escapes", "escapesControl",
-      "nothing", "nothingControl"]),
+      "nothing", "nothingControl", "unicodeSets", "unicodeSetsControl", "classStrings", "classStringsControl",
+      "unicodeSetsIgnoreCase", "unicodeSetsIgnoreCaseControl"]),
   }),
   "regexp-sticky-retry": Object.freeze({
     reason: "NTS4001: RegExp literals are declined on the JVM until its generated matchers land (each literal's `RegExpMatcher`); owned by #1541",

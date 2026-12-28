@@ -151,3 +151,70 @@ export function nothingControl(): string {
     matches(global, LONG[0]!) + global.lastIndex
   );
 }
+
+/** `v` names `u`'s code-point sets, and adds intersection, subtraction and
+ *  nested classes. */
+export function unicodeSets(): string {
+  return (
+    each(/^\p{L}+$/v, TEXTS) + each(/^[\p{L}&&\p{Script=Greek}]+$/v, TEXTS) +
+    each(/^[\p{L}--[a-z]]+$/v, TEXTS) + each(/^[[a-c][0-9]]+$/v, ["abc", "42", "a4", "d"]) +
+    each(/^[\w--\d]+$/v, TEXTS) + each(/^[^\p{L}]+$/v, TEXTS) + each(/^.$/v, TEXTS)
+  );
+}
+
+/** The same sets spelled under `u`, without operations. */
+export function unicodeSetsControl(): string {
+  return (
+    each(/^\p{L}+$/u, TEXTS) + each(/^\p{Script=Greek}+$/u, TEXTS) +
+    each(/^[\p{Lu}\p{Lt}\p{Lm}\p{Lo}]+$/u, TEXTS) + each(/^[a-c0-9]+$/u, ["abc", "42", "a4", "d"]) +
+    each(/^[A-Za-z_]+$/u, TEXTS) + each(/^[^\p{L}]+$/u, TEXTS) + each(/^.$/u, TEXTS)
+  );
+}
+
+const STRINGS = ["a", "ab", "abc", "abcd", "abx", "x", "", "🇬🇷", "🇬", "🇬🇷🇫🇷", "👩‍👩‍👧", "😀😀", "1️⃣"];
+
+/** A class's strings are tried longest first, then its single characters,
+ *  then the empty string; a property of strings is such a class. */
+export function classStrings(): string {
+  const search = /[\q{abc|ab}x]/gv;
+  let ends = "";
+  while (matches(search, "abcabxab") === "1") ends += search.lastIndex + ",";
+  return (
+    each(/^[\q{abc|ab|a}]$/v, STRINGS) + each(/^[\q{abc|ab}x]+$/v, STRINGS) +
+    each(/^[\q{ab|}]c?$/v, STRINGS) + each(/^[\q{abc|ab}--\q{abc}]$/v, STRINGS) +
+    each(/^\p{RGI_Emoji_Flag_Sequence}+$/v, STRINGS) + each(/^\p{RGI_Emoji}+$/v, STRINGS) +
+    each(/^\p{Emoji_Keycap_Sequence}$/v, STRINGS) + ends
+  );
+}
+
+/** The same strings as alternatives under `u`. */
+export function classStringsControl(): string {
+  const search = /abc|ab|x/gu;
+  let ends = "";
+  while (matches(search, "abcabxab") === "1") ends += search.lastIndex + ",";
+  return (
+    each(/^(?:abc|ab|a)$/u, STRINGS) + each(/^(?:abc|ab|x)+$/u, STRINGS) +
+    each(/^(?:ab|)c?$/u, STRINGS) + each(/^ab$/u, STRINGS) +
+    each(/^(?:🇬🇷|🇫🇷)+$/u, STRINGS) + each(/^(?:👩‍👩‍👧|😀|1️⃣)+$/u, STRINGS) +
+    each(/^1️⃣$/u, STRINGS) + ends
+  );
+}
+
+const FOLDS = ["a", "A", "k", "K", "\u212A", "s", "S", "\u017F", "1", "ab", "AB", "aB"];
+
+/** Under `i`, `v` complements folded characters, so `\P{Ll}` and
+ *  `[^\p{Ll}]` agree, and operations see each character's folding. */
+export function unicodeSetsIgnoreCase(): string {
+  return (
+    each(/^\P{Ll}$/iv, FOLDS) + each(/^[^\p{Ll}]$/iv, FOLDS) + each(/^[\w--\q{k}]$/iv, FOLDS) +
+    each(/^[\p{Lu}&&k]$/iv, FOLDS) + each(/^\W$/iv, FOLDS) + each(/^[\q{AB}&&\q{ab}]$/iv, FOLDS)
+  );
+}
+
+/** The same patterns under `u`, where `\P{Ll}` is complemented before folding. */
+export function unicodeSetsIgnoreCaseControl(): string {
+  return (
+    each(/^\P{Ll}$/iu, FOLDS) + each(/^[^\p{Ll}]$/iu, FOLDS) + each(/^[\w]$/iu, FOLDS) +
+    each(/^k$/iu, FOLDS) + each(/^\W$/iu, FOLDS) + each(/^ab$/iu, FOLDS)
+  );
+}

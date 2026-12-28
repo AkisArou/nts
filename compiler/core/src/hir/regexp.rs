@@ -1,6 +1,8 @@
 //! Compile-time plans for ECMAScript `RegExp` literals. The native backends turn
 //! continuations into branches. The runner receives the resulting function.
 
+use std::collections::BTreeSet;
+
 use nts_unicode::{Canonicalization, case_closure};
 
 use super::JsText;
@@ -10,6 +12,8 @@ pub const STICKY: u8 = 2;
 const IGNORE_CASE: u8 = 8;
 /// `u`: the pattern and the subject are read as code points.
 pub const UNICODE: u8 = 64;
+/// `v`: `u`'s code points, with class set operations and strings in classes.
+pub const UNICODE_SETS: u8 = 128;
 pub(super) const SYNTAX_DIAGNOSTIC: &str = "NTS1010";
 
 /// One past the last UTF-16 code unit: the domain of a pattern without `u`.
@@ -71,6 +75,32 @@ impl CharacterSet {
 
     fn union(&self, other: &Self) -> Self {
         Self::from_ranges(self.0.iter().chain(&other.0).copied().collect())
+    }
+
+    fn contains(&self, point: u32) -> bool {
+        let at = self.0.partition_point(|&(_, end)| end <= point);
+        self.0.get(at).is_some_and(|&(start, _)| start <= point)
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        let (mut left, mut right) = (0, 0);
+        let mut ranges = Vec::new();
+        while let (Some(&(a, b)), Some(&(c, d))) = (self.0.get(left), other.0.get(right)) {
+            let (start, end) = (a.max(c), b.min(d));
+            if start < end {
+                ranges.push((start, end));
+            }
+            if b < d {
+                left += 1;
+            } else {
+                right += 1;
+            }
+        }
+        Self(ranges)
+    }
+
+    fn difference(&self, other: &Self) -> Self {
+        self.intersection(&other.complement(POINT_END))
     }
 
     /// The characters of `0..domain` outside this set.
@@ -224,10 +254,10 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// Whether the subject is read as code points (`u`).
+    /// Whether the subject is read as code points (`u` or `v`).
     #[must_use]
     pub const fn unicode(&self) -> bool {
-        self.flags & UNICODE != 0
+        self.flags & (UNICODE | UNICODE_SETS) != 0
     }
 
     /// Whether consuming from `set` must read a surrogate pair as one code
@@ -373,6 +403,8 @@ struct Parser<'a> {
     canonicalization: Option<Canonicalization>,
     /// An atom whose parsing raises this count consumes UCD-derived data.
     unicode_sets: usize,
+    /// `v`: classes are class set expressions, which may hold strings.
+    sets: bool,
 }
 
 impl Parser<'_> {
@@ -480,10 +512,25 @@ impl Parser<'_> {
             Ok(b'^' | b'$') => Ok(Expr::Assert {
                 end: unit == u16::from(b'$'),
             }),
+            Ok(b'[') if self.sets => {
+                let read = self.unicode_sets;
+                let (set, _) = self.class_contents()?;
+                Ok(self.class_set(set, read))
+            }
             Ok(b'[') => {
                 let read = self.unicode_sets;
                 let set = self.class()?;
                 Ok(self.consume(set, read))
+            }
+            Ok(b'\\') if self.sets => {
+                let read = self.unicode_sets;
+                Ok(match self.set_escape(false)? {
+                    Operand::Char(point) => {
+                        let set = self.close_case(CharacterSet::point(point));
+                        self.consume(set, read)
+                    }
+                    Operand::Set(set, _) => self.class_set(set, read),
+                })
             }
             Ok(b'\\') => {
                 let read = self.unicode_sets;
@@ -642,16 +689,9 @@ impl Parser<'_> {
     /// The rest of `\p{...}` or `\P{...}` under `u`: a property, exactly as
     /// ECMA-262 spells it, generated from the pinned UCD.
     fn property(&mut self, negate: bool) -> Result<CharacterSet, Error> {
-        const INVALID: Error = Error::Syntax("invalid property name");
-        if !self.eat(b'{') {
-            return Err(INVALID);
-        }
-        let name = self.property_word();
-        let value = self.eat(b'=').then(|| self.property_word());
-        if !self.eat(b'}') {
-            return Err(INVALID);
-        }
-        let ranges = nts_unicode::property_escape(&name, value.as_deref()).ok_or(INVALID)?;
+        let (name, value) = self.property_name()?;
+        let ranges =
+            nts_unicode::property_escape(&name, value.as_deref()).ok_or(INVALID_PROPERTY)?;
         self.unicode_sets += 1;
         let set = CharacterSet::from_ranges(ranges.iter().map(|&(lo, hi)| (lo, hi + 1)).collect());
         // Under `u`, \P takes the complement before case closure.
@@ -660,6 +700,19 @@ impl Parser<'_> {
         } else {
             set
         })
+    }
+
+    /// The braced rest of `\\p{...}`: a name, and a value after `=`.
+    fn property_name(&mut self) -> Result<(String, Option<String>), Error> {
+        if !self.eat(b'{') {
+            return Err(INVALID_PROPERTY);
+        }
+        let name = self.property_word();
+        let value = self.eat(b'=').then(|| self.property_word());
+        if !self.eat(b'}') {
+            return Err(INVALID_PROPERTY);
+        }
+        Ok((name, value))
     }
 
     /// A property name or value: ASCII letters, digits and `_`.
@@ -754,6 +807,405 @@ impl Parser<'_> {
         Ok(atom)
     }
 
+    /// `MaybeSimpleCaseFolding`: under `v` and `i`, class set operations
+    /// work on the characters' simple case foldings, and the class is
+    /// closed over case only once it is complete ([`Self::class_set`]).
+    fn fold(&mut self, set: CharacterSet) -> CharacterSet {
+        if self.canonicalization.is_none() {
+            return set;
+        }
+        let folded = CharacterSet(nts_unicode::simple_fold(set.ranges()));
+        if folded != set {
+            self.unicode_sets += 1;
+        }
+        folded
+    }
+
+    fn fold_string(&self, string: Vec<u32>) -> Vec<u32> {
+        match self.canonicalization {
+            Some(rule) => string
+                .into_iter()
+                .map(|point| nts_unicode::canonicalize(rule, point))
+                .collect(),
+            None => string,
+        }
+    }
+
+    /// `CharacterComplement`: the characters outside `set` among
+    /// `AllCharacters`, which under `v` and `i` are only those simple case
+    /// folding leaves unchanged.
+    fn set_complement(&mut self, set: &CharacterSet) -> CharacterSet {
+        if self.canonicalization.is_none() {
+            return set.complement(POINT_END);
+        }
+        self.unicode_sets += 1;
+        CharacterSet(nts_unicode::simple_fold_fixed_points()).difference(set)
+    }
+
+    /// A `v` class after its `[`, through its `]`: the characters and
+    /// strings it names, and whether it may contain strings, which is a
+    /// property of its syntax rather than of its value.
+    fn class_contents(&mut self) -> Result<(ClassSet, bool), Error> {
+        let negate = self.eat(b'^');
+        let (set, strings) = if self.eat(b']') {
+            (ClassSet::default(), false)
+        } else {
+            self.class_expression()?
+        };
+        if !negate {
+            return Ok((set, strings));
+        }
+        if strings {
+            return Err(Error::Syntax(
+                "a negated character class that may contain strings",
+            ));
+        }
+        let chars = self.set_complement(&set.chars);
+        Ok((
+            ClassSet {
+                chars,
+                strings: BTreeSet::new(),
+            },
+            false,
+        ))
+    }
+
+    fn ahead(&self, operator: u8) -> bool {
+        self.peek() == Some(u16::from(operator))
+            && self.units.get(self.at + 1) == Some(&u16::from(operator))
+    }
+
+    /// A non-empty `ClassSetExpression` and its `]`: a union, or a chain of
+    /// one operator, `&&` or `--`, between operands. Mixing operators, or a
+    /// range or a union as an operand of one, needs a nested class.
+    fn class_expression(&mut self) -> Result<(ClassSet, bool), Error> {
+        const MIXED: Error = Error::Syntax("class set operators mixed without a nested class");
+        let (first, strings, range) = self.class_union_item()?;
+        let operator = if self.ahead(b'&') {
+            Some(b'&')
+        } else if self.ahead(b'-') {
+            Some(b'-')
+        } else {
+            None
+        };
+        if let Some(operator) = operator {
+            if range {
+                return Err(MIXED);
+            }
+            let (mut set, mut strings) = (first, strings);
+            while !self.eat(b']') {
+                if !self.ahead(operator) {
+                    return Err(if self.peek().is_none() {
+                        Error::Syntax("unterminated character class")
+                    } else {
+                        MIXED
+                    });
+                }
+                self.at += 2;
+                if operator == b'&' && self.peek() == Some(u16::from(b'&')) {
+                    return Err(Error::Syntax("a reserved double punctuator in a class"));
+                }
+                let (operand, operand_strings) = match self.class_operand()? {
+                    Operand::Char(point) => (self.single(point), false),
+                    Operand::Set(set, strings) => (set, strings),
+                };
+                if operator == b'&' {
+                    set = set.intersection(&operand);
+                    strings &= operand_strings;
+                } else {
+                    set = set.difference(&operand);
+                }
+            }
+            return Ok((set, strings));
+        }
+        let (mut set, mut strings) = (first, strings);
+        while !self.eat(b']') {
+            if self.peek().is_none() {
+                return Err(Error::Syntax("unterminated character class"));
+            }
+            if self.ahead(b'&') || self.ahead(b'-') {
+                return Err(MIXED);
+            }
+            let (item, item_strings, _) = self.class_union_item()?;
+            set = set.union(item);
+            strings |= item_strings;
+        }
+        Ok((set, strings))
+    }
+
+    fn single(&mut self, point: u32) -> ClassSet {
+        ClassSet {
+            chars: self.fold(CharacterSet::point(point)),
+            strings: BTreeSet::new(),
+        }
+    }
+
+    /// An operand of a union, which may also be a range: the set, whether
+    /// it may contain strings, and whether it was a range.
+    fn class_union_item(&mut self) -> Result<(ClassSet, bool, bool), Error> {
+        match self.class_operand()? {
+            Operand::Set(set, strings) => Ok((set, strings, false)),
+            Operand::Char(start) if self.peek() == Some(u16::from(b'-')) && !self.ahead(b'-') => {
+                self.at += 1;
+                let Operand::Char(end) = self.class_operand()? else {
+                    return Err(Error::Syntax(
+                        "a character class escape used as a range endpoint",
+                    ));
+                };
+                if start > end {
+                    return Err(Error::Syntax("character-class range is out of order"));
+                }
+                let chars = self.fold(CharacterSet::range(start, end + 1));
+                Ok((
+                    ClassSet {
+                        chars,
+                        strings: BTreeSet::new(),
+                    },
+                    false,
+                    true,
+                ))
+            }
+            Operand::Char(point) => Ok((self.single(point), false, false)),
+        }
+    }
+
+    /// A `ClassSetOperand`: a nested class, a class escape, `\q{...}`, or a
+    /// single character.
+    fn class_operand(&mut self) -> Result<Operand, Error> {
+        let unit = self
+            .next()
+            .ok_or(Error::Syntax("unterminated character class"))?;
+        match u8::try_from(unit) {
+            Ok(b'[') => {
+                let (set, strings) = self.class_contents()?;
+                Ok(Operand::Set(set, strings))
+            }
+            Ok(b'\\') => self.set_escape(true),
+            _ => Ok(Operand::Char(self.set_character(unit)?)),
+        }
+    }
+
+    /// An unescaped `ClassSetCharacter`, already read: anything but the
+    /// class set syntax characters and the first of a reserved double
+    /// punctuator.
+    fn set_character(&mut self, unit: u16) -> Result<u32, Error> {
+        match u8::try_from(unit) {
+            Ok(b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'/' | b'-' | b'\\' | b'|') => {
+                Err(Error::Syntax("an unescaped class set syntax character"))
+            }
+            Ok(
+                b'&' | b'!' | b'#' | b'$' | b'%' | b'*' | b'+' | b',' | b'.' | b':' | b';' | b'<'
+                | b'=' | b'>' | b'?' | b'@' | b'^' | b'`' | b'~',
+            ) if self.peek() == Some(unit) => {
+                Err(Error::Syntax("a reserved double punctuator in a class"))
+            }
+            _ => Ok(self.point(unit)),
+        }
+    }
+
+    /// The rest of an escape under `v`, after its `\`: a class escape or a
+    /// property, possibly of strings, as a set; in a class, `\q{...}` too,
+    /// and the reserved punctuators as themselves; otherwise a character.
+    fn set_escape(&mut self, in_class: bool) -> Result<Operand, Error> {
+        let unit = self.peek().ok_or(Error::Syntax("trailing backslash"))?;
+        let set = match u8::try_from(unit) {
+            Ok(b'd' | b'D') => CharacterSet::range(48, 58),
+            Ok(b's' | b'S') => CharacterSet::from_ranges(vec![
+                (9, 14),
+                (32, 33),
+                (0xa0, 0xa1),
+                (0x1680, 0x1681),
+                (0x2000, 0x200b),
+                (0x2028, 0x202a),
+                (0x202f, 0x2030),
+                (0x205f, 0x2060),
+                (0x3000, 0x3001),
+                (0xfeff, 0xff00),
+            ]),
+            // Under `i` WordCharacters adds the points that fold into it,
+            // which folding takes back out.
+            Ok(b'w' | b'W') => {
+                CharacterSet::from_ranges(vec![(48, 58), (65, 91), (95, 96), (97, 123)])
+            }
+            Ok(b'p' | b'P') => {
+                self.at += 1;
+                return self.set_property(unit == u16::from(b'P'));
+            }
+            Ok(b'q') if in_class => {
+                self.at += 1;
+                return self.class_strings();
+            }
+            Ok(
+                b'&' | b'-' | b'!' | b'#' | b'%' | b',' | b':' | b';' | b'<' | b'=' | b'>' | b'@'
+                | b'`' | b'~',
+            ) if in_class => {
+                self.at += 1;
+                return Ok(Operand::Char(u32::from(unit)));
+            }
+            _ => {
+                return match self.escape(in_class)? {
+                    ClassAtom::Point(point) => Ok(Operand::Char(point)),
+                    ClassAtom::Set(_) | ClassAtom::ClosedSet(_) => {
+                        Err(Error::Syntax("invalid escape"))
+                    }
+                };
+            }
+        };
+        self.at += 1;
+        let set = self.fold(set);
+        let chars = if matches!(u8::try_from(unit), Ok(b'D' | b'S' | b'W')) {
+            self.set_complement(&set)
+        } else {
+            set
+        };
+        Ok(Operand::Set(
+            ClassSet {
+                chars,
+                strings: BTreeSet::new(),
+            },
+            false,
+        ))
+    }
+
+    /// The rest of `\p{...}` or `\P{...}` under `v`: a property of code
+    /// points, or one of the properties of strings, which `\P` cannot name.
+    fn set_property(&mut self, negate: bool) -> Result<Operand, Error> {
+        let (name, value) = self.property_name()?;
+        if value.is_none()
+            && let Some((singles, strings)) = nts_unicode::string_property(&name)
+        {
+            if negate {
+                return Err(Error::Syntax("a negated property of strings"));
+            }
+            self.unicode_sets += 1;
+            let chars =
+                CharacterSet::from_ranges(singles.iter().map(|&(lo, hi)| (lo, hi + 1)).collect());
+            let chars = self.fold(chars);
+            let strings = strings
+                .iter()
+                .map(|string| self.fold_string(string.to_vec()))
+                .collect();
+            return Ok(Operand::Set(ClassSet { chars, strings }, true));
+        }
+        let ranges =
+            nts_unicode::property_escape(&name, value.as_deref()).ok_or(INVALID_PROPERTY)?;
+        self.unicode_sets += 1;
+        let set = CharacterSet::from_ranges(ranges.iter().map(|&(lo, hi)| (lo, hi + 1)).collect());
+        let set = self.fold(set);
+        let chars = if negate {
+            self.set_complement(&set)
+        } else {
+            set
+        };
+        Ok(Operand::Set(
+            ClassSet {
+                chars,
+                strings: BTreeSet::new(),
+            },
+            false,
+        ))
+    }
+
+    /// The rest of `\q{...}`, after its `q`: alternatives of class set
+    /// characters, each one character or a string. It may contain strings
+    /// when an alternative is empty or longer than one character.
+    fn class_strings(&mut self) -> Result<Operand, Error> {
+        if !self.eat(b'{') {
+            return Err(Error::Syntax("invalid class string disjunction"));
+        }
+        let mut set = ClassSet::default();
+        let mut strings = false;
+        let mut string = Vec::new();
+        loop {
+            let unit = self
+                .next()
+                .ok_or(Error::Syntax("unterminated class string disjunction"))?;
+            match u8::try_from(unit) {
+                Ok(b'|' | b'}') => {
+                    if let [point] = string[..] {
+                        let single = self.fold(CharacterSet::point(point));
+                        set.chars = set.chars.union(&single);
+                    } else {
+                        strings = true;
+                        let folded = self.fold_string(std::mem::take(&mut string));
+                        set.strings.insert(folded);
+                    }
+                    string.clear();
+                    if unit == u16::from(b'}') {
+                        return Ok(Operand::Set(set, strings));
+                    }
+                }
+                Ok(b'\\') => match self.set_escape(true)? {
+                    Operand::Char(point) => string.push(point),
+                    Operand::Set(..) => {
+                        return Err(Error::Syntax("a class escape in a class string"));
+                    }
+                },
+                _ => {
+                    let point = self.set_character(unit)?;
+                    string.push(point);
+                }
+            }
+        }
+    }
+
+    /// A complete `v` class as an atom: its strings, longest first, then
+    /// its single characters, then the empty string, each closed over case
+    /// under `i` (ECMA-262's `CompileAtom` for a class with strings).
+    ///
+    /// The strings are tried as a trie rather than one alternative each:
+    /// the edges leaving a node are distinct folded characters, so at most
+    /// one matches, and trying a node's continuations before its own end
+    /// is longest first. `\p{RGI_Emoji}` is some 3,700 strings, which as a
+    /// list of alternatives cost a choice per string at every position.
+    fn class_set(&mut self, set: ClassSet, read: usize) -> Expr {
+        if set.strings.is_empty() {
+            let chars = self.close_case(set.chars);
+            return self.consume(chars, read);
+        }
+        let mut root = Trie::default();
+        for string in set.strings {
+            let mut node = &mut root;
+            for point in string {
+                node = node.children.entry(point).or_default();
+            }
+            node.terminal = true;
+        }
+        // A single character that begins a longer string ends at that
+        // string's first node instead of among the other single characters.
+        for (&point, child) in &mut root.children {
+            child.terminal |= set.chars.contains(point);
+        }
+        let starts = CharacterSet::from_ranges(
+            root.children
+                .keys()
+                .map(|&point| (point, point + 1))
+                .collect(),
+        );
+        let singles = set.chars.difference(&starts);
+        let mut closed = self.close_trie(root);
+        closed.leaves = closed.leaves.union(&self.close_case(singles));
+        trie_expr(closed, self.unicode_sets > read)
+    }
+
+    fn close_trie(&mut self, node: Trie) -> ClosedTrie {
+        let mut leaves = Vec::new();
+        let mut branches = Vec::new();
+        for (point, child) in node.children {
+            let set = self.close_case(CharacterSet::point(point));
+            if child.children.is_empty() {
+                leaves.extend(set.0);
+            } else {
+                branches.push((set, self.close_trie(child)));
+            }
+        }
+        ClosedTrie {
+            terminal: node.terminal,
+            branches,
+            leaves: CharacterSet::from_ranges(leaves),
+        }
+    }
+
     fn class_atom(&mut self) -> Result<ClassAtom, Error> {
         if self.eat(b'\\') {
             self.escape(true)
@@ -806,6 +1258,89 @@ impl Parser<'_> {
             set
         })
     }
+}
+
+const INVALID_PROPERTY: Error = Error::Syntax("invalid property name");
+
+/// What a `v` class names: single characters, and strings of any other
+/// length, folded under `i`.
+#[derive(Default)]
+struct ClassSet {
+    chars: CharacterSet,
+    strings: BTreeSet<Vec<u32>>,
+}
+
+impl ClassSet {
+    fn union(mut self, other: Self) -> Self {
+        self.chars = self.chars.union(&other.chars);
+        self.strings.extend(other.strings);
+        self
+    }
+
+    fn intersection(mut self, other: &Self) -> Self {
+        self.chars = self.chars.intersection(&other.chars);
+        self.strings.retain(|string| other.strings.contains(string));
+        self
+    }
+
+    fn difference(mut self, other: &Self) -> Self {
+        self.chars = self.chars.difference(&other.chars);
+        self.strings
+            .retain(|string| !other.strings.contains(string));
+        self
+    }
+}
+
+/// A class's strings by their code points; a node ends a string when
+/// `terminal`.
+#[derive(Default)]
+struct Trie {
+    terminal: bool,
+    children: std::collections::BTreeMap<u32, Self>,
+}
+
+/// A [`Trie`] with each edge closed over case: the edges that continue,
+/// and the union of those that only end a string.
+struct ClosedTrie {
+    terminal: bool,
+    branches: Vec<(CharacterSet, Self)>,
+    leaves: CharacterSet,
+}
+
+/// A trie's continuations, then its leaves, then its own end.
+fn trie_expr(node: ClosedTrie, unicode_data: bool) -> Expr {
+    let mut arms: Vec<Expr> = node
+        .branches
+        .into_iter()
+        .map(|(set, child)| {
+            let mut terms = vec![Expr::Consume { set, unicode_data }];
+            match trie_expr(child, unicode_data) {
+                Expr::Sequence(rest) => terms.extend(rest),
+                rest => terms.push(rest),
+            }
+            Expr::Sequence(terms)
+        })
+        .collect();
+    if !node.leaves.ranges().is_empty() || arms.is_empty() && !node.terminal {
+        arms.push(Expr::Consume {
+            set: node.leaves,
+            unicode_data,
+        });
+    }
+    if node.terminal {
+        arms.push(Expr::Empty);
+    }
+    if arms.len() == 1 {
+        arms.remove(0)
+    } else {
+        Expr::Alternatives(arms)
+    }
+}
+
+enum Operand {
+    Char(u32),
+    /// A set, and whether its syntax may contain strings.
+    Set(ClassSet, bool),
 }
 
 enum ClassAtom {
@@ -937,13 +1472,13 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
             'y' => STICKY,
             'i' => IGNORE_CASE,
             'u' => UNICODE,
-            'd' | 'm' | 's' | 'v' => {
+            'v' => UNICODE_SETS,
+            'd' | 'm' | 's' => {
                 unsupported.get_or_insert(flag);
                 match flag {
                     'd' => 4,
                     'm' => 16,
-                    's' => 32,
-                    _ => 128,
+                    _ => 32,
                 }
             }
             _ => return Err(Error::Syntax("invalid flag")),
@@ -960,7 +1495,7 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
         return Err(Error::Flag(flag));
     }
     let pattern = &token[1..end];
-    let unicode = flags & UNICODE != 0;
+    let unicode = flags & (UNICODE | UNICODE_SETS) != 0;
     let mut parser = Parser {
         units: pattern,
         at: 0,
@@ -972,6 +1507,7 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
             Canonicalization::Legacy
         }),
         unicode_sets: 0,
+        sets: flags & UNICODE_SETS != 0,
     };
     let expr = parser.alternatives(0)?;
     if parser.peek().is_some() {
@@ -1006,7 +1542,7 @@ pub fn literal(token: &JsText) -> Result<Matcher, Error> {
     // The prefilters search code units. Under `u` a character set is of
     // code points, so its search is for the units that can begin one.
     let image = |set: CharacterSet| {
-        if flags & UNICODE == 0 {
+        if flags & (UNICODE | UNICODE_SETS) == 0 {
             set
         } else {
             set.unit_image()

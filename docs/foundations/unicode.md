@@ -85,7 +85,11 @@ checker's lag recorded as known gaps.
      matcher. Under `i`, the compiler closes the sets over Unicode simple
      folding in `u` mode and over the legacy uppercase canonicalization
      otherwise. Both modes use the same set representation as case-sensitive
-     literals. A case-insensitive **backreference** requires a comparison of
+     literals. Under `v` and `i`, class set operations work on each
+     character's simple case folding, a complement is taken among the
+     characters folding leaves unchanged, and the class is closed over case
+     once it is complete, so `\P{Ll}` and `[^\p{Ll}]` agree there where under
+     `u` they do not. A case-insensitive **backreference** requires a comparison of
      captured text at run time, so a matcher that supports it needs the folding
      table. The literal matcher currently refuses backreferences.
    - A dynamic `new RegExp(...)` without `u`, `v` or `i` still parses group
