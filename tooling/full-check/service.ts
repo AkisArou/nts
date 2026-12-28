@@ -3414,7 +3414,8 @@ export type CountEffects = {
 
 /**
  * The maintenance count surveys the machine, sweeps approved leftovers and
- * counts again if it swept anything.
+ * counts again if it swept anything. Once the record is published, the
+ * published count's prune announcements are recorded.
  */
 export function countOnce(fx: CountEffects): { record: CountRecord; completed: boolean } {
   let result: CountResult;
@@ -3436,6 +3437,11 @@ export function countOnce(fx: CountEffects): { record: CountRecord; completed: b
   const counted = { at: fx.now().toISOString(), verdict: result.verdict, lines: [...result.red, ...result.notes] };
   for (const line of countLines(result)) fx.log(line);
   writeCount(fx.file, counted);
+  // A prune's wait starts only once a published count has named it.
+  if (completed && result.announce) {
+    try { result.announce({ at: Date.parse(counted.at), lines: counted.lines }); }
+    catch (error) { fx.log(`count: prune announcements not recorded (${message(error)})`); }
+  }
   return { record: counted, completed };
 }
 
@@ -3823,7 +3829,7 @@ function countEffects(layout: Layout): CountEffects {
       catch(error){held={error:message(error)};}
       return countMachine({ ...gather(ROOT, undefined, undefined, readHeld), held });
     },
-    sweep: removable => sweepLeftovers(removable, join(homedir(), ".cache")),
+    sweep: removable => sweepLeftovers(removable, join(homedir(), ".cache"), hostObservations()),
     stopSlices: stoppable => stopCountedSlices(stoppable),
     file: layout.count,
     swept: () => versionedRecord(layout.countSweep, 1, { version: 1, at: now().toISOString() }),

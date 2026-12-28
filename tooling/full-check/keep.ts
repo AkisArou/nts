@@ -2,7 +2,7 @@
 import {readFileSync,readdirSync,lstatSync} from 'node:fs';
 import {join,isAbsolute,posix,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {acceptedRevisionData,type AcceptedRevision} from '../gate/accepted-revision-data.ts';
+import {acceptedRevisionData,type AcceptedRevision,type RevisionContent} from '../gate/accepted-revision-data.ts';
 export type FolderStat = (path:string)=>{isDirectory():boolean;isSymbolicLink():boolean;mtimeMs:number};
 export type TargetLock={path:string;owner:string};
 export type TargetDeclaration=string|{tree:string;lock:TargetLock};
@@ -175,7 +175,8 @@ export function linkedRecordPaths(record:CitingRecord):string[]{
     if(!target||/^[a-z][a-z0-9+.-]*:/i.test(target)||target.startsWith('/'))continue;
     let decoded:string;try{decoded=decodeURIComponent(target);}catch{continue;}
     const path=posix.normalize(posix.join(posix.dirname(record.path),decoded));
-    if(/^(docs|results)\/[^/]/.test(path)&&!path.split('/').includes('..'))found.add(path);
+    // A link to a directory (a trailing slash) carries no citation.
+    if(/^(docs|results)\/[^/]/.test(path)&&!path.endsWith('/')&&!path.split('/').includes('..'))found.add(path);
   }
   return [...found].sort();
 }
@@ -189,16 +190,61 @@ export function readCitingRecords(reader:AcceptedRevision,folder:string,cache:st
   if('error' in records)return records;
   if('error' in results)return results;
   const citing=[...records,...results].filter(record=>scratchRecordCitations(record.text,cache).includes(folder));
+  const linked=readLinkedRecords(reader,citing);
+  return 'error' in linked?linked:[...citing,...linked];
+}
+
+/** One hop of the committed files these records link (linkedRecordPaths),
+ * each read once and named by the record that linked it first. `read` holds
+ * the texts already read from this reader's revision, shared by callers that
+ * follow the links of many folders. A link to a path main does not hold, a
+ * directory or a binary blob carries no citation; a blob main holds but Git
+ * cannot read is unreadable, so what it might cite is never taken as
+ * uncited. */
+export function readLinkedRecords(reader:AcceptedRevision,citing:readonly CitingRecord[],read=new Map<string,string|null>()):CitingRecord[]|Unreadable{
   const seen=new Set(citing.map(record=>record.path)),linked:CitingRecord[]=[];
   for(const record of citing)for(const path of linkedRecordPaths(record)){
     if(seen.has(path))continue;
     seen.add(path);
-    const text=path.startsWith('docs/')?reader.within(DOCS,path.slice('docs/'.length)):reader.within(RESULTS,path.slice('results/'.length));
-    // A link to a missing file, a directory or a binary blob carries no citation.
-    if(typeof text!=='string'||text.slice(0,1<<16).includes('\0'))continue;
-    linked.push({path,text,linkedFrom:record.path});
+    let text=read.get(path);
+    if(text===undefined){
+      const found=path.startsWith('docs/')
+        ?linkedText(path,inner=>reader.listing(DOCS,[inner]),inner=>reader.within(DOCS,inner),path.slice('docs/'.length))
+        :linkedText(path,inner=>reader.listing(RESULTS,[inner]),inner=>reader.within(RESULTS,inner),path.slice('results/'.length));
+      if(typeof found==='object'&&found!==null)return {error:`${path}, linked from ${record.path}: ${found.error}`};
+      text=found;
+      read.set(path,text);
+    }
+    if(text!==null)linked.push({path,text,linkedFrom:record.path});
   }
-  return [...citing,...linked];
+  return linked;
+}
+
+/** The text of a linked committed file, null when main holds no text blob
+ * there, or why it could not be read. */
+function linkedText(path:string,listing:(inner:string)=>RevisionContent,within:(inner:string)=>RevisionContent,inner:string):string|null|Unreadable{
+  const listed=listing(inner);
+  if(typeof listed!=='string')return listed;
+  // ls-tree names the blob itself, nothing for a path main does not hold, or
+  // for a directory the blobs below it; any other answer (a quoted name) is
+  // not understood, so it is unreadable.
+  const lines=listed.split('\n').filter(Boolean),named=(line:string)=>line.slice(line.indexOf('\t')+1);
+  const own=lines.find(line=>named(line)===path);
+  if(!own){
+    if(lines.every(line=>named(line).startsWith(path+'/')))return null;
+    return {error:`git ls-tree answered ${JSON.stringify(lines[0]!.slice(0,200))}`};
+  }
+  if(!/^100(644|755) blob /.test(own))return null;
+  const blob=within(inner);
+  if(typeof blob!=='string')return blob;
+  return blob.slice(0,1<<16).includes('\0')?null:blob;
+}
+
+/** Brace alternatives, as a shell expands them; an unbalanced brace is literal. */
+export function expandBraces(text:string):string[]{
+  const m=/\{([^{}]*,[^{}]*)\}/.exec(text);
+  if(!m)return [text];
+  return m[1]!.split(',').flatMap(choice=>expandBraces(text.slice(0,m.index)+choice+text.slice(m.index+m[0].length)));
 }
 
 /** Every SHA-256 any committed file of docs/ or results/ gives, with where it
@@ -262,10 +308,53 @@ export function jsonStrings(text:string):JsonString[]|null{
 }
 
 const TRAILING=/[.,;:)\]}>*!?'"]$/;
-function variants(raw:string):string[]{
+/** A spelling and the spellings left by stripping its trailing punctuation one character at a time. */
+export function variants(raw:string):string[]{
   const out=[raw];let s=raw;
   while(s.length>0&&TRAILING.test(s)){s=s.slice(0,-1);out.push(s);}
   return out;
+}
+
+const WORD=/[^\s`"'|(),;<>[\]]+/g;
+const DIGEST=/(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])/g;
+
+/** The paths `text` names after `folder`, in any home or cache spelling,
+ * relative to the folder ('' for the folder itself), with where each starts. */
+export function absoluteSpellings(text:string,folder:string):{path:string;start:number}[]{
+  const out:{path:string;start:number}[]=[];
+  const escaped=folder.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  for(const m of text.matchAll(new RegExp(escaped+'(?![0-9])(/[^\\s`"\'<>|\\\\]*)?','g'))){
+    const next=text[m.index+folder.length];
+    if(next!==undefined&&next!=='/'&&!/[\s`"'<>),;:\]}.]/.test(next))continue;
+    out.push({path:(m[1]??'').replace(/^\/+/,''),start:m.index});
+  }
+  return out;
+}
+
+/** Every quoted spelling, trimmed: backtick spans, JSON strings (or, outside
+ * JSON, double-quoted strings) and table cells, with where each starts. */
+function quotedSpellings(text:string,strings:JsonString[]|null,visit:(raw:string,start:number,slot?:JsonSlot)=>void):void{
+  const quoted=(raw:string,start:number)=>{const t=raw.trim();if(t)visit(t,start+raw.indexOf(t));};
+  for(const m of text.matchAll(/`([^`\n]+)`/g))quoted(m[1]!,m.index+1);
+  if(strings)for(const string of strings){const t=string.value.trim();if(t&&!/\n/.test(t))visit(t,string.start,string.slot);}
+  else for(const m of text.matchAll(/"([^"\\\n]+)"/g))quoted(m[1]!,m.index+1);
+  for(let start=0;start<=text.length;){
+    const end=text.indexOf('\n',start),stop=end<0?text.length:end,body=text.slice(start,stop);
+    if(/^\s*\|/.test(body)){let at=0;for(const cell of body.split('|')){quoted(cell.replace(/`/g,' '),start+at);at+=cell.length+1;}}
+    if(end<0)break;
+    start=end+1;
+  }
+}
+
+/** What citationTokens reads from `text` for any folder, without positions:
+ * its quoted and word spellings and its digests. A reader of many folders
+ * reads a text once. */
+export function textSpellings(text:string):{relative:Set<string>;digests:Set<string>}{
+  const relative=new Set<string>(),digests=new Set<string>();
+  quotedSpellings(text,jsonStrings(text),raw=>relative.add(raw));
+  for(const m of text.matchAll(WORD))relative.add(m[0]);
+  for(const m of text.matchAll(DIGEST))digests.add(m[0].toLowerCase());
+  return {relative,digests};
 }
 
 /** The spellings of `text` that may cite inside `folder`, and its digests. */
@@ -286,24 +375,12 @@ export function citationTokens(text:string,folder:string):CitationText{
     while(lo<hi){const mid=(lo+hi+1)>>1;if(strings[mid]!.start<=at)lo=mid;else hi=mid-1;}
     const s=strings[lo];return s&&s.start<=at&&at<=s.end?s.slot:undefined;
   };
-  const escaped=folder.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  for(const m of text.matchAll(new RegExp(escaped+'(?![0-9])(/[^\\s`"\'<>|\\\\]*)?','g'))){
-    const next=text[m.index+folder.length];
-    if(next!==undefined&&next!=='/'&&!/[\s`"'<>),;:\]}.]/.test(next))continue;
-    add('absolute',(m[1]??'').replace(/^\/+/,''),m.index);
-  }
+  for(const {path,start} of absoluteSpellings(text,folder))add('absolute',path,start);
   if(strings)for(const token of tokens){const slot=slotAt(token.start);if(slot)token.slot=slot;}
-  const quoted=(raw:string,start:number)=>{const t=raw.trim();if(t)add('quoted',t,start+raw.indexOf(t));};
-  for(const m of text.matchAll(/`([^`\n]+)`/g))quoted(m[1]!,m.index+1);
-  if(strings)for(const string of strings){const t=string.value.trim();if(t&&!/\n/.test(t))add('quoted',t,string.start,string.slot);}
-  else for(const m of text.matchAll(/"([^"\\\n]+)"/g))quoted(m[1]!,m.index+1);
-  for(let line=0;line<lineStarts.length;line++){
-    const body=lineText(line);if(!/^\s*\|/.test(body))continue;
-    let at=0;for(const cell of body.split('|')){quoted(cell.replace(/`/g,' '),lineStarts[line]!+at);at+=cell.length+1;}
-  }
-  for(const m of text.matchAll(/[^\s`"'|(),;<>[\]]+/g))add('word',m[0],m.index);
+  quotedSpellings(text,strings,(raw,start,slot)=>add('quoted',raw,start,slot));
+  for(const m of text.matchAll(WORD))add('word',m[0],m.index);
   const digests:DigestMark[]=[];
-  for(const m of text.matchAll(/(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])/g))
+  for(const m of text.matchAll(DIGEST))
     digests.push({value:m[0].toLowerCase(),start:m.index,line:index(lineStarts,m.index),paragraph:index(paragraphStarts,m.index),...(strings&&slotAt(m.index)?{slot:slotAt(m.index)!}:{})});
   return {tokens,digests,json:strings!==null};
 }

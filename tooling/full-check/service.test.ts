@@ -9382,7 +9382,7 @@ test("a stop when a held count probe is consumed keeps its evidence past sweep a
   const removable = count(input, { "nts-full-check": readKeep()["nts-full-check"]! }).removable.find(candidate => candidate.path === retained);
   assert.ok(removable, "the run is an aged candidate in a sweep plan without references");
   input.fullCheckRuns!.references = references;
-  assert.match(sweep([removable], cache)[0]!, /^kept .*controller's held culprit search$/);
+  assert.match(sweep([removable], cache, { wallNow: () => now })[0]!, /^kept .*controller's held culprit search$/);
   assert.ok(existsSync(retained));
 });
 

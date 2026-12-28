@@ -46,6 +46,8 @@ export type Layout = {
   upkeep: string;
   /** Durable receipts for the sweep's issue scratch removals. */
   issueScratchReceipts: string;
+  /** The cited folders' build output a count announced, before a later count's sweep prunes it. */
+  issueScratchAnnounced: string;
   /** Latest daily holder sizes, published atomically for the hourly count. */
   diskCensus: string;
   /** The hourly count's index of the pins open issues' scratch cites (agent-pins.ts). */
@@ -82,6 +84,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     countSweep: join(home, "count-sweep.json"),
     upkeep: join(home, "upkeep"),
     issueScratchReceipts: join(home, "issue-scratch-receipts"),
+    issueScratchAnnounced: join(home, "issue-scratch-announced"),
     diskCensus: join(home, "disk-census.json"),
     pinCitations: join(home, "pin-citations.json"),
     counts: join(home, "counts"),

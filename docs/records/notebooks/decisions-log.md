@@ -6786,3 +6786,25 @@ alone. #1844's worker queued about two hours over three attempts for a dry
 run, and #1841's more than 34 minutes, before the landing ran the same
 steps at its own rank. Both commands remain diagnosis tools.
 [Workflow](../../workflow.md#decisions)
+## A cited closed issue's scratch loses its regenerable build output (12-28)
+
+On 12-28 a culprit-search core stalled for about an hour below the 40 GiB disk
+floor while closed issues' scratch was kept whole for one cited file (#1740:
+16 GiB of uncited objects and executables). The owner's deletion kind 15
+(12-27: regenerable build output of closed issues may go without asking) is
+now automated in the hourly sweep (#1840). The coordinator approved the design
+with these terms:
+- Build output is told by content, never by name.
+- Citations count by path and by SHA-256.
+- A cited folder is never removed whole.
+- The receipt is written before anything goes, and each entry's identity is
+  checked again before it is removed.
+- Unknown state keeps the folder.
+- Dry first: a count announces each entry, and only a later count's sweep
+  removes it.
+
+Emitted C or IR with no object beside it stays: text is often the evidence a
+record reads. Review then required each removal to check the entry's physical
+ancestry, a cargo target's whole inventory, and the same-directory rule at the
+moment of removal. It also required that an unreadable linked companion keeps
+the folder. [Workflow](../../workflow.md#decisions)

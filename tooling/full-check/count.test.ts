@@ -44,6 +44,7 @@ import {scratchRepo} from '../landing/scratch-repo.ts';
 import {prepareMeasurementCode} from './controller.ts';
 
 const NOW = Date.parse("2026-11-06T12:00:00Z");
+const CLOCK = { wallNow: () => NOW };
 const DAY = 86_400_000;
 const MAIN = "a".repeat(40), VERIFIED = "b".repeat(40), OTHER = "c".repeat(40);
 
@@ -584,7 +585,7 @@ test("a name that is not UTF-8 is walked by its bytes: the sweep removes its fol
   mkdirSync(join(cache, "nts-messages/run-bytes/captured"), { recursive: true });
   writeFileSync(raw("nts-messages/run-bytes/captured"), "x");
   chmodSync(join(cache, "nts-messages/run-bytes/captured"), 0o500);
-  assert.deepEqual(sweep([{ path: join(cache, "nts-messages/run-bytes"), why: "old" }], cache), ["swept ~/.cache/nts-messages/run-bytes: old"]);
+  assert.deepEqual(sweep([{ path: join(cache, "nts-messages/run-bytes"), why: "old" }], cache, CLOCK), ["swept ~/.cache/nts-messages/run-bytes: old"]);
   assert.equal(existsSync(join(cache, "nts-messages/run-bytes")), false);
   // A stopped run's folder past its age, whose only fresh file has such a name: a run may still write it.
   mkdirSync(join(cache, "nts-messages/still-written-bytes"));
@@ -616,7 +617,7 @@ test("a stopped run's link to a shared store is its own entry: a fresh file behi
   const removable = count(input(t, { cache }), KEEP).removable.map(one => one.path);
   assert.ok(removable.includes(join(cache, "nts-messages/run-linked")), "a link's target is not walked");
   assert.ok(!removable.includes(join(cache, "nts-messages/run-written")), "a fresh file of the folder's own keeps it");
-  assert.deepEqual(sweep([{ path: join(cache, "nts-messages/run-linked"), why: "old" }], cache), ["swept ~/.cache/nts-messages/run-linked: old"]);
+  assert.deepEqual(sweep([{ path: join(cache, "nts-messages/run-linked"), why: "old" }], cache, CLOCK), ["swept ~/.cache/nts-messages/run-linked: old"]);
   assert.ok(existsSync(join(shared, ".git/FETCH_HEAD")), "the sweep removes the link, never what it points to");
 });
 
@@ -645,7 +646,7 @@ test("the sweep removes real folders inside the cache, read-only ones too, and k
     { path: join(cache, "nts-messages/run-old"), why: "old" },
     { path: join(cache, "nts-messages/run-link"), why: "a link" },
     { path: outside, why: "outside" },
-  ], cache);
+  ], cache, CLOCK);
   assert.deepEqual(lines.map(line => line.replace(/: .*$/, "")), [
     "swept ~/.cache/nts-messages/run-old", "kept ~/.cache/nts-messages/run-link", `kept ~/.cache/${join("..", outside.split("/").pop()!)}`]);
   assert.match(lines[1]!, /not a real folder$/);
@@ -1286,7 +1287,7 @@ test("an aged leftover with a closed folder is one named line, still counted, an
   assert.deepEqual(named, ["~/.cache/nts-messages/closed-run: 1 folder(s) closed to their owner (~/.cache/nts-messages/closed-run/tmp/unreadable); the sweep makes them removable"]);
   const rows = result.removable.filter(one => one.path === closedRun || one.path === readableRun);
   assert.deepEqual(rows.map(one => one.path).sort(), [closedRun, readableRun].sort(), "both are removable");
-  const swept = sweep(rows, cache);
+  const swept = sweep(rows, cache, CLOCK);
   assert.ok(swept.some(line => line.startsWith("swept ~/.cache/nts-messages/closed-run: ") && line.endsWith("; made removable: ~/.cache/nts-messages/closed-run/tmp/unreadable")), swept.join("\n"));
   assert.ok(swept.some(line => /^swept ~\/\.cache\/nts-messages\/readable-run: left by tooling\/messages\.ts [0-9.]+ days ago$/.test(line)), swept.join("\n"));
   assert.equal(existsSync(closedRun), false); assert.equal(existsSync(readableRun), false);
@@ -1315,7 +1316,7 @@ test("a sweep that cannot reopen a closed folder keeps it by name, and the recou
   const rows = count(input(t, { cache, now: later }), KEEP).removable.filter(one => one.path === run);
   assert.equal(rows.length, 1);
   const refused = (path: string) => makeRemovable(path, () => { throw Object.assign(new Error("EPERM: operation not permitted, chmod"), { code: "EPERM" }); });
-  assert.deepEqual(sweep(rows, cache, undefined, refused), ["kept ~/.cache/nts-messages/unopenable-run: EPERM: operation not permitted, chmod"]);
+  assert.deepEqual(sweep(rows, cache, CLOCK, undefined, refused), ["kept ~/.cache/nts-messages/unopenable-run: EPERM: operation not permitted, chmod"]);
   assert.equal(modeOf(join(run, "tmp/unreadable")), 0);
   const recount = count(input(t, { cache, now: later }), KEEP);
   assert.notEqual(recount.verdict, "INSTRUMENT");
@@ -1370,7 +1371,7 @@ test("counterexample: an agent's pin cited only in an open issue's comment stays
   const uncited = count(pinInput(t, cache, { readOpenIssues: ghIssues("a comment that names no pin") }), KEEP);
   assert.equal(removes(uncited), true);
   assert.match(pinLine(uncited), /the sweep removes it$/);
-  assert.deepEqual(sweep(uncited.removable.filter(one => one.path.endsWith(PIN)), cache).map(line => line.replace(/ \([0-9.]+ MiB\)/, "")),
+  assert.deepEqual(sweep(uncited.removable.filter(one => one.path.endsWith(PIN)), cache, CLOCK).map(line => line.replace(/ \([0-9.]+ MiB\)/, "")),
     [`swept ~/.cache/nts-pins/${PIN}: an agent's pin, unchanged and unused for 3 days, cited by no open issue, file on main, open issue's branch or scratch, or run; at removal: uncited, unused and unchanged; neither main's, verified's nor held`]);
   assert.equal(existsSync(join(cache, "nts-pins", PIN)), false);
 });
@@ -1643,7 +1644,7 @@ test("the sweep reads every guard again: a new comment, verified moving onto it,
     const rows = result.removable.filter(one => one.path.endsWith(PIN));
     assert.equal(rows.length, 1);
     change(state);
-    const [line] = sweep(rows, cache);
+    const [line] = sweep(rows, cache, CLOCK);
     assert.match(line!, /^kept ~\/\.cache\/nts-pins\/4c1a2b3c4d5e: /);
     assert.match(line!, kept);
     assert.equal(existsSync(join(cache, "nts-pins", PIN)), true);

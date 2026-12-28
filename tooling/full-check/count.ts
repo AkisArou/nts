@@ -1,5 +1,6 @@
 import {readKeep,declaredTargets,FULL_CHECK_RUN_NAME,issueScratchNumber,type Keep,type DeclaredTarget} from './keep.ts';
-import {judgeIssueScratch,liveIssueScratch,type IssueFolder,type IssueScratchObservations,type IssueScratchRemoval} from './issue-scratch.ts';
+import {judgeIssueScratch,liveAnnouncements,liveIssueScratch,type IssueFolder,type IssueScratchObservations,type IssueScratchPrune,type IssueScratchRemoval,type PruneAnnouncements,type Publication} from './issue-scratch.ts';
+import type {Output} from './build-output.ts';
 import {once,readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
 import {settled,UnreadableEntry} from './settled.ts';
 import {liveRunRetention,newestRun,type RunCitations,type RunRetention} from './run-retention.ts';
@@ -10,7 +11,7 @@ import {durableRecord} from '../gate/durable-record.ts';
 import {censusAge,describeFullCheckDiskWait,ntsCacheName,readDiskCensus,STALE_CENSUS_MS,type DiskCensus,type ReportedDiskWait} from './disk-census.ts';
 import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
-import {listedCgroupPopulated} from '../gate/host-observations.ts';
+import {listedCgroupPopulated,type HostObservations} from '../gate/host-observations.ts';
 import {rankHierarchySlice} from '../gate/scopes/bound-slice.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {classifyPin,judgeAgentPins,liveAgentPins,type AgentPin,type AgentPinObservations} from './agent-pins.ts';
@@ -23,7 +24,8 @@ import {classifyPin,judgeAgentPins,liveAgentPins,type AgentPin,type AgentPinObse
 // its own unused compiler pins, workers' pins three days unused that nothing
 // cites (agent-pins.ts), aged gate logs, full-check run folders past
 // their declared age, and issue scratch three days after its issue closed
-// when nothing cites it (issue-scratch.ts). It stops an empty nts slice
+// when nothing cites it, or only its regenerable build output outside the
+// cited paths when something does (issue-scratch.ts). It stops an empty nts slice
 // bound to no active unit by name.
 //
 //   node tooling/full-check/count.ts          the lines, exit 0 green, 1 red, 2 not counted
@@ -104,6 +106,8 @@ export type CountInput = {
   readOpenIssues?: () => readonly OpenIssueText[];
   /** What the issue-scratch kind reads (issue-scratch.ts); absent keeps every closed issue's folder. */
   issueScratch?: IssueScratchObservations;
+  /** Where a count announces a cited folder's build output before a later count's sweep removes it. */
+  pruneAnnouncements?: PruneAnnouncements;
   worktrees: Worktree[];
   /** The shared checkout, ~/Projects/nts. */
   shared: string;
@@ -144,11 +148,16 @@ export type CountInput = {
 export type SweepShared = <T>(read: () => T) => T;
 export type PrepareSweep = (shared: SweepShared) => (path: string) => void;
 /** `prepareSweep` reads shared facts once per sweep and tests them for each path.
- * `recheck` reads live facts again just before removal. Either can refuse. */
-export type Removable = { path: string; why: string; prepareSweep?: PrepareSweep; recheck?: () => string | IssueScratchRemoval };
+ * `recheck` reads live facts again just before removal. Either can refuse.
+ * A `prune` keeps the folder and removes only the entries its recheck names. */
+export type Removable = { path: string; why: string; prepareSweep?: PrepareSweep } & (
+  | { prune?: undefined; recheck?: () => string | IssueScratchRemoval }
+  | { prune: true; recheck: () => IssueScratchPrune });
 /** A slice the count found empty and bound to no active unit: the sweep stops it by name. */
 export type Stoppable = { unit: string; why: string };
-export type CountResult = { verdict: "PASS" | "FAIL" | "INSTRUMENT"; red: string[]; notes: string[]; notices?: string[]; removable: Removable[]; stoppable: Stoppable[] };
+export type CountResult = { verdict: "PASS" | "FAIL" | "INSTRUMENT"; red: string[]; notes: string[]; notices?: string[]; removable: Removable[]; stoppable: Stoppable[];
+  /** Records the prune announcements this count's published report shows (issue-scratch.ts): call it only once the report is written, with its time and lines. */
+  announce?: (published: Publication) => void };
 
 const EXEMPT = new Set(["main", "verified"]);
 const DAY = 86_400_000;
@@ -597,7 +606,8 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
 
 const cacheRoots = (input: CountInput) => folders(input.cache, input.folderStat).filter(entry => ntsCacheName(entry.name));
 
-function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): void {
+/** Returns the issue-scratch kind's announcements, recorded once the count is published. */
+function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): ((published: Publication) => void) | undefined {
   const readOpenIssues=input.readOpenIssues??(()=>{throw Error('open issue citations unavailable (not observed)');});
   const context: Context = { cache: input.cache, main: input.main, verified: input.verified, held: input.held ?? [], now: input.now, root: input.root, plan: input.plan, folderStat: input.folderStat,
     issues:input.issues,fullCheckRuns:input.fullCheckRuns,...(input.agentPins?{agentPins:input.agentPins}:{}),openIssues:once(readOpenIssues),readOpenIssues,issueFolders:[] };
@@ -609,13 +619,14 @@ function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[]
     else red.push(...judgeFolder(entry, rule, context, removable,notes,notices));
   }
   const issues=judgeIssueScratch(context.issueFolders,{now:input.now,display:path=>display(path,context),open:input.issues,
-    openIssues:context.openIssues,readOpenIssues,...(input.issueScratch?{observe:input.issueScratch}:{})});
-  red.push(...issues.red);notes.push(...issues.notes);notices.push(...issues.notices);removable.push(...issues.removable);
+    openIssues:context.openIssues,readOpenIssues,...(input.issueScratch?{observe:input.issueScratch}:{}),...(input.pruneAnnouncements?{announcements:input.pruneAnnouncements}:{})});
+  red.push(...issues.red);notes.push(...issues.notes);notices.push(...issues.notices);removable.push(...issues.removable,...issues.prunable);
   targetLines(input, keep, context, red, notes, notices);
   incrementalLines(input, keep, context, red, notes);
   red.push(...nodeTestRoots(input, context));
   const pins=binaryPinDiagnostics(join(input.cache,"nts-gate","bin-v2"),input.pinOwnerObservation);
   red.push(...pins.warnings);notices.push(...pins.notices);
+  return issues.announce;
 }
 
 function censusTime(at:string,now:number):string {
@@ -759,7 +770,9 @@ function survey(input: CountInput, addCacheLines: (red: string[], notes: string[
 }
 
 export function count(input: CountInput, keep: Record<string, Keep> = readKeep()): CountResult {
-  return survey(input, (red, notes, notices, removable) => cacheLines(input, keep, red, removable, notes, notices));
+  let announce: ((published: Publication) => void) | undefined;
+  const result = survey(input, (red, notes, notices, removable) => { announce = cacheLines(input, keep, red, removable, notes, notices); });
+  return announce ? { ...result, announce } : result;
 }
 
 /** The hourly observations require no citation search, recursive walk or removal. */
@@ -781,9 +794,12 @@ function allocatedBytes(path: string): number {
   return bytes;
 }
 
+/** The owned wall clock a receipt's stamps are read from. */
+type WallClock = Pick<HostObservations, "wallNow">;
+
 /** Publish the authorization before touching the folder. A receipt with no
  * removal time records an attempt whose completion is unknown. */
-function beginIssueScratchRemoval(cache: string, path: string, checked: IssueScratchRemoval, publishReceipt: typeof durableRecord): () => string {
+function beginIssueScratchRemoval(cache: string, path: string, checked: IssueScratchRemoval, clock: WallClock, publishReceipt: typeof durableRecord): () => string {
   const file = join(fullCheckLayout(cache).issueScratchReceipts, `${randomUUID()}.json`);
   const { issue, state, citations, reason } = checked;
   const record = {
@@ -794,16 +810,64 @@ function beginIssueScratchRemoval(cache: string, path: string, checked: IssueScr
     citations,
     reason,
     actor: { uid: process.getuid?.(), pid: process.pid },
-    authorizedAt: new Date().toISOString(),
+    authorizedAt: new Date(clock.wallNow()).toISOString(),
     removedAt: null,
   };
   try { publishReceipt(file, record); }
   catch (error) { throw new Error(`could not write removal receipt ${file}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
   return () => {
-    try { publishReceipt(file, { ...record, removedAt: new Date().toISOString() }); }
+    try { publishReceipt(file, { ...record, removedAt: new Date(clock.wallNow()).toISOString() }); }
     catch (error) { return `; could not complete removal receipt ${file}: ${error instanceof Error ? error.message : String(error)}`; }
     return `; receipt ${file}`;
   };
+}
+
+/** Publish the prune's whole list, each entry with its kind, size and time,
+ * before any of it is removed; the completion names what was removed. */
+function beginIssueScratchPrune(cache: string, path: string, checked: IssueScratchPrune, clock: WallClock, publishReceipt: typeof durableRecord): (removed: readonly string[], failure?: string) => string {
+  const file = join(fullCheckLayout(cache).issueScratchReceipts, `${randomUUID()}.json`);
+  const { issue, state, citations, reason, cited, kept, remove } = checked;
+  const record = {
+    version: 1,
+    action: "prune-build-output",
+    deletionKind: checked.deletionKind,
+    path,
+    issue,
+    state: { ...state, closedAt: new Date(state.closedAt).toISOString() },
+    citations,
+    cited,
+    // Every build output a citation keeps, and how: by name, through a link, or by its digest.
+    kept: kept.map(output => ({ path: output.path, kind: output.kind, ...output.kept })),
+    reason,
+    entries: remove.map(output => ({ path: output.path, kind: output.kind, bytes: output.bytes, mtime: new Date(output.mtimeMs).toISOString() })),
+    actor: { uid: process.getuid?.(), pid: process.pid },
+    authorizedAt: new Date(clock.wallNow()).toISOString(),
+    removedAt: null,
+    removed: null,
+  };
+  try { publishReceipt(file, record); }
+  catch (error) { throw new Error(`could not write removal receipt ${file}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
+  return (removed, failure) => {
+    try { publishReceipt(file, { ...record, removedAt: failure === undefined ? new Date(clock.wallNow()).toISOString() : null, removed, ...(failure === undefined ? {} : { failure }) }); }
+    catch (error) { return `; could not complete removal receipt ${file}: ${error instanceof Error ? error.message : String(error)}`; }
+    return `; receipt ${file}`;
+  };
+}
+
+/** Remove a prune's entries one at a time, each checked unchanged just before (build-output.ts). */
+function prune(path: string, shown: string, why: string, checked: IssueScratchPrune, cache: string, clock: WallClock, publishReceipt: typeof durableRecord): string {
+  const finish = beginIssueScratchPrune(cache, path, checked, clock, publishReceipt);
+  const removed: Output[] = [];
+  const paths = () => removed.map(output => output.path);
+  try {
+    checked.assertFolder();
+    checked.removeAll(removed);
+  } catch (error) {
+    const failure = error instanceof Error ? error.message : String(error);
+    return `kept ${shown}: ${removed.length} of ${checked.remove.length} build outputs removed, then ${failure}${finish(paths(), failure)}`;
+  }
+  const bytes = removed.reduce((sum, output) => sum + output.bytes, 0);
+  return `pruned ${shown} (${removed.length} build outputs, ${(bytes / 2 ** 20).toFixed(1)} MiB): ${why}; at removal: ${checked.reason}${finish(paths())}`;
 }
 
 /**
@@ -813,9 +877,11 @@ function beginIssueScratchRemoval(cache: string, path: string, checked: IssueScr
  * gate's own temporary folders are removed with. A folder with a recheck
  * reads its facts again first, and its line names its size and those facts.
  * Issue scratch publishes a durable receipt, then checks the folder again.
- * Returns a line per folder, removed or kept with the reason.
+ * A prune removes only the build output its recheck lists, after its receipt.
+ * A receipt's stamps come from `clock`, the owned wall clock, each read when
+ * its step happens. Returns a line per folder, removed, pruned or kept with the reason.
  */
-export function sweep(removable: readonly Removable[], cache: string, publishReceipt = durableRecord, reopen: (path: string) => void = makeRemovable): string[] {
+export function sweep(removable: readonly Removable[], cache: string, clock: WallClock, publishReceipt = durableRecord, reopen: (path: string) => void = makeRemovable): string[] {
   const guards = new Map<PrepareSweep, (path: string) => void>();
   const reads = new Map<() => unknown, () => unknown>();
   const shared: SweepShared = <T>(read: () => T): T => {
@@ -828,18 +894,21 @@ export function sweep(removable: readonly Removable[], cache: string, publishRec
     try{guards.set(prepareSweep,prepareSweep(shared));}
     catch(error){guards.set(prepareSweep,()=>{throw error;});}
   }
-  return removable.map(({ path, why, prepareSweep, recheck }) => {
+  return removable.map(row => {
+    const { path, why, prepareSweep } = row;
     const shown = `~/.cache/${relative(cache, path)}`, part = relative(cache, path);
     try {
       if (!part || part.startsWith("..") || isAbsolute(part)) throw new Error("outside ~/.cache");
       const info = lstatSync(path);
       if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("not a real folder");
       if(prepareSweep)guards.get(prepareSweep)!(path);
+      if (row.prune) return prune(path, shown, why, row.recheck(), cache, clock, publishReceipt);
+      const { recheck } = row;
       // Size before validating and authorizing the removal.
       const size = recheck === undefined ? "" : ` (${(allocatedBytes(path) / 2 ** 20).toFixed(1)} MiB)`;
       const observed = recheck?.();
       const issue = typeof observed === "object" ? observed : undefined;
-      const finish = issue ? beginIssueScratchRemoval(cache, path, issue, publishReceipt) : undefined;
+      const finish = issue ? beginIssueScratchRemoval(cache, path, issue, clock, publishReceipt) : undefined;
       issue?.assertFolder();
       reopen(path);
       rmSync(path, { recursive: true });
@@ -986,6 +1055,7 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
       return result.out;
     }),
     issueScratch:liveIssueScratch(repo),
+    pruneAnnouncements:liveAnnouncements(fullCheckLayout(cache).issueScratchAnnounced),
     fullCheckRuns:liveRunRetention(repo,fullCheckLayout(cache)),
     agentPins:liveAgentPins(repo,cache,readHeld),
     worktrees: parseWorktrees(git(["worktree", "list", "--porcelain"])),

@@ -13,6 +13,7 @@ import {controllerRunReferences,liveRunRetention,type RunRetention} from './run-
 import {emptyState,readState,writeState,type RunRecord} from './state.ts';
 
 const NOW=Date.parse('2026-11-29T12:00:00Z'), DAY=86_400_000;
+const CLOCK={wallNow:()=>NOW};
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const KEEP={'nts-full-check':readKeep()['nts-full-check']!};
 const at=(path:string,age:number)=>{const time=new Date(NOW-age*DAY);utimesSync(path,time,time);};
@@ -74,7 +75,7 @@ test('the hourly sweep removes only settled old runs and names every protected o
   };
   const counted=f.count();
   assert.deepEqual(counted.removable.map(row=>row.path),[bench,obsolete]);
-  const swept=sweep(counted.removable,f.cache);
+  const swept=sweep(counted.removable,f.cache,CLOCK);
   assert.match(swept[0]!,/swept .*bench-abc123.*uncited, unreferenced, unused and settled/);
   assert.match(swept[1]!,/swept .*cited-obsolete.*uncited, unreferenced, unused and settled/);
   const recounted=f.count(), lines=countLines(recounted).join('\n');
@@ -112,7 +113,7 @@ test('the sweep rechecks age, citations, link, state, directory identity and own
       case 'replacement': renameSync(old,join(f.cache,'original'));f.run('old');break;
       case 'unreadable': f.retention.citations=()=>{throw Error('GitHub offline');};break;
     }
-    assert.match(sweep(counted.removable,f.cache)[0]!,/^kept .*\/old:/,change);
+    assert.match(sweep(counted.removable,f.cache,CLOCK)[0]!,/^kept .*\/old:/,change);
     assert.equal(readFileSync(join(old,'summary.json'),'utf8'),'{}',change);
   }
 });
@@ -132,14 +133,14 @@ test('the sweep reads citations once for the batch and rereads local references 
   assert.equal(referenceReads,1);
 
   offline=true;
-  const kept=sweep(counted.removable,f.cache);
+  const kept=sweep(counted.removable,f.cache,CLOCK);
   assert.deepEqual(kept.map(line=>line.split(': ').at(-1)),['GitHub offline','GitHub offline']);
   assert.equal(citationReads,2);
   assert.equal(referenceReads,1);
   assert.ok(existsSync(old)&&existsSync(other));
 
   offline=false;
-  const swept=sweep(counted.removable,f.cache);
+  const swept=sweep(counted.removable,f.cache,CLOCK);
   assert.equal(swept.filter(line=>line.startsWith('swept ')).length,2);
   assert.equal(citationReads,3);
   assert.equal(referenceReads,3);
@@ -181,7 +182,7 @@ test('the sweep removes sealed run input directories without following symlinks'
   lutimesSync(link,old,old);at(dir,4);at(run,4);
   chmodSync(dir,0o555);chmodSync(store,0o555);
   try{
-    assert.match(sweep(f.count().removable,f.cache)[0]!,/^swept .*\/sealed/);
+    assert.match(sweep(f.count().removable,f.cache,CLOCK)[0]!,/^swept .*\/sealed/);
     assert.equal(existsSync(run),false);
     assert.equal(lstatSync(store).mode&0o777,0o555);
     assert.equal(readFileSync(precious,'utf8'),'keep');
@@ -202,13 +203,13 @@ test('a cached mixed probe retains both subruns and releases them together',t=>{
   state.probes.push({key:'mixed',step:'tooling',run:combined,verdict:'red',at:'2026-11-20T11:00:00Z'});
   f.retention.references=()=>controllerRunReferences(state,f.paths.runs);
   f.run('unreferenced');
-  assert.match(sweep(f.count().removable,f.cache)[0]!,/^swept .*\/unreferenced/);
+  assert.match(sweep(f.count().removable,f.cache,CLOCK)[0]!,/^swept .*\/unreferenced/);
   assert.equal(readFileSync(join(combined,'tooling.log'),'utf8'),'tooling.log');
   assert.equal(readFileSync(join(combined,'tooling-tests.raw.log'),'utf8'),'tooling-tests.raw.log');
   assert.equal(readFileSync(join(combined,'summary.json'),'utf8'),'summary.json');
   assert.equal(readFileSync(counts,'utf8'),'count evidence');
   state.probes=[];
-  assert.match(sweep(f.count().removable,f.cache)[0]!,/^swept .*\/core-probe-mixed-counts/);
+  assert.match(sweep(f.count().removable,f.cache,CLOCK)[0]!,/^swept .*\/core-probe-mixed-counts/);
   assert.equal(existsSync(root),false);
 });
 
@@ -231,11 +232,11 @@ test('a pending benchmark record survives a sweep after a missed night and is re
   state.bench = { commit: 'c'.repeat(40), at: '2026-11-29T03:00:00Z', run: '', result: 'missed night', outcome: 'not-run', submitted: null, measured: false };
   writeState(f.paths.state, state);
   f.retention.references = () => controllerRunReferences(readState(f.paths.state), f.paths.runs);
-  assert.deepEqual(sweep(f.count().removable, f.cache), []);
+  assert.deepEqual(sweep(f.count().removable,f.cache,CLOCK), []);
   assert.equal(readFileSync(record, 'utf8'), '{}\n');
 
   state.bench_publication = { ...publication, outcome: 'landed', settled: '2026-11-29T04:00:00Z' };
   writeState(f.paths.state, state);
-  assert.match(sweep(f.count().removable, f.cache)[0]!, /^swept .*\/benchmark-awaiting-publication/);
+  assert.match(sweep(f.count().removable,f.cache,CLOCK)[0]!, /^swept .*\/benchmark-awaiting-publication/);
   assert.equal(existsSync(record), false);
 });

@@ -2623,6 +2623,55 @@ the tooling strict checker owns the source's type checking.
     `tooling/full-check/keep.ts`): in a committed file anywhere on main, in a
     file an open issue's local branch (`<M>` or `<M>-<slug>`) changed against
     its merge base with main, or in an open issue's body or comments.
+  - **A cited folder loses only its regenerable build output** (deletion
+    kind 15, `tooling/full-check/build-output.ts`), once it passes every
+    other guard above; it is never removed whole. What its citing texts name
+    stays: the spellings `scratch-prune.ts` reads (a path after the folder in
+    any home or cache spelling; a relative path against the folder root or a
+    path the same texts name absolutely; `{a,b}` braces; `*` and `?` within
+    one component), and every file whose SHA-256 a citing text gives. A main
+    file's citing texts include one hop of the committed files its Markdown
+    links; a linked file main holds but Git cannot read keeps the folder as
+    a note, and only a path main does not hold, a directory or a binary
+    blob cites nothing. A named directory keeps its subtree, a named file itself, and a
+    link inside the folder passes a citation on to its target; a bare
+    mention of the folder names nothing by itself. Outside those paths the
+    sweep removes only what the content says is build output, whatever the
+    name:
+    - an ELF relocatable, executable or shared object, never a core dump;
+    - a thin Mach-O object, executable or dylib, never a core dump;
+    - a COFF object or a PE image;
+    - LLVM bitcode, raw or wrapped;
+    - C or LLVM IR nts emitted, by the first line its emitters write (read
+      from `compiler/codegen/c/src/emit/program.rs` and
+      `compiler/codegen/llvm/src/lib.rs`), or IR LLVM printed
+      (`; ModuleID = '`), only beside build output that goes from the same
+      directory;
+    - a cargo target directory (cargo's `CACHEDIR.TAG`), whole, unless
+      something inside it is cited.
+
+    Every other entry stays: logs, tables, JSON, Markdown, emitted text with
+    no object beside it, links and what they point to. The walk never
+    follows a link: it reads a directory only at its physical path and a
+    file only through a descriptor that is the entry it saw. An entry it
+    cannot read or one on another device keeps the folder as a note.
+  - **Shown first.** The count names each prune as a red line with its
+    entries, the bytes they free, the newest time and the cited paths that
+    stay, and links a manifest of the exact proposed paths by its path and
+    SHA-256 (under `~/.cache/nts-full-check/issue-scratch-announced/manifests/`).
+    A file's blocks count once, by device and inode, and only when every
+    link of it goes; a link kept elsewhere frees nothing. Once the count's
+    report is written, the hourly pass records, for each folder whose line
+    the report holds, when a published report first showed each entry (its
+    path, kind, identity and a cargo target's inventory): a new entry gets
+    the publication's time, and an entry already shown keeps its first.
+    A count whose report is not written, or a report without the folder's
+    line, records nothing. A sweep removes only entries a report showed at
+    least half an hour before, so the hourly pass that first shows an entry
+    only reports it and the next pass's sweep removes it. A published count
+    that does not show a folder (open, changed or unreadable again) forgets
+    its announcements, so the folder is shown afresh. Whether a process
+    uses the folder is read by the sweep, before and after its receipt.
   - **What it says.** Every kept folder is named with its reason, the folders
     of open issues in one line. A source that cannot be read keeps every
     folder it would decide and is a note: the open issues, main, a branch,
@@ -2632,8 +2681,11 @@ the tooling strict checker owns the source's type checking.
     folder's unknown.
   - **Before each removal** the sweep reads the issue's state, its closer's
     containment and revert, the citations on main and open branches, and the
-    folder's own guards again. The open issues' texts are read once per sweep
-    and shared with the run folders' guard.
+    folder's own guards again. A prune plans the folder again from fresh
+    citations and removes only an entry both plans remove with the same
+    identity (device, inode, size, modification and change time), and
+    emitted text only beside a binary that still goes. The open issues'
+    texts are read once per sweep and shared with the run folders' guard.
   - **Whole-folder removal** goes through the guarded sweep. For manual upkeep,
     run `systemctl --user start nts-full-check-count.service`. Treat the
     count's report as inventory.
@@ -2645,6 +2697,23 @@ the tooling strict checker owns the source's type checking.
     the sweep checks the folder's identity, settled contents and live use again
     before touching it. It records the removal time after deletion completes.
     A receipt without that time records an attempt with no confirmed removal.
+    A prune's receipt (`action: prune-build-output`, `deletionKind: 15`) lists
+    every entry with its kind, bytes and time, the cited paths that stay and
+    every build output a citation keeps with how (by name, through a link,
+    or by its digest), before anything goes. Just before each entry goes,
+    the sweep checks that its directory is still the physical directory its
+    path names and that the entry has the same identity. Binaries and cargo
+    targets go first, then emitted text beside a binary this removal took.
+    A cargo target's whole inventory is read again and must equal the
+    plan's; it goes bottom-up, each entry checked, and a directory that
+    gained an entry refuses its removal. Its `CACHEDIR.TAG` goes only after
+    every other entry has gone, so a target that refuses part of its removal
+    stays a whole cargo target. Unlinking one
+    hard link of a file changes the time its other links show, so the next
+    link of that file the prune reaches is read at once (same file, size and
+    modification time, one link fewer) and checked by that identity. The
+    first failed check ends the prune, and the completion names what was
+    removed.
   The hourly sweep owns full-check run retention. It keeps and names a run
   if an entry changed within the age window, a committed `docs/records/`
   entry or an open issue (including its comments) cites it, `runs/latest`
@@ -2659,8 +2728,9 @@ the tooling strict checker owns the source's type checking.
   Everything else the count only reports.
 - **A cited closed issue's scratch is pruned by hand to what its records cite**
   (`tooling/full-check/scratch-prune.ts`), only for issues the user approves
-  by number; the full check removes a folder only whole, once nothing cites
-  it (above). `plan` is the dry run:
+  by number. The hourly sweep removes an uncited folder whole and takes only
+  the regenerable build output of a cited one (deletion kind 15, above);
+  everything else in a cited folder goes only through this pruner. `plan` is the dry run:
   it lists each folder's kept entries with their SHA-256, and what would go.
   `apply` removes exactly that list. `verify` checks that every citation
   still resolves. What a folder keeps:
@@ -4658,6 +4728,10 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#issue-scratch-retention-is-derived-11-15),
   [sweep](records/notebooks/decisions-log.md#closed-issues-uncited-scratch-is-swept-11-29),
   [receipts](records/notebooks/decisions-log.md#issue-scratch-removal-requires-a-durable-receipt-12-01)).
+  A cited folder of a closed issue loses only its regenerable build output,
+  told by content, outside the paths and digests its citations name
+  (deletion kind 15); it is never removed whole
+  ([log](records/notebooks/decisions-log.md#a-cited-closed-issues-scratch-loses-its-regenerable-build-output-12-28)).
 
 - **Closed issues' scratch is pruned to its citations.** On the user's yes per
   issue, a closed issue's folder keeps exactly what committed records cite,

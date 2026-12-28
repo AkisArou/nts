@@ -29,7 +29,7 @@ import {homedir} from 'node:os';
 import {join,posix,relative,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {acceptedRevision} from '../gate/accepted-revision-data.ts';
-import {citationTokens,readCitingRecords,readCommittedDigests,type CitingRecord,type CitationToken,type DigestMark} from './keep.ts';
+import {citationTokens,expandBraces,readCitingRecords,readCommittedDigests,type CitingRecord,type CitationToken,type DigestMark} from './keep.ts';
 
 export type IssueState='OPEN'|'CLOSED'|{error:string};
 export type EntryType='file'|'directory'|'link'|'other';
@@ -171,12 +171,7 @@ function resolvePath(root:string,entries:Map<string,Entry>,path:string,globs=fal
   return out;
 }
 
-/** Brace alternatives, as a shell expands them; an unbalanced brace is literal. */
-export function expandBraces(text:string):string[]{
-  const m=/\{([^{}]*,[^{}]*)\}/.exec(text);
-  if(!m)return [text];
-  return m[1]!.split(',').flatMap(choice=>expandBraces(text.slice(0,m.index)+choice+text.slice(m.index+m[0].length)));
-}
+export {expandBraces};
 
 type Hit={token:CitationToken;record:string;resolutions:Resolution[]};
 /** Resolve one record's tokens against the folder. An absolute token resolves

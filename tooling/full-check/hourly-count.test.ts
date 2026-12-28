@@ -73,7 +73,7 @@ function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
     full: () => ({
       file: paths.count, now, log, stopSlices: () => [],
       count: () => count(input(++fullReads === 2 && fault === "recount"), keep),
-      sweep: removable => sweep(removable, cache),
+      sweep: removable => sweep(removable, cache, { wallNow: () => now().getTime() }),
       swept: () => versionedRecord(paths.countSweep, 1, { version: 1, at: now().toISOString() }),
     }),
     upkeep: () => ({

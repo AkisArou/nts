@@ -54,9 +54,6 @@
   "tooling/full-check/bench-session.ts": {
     "date": 1
   },
-  "tooling/full-check/count.ts": {
-    "date": 2
-  },
   "tooling/full-check/disk-census.ts": {
     "date": 1
   },

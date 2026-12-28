@@ -512,7 +512,7 @@ test("sweep judgments omit only eligible top-level folders from the verified scr
     utimesSync(path, settled, settled);
   }
   const observe: IssueScratchObservations = {
-    main: () => new Map([["nts-scratch/901", "cited on main"]]),
+    main: () => new Map([["nts-scratch/901", { why: "cited on main", texts: () => [] }]]),
     branches: () => new Map(),
     states: numbers => new Map(numbers.map(number => [number, { kind: "issue", open: false,
       closedAt: now - (number === 902 ? 1 : 5) * day, closer: null }])),
@@ -541,6 +541,27 @@ test("sweep judgments omit only eligible top-level folders from the verified scr
   assert.ok(existsSync(join(backup, "900")));
   assert.ok(existsSync(join(destination, "other/900")));
   assert.ok(!existsSync(join(destination, "900")));
+});
+
+test("a cited folder whose build output the sweep prunes is never omitted whole from a data move", t => {
+  const source = join(testScratch(t, "move-data-prune"), "nts-scratch"), folder = join(source, "901");
+  const day = 86_400_000, now = Date.parse("2026-11-30T12:00:00Z"), settled = (now - 10 * day) / 1000;
+  mkdirSync(folder, { recursive: true });
+  const object = Buffer.alloc(64);
+  object.write("\x7fELF", "latin1"); object[4] = 2; object[5] = 1; object[6] = 1; object.writeUInt16LE(1, 16);
+  writeFileSync(join(folder, "build.o"), object);
+  for (const path of [join(folder, "build.o"), folder]) utimesSync(path, settled, settled);
+  const observe: IssueScratchObservations = {
+    main: () => new Map([["nts-scratch/901", { why: "cited on main", texts: () => [] }]]),
+    branches: () => new Map(),
+    states: numbers => new Map(numbers.map(number => [number, { kind: "issue", open: false, closedAt: now - 5 * day, closer: null }])),
+    reverted: () => null, verified: () => ({ contained: false }), assertUnused: () => {},
+  };
+  const lines: string[] = [];
+  const omitted = scratchOmissions(source, { now, display: path => path, open: [], observe,
+    openIssues: () => [], readOpenIssues: () => [] }, line => lines.push(line));
+  assert.deepEqual(omitted, []);
+  assert.ok(existsSync(join(folder, "build.o")));
 });
 
 test("legacy pool slot symlinks and mount aliases are refused", t => {
