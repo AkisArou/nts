@@ -11,7 +11,7 @@ How nightly timings and own-bests are qualified by machine conditions is [#1628]
 
 ## The program is the same at both pins
 
-The four outputs below were made with each pin's full-check compiler (`~/.cache/nts-pins/<sha>/nts`) on `benchmarks/cases/face-fields`, with `--rc` and the corpus `tsconfig.fixtures.json`. Each is byte-identical at both pins. The 12-27 nightly compiled `face-fields.specialized.c` and `face-fields.specialized.ll`, and those files are the same bytes as the `emit-c` and `emit-llvm` outputs. Between the pins, `runtime/`, `benchmarks/common` and `tooling/bench/src` have no diff. So the count at both pins is the same by construction, and a count bisection has nothing to find.
+The four outputs below were made with each pin's full-check compiler (`~/.cache/nts-pins/<sha>/nts`) on `benchmarks/cases/face-fields`, with `--rc` and the corpus `tsconfig.fixtures.json`. Each is byte-identical at both pins. The 12-27 nightly compiled `face-fields.specialized.c` and `face-fields.specialized.ll`, and those files are the same bytes as the `emit-c` and `emit-llvm` outputs. Between the pins, `runtime/`, `benchmarks/common` and `tooling/bench/src` have no diff. So a bisection over nts commits on a fixed host has identical compiler output at its endpoints, and has nothing to find. Equal counts are claimed below only for the measured glibc r95 arms.
 
 | Output | SHA-256 at both pins |
 | --- | --- |
@@ -54,8 +54,8 @@ The same replay was attempted for each nts C row of that nightly, with the share
 | 121 | built under both; `.text` identical |
 | 0 | built under both; `.text` differs |
 | 41 | failed under 23.1.5 at link: missing only `work`, which the driver calls and the row does not export |
-| 14 | failed under 23.1.5 at link: missing only runtime or host symbols the shared replay does not link (`nts_str_to_lower_case_changed` and `nts_str_to_upper_case_changed` 6, the four `nts_str_normalize_*` 4, `nts_str_to_upper_case` 2, `nts_str_to_upper_case_changed` alone 1, the `nts_json_*` tape symbols 1) |
-| 3 | failed under 23.1.5 at link: missing both `work` and the host symbols `nts_bench_drain`, `nts_bench_host_start` and `nts_bench_settle` (`event-loop-files`, `event-loop-timers`, `jetstream-validatorjs`) |
+| 14 | failed under 23.1.5 at link: missing only runtime or host symbols the shared replay does not link (`nts_str_to_lower_case_changed` and `nts_str_to_upper_case_changed` 6, the four `nts_str_normalize_*` 4, `nts_str_to_upper_case_changed` alone 1, `nts_str_to_upper_case` 1 (`clbg-k-nucleotide`), `nts_bench_drain`, `nts_bench_host_start` and `nts_bench_settle` 1 (`event-loop-promises`), the `nts_json_*` tape symbols 1) |
+| 3 | failed under 23.1.5 at link: missing `work` and other symbols: `work` with `nts_bench_drain`, `nts_bench_host_start` and `nts_bench_settle` (`event-loop-files`, `event-loop-timers`), and `work` with `nts_str_to_upper_case` (`jetstream-validatorjs`) |
 | 3 | failed under 23.1.5 at compile time: a missing driver for `elementwise` and `event-state`, and an incompatible-pointer error in `octane-navier-stokes` |
 | 3 | stopped unfinished: `jetstream-ai-astar`, `jetstream-flight-planner`, `jetstream-stanford-crypto-aes` |
 
