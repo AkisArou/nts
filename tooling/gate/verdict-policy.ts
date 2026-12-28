@@ -64,6 +64,10 @@ const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
     failures: jvmRegExpDeclines("tested", ["inAMapOfUnknown", "inARecordOfUnknown", "inAMapOfAUnion",
       "inASetOfAUnion", "inASetOfAnOptional", "concatenatedToAnOptional", "concatenatedToRegExps"]),
   }),
+  "c-refusal-prunes-regexp-control": Object.freeze({
+    reason: "NTS4001: RegExp literals are declined on the JVM until its generated matchers land (each literal's `RegExpMatcher`); owned by #1541",
+    failures: jvmRegExpLiteralDeclines(["f", "surviving"]),
+  }),
   "regexp-literal-test": Object.freeze({
     reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
     failures: jvmRegExpDeclines("matches", ["subject", "finiteRepeats", "priorityAndProgress", "identity",
