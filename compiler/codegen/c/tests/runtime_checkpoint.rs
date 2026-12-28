@@ -61,7 +61,7 @@ fn run_suite_with(name: &str, provider: &[&str], sources: &[&str], link: &[&str]
         name,
         &repository().join(format!("runtime/c/tests/{name}.c")),
         provider,
-        sources,
+        &[sources, &["nts_runtime.c"]].concat(),
         link,
     )
 }
@@ -99,7 +99,6 @@ fn run_source_suite(
         .arg(&binary)
         .arg(fixture)
         .args(sources.iter().map(|source| runtime.join(source)))
-        .arg(runtime.join("nts_runtime.c"))
         .arg("-lm")
         .args(bundled.iter().flat_map(|a| &a.include_flags))
         .args(bundled.iter().flat_map(|a| &a.link_flags))
@@ -280,7 +279,7 @@ fn parse_shaped_iteration_rss_stays_bounded() {
         "collector_parse_rss",
         &repository().join("tests/memory/collector_parse_rss.c"),
         &["-DNTS_PROVIDER_RC"],
-        &["nts_test_host.c"],
+        &["nts_test_host.c", "nts_runtime.c"],
         &[],
     );
     assert_eq!(
@@ -1099,11 +1098,48 @@ fn an_append_writes_in_place_only_into_a_grown_string_nobody_else_holds() {
 
 #[test]
 fn an_open_records_membership_has_three_distinct_results() {
-    let report = run_suite("table_membership", &["-O2"]);
-    assert!(
-        report.contains("all record membership checks passed"),
-        "{report}"
-    );
+    for flags in [
+        &["-O2"][..],
+        &[
+            "-O2",
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_POISON=1",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ][..],
+    ] {
+        let report = run_suite("table_membership", flags);
+        assert!(
+            report.contains("all record membership checks passed"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn entry_tokens_fall_back_after_mutation_with_a_live_cursor() {
+    for flags in [
+        &["-O2", "-DNTS_PROVIDER_RC"][..],
+        &[
+            "-O2",
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_POISON=1",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ][..],
+    ] {
+        let report = run_source_suite(
+            "table_entry_tokens",
+            &crate::repo_input::file("runtime/c/tests/table_entry_tokens.c"),
+            flags,
+            &["nts_test_host.c"],
+            &[],
+        );
+        assert!(
+            report.contains("all table entry token checks passed"),
+            "{report}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

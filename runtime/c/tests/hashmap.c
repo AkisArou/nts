@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -83,6 +84,13 @@ static NtsValue probe_key(uint32_t kind, unsigned number) {
   if (kind == NTS_KEY_NUMBER) {
     return num(number);
   }
+  if (kind == NTS_KEY_SYMBOL) {
+    /* Supply a fixed cached hash so the probe wraps in both index sizes and
+     * every symbol remains a distinct key. */
+    NtsSymbol *symbol = nts_symbol_new(NULL);
+    symbol->hash = UINT32_C(0x8000007e);
+    return nts_value_of_reference(&symbol->header, NTS_TAG_SYMBOL);
+  }
   char text[24];
   int length = snprintf(text, sizeof text, "probe%u", number);
   return nts_value_of_reference(
@@ -100,14 +108,30 @@ static void insert_probe_key(NtsMap *table, NtsValue key, unsigned value) {
 
 enum { PROBE_KEYS = 16, PROBE_FIRST_CAPACITY = 8 };
 
-static void probe_through_tombstones(NtsMap *table, const NtsValue *keys,
-                                     uint32_t bucket) {
+static uint32_t narrow_key_slot(const NtsMap *table, NtsValue key) {
+  const uint32_t id = (uint32_t)nts_map_entry(table, key, table->kind) + 1u;
+  const uint16_t *index = table->index;
+  for (uint32_t slot = 0; slot < table->slots; slot++) {
+    if (index[slot] == id) {
+      return slot;
+    }
+  }
+  abort();
+}
+
+static void probe_through_tombstones(NtsMap *table, const NtsValue *keys) {
   uint32_t kind = table->kind;
   for (unsigned at = 0; at < 5; at++) {
     insert_probe_key(table, keys[at], at);
   }
-  uint32_t slots = table->slots;
-  uint32_t mask = slots - 1u;
+  const uint32_t slots = table->slots;
+  const uint32_t mask = slots - 1u;
+  if (kind == NTS_KEY_SYMBOL) {
+    check("the synthetic chain wraps around the end of the index",
+          narrow_key_slot(table, keys[0]) == mask - 1u &&
+              narrow_key_slot(table, keys[2]) == 0);
+  }
+  const uint32_t first_deleted = narrow_key_slot(table, keys[1]);
   nts_map_delete(table, keys[1], kind);
   nts_map_delete(table, keys[3], kind);
   for (unsigned at = 5; at < 7; at++) {
@@ -117,8 +141,8 @@ static void probe_through_tombstones(NtsMap *table, const NtsValue *keys,
   check("churn fills insertion positions without growing",
         table->capacity == PROBE_FIRST_CAPACITY && table->slots == slots &&
             table->used == table->capacity - 1u &&
-            table->index[(bucket + 1u) & mask] == UINT64_MAX);
-  check("a colliding miss crosses tombstones and finds an empty slot",
+            ((const uint16_t *)table->index)[first_deleted] == UINT16_MAX);
+  check("misses terminate and live keys survive tombstones",
         !nts_map_has(table, keys[7], kind) &&
             !nts_map_has(table, keys[3], kind) &&
             nts_map_has(table, keys[4], kind));
@@ -145,11 +169,11 @@ static void probe_through_tombstones(NtsMap *table, const NtsValue *keys,
       nts_map_delete(table, keys[at], kind);
     }
   }
+  const uint32_t last_deleted = narrow_key_slot(table, keys[PROBE_KEYS - 2]);
   nts_map_delete(table, keys[PROBE_KEYS - 2], kind);
-  mask = table->slots - 1u;
-  check("a colliding miss still crosses a tombstone after growth",
+  check("probes still find their keys after growth and deletion",
         table->used == table->capacity - 1u &&
-            table->index[(bucket + 4u) & mask] == UINT64_MAX &&
+            ((const uint16_t *)table->index)[last_deleted] == UINT16_MAX &&
             !nts_map_has(table, keys[PROBE_KEYS - 1], kind) &&
             nts_map_has(table, keys[8], kind) &&
             nts_map_next(table, cursor + 1) == 8 &&
@@ -162,40 +186,19 @@ static void probe_through_tombstones(NtsMap *table, const NtsValue *keys,
   }
 }
 
-static void colliding_absent_probes(uint32_t kind) {
+static void probes_after_delete_and_clear(uint32_t kind) {
   NtsValue keys[PROBE_KEYS];
-  NtsMap *probe = nts_map_new(kind);
-  for (unsigned at = 0; at <= PROBE_FIRST_CAPACITY; at++) {
-    NtsValue key = probe_key(kind, at);
-    put(probe, key, num(at));
-    nts_value_release(key);
+  for (unsigned at = 0; at < PROBE_KEYS; at++) {
+    keys[at] = probe_key(kind, at);
   }
-  nts_map_clear(probe);
-  /* With a clean index the entry reports each key's home slot. Pick keys that
-   * collide even after rehash, near the end so their probe wraps. */
-  uint32_t bucket = probe->slots - 2u;
-  unsigned found = 0;
-  for (unsigned at = 0; at < 4096 && found < PROBE_KEYS; at++) {
-    NtsValue key = probe_key(kind, at);
-    if ((uint32_t)nts_map_entry(probe, key, kind) == bucket) {
-      keys[found++] = key;
-    } else {
-      nts_value_release(key);
-    }
-  }
-  nts_release(&probe->header);
-  check("the clean index supplies a full batch of colliding keys",
-        found == PROBE_KEYS);
-  if (found == PROBE_KEYS) {
-    NtsMap *map = nts_map_new(kind);
-    NtsMap *set = nts_set_new(kind);
-    probe_through_tombstones(map, keys, bucket);
-    probe_through_tombstones(set, keys, bucket);
-    nts_release(&map->header);
-    nts_release(&set->header);
-  }
-  while (found) {
-    nts_value_release(keys[--found]);
+  NtsMap *map = nts_map_new(kind);
+  NtsMap *set = nts_set_new(kind);
+  probe_through_tombstones(map, keys);
+  probe_through_tombstones(set, keys);
+  nts_release(&map->header);
+  nts_release(&set->header);
+  for (unsigned at = 0; at < PROBE_KEYS; at++) {
+    nts_value_release(keys[at]);
   }
 }
 
@@ -572,8 +575,9 @@ int main(void) {
   raw_number_copies();
   size_t base = nts_live_bytes();
 
-  colliding_absent_probes(NTS_KEY_NUMBER);
-  colliding_absent_probes(NTS_KEY_STRING);
+  probes_after_delete_and_clear(NTS_KEY_NUMBER);
+  probes_after_delete_and_clear(NTS_KEY_STRING);
+  probes_after_delete_and_clear(NTS_KEY_SYMBOL);
 
   /* --- order survives deletion and reinsertion -------------------------
    * node: for (const k of ["a".."e"]) m.set(k, ...); delete b, d;

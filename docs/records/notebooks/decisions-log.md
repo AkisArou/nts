@@ -6844,3 +6844,14 @@ needs a bound at its own frame and the repetition proof must establish one
 live instance per activation. A path to a class counts as a path to each
 member. The walk and the member scans use the existing work budget.
 [Memory](../../foundations/memory.md#decisions)
+## Sparse native table index (12-28)
+
+For #1702, the coordinator adopted a sparse index of entry IDs and a
+baseline-SIMD scan of the cached hashes for tiny reads. Narrow IDs buy lower
+occupancy for the same index bytes. Wide IDs preserve the same byte budget.
+The probe selects the width before scanning. A paired update carries a
+resolved entry position on a hit and the insertion slot on a miss, so
+reusing a hit bypasses the index. Every structural change invalidates the
+generation token. The tree switch in #1833 owns the absolute probe budget.
+[Hashing](../../foundations/hashing.md#decisions)
+[Native index comparison](../native-table-index.md)

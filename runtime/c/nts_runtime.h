@@ -1153,8 +1153,7 @@ typedef struct NtsMap {
   /* Entries written, holes included. `header.length` is how many are live. */
   uint32_t used;
   uint32_t capacity;
-  /* Index slots, a power of two, kept at twice `capacity` so that at least
-   * half are empty and a probe always terminates; 0 before the first insert. */
+  /* Zero before the first insert, then a power of two no larger than 2^31. */
   uint32_t slots;
   /* Which hash and comparison: one of `NTS_KEY_*`. */
   uint32_t kind;
@@ -1171,10 +1170,10 @@ typedef struct NtsMap {
    * growth -- and by nothing else: what an entry (`nts_map_entry`) is checked
    * against before the slot it names is trusted. */
   uint32_t generation;
-  /* `slots` 64-bit slots: an entry's hash in the high half beside its
-   * position plus one in the low half, so a probe turns away another key
-   * without loading it. 0 is empty and all ones a deleted slot. */
-  uint64_t *index;
+  /* Entry positions plus one. Narrow IDs have eight slots per reserved
+   * entry, and wide IDs have four. Zero is empty and all ones is deleted
+   * in either width. The full hash is in the entry's hash column. */
+  void *index;
   /* The key column, and the base of the table's block. Typed for the tagged
    * layouts, like `values` below; a raw Set's doubles are reached only through
    * `nts_set_number_keys` in nts_runtime.c. */
@@ -2626,10 +2625,10 @@ NtsMap *nts_set_add(NtsMap *map, NtsValue key, uint32_t kind);
 /* A key read and then written, looked up once (`hir::entries`).
  *
  * `nts_map_entry` hashes the key and probes, and answers an entry: the table's
- * generation in the high half and, in the low, the slot the key holds or would
- * take. `entry_get` and `entry_set` are `get` and `set` through it, and each
- * takes the key as well: an entry whose generation has moved since it was
- * taken is not used, and the helper does exactly what `nts_map_get` or
+ * generation in the high half and, in the low, the entry position of a hit
+ * or the complemented insertion slot of a miss. `entry_get` and `entry_set`
+ * also take the key. If the generation has moved, the helper does exactly
+ * what `nts_map_get` or
  * `nts_map_set` would. So an entry is a hint and never a promise, and a backend
  * without these reads them as the two plain calls.
  *
@@ -2647,7 +2646,7 @@ NtsOptionalF64 nts_map_entry_get_f64(const NtsMap *map, uint64_t entry,
 NtsMap *nts_map_entry_set_f64(NtsMap *map, uint64_t entry, NtsValue key,
                               double value, uint32_t kind);
 /* Pack the normalized start and length of source.substring(from, to). The
- * paired entry keeps its hash alongside the slot token. A paired set copies
+ * paired entry keeps its hash alongside the token. A paired set copies
  * the units into an owned string only when it inserts a key. */
 uint64_t nts_str_substring_range(const NtsString *source, double from,
                                  double to);
@@ -2692,8 +2691,8 @@ void nts_map_clear(NtsMap *map);
  *
  * **The number is an `int32_t`, below `NTS_MAX_LENGTH`.** An entry keeps its
  * index for the table's life -- holes stay, `clear` does not reset `used` --
- * so the cursor is absolute, and `nts_map_rehash` refuses to grow a table past
- * `NTS_MAX_LENGTH` entries. So `at + 1` is an `int32` as well, which is what
+ * so the cursor is absolute. The index's slot limit bounds entry capacity
+ * below `NTS_MAX_LENGTH`, and `at + 1` is an `int32` as well, which is what
  * `hir::flow`'s fact for `nts_map_next` states and every backend's loop over a
  * table relies on. It was a `double` that every walk converted three times a
  * step on the JVM and Wasm. */

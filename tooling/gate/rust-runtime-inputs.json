@@ -3130,6 +3130,10 @@
           },
           {
             "kind": "file",
+            "path": "../../../../runtime/c/tests/table_entry_tokens.c"
+          },
+          {
+            "kind": "file",
             "path": "../../../../runtime/node/internal/loop.c"
           },
           {

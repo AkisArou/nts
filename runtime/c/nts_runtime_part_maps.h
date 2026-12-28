@@ -21,16 +21,6 @@ NtsMap *nts_table_new(double kind) {
   return nts_map_alloc(&nts_desc_table, (uint32_t)kind, NTS_MAP_TAGGED);
 }
 
-/* A key's hash, and the tag the table keeps for it.
- *
- * The tag is the hash with its top bit set, so it is never 0 -- 0 marks a hole
- * in the hash column and an empty index slot -- and it is computed beside the
- * slot rather than before it: the slot is `hash & mask`, which no mask below
- * 2^31 slots reads the top bit of, so tag and slot agree and the lookup's
- * address does not wait on a fix-up. `hash ? hash : 1` did, and cost
- * symbol-keyed-map a cycle a lookup. */
-#define NTS_MAP_TAG(hash) ((hash) | 0x80000000u)
-
 /* Whether `key` is of the sort the table's kind hashes and compares.
  *
  * The kind is chosen at the constructor from the table's static key type
@@ -131,12 +121,87 @@ static size_t nts_map_key_width(uint8_t layout) {
   return layout == NTS_SET_F64 ? sizeof(double) : sizeof(NtsValue);
 }
 
-static size_t nts_map_block_bytes(uint32_t capacity, uint32_t slots,
-                                  uint8_t layout) {
+static size_t nts_map_block_bytes(uint32_t capacity, uint8_t layout) {
   return (size_t)capacity *
              (nts_map_key_width(layout) + sizeof(NTS_MAP_HASH_TYPE) +
               nts_map_value_width(layout)) +
-         (size_t)slots * sizeof(uint64_t);
+         nts_map_index_bytes(capacity);
+}
+
+static inline __attribute__((always_inline)) bool
+nts_map_key_matches(const NtsMap *map, uint32_t at, NtsValue key,
+                    const NtsUnits *text, NTS_MAP_HASH_TYPE hash,
+                    uint32_t kind) {
+  const NtsValue stored = nts_value_load(&map->keys[at]);
+  const bool equal = text ? nts_key_eq_text(stored, *text, kind)
+                          : nts_key_eq(stored, key, kind);
+#if NTS_POISON
+  if (equal && text) {
+    assert(hash ==
+           nts_hash_units((const NtsString *)nts_value_reference(stored)));
+  }
+#else
+  (void)hash;
+#endif
+  return equal;
+}
+
+static inline __attribute__((always_inline)) int32_t
+nts_map_probe_tiny(const NtsMap *map, NtsValue key, const NtsUnits *text,
+                   NTS_MAP_HASH_TYPE hash, uint32_t kind) {
+  uint32_t matches = nts_map_tiny_mask(map->hashes, NTS_MAP_TAG(hash));
+  while (matches) {
+    const uint32_t at = (uint32_t)__builtin_ctz(matches);
+    if (nts_map_key_matches(map, at, key, text, hash, kind)) {
+      return (int32_t)at;
+    }
+    matches &= matches - 1u;
+  }
+  return -1;
+}
+
+/* A host equality callback can change the table. Read its width again
+ * after calling it, since the callback can grow the index across tiers. */
+static __attribute__((noinline, cold)) int32_t
+nts_map_probe_objc(const NtsMap *map, NtsValue key, NTS_MAP_HASH_TYPE hash,
+                   uint32_t *insert_at) {
+  if (map->slots == 0) {
+    if (insert_at) {
+      *insert_at = 0;
+    }
+    return -1;
+  }
+  const uint32_t mask = map->slots - 1u;
+  uint32_t slot = hash & mask;
+  uint32_t reuse = UINT32_MAX;
+  bool narrow = nts_map_index_narrow(map->capacity);
+  for (uint32_t step = 0; step < map->slots; step++) {
+    const uint32_t id = nts_map_index_read(map->index, slot, narrow);
+    if (id == NTS_MAP_EMPTY) {
+      if (insert_at) {
+        *insert_at = reuse == UINT32_MAX ? slot : reuse;
+      }
+      return -1;
+    }
+    if (id == nts_map_index_deleted(narrow)) {
+      if (insert_at && reuse == UINT32_MAX) {
+        reuse = slot;
+      }
+    } else if (map->hashes[id - 1u] == NTS_MAP_TAG(hash)) {
+      if (nts_key_eq(nts_value_load(&map->keys[id - 1u]), key, NTS_KEY_OBJC)) {
+        if (insert_at) {
+          *insert_at = slot;
+        }
+        return (int32_t)id - 1;
+      }
+      narrow = nts_map_index_narrow(map->capacity);
+    }
+    slot = (slot + 1u) & mask;
+  }
+  if (insert_at) {
+    *insert_at = reuse == UINT32_MAX ? 0u : reuse;
+  }
+  return -1;
 }
 
 /* Where `key` lives, or -1.
@@ -144,48 +209,39 @@ static size_t nts_map_block_bytes(uint32_t capacity, uint32_t slots,
  * `insert_at` receives the slot a fresh key would take: the first DELETED slot
  * on the chain if there was one, so that deleting and reinserting does not
  * make the table grow, and the terminating EMPTY otherwise. */
+static __attribute__((noinline, cold)) int32_t nts_map_probe_after_delete(
+    const NtsMap *map, NtsValue key, const NtsUnits *text,
+    NTS_MAP_HASH_TYPE hash, uint32_t *insert_at, uint32_t kind, bool narrow,
+    uint32_t slot);
+
 static inline __attribute__((always_inline)) int32_t
-nts_map_probe(const NtsMap *map, NtsValue key, const NtsUnits *text,
-              NTS_MAP_HASH_TYPE hash, uint32_t *insert_at, uint32_t kind) {
-  nts_map_check_tagged_keys(map, "a tagged key lookup");
-  /* An empty table, which has no index yet.
-   *
-   * No small-table scan: one was tried, below eight entries as the JVM's
-   * table does, and made symbol-keyed-map 1.17x (C) and 1.28x (LLVM) slower
-   * across three link layouts. A scan still hashes the key first while its
-   * columns hold erased values, then compares up to eight hashes where the
-   * index compares one. It pays where a key can be compared without hashing,
-   * which typed key columns are for. */
-  if (map->slots == 0) {
-    if (insert_at) {
-      *insert_at = 0;
-    }
-    return -1;
-  }
+nts_map_probe_width(const NtsMap *map, NtsValue key, const NtsUnits *text,
+                    NTS_MAP_HASH_TYPE hash, uint32_t *insert_at, uint32_t kind,
+                    bool narrow, bool after_delete, uint32_t removed_slot) {
   uint32_t mask = map->slots - 1u;
-  uint32_t slot = hash & mask;
-  uint32_t reuse = map->slots; /* none seen */
-  /* Occupied index slots (live entries plus tombstones) <= used <= capacity
-   * <= slots / 2. used counts insertion positions, including deleted holes.
-   * Rehash and clear remove index tombstones and preserve those positions.
-   * An empty slot ends the probe. Objective-C equality can reenter and change
-   * the index while probing, so keep its step limit. */
-  for (uint32_t step = 0; text || kind != NTS_KEY_OBJC || step < map->slots;
-       step++) {
-    uint64_t entry = map->index[slot];
+  uint32_t slot = (after_delete ? removed_slot + 1u : hash) & mask;
+  /* The occupied slots, including tombstones, fit within used positions.
+   * At least three quarters of the index is empty at either width. */
+  for (;;) {
+    uint32_t entry = nts_map_index_read(map->index, slot, narrow);
     if (entry == NTS_MAP_EMPTY) {
-      if (insert_at) {
-        *insert_at = reuse < map->slots ? reuse : slot;
+      if (insert_at && !after_delete) {
+        *insert_at = slot;
       }
       return -1;
     }
-    if (entry == NTS_MAP_DELETED) {
-      if (reuse == map->slots) {
-        reuse = slot;
+    if (entry == nts_map_index_deleted(narrow)) {
+      if (insert_at && !after_delete) {
+        *insert_at = slot;
+        return nts_map_probe_after_delete(map, key, text, hash, insert_at, kind,
+                                          narrow, slot);
       }
-    } else if ((NTS_MAP_HASH_TYPE)(entry >> 32) == NTS_MAP_TAG(hash)) {
-      /* Only a key of the same hash is loaded at all. */
-      uint32_t at = (uint32_t)entry - 1u;
+    } else {
+      uint32_t at = entry - 1u;
+      if (map->hashes[at] != NTS_MAP_TAG(hash)) {
+        slot = (slot + 1u) & mask;
+        continue;
+      }
       const NtsValue stored = nts_value_load(&map->keys[at]);
       if (text ? nts_key_eq_text(stored, *text, kind)
                : nts_key_eq(stored, key, kind)) {
@@ -203,10 +259,47 @@ nts_map_probe(const NtsMap *map, NtsValue key, const NtsUnits *text,
     }
     slot = (slot + 1u) & mask;
   }
-  if (insert_at) {
-    *insert_at = reuse < map->slots ? reuse : 0;
+}
+
+static __attribute__((noinline, cold)) int32_t nts_map_probe_after_delete(
+    const NtsMap *map, NtsValue key, const NtsUnits *text,
+    NTS_MAP_HASH_TYPE hash, uint32_t *insert_at, uint32_t kind, bool narrow,
+    uint32_t slot) {
+  if (narrow)
+    return nts_map_probe_width(map, key, text, hash, insert_at, kind, true,
+                               true, slot);
+  return nts_map_probe_width(map, key, text, hash, insert_at, kind, false, true,
+                             slot);
+}
+
+static __attribute__((noinline, cold)) int32_t
+nts_map_probe_wide(const NtsMap *map, NtsValue key, const NtsUnits *text,
+                   NTS_MAP_HASH_TYPE hash, uint32_t *insert_at, uint32_t kind) {
+  return nts_map_probe_width(map, key, text, hash, insert_at, kind, false,
+                             false, 0);
+}
+
+static inline __attribute__((always_inline)) int32_t
+nts_map_probe(const NtsMap *map, NtsValue key, const NtsUnits *text,
+              NTS_MAP_HASH_TYPE hash, uint32_t *insert_at, uint32_t kind) {
+  nts_map_check_tagged_keys(map, "a tagged key lookup");
+  if (__builtin_expect(!text && kind == NTS_KEY_OBJC, 0)) {
+    return nts_map_probe_objc(map, key, hash, insert_at);
   }
-  return -1;
+  if (!insert_at && kind != NTS_KEY_OBJC &&
+      map->capacity == NTS_MAP_TINY_CAPACITY)
+    return nts_map_probe_tiny(map, key, text, hash, kind);
+  if (map->slots == 0) {
+    if (insert_at) {
+      *insert_at = 0;
+    }
+    return -1;
+  }
+  if (__builtin_expect(!nts_map_index_narrow(map->capacity), 0)) {
+    return nts_map_probe_wide(map, key, text, hash, insert_at, kind);
+  }
+  return nts_map_probe_width(map, key, text, hash, insert_at, kind, true, false,
+                             0);
 }
 
 static inline __attribute__((always_inline)) int32_t
@@ -224,7 +317,7 @@ static inline __attribute__((always_inline)) int32_t nts_map_probe_substring(
     NTS_MAP_HASH_TYPE hash, uint32_t *slot) {
   if (!nts_map_has_string_keys(map)) {
     if (slot) {
-      *slot = map->slots;
+      *slot = 0;
     }
     return -1;
   }
@@ -235,7 +328,7 @@ static inline __attribute__((always_inline)) int32_t nts_map_probe_substring(
 
 static inline __attribute__((always_inline)) int32_t nts_map_find_substring(
     const NtsMap *map, const NtsString *source, uint64_t range) {
-  if (!nts_map_has_string_keys(map) || !map->slots) {
+  if (!nts_map_has_string_keys(map) || !map->capacity) {
     return -1;
   }
   NtsUnits text = nts_substring_units(source, range);
@@ -266,30 +359,21 @@ static inline __attribute__((always_inline)) int32_t nts_map_find_substring(
  */
 static void nts_map_rehash(NtsMap *map) {
   nts_map_assert_index_bounds(map);
-  /* A table's cursor is an `int32_t` entry index, and an entry keeps its
-   * index for the table's life, so a table holds at most `NTS_MAX_LENGTH`
-   * entries, holes included: the bound `hir::flow` states for
-   * `nts_map_next`, and the one `index`'s `int32_t` slots needed already.
-   * Past it, the allocation-failure path, as for an array or a string --
-   * V8 stops a `Map` at 2^24 entries, so no program node runs reaches it. */
-  if (map->used >= (uint32_t)NTS_MAX_LENGTH) {
+  /* At the wide tier four slots per entry must fit in the 32-bit slot
+   * address carried in a cached entry. */
+  if (map->used >= NTS_MAP_MAX_CAPACITY) {
     fprintf(stderr, "nts: a map cannot hold more than %u entries\n",
-            (unsigned)NTS_MAX_LENGTH);
+            (unsigned)NTS_MAP_MAX_CAPACITY);
     abort();
   }
-  /* On `used` rather than on the live count, because the holes are staying.
-   * In 64 bits, and capped: doubling a `uint32_t` past 2^31 wraps. */
-  uint64_t doubled = (uint64_t)map->used * 2u;
-  uint32_t wanted = doubled > (uint64_t)NTS_MAX_LENGTH
-                        ? (uint32_t)NTS_MAX_LENGTH
-                        : (uint32_t)doubled;
-  if (wanted < 8u) {
-    wanted = 8u;
+  /* The holes keep their positions. The initial capacity and its
+   * successors are powers of two, as is the index length. */
+  uint32_t wanted = map->used * 2u;
+  if (wanted < NTS_MAP_TINY_CAPACITY) {
+    wanted = NTS_MAP_TINY_CAPACITY;
   }
-
-  uint32_t slots = 8u;
-  while (slots < NTS_MAP_SLOTS_FOR(wanted)) {
-    slots *= 2u;
+  if (wanted > NTS_MAP_MAX_CAPACITY) {
+    wanted = NTS_MAP_MAX_CAPACITY;
   }
 
   /* One block, sliced, rather than four.
@@ -301,14 +385,20 @@ static void nts_map_rehash(NtsMap *map) {
    * for a `Map` and 2 for a `Set`: seventeen allocations for two containers.
    *
    * `keys` first, so the block's base is what `free` is given. A key is a
-   * sixteen-byte `NtsValue` or an eight-byte double, so `values` and then the
-   * 8-byte `index` are aligned by construction rather than by padding; the
-   * 4-byte `hashes` go last. */
+   * sixteen-byte `NtsValue` or an eight-byte double, so `values` and then
+   * `index` are aligned by construction. The index uses sixteen bytes per
+   * entry of capacity, so the hash column after it is aligned too. */
   size_t key_width = nts_map_key_width(map->layout);
-  size_t key_bytes = (size_t)wanted * key_width;
   size_t value_width = nts_map_value_width(map->layout);
+  if ((uint64_t)wanted * (key_width + value_width + sizeof(NTS_MAP_HASH_TYPE) +
+                          NTS_MAP_INDEX_BYTES_PER_ENTRY) >
+      SIZE_MAX) {
+    fprintf(stderr, "nts: out of address space growing a map\n");
+    abort();
+  }
+  size_t key_bytes = (size_t)wanted * key_width;
   size_t value_bytes = (size_t)wanted * value_width;
-  size_t index_bytes = (size_t)slots * sizeof(uint64_t);
+  size_t index_bytes = nts_map_index_bytes(wanted);
   size_t hash_bytes = (size_t)wanted * sizeof(NTS_MAP_HASH_TYPE);
   unsigned char *block = (unsigned char *)nts_side_alloc(
       key_bytes + value_bytes + index_bytes + hash_bytes);
@@ -318,7 +408,7 @@ static void nts_map_rehash(NtsMap *map) {
   }
   void *keys = block;
   void *values = block + key_bytes;
-  uint64_t *index = (uint64_t *)(void *)(block + key_bytes + value_bytes);
+  void *index = block + key_bytes + value_bytes;
   NTS_MAP_HASH_TYPE *hashes =
       (NTS_MAP_HASH_TYPE *)(void *)(block + key_bytes + value_bytes +
                                     index_bytes);
@@ -332,6 +422,9 @@ static void nts_map_rehash(NtsMap *map) {
 
   /* Every entry at the index it already had, holes included, with its hash. */
   uint32_t out = map->used;
+  if (wanted == NTS_MAP_TINY_CAPACITY) {
+    memset(hashes, 0, hash_bytes);
+  }
   if (out) {
     memcpy(keys, map->keys, (size_t)out * key_width);
     memcpy(hashes, map->hashes, (size_t)out * sizeof(NTS_MAP_HASH_TYPE));
@@ -340,10 +433,9 @@ static void nts_map_rehash(NtsMap *map) {
     memcpy(values, map->values, (size_t)out * value_width);
   }
 
-  nts_env->bytes_held += nts_map_block_bytes(wanted, slots, map->layout);
+  nts_env->bytes_held += nts_map_block_bytes(wanted, map->layout);
   if (map->keys) {
-    nts_env->bytes_held -=
-        nts_map_block_bytes(map->capacity, map->slots, map->layout);
+    nts_env->bytes_held -= nts_map_block_bytes(map->capacity, map->layout);
     /* Paired with the one above, or `nts_live_count` -- which is
      * `allocated - reclaimed` -- would read every grown table as a leak. */
     nts_env->reclaimed++;
@@ -357,39 +449,43 @@ static void nts_map_rehash(NtsMap *map) {
   map->index = index;
   map->hashes = hashes;
   map->capacity = wanted;
-  map->slots = slots;
+  map->slots = wanted * nts_map_slots_per_entry(wanted);
   map->used = out;
   nts_map_reindex(map);
 }
 
-static inline uint32_t nts_map_empty_slot(const uint64_t *index, uint32_t mask,
-                                          NTS_MAP_HASH_TYPE hash) {
+static inline __attribute__((always_inline)) uint32_t nts_map_empty_slot(
+    const void *index, uint32_t mask, NTS_MAP_HASH_TYPE hash, bool narrow) {
   uint32_t slot = hash & mask;
-  while (index[slot] != NTS_MAP_EMPTY) {
+  while (nts_map_index_read(index, slot, narrow) != NTS_MAP_EMPTY) {
     slot = (slot + 1u) & mask;
   }
   return slot;
 }
 
-/* The index rebuilt from the hashes the entries kept -- no key is hashed
- * again -- and from the live entries only: a hole's hash is 0, and nothing
- * should find its way back to one. */
-static void nts_map_reindex(NtsMap *map) {
-  nts_map_assert_index_bounds(map);
-  uint64_t *index = map->index;
-  uint32_t mask = map->slots - 1u;
-  for (uint32_t slot = 0; slot < map->slots; slot++) {
-    index[slot] = NTS_MAP_EMPTY;
-  }
+/* The index rebuilt from the live entries' cached hashes. */
+static inline __attribute__((always_inline)) void
+nts_map_place_entries(NtsMap *map, bool narrow) {
+  void *index = map->index;
+  const uint32_t mask = map->slots - 1u;
   for (uint32_t at = 0; at < map->used; at++) {
-    NTS_MAP_HASH_TYPE hash = map->hashes[at];
+    const NTS_MAP_HASH_TYPE hash = map->hashes[at];
     if (hash == 0) {
       continue;
     }
-    uint32_t slot = nts_map_empty_slot(index, mask, hash);
-    index[slot] = ((uint64_t)hash << 32) | (at + 1u);
+    const uint32_t slot = nts_map_empty_slot(index, mask, hash, narrow);
+    nts_map_index_write(index, slot, at + 1u, narrow);
   }
-  /* Every slot moved, so every entry taken before is stale. */
+}
+
+static void nts_map_reindex(NtsMap *map) {
+  nts_map_assert_index_bounds(map);
+  memset(map->index, 0, nts_map_index_bytes(map->capacity));
+  if (nts_map_index_narrow(map->capacity)) {
+    nts_map_place_entries(map, true);
+  } else {
+    nts_map_place_entries(map, false);
+  }
   map->generation++;
   nts_map_assert_rebuilt_index(map);
 }
@@ -617,7 +713,8 @@ nts_map_record_insert(NtsMap *map, uint32_t slot, NTS_MAP_HASH_TYPE hash,
   nts_map_assert_fresh_slot(map, slot);
   map->holds |= holds;
   map->hashes[map->used] = NTS_MAP_TAG(hash);
-  map->index[slot] = ((uint64_t)NTS_MAP_TAG(hash) << 32) | (map->used + 1u);
+  nts_map_index_write(map->index, slot, map->used + 1u,
+                      nts_map_index_narrow(map->capacity));
   map->used++;
   map->header.length++;
   map->generation++;
@@ -672,7 +769,11 @@ nts_map_grow_for_insert(NtsMap *map, NTS_MAP_HASH_TYPE hash) {
   nts_map_rehash(map);
   /* The first lookup established absence. Rebuilding the index removed the
    * deleted slots, so the first empty slot is where this key goes. */
-  return nts_map_empty_slot(map->index, map->slots - 1u, hash);
+  const uint32_t mask = map->slots - 1u;
+  if (nts_map_index_narrow(map->capacity)) {
+    return nts_map_empty_slot(map->index, mask, hash, true);
+  }
+  return nts_map_empty_slot(map->index, mask, hash, false);
 }
 
 /* Find a key, growing only for a fresh insertion that needs room. The key
@@ -747,38 +848,40 @@ nts_map_set_f64(NtsMap *map, NtsValue key, double value, uint32_t kind) {
   return nts_map_set_f64_as(map, key, value, kind);
 }
 
-/* The entry `nts_map_entry` answers: the generation it was taken at, and a
- * slot. An entry lives between two operations the compiler proved write
- * nothing, so a generation wrapping 2^32 structural writes under one is not a
- * case that arises. */
-static inline uint64_t nts_map_entry_of(const NtsMap *map, uint32_t slot) {
-  return ((uint64_t)map->generation << 32) | slot;
+/* A current token's low word is the hit position or the complemented
+ * insertion slot. Both occupy the nonnegative int32_t range before encoding. */
+static inline uint64_t nts_map_entry_of(const NtsMap *map, int32_t at,
+                                        uint32_t slot) {
+  const uint32_t payload = at >= 0 ? (uint32_t)at : ~slot;
+  return ((uint64_t)map->generation << 32) | payload;
 }
 
-/* Whether `entry` still names a slot of `map`: taken at this generation, and
- * the index allocated -- an empty table's entry names no slot. */
+static inline uint64_t nts_map_entry_stale(const NtsMap *map) {
+  return (uint64_t)~map->generation << 32;
+}
+
 static inline bool nts_map_entry_current(const NtsMap *map, uint64_t entry) {
-  return (uint32_t)(entry >> 32) == map->generation &&
-         (uint32_t)entry < map->slots;
+  return (uint32_t)(entry >> 32) == map->generation;
+}
+
+static inline int32_t nts_map_entry_index(uint64_t entry) {
+  return (int32_t)(uint32_t)entry;
 }
 
 __attribute__((always_inline)) uint64_t nts_map_entry(const NtsMap *map,
                                                       NtsValue key,
                                                       uint32_t kind) {
-  /* Without the promise, no slot: past the index, which no entry is current
-   * at, and the read and the write through it take their own unpromised
-   * halves, which ask the key. */
-  if (__builtin_expect(map->kind != kind, 0)) {
-    return nts_map_entry_of(map, map->slots);
+  if (__builtin_expect(map->kind != kind || kind == NTS_KEY_OBJC, 0)) {
+    return nts_map_entry_stale(map);
   }
   uint32_t slot = 0;
-  nts_map_find(map, key, nts_hash_key(key, kind), &slot, kind);
-  return nts_map_entry_of(map, slot);
+  const int32_t at =
+      nts_map_find(map, key, nts_hash_key(key, kind), &slot, kind);
+  return nts_map_entry_of(map, at, slot);
 }
 
 /* `nts_map_get` through an entry, retaining what it hands back as that does. A
- * current entry's slot holds the key's entry or says it has none: only a
- * structural write changes the index, and every one moves the generation. */
+ * current hit reads the saved position directly. */
 __attribute__((always_inline)) NtsValue nts_map_entry_get(const NtsMap *map,
                                                           uint64_t entry,
                                                           NtsValue key,
@@ -790,13 +893,7 @@ __attribute__((always_inline)) NtsValue nts_map_entry_get(const NtsMap *map,
     return nts_map_get_as(map, key, kind);
   }
   nts_map_check_tagged(map, "nts_map_entry_get");
-  uint64_t held = map->index[(uint32_t)entry];
-  if (held == NTS_MAP_EMPTY || held == NTS_MAP_DELETED || !map->values) {
-    return nts_value_of_undefined();
-  }
-  uint32_t at = (uint32_t)held - 1u;
-  nts_value_retain(nts_value_load(&map->values[at]));
-  return nts_value_load(&map->values[at]);
+  return nts_map_value_or_undefined(map, nts_map_entry_index(entry));
 }
 
 /* `nts_map_set` through an entry: the value overwritten in place, or a fresh
@@ -811,10 +908,9 @@ nts_map_entry_set(NtsMap *map, uint64_t entry, NtsValue key, NtsValue value,
   if (!nts_map_entry_current(map, entry)) {
     return nts_map_set_as(map, key, value, kind);
   }
-  uint32_t slot = (uint32_t)entry;
-  uint64_t held = map->index[slot];
-  if (held != NTS_MAP_EMPTY && held != NTS_MAP_DELETED) {
-    nts_map_overwrite(map, (int32_t)((uint32_t)held - 1u), value);
+  const int32_t at = nts_map_entry_index(entry);
+  if (at >= 0) {
+    nts_map_overwrite(map, at, value);
     return nts_map_same(map);
   }
   if (map->used == map->capacity) {
@@ -823,7 +919,8 @@ nts_map_entry_set(NtsMap *map, uint64_t entry, NtsValue key, NtsValue value,
   /* A fresh key, so its hash is taken again: the entry has room for the slot
    * and not for it, and the insertion is the rarer half of an update. */
   key = nts_map_stored(key, kind);
-  nts_map_insert_at(map, key, value, slot, nts_hash_key(key, kind), false);
+  nts_map_insert_at(map, key, value, ~(uint32_t)entry, nts_hash_key(key, kind),
+                    false);
   return nts_map_same(map);
 }
 
@@ -833,11 +930,7 @@ __attribute__((always_inline)) NtsOptionalF64 nts_map_entry_get_f64(
       !nts_map_entry_current(map, entry)) {
     return nts_map_get_f64(map, key, kind);
   }
-  uint64_t held = map->index[(uint32_t)entry];
-  if (held == NTS_MAP_EMPTY || held == NTS_MAP_DELETED) {
-    return (NtsOptionalF64){0};
-  }
-  return nts_map_number_at(map, (int32_t)((uint32_t)held - 1u));
+  return nts_map_number_at(map, nts_map_entry_index(entry));
 }
 
 __attribute__((always_inline)) NtsMap *
@@ -847,41 +940,36 @@ nts_map_entry_set_f64(NtsMap *map, uint64_t entry, NtsValue key, double value,
       !nts_map_entry_current(map, entry)) {
     return nts_map_set_f64(map, key, value, kind);
   }
-  uint32_t slot = (uint32_t)entry;
-  uint64_t held = map->index[slot];
-  if (held != NTS_MAP_EMPTY && held != NTS_MAP_DELETED) {
-    nts_map_number_values(map)[(uint32_t)held - 1u] = value;
+  const int32_t at = nts_map_entry_index(entry);
+  if (at >= 0) {
+    nts_map_number_values(map)[at] = value;
     return nts_map_same(map);
   }
   if (map->used == map->capacity) {
     return nts_map_set_f64_as(map, key, value, kind);
   }
   key = nts_map_stored(key, kind);
-  nts_map_insert_f64_at(map, key, value, slot, nts_hash_key(key, kind), false);
+  nts_map_insert_f64_at(map, key, value, ~(uint32_t)entry,
+                        nts_hash_key(key, kind), false);
   return nts_map_same(map);
 }
 
 __attribute__((always_inline)) uint64_t
 nts_map_entry_substring(const NtsMap *map, const NtsString *source,
                         uint64_t range, NTS_MAP_HASH_TYPE hash) {
+  if (!nts_map_has_string_keys(map)) {
+    return nts_map_entry_stale(map);
+  }
   uint32_t slot;
-  nts_map_probe_substring(map, source, range, hash, &slot);
-  return nts_map_entry_of(map, slot);
-}
-
-/* The slot already names this key. An empty or deleted slot is a miss. */
-static inline int32_t nts_map_entry_index(const NtsMap *map, uint64_t entry) {
-  const uint64_t held = map->index[(uint32_t)entry];
-  return held == NTS_MAP_EMPTY || held == NTS_MAP_DELETED
-             ? -1
-             : (int32_t)((uint32_t)held - 1u);
+  const int32_t at = nts_map_probe_substring(map, source, range, hash, &slot);
+  return nts_map_entry_of(map, at, slot);
 }
 
 static inline __attribute__((always_inline)) int32_t nts_map_substring_index(
     const NtsMap *map, uint64_t entry, const NtsString *source, uint64_t range,
     NTS_MAP_HASH_TYPE hash) {
   return nts_map_entry_current(map, entry)
-             ? nts_map_entry_index(map, entry)
+             ? nts_map_entry_index(entry)
              : nts_map_probe_substring(map, source, range, hash, NULL);
 }
 
@@ -919,8 +1007,9 @@ nts_map_substring_slot_for_write(NtsMap *map, uint64_t entry,
                                  NTS_MAP_HASH_TYPE hash, uint32_t *slot) {
   int32_t at;
   if (nts_map_entry_current(map, entry)) {
-    *slot = (uint32_t)entry;
-    at = nts_map_entry_index(map, entry);
+    at = nts_map_entry_index(entry);
+    if (at < 0)
+      *slot = ~(uint32_t)entry;
   } else {
     at = nts_map_substring_reprobe(map, source, range, hash, slot);
   }
@@ -977,7 +1066,8 @@ nts_map_entry_set_substring_f64(NtsMap *map, uint64_t entry,
 static inline void nts_map_remove_entry(NtsMap *map, uint32_t at,
                                         uint32_t slot) {
   map->hashes[at] = 0;
-  map->index[slot] = NTS_MAP_DELETED;
+  const bool narrow = nts_map_index_narrow(map->capacity);
+  nts_map_index_write(map->index, slot, nts_map_index_deleted(narrow), narrow);
   map->header.length--;
   map->generation++;
 }
@@ -1030,8 +1120,8 @@ void nts_map_clear(NtsMap *map) {
       values[at] = nts_value_of_undefined();
     }
   }
-  for (uint32_t slot = 0; slot < map->slots; slot++) {
-    map->index[slot] = NTS_MAP_EMPTY;
+  if (map->capacity) {
+    memset(map->index, 0, nts_map_index_bytes(map->capacity));
   }
   /* `used` is deliberately *not* reset.
    *
@@ -1063,38 +1153,55 @@ static inline double *nts_set_number_keys(const NtsMap *set) {
   return (double *)(void *)set->keys;
 }
 
+static inline __attribute__((always_inline)) int32_t
+nts_set_find_f64_tiny(const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash) {
+  uint32_t matches = nts_map_tiny_mask(set->hashes, NTS_MAP_TAG(hash));
+  const double *keys = nts_set_number_keys(set);
+  while (matches) {
+    const uint32_t at = (uint32_t)__builtin_ctz(matches);
+    if (nts_same_value_zero(keys[at], key)) {
+      return (int32_t)at;
+    }
+    matches &= matches - 1u;
+  }
+  return -1;
+}
+
 /* `nts_map_find` over a raw key column: the same index, probe and insertion
  * slot, comparing doubles by SameValueZero. Its hash is `nts_hash_number`'s,
  * so -0 and +0 meet in one chain, and so does every NaN. */
-static inline __attribute__((always_inline)) int32_t
-nts_set_find_f64(const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash,
-                 uint32_t *insert_at) {
-  if (set->slots == 0) {
-    if (insert_at) {
-      *insert_at = 0;
-    }
-    return -1;
-  }
+static __attribute__((noinline, cold)) int32_t nts_set_find_f64_after_delete(
+    const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash, uint32_t *insert_at,
+    bool narrow, uint32_t slot);
+
+static inline __attribute__((always_inline)) int32_t nts_set_find_f64_width(
+    const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash, uint32_t *insert_at,
+    bool narrow, bool after_delete, uint32_t removed_slot) {
   const double *keys = nts_set_number_keys(set);
   uint32_t mask = set->slots - 1u;
-  uint32_t slot = hash & mask;
-  uint32_t reuse = set->slots; /* none seen */
+  uint32_t slot = (after_delete ? removed_slot + 1u : hash) & mask;
   /* No step limit: no comparison here runs program code, and an empty slot
    * ends every probe (`nts_map_find`'s bound). */
   for (;;) {
-    uint64_t entry = set->index[slot];
+    uint32_t entry = nts_map_index_read(set->index, slot, narrow);
     if (entry == NTS_MAP_EMPTY) {
-      if (insert_at) {
-        *insert_at = reuse < set->slots ? reuse : slot;
+      if (insert_at && !after_delete) {
+        *insert_at = slot;
       }
       return -1;
     }
-    if (entry == NTS_MAP_DELETED) {
-      if (reuse == set->slots) {
-        reuse = slot;
+    if (entry == nts_map_index_deleted(narrow)) {
+      if (insert_at && !after_delete) {
+        *insert_at = slot;
+        return nts_set_find_f64_after_delete(set, key, hash, insert_at, narrow,
+                                             slot);
       }
-    } else if ((NTS_MAP_HASH_TYPE)(entry >> 32) == NTS_MAP_TAG(hash)) {
-      uint32_t at = (uint32_t)entry - 1u;
+    } else {
+      uint32_t at = entry - 1u;
+      if (set->hashes[at] != NTS_MAP_TAG(hash)) {
+        slot = (slot + 1u) & mask;
+        continue;
+      }
       if (nts_same_value_zero(keys[at], key)) {
         if (insert_at) {
           *insert_at = slot;
@@ -1104,6 +1211,37 @@ nts_set_find_f64(const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash,
     }
     slot = (slot + 1u) & mask;
   }
+}
+
+static __attribute__((noinline, cold)) int32_t nts_set_find_f64_after_delete(
+    const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash, uint32_t *insert_at,
+    bool narrow, uint32_t slot) {
+  if (narrow)
+    return nts_set_find_f64_width(set, key, hash, insert_at, true, true, slot);
+  return nts_set_find_f64_width(set, key, hash, insert_at, false, true, slot);
+}
+
+static __attribute__((noinline, cold)) int32_t
+nts_set_find_f64_wide(const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash,
+                      uint32_t *insert_at) {
+  return nts_set_find_f64_width(set, key, hash, insert_at, false, false, 0);
+}
+
+static inline __attribute__((always_inline)) int32_t
+nts_set_find_f64(const NtsMap *set, double key, NTS_MAP_HASH_TYPE hash,
+                 uint32_t *insert_at) {
+  if (!insert_at && set->capacity == NTS_MAP_TINY_CAPACITY)
+    return nts_set_find_f64_tiny(set, key, hash);
+  if (set->slots == 0) {
+    if (insert_at) {
+      *insert_at = 0;
+    }
+    return -1;
+  }
+  if (__builtin_expect(!nts_map_index_narrow(set->capacity), 0)) {
+    return nts_set_find_f64_wide(set, key, hash, insert_at);
+  }
+  return nts_set_find_f64_width(set, key, hash, insert_at, true, false, 0);
 }
 
 static inline void nts_set_check_f64(const NtsMap *set, const char *helper) {

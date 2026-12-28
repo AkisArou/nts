@@ -17,8 +17,7 @@
  * Called from `nts_free` rather than from the two death paths, so that a third
  * one cannot be added without it. */
 /* A table's block size, for its accounting: beside the table's code below. */
-static size_t nts_map_block_bytes(uint32_t capacity, uint32_t slots,
-                                  uint8_t layout);
+static size_t nts_map_block_bytes(uint32_t capacity, uint8_t layout);
 
 static void nts_free_storage(NtsHeader *object) {
   /* A map owns three of them, and a Set two -- the same question the array
@@ -26,8 +25,7 @@ static void nts_free_storage(NtsHeader *object) {
   if (object->descriptor->kind == NTS_KIND_MAP) {
     NtsMap *map = (NtsMap *)object;
     if (map->keys) {
-      nts_env->bytes_held -=
-          nts_map_block_bytes(map->capacity, map->slots, map->layout);
+      nts_env->bytes_held -= nts_map_block_bytes(map->capacity, map->layout);
     }
     /* Paired with the `nts_note_allocation` in `nts_map_rehash`, the same way
      * the rehash pairs the one it replaces. A table that was never grown has no

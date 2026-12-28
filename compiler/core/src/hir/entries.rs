@@ -14,9 +14,10 @@
 //! nts_map_entry_set(t, e, k, v')     -- the set, through the entry
 //! ```
 //!
-//! **The entry is a hint, never a promise.** It names the slot the lookup found
-//! and the table's generation, a count every structural write moves (a new key,
-//! a delete, a clear, growth). A helper that finds the generation moved does
+//! **The entry is a hint, never a promise.** It names the entry position of a hit
+//! or the insertion slot of a miss, with the table's generation. A structural write
+//! advances it on insert, delete, clear or rebuild. A helper whose generation
+//! has moved does
 //! what the plain `get` or `set` would, which is why both still carry the key:
 //! a backend without a fast path reads `entry_get(t, e, k)` as `get(t, k)` and
 //! `entry_set(t, e, k, v)` as `set(t, k, v)`. What this pass proves buys speed,
@@ -52,7 +53,7 @@ pub const ENTRY_GET: &str = "nts_map_entry_get";
 /// `nts_map_set` answers.
 pub const ENTRY_SET: &str = "nts_map_entry_set";
 
-/// What the entry is: a generation and a slot, in one word.
+/// The opaque token: a generation and a hit position or insertion slot.
 pub const ENTRY_TYPE: HirType = HirType::Int {
     bits: 64,
     signed: false,

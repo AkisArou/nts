@@ -1,8 +1,8 @@
 # Hashing and hash tables
 
-**Status:** steps 1 and 2 built on native: one keyed definition, the process
-key and lazy literal hashes. The probe budget, the tree fallback, the A/B and
-the JVM are not. Keyed, seeded hashing with the table's tree fallback is the
+**Status:** steps 1 and 2, and the sparse open-addressed index in step 3,
+are built on native. The absolute probe budget, tree fallback, A/B and JVM
+work remain open. Keyed, seeded hashing with the table's tree fallback is the
 user's decision, adopted once the A/B (step 4) shows its cost; the function is
 chosen by the rows below.
 
@@ -21,7 +21,7 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
 | Objective-C keys | the keyed function over the host's own `-hash` | collisions of the host's `-hash` survive any key, since `-isEqual:` decides equality |
 | JVM tables | `String.hashCode` times a constant, then a shift (`runtime/jvm/src/nts/rt/NtsTable.java`, `hashString`) | Java's string hash collides trivially (`"Aa"` and `"BB"`), and a mixer cannot separate keys that already collide: **the JVM table can be flooded** |
 | Wasm | nothing built; the first implementation's 32-bit FNV-1a is the Binaryen backend's starting evidence | unseeded, and a different definition from native |
-| the table | insertion-ordered entries plus an open-addressing index holding each entry's hash; growth rebuilds from the cached hashes | rebuilding from cached hashes cannot separate full collisions |
+| the table | insertion-ordered entries with cached hashes plus a sparse index of entry IDs; growth rebuilds from the cached hashes | a separate tree index supplies the absolute collision bound |
 
 ## The design
 
@@ -68,7 +68,29 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    turns the choice into mainly a speed question, so the faster one wins
    unless the rows show no difference. Both are measured with random secrets,
    the widening reads and the fallback switched on.
-4. **The table defends itself.** It counts probes. Past a budget set from
+4. **The table uses a sparse index.** The ordered columns hold the keys,
+   optional values and full cached hashes. The index holds entry positions
+   plus one, with zero for empty and the ID type's maximum for deleted.
+   The occupancy includes deleted slots. It is at most one eighth with
+   16-bit IDs and one quarter once the entry capacity needs 32-bit IDs.
+   Both widths allocate the same index bytes per reserved entry. A probe
+   checks the full cached hash before comparing a key. Tiny-table reads
+   without an insertion slot compare the existing hash column as one
+   fixed-size group using baseline SIMD where available. The scalar path
+   compares the same column. The probe selects the index width once. On an
+   insertion probe, finding a tombstone records its slot and continues
+   looking for the key.
+
+   A paired read and write passes one opaque 64-bit token for the same table
+   and key. Its high word holds the table generation. Its low word is the
+   entry position for a hit or the complemented insertion slot for a miss.
+   A current hit reads or writes the entry column directly. Insertion,
+   deletion, clear and an index rebuild, including growth or a width change,
+   advance the generation. Any operation that renumbers entries must also
+   advance it and preserve the cursors' logical positions. Stale tokens
+   fall back to ordinary lookup. [Native index comparison](../records/native-table-index.md)
+
+   **The tree fallback bounds the worst case.** It counts probes. Past a budget set from
    normal probe-length measurements, that table's index switches to a
    balanced tree over the actual keys. Iteration order is unaffected, since
    entries stay in their ordered arrays. Lookups are then O(log n) however the
@@ -181,7 +203,7 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
 |---|---|---|
 | 1 | the definition and generator, with known-answer vectors on C, LLVM and Wasm; both functions behind one switch for the A/B | equal strings of both widths hash alike; lone surrogates; embedded zeros |
 | 2 | the process key; lazy literal hashes; BigInt hashed in order | startup cost; first use of a literal |
-| 3 | the probe budget and tree fallback | an adversarial-keys row (all colliding) must stay O(n log n); `map-and-set`, `str-map-keys` and the word counts must not regress |
+| 3 | the sparse index, probe budget and tree fallback | an adversarial-keys row (all colliding) must stay O(n log n); `map-and-set`, `str-map-keys` and the word counts must not regress |
 | 4 | the A/B, then the choice | cold, cached and fresh-equal keys; both widths; failed lookups; deletions; the JSON rows; binary size |
 | 5 | JVM: the same table protection over `String` keys | waits for the JVM phase; recorded as a known weakness until then |
 
@@ -225,6 +247,12 @@ Both are in the [log](../records/notebooks/decisions-log.md#objects-10-22).
   A/B shows the cost; on the JVM, J2 of
   [the JVM and Wasm](jvm-and-wasm.md#proposed-decisions) (X-4; 10-28,
   [log](../records/notebooks/decisions-log.md#debugging-security-and-versioning-10-28)).
+
+- **The native index keeps narrow entry IDs sparse.** The full hashes live
+  with the ordered entries. Growth picks the ID width from entry capacity
+  and caches no new key hashes. A bounded scan of the existing hashes serves
+  tiny-table reads that need no insertion slot.
+  [Decision log](../records/notebooks/decisions-log.md#sparse-native-table-index-12-28).
 
 ## Rows
 

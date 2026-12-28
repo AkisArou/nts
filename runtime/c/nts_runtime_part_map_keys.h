@@ -212,17 +212,26 @@ static const NtsDescriptor nts_desc_table = {
 
 #if NTS_POISON
 static void nts_map_assert_index_bounds(const NtsMap *map) {
-  assert((map->index == NULL) == (map->slots == 0));
+  assert((map->index == NULL) == (map->capacity == 0));
   assert(map->used <= map->capacity);
-  assert(map->capacity <= map->slots / 2u);
-  assert(map->slots == 0 || map->used < map->slots);
+  assert(map->capacity == 0 ||
+         map->slots ==
+             (uint64_t)map->capacity * nts_map_slots_per_entry(map->capacity));
 }
 
 static void nts_map_assert_rebuilt_index(const NtsMap *map) {
   nts_map_assert_index_bounds(map);
+  if (!map->index) {
+    return;
+  }
+  const bool narrow = nts_map_index_narrow(map->capacity);
   uint32_t occupied = 0;
   for (uint32_t slot = 0; slot < map->slots; slot++) {
-    occupied += map->index[slot] != NTS_MAP_EMPTY;
+    const uint32_t id = nts_map_index_read(map->index, slot, narrow);
+    if (id != NTS_MAP_EMPTY) {
+      assert(id <= map->used && map->hashes[id - 1u] != 0);
+      occupied++;
+    }
   }
   assert(occupied <= map->used);
 }
@@ -233,8 +242,9 @@ static void nts_map_assert_fresh_slot(const NtsMap *map, uint32_t slot) {
   assert(slot < map->slots);
   /* Insertion can add one occupied index slot and adds one position to used.
    * Reusing a tombstone leaves the occupied count alone. */
-  assert(map->index[slot] == NTS_MAP_EMPTY ||
-         map->index[slot] == NTS_MAP_DELETED);
+  const bool narrow = nts_map_index_narrow(map->capacity);
+  const uint32_t id = nts_map_index_read(map->index, slot, narrow);
+  assert(id == NTS_MAP_EMPTY || id == nts_map_index_deleted(narrow));
 }
 #else
 #define nts_map_assert_index_bounds(map) ((void)0)
