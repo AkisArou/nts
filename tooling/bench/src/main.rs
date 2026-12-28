@@ -32,6 +32,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use nts_bench_workload::{self as workload, capture_snapshot, is_launch_case};
+use nts_codegen_common::compile_flags::{self, NativeCpu};
 use nts_core::hir;
 use serde::{Deserialize, Serialize};
 
@@ -3407,18 +3408,23 @@ struct NativeBuild<'a> {
     column: &'a str,
 }
 
-/// The flags every unit of a benchmark build is compiled with, whatever its
-/// language: [`compile`]'s first arguments after the driver, for the CPU
-/// flags `cpu` and loop alignment `loops` the host takes.
-fn shared_compile_flags(cpu: &[&'static str], loops: &[&'static str]) -> Vec<&'static str> {
-    nts_codegen_common::compile_flags::OPTIMIZE
-        .iter()
-        .chain(nts_codegen_common::compile_flags::LTO)
-        .chain(cpu)
-        .chain(loops)
-        .copied()
-        .chain(nts_codegen_common::compile_flags::warnings())
-        .collect()
+/// Every benchmark translation unit starts with the shipped optimization and
+/// CPU flags, followed by the benchmark warning policy.
+fn native_compile_command(driver: &str, cpu: NativeCpu) -> std::process::Command {
+    let mut command = std::process::Command::new(driver);
+    command
+        .args(compile_flags::OPTIMIZE)
+        .args(compile_flags::LTO)
+        .args(cpu.isa)
+        .args(cpu.compile_loops)
+        .args(compile_flags::warnings());
+    command
+}
+
+fn native_link_command(cpu: NativeCpu) -> std::process::Command {
+    let mut command = native_compile_command("clang++", cpu);
+    command.args(cpu.link_loops);
+    command
 }
 
 fn compile(
@@ -3442,17 +3448,7 @@ fn compile(
     // `X86_64_V3` and its loop alignment, `X86_64_LOOPS` (at the link,
     // `X86_64_LOOPS_AT_LINK`). And the warning policy the gate holds emitted
     // C to (`compile_flags::warnings`), on every unit.
-    let x86_64 = std::env::consts::ARCH == "x86_64";
-    let (cpu, loops, loops_at_link): (&[&str], &[&str], &[&str]) = if x86_64 {
-        (
-            nts_codegen_common::compile_flags::X86_64_V3,
-            nts_codegen_common::compile_flags::X86_64_LOOPS,
-            nts_codegen_common::compile_flags::X86_64_LOOPS_AT_LINK,
-        )
-    } else {
-        (&[], &[], &[])
-    };
-    let shared = shared_compile_flags(cpu, loops);
+    let cpu = NativeCpu::for_target(std::env::consts::ARCH, false);
     let mut includes = vec![
         "-I".to_owned(),
         root.join("benchmarks/common").to_string(),
@@ -3495,8 +3491,7 @@ fn compile(
                 .output(
                     column,
                     &format!("{driver} compile {}", source.file_name().unwrap_or("unit")),
-                    std::process::Command::new(driver)
-                        .args(&shared)
+                    native_compile_command(driver, cpu)
                         .args(&extra)
                         .args(references::warning_flags(source)?)
                         .args(defines)
@@ -3521,9 +3516,7 @@ fn compile(
         .link_output(
             column,
             "ThinLTO link",
-            std::process::Command::new("clang++")
-                .args(&shared)
-                .args(loops_at_link)
+            native_link_command(cpu)
                 .args(&objects)
                 .arg("-o")
                 .arg(binary)
@@ -4242,15 +4235,24 @@ fn human(ns: f64) -> String {
 }
 
 #[cfg(test)]
-mod shared_compile_flags_tests {
-    /// Every row's compile line starts with these, so they are the argv the
-    /// warning policy's owner must leave byte for byte as the literal it
-    /// replaced (#1422).
+mod native_command_tests {
+    use super::{NativeCpu, native_compile_command, native_link_command};
+    use std::process::Command;
+
+    fn argv(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
     #[test]
     fn every_unit_is_built_under_the_shipped_flags_and_the_warning_policy() {
-        use nts_codegen_common::compile_flags::{X86_64_LOOPS, X86_64_V3};
         assert_eq!(
-            super::shared_compile_flags(X86_64_V3, X86_64_LOOPS),
+            argv(&native_compile_command(
+                "clang",
+                NativeCpu::for_target("x86_64", false),
+            )),
             [
                 "-O2",
                 "-ffp-contract=off",
@@ -4263,18 +4265,45 @@ mod shared_compile_flags_tests {
                 "-Werror",
             ]
         );
-        assert_eq!(
-            super::shared_compile_flags(&[], &[]),
-            [
-                "-O2",
-                "-ffp-contract=off",
-                "-fno-math-errno",
-                "-flto=thin",
-                "-Wall",
-                "-Wextra",
-                "-Werror"
-            ]
-        );
+    }
+
+    #[test]
+    fn thinlto_link_and_compile_use_the_same_isa() {
+        for (arch, baseline, expected_isa) in [
+            ("x86_64", false, &["-march=x86-64-v3"][..]),
+            ("x86_64", true, &[][..]),
+            ("aarch64", false, &[][..]),
+        ] {
+            let cpu = NativeCpu::for_target(arch, baseline);
+            let compile = argv(&native_compile_command("clang", cpu));
+            let link = argv(&native_link_command(cpu));
+            let isa = |args: &[String]| {
+                args.iter()
+                    .filter(|arg| arg.starts_with("-m"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(isa(&compile), expected_isa, "{arch} baseline={baseline}");
+            assert_eq!(isa(&link), isa(&compile), "{arch} baseline={baseline}");
+            assert_eq!(&link[..compile.len()], compile);
+            let expected_compile_alignment: &[_] = if arch == "x86_64" {
+                &["-falign-loops=32"]
+            } else {
+                &[]
+            };
+            let compile_alignment: Vec<_> = compile
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| arg.contains("align-loops"))
+                .collect();
+            assert_eq!(compile_alignment, expected_compile_alignment);
+            let expected_link_suffix: &[_] = if arch == "x86_64" {
+                &["-Wl,-plugin-opt=-align-loops=32"]
+            } else {
+                &[]
+            };
+            assert_eq!(&link[compile.len()..], expected_link_suffix);
+        }
     }
 }
 

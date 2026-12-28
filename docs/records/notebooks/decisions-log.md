@@ -6704,3 +6704,40 @@ disproved: an addon instance crosses only as the receiver of its own methods,
 and a foreign function returning a class object is refused (NTS1001). A
 host-collected product keeps its slots open. Narrowing the join to the
 receivers' allocated layouts is left to #1835. [Memory](../../foundations/memory.md#decisions)
+
+## One ISA selection for native ThinLTO (12-28)
+
+For #1837 the coordinator approved one native ISA selection for the runtime
+and program compiles and the ThinLTO link. Clang's LTO backend uses the
+driver's CPU for program IR that carries no per-function CPU attributes.
+Passing the selected ISA lets the LTO optimizer inline runtime helpers into
+that program. The CLI and benchmark harness instantiate the same selection.
+Loop alignment keeps its compile and linker spellings. Baseline uses the
+driver's baseline ISA, and the automatic cross recipes retain their target
+defaults. [Native](../../targets/native.md#decisions)
+
+The coordinator accepted the extra link work on the LLVM launch row
+`rss-clbg-k-nucleotide-8192`. At parent `5de11c0addfc`, seven interleaved
+links of the same objects took a median 2.713042 CPU seconds with the driver
+default and 3.019749 with the selected ISA (1.113×). The corresponding
+selected C link took 3.333737 CPU seconds. LLVM's launch instructions fell
+from 156,566,152 to 121,607,342, with the same Node checksum. The added
+link work pays for cross-unit inlining, and the compile-time tripwire keeps
+its existing scope. Evidence: `~/.cache/nts-scratch/1837/launch-8192-decision.tsv`,
+SHA-256 `ccd8155f15aa733ac1051a8567a8048ddc0c522acf84137b95e614e42b3b4f40`.
+
+For the largest LLVM benchmark link the coordinator accepted the
+matched-ISA cost at parity with C, with growth linear in runtime-helper
+call sites. The selected `clbg-k-nucleotide` LLVM link took 1.674192 CPU
+seconds versus 1.642088 for C. Across the retained program bitcode, the
+extra CPU per direct `nts_*` call site spans 1.42×.
+
+| Row | Program bitcode bytes | Extra link CPU s | Runtime call sites | Extra CPU µs per site |
+|---|---:|---:|---:|---:|
+| growth-grown | 5,044 | 0.011073 | 6 | 1,845.500 |
+| rss-clbg-k-nucleotide-8192 | 45,564 | 0.306707 | 167 | 1,836.569 |
+| rss-clbg-k-nucleotide-16384 | 45,568 | 0.312983 | 167 | 1,874.150 |
+| rss-clbg-k-nucleotide-32768 | 45,564 | 0.433973 | 167 | 2,598.641 |
+| clbg-k-nucleotide | 45,904 | 0.346728 | 162 | 2,140.296 |
+
+[Measurement record](../native-thinlto-isa-proof-1837.md)

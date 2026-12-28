@@ -37,6 +37,7 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use emission::{Input as EmissionInput, Report as EmissionReport};
+use nts_codegen_common::compile_flags::NativeCpu;
 use nts_core::hir::facts;
 use nts_core::hir::{self, ArrayFill, BinOp, HirType, ManagedType, OpKind};
 use nts_core::reachability;
@@ -5582,7 +5583,7 @@ fn compile_program(
             if with.tools.lto {
                 arguments.extend(lto_flags());
             }
-            arguments.extend(with.tools.cpu.iter().cloned());
+            arguments.extend(with.tools.cpu_compile_flags());
             arguments.extend([
                 "-c".to_owned(),
                 from.to_string(),
@@ -5622,7 +5623,7 @@ fn compile_program(
         if with.tools.lto {
             arguments.extend(lto_flags());
         }
-        arguments.extend(with.tools.cpu.iter().cloned());
+        arguments.extend(with.tools.cpu_compile_flags());
         // **The runtime's provider has to be the lowering's.** `--rc` made
         // lowering insert every retain and release, and the runtime was then
         // compiled without the define. Its `nts_free_block` is a no-op there,
@@ -7217,12 +7218,8 @@ struct Toolchain {
     ///
     /// [`compile_flags::LTO`]: nts_codegen_common::compile_flags::LTO
     lto: bool,
-    /// The CPU flags its compiles take ([`cpu_flags`]). Empty for the cross
-    /// toolchains until each is checked, as [`Toolchain::lto`] is.
-    cpu: Vec<String>,
-    /// What its LTO link adds besides [`lto_flags`]: the same tuning where
-    /// the link generates the code ([`cpu_flags_at_link`]).
-    cpu_at_link: Vec<String>,
+    /// The same ISA selection for the compiles and the `ThinLTO` link.
+    cpu: NativeCpu,
 }
 
 impl Toolchain {
@@ -7320,6 +7317,14 @@ impl Toolchain {
         Ok(command)
     }
 
+    fn cpu_compile_flags(&self) -> impl Iterator<Item = String> {
+        self.cpu
+            .compile_loops
+            .iter()
+            .chain(self.cpu.isa)
+            .map(|flag| (*flag).to_owned())
+    }
+
     /// `command`, for a link.
     fn link_command(&self, directory: &Utf8Path, shared: bool) -> Result<std::process::Command> {
         let mut command = match self.linker.as_deref() {
@@ -7341,12 +7346,194 @@ impl Toolchain {
             .cloned()
             .collect();
         command.args(native_paths::arguments(&link, directory)?);
+        if self.lto {
+            command
+                .args(lto_flags())
+                .args(self.cpu.link_loops)
+                .args(self.cpu.isa);
+        }
         Ok(command)
     }
 
     /// What the object cache keys on, so a target change is a cache miss.
     fn key(&self) -> String {
         format!("{} {}", self.program, self.leading.join(" "))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod native_cpu_tests {
+    use super::{
+        Compiling, ObjectCache, PROGRAM_IR_NAME, Toolchain, apple_toolchain_with_sdk,
+        compile_program, driver_toolchain, linux_toolchain_with_zig, windows_toolchain_with_zig,
+        zig_triple,
+    };
+    use anyhow::{Context, Result};
+    use camino::Utf8Path;
+    use std::fs;
+
+    fn assert_cpu_argv(
+        root: &Utf8Path,
+        driver: &Utf8Path,
+        mut tools: Toolchain,
+        expected_isa: &[&str],
+        align_loops: bool,
+        label: &str,
+    ) -> Result<()> {
+        let receipt = root.join("compile-argv");
+        let sources = [
+            "program.c".to_owned(),
+            PROGRAM_IR_NAME.to_owned(),
+            "nts_runtime.c".to_owned(),
+        ];
+
+        let lto = tools.lto;
+        tools.program = driver.to_string();
+        fs::write(&receipt, [])?;
+        compile_program(
+            label,
+            root,
+            &sources,
+            &[],
+            false,
+            None,
+            &Compiling {
+                cache: &ObjectCache::new(None, &tools),
+                tools: &tools,
+                cflags: &[],
+            },
+            &mut Vec::new(),
+        )?;
+        let link_command = tools.link_command(root, false)?;
+        let link: Vec<_> = link_command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let link_isa: Vec<_> = link
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| arg.starts_with("-m"))
+            .collect();
+        assert_eq!(link.iter().any(|arg| arg == "-flto=thin"), lto, "{label}");
+        let link_alignment: Vec<_> = link
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| arg.contains("align-loops"))
+            .collect();
+        let expected_link_alignment: &[_] = if align_loops {
+            &["-Wl,-plugin-opt=-align-loops=32"]
+        } else {
+            &[]
+        };
+        assert_eq!(link_alignment, expected_link_alignment, "{label}");
+
+        let captured = fs::read_to_string(&receipt)?;
+        let compiles: Vec<_> = captured.trim_end().split("\n\n").collect();
+        assert_eq!(compiles.len(), sources.len(), "{label}");
+        for (compile, source) in compiles.into_iter().zip(&sources) {
+            let args: Vec<_> = compile.lines().collect();
+            let compile_isa: Vec<_> = args
+                .iter()
+                .copied()
+                .filter(|arg| arg.starts_with("-m"))
+                .collect();
+            let compile_alignment: Vec<_> = args
+                .iter()
+                .copied()
+                .filter(|arg| arg.contains("align-loops"))
+                .collect();
+            let expected_compile_alignment: &[_] = if align_loops {
+                &["-falign-loops=32"]
+            } else {
+                &[]
+            };
+            assert!(args.contains(&source.as_str()), "{label}: {source}");
+            assert_eq!(args.contains(&"-flto=thin"), lto, "{label}: {source}");
+            assert_eq!(compile_isa, expected_isa, "{label}: {source}");
+            assert_eq!(link_isa, compile_isa, "{label}: {source}");
+            assert_eq!(
+                compile_alignment, expected_compile_alignment,
+                "{label}: {source}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_compile_and_thinlto_link_use_the_same_isa() -> Result<()> {
+        let root = crate::scratch::ScratchDir::in_target("native-cpu-argv");
+        let driver = root.join("clang-argv");
+        crate::scratch::write_executable(
+            &driver,
+            r#"#!/bin/sh
+set -eu
+for arg do
+    if [ "$arg" = --version ]; then
+        printf '%s\n' 'clang argv recorder'
+        exit 0
+    fi
+done
+printf '%s\n' "$@" '' >> compile-argv
+"#,
+        )?;
+        for (id, os, suffix) in [
+            ("linux-gnu", "linux", "unknown-linux-gnu"),
+            ("linux-musl", "linux", "unknown-linux-musl"),
+            ("macos", "macos", "apple-macos11"),
+            ("windows", "windows", "w64-windows-gnu"),
+        ] {
+            for arch in ["x86_64", "aarch64"] {
+                let mut target = nts_build::config::Target {
+                    id: id.to_owned(),
+                    os: os.to_owned(),
+                    arch: Some(arch.to_owned()),
+                    backend: "llvm".to_owned(),
+                    minimum_version: None,
+                    surface: Vec::new(),
+                    native: Vec::new(),
+                    cpu: None,
+                    profile: "node".to_owned(),
+                };
+                for baseline in [false, true] {
+                    target.cpu = baseline.then(|| "baseline".to_owned());
+                    let expected_isa: &[_] = if arch == "x86_64" && !baseline {
+                        &["-march=x86-64-v3"]
+                    } else {
+                        &[]
+                    };
+                    let spec = format!("clang --target={arch}-{suffix}");
+                    let tools = driver_toolchain(&spec, &target)?;
+                    assert!(tools.lto);
+                    assert_cpu_argv(
+                        &root,
+                        &driver,
+                        tools,
+                        expected_isa,
+                        arch == "x86_64",
+                        &format!("{id}/{arch} baseline={baseline}"),
+                    )?;
+                }
+                let cross = match os {
+                    "linux" => linux_toolchain_with_zig(
+                        &target,
+                        zig_triple(&target).context("Linux target triple")?,
+                        &root,
+                    ),
+                    "macos" => apple_toolchain_with_sdk(&target, &root),
+                    _ => windows_toolchain_with_zig(arch, &root),
+                };
+                assert!(!cross.lto);
+                assert_cpu_argv(
+                    &root,
+                    &driver,
+                    cross,
+                    &[],
+                    false,
+                    &format!("{id}/{arch} automatic cross"),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -7504,76 +7691,40 @@ fn lto_flags() -> impl Iterator<Item = String> {
         .map(|flag| (*flag).to_owned())
 }
 
-fn is_x86_64(target: &nts_build::config::Target) -> bool {
-    target
-        .arch
-        .as_deref()
-        .map_or(std::env::consts::ARCH == "x86_64", |arch| arch == "x86_64")
-}
-
-fn owned_flags(flags: &[&str]) -> impl Iterator<Item = String> {
-    flags.iter().map(|flag| (*flag).to_owned())
-}
-
-/// The CPU flags for `target`, and nothing on another architecture. On x86-64:
-/// its loop alignment ([`compile_flags::X86_64_LOOPS`]) at every CPU level, and
-/// x86-64-v3 ([`compile_flags::X86_64_V3`]) unless it says `cpu: "baseline"`.
-///
-/// [`compile_flags::X86_64_LOOPS`]: nts_codegen_common::compile_flags::X86_64_LOOPS
-/// [`compile_flags::X86_64_V3`]: nts_codegen_common::compile_flags::X86_64_V3
-fn cpu_flags(target: &nts_build::config::Target) -> Result<Vec<String>> {
-    let x86_64 = is_x86_64(target);
-    let loops = owned_flags(if x86_64 {
-        nts_codegen_common::compile_flags::X86_64_LOOPS
-    } else {
-        &[]
-    });
-    match target.cpu.as_deref() {
-        None if x86_64 => Ok(loops
-            .chain(owned_flags(nts_codegen_common::compile_flags::X86_64_V3))
-            .collect()),
-        None | Some("baseline") => Ok(loops.collect()),
+fn driver_toolchain(spec: &str, target: &nts_build::config::Target) -> Result<Toolchain> {
+    let baseline = match target.cpu.as_deref() {
+        None => false,
+        Some("baseline") => true,
         Some(other) => bail!(
             "target `{}` names cpu `{other}`; the one value is \"baseline\", which builds for every \
              x86-64 CPU instead of x86-64-v3",
             target.id
         ),
-    }
-}
-
-/// What an LTO link for `target` adds to generate code as [`cpu_flags`]
-/// compiles it: [`compile_flags::X86_64_LOOPS_AT_LINK`] on x86-64.
-///
-/// [`compile_flags::X86_64_LOOPS_AT_LINK`]: nts_codegen_common::compile_flags::X86_64_LOOPS_AT_LINK
-fn cpu_flags_at_link(target: &nts_build::config::Target) -> Vec<String> {
-    if is_x86_64(target) {
-        owned_flags(nts_codegen_common::compile_flags::X86_64_LOOPS_AT_LINK).collect()
-    } else {
-        Vec::new()
-    }
+    };
+    // CC can be a command line, including a wrapper and target options.
+    let mut words = spec.split_whitespace();
+    let program = words.next().unwrap_or("clang").to_owned();
+    let lto = Utf8Path::new(&program)
+        .file_name()
+        .is_some_and(|name| name.starts_with("clang"));
+    Ok(Toolchain {
+        family: std::cell::OnceCell::new(),
+        program,
+        leading: words.map(str::to_owned).collect(),
+        link: Vec::new(),
+        linker: None,
+        lto,
+        cpu: NativeCpu::for_target(
+            target.arch.as_deref().unwrap_or(std::env::consts::ARCH),
+            baseline,
+        ),
+    })
 }
 
 fn toolchain_for(name: &str, target: &nts_build::config::Target) -> Result<Toolchain> {
     let tools = if is_host(target) || std::env::var_os("CC").is_some() {
-        // `CC` split on whitespace, for the reason `bind.rs` states: it is a
-        // command line and not a program name, so `zig cc`, `ccache clang` and
-        // `xcrun clang` are all unusable when it is read as a file to execute.
         let spec = std::env::var("CC").unwrap_or_else(|_| "clang".to_owned());
-        let mut words = spec.split_whitespace();
-        let program = words.next().unwrap_or("clang").to_owned();
-        let lto = Utf8Path::new(&program)
-            .file_name()
-            .is_some_and(|name| name.starts_with("clang"));
-        Toolchain {
-            family: std::cell::OnceCell::new(),
-            program,
-            leading: words.map(str::to_owned).collect(),
-            link: Vec::new(),
-            linker: None,
-            lto,
-            cpu: cpu_flags(target)?,
-            cpu_at_link: cpu_flags_at_link(target),
-        }
+        driver_toolchain(&spec, target)?
     } else if target.os == "macos" {
         apple_toolchain(name, target)?
     } else if target.os == "windows" {
@@ -7611,8 +7762,7 @@ fn toolchain_for(name: &str, target: &nts_build::config::Target) -> Result<Toolc
             link: Vec::new(),
             linker: None,
             lto: false,
-            cpu: Vec::new(),
-            cpu_at_link: Vec::new(),
+            cpu: NativeCpu::default(),
         }
     };
     if target.backend == "llvm" {
@@ -7633,11 +7783,19 @@ fn toolchain_for(name: &str, target: &nts_build::config::Target) -> Result<Toolc
 /// that same libc's CRT and linker. Keep the native dependency plan in this
 /// toolchain too, so neither a shell wrapper nor a lane libuv build is needed.
 fn linux_toolchain(name: &str, target: &nts_build::config::Target) -> Result<Toolchain> {
-    let arch = target.arch.as_deref().unwrap_or(host_arch());
     let triple = zig_triple(target).context("Linux target triple")?;
     let zig = zig_lib_dir().with_context(|| {
         format!("product `{name}` needs Zig's libc for {triple}, but zig env did not answer")
     })?;
+    Ok(linux_toolchain_with_zig(target, triple, &zig))
+}
+
+fn linux_toolchain_with_zig(
+    target: &nts_build::config::Target,
+    triple: String,
+    zig: &Utf8Path,
+) -> Toolchain {
+    let arch = target.arch.as_deref().unwrap_or(host_arch());
     let libc = if target.id == "linux-musl" {
         "musl"
     } else {
@@ -7658,7 +7816,7 @@ fn linux_toolchain(name: &str, target: &nts_build::config::Target) -> Result<Too
     ] {
         leading.extend(["-isystem".to_owned(), headers.join(directory).to_string()]);
     }
-    Ok(Toolchain {
+    Toolchain {
         family: std::cell::OnceCell::new(),
         program: "clang".to_owned(),
         leading,
@@ -7674,9 +7832,8 @@ fn linux_toolchain(name: &str, target: &nts_build::config::Target) -> Result<Too
             triple,
         ]),
         lto: false,
-        cpu: Vec::new(),
-        cpu_at_link: Vec::new(),
-    })
+        cpu: NativeCpu::default(),
+    }
 }
 
 /// Where the Apple lane keeps what a macOS build needs and this box does not
@@ -7703,10 +7860,6 @@ fn apple_root() -> Utf8PathBuf {
 ///
 /// The selected Node recipe supplies libuv independently of the SDK.
 fn apple_toolchain(name: &str, target: &nts_build::config::Target) -> Result<Toolchain> {
-    let arch = target.arch.as_deref().unwrap_or(host_arch());
-    // Apple and LLVM spell it `arm64`; the config spells it as Linux does.
-    let apple_arch = if arch == "aarch64" { "arm64" } else { arch };
-    let minimum = target.minimum_version.as_deref().unwrap_or("11.0");
     let root = apple_root();
     let (sdk, from) = match std::env::var("NTS_APPLE_SDK") {
         Ok(sdk) => (Utf8PathBuf::from(sdk), "NTS_APPLE_SDK"),
@@ -7722,6 +7875,14 @@ fn apple_toolchain(name: &str, target: &nts_build::config::Target) -> Result<Too
             host_os()
         )
     }
+    Ok(apple_toolchain_with_sdk(target, &sdk))
+}
+
+fn apple_toolchain_with_sdk(target: &nts_build::config::Target, sdk: &Utf8Path) -> Toolchain {
+    let arch = target.arch.as_deref().unwrap_or(host_arch());
+    // Apple and LLVM spell it `arm64`; the config spells it as Linux does.
+    let apple_arch = if arch == "aarch64" { "arm64" } else { arch };
+    let minimum = target.minimum_version.as_deref().unwrap_or("11.0");
     let leading = vec![
         "-target".to_owned(),
         format!("{apple_arch}-apple-macos{minimum}"),
@@ -7729,16 +7890,15 @@ fn apple_toolchain(name: &str, target: &nts_build::config::Target) -> Result<Too
         sdk.to_string(),
     ];
     let link = vec!["-fuse-ld=lld".to_owned()];
-    Ok(Toolchain {
+    Toolchain {
         family: std::cell::OnceCell::new(),
         program: "clang".to_owned(),
         leading,
         link,
         linker: None,
         lto: false,
-        cpu: Vec::new(),
-        cpu_at_link: Vec::new(),
-    })
+        cpu: NativeCpu::default(),
+    }
 }
 
 /// The iOS simulator on an Intel Mac, which is what `x86_64` iOS can only be:
@@ -7781,8 +7941,7 @@ fn ios_toolchain(name: &str, target: &nts_build::config::Target) -> Result<Toolc
         link,
         linker: None,
         lto: false,
-        cpu: Vec::new(),
-        cpu_at_link: Vec::new(),
+        cpu: NativeCpu::default(),
     })
 }
 
@@ -7828,7 +7987,11 @@ fn windows_toolchain(name: &str, target: &nts_build::config::Target) -> Result<T
             host_os()
         )
     };
-    let leading = windows_compile_flags(arch, &zig);
+    Ok(windows_toolchain_with_zig(arch, &zig))
+}
+
+fn windows_toolchain_with_zig(arch: &str, zig: &Utf8Path) -> Toolchain {
+    let leading = windows_compile_flags(arch, zig);
     let link = Vec::new();
     let linker = vec![
         "zig".to_owned(),
@@ -7836,16 +7999,15 @@ fn windows_toolchain(name: &str, target: &nts_build::config::Target) -> Result<T
         "-target".to_owned(),
         format!("{arch}-windows-gnu"),
     ];
-    Ok(Toolchain {
+    Toolchain {
         family: std::cell::OnceCell::new(),
         program: "clang".to_owned(),
         leading,
         link,
         linker: Some(linker),
         lto: false,
-        cpu: Vec::new(),
-        cpu_at_link: Vec::new(),
-    })
+        cpu: NativeCpu::default(),
+    }
 }
 
 /// What a C compile for Windows on `arch` passes clang: the target, zig's four
@@ -8136,9 +8298,6 @@ fn link_c(
     } else {
         {
             let mut command = tools.link_command(out, shared)?;
-            if tools.lto {
-                command.args(lto_flags()).args(&tools.cpu_at_link);
-            }
             if shared {
                 command.arg(if format == ObjectFormat::MachO {
                     "-dynamiclib"
@@ -8761,7 +8920,7 @@ impl ObjectCache {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod module_cache_tests {
-    use super::{Entry, ObjectCache, Toolchain, compile_one};
+    use super::{Entry, NativeCpu, ObjectCache, Toolchain, compile_one};
 
     /// A no-SONAME dependency records its argv spelling in `DT_NEEDED`.
     #[cfg(target_os = "linux")]
@@ -8801,8 +8960,7 @@ mod module_cache_tests {
             link: Vec::new(),
             linker: None,
             lto: false,
-            cpu: Vec::new(),
-            cpu_at_link: Vec::new(),
+            cpu: NativeCpu::default(),
         };
         // ELF accepts these filenames too, so Linux exercises all supported
         // shared-library spellings without needing a second platform.
@@ -8872,8 +9030,7 @@ mod module_cache_tests {
             link: Vec::new(),
             linker: None,
             lto: false,
-            cpu: Vec::new(),
-            cpu_at_link: Vec::new(),
+            cpu: NativeCpu::default(),
         };
         let cache = ObjectCache::new(Some(&root.join("cache")), &tools);
         for (directory, answer) in [("left", 17), ("right", 23)] {

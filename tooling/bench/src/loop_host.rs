@@ -60,12 +60,10 @@ pub(super) fn loop_host(root: &Utf8Path, out: &Utf8Path) -> Result<&'static Loop
 fn libuv() -> Result<nts_build::node_deps::Artifacts> {
     let target = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
     let recipe = nts_build::node_deps::recipe_for(&target)?;
-    let cpu: &[&str] = if std::env::consts::ARCH == "x86_64" {
-        nts_codegen_common::compile_flags::X86_64_V3
-    } else {
-        &[]
-    };
+    let cpu =
+        nts_codegen_common::compile_flags::NativeCpu::for_target(std::env::consts::ARCH, false);
     let flags = cpu
+        .isa
         .iter()
         .chain(nts_codegen_common::compile_flags::LTO)
         .map(|flag| (*flag).to_owned())

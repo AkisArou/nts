@@ -20,6 +20,9 @@ The compiler itself runs on Linux. macOS on Apple silicon is to be its next
 host, then native Windows, and WSL serves meanwhile ([Decisions](#decisions)).
 An x86-64 build targets x86-64-v3 (AVX2, BMI2, FMA) and stops by name on an
 older CPU; a target with `cpu: "baseline"` builds for every x86-64 CPU.
+The runtime compile, program compile and ThinLTO link use the same ISA
+selection. This lets LLVM inline runtime helpers whose CPU features match
+the program's. Native benchmarks use the same selection.
 
 ## Two backends, one runtime
 
@@ -335,6 +338,10 @@ int main(void) {
 - x86-64 builds default to x86-64-v3, with `cpu: "baseline"` as the portable
   opt-out; `nts build` uses ThinLTO, and benchmarks build exactly as it does
   ([log](../records/notebooks/decisions-log.md#numbers-and-json-10-22)).
+- The native compile policy selects the ISA once for the runtime, the program
+  and ThinLTO code generation. The CLI and the native benchmark harness both
+  read that policy
+  ([log](../records/notebooks/decisions-log.md#one-isa-selection-for-native-thinlto-12-28)).
 - Intl on native uses ICU4C, with a static C++ standard library only in
   programs that use Intl (D3,
   [log](../records/notebooks/decisions-log.md#unicode-10-27)).

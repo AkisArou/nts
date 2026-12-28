@@ -99,6 +99,35 @@ pub const LTO: &[&str] = &["-flto=thin"];
 /// (`nts_require_the_cpu_it_was_built_for` in the runtime).
 pub const X86_64_V3: &[&str] = &["-march=x86-64-v3"];
 
+/// One ISA selection for a native build. Loop alignment is passed in the
+/// spelling each phase understands.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeCpu {
+    /// Driver arguments shared by translation-unit compiles and the LTO link.
+    pub isa: &'static [&'static str],
+    /// Loop alignment for a translation-unit compile.
+    pub compile_loops: &'static [&'static str],
+    /// Loop alignment for the code generation at an LTO link.
+    pub link_loops: &'static [&'static str],
+}
+
+impl NativeCpu {
+    /// Select x86-64-v3 for x86-64 unless baseline was requested, and keep the
+    /// driver's target defaults on other architectures.
+    #[must_use]
+    pub fn for_target(arch: &str, baseline: bool) -> Self {
+        if arch == "x86_64" {
+            Self {
+                isa: if baseline { &[] } else { X86_64_V3 },
+                compile_loops: X86_64_LOOPS,
+                link_loops: X86_64_LOOPS_AT_LINK,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
 /// The warning policy emitted C is held to: `-Wall -Wextra -Werror`, read
 /// from `c-warnings.txt`.
 ///

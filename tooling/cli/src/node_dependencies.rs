@@ -53,7 +53,7 @@ pub(super) fn for_build(
     }
     let plan = plan_for_target(target)?;
     let cache = node_deps::cache_from_environment(|name| std::env::var_os(name))?;
-    let mut flags = tools.cpu.clone();
+    let mut flags: Vec<_> = tools.cpu_compile_flags().collect();
     if tools.lto {
         flags.extend(super::lto_flags());
     }
