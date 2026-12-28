@@ -42,13 +42,9 @@ double nts_parse_float(const NtsString *s) {
   const NtsUnits input = nts_units(s);
   uint32_t units = s->length;
   uint32_t at = 0;
-  /* `StrWhiteSpaceChar`, the same set `nts_parse_int` skips. */
-  while (at < units) {
-    uint16_t unit = nts_units_at(input, at);
-    if (unit != 0x20 && unit != 0x09 && unit != 0x0a && unit != 0x0d &&
-        unit != 0x0b && unit != 0x0c && unit != 0xa0 && unit != 0xfeff) {
-      break;
-    }
+  /* `StrWhiteSpaceChar`: `WhiteSpace` and `LineTerminator`, the set `trim`
+   * removes, the Unicode space separators and LS and PS included. */
+  while (at < units && nts_str_is_space(nts_units_at(input, at))) {
     at++;
   }
   uint32_t start = at;
@@ -141,12 +137,7 @@ double nts_parse_int(const NtsString *s, int32_t base) {
   uint32_t units = s->length;
   uint32_t at = 0;
   /* The specification's `StrWhiteSpaceChar`, which is what `trimStart` uses. */
-  while (at < units) {
-    uint16_t unit = nts_units_at(input, at);
-    if (unit != 0x20 && unit != 0x09 && unit != 0x0a && unit != 0x0d &&
-        unit != 0x0b && unit != 0x0c && unit != 0xa0 && unit != 0xfeff) {
-      break;
-    }
+  while (at < units && nts_str_is_space(nts_units_at(input, at))) {
     at++;
   }
   bool negative = false;

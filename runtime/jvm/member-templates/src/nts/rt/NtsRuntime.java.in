@@ -650,12 +650,8 @@ public final class NtsRuntime {
         }
         int units = text.length();
         int at = 0;
-        while (at < units) {
-            char unit = text.charAt(at);
-            if (unit != 0x20 && unit != 0x09 && unit != 0x0a && unit != 0x0d
-                    && unit != 0x0b && unit != 0x0c && unit != 0xa0 && unit != 0xfeff) {
-                break;
-            }
+        // StrWhiteSpaceChar: the set `trim` removes, LS, PS and every Zs included.
+        while (at < units && isJsWhitespace(text.charAt(at))) {
             at++;
         }
         int start = at;
@@ -710,12 +706,8 @@ public final class NtsRuntime {
         }
         int units = text.length();
         int at = 0;
-        while (at < units) {
-            char unit = text.charAt(at);
-            if (unit != 0x20 && unit != 0x09 && unit != 0x0a && unit != 0x0d
-                    && unit != 0x0b && unit != 0x0c && unit != 0xa0 && unit != 0xfeff) {
-                break;
-            }
+        // StrWhiteSpaceChar: the set `trim` removes, LS, PS and every Zs included.
+        while (at < units && isJsWhitespace(text.charAt(at))) {
             at++;
         }
         boolean negative = false;
