@@ -310,6 +310,7 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || super::string_lengths::a_call_can_exceed_length(probe, at)
         || probe.iterators.close_can_raise(at)
         || an_immutable_store(probe, at)
+        || super::elision_patterns::a_nameless_pattern_can_throw(probe, at)
         || (probe.kind_of(at).is_some_and(declares_a_class)
             && probe.static_named_prototype(at).is_some())
 }

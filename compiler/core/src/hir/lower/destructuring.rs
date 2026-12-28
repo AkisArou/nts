@@ -44,6 +44,20 @@ pub(super) enum Enumerated {
     Method,
 }
 
+/// What one element of an assignment pattern reads and writes.
+struct AssignedElement {
+    /// The property read, for an object pattern; the element, for an array one.
+    property: NodeId,
+    /// Where the value goes: a target, or a nested pattern.
+    destination: NodeId,
+    /// Set only for a shorthand, where the node's own symbol is the property's
+    /// and the wrong one to write through.
+    shorthand: Option<nts_semantic_schema::SymbolId>,
+    /// `({ x = 1 } = o)`: the default that stands in where the read is
+    /// `undefined`.
+    shorthand_default: Option<NodeId>,
+}
+
 impl FuncBuilder<'_> {
     /// An authenticated intrinsic can satisfy a pattern's property reads
     /// without building the namespace or its member values. The provider's
@@ -257,104 +271,144 @@ impl FuncBuilder<'_> {
         })
     }
 
+    /// **Step 1 of an assignment pattern, before any element is read**, as for a
+    /// binding: an object pattern over `null` or `undefined` throws (`({} =
+    /// null)` reads nothing and must still throw), and an array pattern that
+    /// names nothing takes `GetIterator` itself. Answers whether that lowered
+    /// the whole pattern.
+    fn guard_an_assignment_pattern(
+        &mut self,
+        target: NodeId,
+        value: ValueId,
+        object: bool,
+    ) -> Result<bool, Diagnostic> {
+        if !object {
+            return self.get_iterator_of_a_nameless_pattern(target, value, PatternScope::Local);
+        }
+        // An empty one, in JavaScript, where the checker's inferred type does
+        // not guarantee a present value: it reads nothing, so no property read
+        // can throw in its place. The same patterns
+        // `elision_patterns::a_nameless_pattern_can_throw` counts.
+        if self.children(target).is_empty() && in_javascript(self, target) {
+            self.throw_where_absent(target, value)?;
+        }
+        Ok(false)
+    }
+
+    /// One element of an object assignment pattern: the property it reads,
+    /// where the value goes, and for a shorthand the binding it writes and
+    /// its default.
+    fn object_assignment_element(
+        &mut self,
+        element: NodeId,
+    ) -> Result<AssignedElement, Diagnostic> {
+        let parts = self.children(element);
+        match (self.kind_of(element), parts.as_slice()) {
+            // `{ x: o.y } = p`: the property, then where it goes.
+            (Some(syntax::PROPERTY_ASSIGNMENT), [from, to]) => Ok(AssignedElement {
+                property: *from,
+                destination: *to,
+                shorthand: None,
+                shorthand_default: None,
+            }),
+            // `({ x } = p)`: one identifier standing for both the
+            // property *and* the variable it writes to -- and the
+            // symbol on it is the **property's**, not the variable's.
+            // Assigning through it wrote to a symbol nothing reads, so
+            // `x` kept its old value and the compiler said nothing.
+            //
+            // Resolving it needs the checker's
+            // `getShorthandAssignmentValueSymbol`, which this frontend
+            // does not ask for. Until it does, the explicit form
+            // `({ x: x } = p)` is the one that works, and this is
+            // refused rather than guessed at by name -- a guess would
+            // be wrong exactly where a local shadows an outer one.
+            // `({ x } = p)`: one identifier standing for both the
+            // property and the variable it writes to. Resolved by
+            // `shorthand_value_symbol`, which is the lookup the object
+            // *literal* path has always used for the same node --- by
+            // name, local first because a local shadows, and refusing
+            // outright when two bindings of that name are in scope
+            // rather than tossing a coin that compiles.
+            //
+            // Writing through the node's own symbol is what this
+            // refused to do, and correctly: that symbol is the
+            // property's, so the store went somewhere nothing reads and
+            // `x` silently kept its old value.
+            (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [name]) => {
+                self.shorthand_assignment(element, *name, None)
+            }
+            // `({ x = 1 } = o)`. The encoder gives the name and the
+            // default as two children, and the name resolves the same
+            // way the one-child form does --- there is no second
+            // question here, only a second child.
+            //
+            // Six files of the census slice stopped here after the
+            // one-child form started working, which is the shape of
+            // every row this compiler clears: one blocker at a time,
+            // and the next one is only visible once the first is gone.
+            // **Three children, not two.** The encoder keeps the `=`:
+            // `[identifier, EqualsToken, initializer]`, which a probe
+            // said and reading the two-child form did not. Matching
+            // `[name, default]` compiled, ran, and refused every one of
+            // these exactly as before.
+            (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [name, _equals, default]) => {
+                self.shorthand_assignment(element, *name, Some(*default))
+            }
+            (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), _) => {
+                Err(self.unsupported(element, "a shorthand property of unexpected shape"))
+            }
+            _ => Err(self.unsupported(element, "an assignment pattern with a default or a rest")),
+        }
+    }
+
+    /// `({ x } = p)` or `({ x = 1 } = p)`: the name is both the property and
+    /// the destination, written through the binding it resolves to.
+    fn shorthand_assignment(
+        &mut self,
+        element: NodeId,
+        name: NodeId,
+        shorthand_default: Option<NodeId>,
+    ) -> Result<AssignedElement, Diagnostic> {
+        let text = self
+            .node(name)
+            .text
+            .as_ref()
+            .and_then(|text| text.as_utf8())
+            .map(str::to_owned)
+            .ok_or_else(|| self.unsupported(element, "a shorthand without a name"))?;
+        Ok(AssignedElement {
+            property: name,
+            destination: name,
+            shorthand: Some(self.shorthand_value_symbol(name, &text)?),
+            shorthand_default,
+        })
+    }
+
     pub(super) fn assign_pattern(
         &mut self,
         target: NodeId,
         value: ValueId,
     ) -> Result<(), Diagnostic> {
         let object = self.kind_of(target) == Some(syntax::OBJECT_LITERAL_EXPRESSION);
+        if self.guard_an_assignment_pattern(target, value, object)? {
+            return Ok(());
+        }
         for (position, element) in self.children(target).into_iter().enumerate() {
-            // Set only by the shorthand arm below, where the node's own symbol
-            // is the wrong one to write through.
-            let mut shorthand: Option<nts_semantic_schema::SymbolId> = None;
-            // `({ x = 1 } = o)`: the same node, plus a default to stand in
-            // where the property read is `undefined`.
-            let mut shorthand_default: Option<NodeId> = None;
-            let (property, destination) = if object {
-                let parts = self.children(element);
-                match (self.kind_of(element), parts.as_slice()) {
-                    // `{ x: o.y } = p`: the property, then where it goes.
-                    (Some(syntax::PROPERTY_ASSIGNMENT), [from, to]) => (*from, *to),
-                    // `({ x } = p)`: one identifier standing for both the
-                    // property *and* the variable it writes to -- and the
-                    // symbol on it is the **property's**, not the variable's.
-                    // Assigning through it wrote to a symbol nothing reads, so
-                    // `x` kept its old value and the compiler said nothing.
-                    //
-                    // Resolving it needs the checker's
-                    // `getShorthandAssignmentValueSymbol`, which this frontend
-                    // does not ask for. Until it does, the explicit form
-                    // `({ x: x } = p)` is the one that works, and this is
-                    // refused rather than guessed at by name -- a guess would
-                    // be wrong exactly where a local shadows an outer one.
-                    // `({ x } = p)`: one identifier standing for both the
-                    // property and the variable it writes to. Resolved by
-                    // `shorthand_value_symbol`, which is the lookup the object
-                    // *literal* path has always used for the same node --- by
-                    // name, local first because a local shadows, and refusing
-                    // outright when two bindings of that name are in scope
-                    // rather than tossing a coin that compiles.
-                    //
-                    // Writing through the node's own symbol is what this
-                    // refused to do, and correctly: that symbol is the
-                    // property's, so the store went somewhere nothing reads and
-                    // `x` silently kept its old value.
-                    (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [name]) => {
-                        let text = self
-                            .node(*name)
-                            .text
-                            .as_ref()
-                            .and_then(|text| text.as_utf8())
-                            .map(str::to_owned)
-                            .ok_or_else(|| {
-                                self.unsupported(element, "a shorthand without a name")
-                            })?;
-                        let symbol = self.shorthand_value_symbol(*name, &text)?;
-                        shorthand = Some(symbol);
-                        (*name, *name)
-                    }
-                    // `({ x = 1 } = o)`. The encoder gives the name and the
-                    // default as two children, and the name resolves the same
-                    // way the one-child form does --- there is no second
-                    // question here, only a second child.
-                    //
-                    // Six files of the census slice stopped here after the
-                    // one-child form started working, which is the shape of
-                    // every row this compiler clears: one blocker at a time,
-                    // and the next one is only visible once the first is gone.
-                    // **Three children, not two.** The encoder keeps the `=`:
-                    // `[identifier, EqualsToken, initializer]`, which a probe
-                    // said and reading the two-child form did not. Matching
-                    // `[name, default]` compiled, ran, and refused every one of
-                    // these exactly as before.
-                    (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [name, _equals, default]) => {
-                        let text = self
-                            .node(*name)
-                            .text
-                            .as_ref()
-                            .and_then(|text| text.as_utf8())
-                            .map(str::to_owned)
-                            .ok_or_else(|| {
-                                self.unsupported(element, "a shorthand without a name")
-                            })?;
-                        shorthand = Some(self.shorthand_value_symbol(*name, &text)?);
-                        shorthand_default = Some(*default);
-                        (*name, *name)
-                    }
-                    (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), _) => {
-                        return Err(
-                            self.unsupported(element, "a shorthand property of unexpected shape")
-                        );
-                    }
-                    _ => {
-                        return Err(self.unsupported(
-                            element,
-                            "an assignment pattern with a default or a rest",
-                        ));
-                    }
-                }
+            let AssignedElement {
+                property,
+                destination,
+                shorthand,
+                shorthand_default,
+            } = if object {
+                self.object_assignment_element(element)?
             } else {
-                (element, element)
+                AssignedElement {
+                    property: element,
+                    destination: element,
+                    shorthand: None,
+                    shorthand_default: None,
+                }
             };
 
             // **A default in an assignment pattern**: `[a = 7] = xs`, and the
@@ -928,6 +982,17 @@ impl FuncBuilder<'_> {
         if !a_pattern_that_requires_coercion(self, pattern) {
             return Ok(());
         }
+        self.throw_where_absent(pattern, value)
+    }
+
+    /// The `TypeError` of `RequireObjectCoercible`, where `value` is `null` or
+    /// `undefined`. Asked by [`Self::require_object_coercible`] for a binding
+    /// pattern and by [`Self::assign_pattern`] for an object assignment pattern.
+    pub(super) fn throw_where_absent(
+        &mut self,
+        pattern: NodeId,
+        value: ValueId,
+    ) -> Result<(), Diagnostic> {
         let Some(absent) = self.absence_of(pattern, value) else {
             return Ok(());
         };
@@ -946,7 +1011,10 @@ impl FuncBuilder<'_> {
         // undefined.` for a named one -- and test262 asserts the *type* alone. One sentence
         // naming the operation is the honest answer; a fixture printing the message would
         // diverge on wording nobody specified.
-        let message = if self.kind_of(pattern) == Some(syntax::ARRAY_BINDING_PATTERN) {
+        let message = if matches!(
+            self.kind_of(pattern),
+            Some(syntax::ARRAY_BINDING_PATTERN | syntax::ARRAY_LITERAL_EXPRESSION)
+        ) {
             "a null or undefined value is not iterable"
         } else {
             "Cannot destructure a null or undefined value"
@@ -998,6 +1066,12 @@ impl FuncBuilder<'_> {
         let walk = self.walk_of(pattern, value, None, 1)?;
         let origin = self.origin(pattern);
         for element in self.children(pattern) {
+            // An assignment pattern's elision, `[,] = gen`, is a step that
+            // keeps nothing, as a binding's empty element is.
+            if self.kind_of(element) == Some(syntax::OMITTED_EXPRESSION) {
+                self.protocol_step(pattern, &walk, &origin)?;
+                continue;
+            }
             if self.kind_of(element) != Some(syntax::BINDING_ELEMENT) {
                 return Err(self.unsupported(element, "a binding of unexpected shape"));
             }
@@ -1096,6 +1170,12 @@ impl FuncBuilder<'_> {
             }
             None => value,
         };
+        // **An array pattern that names nothing over a value that is never iterable
+        // throws**, where no element read would. See
+        // [`Self::get_iterator_of_a_nameless_pattern`].
+        if !object && self.get_iterator_of_a_nameless_pattern(pattern, value, scope)? {
+            return Ok(());
+        }
         // **Elisions over an erased value step whatever arrived** -- nothing for an array,
         // once per hole for a generator. See [`Self::step_what_arrived`].
         if !object

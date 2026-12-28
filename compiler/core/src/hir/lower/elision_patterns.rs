@@ -31,6 +31,106 @@ pub(super) fn elisions_only(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
         })
 }
 
+/// Whether `pattern` is an array pattern that names nothing: `[]`, `[,]`,
+/// `[, ,]`, as a binding (`const [,] = v`) or as an assignment target
+/// (`[,] = v`, `for ([] of vs)`).
+///
+/// Such a pattern reads no element, so no element read can stand in for the
+/// specification's first step, `GetIterator`, which throws a `TypeError` over
+/// a value that is not iterable. [`FuncBuilder::get_iterator_of_a_nameless_pattern`]
+/// takes that step for it.
+pub(super) fn names_nothing(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
+    match probe.kind_of(pattern) {
+        Some(syntax::ARRAY_BINDING_PATTERN) => probe.children(pattern).iter().all(|element| {
+            probe.kind_of(*element) == Some(syntax::BINDING_ELEMENT)
+                && probe.children(*element).is_empty()
+        }),
+        Some(syntax::ARRAY_LITERAL_EXPRESSION) => probe
+            .children(pattern)
+            .iter()
+            .all(|element| probe.kind_of(*element) == Some(syntax::OMITTED_EXPRESSION)),
+        _ => false,
+    }
+}
+
+/// Whether `at` is a pattern [`FuncBuilder::get_iterator_of_a_nameless_pattern`]
+/// or [`FuncBuilder::assign_pattern`]'s `RequireObjectCoercible` may guard with a
+/// `TypeError` the source never wrote: in JavaScript, an array pattern that names
+/// nothing, or an empty object pattern written as an assignment target. Asked by
+/// the throwing analysis, before anything is lowered, so a `try` around a call
+/// to the function catches it. A superset of where the guard throws: which
+/// representation arrives is decided at lowering.
+pub(super) fn a_nameless_pattern_can_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+    let kind = probe.kind_of(at);
+    let candidate = match kind {
+        Some(syntax::ARRAY_BINDING_PATTERN) => names_nothing(probe, at),
+        Some(syntax::ARRAY_LITERAL_EXPRESSION) => {
+            names_nothing(probe, at) && an_assignment_pattern(probe, at)
+        }
+        Some(syntax::OBJECT_LITERAL_EXPRESSION) => {
+            probe.children(at).is_empty() && an_assignment_pattern(probe, at)
+        }
+        _ => false,
+    };
+    candidate && super::in_javascript(probe, at)
+}
+
+/// Whether an array or object literal is written where it is assigned to: the
+/// left of `=`, the head of a `for…of` or `for…in`, or an element of a pattern
+/// that is.
+fn an_assignment_pattern(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+    let mut node = at;
+    loop {
+        let Some(parent) = probe.syntactic_parent(node) else {
+            return false;
+        };
+        match probe.kind_of(parent) {
+            Some(syntax::PARENTHESIZED_EXPRESSION) => node = parent,
+            Some(
+                syntax::ARRAY_LITERAL_EXPRESSION
+                | syntax::OBJECT_LITERAL_EXPRESSION
+                | syntax::PROPERTY_ASSIGNMENT
+                | syntax::SPREAD_ELEMENT,
+            ) => {
+                // An element of a literal is a pattern's only where the
+                // literal is one, and a property's value only, never its key.
+                if probe.kind_of(parent) == Some(syntax::PROPERTY_ASSIGNMENT)
+                    && probe.children(parent).first() == Some(&node)
+                {
+                    return false;
+                }
+                node = parent;
+            }
+            Some(syntax::BINARY_EXPRESSION) => {
+                return probe.written_target(parent) == Some(node)
+                    && probe.syntactic_parent(node) == Some(parent)
+                    && probe
+                        .children(parent)
+                        .get(1)
+                        .and_then(|operator| probe.kind_of(*operator))
+                        == Some(syntax::EQUALS_TOKEN);
+            }
+            Some(syntax::FOR_OF_STATEMENT | syntax::FOR_IN_STATEMENT) => {
+                return probe.children(parent).first() == Some(&node);
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a value of this representation can never be iterable: a boolean, a
+/// number, a `bigint` or a symbol. `GetIterator` over one always throws.
+pub(super) const fn never_iterable(ty: &HirType) -> bool {
+    matches!(
+        ty,
+        HirType::Bool
+            | HirType::Int { .. }
+            | HirType::Float { .. }
+            | HirType::BigInt
+            | HirType::Managed(ManagedType::Symbol)
+    )
+}
+
 /// Whether `pattern` takes [`FuncBuilder::step_what_arrived`]: elisions over a
 /// value whose type says nothing. Asked by the throwing analysis, before
 /// anything is lowered: the dispatch throws a `TypeError` the source never
@@ -73,6 +173,60 @@ pub(super) fn takes_any_iterable(probe: &FuncBuilder<'_>, parameter: NodeId) -> 
 }
 
 impl FuncBuilder<'_> {
+    /// `GetIterator` for an array pattern that names nothing ([`names_nothing`]),
+    /// where the source's representation decides it. Answers whether the pattern
+    /// is lowered; where it is not, the caller lowers it as before.
+    ///
+    /// - **A boolean, a number, a `bigint` or a symbol** is never iterable, so
+    ///   the pattern throws the `TypeError`, whatever it is written in:
+    ///   `[,] = true`, `for ([] of [1])`, `const [] = 1`. Lowered as a pattern
+    ///   that reads nothing, it threw nothing.
+    /// - **A reference** under an assignment pattern, in JavaScript, throws
+    ///   where it is `null`, and is otherwise lowered as before.
+    /// - **An erased value** under an *assignment* pattern asks what arrived,
+    ///   through [`Self::step_what_arrived`], as the binding form's elisions
+    ///   already do: `[,] = null` throws, `[,] = []` takes no step, and a
+    ///   generator steps once per elision. A binding `[]` over an erased value
+    ///   keeps its own path.
+    ///
+    /// Any other representation is iterable or refuses where it is read.
+    pub(super) fn get_iterator_of_a_nameless_pattern(
+        &mut self,
+        pattern: NodeId,
+        value: ValueId,
+        scope: PatternScope,
+    ) -> Result<bool, Diagnostic> {
+        if !names_nothing(self, pattern) {
+            return Ok(false);
+        }
+        let ty = &self.values[value.0 as usize].ty;
+        if never_iterable(ty) {
+            let carry_on = self.new_block();
+            self.throw_provided_error(pattern, "TypeError", "the value is not iterable")?;
+            if !self.is_terminated() {
+                self.terminate(Terminator::Jump {
+                    target: carry_on,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(carry_on);
+            return Ok(true);
+        }
+        let assigned = self.kind_of(pattern) == Some(syntax::ARRAY_LITERAL_EXPRESSION);
+        if *ty == HirType::Erased && assigned {
+            self.step_what_arrived(pattern, value, scope)?;
+            return Ok(true);
+        }
+        // A reference stands for `null` too, where the checker's inferred type
+        // allows it: `[] = null` lowers its `null` at the pattern's own array
+        // type. A binding pattern asks the same through
+        // `require_object_coercible`.
+        if assigned && matches!(ty, HirType::Managed(_)) && super::in_javascript(self, pattern) {
+            self.throw_where_absent(pattern, value)?;
+        }
+        Ok(false)
+    }
+
     /// `[,]` over an erased value: one step per elision of whichever iterator
     /// arrived.
     ///
