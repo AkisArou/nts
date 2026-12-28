@@ -16,11 +16,6 @@
   "tooling/bench/layouts-link.ts": {
     "disk": 1
   },
-  "tooling/bench/layouts-native.ts": {
-    "kernel": 2,
-    "disk": 1,
-    "environment": 1
-  },
   "tooling/bench/run-session.ts": {
     "kernel": 3,
     "machine": 1
@@ -37,9 +32,6 @@
   },
   "tooling/census/full-plan.ts": {
     "clock": 1
-  },
-  "tooling/census/node-refusals.ts": {
-    "environment": 1
   },
   "tooling/census/output-oracle.ts": {
     "environment": 1
@@ -65,8 +57,7 @@
     "clock": 1
   },
   "tooling/census/worker-pool.ts": {
-    "kernel": 2,
-    "clock": 2
+    "kernel": 2
   },
   "tooling/chromium/browser.ts": {
     "clock": 4
@@ -131,8 +122,8 @@
     "environment": 1
   },
   "tooling/conformance/pin.ts": {
-    "clock": 4,
-    "environment": 1
+    "environment": 1,
+    "clock": 2
   },
   "tooling/conformance/run.mjs": {
     "kernel": 6
@@ -147,23 +138,18 @@
     "environment": 1
   },
   "tooling/differential/check-consumers.ts": {
-    "environment": 1,
-    "machine": 1
+    "environment": 1
   },
   "tooling/differential/oracle-batch.ts": {
     "clock": 2,
     "kernel": 1
   },
   "tooling/differential/oracle-dependencies.ts": {
-    "clock": 6,
-    "environment": 1,
+    "clock": 1,
     "kernel": 2
   },
-  "tooling/differential/oracle-emit-resolution.test.ts": {
-    "kernel": 3
-  },
   "tooling/differential/oracle-emit.ts": {
-    "clock": 14,
+    "clock": 6,
     "environment": 1
   },
   "tooling/differential/oracle-execution.test.ts": {
@@ -179,15 +165,15 @@
   },
   "tooling/differential/oracle-runtime.ts": {
     "kernel": 1,
-    "clock": 2
+    "clock": 1
   },
   "tooling/differential/program-oracles.ts": {
     "machine": 1
   },
   "tooling/differential/record-oracles.ts": {
     "kernel": 1,
-    "environment": 4,
-    "clock": 1
+    "clock": 1,
+    "environment": 3
   },
   "tooling/full-check/background.test.ts": {
     "kernel": 2
@@ -209,9 +195,6 @@
   "tooling/gate/active-command.test.ts": {
     "kernel": 2
   },
-  "tooling/gate/admission.test.ts": {
-    "clock": 2
-  },
   "tooling/gate/admit.ts": {
     "environment": 1
   },
@@ -229,9 +212,6 @@
   },
   "tooling/gate/compile-counter-calibrate.ts": {
     "clock": 2
-  },
-  "tooling/gate/compile-counter.test.ts": {
-    "clock": 3
   },
   "tooling/gate/corpus.ts": {
     "environment": 1
@@ -251,7 +231,7 @@
     "clock": 3
   },
   "tooling/gate/live-admission.ts": {
-    "kernel": 3
+    "kernel": 2
   },
   "tooling/gate/measurement-admission.ts": {
     "clock": 5,
@@ -270,15 +250,12 @@
   "tooling/gate/pinned.sh": {
     "kernel": 1
   },
-  "tooling/gate/ranks.ts": {
-    "kernel": 1
-  },
   "tooling/gate/run-temporary.ts": {
     "clock": 1
   },
   "tooling/gate/run.mjs": {
     "environment": 2,
-    "clock": 11,
+    "clock": 5,
     "kernel": 1
   },
   "tooling/gate/scopes/bound-slice.ts": {
@@ -301,10 +278,10 @@
     "clock": 3
   },
   "tooling/gate/step-scheduling.test.ts": {
-    "kernel": 4
+    "kernel": 1
   },
   "tooling/gate/test-timing-reviewed.ts": {
-    "clock": 5
+    "clock": 3
   },
   "tooling/gate/test-timing.test.ts": {
     "clock": 2
@@ -332,22 +309,18 @@
   "tooling/jvm/launch.ts": {
     "clock": 1
   },
-  "tooling/landing/check.ts": {
-    "clock": 2,
-    "environment": 1
-  },
   "tooling/landing/lock.ts": {
     "kernel": 1,
     "clock": 2
   },
   "tooling/landing/pool.ts": {
-    "clock": 3
+    "clock": 2
   },
   "tooling/landing/run.ts": {
     "machine": 1
   },
   "tooling/landing/service.ts": {
-    "clock": 2,
+    "clock": 1,
     "machine": 1
   },
   "tooling/memory/run.sh": {

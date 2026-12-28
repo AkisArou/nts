@@ -1,0 +1,201 @@
+{
+  "tooling/bench/count-settle.ts": {
+    "date": 3
+  },
+  "tooling/bench/host-columns.test.ts": {
+    "date": 2
+  },
+  "tooling/bench/host-columns.ts": {
+    "date": 4
+  },
+  "tooling/bench/layouts-admission.ts": {
+    "date": 3
+  },
+  "tooling/bench/layouts-link.ts": {
+    "date": 2
+  },
+  "tooling/bench/layouts-sitting.ts": {
+    "date": 1
+  },
+  "tooling/bench/run-session.ts": {
+    "date": 3
+  },
+  "tooling/census/test262-census.test.ts": {
+    "date": 1
+  },
+  "tooling/census/worker-memory.test.ts": {
+    "live-observation": 8,
+    "deadline": 5
+  },
+  "tooling/census/worker-memory.ts": {
+    "date": 1
+  },
+  "tooling/chromium/smoke.ts": {
+    "date": 1
+  },
+  "tooling/conformance/pin.ts": {
+    "date": 2
+  },
+  "tooling/conformance/refusal-diff.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/differential/agree.mjs": {
+    "date": 1
+  },
+  "tooling/differential/oracle-batch.ts": {
+    "date": 2
+  },
+  "tooling/differential/oracle-execution.test.ts": {
+    "live-observation": 4
+  },
+  "tooling/full-check/background.ts": {
+    "date": 1
+  },
+  "tooling/full-check/bench-session.ts": {
+    "date": 1
+  },
+  "tooling/full-check/count.ts": {
+    "date": 2
+  },
+  "tooling/full-check/disk-census.ts": {
+    "date": 1
+  },
+  "tooling/full-check/measure.ts": {
+    "date": 2
+  },
+  "tooling/full-check/service.test.ts": {
+    "deadline": 7
+  },
+  "tooling/full-check/service.ts": {
+    "date": 8
+  },
+  "tooling/full-check/upkeep.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/full-check/upkeep.ts": {
+    "date": 2
+  },
+  "tooling/gate/admit-oom.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/bounded-entry.test.ts": {
+    "live-observation": 3
+  },
+  "tooling/gate/canonical-environment-runner.test.ts": {
+    "date": 1
+  },
+  "tooling/gate/case-admission.test.ts": {
+    "live-observation": 2
+  },
+  "tooling/gate/case-costs.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/case-memory.test.ts": {
+    "live-observation": 2
+  },
+  "tooling/gate/case-retirement.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/compile-counter-calibrate.ts": {
+    "date": 1
+  },
+  "tooling/gate/compile-counter.test.ts": {
+    "deadline": 1
+  },
+  "tooling/gate/file-lock.test.ts": {
+    "deadline": 1
+  },
+  "tooling/gate/inner.test.ts": {
+    "deadline": 1
+  },
+  "tooling/gate/integrity-case-identity.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/job-admission.ts": {
+    "date": 1
+  },
+  "tooling/gate/live-admission.test.ts": {
+    "live-observation": 5,
+    "date": 8
+  },
+  "tooling/gate/live-admission.ts": {
+    "date": 1
+  },
+  "tooling/gate/measurement-cpus.test.ts": {
+    "deadline": 2
+  },
+  "tooling/gate/measurement.test.ts": {
+    "deadline": 1
+  },
+  "tooling/gate/owed-range.test.ts": {
+    "deadline": 4
+  },
+  "tooling/gate/ranks.test.ts": {
+    "live-observation": 3,
+    "date": 1
+  },
+  "tooling/gate/run-diagnostics.test.ts": {
+    "live-observation": 2
+  },
+  "tooling/gate/run-temporary-lifetime.test.ts": {
+    "deadline": 1,
+    "live-observation": 6
+  },
+  "tooling/gate/run-temporary.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/run.mjs": {
+    "date": 2
+  },
+  "tooling/gate/scopes/departed-drain.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/scopes/departure.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/scopes/step-scope.ts": {
+    "date": 1
+  },
+  "tooling/gate/step-bound.test.ts": {
+    "live-observation": 6
+  },
+  "tooling/gate/step-scheduling.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/gate/test-artifacts.test.ts": {
+    "deadline": 11
+  },
+  "tooling/gate/test-timing.test.ts": {
+    "deadline": 1
+  },
+  "tooling/gate/user-manager.test.ts": {
+    "deadline": 1
+  },
+  "tooling/gate/verifier-worker-infrastructure.test.ts": {
+    "live-observation": 2
+  },
+  "tooling/landing/check-command.ts": {
+    "date": 1
+  },
+  "tooling/landing/queue.ts": {
+    "date": 1
+  },
+  "tooling/landing/run-withdrawal.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/landing/selection-memory.test.ts": {
+    "live-observation": 1
+  },
+  "tooling/landing/verdict-fixture.ts": {
+    "date": 1
+  },
+  "tooling/landing/verdict.ts": {
+    "date": 1
+  },
+  "tooling/records/summary.ts": {
+    "date": 1
+  },
+  "tooling/tasks/audit.ts": {
+    "date": 2
+  }
+}

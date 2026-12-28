@@ -16,7 +16,7 @@ import type {ModuleDeclarations} from './module-closure.ts';
 import {inspectFixtureCopies,fixtureCopyProblems,type FixtureCopy} from './test-fixture-copies.ts';
 import {inspectRecordPublications,type RecordPublication} from './test-readiness.ts';
 import {auditModuleAsync,inspectModuleAsync,type ModuleAsyncFacts} from './module-async.ts';
-import {HOST_READ_OWNERS} from './test-host-owners.ts';
+import {HOST_READ_OWNERS,KERNEL_WIRING_TESTS} from './test-host-owners.ts';
 import {inspectCgroupReads,cgroupReadProblems,type CgroupRead,type CgroupReadAllowance} from './cgroup-read-audit.ts';
 import {inspectProcessStatPaths,processStatPathProblems,type ProcessStatPath} from './process-stat-audit.ts';
 import {acceptedRevision,acceptedRevisionData} from './accepted-revision-data.ts';
@@ -28,10 +28,25 @@ const MANAGER_DEBT=new URL('./user-manager-spawn-debt.json',import.meta.url);
 const ACCEPTED_MANAGER_DEBT=acceptedRevisionData(new URL('./user-manager-spawn-debt.json',import.meta.url));
 import {inspectCommandForwarders,inspectGitInvocations,inspectShellGit,inspectGeneratedGitShells,inspectPythonGit,gitInvocationProblems,parseGitDebt,GIT_DEBT_FILE,EMPTY_GIT_DEBT,type GitInvocation,type GitDebt} from './git-observations.ts';
 
-export type HostReadKind='disk'|'machine'|'kernel'|'clock'|'environment'|'fixture-constructor'|'user-manager';
+export type HostReadKind='disk'|'machine'|'kernel'|'clock'|'environment'|'fixture-constructor'|'user-manager'|LiveFormKind;
+/** The forms by which a test's verdict came to depend on the machine (#1847),
+ * ratcheted in their own debt file that may only shrink against accepted main:
+ * - `date`: the live calendar date, `new Date()` or `Date()`, in a test or a
+ *   module it reaches, instead of an owned `wallClock` (#1805);
+ * - `deadline`: a wall-clock bound in test code other than the shared
+ *   `TEST_HANG_MS` guard, a `timeoutMs` option, `hangDeadline` or
+ *   `AbortSignal.timeout`, which machine load can exceed (#1774);
+ * - `live-observation`: a `{kind:'live'}` host observation selected in test
+ *   code, which reads the machine's cgroups, clock or processes (#1844, #1585).
+ * A kernel-wiring control opts in by name in KERNEL_WIRING_TESTS. */
+export const LIVE_FORM_KINDS=['date','deadline','live-observation'] as const;
+export type LiveFormKind=(typeof LIVE_FORM_KINDS)[number];
+const liveForm=(kind:HostReadKind):kind is LiveFormKind=>(LIVE_FORM_KINDS as readonly string[]).includes(kind);
 export type HostRead={file:string;line:number;kind:HostReadKind;source:string;generated:boolean};
 export type HostDebt=Record<string,Partial<Record<HostReadKind,number>>>;
 export const HOST_DEBT=relative(fileURLToPath(new URL('../..',import.meta.url)),fileURLToPath(new URL('./test-host-debt.json',import.meta.url))).split(sep).join('/');
+const LIVE_DEBT=new URL('./test-live-debt.json',import.meta.url);
+const ACCEPTED_LIVE_DEBT=acceptedRevisionData(new URL('./test-live-debt.json',import.meta.url));
 // These are product implementations or benchmark subjects, not the instrument.
 // Their clocks and machine APIs are behaviour nts compiles or measures.
 export const HOST_AUDIT_EXCLUDED_ROOTS={
@@ -168,7 +183,7 @@ export function inspectHostSource(file:string,source:string,shared?:import('type
   const {API}=require('typescript/sync') as typeof import('typescript/sync');
   const ast=sourceSyntax();
   const api=shared??new API(),generatedSources=new GeneratedSourceFacts(api,file),reads:HostRead[]=[],references=new Set<string>();
-  const cgroupReads:CgroupRead[]=[],processStatPaths:ProcessStatPath[]=[];
+  const cgroupReads:CgroupRead[]=[],processStatPaths:ProcessStatPath[]=[],test=fixture(file);
   function parse(text:string,offset=0,generated=false,depth=0,borrowed?:SourceFacts):void {
     const lease=!borrowed&&!generated?api.createSourceFile(file,text):undefined;
     const facts=borrowed??(generated?generatedSources.get(text):new SourceFacts(file,text,lease!.sourceFile));
@@ -182,10 +197,15 @@ export function inspectHostSource(file:string,source:string,shared?:import('type
       if(/^\/(?:proc(?:\/|$)|sys\/fs\/cgroup)/.test(value))add('kernel',node);
       if(/^(?:\.\.?\/|tooling\/|runtime\/)/.test(value)&&/\.(?:[cm]?[jt]s|sh)$/.test(value))references.add(value);
       // Parse code strings, not arbitrary prose mentioning an API.
-      if(depth<3&&/(?:\b(?:import|export)\b|\b(?:process|performance|Date)\.|\brequire\s*\(|\bfrom\s*['"]node:|\bstatfs|\/proc\/|\/sys\/fs\/cgroup)/.test(value)&&/[;{}=()]|\n/.test(value))parse(value,offset+facts.line(node.pos)-1,true,depth+1);
+      if(depth<3&&/(?:\b(?:import|export)\b|\b(?:process|performance|Date)\.|\bDate\(|\btimeoutMs\b|\brequire\s*\(|\bfrom\s*['"]node:|\bstatfs|\/proc\/|\/sys\/fs\/cgroup)/.test(value)&&/[;{}=()]|\n/.test(value))parse(value,offset+facts.line(node.pos)-1,true,depth+1);
     };
     const candidates=facts.ofKinds(ast.SyntaxKind.CallExpression,ast.SyntaxKind.SpreadAssignment,ast.SyntaxKind.PropertyAssignment,
-      ast.SyntaxKind.StringLiteral,ast.SyntaxKind.NoSubstitutionTemplateLiteral,ast.SyntaxKind.TemplateExpression);
+      ast.SyntaxKind.StringLiteral,ast.SyntaxKind.NoSubstitutionTemplateLiteral,ast.SyntaxKind.TemplateExpression,
+      ast.SyntaxKind.NewExpression,ast.SyntaxKind.ShorthandPropertyAssignment,ast.SyntaxKind.ObjectLiteralExpression);
+    const property=(node:Node)=>ast.isIdentifier(node)||ast.isStringLiteralLikeNode(node)?node.text:undefined;
+    // The one shared hang guard (test-wait.ts) is no deadline of a test's own.
+    const shared=(node:Node)=>/(?:^|\.)TEST_HANG_MS$/.test(facts.name(node));
+    const live=(node:Node)=>{const value=facts.unwrap(node);return ast.isStringLiteralLikeNode(value)&&value.text==='live';};
     const visit=(node:Node):void=>{
       if(ast.isCallExpression(node)){
         const called=name(node.expression);
@@ -194,7 +214,14 @@ export function inspectHostSource(file:string,source:string,shared?:import('type
         if(/^(?:performance|Date)\.now$|^process\.(?:hrtime|cpuUsage|resourceUsage|uptime)(?:\.bigint)?$/.test(called))add('clock',node);
         if(called==='Object.assign'&&node.arguments.slice(1).some(arg=>name(arg)==='process.env'))add('environment',node);
         if(['import','require'].includes(called)&&node.arguments[0]&&ast.isStringLiteralLikeNode(node.arguments[0]))references.add(node.arguments[0].text);
+        if(called==='Date'&&!node.arguments.length)add('date',node);
+        if(test&&(/(?:^|\.)hangDeadline$/.test(called)&&!(node.arguments[0]&&shared(node.arguments[0]))||called==='AbortSignal.timeout'))add('deadline',node);
       }
+      if(ast.isNewExpression(node)&&name(node.expression)==='Date'&&!node.arguments?.length)add('date',node);
+      if(test&&(ast.isPropertyAssignment(node)&&property(node.name)==='timeoutMs'&&!shared(node.initializer)
+        ||ast.isShorthandPropertyAssignment(node)&&property(node.name)==='timeoutMs'))add('deadline',node);
+      if(test&&ast.isObjectLiteralExpression(node)&&node.properties.some(row=>ast.isPropertyAssignment(row)&&property(row.name)==='kind'&&live(row.initializer)))
+        add('live-observation',node);
       if(ast.isSpreadAssignment(node)&&name(node.expression)==='process.env')add('environment',node);
       if(ast.isPropertyAssignment(node)&&code(node.name)==='env'&&name(node.initializer)==='process.env')add('environment',node);
       if(ast.isStringLiteralLikeNode(node))literal(node.text,node);
@@ -228,30 +255,66 @@ export function inspectHostSource(file:string,source:string,shared?:import('type
   } finally {generatedSources.close();if(!shared)api.close();}
 }
 
-export function hostReadProblems(reads:readonly HostRead[],debt:HostDebt,owners=HOST_READ_OWNERS):string[] {
+type ReadOwners=Readonly<Record<string,{kinds:readonly HostReadKind[];generatedKinds?:readonly HostReadKind[]}>>;
+const owns=(owners:ReadOwners,read:HostRead)=>owners[read.file]?.kinds.includes(read.kind)||read.generated&&owners[read.file]?.generatedKinds?.includes(read.kind)
+  ||KERNEL_WIRING_TESTS[read.file]?.kinds.includes(read.kind as Exclude<LiveFormKind,'date'>);
+
+export function hostReadProblems(reads:readonly HostRead[],debt:HostDebt,owners:ReadOwners=HOST_READ_OWNERS):string[] {
   const problems:string[]=[],counts:HostDebt={};
   for(const read of reads){
-    if(owners[read.file]?.kinds.includes(read.kind)||read.generated&&owners[read.file]?.generatedKinds?.includes(read.kind))continue;
+    if(owns(owners,read))continue;
     if(read.kind==='environment'&&fixture(read.file)||read.kind==='fixture-constructor'){
       problems.push(`${read.file}:${read.line}: forbidden ${read.kind}: ${read.source}`);continue;
     }
     const row=counts[read.file]??={};row[read.kind]=(row[read.kind]??0)+1;
-    if(row[read.kind]!>(debt[read.file]?.[read.kind]??0))problems.push(`${read.file}:${read.line}: ${read.kind} read outside its owner: ${read.source}`);
+    if(row[read.kind]!>(debt[read.file]?.[read.kind]??0))problems.push(`${read.file}:${read.line}: ${read.kind}`
+      +(liveForm(read.kind)&&fixture(read.file)?` in a test outside a kernel-wiring opt-in: ${read.source}`:` read outside its owner: ${read.source}`)
+      +(liveForm(read.kind)?`; ${LIVE_FORM_REMEDY[read.kind]}`:''));
   }
   return problems;
+}
+
+const LIVE_FORM_REMEDY:Record<LiveFormKind,string>={
+  date:'take the date from the owned wallClock (hostObservations(env).wallNow()) or a fixed fixture value',
+  deadline:'wait on the real event under the shared TEST_HANG_MS guard; a wall bound reports a hang, never a verdict',
+  'live-observation':'supply the observation through ownMemory, or name the kernel-wiring control in KERNEL_WIRING_TESTS',
+};
+
+/** A kernel-wiring opt-in is a test file that still uses every form it names. */
+export function kernelWiringProblems(reads:readonly HostRead[],wiring=KERNEL_WIRING_TESTS):string[]{
+  return Object.entries(wiring).flatMap(([file,entry])=>[
+    ...(fixture(file)&&entry.reason.trim()?[]:[`${file}: a kernel-wiring opt-in names a test file and why the kernel is its subject`]),
+    ...entry.kinds.filter(kind=>!reads.some(read=>read.file===file&&read.kind===kind)).map(kind=>`${file}: stale kernel-wiring opt-in: it uses no ${kind}`),
+  ]);
+}
+
+/** A debt file accepted on main may only shrink, file by file and kind by kind. */
+export function debtShrinkProblems(label:string,current:HostDebt,accepted:HostDebt):string[]{
+  return Object.entries(current).flatMap(([file,row])=>Object.entries(row).flatMap(([kind,count])=>
+    !Number.isSafeInteger(count)||count!<1?[`${file}: invalid ${label} debt for ${kind}`]
+      :count!>(accepted[file]?.[kind as HostReadKind]??0)?[`${file}: ${label} debt for ${kind} may only shrink`]:[]));
 }
 
 /** The tool can publish only improvements; a raised count never becomes a baseline. */
 export function recordHostDebt(path:string,reads:readonly HostRead[],debt:HostDebt):void {
   const problems=hostReadProblems(reads,debt);
   if(problems.length)throw new Error(problems.join('\n'));
+  writeHostDebt(path,hostDebtCounts(reads));
+}
+
+/** Each file's reads outside their owners, by kind: what a debt file records. */
+export function hostDebtCounts(reads:readonly HostRead[]):HostDebt{
   const next:HostDebt={};
   for(const read of reads){
-    if(HOST_READ_OWNERS[read.file]?.kinds.includes(read.kind)||read.generated&&HOST_READ_OWNERS[read.file]?.generatedKinds?.includes(read.kind))continue;
+    if(owns(HOST_READ_OWNERS,read))continue;
     const row=next[read.file]??={};row[read.kind]=(row[read.kind]??0)+1;
   }
+  return next;
+}
+
+function writeHostDebt(path:string,debt:HostDebt):void{
   const pending=path+'.'+process.pid;
-  writeFileSync(pending,JSON.stringify(Object.fromEntries(Object.entries(next).sort()),null,2)+'\n');renameSync(pending,path);
+  writeFileSync(pending,JSON.stringify(Object.fromEntries(Object.entries(debt).sort()),null,2)+'\n');renameSync(pending,path);
 }
 
 export function userManagerDebtProblems(current:HostDebt,accepted:HostDebt):string[]{
@@ -336,6 +399,9 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
   const cgroupReads=[...sources.values()].flatMap(row=>row.cgroupReads);
   const allowances=JSON.parse(readFileSync(CGROUP_ALLOWANCES,'utf8')) as CgroupReadAllowance[];
   const managerDebt=debt??JSON.parse(readFileSync(MANAGER_DEBT,'utf8')) as HostDebt;
+  const liveDebt=debt??(existsSync(LIVE_DEBT)?JSON.parse(readFileSync(LIVE_DEBT,'utf8')) as HostDebt:undefined);
+  // Accepted main without the live-form debt file is the one state that seeds it.
+  let liveSeedable=false;
   let accepted:CgroupReadAllowance[]|undefined;
   if(!debt){
     const revision=acceptedRevision(root);
@@ -347,6 +413,12 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
       const previous=revision.show(ACCEPTED_MANAGER_DEBT);
       if(typeof previous==='string')signals.push(...userManagerDebtProblems(managerDebt,JSON.parse(previous) as HostDebt));
       else if(!previous.error.includes('does not exist in')&&!previous.error.includes('exists on disk, but not in'))signals.push('user-manager spawn ratchet: '+previous.error);
+      const live=revision.show(ACCEPTED_LIVE_DEBT);
+      if(typeof live==='string'){
+        if(liveDebt)signals.push(...debtShrinkProblems('test live-form',liveDebt,JSON.parse(live) as HostDebt));
+        else signals.push('tooling/gate/test-live-debt.json: missing, while accepted main ratchets it');
+      }else if(live.error.includes('does not exist in')||live.error.includes('exists on disk, but not in'))liveSeedable=true;
+      else signals.push('test live-form ratchet: '+live.error);
     }
   }
   signals.push(...cgroupReadProblems(cgroupReads,allowances,accepted));
@@ -354,16 +426,25 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
   const reads=[...sources.entries()].flatMap(([file,row])=>file.startsWith('tooling/')&&(reached.has(file)||fixture(file))||file.endsWith('.rs')?row.reads:[]);
   reads.push(...managerReads.filter(row=>reached.has(row.file)||fixture(row.file)));
   const gitCeiling=gitDebt??(debt?EMPTY_GIT_DEBT:parseGitDebt(JSON.parse(readFileSync(join(root,GIT_DEBT_FILE),'utf8'))));
-  return {files:sources.size,closures,reads,publications,gitInvocations,problems:[...signals,...testProfiles,...publications.map(row=>`${row.file}:${row.line}: generated JSON publisher must use durableRecord: ${row.source}`),
-    ...hostReadProblems(reads.filter(row=>row.kind!=='user-manager'),debt??JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt),
+  if(!debt)signals.push(...kernelWiringProblems(reads));
+  return {files:sources.size,closures,reads,publications,gitInvocations,liveSeedable,problems:[...signals,...testProfiles,...publications.map(row=>`${row.file}:${row.line}: generated JSON publisher must use durableRecord: ${row.source}`),
+    ...hostReadProblems(reads.filter(row=>row.kind!=='user-manager'&&!liveForm(row.kind)),debt??JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt),
+    ...hostReadProblems(reads.filter(row=>liveForm(row.kind)),liveDebt??{}),
     ...hostReadProblems(reads.filter(row=>row.kind==='user-manager'),managerDebt),
     ...auditModuleAsync(root,moduleFacts,declarations).problems,...fixtureCopyProblems(root,copies),...gitInvocationProblems(gitInvocations,gitCeiling)]};
   } finally {api.close();}
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
-  const root=fileURLToPath(new URL('../..',import.meta.url)),result=auditTestHost(root);
-  if(process.argv.includes('--record')&&!result.problems.length){
-    recordHostDebt(join(root,HOST_DEBT),result.reads.filter(row=>row.kind!=='user-manager'),JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt);
+  const root=fileURLToPath(new URL('../..',import.meta.url)),record=process.argv.includes('--record');
+  let result=auditTestHost(root);
+  if(record&&result.liveSeedable){
+    // The first record of a new ratchet writes what is there; accepted main then only lets it shrink.
+    writeHostDebt(fileURLToPath(LIVE_DEBT),hostDebtCounts(result.reads.filter(row=>liveForm(row.kind))));
+    result=auditTestHost(root);
+  }
+  if(record&&!result.problems.length){
+    recordHostDebt(join(root,HOST_DEBT),result.reads.filter(row=>row.kind!=='user-manager'&&!liveForm(row.kind)),JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt);
+    recordHostDebt(fileURLToPath(LIVE_DEBT),result.reads.filter(row=>liveForm(row.kind)),JSON.parse(readFileSync(LIVE_DEBT,'utf8')) as HostDebt);
     recordHostDebt(fileURLToPath(MANAGER_DEBT),result.reads.filter(row=>row.kind==='user-manager'),JSON.parse(readFileSync(MANAGER_DEBT,'utf8')) as HostDebt);
   }
   if(process.argv.includes('--json'))console.log(JSON.stringify(result,null,2));

@@ -65,10 +65,7 @@
   "tooling/gate/tooling-runner.ts": {
     "user-manager": 1
   },
-  "tooling/gate/tooling-slice.ts": {
-    "user-manager": 1
-  },
   "tooling/landing/queue.ts": {
-    "user-manager": 2
+    "user-manager": 1
   }
 }

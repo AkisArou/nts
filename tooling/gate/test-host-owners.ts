@@ -1,6 +1,6 @@
 // Authority belongs to a module, never to a line copied into an exception list.
 // These are live adapters with an explicit observation/environment interface.
-import type {HostReadKind} from './test-host-audit.ts';
+import type {HostReadKind,LiveFormKind} from './test-host-audit.ts';
 export const HOST_READ_OWNERS: Readonly<Record<string,{reason:string;kinds:readonly HostReadKind[];generatedKinds?:readonly HostReadKind[]}>> = {
   'tooling/gate/user-manager.ts':{reason:'Owns systemd user-manager calls and classifies unanswered operations.',kinds:['user-manager']},
   'tooling/gate/host-observations.ts':{reason:'Complete resource capability; fixtures cannot fill a missing field from the host.',kinds:['disk','machine','kernel','clock']},
@@ -29,5 +29,18 @@ export const HOST_READ_OWNERS: Readonly<Record<string,{reason:string;kinds:reado
   'tooling/gate/test-wait.ts':{reason:'Readiness barrier hang guards report an unfinished measurement, never an assertion result.',kinds:['clock']},
   'tooling/gate/test-unit-guard.ts':{reason:'Kernel work and thread state of one acquired transient fixture unit, plus setup activity of its direct launcher. The payload retains its complete private host observations.',kinds:['kernel']},
   'tooling/gate/process-stat-audit.test.ts':{reason:'Process stat path strings are mutation inputs to the audit, never executed.',kinds:[],generatedKinds:['kernel']},
-  'tooling/gate/test-host-audit.test.ts':{reason:'Unsafe source strings are mutation inputs to the audit, never executed.',kinds:[],generatedKinds:['disk','machine','kernel','clock','environment','user-manager']},
+  'tooling/gate/test-host-audit.test.ts':{reason:'Unsafe source strings are mutation inputs to the audit, never executed.',kinds:[],generatedKinds:['disk','machine','kernel','clock','environment','user-manager','date','deadline','live-observation']},
+};
+
+/**
+ * The named opt-in of a kernel-wiring control: a test file whose subject is a
+ * live reader itself, so it selects live host observations or a wall bound on
+ * purpose. Every other test supplies its observations (AGENTS.md); its live
+ * forms are debt in test-live-debt.json, which may only shrink. An entry names
+ * the forms it uses and why the kernel, not the test's own observations, is
+ * the subject; an entry whose file no longer uses a form it names is stale.
+ */
+export const KERNEL_WIRING_TESTS: Readonly<Record<string,{reason:string;kinds:readonly Exclude<LiveFormKind,'date'>[]}>> = {
+  'tooling/gate/host-observations.test.ts':{reason:'Tests the live readers of the capability itself: the live own-scope peak meter and live cgroup charge against a real bounded child scope, and refusal of malformed live selectors.',kinds:['live-observation']},
+  'tooling/gate/scopes/cpu-accounting.test.ts':{reason:'Kernel CPU accounting of retained scopes: the real cgroup cpu.stat of a CPU-burning descendant is the measured subject.',kinds:['live-observation']},
 };

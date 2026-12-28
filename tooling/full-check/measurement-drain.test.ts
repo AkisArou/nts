@@ -205,7 +205,7 @@ assert.equal(JSON.parse(registration).measure.cgroup,slice);
 process.stdout.write(registration.trim()+'\\n');
 ownMemory(${JSON.stringify(machine)},{resident:{kind:'fixed',defaultBytes:0,cgroups:{[slice]:${sampledPeak}}}});
 const file=join(dir,entry.replace(/\\.json$/,'.peak'));
-await waitForPublishedFile('sampler sidecar',file,{timeoutMs:60_000}).catch(error=>{
+await waitForPublishedFile('sampler sidecar',file).catch(error=>{
   throw new Error('sampler sidecar never published: '+file,{cause:error});
 });
 assert.equal(Number(readFileSync(file,'utf8')),${sampledPeak});

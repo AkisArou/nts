@@ -3,7 +3,7 @@ import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {inspectHostSource,hostReadProblems,auditTestHost,recordHostDebt,userManagerDebtProblems,unitOwnershipScopeProblems,acceptedRevisionDataProblems,dependencyCacheProblems} from './test-host-audit.ts';
+import {inspectHostSource,hostReadProblems,auditTestHost,recordHostDebt,userManagerDebtProblems,unitOwnershipScopeProblems,acceptedRevisionDataProblems,dependencyCacheProblems,kernelWiringProblems,debtShrinkProblems,type HostRead} from './test-host-audit.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
 import {fixtureEnvironment} from './test-environment.ts';
@@ -267,4 +267,64 @@ test('the tool records falls, permits improvements, and refuses a new or raised 
   assert.throws(()=>recordHostDebt(file,[...reads,...reads],improved),/disk read outside its owner/);
   assert.throws(()=>recordHostDebt(file,reads,{}),/disk read outside its owner/);
   assert.deepEqual(JSON.parse(readFileSync(file,'utf8')),improved);
+});
+
+// #1847: the original forms of past flakes, from the code before each fix.
+// Each is caught with no debt, and its fixed form beside it is not.
+const liveForms=(file:string,source:string)=>inspectHostSource(file,source).reads.filter(row=>['date','deadline','live-observation'].includes(row.kind));
+for(const [issue,file,flaky,fixed,kind] of [
+  ['#1844','tooling/full-check/measurement-drain.test.ts',
+    "const memory=ownMemory(join(root,'machine'),{resident:{kind:'live'}});",
+    "const memory=ownMemory(join(root,'machine'),{resident:{kind:'fixed',defaultBytes:96*2**20}});",'live-observation'],
+  ['#1585','tooling/landing/selection-memory.test.ts',
+    'const memory = ownMemory(join(root, "memory"), { availableKiB: 8 * 2 ** 20, totalKiB: 32 * 2 ** 20, resident: { kind: "live" } });',
+    'const memory = ownMemory(join(root, "memory"), { availableKiB: 8 * 2 ** 20, totalKiB: 32 * 2 ** 20 });','live-observation'],
+  ['#1571','tooling/gate/scopes/departure.test.ts',
+    "const planned=gateEnvironment(env,{run,owned:{...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}})}});",
+    "const planned=gateEnvironment(env,{run,owned:{...gateFixtureMemory(join(own,'observations'),repo)}});",'live-observation'],
+  ['#1774','tooling/full-check/service.test.ts',
+    'const until = (what: string, ready: () => boolean) => waitFor(what, ready, { timeoutMs: 30_000, stopped: () => units.running(controller) ? undefined : readFileSync(log, "utf8") });',
+    'import {TEST_HANG_MS,waitFor} from "../gate/test-wait.ts";const until = (what: string, ready: () => boolean) => waitFor(what, ready, { timeoutMs: TEST_HANG_MS, stopped });','deadline'],
+  ['#1805','tooling/gate/live-admission.ts',
+    'export function appendLog(dir, record) { const at = record.at ?? new Date().toISOString(); appendFileSync(join(dir, `${at.slice(0, 10)}.jsonl`), JSON.stringify({ ...record, at })); }',
+    'export function appendLog(dir, record, host) { const at = record.at ?? new Date(host.wallNow()).toISOString(); appendFileSync(join(dir, `${at.slice(0, 10)}.jsonl`), JSON.stringify({ ...record, at })); }','date'],
+] as const)test(`the live form of ${issue}'s flake is caught, and its owned form is not`,()=>{
+  const reads=liveForms(file,flaky);
+  assert.deepEqual(reads.map(row=>row.kind),[kind],JSON.stringify(reads));
+  const problems=hostReadProblems(reads,{});
+  assert.equal(problems.length,1);
+  assert.match(problems[0]!,new RegExp(`^${file.replace(/[.]/g,'\\.')}:1: ${kind} `));
+  assert.deepEqual(hostReadProblems(reads,{[file]:{[kind]:1}}),[],'a ratcheted count passes');
+  assert.deepEqual(liveForms(file,fixed),[]);
+});
+
+test('live forms are read through aliases, conditionals and generated scripts, and only in test code',()=>{
+  const file='tooling/example.test.ts';
+  const kinds=(source:string,at=file)=>liveForms(at,source).map(row=>row.kind+(row.generated?'*':''));
+  assert.deepEqual(kinds('const live={kind:"live" as const};ownMemory(dir,{cpu:live,clock:live});'),['live-observation']);
+  assert.deepEqual(kinds('ownMemory(dir,{resident:measured?{kind:"live"}:{kind:"fixed",defaultBytes:0}});'),['live-observation']);
+  assert.deepEqual(kinds('const at=Date();const day=new Date;const fixed=new Date(0),parsed=new Date("2026-12-25");'),['date','date']);
+  assert.deepEqual(kinds('const timeoutMs=5;await waitFor("x",ready,{timeoutMs});const d=hangDeadline(1000),s=AbortSignal.timeout(10);hangDeadline(TEST_HANG_MS);'),['deadline','deadline','deadline']);
+  assert.deepEqual(kinds('writeFileSync(script,`import fs from "node:fs";const host=hostObservations(ownMemory(dir,{scopePeak:{kind:"live"}}));fs.writeFileSync(out,new Date().toISOString());`);'),['live-observation*','date*']);
+  // Production code may wait on a wall bound or name a live observation; it may not read the live date.
+  assert.deepEqual(kinds('waitFor("x",ready,{timeoutMs:5});const kind={kind:"live"};const at=new Date();','tooling/gate/example.ts'),['date']);
+});
+
+test('a kernel-wiring test opts in to the live forms it names, and a stale or misplaced opt-in is refused',()=>{
+  const read=(file:string,kind:HostRead['kind']):HostRead=>({file,line:1,kind,source:'{kind:"live"}',generated:false});
+  assert.deepEqual(hostReadProblems([read('tooling/gate/host-observations.test.ts','live-observation')],{}),[]);
+  assert.match(hostReadProblems([read('tooling/gate/host-observations.test.ts','deadline')],{}).join('\n'),/deadline in a test outside a kernel-wiring opt-in/);
+  const wiring={'tooling/gate/a.test.ts':{reason:'kernel subject',kinds:['live-observation','deadline'] as const},'tooling/gate/a.ts':{reason:'kernel subject',kinds:['live-observation'] as const}};
+  assert.deepEqual(kernelWiringProblems([read('tooling/gate/a.test.ts','live-observation'),read('tooling/gate/a.ts','live-observation')],wiring),[
+    'tooling/gate/a.test.ts: stale kernel-wiring opt-in: it uses no deadline',
+    'tooling/gate/a.ts: a kernel-wiring opt-in names a test file and why the kernel is its subject',
+  ]);
+});
+
+test('the live-form debt may only shrink against accepted main',()=>{
+  const accepted={'tooling/a.test.ts':{deadline:2,'live-observation':1}};
+  assert.deepEqual(debtShrinkProblems('test live-form',{'tooling/a.test.ts':{deadline:1}},accepted),[]);
+  assert.deepEqual(debtShrinkProblems('test live-form',{'tooling/a.test.ts':{deadline:3}},accepted),['tooling/a.test.ts: test live-form debt for deadline may only shrink']);
+  assert.deepEqual(debtShrinkProblems('test live-form',{'tooling/b.test.ts':{date:1}},accepted),['tooling/b.test.ts: test live-form debt for date may only shrink']);
+  assert.deepEqual(debtShrinkProblems('test live-form',{'tooling/a.test.ts':{deadline:0}},accepted),['tooling/a.test.ts: invalid test live-form debt for deadline']);
 });
