@@ -5,7 +5,7 @@ The 12-27 nightly at `256fac685309` compared `face-fields` with its own best, th
 - **nts C** was slower than best across comparators, with backend time 1.108× against an allowance of 1.05×.
 - **nts LLVM** had backend time 1.086×. It was slower than best against Bun JIT, Bun AOT and ScriptC. Against node its ratio change was 1.071× within a 1.076× allowance, so it was not flagged across comparators.
 
-Neither the 38 commits between those nights nor that day's host toolchain update changed what nts emits for `face-fields` or what it executes. Its instruction counts are the same under both clangs. The 12-27 time is the row's median. The 12-26 own-best C and LLVM cells were 8–10% faster than their medians, in a stretch of the night when neighbouring rows were fast in every column. The cause of that speedup is not identified. Locked sittings measure the ordinary time again.
+The 38 commits between those nights left nts's output for `face-fields` byte-identical. A replay of the nightly's link under clang 23.1.5 and 23.1.7 gives identical `.text`. Under glibc r95, the counted instructions are equal under both clangs. The slowdown was therefore not reproduced as a clang effect. These measurements do not establish instruction equivalence across the two nightlies' runtime environments. The binary calls dynamically linked libc code outside the compared `.text`, such as `malloc` through `nts_alloc`, and the glibc r78 environment was measured only for elapsed time. The 12-27 time is the row's median. The 12-26 own-best C and LLVM cells were 8–10% faster than their medians, in a stretch of the night when neighbouring rows were fast in every column. The cause of that speedup is not identified. Locked sittings measure the ordinary time again.
 
 How nightly timings and own-bests are qualified by machine conditions is [#1628](https://github.com/AkisArou/nts/issues/1628), which carries this evidence ([comment](https://github.com/AkisArou/nts/issues/1628#issuecomment-8147025788), [correction](https://github.com/AkisArou/nts/issues/1628#issuecomment-8148036053), [qualification](https://github.com/AkisArou/nts/issues/1628#issuecomment-8152998825)). No nts task follows from this row. [Measurement task](https://github.com/AkisArou/nts/issues/1831)
 
@@ -53,12 +53,13 @@ The same replay was attempted for each nts C row of that nightly, with the share
 | ---: | --- |
 | 121 | built under both; `.text` identical |
 | 0 | built under both; `.text` differs |
-| 44 | failed under 23.1.5: the driver calls `work`, which the row does not export |
-| 13 | failed under 23.1.5: a runtime or host symbol the shared replay does not link (`nts_str_to_lower_case_changed` 6, `nts_str_normalize_nfc` 4, `nts_str_to_upper_case_changed`, `nts_str_to_upper_case`, `nts_json_tape`, `nts_bench_host_start`) |
-| 3 | failed under 23.1.5 at compile time: two missing inputs (one is `event-state`'s driver) and one incompatible-pointer error |
+| 41 | failed under 23.1.5 at link: missing only `work`, which the driver calls and the row does not export |
+| 14 | failed under 23.1.5 at link: missing only runtime or host symbols the shared replay does not link (`nts_str_to_lower_case_changed` and `nts_str_to_upper_case_changed` 6, the four `nts_str_normalize_*` 4, `nts_str_to_upper_case` 2, `nts_str_to_upper_case_changed` alone 1, the `nts_json_*` tape symbols 1) |
+| 3 | failed under 23.1.5 at link: missing both `work` and the host symbols `nts_bench_drain`, `nts_bench_host_start` and `nts_bench_settle` (`event-loop-files`, `event-loop-timers`, `jetstream-validatorjs`) |
+| 3 | failed under 23.1.5 at compile time: a missing driver for `elementwise` and `event-state`, and an incompatible-pointer error in `octane-navier-stokes` |
 | 3 | stopped unfinished: `jetstream-ai-astar`, `jetstream-flight-planner`, `jetstream-stanford-crypto-aes` |
 
-For `face-fields` and the 121 rows that built under both clangs, the update did not change the linked code. The other 64 rows were not compared.
+For `face-fields` and the 121 rows that built under both clangs, the clang update did not change the linked `.text`. The other 64 rows were not compared. The categories are disjoint, and the 61 failures are classified from each row's 23.1.5 error log (`sweep-categories.txt`).
 
 ## Interleaved timing of identical code
 
@@ -79,7 +80,7 @@ An ad hoc script ran under `with-lock.sh --key perf-1831-face-fields` on CPU 4. 
 
 The arm medians span 0.6%. Six of the 70 runs were 5479–6714 ns, so the spread is wide:
 
-- round 2: three runs, in consecutive positions (the 23.1.7 C arms and the next LLVM arm)
+- round 2: three runs, at positions 3, 4 and 9 of the round's ten: the two 23.1.7 C arms, then the 23.1.7 LLVM r78 arm after four runs near 3600 ns
 - round 3: one run, the 23.1.5 LLVM r78 arm
 - round 7: two runs, the 23.1.7 C arms
 
@@ -180,4 +181,5 @@ Paths are relative to `~/.cache/nts-scratch/1831/`.
 | `sittings/256fac-clang-23.1.7/full.md` | `d6b07a75bb20bfde0f2ea19c1cd30ffd42eb71ff5dee4c44f744efe6a958a3c3` |
 | `sittings/20261228T1052Z/2026-12-28-b0f4b864bd12-255c33af1c8d4a4392673b10bf3bf9fa-sitting.json` | `3113112b27d64007ad3ebfb26920f8e1e81436fceb67de0f002a74e94e6c9c25` |
 | `sittings/20261228T1052Z/full.md` | `4b19160773d5561a738203c7166e87a241d5d64376c224e2865b9aa4ac53c3f8` |
-| `SHA256SUMS` | `522557845162b1c18055d1c7bd1cf75b551cc92a25d63a6b301f346a0390ed06` |
+| `sweep-categories.txt` | `21b18e96f8124327b55ebb2197ec5dc37fe0b8824d95834e35ab138c7ba0b46d` |
+| `SHA256SUMS` | `44be93b4d3eeb7b53955a91d02882d2073c96382f2e3652a58b298144b4ed1f0` |
