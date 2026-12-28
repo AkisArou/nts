@@ -405,3 +405,59 @@ fn external_source_packages_admit_exactly_the_recorded_closure() {
     );
     assert_eq!(captured.snapshot.sources.len(), 3);
 }
+
+/// A source nts bundles is recorded as bundled, so no consumer takes its path
+/// for a file on disk. The control is the program's own file, read from disk.
+#[test]
+fn a_bundled_timer_source_names_its_provider_and_a_disk_source_none() {
+    let project = Utf8PathBuf::try_from(crate::repo_input::project(
+        "tests/programs/a-timer-under-node-types",
+    ))
+    .unwrap()
+    .canonicalize_utf8()
+    .unwrap();
+    let snapshot = Frontend::new(&project)
+        .with_checkers(NonZeroU16::MIN)
+        .snapshot_for_compilation(&project.join("tsconfig.json"))
+        .unwrap();
+    // Below the project, a source is bundled exactly when no disk holds it.
+    let mut own = 0;
+    for source in &snapshot.sources {
+        if !source.display_path.starts_with(&project) {
+            continue;
+        }
+        let on_disk = std::fs::symlink_metadata(&source.display_path).is_ok();
+        assert_eq!(
+            source.bundled_by.is_none(),
+            on_disk,
+            "{}: {:?}",
+            source.display_path,
+            source.bundled_by
+        );
+        own += usize::from(on_disk);
+    }
+    assert!(own > 0, "the program's own files were not captured");
+    let bundled: Vec<_> = snapshot
+        .sources
+        .iter()
+        .filter(|source| source.bundled_by.is_some())
+        .collect();
+    assert!(
+        bundled.iter().any(|source| {
+            source.display_path.as_str().ends_with("/activity.mts")
+                && source.bundled_by.as_deref() == Some("node-timers")
+        }),
+        "{:?}",
+        bundled
+            .iter()
+            .map(|source| &source.display_path)
+            .collect::<Vec<_>>()
+    );
+    for source in bundled {
+        assert!(
+            std::fs::symlink_metadata(&source.display_path).is_err(),
+            "{} is on disk",
+            source.display_path
+        );
+    }
+}

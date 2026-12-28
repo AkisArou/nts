@@ -75,6 +75,15 @@ pub struct Planned<P> {
     pub source_roots: Vec<Utf8PathBuf>,
 }
 
+/// A planned root's text that nts carries itself: no disk holds it. The
+/// snapshot records `provider` as the source's `bundled_by`, so a consumer
+/// never takes the root's path for a file it may read or copy.
+#[derive(Debug)]
+pub struct BundledSource {
+    pub provider: &'static str,
+    pub text: String,
+}
+
 /// One selection, followed by at most one final-world verification. A changed
 /// requirement/supplier set must return an error from `verify`, never ask the
 /// frontend to replan. No native type/symbol/overload handle can enter `Plan`.
@@ -86,7 +95,7 @@ pub trait CapturePlanner: Send {
 
     /// Bundled source for a root supplied by this planner. Physical source
     /// remains the default, including for external source packages.
-    fn bundled_text(&self, _root: &Utf8Path) -> Option<String> {
+    fn bundled_text(&self, _root: &Utf8Path) -> Option<BundledSource> {
         None
     }
 

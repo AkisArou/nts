@@ -735,3 +735,31 @@ fn a_source_path_still_resolves_through_itself_and_its_nearest_real_ancestor() {
         );
     });
 }
+
+/// A bundled source's provider survives the snapshot codec, which is not
+/// self-describing: every source writes the field, bundled or not.
+#[test]
+fn a_bundled_sources_provider_survives_the_snapshot_codec() {
+    let source = |name: &str, bundled_by: Option<&str>| SourceFile {
+        uri: format!("nts-workspace:///{name}"),
+        digest: nts_diagnostics::Digest([7; 16]),
+        display_path: name.into(),
+        rewritten_by: None,
+        rewritten_map: Vec::new(),
+        root: false,
+        bundled_by: bundled_by.map(str::to_owned),
+    };
+    let snapshot = SemanticSnapshot {
+        sources: vec![
+            source("case.ts", None),
+            source(
+                ".nts/bundled-timers/node/timers/src/activity.mts",
+                Some("node-timers"),
+            ),
+        ],
+        ..SemanticSnapshot::default()
+    };
+    let bytes = postcard::to_allocvec(&snapshot).unwrap();
+    let loaded: SemanticSnapshot = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(loaded.sources, snapshot.sources);
+}

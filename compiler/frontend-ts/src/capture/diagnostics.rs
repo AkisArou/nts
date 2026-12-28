@@ -126,6 +126,7 @@ impl Diagnostics<'_> {
                 rewritten_by: None,
                 rewritten_map: Vec::new(),
                 root: false,
+                bundled_by: None,
             });
             id
         };

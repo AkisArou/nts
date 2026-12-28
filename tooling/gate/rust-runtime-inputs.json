@@ -14424,7 +14424,13 @@
       "source": "compiler/frontend-ts/tests/capture_planning.rs",
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-timer-under-node-types/tsconfig.json"
+          }
+        ]
       }
     },
     {
@@ -14720,6 +14726,13 @@
             "path": "../../../tests/programs/classes/tsconfig.json"
           }
         ]
+      }
+    },
+    {
+      "source": "compiler/frontend-ts/tests/support/repo_input.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
       }
     },
     {
@@ -15495,6 +15508,15 @@
           {
             "kind": "conservative",
             "path": "../../../runtime/node_modules/"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../benchmarks/cases/event-loop-timers/tsconfig.json"
+          },
+          {
+            "kind": "data",
+            "path": "../../../benchmarks/cases/event-loop-promises/"
           }
         ]
       }

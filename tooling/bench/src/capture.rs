@@ -9,6 +9,10 @@ pub(super) struct File {
     path: String,
     digest: String,
     rewritten_by: Option<String>,
+    /// The compiler provider that supplied the text, as the snapshot records
+    /// it: part of what nts compiled, never a file of the row to copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundled_by: Option<String>,
     #[serde(skip)]
     repository_declaration: bool,
 }
@@ -36,6 +40,7 @@ impl Capture {
                 path: source.uri.clone(),
                 digest: hex(&source.digest.0),
                 rewritten_by: source.rewritten_by.clone(),
+                bundled_by: source.bundled_by.clone(),
                 repository_declaration: declaration
                     && display.is_absolute()
                     && !display
@@ -68,7 +73,9 @@ impl Capture {
         })
     }
 
-    /// The captured executable files shared by the host comparators.
+    /// The captured executable files shared by the host comparators: the
+    /// row's own files. A bundled source is nts's implementation of a host
+    /// facility, such as Node's timers, which each host brings itself.
     pub(super) fn executed_sources(
         &self,
         project: &Utf8Path,
@@ -79,7 +86,7 @@ impl Capture {
             root,
             self.workload
                 .iter()
-                .filter(|file| !is_declaration_file(&file.path)),
+                .filter(|file| file.bundled_by.is_none() && !is_declaration_file(&file.path)),
         )
     }
 
@@ -95,7 +102,7 @@ impl Capture {
             root,
             self.declarations
                 .iter()
-                .filter(|file| file.repository_declaration),
+                .filter(|file| file.bundled_by.is_none() && file.repository_declaration),
         )
     }
 
@@ -214,6 +221,7 @@ mod tests {
             path: path.to_owned(),
             digest: String::new(),
             rewritten_by: None,
+            bundled_by: None,
             repository_declaration: false,
         };
         let capture = |workload: Vec<File>| Capture {
@@ -238,6 +246,74 @@ mod tests {
             .err()
             .context("a source outside the repository must refuse the row")?;
         assert!(refused.to_string().contains("stray.ts"), "{refused}");
+        Ok(())
+    }
+
+    /// The host comparators copy what `executed_sources` lists, from a clean
+    /// tree. A program calling Node's timers also compiles the timer sources
+    /// nts bundles, which no tree holds: the list must name the row's own
+    /// files only, each one on disk. The control is the same group's
+    /// timer-free row, whose list was right before bundled sources existed.
+    #[test]
+    fn comparator_sources_are_the_rows_own_files_on_disk() -> Result<()> {
+        let scratch = crate::scratch::ScratchDir::in_target("benchmark-comparator-sources");
+        for (case, bundled) in [
+            (
+                crate::repo_input::project("benchmarks/cases/event-loop-timers"),
+                true,
+            ),
+            (
+                crate::repo_input::directory("benchmarks/cases/event-loop-promises")
+                    .as_path()
+                    .to_owned(),
+                false,
+            ),
+        ] {
+            let case = Utf8PathBuf::try_from(case)?.canonicalize_utf8()?;
+            let name = case.file_name().context("a case is named")?;
+            let root = case
+                .ancestors()
+                .nth(3)
+                .context("a case sits three levels below the repository root")?;
+            ensure!(
+                !case.join(".nts").exists(),
+                "{case} is not clean: it holds a .nts folder"
+            );
+            let config = crate::case_tsconfig(&case, &scratch, name)?;
+            let capture = Capture::of(&crate::capture_snapshot(&config)?, root, &case)?;
+            let project = config.parent().context("a config sits in a directory")?;
+            let executed = capture.executed_sources(project, root)?;
+            assert_eq!(
+                executed,
+                [case.join("case.ts").strip_prefix(root)?.to_owned()],
+                "{name}"
+            );
+            for path in executed
+                .iter()
+                .chain(&capture.scriptc_declarations(project, root)?)
+            {
+                assert!(
+                    root.join(path).is_file(),
+                    "{name} lists {path}, which no tree holds"
+                );
+            }
+            let providers: Vec<_> = capture
+                .workload
+                .iter()
+                .filter_map(|file| Some((file.path.as_str(), file.bundled_by.as_deref()?)))
+                .collect();
+            if bundled {
+                // The bundled sources stay in the workload's identity.
+                assert!(
+                    providers.iter().any(|(path, provider)| {
+                        path.ends_with("/activity.mts") && *provider == "node-timers"
+                    }),
+                    "{providers:?}"
+                );
+            } else {
+                assert!(providers.is_empty(), "{name}: {providers:?}");
+            }
+        }
         Ok(())
     }
 

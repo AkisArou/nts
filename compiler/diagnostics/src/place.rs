@@ -343,6 +343,7 @@ mod tests {
             rewritten_by: rewritten_by.map(str::to_owned),
             rewritten_map: Vec::new(),
             root: false,
+            bundled_by: None,
         }]
     }
 

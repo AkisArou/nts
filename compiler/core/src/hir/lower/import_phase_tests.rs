@@ -32,6 +32,7 @@ fn import(phase: u8) -> SemanticSnapshot {
             rewritten_by: None,
             rewritten_map: Vec::new(),
             root: false,
+            bundled_by: None,
         }],
         nodes: vec![
             node(

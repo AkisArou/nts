@@ -6,9 +6,12 @@ use nts_semantic_schema::{
     schema::NodeTimerProvider, syntax,
 };
 
-use crate::planning::{CapturePlanner, Planned, SourceWorld};
+use crate::planning::{BundledSource, CapturePlanner, Planned, SourceWorld};
 
 const ENTRY: &str = "native.mts";
+
+/// The provider each bundled timer source names as its `bundled_by`.
+const PROVIDER: &str = "node-timers";
 
 macro_rules! source {
     ($path:literal) => {
@@ -136,7 +139,7 @@ impl CapturePlanner for TimerPlanner {
         Ok(Planned { plan, source_roots })
     }
 
-    fn bundled_text(&self, root: &Utf8Path) -> Option<String> {
+    fn bundled_text(&self, root: &Utf8Path) -> Option<BundledSource> {
         let path = root.strip_prefix(self.root.as_ref()?).ok()?;
         let (_, text) = SOURCES.iter().find(|(name, _)| path == *name)?;
         // The shared sources run directly on Node with .ts imports. The
@@ -144,7 +147,10 @@ impl CapturePlanner for TimerPlanner {
         // such as allowImportingTsExtensions do not leak across the seam.
         // The provider brings the shared scheduler and the standalone host
         // into one virtual directory.
-        Some(text.replace("\"../src/", "\"./").replace(".ts\"", ".mjs\""))
+        Some(BundledSource {
+            provider: PROVIDER,
+            text: text.replace("\"../src/", "\"./").replace(".ts\"", ".mjs\""),
+        })
     }
 
     fn verify(&mut self, world: &SourceWorld<'_>, plan: &Self::Plan) -> Result<(), Self::Error> {

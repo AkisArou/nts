@@ -71,6 +71,8 @@ struct Driver {
     generation_rounds: usize,
     revision_rounds: usize,
     rewritten: Vec<Utf8PathBuf>,
+    /// Planned roots whose text nts supplies, and the provider of each.
+    bundled: BTreeMap<Utf8PathBuf, &'static str>,
     inclusion: Inclusion,
     planned_roots: Vec<Utf8PathBuf>,
     observations: Option<Observations>,
@@ -210,14 +212,15 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
                         ))
                         .into());
                     }
-                    if let Some(text) = planner.bundled_text(&path) {
+                    if let Some(bundled) = planner.bundled_text(&path) {
                         if std::fs::symlink_metadata(&path).is_ok() {
                             return Err(SnapshotError::Project(format!(
                                 "a physical file occupies bundled source {path}"
                             ))
                             .into());
                         }
-                        overlays.insert(path.clone(), Some(text));
+                        overlays.insert(path.clone(), Some(bundled.text));
+                        driver.bundled.insert(path.clone(), bundled.provider);
                         roots.push(path);
                     } else {
                         roots.push(path.canonicalize_utf8().map_err(|error| {
@@ -301,6 +304,7 @@ fn run_sources<R, E: From<SnapshotError>>(
         generation_rounds: 0,
         revision_rounds: 0,
         rewritten: Vec::new(),
+        bundled: BTreeMap::new(),
         inclusion: Inclusion::default(),
         planned_roots: Vec::new(),
         observations: observe.then(|| Observations {
@@ -510,6 +514,7 @@ impl Driver {
             finished.diagnostics(),
         )?;
         self.record_transform(frontend, &mut snapshot)?;
+        self.record_bundled(&mut snapshot);
         self.record_inputs(|| finished.inputs());
         Ok(snapshot)
     }
@@ -658,6 +663,14 @@ impl Driver {
             overlays,
             roots: None,
         }))
+    }
+
+    fn record_bundled(&self, snapshot: &mut SemanticSnapshot) {
+        for source in &mut snapshot.sources {
+            if let Some(provider) = self.bundled.get(&source.display_path) {
+                source.bundled_by = Some((*provider).to_owned());
+            }
+        }
     }
 
     fn record_transform(

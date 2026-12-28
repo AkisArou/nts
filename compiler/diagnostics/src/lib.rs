@@ -57,6 +57,12 @@ pub struct SourceFile {
     /// an import is none, and so is one outside a captured program.
     #[serde(default)]
     pub root: bool,
+    /// The compiler provider that supplied the file's text (the Node timer
+    /// sources nts bundles, say), or `None` when the text came from the disk,
+    /// rewritten or not. No disk holds a bundled file: `display_path` names
+    /// where the program sees it, not a file anyone may read or copy.
+    #[serde(default)]
+    pub bundled_by: Option<String>,
 }
 
 /// A range of a rewritten file's text and where it came from, in bytes.

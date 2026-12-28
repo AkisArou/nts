@@ -48,7 +48,9 @@ explicit Node bridges.
 Every engine runs, and Bun AOT and ScriptC build, from the row's comparator
 workspace (`comparator-workspace.ts`): a directory outside the repository
 holding copies of the row's captured sources at their repository-relative
-paths, a `package.json` giving them the module type `benchmarks/package.json`
+paths (its own files: a source nts bundles, such as its Node timers, is
+nts's implementation of a facility every engine brings, and no disk holds
+it), a `package.json` giving them the module type `benchmarks/package.json`
 does, the corpus's compile options (`tsconfig.fixtures.json`) as
 `tsconfig.json`, and an empty `bunfig.toml`. Bun is pinned to those files
 (`--no-env-file`, `--config`, `--tsconfig-override`, and for a compiled
