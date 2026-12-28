@@ -3720,11 +3720,11 @@ impl Builder<'_> {
                     &mut self.graph,
                     roots.iter().copied(),
                     lifetime::Seeds::Included,
-                    |object| {
-                        if let Some(witness) = open_labels.get_mut(&object.label) {
+                    |graph, class| {
+                        if let Some(witness) = open_labels.get_mut(&graph.objects[class].label) {
                             witness.get_or_insert(route);
                         }
-                        false
+                        Some(false)
                     },
                 )?;
             }
@@ -8708,8 +8708,6 @@ impl<'p> Builder<'p> {
             if self.contexts[context].repeats.own
                 && bounds[allocation.object] == Bound::Frame(context)
                 && bounds[older] == Bound::Frame(context)
-                && !self.graph.is_widened(allocation.object)
-                && !self.graph.is_widened(older)
             {
                 candidates.entry(context).or_default().push(site);
             }
@@ -8766,8 +8764,6 @@ impl<'p> Builder<'p> {
             if (context.repeats.own && !activation.contains(&allocation.activation_key()))
                 || bounds[allocation.object] != Bound::Frame(allocation.context)
                 || bounds[older] != Bound::Frame(allocation.context)
-                || self.graph.is_widened(allocation.object)
-                || self.graph.is_widened(older)
                 || self.cycles[context.function]
                     .as_ref()
                     .ok()
@@ -8784,7 +8780,7 @@ impl<'p> Builder<'p> {
                 .or_default()
                 .entry((allocation.context, block))
                 .or_default()
-                .insert(ValueId(allocation.id.value), site);
+                .insert(ValueId(allocation.id.value), (site, older));
         }
         for (function, blocks) in candidates {
             let function = &self.program.funcs[function];
@@ -8806,7 +8802,7 @@ impl<'p> Builder<'p> {
                 if self.contexts[context].effects.suspension
                     || sites
                         .values()
-                        .all(|&site| self.allocations[site].loop_nonoverlap.is_some())
+                        .all(|&(site, _)| self.allocations[site].loop_nonoverlap.is_some())
                 {
                     continue;
                 }
@@ -8819,7 +8815,7 @@ impl<'p> Builder<'p> {
                         entry.insert(held)
                     }
                 };
-                for &site in sites.values() {
+                for &(site, _) in sites.values() {
                     let witness = &mut self.allocations[site].loop_nonoverlap;
                     if witness.is_none() && !held.contains(&site) {
                         *witness = Some(LoopWitness::Feedback);
@@ -8834,7 +8830,7 @@ impl<'p> Builder<'p> {
         context_index: usize,
         block_id: BlockId,
         live_out: &rustc_hash::FxHashSet<ValueId>,
-        sites: &BTreeMap<ValueId, usize>,
+        sites: &BTreeMap<ValueId, (usize, Object)>,
     ) -> bool {
         let context = &self.contexts[context_index];
         let function = &self.program.funcs[context.function];
@@ -8857,9 +8853,10 @@ impl<'p> Builder<'p> {
             }
             before.remove(&id);
             before.extend(operands);
-            if let Some(&site) = sites.get(&id) {
+            if let Some(&(site, older)) = sites.get(&id) {
                 let roots = before.iter().map(|value| context.values[value]);
-                match lifetime::reaches_site(&mut self.graph, roots, site) {
+                let recent = self.allocations[site].object;
+                match lifetime::reaches_site(&mut self.graph, roots, recent, older) {
                     Some(false) => {
                         self.allocations[site].loop_nonoverlap =
                             Some(LoopWitness::Producer(block_id));
@@ -8963,8 +8960,6 @@ impl<'p> Builder<'p> {
         for (object, info) in self.graph.objects.iter().enumerate() {
             let Some(site) = info.site else { continue };
             objects[site].push(object);
-            // A widened member keeps its class's lifetime, not its
-            // singleton permissions.
             if self.graph.is_widened(object) {
                 reasons[site].insert(Reason::WeakUnionBudget);
             }
@@ -9005,6 +9000,16 @@ impl<'p> Builder<'p> {
             }
             if repetition.is_some() {
                 reasons.insert(Reason::RepeatedInstances);
+            }
+            // Widening loses singleton facts. Frame placement only needs a
+            // bound on how many instances can be live in the owning frame.
+            if repetition.is_none()
+                && bounds[allocation.object] == Bound::Frame(allocation.context)
+                && allocation
+                    .older
+                    .is_none_or(|older| bounds[older] == Bound::Frame(allocation.context))
+            {
+                reasons.remove(&Reason::WeakUnionBudget);
             }
             if allocation.id.storage == Storage::Object
                 && refused

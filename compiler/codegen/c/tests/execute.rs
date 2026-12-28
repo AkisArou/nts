@@ -1521,9 +1521,8 @@ fn without_reference_counting_the_same_program_leaks() {
     // So the control is `makeCounter` itself, called from here. It is exported,
     // and its result goes to a caller outside the program -- this one. No
     // analysis can put that object in a frame without being wrong, which is
-    // what a control has to be made of. A control that measures zero either way
-    // would be worse than no control. It counts only the calls' own objects:
-    // whether `borrowChain` keeps a frame is #1767's fixture.
+    // what a control has to be made of. The absolute count also checks that
+    // the preceding `borrowChain` call left no heap object.
     let harness = format!(
         r#"{CHECK}
 #include "nts_runtime.h"
@@ -1531,7 +1530,6 @@ void *makeCounter(double step);
 double borrowChain(double step, double times);
 int main(void) {{
     check("borrowChain(3,4)", borrowChain(3, 4), 12);
-    size_t before = nts_live_count();
     for (int i = 0; i < 100; i++) {{
         if (!makeCounter(3)) {{
             printf("FAIL makeCounter returned nothing\n");
@@ -1539,7 +1537,7 @@ int main(void) {{
             break;
         }}
     }}
-    printf("live objects after 100 calls: %zu\n", nts_live_count() - before);
+    printf("live objects after 100 calls: %zu\n", nts_live_count());
     return failures ? 1 : 0;
 }}
 "#
@@ -1548,8 +1546,11 @@ int main(void) {{
         return;
     };
     let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
     assert!(
-        printed.contains("live objects after 100 calls: 100"),
+        printed
+            .lines()
+            .any(|line| line == "live objects after 100 calls: 100"),
         "NoGC should hold every object it allocated: {printed}",
     );
 }

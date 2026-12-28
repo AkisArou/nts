@@ -10,7 +10,7 @@
 //! The runtime's own roots are not a bound: what the cycle collector may walk
 //! is decided once homes are known (`roots`), and only obligates.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 use super::Reason;
 use super::graph::{Graph, Node, Object, ObjectInfo, Slot};
@@ -90,14 +90,22 @@ pub(super) struct Result {
 }
 
 /// Whether any live name, including a container's contents, may reach either
-/// instance of the site. The candidate instances must be singleton classes.
+/// instance of the site. Reaching either instance's class counts as a hit.
 /// A failed walk supplies no absence proof.
 pub(super) fn reaches_site(
     graph: &mut Graph,
     live: impl IntoIterator<Item = Node>,
-    site: usize,
+    recent: Object,
+    older: Object,
 ) -> Option<bool> {
-    walk_slots(graph, live, Seeds::Included, |info| info.site == Some(site))
+    if !graph.charge_many(2) {
+        return None;
+    }
+    let recent = graph.representative(recent);
+    let older = graph.representative(older);
+    walk_slots(graph, live, Seeds::Included, |_, class| {
+        Some(class == older || class == recent)
+    })
 }
 
 /// Sites reachable from names live on a loop feedback edge.
@@ -105,31 +113,41 @@ pub(super) fn held_sites(
     graph: &mut Graph,
     live: impl IntoIterator<Item = Node>,
 ) -> Option<BTreeSet<usize>> {
-    let mut held = BTreeSet::new();
-    walk_slots(graph, live, Seeds::Included, |info| {
-        held.extend(info.site);
-        false
-    })?;
-    Some(held)
+    sites_in_slots(graph, live, Seeds::Included, |_| true)
 }
 
 /// Sites of this context held through at least one slot of an incoming
 /// object. A borrowed argument itself is harmless. It still counts if the
 /// walk encounters it again through a slot, including on a cycle.
-/// Candidates are singleton classes and graph slot owners are representatives.
 pub(super) fn sites_held_by_incoming(
     graph: &mut Graph,
     incoming: impl IntoIterator<Item = Node>,
     context: usize,
 ) -> Option<BTreeSet<usize>> {
+    sites_in_slots(graph, incoming, Seeds::ThroughSlots, |info| {
+        info.context == context
+    })
+}
+
+fn sites_in_slots(
+    graph: &mut Graph,
+    roots: impl IntoIterator<Item = Node>,
+    seeds: Seeds,
+    includes: impl Fn(&ObjectInfo) -> bool,
+) -> Option<BTreeSet<usize>> {
     let mut held = BTreeSet::new();
-    walk_slots(graph, incoming, Seeds::ThroughSlots, |info| {
-        if info.context == context
-            && let Some(site) = info.site
-        {
-            held.insert(site);
+    walk_slots(graph, roots, seeds, |graph, class| {
+        let count = graph.class_members(class).len();
+        if !graph.charge_many(count.saturating_sub(1)) {
+            return None;
         }
-        false
+        for &member in graph.class_members(class) {
+            let info = &graph.objects[member];
+            if includes(info) {
+                held.extend(info.site);
+            }
+        }
+        Some(false)
     })?;
     Some(held)
 }
@@ -147,17 +165,21 @@ pub(super) fn walk_slots(
     graph: &mut Graph,
     roots: impl IntoIterator<Item = Node>,
     seeds: Seeds,
-    mut found: impl FnMut(&ObjectInfo) -> bool,
+    mut found: impl FnMut(&mut Graph, Object) -> Option<bool>,
 ) -> Option<bool> {
-    let mut expanded = BTreeSet::new();
+    // An entry records expansion. Its value records whether the visitor has
+    // also seen the class through a path allowed by the seed policy.
+    let mut visited = BTreeMap::new();
     let roots = objects_at(graph, roots)?;
     let mut pending = match seeds {
         Seeds::Included => roots,
         Seeds::ThroughSlots => {
             let mut children = Vec::new();
             for object in roots {
-                if expanded.insert(object) {
-                    push_slots(graph, object, &mut children)?;
+                let class = graph.representative(object);
+                if let Entry::Vacant(entry) = visited.entry(class) {
+                    entry.insert(false);
+                    push_slots(graph, class, &mut children)?;
                 }
             }
             children
@@ -167,11 +189,24 @@ pub(super) fn walk_slots(
         if !graph.charge() {
             return None;
         }
-        if found(&graph.objects[object]) {
+        let class = graph.representative(object);
+        let expand = match visited.entry(class) {
+            Entry::Occupied(mut entry) => {
+                if std::mem::replace(entry.get_mut(), true) {
+                    continue;
+                }
+                false
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(true);
+                true
+            }
+        };
+        if found(graph, class)? {
             return Some(true);
         }
-        if expanded.insert(object) {
-            push_slots(graph, object, &mut pending)?;
+        if expand {
+            push_slots(graph, class, &mut pending)?;
         }
     }
     Some(false)
@@ -655,6 +690,37 @@ mod tests {
             assert_eq!(result.bounds[escaping], expected, "{escape:?}");
             assert_eq!(result.witnesses[kept], result.witnesses[escaping]);
         }
+    }
+
+    #[test]
+    fn incoming_walk_charges_each_member_once_and_fails_closed() {
+        let mut work = Vec::new();
+        for n in [32, 64, 128] {
+            let mut graph = Graph::new(1_000_000, 10_000);
+            graph.alias_limit = 1;
+            let join = graph.node();
+            for site in 0..n {
+                let (node, _) = object(&mut graph, 0, site);
+                graph.copy(node, join);
+            }
+            // Direct incoming aliases are skipped until a holding slot
+            // reaches them. The cycle reaches every member of the class.
+            graph.store(join, Slot::Elements, join);
+            graph.solve();
+            assert_eq!(graph.failure, None);
+            let before = graph.work;
+            let held = sites_held_by_incoming(&mut graph, std::iter::repeat_n(join, n), 0);
+            assert_eq!(held, Some((0..n).collect()));
+            let cost = graph.work - before;
+            work.push(cost);
+            graph.work_limit = graph.work + cost - 1;
+            assert_eq!(
+                sites_held_by_incoming(&mut graph, std::iter::repeat_n(join, n), 0),
+                None
+            );
+            assert_eq!(graph.failure, Some(Reason::WorkBudget));
+        }
+        assert_eq!(work[1] - work[0], (work[2] - work[1]) / 2, "{work:?}");
     }
 
     #[test]

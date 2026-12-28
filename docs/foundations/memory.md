@@ -155,6 +155,12 @@ that could prove.**
 | counted heap | everything else | an allocation, counts, a free at zero | built |
 | immortal | the whole run (literals, constant data) | nothing | built |
 
+An allocation in a weak alias class can keep its frame when every instance
+is bounded by its own frame and the repetition proof establishes one live
+instance per activation. A class reached through a holding slot of an
+incoming object, or from live producer or loop feedback values, counts as
+reaching each member.
+
 Inside the counted heap, in order: counts removed by borrowing and moves
 (built); reuse of a dying unique value (strings built, arrays and objects
 next); cycle collection only for what can form cycles.
@@ -242,7 +248,7 @@ outputs is not enough):
 | context | bounded and selective; one shared summary per recursive component, solved bottom-up over the call graph's strongly connected components. Past the bound, the virtual and closure calls of one slot and arity share one dispatch summary, which reaches each implementation's merged context once, so linking costs calls plus implementations, not their product |
 | roots and continuations | closure environments, generator and async frames, promise reactions, module slots, erased payloads, raised values, and the runtime's own roots (cycle candidates, weak structures) are graph nodes with their real lifetimes. A cycle candidate is exactly what the collector can buffer: under counting, a heap-placed allocation whose descriptor is cyclic, asked of the same `Cycles` the backends emit from. Everything it reaches, through acyclic containers too, stays on the heap, and a site it reaches becomes heap, which makes the site's other contexts candidates in turn |
 | placement | derived from reachability, lifetime, multiplicity and the runtime contracts together; **one site can have short-lived instances and one survivor** (a loop that keeps its last match), and such a site stays on the heap unless a proof splits its instances |
-| budgets | every budget fails closed to the heap, with the reason in the report |
+| budgets | unfinished proofs fail closed to the heap with the budget reason in the report. Withhold `WeakUnionBudget` when every instance has an own-frame bound and the repetition proof establishes one live instance per activation over the widened graph |
 
 It runs after the transformations that create closures and coroutine frames,
 and a later rewrite that changes them invalidates its facts.
@@ -595,6 +601,7 @@ never declared.
 | M8 | **Emission's cyclic layouts and buffered allocation descriptors are bounded by the pre-placement `Cycles` proof.** Native preparation checks the completed program with the emitters' descriptor query and refuses growth. On failure it replays the late rewrites to name the first pass that grows the bound. | A newly buffered allocation could let the collector reach a frame object after its owner returned. Cold outlining rematerializes terminal-only tags from their payload so its synthetic call preserves the erased-source bound. |
 | M9 | **The product's entry contract governs the lifetime of an uncaught payload.** A terminal `nts_uncaught` never returns, never jumps past its caller and keeps no payload. Standalone executables are terminal. Libraries and Node addons are resuming because a host may hold a `NtsLanding`. | A resuming `nts_uncaught` hands the payload to the landing and unwinds the allocating frame. Placement and the cold-region verifier use the same product contract. |
 | M10 | **The product's supply contract governs a dispatch slot's outcome.** A native product's slot is complete from the program's layout rows and interface defaults, wherever its receiver came from. A host-collected product's slots are open. An unfinished row set or a body without code stays unsealed everywhere. | No native host can make or extend a compiled class, so an outside receiver runs a compiled row. Separating receiver provenance from slot completeness lets an exported loop keep its objects in their frames. |
+| M11 | **A widened allocation can keep its frame with an own-frame bound for every instance and a proof of one live instance per activation.** The proof walks holding slots by class representative and reaching a class counts as reaching each member. | Weak aliasing bounds the points-to solve. Joined lifetimes and negative reachability over the solved graph can still establish frame safety. [Decision log](../records/notebooks/decisions-log.md#a-weak-alias-class-can-contain-a-frame-allocation-12-28) |
 
 Incoming null-slot facts are contracts of an entry, rather than a promise
 shared by incompatible call shapes. The slot owner may give direct callers a

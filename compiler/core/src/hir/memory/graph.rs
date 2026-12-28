@@ -951,8 +951,9 @@ impl Graph {
 
     /// Widen an oversized may-alias set, never SSA equality. Union by member
     /// count bounds migrations; existing/future fields and users share the
-    /// same weak class. Member sites remain individually inventoried and lose
-    /// singleton permissions. In the memory report graph the class shares an
+    /// same weak class. Member sites lose singleton permissions such as strong
+    /// updates. The frame proof can still use their joined lifetime and show
+    /// non-overlap by walking the solved graph. The class shares an
     /// allocation scope; copies and slot watches still carry every possible
     /// partition across activations. No allocation origin is discarded.
     fn unify(&mut self, left: Object, right: Object) {

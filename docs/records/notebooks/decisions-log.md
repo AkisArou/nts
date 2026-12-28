@@ -6836,3 +6836,11 @@ last green core that ran every file. The cost: a tooling break no rule
 reaches, such as #1852's tests that stage modules by a plain path string,
 can take up to a day to show.
 [Workflow](../../workflow.md#decisions)
+## A weak alias class can contain a frame allocation (12-28)
+
+For #1767 the coordinator approved keeping bounded alias widening and using
+the solved graph to prove frame placement for its members. Each instance
+needs a bound at its own frame and the repetition proof must establish one
+live instance per activation. A path to a class counts as a path to each
+member. The walk and the member scans use the existing work budget.
+[Memory](../../foundations/memory.md#decisions)

@@ -318,7 +318,7 @@ export function second(n: number): number {
             assert_eq!(sites.len(), 3, "{sites:?}");
             let members = sites
                 .iter()
-                .filter(|site| site.obligations.contains(&Reason::WeakUnionBudget))
+                .filter(|site| weak_class_has_instances(&report, site, &["recent"]))
                 .count();
             if widened {
                 assert!(members >= 2, "{sites:?}");
@@ -326,6 +326,7 @@ export function second(n: number): number {
                 assert_eq!(members, 0, "{sites:?}");
             }
             for site in sites {
+                assert_eq!(site.home, Home::Frame, "{site:?}");
                 assert_eq!(
                     site.retention_frontier,
                     format!("frame {function}:entry"),
@@ -354,6 +355,83 @@ export function second(n: number): number {
             }),
             "the merged reader receives both activation partitions: {merged_reader:?}"
         );
+    }
+}
+
+fn weak_class_has_instances(report: &Report, site: &hir::memory::Site, instances: &[&str]) -> bool {
+    let prefix = format!("{}:%{}:{:?}:", site.context, site.id.value, site.id.storage);
+    let labels: Vec<_> = instances
+        .iter()
+        .map(|instance| format!("{prefix}{instance}"))
+        .collect();
+    report
+        .alias_classes
+        .iter()
+        .any(|(_, members)| labels.iter().all(|label| members.contains(label)))
+}
+
+#[test]
+fn a_confined_object_under_the_alias_budget_keeps_its_frame() {
+    let source =
+        include_str!("../../../tests/memory/a-confined-object-under-the-alias-budget/src/main.ts");
+    let (exports, _) = source.split_once("\nexport function work(").unwrap();
+    let start = exports.find("export function eitherOr").unwrap();
+    let end = exports.find("export function makeCounter").unwrap();
+    let control = format!("{}{}", &exports[..start], &exports[end..]);
+    let control = inline_snapshot("under-alias-budget-control", &control);
+    let subject = snapshot("a-confined-object-under-the-alias-budget");
+    for (snapshot, widened) in [(&subject, true), (&control, false)] {
+        // The memory harness enters through work. Compare the original
+        // exported functions here, so work adds no extra receiver context.
+        let mut roots = [
+            "scaled",
+            "twoCounters",
+            "makeCounter",
+            "borrowChain",
+            "chain",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if widened {
+            roots.push("eitherOr".to_owned());
+        }
+        for backend in [hir::backend::Backend::C, hir::backend::Backend::Llvm] {
+            for provider in [Memory::ReferenceCounting, Memory::NoGc] {
+                let options = hir::Options {
+                    provider,
+                    roots: hir::reachable::Roots::Declared(&roots),
+                    ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
+                };
+                let prepared =
+                    hir::RawProgram::lower(snapshot, options.entry_files, options.foreign)
+                        .into_unverified_with_memory(&hir::PreparationOptions::from(&options));
+                prepared.check().expect("the counter program verifies");
+                let report = prepared.memory.unwrap();
+                assert_eq!(report.failure, None);
+                let sites: Vec<_> = report
+                    .sites
+                    .iter()
+                    .filter(|site| {
+                        site.context == "borrowChain:entry"
+                            && site.id.function == "borrowChain"
+                            && site.id.storage == hir::memory::Storage::Object
+                    })
+                    .collect();
+                let [site] = sites.as_slice() else {
+                    panic!("{backend:?} {provider:?}: {sites:?}");
+                };
+                assert_eq!(
+                    weak_class_has_instances(&report, site, &["recent", "older"]),
+                    widened,
+                    "{backend:?} {provider:?}: {site:?}"
+                );
+                assert_eq!(site.home, Home::Frame, "{backend:?} {provider:?}: {site:?}");
+                assert!(matches!(
+                    site.multiplicity,
+                    hir::memory::Multiplicity::One { .. }
+                ));
+            }
+        }
     }
 }
 
@@ -1501,6 +1579,194 @@ function walk(depth: number, incoming: Item | null): number {
 }
 export function work(depth: number): number { return walk(depth, null); }
 ";
+
+#[test]
+fn a_widened_recursive_site_needs_an_own_frame_and_no_incoming_slot_hold() {
+    let source = ACTIVATION_WALK
+        .replace(
+            "function walk(",
+            "let kept: Item | null = null;\nfunction walk(",
+        )
+        .replace(
+            "// store",
+            "const other = new Item(depth + 1);\n    // store",
+        )
+        .replace(
+            "walk(depth - 1, node)",
+            "walk(depth - 1, depth % 2 === 0 ? node : other)",
+        );
+    for (name, store) in [
+        ("local", ""),
+        ("incoming", "if (incoming !== null) incoming.next = node;"),
+        ("published", "kept = other;"),
+    ] {
+        let source = source.replace("// store", store);
+        let snapshot = inline_snapshot(name, &source);
+        let program = hir::lower::lower(&snapshot).program;
+        for provider in [Memory::ReferenceCounting, Memory::NoGc] {
+            let report = Analysis::with_limits(
+                &program,
+                provider,
+                Limits {
+                    aliases_per_value: 1,
+                    ..Limits::default()
+                },
+            )
+            .into_report();
+            assert_eq!(report.failure, None);
+            for site in made_at(&report, &source, "const node = new Item") {
+                assert!(
+                    weak_class_has_instances(&report, site, &["recent", "older"]),
+                    "{site:?}"
+                );
+                match name {
+                    "local" => {
+                        assert_eq!(site.home, Home::Frame, "{site:?}");
+                        assert!(
+                            matches!(&site.multiplicity,
+                            hir::memory::Multiplicity::One { witness }
+                            if witness.contains("no incoming object reaches")),
+                            "{site:?}"
+                        );
+                    }
+                    "incoming" => {
+                        assert_eq!(site.retention_frontier, format!("frame {}", site.context));
+                        assert_eq!(site.home, Home::Heap(Reason::RepeatedInstances), "{site:?}");
+                    }
+                    "published" => {
+                        assert!(
+                            matches!(site.home, Home::Heap(Reason::Outside(_))),
+                            "{site:?}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_widened_loop_site_needs_absence_from_live_holding_slots() {
+    let source = r"
+class Item {
+    value: number;
+    constructor(value: number) { this.value = value; }
+}
+class Holder { value: Item | null = null; }
+export function work(n: number): number {
+    const holder = new Holder();
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+        const made = new Item(i);
+        const other = new Item(i + 1);
+        const chosen = i % 2 === 0 ? made : other;
+        if (holder.value !== null) total += holder.value.value;
+        total += chosen.value;
+        // store
+    }
+    return total;
+}
+";
+    for (name, store) in [("local-loop", ""), ("held-loop", "holder.value = chosen;")] {
+        let source = source.replace("// store", store);
+        let snapshot = inline_snapshot(name, &source);
+        let program = hir::lower::lower(&snapshot).program;
+        for provider in [Memory::ReferenceCounting, Memory::NoGc] {
+            let report = Analysis::with_limits(
+                &program,
+                provider,
+                Limits {
+                    aliases_per_value: 1,
+                    ..Limits::default()
+                },
+            )
+            .into_report();
+            assert_eq!(report.failure, None);
+            for site in made_at(&report, &source, "const made = new Item") {
+                assert!(
+                    weak_class_has_instances(&report, site, &["recent", "older"]),
+                    "{site:?}"
+                );
+                assert_eq!(site.retention_frontier, format!("frame {}", site.context));
+                if store.is_empty() {
+                    assert_eq!(site.home, Home::Frame, "{site:?}");
+                    assert!(
+                        matches!(&site.multiplicity,
+                        hir::memory::Multiplicity::One { witness }
+                        if witness.contains("live-before values") || witness.contains("loop feedback")),
+                        "{site:?}"
+                    );
+                } else {
+                    assert_eq!(site.home, Home::Heap(Reason::RepeatedInstances), "{site:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausting_widened_loop_reachability_withholds_reported_frames() {
+    use std::fmt::Write as _;
+
+    // Keep each object live until all of this iteration's producers have
+    // run. Each later producer has to rule itself out of a growing set of
+    // earlier objects, but none of the objects live into another iteration.
+    let count = 128;
+    let mut source = format!(
+        "{LOOP_BOX}\nexport function work(n: number): number {{
+           let total = 0;
+           for (let i = 0; i < n; i++) {{\n"
+    );
+    for member in 0..count {
+        writeln!(source, "const box{member} = new Box(i + {member});").unwrap();
+    }
+    for member in 0..count {
+        writeln!(source, "total += box{member}.value;").unwrap();
+    }
+    source.push_str("}\nreturn total;\n}\n");
+    let snapshot = inline_snapshot("widened-loop-budget", &source);
+    let program = hir::lower::lower(&snapshot).program;
+    for provider in [Memory::ReferenceCounting, Memory::NoGc] {
+        let limits = Limits {
+            aliases_per_value: 1,
+            ..Limits::default()
+        };
+        let complete = Analysis::with_limits(&program, provider, limits).into_report();
+        assert_eq!(complete.failure, None);
+        assert_eq!(complete.sites.len(), count);
+        assert!(complete.sites.iter().all(|site| {
+            site.home == Home::Frame && weak_class_has_instances(&complete, site, &["older"])
+        }));
+
+        let walk = complete
+            .stages
+            .iter()
+            .position(|(name, _)| name == "loop-instance-proof")
+            .expect("the loop proof ran");
+        let end: usize = complete.stages[..=walk].iter().map(|(_, work)| work).sum();
+        let budget_unit = complete.work_limit / limits.work_per_operation;
+        let limited = Analysis::with_limits(
+            &program,
+            provider,
+            Limits {
+                work_per_operation: (end - 1) / budget_unit,
+                ..limits
+            },
+        )
+        .into_report();
+        assert_eq!(limited.stages[..walk], complete.stages[..walk]);
+        assert!(limited.stages[walk].1 < complete.stages[walk].1);
+        assert_eq!(limited.failure, Some(Reason::WorkBudget));
+        assert_eq!(limited.sites.len(), count);
+        assert!(
+            limited
+                .sites
+                .iter()
+                .all(|site| site.home == Home::Heap(Reason::WorkBudget))
+        );
+    }
+}
 
 fn activation_sites<'a>(report: &'a Report, source: &str) -> Vec<&'a hir::memory::Site> {
     let sites: Vec<_> = report

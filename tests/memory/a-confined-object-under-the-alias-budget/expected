@@ -1,0 +1,3 @@
+ideal 0
+allocated 0
+because work(1) borrows its counter across bump and keeps it in its own frame even when the other branch widens the receiver aliases.
