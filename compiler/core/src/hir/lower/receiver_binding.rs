@@ -237,6 +237,43 @@ impl FuncBuilder<'_> {
             .is_some_and(|class| self.never_binds_this(class))
     }
 
+    /// Whether `at` -- a `return` -- leaves the constructor of a class with an
+    /// `extends` clause. A `return` inside an arrow or any other function
+    /// leaves that function instead.
+    pub(super) fn returns_from_a_derived_constructor(&self, at: NodeId) -> bool {
+        let owner =
+            std::iter::successors(self.node(at).parent, |up| self.node(*up).parent).find(|up| {
+                self.kind_of(*up).is_some_and(|kind| {
+                    kind == syntax::ARROW_FUNCTION
+                        || binds_its_own_this(kind)
+                        || matches!(
+                            kind,
+                            syntax::PROPERTY_DECLARATION | syntax::CLASS_STATIC_BLOCK
+                        )
+                })
+            });
+        let Some(constructor) = owner.filter(|up| self.kind_of(*up) == Some(syntax::CONSTRUCTOR))
+        else {
+            return false;
+        };
+        std::iter::successors(self.node(constructor).parent, |up| self.node(*up).parent)
+            .take(3)
+            .find(|up| {
+                matches!(
+                    self.kind_of(*up),
+                    Some(syntax::CLASS_DECLARATION | syntax::CLASS_EXPRESSION)
+                )
+            })
+            .is_some_and(|class| {
+                self.children(class)
+                    .into_iter()
+                    .filter(|child| self.kind_of(*child) == Some(syntax::HERITAGE_CLAUSE))
+                    .any(|clause| {
+                        HeritageKind::from_data(self.node(clause).data) == HeritageKind::Extends
+                    })
+            })
+    }
+
     /// Whether the constructor `class` declares can never bind its `this`: the
     /// class `extends null`, whose `super()` itself throws (`null` is not a
     /// constructor) -- or it extends a class and its constructor calls `super()`

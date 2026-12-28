@@ -876,6 +876,35 @@ impl FuncBuilder<'_> {
                      `new` would have answered",
             ));
         }
+        // **A derived constructor may return only an object or `undefined`.**
+        // `[[Construct]]` throws a `TypeError` for any other result once the
+        // body has returned (`return 0`, `return true`), which unchecked
+        // JavaScript may write (TS2409 refuses it in TypeScript). Thrown after
+        // every pending `finally` has run, and past the constructor's own
+        // handlers, since the body has already been left when it is thrown:
+        // `try { return 0 } catch { super() }` still throws.
+        if self.in_constructor
+            && let Some(expression) = expression
+            && derived_return_is_a_primitive(self, id, expression)
+        {
+            self.lower_expression(expression)?;
+            self.unwind_to(0, None)?;
+            if self.is_terminated() {
+                return Ok(());
+            }
+            let handlers = std::mem::take(&mut self.exits);
+            let thrown = self.throw_provided_error(
+                expression,
+                "TypeError",
+                "Derived constructors may only return object or undefined",
+            );
+            self.exits = handlers;
+            thrown?;
+            if !self.is_terminated() {
+                self.terminate(Terminator::Unreachable);
+            }
+            return Ok(());
+        }
         // And `return;` in an `extends null` constructor returns the `this`
         // no `super()` bound -- the same `ReferenceError` as falling off the
         // end. `return undefined` is the same return; its operand still runs.
@@ -1220,4 +1249,20 @@ impl FuncBuilder<'_> {
                 )
             })
     }
+}
+
+/// Whether `expression`, returned at `at`, is a primitive returned from a
+/// derived class's constructor: a boolean, a number or a `bigint`, which
+/// `[[Construct]]` answers with a `TypeError`. Asked by
+/// [`FuncBuilder::lower_return`], which throws it, and by the throwing
+/// analysis, which counts it.
+pub(super) fn derived_return_is_a_primitive(
+    probe: &FuncBuilder<'_>,
+    at: NodeId,
+    expression: NodeId,
+) -> bool {
+    matches!(
+        probe.type_of(expression),
+        Some(HirType::Bool | HirType::Int { .. } | HirType::Float { .. } | HirType::BigInt)
+    ) && probe.returns_from_a_derived_constructor(at)
 }

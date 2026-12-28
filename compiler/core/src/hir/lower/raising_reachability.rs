@@ -311,6 +311,10 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || probe.iterators.close_can_raise(at)
         || an_immutable_store(probe, at)
         || super::elision_patterns::a_nameless_pattern_can_throw(probe, at)
+        || (probe.kind_of(at) == Some(syntax::RETURN_STATEMENT)
+            && probe.children(at).first().is_some_and(|expression| {
+                super::returns::derived_return_is_a_primitive(probe, at, *expression)
+            }))
         || (probe.kind_of(at).is_some_and(declares_a_class)
             && probe.static_named_prototype(at).is_some())
 }
