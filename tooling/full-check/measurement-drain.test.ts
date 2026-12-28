@@ -1,8 +1,8 @@
 import { spawnTestUnit, startTestUnit, testUserManager } from "../gate/test-unit.ts";
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {existsSync,mkdirSync,readdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {basename,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import {GateResource} from '../gate/gate-resource.ts';
@@ -21,7 +21,6 @@ import {scratchRepo} from '../landing/scratch-repo.ts';
 import {candidateEnvironmentFixture} from './run-environment-fixture.ts';
 import {layout} from './state.ts';
 import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,readMeasurementProgress} from './measure-command.ts';
-import {lineView} from '../gate/live-admission.ts';
 import {historyFile,readCostHistory,writeCostHistory} from '../gate/step-scheduling.ts';
 import {OOM_SCORE,oomScoreProperty,RANK_SLICES,type Priority} from '../gate/ranks.ts';
 
@@ -183,24 +182,36 @@ test('a measurement fixture missing its machine line fails before starting the s
 
 test('a measured run is one started job of the machine line under its kind, measured as its slice, and its peak joins the kind',t=>{
   const root=testScratch(t,'measurement-registered'),{slice: parent}=fixtureToolingSlice(t);
-  const memory=ownMemory(join(root,'machine'),{resident:{kind:'live'}});
+  const machine=join(root,'machine'),sampledPeak=96*2**20;
+  const memory=ownMemory(machine,{clock:{kind:'fixed',now:0}});
   const env=fixtureEnvironment(t,{...memory,NTS_TOOLING_SLICE:parent});
   const history=join(root,'selected-history'), file=historyFile({NTS_GATE_COSTS_DIR:history});
   const key='full-check-drain', previousPeak=192*2**20;
   assert.equal(writeCostHistory(file,{jobs:[{key,peak:previousPeak}]}),undefined);
-  // The run prints the register while it runs, then holds 96 MiB until its
-  // sampler has published that it saw them beside its entry.
+  // Only the measured slice acquires charge. The sampler sees zero or 96 MiB,
+  // so its first nonzero reading clears memory-watch.ts's 64 MiB publish step.
   const hold=join(root,'hold.mjs');
-  writeFileSync(hold,generatedJavaScript(`import fs from 'node:fs';import path from 'node:path';
-const dir=path.join(process.env.NTS_MEMORY_LEDGER,'started'),[entry]=fs.readdirSync(dir).filter(name=>name.endsWith('.json'));
-process.stdout.write(fs.readFileSync(path.join(dir,entry),'utf8').trim()+'\\n');
-const held=Buffer.alloc(96*2**20,1),file=path.join(dir,entry.replace(/\\.json$/,'.peak'));
-const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))>=held.length;}catch{return false;}};
-const done=()=>{if(sampled()){watch.close();process.exitCode=0;}};
-const watch=fs.watch(dir,done);done();
+  writeFileSync(hold,generatedJavaScript(`import assert from 'node:assert/strict';
+import {readdirSync,readFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {fixtureCgroup} from ${JSON.stringify(new URL('../gate/test-cgroup-members.ts',import.meta.url).href)};
+import {ownMemory} from ${JSON.stringify(new URL('../gate/test-memory.ts',import.meta.url).href)};
+import {waitForPublishedFile} from ${JSON.stringify(new URL('../gate/test-wait.ts',import.meta.url).href)};
+const dir=join(process.env.NTS_MEMORY_LEDGER,'started'),entries=readdirSync(dir).filter(name=>name.endsWith('.json'));
+assert.equal(entries.length,1);
+const [entry]=entries,slice=dirname(fixtureCgroup());
+const registration=readFileSync(join(dir,entry),'utf8');
+assert.equal(JSON.parse(registration).measure.cgroup,slice);
+process.stdout.write(registration.trim()+'\\n');
+ownMemory(${JSON.stringify(machine)},{resident:{kind:'fixed',defaultBytes:0,cgroups:{[slice]:${sampledPeak}}}});
+const file=join(dir,entry.replace(/\\.json$/,'.peak'));
+await waitForPublishedFile('sampler sidecar',file,{timeoutMs:60_000}).catch(error=>{
+  throw new Error('sampler sidecar never published: '+file,{cause:error});
+});
+assert.equal(Number(readFileSync(file,'utf8')),${sampledPeak});
 `));
   const run=join(root,'run'),result=measureCommand(run,env,[process.execPath,hold],'agent',undefined,history);
-  assert.equal(result.status,0,result.stderr);
+  assert.equal(result.status,0,result.stderr+result.stdout);
   const entries=result.stdout.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
   assert.equal(entries.length,1,result.stdout);
   const [entry]=entries;
@@ -208,10 +219,16 @@ const watch=fs.watch(dir,done);done();
   assert.match(entry.measure.cgroup,/\/nts-[^/]+\.slice$/,'measured as its slice once the slice exists');
   // A disk wait's resume rejoins the line at this place: the slice's rewrite keeps the one its start committed.
   assert.deepEqual([entry.place?.arrived,entry.place?.pid],[hostObservations(memory).wallNow(),entry.owner.pid],`the entry keeps its start's place, on the run's owned clock: ${JSON.stringify(entry)}`);
-  assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started,[],'the run left the register when it ended');
+  // Read the files directly, since line readers prune entries whose owners have exited.
+  assert.deepEqual(readdirSync(join(memory.NTS_MEMORY_LEDGER,'started')),[],'the run removed its registration and sampler sidecar');
+  const slice=basename(entry.measure.cgroup);
+  const state=testUserManager('systemctl',['show',slice,'--all','-p','ActiveState','-p','ControlGroup']);
+  assert.equal(state.status,0,state.stderr);
+  assert.match(state.stdout,/^ActiveState=inactive$/m,`the measured slice drained before the run returned: ${state.stdout}`);
+  assert.match(state.stdout,/^ControlGroup=$/m,`the measured slice released its cgroup: ${state.stdout}`);
   const kept=readCostHistory(file).jobs.get(key);
   assert.equal(kept?.observations.length,2,result.stderr);
-  assert.ok(kept!.observations[1]!.peak>=96*2**20,JSON.stringify(kept));
+  assert.equal(kept?.observations[1]?.peak,sampledPeak,JSON.stringify(kept));
   assert.equal(readCostHistory(historyFile(memory)).jobs.has(key),false);
 });
 
