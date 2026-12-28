@@ -65,12 +65,43 @@ fn operands_in_c(func: &Func, op: &nts_core::hir::Op) -> Vec<ValueId> {
 }
 
 /// Every value some operation or terminator in a function reads, in C.
-fn values_read(func: &Func) -> rustc_hash::FxHashSet<ValueId> {
+///
+/// An unchecked element access a storage view serves indexes the view
+/// (`hir::array_storage`), not its array: a read of the array's slot in the
+/// loop that only such accesses use is read by nothing in C, and is neither
+/// declared nor emitted. A checked one still reads its array for the bound.
+/// A view's root value is read where the view is loaded.
+fn values_read(
+    func: &Func,
+    views: Option<&nts_core::hir::array_storage::FuncViews>,
+) -> rustc_hash::FxHashSet<ValueId> {
     let mut read = rustc_hash::FxHashSet::default();
     for block in &func.blocks {
         read.extend(nts_core::hir::operands_of_terminator(&block.terminator));
-        for value in &block.ops {
-            read.extend(operands_in_c(func, &func.values[value.0 as usize]));
+        for &value in &block.ops {
+            let op = &func.values[value.0 as usize];
+            let mut operands = operands_in_c(func, op);
+            if let OpKind::ArrayGet {
+                array,
+                checked: false,
+                ..
+            }
+            | OpKind::ArraySet {
+                array,
+                checked: false,
+                ..
+            } = op.kind
+                && views.is_some_and(|views| views.access(value).is_some())
+                && let Some(at) = operands.iter().position(|&operand| operand == array)
+            {
+                operands.remove(at);
+            }
+            read.extend(operands);
+        }
+    }
+    for view in views.into_iter().flat_map(|views| &views.views) {
+        if let nts_core::hir::array_storage::Root::Value(root) = view.root {
+            read.insert(root);
         }
     }
     read
@@ -150,6 +181,8 @@ pub(super) struct BodyEmitter<'e, 'p> {
     literals: &'e Literals,
     templates: bool,
     enters: bool,
+    /// Plans an edited body's element storage views again.
+    arrays: nts_core::hir::array_storage::Planner<'p>,
 }
 
 impl<'e, 'p> BodyEmitter<'e, 'p> {
@@ -168,11 +201,19 @@ impl<'e, 'p> BodyEmitter<'e, 'p> {
             literals,
             templates: nts_core::hir::templates::present(program),
             enters,
+            arrays: nts_core::hir::array_storage::Planner::new(program.source),
         }
     }
 
     pub(super) fn emit(&self, func: &Func) -> Result<(String, CodeWriter, BodyUses), Diagnostic> {
-        self.emit_with_facts(func, self.program.string_views.of(func), None)
+        self.emit_with_facts(
+            func,
+            (
+                self.program.string_views.of(func),
+                self.program.array_views.of(func),
+            ),
+            None,
+        )
     }
 
     /// Emit with the settled view schedule and retain facts of the surviving
@@ -184,13 +225,24 @@ impl<'e, 'p> BodyEmitter<'e, 'p> {
         edited: bool,
     ) -> Result<(String, CodeWriter, BodyUses), Diagnostic> {
         let facts = edited.then(|| RetainedFacts::from_body(self.program, func));
-        self.emit_with_facts(func, string_views, facts.as_ref())
+        // An edited body's views are planned on the edit: the program's plan
+        // names the original body's values.
+        let replanned = edited.then(|| self.arrays.plan(func));
+        let array_views = if edited {
+            replanned.as_ref().filter(|views| !views.views.is_empty())
+        } else {
+            self.program.array_views.of(func)
+        };
+        self.emit_with_facts(func, (string_views, array_views), facts.as_ref())
     }
 
     fn emit_with_facts(
         &self,
         func: &Func,
-        string_views: Option<&FuncViews>,
+        (string_views, array_views): (
+            Option<&FuncViews>,
+            Option<&nts_core::hir::array_storage::FuncViews>,
+        ),
         retained: Option<&RetainedFacts>,
     ) -> Result<(String, CodeWriter, BodyUses), Diagnostic> {
         let mut body = CodeWriter::new();
@@ -204,8 +256,9 @@ impl<'e, 'p> BodyEmitter<'e, 'p> {
             literals: &body_literals,
             templates: self.templates,
             enters: self.enters,
-            read: values_read(func),
+            read: values_read(func, array_views),
             string_views,
+            array_views,
             retained,
             uses: RefCell::default(),
         };
@@ -392,13 +445,16 @@ fn emit_body(
     // A call whose result nobody reads is emitted as a bare statement, so it has
     // nothing to declare. `c.advance();` written for its effect is exactly that,
     // and a local assigned by nobody is `-Wunused-variable`. A convert nobody
-    // reads in C is not emitted at all (`operands_in_c`).
+    // reads in C is not emitted at all (`operands_in_c`), and neither is a load
+    // a storage view leaves unread (`values_read`).
     declared.retain(|value| {
         read.contains(value)
             || !matches!(
                 func.values[value.0 as usize].kind,
                 OpKind::ClosureStatic
                     | OpKind::DispatchSlot(_)
+                    | OpKind::FieldGet { .. }
+                    | OpKind::GlobalGet(_)
                     | OpKind::Call { .. }
                     | OpKind::NativeMalloc { .. }
                     | OpKind::ArrayGet { .. }
@@ -571,6 +627,9 @@ fn emit_body(
     }
 
     declare_scratches(writer, func, context)?;
+    // An array's element storage, loaded once before a loop for the loop's
+    // element accesses (`hir::array_storage`).
+    super::memory::declare_storage(writer, func, context)?;
     // A string's header, loaded once before a loop for the loop's reads of it
     // (`hir::string_units`).
     if let Some(views) = context.string_views {
@@ -671,6 +730,11 @@ fn emit_block(
     if let Some(views) = context.string_views {
         for &at in views.at_end(block) {
             load_units(writer, func, context, views, at);
+        }
+    }
+    if let Some(views) = context.array_views {
+        for &at in views.at_end(block) {
+            super::memory::load_storage(writer, func, context, at, &views.views[at])?;
         }
     }
     if matches!(record.terminator, Terminator::Return(_)) {

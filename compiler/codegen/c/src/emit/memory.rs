@@ -5,9 +5,11 @@ use super::fields::{c_member_at, field_load, field_store, shared_field_load, slo
 use super::functions::{suspension, units_name, value_name};
 use super::layouts::{layout_of, static_closure_text};
 use super::native_memory;
+use super::operations::global_load;
 use super::types::{c_type, c_type_of};
 use nts_codegen_common::CodeWriter;
 use nts_codegen_common::publication::object_type_name;
+use nts_core::hir::array_storage::{Root, View};
 use nts_core::hir::{Func, HirType, ManagedType, OpKind, ValueId};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
@@ -98,6 +100,98 @@ fn element_declared(array: &HirType) -> Option<HirType> {
             Some((**element).clone())
         }
         _ => None,
+    }
+}
+
+/// The local holding array view `at`'s element storage
+/// (`hir::array_storage`).
+pub(super) fn storage_name(at: usize) -> String {
+    format!("__nts_storage{at}")
+}
+
+/// The local a view rooted at a slot read loads the array into.
+fn storage_root_name(at: usize) -> String {
+    format!("__nts_storage{at}_root")
+}
+
+/// Declare the locals of `func`'s array views: each view's storage pointer,
+/// and the array a slot-rooted view loads it through.
+pub(super) fn declare_storage(
+    writer: &mut CodeWriter,
+    func: &Func,
+    context: &Context<'_>,
+) -> Result<(), Diagnostic> {
+    let Some(views) = context.array_views else {
+        return Ok(());
+    };
+    for (at, view) in views.views.iter().enumerate() {
+        let element = element_type(context.program, &view.ty, &func.origin)?;
+        writer.line(&func.origin, format!("{element} *{};", storage_name(at)));
+        if let Root::Read(read) = view.root {
+            let ty = c_type_of(context.program, &func.value(read).ty, &func.origin)?;
+            writer.line(&func.origin, format!("{ty} {};", storage_root_name(at)));
+        }
+    }
+    Ok(())
+}
+
+/// Load array view `at`'s element storage, at the end of the block entering
+/// its loop. A view rooted at a slot read reads the slot once more, the way
+/// the read itself does: nothing in the loop stores it.
+pub(super) fn load_storage(
+    writer: &mut CodeWriter,
+    func: &Func,
+    context: &Context<'_>,
+    at: usize,
+    view: &View,
+) -> Result<(), Diagnostic> {
+    let element = element_type(context.program, &view.ty, &func.origin)?;
+    let array = match view.root {
+        Root::Value(array) => value_name(array),
+        Root::Read(read) => {
+            let op = func.value(read);
+            let root = storage_root_name(at);
+            let load = match op.kind {
+                OpKind::FieldGet { object, field } => {
+                    field_load(func, op, object, field, &root, context)?
+                }
+                OpKind::GlobalGet(global) => global_load(context.program, op, global, &root),
+                _ => {
+                    return Err(Diagnostic::error(
+                        "NTS2005",
+                        "an array view rooted at something that reads no slot",
+                        op.origin.location,
+                    ));
+                }
+            };
+            writer.line(&op.origin, load);
+            root
+        }
+    };
+    writer.line(
+        &func.origin,
+        format!("{} = NTS_ITEMS({array}, {element});", storage_name(at)),
+    );
+    Ok(())
+}
+
+/// Where an element access finds its array's elements: through a view's
+/// storage loaded before the loop (`hir::array_storage`), or through the
+/// array.
+fn elements_of(
+    func: &Func,
+    access: ValueId,
+    array: ValueId,
+    element: &str,
+    context: &Context<'_>,
+) -> String {
+    match context.array_views.and_then(|views| views.access(access)) {
+        Some((at, _)) => storage_name(at),
+        None => format!(
+            "{}({}, {element})",
+            items_macro(&func.values[array.0 as usize].ty),
+            value_name(array)
+        ),
     }
 }
 
@@ -312,8 +406,10 @@ fn array_read(
     let source = &func.values[array.0 as usize].ty;
     let element = element_type(context.program, source, &op.origin)?;
     let slot = index_expression(func, array, index, checked);
-    let items = items_macro(source);
-    let read = format!("{items}({}, {element})[{slot}]", value_name(array));
+    let read = format!(
+        "{}[{slot}]",
+        elements_of(func, value, array, &element, context)
+    );
     let read = slot_load(read, element == "NtsValue");
     Ok(if context.read.contains(&value) {
         format!("{} = {read};", value_name(value))
@@ -369,8 +465,12 @@ pub(super) fn memory_op(
         ),
         // One instance, emitted once beside its descriptor. No allocation and
         // no reference counting: it is immortal, and there is nothing in it.
-        // Read only by a bridge, which names a symbol instead.
-        OpKind::ClosureStatic if !context.read.contains(&value) => return Ok(()),
+        // Read only by a bridge, which names a symbol instead. A field load
+        // only element accesses a storage view serves read is read by nothing
+        // in C (`values_read`).
+        OpKind::ClosureStatic | OpKind::FieldGet { .. } if !context.read.contains(&value) => {
+            return Ok(());
+        }
         OpKind::ClosureStatic => static_closure_text(op, &name, context)?,
         OpKind::NativeBridge {
             closure,
@@ -484,7 +584,7 @@ pub(super) fn memory_op(
                 &op.origin,
             )?;
             let slot = write_slot_expression(func, *array, *index, *checked);
-            let items = items_macro(&func.values[array.0 as usize].ty);
+            let elements = elements_of(func, value, *array, &element, context);
             // The third storage this family needs and the third time it has
             // been found by a program rather than by looking: an argument gets
             // the cast at the call, a global gets it at the store, and an
@@ -518,8 +618,7 @@ pub(super) fn memory_op(
             // where nothing moved, and a rule that applies only sometimes is one
             // that will be got wrong when the next helper is added.
             format!(
-                "{{ uint32_t __nts_store_slot = {slot}; {items}({}, {element})[__nts_store_slot] = {cast}{}; }}",
-                value_name(*array),
+                "{{ uint32_t __nts_store_slot = {slot}; {elements}[__nts_store_slot] = {cast}{}; }}",
                 value_name(*stored)
             )
         }

@@ -235,6 +235,9 @@ pub(super) struct Context<'a> {
     /// exactly that.
     pub(super) read: FxHashSet<ValueId>,
     pub(super) string_views: Option<&'a FuncViews>,
+    /// The element storage views of this body (`hir::array_storage`): the
+    /// program's plan, or the plan of the body as the emitter edited it.
+    pub(super) array_views: Option<&'a nts_core::hir::array_storage::FuncViews>,
     pub(super) retained: Option<&'a RetainedFacts>,
     pub(super) uses: RefCell<BodyUses>,
 }

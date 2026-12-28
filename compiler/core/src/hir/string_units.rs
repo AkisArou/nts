@@ -319,7 +319,7 @@ fn plan_func(func: &Func, present: &impl Fn(&Func, ValueId) -> bool) -> FuncView
 /// value may allocate, which writes the new value's header, as may one that
 /// converts an erased operand; an operation this does not name counts as a
 /// store, so a new one keeps its loop's views.
-fn stores(func: &Func, op: ValueId) -> bool {
+pub(super) fn stores(func: &Func, op: ValueId) -> bool {
     let value = &func.values[op.0 as usize];
     match &value.kind {
         OpKind::Param(_)

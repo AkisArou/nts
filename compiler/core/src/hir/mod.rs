@@ -26,6 +26,7 @@
 
 pub mod accumulators;
 mod appended_results;
+pub mod array_storage;
 pub mod backend;
 pub mod bounds;
 mod boxing;
@@ -3559,6 +3560,9 @@ pub struct Program {
     /// Which unit and length reads of a string share one load of its header,
     /// and where; planned last, for the native backends.
     pub string_views: string_units::Views,
+    /// Which element accesses in a loop index one load of their array's
+    /// storage, and where; planned last, for the native backends.
+    pub array_views: array_storage::Views,
     /// Where a closure's written `call` sits in every dispatch table, and where
     /// its uniform entry sits.
     ///
@@ -10204,6 +10208,7 @@ fn prepare_late(
         backend::Backend::C | backend::Backend::Llvm
     ) {
         program.string_views = string_units::plan(program, options.roots);
+        program.array_views = array_storage::plan(program);
     }
 
     // Report against final value/function identities. This inventory only

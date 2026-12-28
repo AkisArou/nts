@@ -9756,7 +9756,12 @@
       "source": "compiler/core/src/hir/slot_effects.rs",
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "conservative",
+            "path": "../../../../runtime/c/"
+          }
+        ]
       }
     },
     {
@@ -21441,6 +21446,31 @@
       "declarations": {
         "imports": [],
         "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/array_storage.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/tests/array_views.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/array-views/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/array-views-resizing-loops/tsconfig.json"
+          }
+        ]
       }
     }
   ]

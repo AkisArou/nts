@@ -21,6 +21,8 @@
 //! // expect-ir: all: draw param max is integer
 //! // expect-ir: c llvm: units in loops of readString are viewed
 //! // expect-ir: c llvm: concat parts in loops of build are viewed
+//! // expect-ir: c llvm: elements in loops of advance are viewed
+//! // expect-ir: c llvm: elements in loops of grow are not viewed
 //! ```
 //!
 //! Before the colon, the backends it holds on: `all`, or any of `c llvm jvm`. After it, one of these facts:
@@ -37,6 +39,8 @@
 //! | `call <callee> in <fn> takes <n> <type> <op>` | every direct call to that exact callee takes exactly that many arguments produced by that operation with that result type |
 //! | `units in loops of <fn> are viewed` | every string unit or length read in a loop reads through a view made at a loop's entry (`hir::string_units`) |
 //! | `concat parts in loops of <fn> are viewed` | every string part a copy in a loop reads, made outside every loop, reads through a view made at a loop's entry |
+//! | `elements in loops of <fn> are viewed` | every element read or write of an array in a loop indexes its storage through a view loaded at a loop's entry (`hir::array_storage`) |
+//! | `elements in loops of <fn> are not viewed` | no element read or write of an array in a loop does |
 //!
 //! `<op>` is the word `nts hir` prints for the operation (`erase`,
 //! `call.virtual`, `toint32`, `object.new`, ...), plus `object.new.heap` and
@@ -133,6 +137,13 @@ pub(crate) enum Fact {
     /// served by a view made at a loop's entry.
     PartsViewed {
         func: String,
+    },
+    /// Every element access of an array in a loop is served by a view of its
+    /// storage made at a loop's entry (`hir::array_storage`), or, `viewed`
+    /// false, none is.
+    ElementsViewed {
+        func: String,
+        viewed: bool,
     },
 }
 
@@ -523,6 +534,9 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
             ))
         }
     };
+    if let Some(fact) = loop_view_fact(&words) {
+        return Ok((backends, fact));
+    }
     let fact = match words.as_slice() {
         ["no", word, "in", func] => Fact::No {
             op: op(word)?,
@@ -564,21 +578,6 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
             ty: TypeSpec::parse(ty),
             op: op(word)?,
         },
-        ["units", "in", "loops", "of", func, "are", "viewed"] => Fact::UnitsViewed {
-            func: (*func).to_owned(),
-        },
-        [
-            "concat",
-            "parts",
-            "in",
-            "loops",
-            "of",
-            func,
-            "are",
-            "viewed",
-        ] => Fact::PartsViewed {
-            func: (*func).to_owned(),
-        },
         ["field", .., "is", ty] if words.len() >= 4 => {
             // A layout's name may hold spaces (`Map<string, number>`), so the
             // place is everything between `field` and the last `is`.
@@ -594,12 +593,43 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
         }
         _ => {
             return Err(format!(
-                "`{}` is not a fact: no, count, returns, param, field, block params, call, units or concat parts",
+                "`{}` is not a fact: no, count, returns, param, field, block params, call, units, concat parts or elements",
                 fact.trim()
             ));
         }
     };
     Ok((backends, fact))
+}
+
+/// A fact about which reads in a function's loops a view made at the loop's
+/// entry serves: string units, concatenation parts, array elements.
+fn loop_view_fact(words: &[&str]) -> Option<Fact> {
+    Some(match words {
+        ["units", "in", "loops", "of", func, "are", "viewed"] => Fact::UnitsViewed {
+            func: (*func).to_owned(),
+        },
+        [
+            "concat",
+            "parts",
+            "in",
+            "loops",
+            "of",
+            func,
+            "are",
+            "viewed",
+        ] => Fact::PartsViewed {
+            func: (*func).to_owned(),
+        },
+        ["elements", "in", "loops", "of", func, "are", rest @ ..]
+            if matches!(rest, ["viewed"] | ["not", "viewed"]) =>
+        {
+            Fact::ElementsViewed {
+                func: (*func).to_owned(),
+                viewed: rest.len() == 1,
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// Every `// expect-ir:` line in `text`, parsed, or the first that does not
@@ -708,6 +738,8 @@ pub(crate) fn check(program: &hir::Program, fact: &Fact) -> Verdict {
         Fact::PartsViewed { func } => {
             resolve(program, func, Reach::Own).and_then(|funcs| parts_viewed(program, &funcs, func))
         }
+        Fact::ElementsViewed { func, viewed } => resolve(program, func, Reach::Own)
+            .and_then(|funcs| elements_viewed(program, &funcs, func, *viewed)),
     };
     result.unwrap_or_else(|unresolved| unresolved)
 }
@@ -788,6 +820,54 @@ fn units_viewed(program: &hir::Program, funcs: &[&Func], named: &str) -> Result<
     if reads == 0 {
         return Err(Verdict::Unresolved(format!(
             "no string unit or length read in a loop of `{named}`"
+        )));
+    }
+    Ok(verdict(&wrong))
+}
+
+/// Whether every element read or write of an array in a loop of `funcs`
+/// indexes the array's storage through a view loaded at a loop's entry, or,
+/// `viewed` false, whether none does. A function with no such access leaves
+/// the fact unresolved, so it cannot pass by having nothing to say.
+fn elements_viewed(
+    program: &hir::Program,
+    funcs: &[&Func],
+    named: &str,
+    viewed: bool,
+) -> Result<Verdict, Verdict> {
+    let mut accesses = 0;
+    let mut wrong = Vec::new();
+    for func in funcs {
+        let cyclic = hir::cfg::cyclic_blocks(func)
+            .map_err(|error| Verdict::Unresolved(format!("{}: {error:?}", func.name)))?;
+        let views = program.array_views.of(func);
+        for (index, block) in func.blocks.iter().enumerate() {
+            let id = hir::BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            if cyclic.is_cyclic(id) != Some(true) {
+                continue;
+            }
+            for &id in &block.ops {
+                let (OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. }) =
+                    func.value(id).kind
+                else {
+                    continue;
+                };
+                if !matches!(
+                    func.value(array).ty,
+                    HirType::Managed(hir::ManagedType::Array(_))
+                ) {
+                    continue;
+                }
+                accesses += 1;
+                if views.and_then(|views| views.access(id)).is_some() != viewed {
+                    wrong.push(format!("%{} in {}", id.0, func.name));
+                }
+            }
+        }
+    }
+    if accesses == 0 {
+        return Err(Verdict::Unresolved(format!(
+            "no element access of an array in a loop of `{named}`"
         )));
     }
     Ok(verdict(&wrong))
@@ -1148,6 +1228,26 @@ mod tests {
                 func: "run".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn the_element_view_facts_parse() {
+        let parsed = |text: &str| parse(text).unwrap_or_else(|why| panic!("{text}: {why}"));
+        assert_eq!(
+            parsed("c llvm: elements in loops of advance are viewed").1,
+            Fact::ElementsViewed {
+                func: "advance".to_owned(),
+                viewed: true,
+            }
+        );
+        assert_eq!(
+            parsed("c llvm: elements in loops of grow are not viewed").1,
+            Fact::ElementsViewed {
+                func: "grow".to_owned(),
+                viewed: false,
+            }
+        );
+        assert!(parse("c llvm: elements in loops of grow are sometimes viewed").is_err());
     }
 
     #[test]

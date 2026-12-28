@@ -15,6 +15,18 @@ use nts_codegen_common::string_concat::ColdCopies;
 use nts_core::hir::{Func, HirType, ManagedType, OpKind, ValueId};
 use nts_diagnostics::Diagnostic;
 
+/// `name = <global>;`: one module binding read, as a `GlobalGet` reads it
+/// and as an array view rooted at one reads it again before its loop.
+pub(super) fn global_load(
+    program: &super::context::Emission<'_>,
+    op: &nts_core::hir::Op,
+    global: u32,
+    name: &str,
+) -> String {
+    let read = slot_load(global_name(program, global), op.ty == HirType::Erased);
+    format!("{name} = {read};")
+}
+
 #[allow(clippy::too_many_lines)] // Keep the exhaustive operation dispatch together.
 pub(super) fn emit_op(
     writer: &mut CodeWriter,
@@ -238,12 +250,13 @@ pub(super) fn emit_op(
                 )
             }
         }
+        // A module binding load only element accesses a storage view serves
+        // read is read by nothing in C (`values_read`).
         OpKind::GlobalGet(global) => {
-            let read = slot_load(
-                global_name(context.program, *global),
-                op.ty == HirType::Erased,
-            );
-            format!("{name} = {read};")
+            if !context.read.contains(&value) {
+                return Ok(());
+            }
+            global_load(context.program, op, *global, &name)
         }
         // A derived object stored where a base is declared, which for a global
         // is `let drain: Drain | undefined` holding an arrow: the closure's

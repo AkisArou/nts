@@ -26,7 +26,12 @@
 //! the storage its `(type, field)` names ([`FieldStorage`]), so a write through
 //! a base class or an interface view reaches the same field read through a
 //! subclass; an element by being one, since two values naming arrays may name
-//! one array.
+//! one array; and an array's length and element storage, its extent, the same
+//! way: an append or a resize anywhere may move the storage a loop holds
+//! ([`super::array_storage`]). A runtime helper that resizes an array it is
+//! handed is one that may store, so it reaches every slot, the extent included;
+//! `helpers_that_resize_arrays_store_their_extent` checks that against every
+//! write to an array's storage or length in `runtime/c`.
 
 use rustc_hash::FxHashMap;
 
@@ -77,6 +82,10 @@ pub(super) enum Effect<'f> {
     Arms(&'f [FieldArm]),
     /// Stores an element.
     Element,
+    /// Stores an element at an index that may lie past the end, which appends
+    /// and may move the array's element storage: an element and the array's
+    /// extent ([`Key::Extent`]).
+    GrowsElement,
     /// Calls a function of this program: what its closure does ([`Summaries`]).
     Calls(&'f str),
     /// Dispatches through this slot: what any implementation's closure does.
@@ -109,6 +118,7 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         OpKind::GlobalSet { global, .. } => Effect::Global(*global),
         OpKind::FieldSet { object, field, .. } => Effect::Field(type_of(object), *field),
         OpKind::OpenFieldSet { arms, .. } => Effect::Arms(arms),
+        OpKind::ArraySet { .. } if super::store_may_grow(func, kind) => Effect::GrowsElement,
         OpKind::ArraySet { .. } => Effect::Element,
         OpKind::Call { callee, args, .. } => match callee {
             Callee::Direct(name) => Effect::Calls(name),
@@ -217,6 +227,11 @@ pub(super) enum Key {
     Field(Option<u32>),
     /// An element of any array.
     Element,
+    /// The length and the element storage of any array: what a store that
+    /// may append, or a helper that resizes, moves. A loop that indexes an
+    /// array through one load of its storage ([`super::array_storage`]) holds
+    /// only while nothing in it may store this.
+    Extent,
 }
 
 /// The storage a field of an object type names, numbered: one number for
@@ -271,7 +286,15 @@ pub(super) struct Touches {
     fields: Vec<u32>,
     /// Some field the storage table does not name, which may be any.
     any_field: bool,
+    arrays: ArrayParts,
+}
+
+/// What of arrays something may touch: an element of any, and the extent of
+/// any ([`Key::Extent`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ArrayParts {
     elements: bool,
+    extents: bool,
 }
 
 impl Touches {
@@ -283,7 +306,8 @@ impl Touches {
                 Key::Field(Some(storage)) => {
                     self.any_field || self.fields.binary_search(&storage).is_ok()
                 }
-                Key::Element => self.elements,
+                Key::Element => self.arrays.elements,
+                Key::Extent => self.arrays.extents,
             }
     }
 
@@ -292,7 +316,8 @@ impl Touches {
             Key::Global(global) => insert_sorted(&mut self.globals, global),
             Key::Field(Some(storage)) => insert_sorted(&mut self.fields, storage),
             Key::Field(None) => self.any_field = true,
-            Key::Element => self.elements = true,
+            Key::Element => self.arrays.elements = true,
+            Key::Extent => self.arrays.extents = true,
         }
     }
 
@@ -310,7 +335,8 @@ impl Touches {
         merge_sorted(&mut self.globals, &other.globals);
         merge_sorted(&mut self.fields, &other.fields);
         self.any_field |= other.any_field;
-        self.elements |= other.elements;
+        self.arrays.elements |= other.arrays.elements;
+        self.arrays.extents |= other.arrays.extents;
     }
 }
 
@@ -369,6 +395,9 @@ pub(super) enum Reach<'a> {
     Shared(&'a [TypeId], u32),
     /// Any field and any element, and no module binding.
     Inside,
+    /// An element of any array and the extent of any array: a store that may
+    /// append.
+    Grows,
     Closure(&'a Touches),
     Everything,
 }
@@ -427,6 +456,7 @@ impl SlotEffects {
             ),
             Effect::Arms(arms) => (Reach::Nothing, Reach::Arms(arms)),
             Effect::Element => (Reach::Nothing, Reach::One(Key::Element)),
+            Effect::GrowsElement => (Reach::Nothing, Reach::Grows),
             Effect::Calls(name) => {
                 return Self::closure(
                     self.summaries
@@ -460,7 +490,7 @@ impl SlotEffects {
     /// Whether what an operation reaches includes `key`.
     pub(super) fn reaches(&self, reach: &Reach<'_>, key: Key) -> bool {
         let field = |storage: Option<u32>| match (storage, key) {
-            (_, Key::Global(_) | Key::Element) => false,
+            (_, Key::Global(_) | Key::Element | Key::Extent) => false,
             (Some(one), Key::Field(Some(two))) => one == two,
             (_, Key::Field(_)) => true,
         };
@@ -469,7 +499,7 @@ impl SlotEffects {
             Reach::One(one) => match (*one, key) {
                 (Key::Global(a), Key::Global(b)) => a == b,
                 (Key::Field(storage), Key::Field(_)) => field(storage),
-                (Key::Element, Key::Element) => true,
+                (Key::Element, Key::Element) | (Key::Extent, Key::Extent) => true,
                 _ => false,
             },
             Reach::Arms(arms) => arms
@@ -479,6 +509,7 @@ impl SlotEffects {
                 types.iter().any(|&ty| field(self.storage.of_type(ty, *at)))
             }
             Reach::Inside => matches!(key, Key::Field(_) | Key::Element),
+            Reach::Grows => matches!(key, Key::Element | Key::Extent),
             Reach::Closure(touches) => touches.reaches(key),
             Reach::Everything => true,
         }
@@ -650,6 +681,7 @@ fn touched(effect: &Effect<'_>, storage: &FieldStorage) -> (Vec<Key>, Vec<Key>) 
         Effect::Field(ty, field) => (Vec::new(), vec![Key::Field(storage.key(ty, *field))]),
         Effect::Arms(fields) => (Vec::new(), arms(fields)),
         Effect::Element => (Vec::new(), vec![Key::Element]),
+        Effect::GrowsElement => (Vec::new(), vec![Key::Element, Key::Extent]),
         // A suspension, a release, a native store or a validation inside a
         // callee stores no slot of the program's: `mutating` reads a callee
         // the same way. A call is an edge, and code that runs is everything.
@@ -660,5 +692,251 @@ fn touched(effect: &Effect<'_>, storage: &FieldStorage) -> (Vec<Key>, Vec<Key>) 
         | Effect::Through
         | Effect::Runs
         | Effect::Suspends => (Vec::new(), Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::c_source::{Owner, Token};
+
+    /// Writes to an array's storage or length that change no array a program
+    /// holds: the definition that makes them, why, and, where the reason
+    /// rests on who calls it, the only callers it may have.
+    const NOT_RESIZING: &[(&str, &str, Option<&[&str]>)] = &[
+        (
+            "nts_array_shape",
+            "sets up an array its caller has just allocated, which nothing named before",
+            Some(&["nts_array_allocate", "nts_array_allocate_in"]),
+        ),
+        (
+            "nts_free_storage",
+            "clears the storage of an array being freed, which no live value names",
+            None,
+        ),
+    ];
+
+    /// Whether the tokens from `at` on assign the field just before them:
+    /// `=`, a compound assignment, `++` or `--`; not `==`, `<=` or `>=`.
+    fn assigns(tokens: &[Token<'_>], at: usize) -> bool {
+        let text = |offset: usize| tokens.get(at + offset).map(|token| token.text);
+        match (text(0), text(1)) {
+            (Some("="), next) => next != Some("="),
+            (Some("+"), Some("+"))
+            | (Some("-"), Some("-"))
+            | (Some("+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"), Some("=")) => true,
+            (Some("<"), Some("<")) | (Some(">"), Some(">")) => text(2) == Some("="),
+            _ => false,
+        }
+    }
+
+    /// Whether `++` or `--` ends just before `at`.
+    fn steps_before(tokens: &[Token<'_>], at: usize) -> bool {
+        at >= 2
+            && matches!(
+                (tokens[at - 2].text, tokens[at - 1].text),
+                ("+", "+") | ("-", "-")
+            )
+    }
+
+    /// Every definition in `runtime/c` that writes an array's element
+    /// storage (`elements`, through any base: only `NtsArray` has one), its
+    /// capacity or its `header.length` through a name declared `NtsArray *`
+    /// in its parameters or body; and every definition's calls.
+    fn scan() -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
+        let runtime = crate::repo_input::directory("runtime/c");
+        let mut writers = BTreeSet::new();
+        let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for entry in std::fs::read_dir(runtime.as_path()).expect("the runtime's sources") {
+            let path = entry.expect("a runtime directory entry").path();
+            if !path
+                .extension()
+                .is_some_and(|kind| kind == "c" || kind == "h")
+            {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("a runtime source");
+            scan_source(&source, &mut writers, &mut calls);
+        }
+        (writers, calls)
+    }
+
+    /// [`scan`] over one C source.
+    fn scan_source(
+        source: &str,
+        writers: &mut BTreeSet<String>,
+        calls: &mut BTreeMap<String, BTreeSet<String>>,
+    ) {
+        // Names declared `NtsArray *` since the last definition ended,
+        // which a signature declares before its body opens.
+        let mut pending: BTreeSet<String> = BTreeSet::new();
+        let mut arrays: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut last = String::new();
+        crate::c_source::walk(source, |tokens, at, owner| {
+            let token = tokens[at].text;
+            let declares = at >= 2
+                && tokens[at - 1].text == "*"
+                && tokens[at - 2].text == "NtsArray"
+                && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            let name = match owner {
+                Owner::Function(name) | Owner::Macro(name) => name,
+                Owner::File | Owner::Directive => {
+                    if !last.is_empty() || token == ";" {
+                        pending.clear();
+                        last.clear();
+                    }
+                    if declares {
+                        pending.insert(token.to_owned());
+                    }
+                    return;
+                }
+            };
+            if last != name {
+                last = name.to_owned();
+                arrays
+                    .entry(name.to_owned())
+                    .or_default()
+                    .extend(std::mem::take(&mut pending));
+            }
+            let held = arrays.entry(name.to_owned()).or_default();
+            if declares {
+                held.insert(token.to_owned());
+            }
+            let text = |back: usize| at.checked_sub(back).map(|index| tokens[index].text);
+            let resized = match token {
+                "elements" => matches!(text(1), Some("->" | ".")) && assigns(tokens, at + 1),
+                "capacity" => {
+                    text(1) == Some("->")
+                        && text(2).is_some_and(|base| held.contains(base))
+                        && assigns(tokens, at + 1)
+                }
+                "length" => {
+                    text(1) == Some(".")
+                        && text(2) == Some("header")
+                        && text(3) == Some("->")
+                        && text(4).is_some_and(|base| held.contains(base))
+                        && (assigns(tokens, at + 1) || steps_before(tokens, at - 4))
+                }
+                _ => false,
+            };
+            if resized {
+                writers.insert(name.to_owned());
+            }
+            if tokens.get(at + 1).is_some_and(|next| next.text == "(")
+                && token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            {
+                calls
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(token.to_owned());
+            }
+        });
+    }
+
+    /// Each exemption that rests on who calls it, with the callers the scan
+    /// found when they are not exactly the ones named beside it.
+    fn exempt_callers_differ(calls: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+        NOT_RESIZING
+            .iter()
+            .filter_map(|(exempt, _, only)| {
+                let only = (*only)?;
+                let found: Vec<&str> = calls
+                    .iter()
+                    .filter(|(_, callees)| callees.contains(*exempt))
+                    .map(|(caller, _)| caller.as_str())
+                    .collect();
+                (found != only)
+                    .then(|| format!("{exempt} is called by {found:?}, not only {only:?}"))
+            })
+            .collect()
+    }
+
+    /// Guard: a view of an array's element storage held across a loop
+    /// ([`super::super::array_storage`]) is right only while nothing in the
+    /// loop stores [`super::Key::Extent`]. A runtime helper stores it exactly
+    /// when it is not one that leaves the program's slots untouched, so every
+    /// helper that writes an array's storage or length, or calls one that
+    /// does, has to be such a helper. The scan reads `runtime/c` itself, so a
+    /// helper that starts resizing arrays the day it lands fails here by name,
+    /// where a hand-kept list of resizing helpers would miss it.
+    #[test]
+    fn helpers_that_resize_arrays_store_their_extent() {
+        let (mut writers, calls) = scan();
+        for name in ["nts_array_grow_to", "nts_append_slot", "nts_array_pop"] {
+            assert!(writers.contains(name), "the scan finds {name}: {writers:?}");
+        }
+        for (exempt, _, _) in NOT_RESIZING {
+            assert!(
+                writers.remove(*exempt),
+                "{exempt} writes an array's storage"
+            );
+        }
+        let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (caller, callees) in &calls {
+            for callee in callees {
+                callers.entry(callee).or_default().push(caller);
+            }
+        }
+        let differ = exempt_callers_differ(&calls);
+        assert!(
+            differ.is_empty(),
+            "an exemption holds only for the callers named beside it: {differ:?}"
+        );
+        let mut reaching: BTreeSet<&str> = BTreeSet::new();
+        let mut work: Vec<&str> = writers.iter().map(String::as_str).collect();
+        while let Some(name) = work.pop() {
+            if NOT_RESIZING.iter().any(|(exempt, _, _)| *exempt == name) || !reaching.insert(name) {
+                continue;
+            }
+            work.extend(callers.get(name).into_iter().flatten().copied());
+        }
+        assert!(
+            reaching.contains("nts_array_push_ref"),
+            "the call closure reaches a helper the program calls"
+        );
+        let untouched: Vec<&str> = super::super::runtime::helper_names()
+            .filter(|name| reaching.contains(name))
+            .filter(|name| super::super::runtime::leaves_slots_untouched(name, false))
+            .collect();
+        assert!(
+            untouched.is_empty(),
+            "these runtime helpers resize an array but count as leaving every slot \
+             untouched, so a loop calling one would keep a stale element view: {untouched:?}"
+        );
+    }
+
+    /// `nts_array_shape` writes the storage of whatever array it is handed,
+    /// so it is exempt only while its callers hand it one they have just
+    /// allocated: a third caller, which might hand it one a program holds,
+    /// fails the guard by name.
+    #[test]
+    fn a_new_caller_of_an_exempt_writer_fails_by_name() {
+        use std::fmt::Write as _;
+
+        let source = |callers: &[&str]| {
+            let mut text = String::from(
+                "static void nts_array_shape(NtsArray *array, uint32_t count) {\n\
+                 \x20 array->capacity = count;\n}\n",
+            );
+            for caller in callers {
+                let _ = write!(
+                    text,
+                    "static NtsArray *{caller}(NtsArray *array) {{\n\
+                     \x20 nts_array_shape(array, 0);\n  return array;\n}}\n"
+                );
+            }
+            let (mut writers, mut calls) = (BTreeSet::new(), BTreeMap::new());
+            scan_source(&text, &mut writers, &mut calls);
+            assert!(writers.contains("nts_array_shape"));
+            exempt_callers_differ(&calls)
+        };
+        let allocators = ["nts_array_allocate", "nts_array_allocate_in"];
+        assert_eq!(source(&allocators), Vec::<String>::new());
+        let differ = source(&[allocators[0], allocators[1], "nts_array_reshape"]);
+        assert!(
+            differ.len() == 1 && differ[0].contains("nts_array_reshape"),
+            "{differ:?}"
+        );
     }
 }

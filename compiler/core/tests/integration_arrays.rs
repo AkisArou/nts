@@ -25,6 +25,9 @@ mod array_from_bounds;
 #[path = "array_hole_observations.rs"]
 mod array_hole_observations;
 
+#[path = "array_views.rs"]
+mod array_views;
+
 #[path = "count_free_sort.rs"]
 mod count_free_sort;
 

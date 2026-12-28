@@ -881,9 +881,11 @@ fn only_closed_roots_prune_a_new_borrowed_adapter_before_counting() {
     // Entry materialization runs before native dispatch planning. The NoGC
     // preparation supplies its producer graph; discard that later cache before
     // exercising the pre-count root boundary directly. The native string
-    // storage proofs are the same kind of later cache.
+    // storage proofs and the loop views are the same kind of later cache.
     base.native_dispatch = None;
     base.inline_strings = hir::string_storage::Proofs::default();
+    base.string_views = hir::string_units::Views::default();
+    base.array_views = hir::array_storage::Views::default();
     let options = hir::PreparationOptions {
         provider: hir::Memory::ReferenceCounting,
         ..hir::PreparationOptions::new(hir::backend::Backend::C, hir::EntryUnwind::Terminal)

@@ -2352,10 +2352,8 @@ fn index_lines(
     platform: Platform,
     func: &Func,
     out: &str,
-    array: ValueId,
-    index: ValueId,
-    checked: bool,
-    growing: bool,
+    (array, index, checked, growing): (ValueId, ValueId, bool, bool),
+    storage: Option<&str>,
 ) -> Result<Vec<String>, Diagnostic> {
     // An array's elements sit at a fixed offset inside its header; a view's are
     // in a buffer somewhere else, so the block is a call rather than an offset.
@@ -2370,7 +2368,12 @@ fn index_lines(
     // address is an offset and the pointer is loaded out of it; a view's bytes
     // are what `nts_view_bytes` already returns, and loading from that would
     // read the first eight bytes of the data as an address.
-    let block = if view {
+    // A view's storage, loaded before the loop (`hir::array_storage`), is
+    // the elements pointer already: the block names it, and LLVM folds the
+    // zero offset away.
+    let block = if let Some(base) = storage {
+        vec![format!("{out}.block = getelementptr i8, ptr {base}, i64 0")]
+    } else if view {
         vec![format!(
             "{out}.block = {runtime_0}",
             runtime_0 = runtime_call::call(
@@ -4886,6 +4889,51 @@ fn load_units(
     lines.join("\n  ")
 }
 
+/// The register holding array view `at`'s element storage
+/// (`hir::array_storage`).
+fn storage(at: usize) -> String {
+    format!("%storage{at}")
+}
+
+/// Load array view `at`'s element storage, at the end of the block entering
+/// its loop: the elements pointer out of the array's header, once for every
+/// access the view serves. A view rooted at a slot read reads the slot once
+/// more, as the read itself does: nothing in the loop stores it. Emitted once
+/// outside the loop, so the loads need no metadata to stay out of it.
+fn load_storage(
+    program: &Emission<'_>,
+    small_fixed_arrays: &[bool],
+    func: &Func,
+    view: &nts_core::hir::array_storage::View,
+    at: usize,
+    platform: Platform,
+) -> Result<String, Diagnostic> {
+    use nts_core::hir::array_storage::Root;
+    let base = storage(at);
+    let mut lines = Vec::new();
+    let array = match view.root {
+        Root::Value(array) => name(array),
+        Root::Read(read) => {
+            let root = format!("{base}.root");
+            lines.push(memory_operation(
+                program,
+                small_fixed_arrays,
+                func,
+                read,
+                &root,
+                platform,
+            )?);
+            root
+        }
+    };
+    lines.push(format!(
+        "{base}.blk = getelementptr i8, ptr {array}, i64 {}",
+        nts_core::hir::layout::ELEMENTS_OFFSET
+    ));
+    lines.push(format!("{base} = load ptr, ptr {base}.blk{}", tbaa("ptr")));
+    Ok(lines.join("\n  "))
+}
+
 fn label(block: BlockId) -> String {
     format!("b{}", block.0)
 }
@@ -5143,6 +5191,18 @@ fn function(
         if let Some(views) = views {
             for &at in views.at_end(BlockId(u32::try_from(index).unwrap_or(u32::MAX))) {
                 lines.push(load_units(program, func, views, at));
+            }
+        }
+        if let Some(views) = program.array_views.of(func) {
+            for &at in views.at_end(BlockId(u32::try_from(index).unwrap_or(u32::MAX))) {
+                lines.push(load_storage(
+                    program,
+                    &small_fixed_arrays,
+                    func,
+                    &views.views[at],
+                    at,
+                    platform,
+                )?);
             }
         }
         if program.census.is_some()
@@ -6366,14 +6426,21 @@ mod frame_tests {
 ///
 /// The block is a separate allocation -- which is what lets an array grow
 /// without the object moving -- so this is a load of the block pointer and then
-/// an index into it.
+/// an index into it. An access a storage view serves (`hir::array_storage`)
+/// indexes the pointer the view loaded before its loop instead.
 fn element_access(
+    program: &Emission<'_>,
     platform: Platform,
     func: &Func,
     value: ValueId,
     out: &str,
     small_fixed_arrays: &[bool],
 ) -> Result<String, Diagnostic> {
+    let viewed = program
+        .array_views
+        .access(func, value)
+        .map(|(at, _)| storage(at));
+    let storage = viewed.as_deref();
     let (array, index, checked, stored) = match func.value(value).kind {
         OpKind::ArrayGet {
             array,
@@ -6397,7 +6464,13 @@ fn element_access(
     // verification makes both the load and the store agree with it.
     let element = ty_of(array_element(func, array)?, func)?;
     let growing = stored.is_some() && checked && nts_core::hir::array_write_may_grow(func, array);
-    let mut lines = index_lines(platform, func, out, array, index, checked, growing)?;
+    let mut lines = index_lines(
+        platform,
+        func,
+        out,
+        (array, index, checked, growing),
+        storage,
+    )?;
     // A successful check or HIR proof names an element in the current array
     // allocation. index_lines loads its base after any growth. A view's bytes
     // can point into its backing buffer, so leave that GEP plain.
@@ -7607,7 +7680,7 @@ fn memory_operation(
             return allocation(program, &program.cycle_graph, func, value, &out, platform);
         }
         OpKind::ArrayGet { .. } | OpKind::ArraySet { .. } => {
-            return element_access(platform, func, value, &out, small_fixed_arrays);
+            return element_access(program, platform, func, value, &out, small_fixed_arrays);
         }
         OpKind::NativeLocal { .. } | OpKind::NativeMalloc { .. } | OpKind::NativeFree { .. }
         | OpKind::NativePointerBits { .. }
