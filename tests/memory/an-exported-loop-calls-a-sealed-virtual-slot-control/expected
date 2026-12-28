@@ -1,0 +1,4 @@
+ideal 0
+allocated 0
+because Each reading dies before the next iteration, so it lives in work's frame.
+because Every receiver is one of the program's own allocations.

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::{
-    Block, Callee, EntryUnwind, Func, HirType, Op, OpKind, Program, Terminator, ValueId,
+    Block, Callee, EntryUnwind, Func, HirType, Memory, Op, OpKind, Program, Terminator, ValueId,
     operands_of_terminator, regions, runtime, verify,
 };
 use super::graph::{Graph, Node};
@@ -306,6 +306,91 @@ fn propagate(
     (raises, reenters, work)
 }
 
+/// Who can supply an implementation for a compiled dispatch slot: the
+/// product's contract, read beside [`Exit`].
+///
+/// A native product's slots are complete from the program's layout rows. Its
+/// tables are emitted from `Program::layouts` with static descriptors, and an
+/// object reaches the program only from compiled code. A C host and a Node
+/// addon receive instances from compiled constructors. A foreign function
+/// cannot return a class object, and a `declare class` has no native
+/// constructor. A host-collected product (the JVM) is open: a host class may
+/// extend a published class and override its slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::hir) enum Supply {
+    Program,
+    Host,
+}
+
+impl Supply {
+    pub(in crate::hir) fn of(provider: Memory) -> Self {
+        if provider == Memory::HostGc {
+            Self::Host
+        } else {
+            Self::Program
+        }
+    }
+}
+
+/// The one authority for what a dispatch slot can run. The call index's SCC,
+/// the builder's dispatch links and the outcome fences all read it.
+///
+/// Built from the prepared layout rows and the interface defaults. A row
+/// naming a body that is not in the program leaves its slot unfinished. A
+/// signature row (an abstract declaration) is not executable: its layout is
+/// never instantiated.
+pub(super) struct Targets {
+    /// The executable bodies of each slot, sorted.
+    known: BTreeMap<u32, Vec<usize>>,
+    /// Slots with a row naming a body the program does not contain.
+    unfinished: BTreeSet<u32>,
+    pub work: usize,
+}
+
+impl Targets {
+    pub(super) fn of(program: &Program, by_name: &BTreeMap<&str, usize>) -> Self {
+        let mut sets: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut unfinished = BTreeSet::new();
+        // The layout walk and each occupied selector or default are visited once.
+        let mut work = program.layouts.len();
+        for (slot, name) in program.dispatch_entries() {
+            work += 1;
+            let Some(&target) = by_name.get(name) else {
+                // A known subset is not a complete producer authority.
+                unfinished.insert(slot);
+                continue;
+            };
+            // Typed dispatch rows can name a signature. Only concrete
+            // rows and defaults provide executable bodies for this slot.
+            if !program.funcs[target].abstract_declaration {
+                sets.entry(slot).or_default().insert(target);
+            }
+        }
+        Self {
+            known: sets
+                .into_iter()
+                .map(|(slot, set)| (slot, set.into_iter().collect()))
+                .collect(),
+            unfinished,
+            work,
+        }
+    }
+
+    /// Every executable body of a slot that has one.
+    pub(super) fn get(&self, slot: u32) -> Option<&Vec<usize>> {
+        self.known.get(&slot)
+    }
+
+    pub(super) fn slots(&self) -> impl Iterator<Item = (u32, &Vec<usize>)> {
+        self.known.iter().map(|(slot, bodies)| (*slot, bodies))
+    }
+
+    /// A row names a body the program does not contain.
+    pub(super) fn unfinished(&self, slot: u32) -> bool {
+        self.unfinished.contains(&slot)
+    }
+}
+
 pub(super) struct Index {
     pub edges: Vec<Vec<usize>>,
     pub slots: BTreeMap<u32, usize>,
@@ -489,6 +574,7 @@ fn component_effects(
 /// virtual call on a typed object uses its concrete layout's slot even
 /// when a local union passed the object through an erased representation.
 /// A closure call through erasure still lacks that typed receiver contract.
+/// A call is closed only when every context's receiver is.
 fn closed_receivers<'a>(
     program: &Program,
     graph: &mut Graph,
@@ -586,20 +672,63 @@ fn dispatch_slot(kind: &OpKind) -> Option<u32> {
     }
 }
 
+/// A virtual call on a typed object reads its receiver's compiled table. Its
+/// slot's rows decide what it runs, wherever the receiver came from.
+fn typed_virtual(body: &Func, op: &Op) -> bool {
+    matches!(
+        &op.kind,
+        OpKind::Call { callee: Callee::Virtual { .. }, args, .. }
+            if args.first().is_some_and(|receiver| matches!(
+                body.value(*receiver).ty,
+                HirType::Managed(super::super::ManagedType::Object(_))
+            ))
+    )
+}
+
+/// Inputs to [`Index::fences`] that its call index does not own.
+pub(super) struct FenceInputs<'a> {
+    pub by_name: &'a BTreeMap<&'a str, usize>,
+    pub targets: &'a Targets,
+    pub supply: Supply,
+    pub components: &'a [usize],
+}
+
 impl Index {
+    /// Whether a dispatch's outcome is its slot's joined body outcome. The
+    /// slot's rows must be finished, and its receiver closed or, for a typed
+    /// virtual call, from a product only the program supplies.
+    fn seals(
+        &self,
+        inputs: &FenceInputs<'_>,
+        slot: u32,
+        typed: bool,
+        closed: bool,
+    ) -> Option<usize> {
+        let &union = self.slots.get(&slot)?;
+        // An open receiver is still an object of a compiled layout when only
+        // the program supplies implementations.
+        (!inputs.targets.unfinished(slot)
+            && (closed || (typed && inputs.supply == Supply::Program)))
+            .then_some(union)
+    }
+
     pub(super) fn fences<'a>(
-        self,
+        mut self,
         program: &Program,
-        by_name: &BTreeMap<&str, usize>,
-        incomplete: &BTreeSet<u32>,
-        components: &[usize],
+        inputs: &FenceInputs<'_>,
         graph: &mut Graph,
         contexts: impl Iterator<Item = (usize, &'a BTreeMap<ValueId, Node>)>,
     ) -> Option<Fences> {
+        let by_name = inputs.by_name;
         let closed = if self.slots.is_empty() {
             BTreeSet::new()
         } else {
-            closed_receivers(program, graph, contexts, self.erased_summary_seeds)?
+            closed_receivers(
+                program,
+                graph,
+                contexts,
+                std::mem::take(&mut self.erased_summary_seeds),
+            )?
         };
         let exit = Exit::of(program);
         let mut local = vec![RaiseEffects::default(); self.edges.len()];
@@ -622,10 +751,12 @@ impl Index {
                     retains |= takes_raise(op);
                     if let Some(slot) = dispatch_slot(&op.kind) {
                         retains = true;
-                        if let Some(&target) = self.slots.get(&slot)
-                            && !incomplete.contains(&slot)
-                            && closed.contains(&(at, id))
-                        {
+                        if let Some(target) = self.seals(
+                            inputs,
+                            slot,
+                            typed_virtual(body, op),
+                            closed.contains(&(at, id)),
+                        ) {
                             calls.push((at, id, target));
                             continue;
                         }
@@ -672,6 +803,7 @@ impl Index {
         if calls.is_empty() {
             return Some(fences);
         }
+        let components = inputs.components;
         let effects = component_effects(&self.edges, components, &local, graph)?;
         for (at, id, target) in calls {
             let summary = effects[components[target]];

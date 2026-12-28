@@ -229,7 +229,7 @@ impl Builder<'_> {
     }
 
     fn open_dispatch_summary(&mut self, key: DispatchKey) {
-        let targets = self.targets.get(&key.0).cloned().unwrap_or_default();
+        let targets = self.targets.get(key.0).cloned().unwrap_or_default();
         if !self.graph.charge_many(targets.len().saturating_add(key.1)) {
             return;
         }
@@ -266,7 +266,7 @@ impl Builder<'_> {
         key: DispatchKey,
         args: &[ValueId],
     ) {
-        let Some(targets) = self.targets.get(&key.0) else {
+        let Some(targets) = self.targets.get(key.0) else {
             return;
         };
         let callers: Vec<_> = self.contexts[context]

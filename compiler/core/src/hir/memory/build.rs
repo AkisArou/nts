@@ -3039,8 +3039,8 @@ mod tests {
                 .enumerate()
                 .map(|(at, func)| (func.name.as_str(), at))
                 .collect();
-            let dispatch = DispatchTargets::of(&program, &by_name);
-            assert_eq!(dispatch.known.len(), copies as usize);
+            let dispatch = outcomes::Targets::of(&program, &by_name);
+            assert_eq!(dispatch.slots().count(), copies as usize);
             assert_eq!(dispatch.work, 2 * copies as usize);
         }
     }
@@ -3319,8 +3319,7 @@ struct Builder<'p> {
     fallback_contexts: Vec<Option<usize>>,
     pending: VecDeque<usize>,
     by_name: BTreeMap<&'p str, usize>,
-    targets: BTreeMap<u32, Vec<usize>>,
-    unsealed_targets: BTreeSet<u32>,
+    targets: outcomes::Targets,
     layouts: BTreeMap<super::super::TypeId, usize>,
     field_slots: Vec<Vec<Slot>>,
     array_field_owners: Option<Vec<Vec<usize>>>,
@@ -5286,8 +5285,7 @@ fn include_contained(
 
 struct CallGraph<'p> {
     by_name: BTreeMap<&'p str, usize>,
-    targets: BTreeMap<u32, Vec<usize>>,
-    unsealed_targets: BTreeSet<u32>,
+    targets: outcomes::Targets,
     components: Vec<usize>,
     recursive: BTreeSet<usize>,
     outcome_index: outcomes::Index,
@@ -5295,42 +5293,6 @@ struct CallGraph<'p> {
     work: usize,
     #[cfg(test)]
     index_edges: usize,
-}
-
-struct DispatchTargets {
-    known: BTreeMap<u32, Vec<usize>>,
-    unsealed: BTreeSet<u32>,
-    work: usize,
-}
-
-impl DispatchTargets {
-    fn of(program: &Program, by_name: &BTreeMap<&str, usize>) -> Self {
-        let mut sets: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
-        let mut unsealed = BTreeSet::new();
-        // The layout walk and each occupied selector or default are visited once.
-        let mut work = program.layouts.len();
-        for (slot, name) in program.dispatch_entries() {
-            work += 1;
-            let Some(&target) = by_name.get(name) else {
-                // A known subset is not a complete producer authority.
-                unsealed.insert(slot);
-                continue;
-            };
-            // Typed dispatch rows can name a signature. Only concrete
-            // rows and defaults provide executable bodies for this slot.
-            if !program.funcs[target].abstract_declaration {
-                sets.entry(slot).or_default().insert(target);
-            }
-        }
-        Self {
-            known: sets
-                .into_iter()
-                .map(|(slot, set)| (slot, set.into_iter().collect()))
-                .collect(),
-            unsealed,
-            work,
-        }
-    }
 }
 
 impl<'p> CallGraph<'p> {
@@ -5341,14 +5303,13 @@ impl<'p> CallGraph<'p> {
             .enumerate()
             .map(|(at, func)| (func.name.as_str(), at))
             .collect();
-        let dispatch = DispatchTargets::of(program, &by_name);
-        let targets = dispatch.known;
+        let targets = outcomes::Targets::of(program, &by_name);
         // Each slot owns its target set once. Repeating that set at each call
         // site makes even the initial SCC index quadratic before budgets exist.
         let slots: BTreeMap<_, _> = targets
-            .keys()
+            .slots()
             .enumerate()
-            .map(|(at, slot)| (*slot, program.funcs.len() + at))
+            .map(|(at, (slot, _))| (slot, program.funcs.len() + at))
             .collect();
         let mut edges: Vec<Vec<usize>> = program
             .funcs
@@ -5373,10 +5334,10 @@ impl<'p> CallGraph<'p> {
                     .collect()
             })
             .collect();
-        edges.extend(targets.values().cloned());
+        edges.extend(targets.slots().map(|(_, bodies)| bodies.clone()));
         let index_edges = edges.iter().map(Vec::len).sum::<usize>();
         let work = program.funcs.len().saturating_mul(2)
-            + dispatch.work
+            + targets.work
             + program
                 .funcs
                 .iter()
@@ -5409,7 +5370,6 @@ impl<'p> CallGraph<'p> {
         Self {
             by_name,
             targets,
-            unsealed_targets: dispatch.unsealed,
             components,
             recursive,
             outcome_index: outcomes::Index {
@@ -5734,7 +5694,6 @@ impl<'p> Builder<'p> {
             pending: VecDeque::new(),
             by_name: calls.by_name,
             targets: calls.targets,
-            unsealed_targets: calls.unsealed_targets,
             layouts,
             field_slots,
             array_field_owners: None,
@@ -6877,14 +6836,14 @@ impl<'p> Builder<'p> {
         if let Callee::Virtual { slot, .. } | Callee::Closure { slot } = callee {
             let known = self
                 .targets
-                .get(slot)
+                .get(*slot)
                 .is_some_and(|targets| !targets.is_empty());
             // Once facts are invalidated, body inventory still runs, but a
             // known dispatch cannot keep expanding.
             if known && self.graph.failure.is_some() {
                 return;
             }
-            if !known || self.unsealed_targets.contains(slot) {
+            if !known || self.targets.unfinished(*slot) {
                 self.opaque(context, id, args, "unresolved call target");
             }
             if known {
@@ -8603,7 +8562,7 @@ impl<'p> Builder<'p> {
         roots::obligate(&self.graph, provider, &candidates)
     }
 
-    fn analyze_lifetimes(&mut self) -> LifetimeInputs {
+    fn analyze_lifetimes(&mut self, supply: outcomes::Supply) -> LifetimeInputs {
         let start = self.graph.work;
         self.effects();
         self.stages
@@ -8615,9 +8574,12 @@ impl<'p> Builder<'p> {
             .and_then(|index| {
                 index.fences(
                     self.program,
-                    &self.by_name,
-                    &self.unsealed_targets,
-                    &self.components,
+                    &outcomes::FenceInputs {
+                        by_name: &self.by_name,
+                        targets: &self.targets,
+                        supply,
+                        components: &self.components,
+                    },
                     &mut self.graph,
                     self.contexts.iter().map(|c| (c.function, &c.values)),
                 )
@@ -8717,7 +8679,7 @@ impl<'p> Builder<'p> {
             Vec::new()
         };
         let mut build = self;
-        let inputs = build.analyze_lifetimes();
+        let inputs = build.analyze_lifetimes(outcomes::Supply::of(provider));
         let start = build.graph.work;
         let activation = build.prove_activation_instances(&inputs.lifetimes.bounds);
         build.stages.push((

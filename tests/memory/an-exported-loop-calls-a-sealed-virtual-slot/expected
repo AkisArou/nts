@@ -1,0 +1,5 @@
+ideal 0
+allocated 0
+because Each reading dies before the next iteration, so it lives in work's frame.
+because The gauges are exported, so the call's receiver is open, but it is still an object
+because of a compiled class: the slot's outcome joins the program's own rows and is sealed.

@@ -6694,3 +6694,13 @@ and keeps the
 [11-22 reader identity boundary](#program-transactions-produce-reader-identities-once-11-22).
 [Workflow](../../workflow.md#decisions)
 
+## A dispatch slot's outcome follows the product's supply contract (12-28)
+
+For #1768 the coordinator approved separating where a virtual call's receiver
+came from from whether its slot's implementation set is complete. A native
+product's slot is complete from the program's layout rows and interface
+defaults. The issue's premise that a Node addon imports implementations was
+disproved: an addon instance crosses only as the receiver of its own methods,
+and a foreign function returning a class object is refused (NTS1001). A
+host-collected product keeps its slots open. Narrowing the join to the
+receivers' allocated layouts is left to #1835. [Memory](../../foundations/memory.md#decisions)

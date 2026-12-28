@@ -159,6 +159,21 @@ Inside the counted heap, in order: counts removed by borrowing and moves
 (built); reuse of a dying unique value (strings built, arrays and objects
 next); cycle collection only for what can form cycles.
 
+**A dispatch slot's implementations are the product's supply contract.** A
+virtual call's outcome, and so whether a value it keeps live can stay in its
+frame, is the join of the bodies the slot can run. A native product's slot is
+complete from the program's layout rows and interface defaults: its tables are
+emitted from those rows with static descriptors. Its objects are made only by
+compiled code: a C host or a Node addon receives instances from compiled
+constructors, a foreign function cannot return a class object, and a
+`declare class` has no native constructor. So a receiver from outside the
+program still runs one of the program's rows. A host-collected product's slots
+are open, because a host class may extend a published class. A row naming a
+body the program does not contain, or a body with no executable code, leaves
+the slot unsealed in every product. The join covers every executable row of
+the slot, whichever layouts the receivers were allocated from. The call index,
+the dispatch links and the outcome fences read one target authority.
+
 ### The memory census
 
 `nts regions <project> --census --rc --backend c` projects the existing stage-2
@@ -579,6 +594,7 @@ never declared.
 | M7 | **A managed sort moves a permutation without counts when the target prefix still matches its snapshot; mutations use counted reconciliation.** `toSorted` permutes its private owner by cycles | Moving the same set of references creates no ownership. The snapshot keeps comparator arguments alive through mutations, collections and throws. See [arrays](objects.md#arrays) and the [decision log](../records/notebooks/decisions-log.md#adaptive-managed-sorting-11-19). |
 | M8 | **Emission's cyclic layouts and buffered allocation descriptors are bounded by the pre-placement `Cycles` proof.** Native preparation checks the completed program with the emitters' descriptor query and refuses growth. On failure it replays the late rewrites to name the first pass that grows the bound. | A newly buffered allocation could let the collector reach a frame object after its owner returned. Cold outlining rematerializes terminal-only tags from their payload so its synthetic call preserves the erased-source bound. |
 | M9 | **The product's entry contract governs the lifetime of an uncaught payload.** A terminal `nts_uncaught` never returns, never jumps past its caller and keeps no payload. Standalone executables are terminal. Libraries and Node addons are resuming because a host may hold a `NtsLanding`. | A resuming `nts_uncaught` hands the payload to the landing and unwinds the allocating frame. Placement and the cold-region verifier use the same product contract. |
+| M10 | **The product's supply contract governs a dispatch slot's outcome.** A native product's slot is complete from the program's layout rows and interface defaults, wherever its receiver came from. A host-collected product's slots are open. An unfinished row set or a body without code stays unsealed everywhere. | No native host can make or extend a compiled class, so an outside receiver runs a compiled row. Separating receiver provenance from slot completeness lets an exported loop keep its objects in their frames. |
 
 Incoming null-slot facts are contracts of an entry, rather than a promise
 shared by incompatible call shapes. The slot owner may give direct callers a

@@ -2867,7 +2867,11 @@ export function work(n: number) {{
     }
 
     fn check(program: &Program, fence_prefix: Option<&str>) {
-        let report = Analysis::of(program, Memory::ReferenceCounting).into_report();
+        check_under(program, Memory::ReferenceCounting, fence_prefix);
+    }
+
+    fn check_under(program: &Program, provider: Memory, fence_prefix: Option<&str>) {
+        let report = Analysis::of(program, provider).into_report();
         assert!(report.failure.is_none(), "{:?}", report.failure);
         let root = &program.funcs[0].name;
         let outcome = report
@@ -2997,8 +3001,37 @@ export function work(n: number) {{
         check(&program, Some("unsealed call outcome: Closure"));
     }
 
-    #[test]
-    fn virtual_outcome_joins_every_override() {
+    /// The fixture's call, made from an exported entry on its receiver
+    /// parameter: an object from outside the program, of static type `ty`.
+    fn from_outside(program: &Program, ty: TypeId) -> Program {
+        let mut outside = program.clone();
+        let root = &mut outside.funcs[0];
+        root.name = "host_entry".into();
+        root.exported = true;
+        root.params = body("parameter", Some(object(ty)), Vec::new()).params;
+        let receiver = ValueId(u32::try_from(root.values.len()).expect("test value"));
+        root.values.push(Op {
+            ty: object(ty),
+            kind: OpKind::Param(0),
+            origin: origin(),
+        });
+        root.blocks[0].ops.insert(0, receiver);
+        root.values[CALL.0 as usize].kind = call(virtual_call(0, "first"), receiver.0);
+        outside
+    }
+
+    fn raise_in(program: &mut Program, function: usize) {
+        let target = &mut program.funcs[function];
+        let raise = ValueId(u32::try_from(target.values.len()).expect("test value"));
+        target.values.push(Op {
+            ty: HirType::Void,
+            kind: call(Callee::External("nts_raise".into()), 0),
+            origin: origin(),
+        });
+        target.blocks[0].ops.push(raise);
+    }
+
+    fn with_override() -> Program {
         let mut program = fixture(virtual_call(0, "first"));
         let derived = TypeId(8);
         let mut override_layout = layout(derived, vec![Some("override".into())], None);
@@ -3009,34 +3042,87 @@ export function work(n: number) {{
             Some(object(derived)),
             vec![(object(derived), OpKind::Param(0))],
         ));
+        program
+    }
+
+    #[test]
+    fn virtual_outcome_joins_every_override() {
+        let program = with_override();
         check(&program, None);
 
+        // A row naming a body outside the program is an unfinished set.
         let mut missing = program.clone();
         missing.funcs.pop();
         check(&missing, Some("unsealed call outcome: Virtual"));
+        check(
+            &from_outside(&missing, RECEIVER),
+            Some("unsealed call outcome: Virtual"),
+        );
 
-        let mut outside = program.clone();
-        let root = &mut outside.funcs[0];
-        root.name = "host_entry".into();
-        root.exported = true;
-        root.params = program.funcs[1].params.clone();
-        root.values.push(Op {
-            ty: object(RECEIVER),
-            kind: OpKind::Param(0),
-            origin: origin(),
-        });
-        root.blocks[0].ops.insert(0, ValueId(6));
-        root.values[CALL.0 as usize].kind = call(virtual_call(0, "first"), 6);
-        check(&outside, Some("unsealed call outcome: Virtual"));
+        // A row whose body has no executable CFG reaches no proved outcome.
+        let mut no_body = program.clone();
+        no_body.funcs[2].blocks.clear();
+        check(
+            &from_outside(&no_body, RECEIVER),
+            Some("unsealed dispatch body outcome: Virtual"),
+        );
 
-        let target = &mut program.funcs[2];
-        target.values.push(Op {
-            ty: HirType::Void,
-            kind: call(Callee::External("nts_raise".into()), 0),
-            origin: origin(),
-        });
-        target.blocks[0].ops.push(ValueId(1));
-        check(&program, Some("unsealed dispatch body outcome: Virtual"));
+        // The outcome joins every row of the slot, for a closed receiver and
+        // an open one alike.
+        let mut raising = program;
+        raise_in(&mut raising, 2);
+        check(&raising, Some("unsealed dispatch body outcome: Virtual"));
+        check(
+            &from_outside(&raising, RECEIVER),
+            Some("unsealed dispatch body outcome: Virtual"),
+        );
+    }
+
+    /// A native product's object reaches compiled code only from compiled
+    /// code, so an outside receiver dispatches through the program's rows.
+    /// A host-collected product admits host implementations of a published
+    /// class, and keeps the slot open (#1768).
+    #[test]
+    fn an_outside_receiver_is_sealed_only_by_a_program_supplied_slot() {
+        let outside = from_outside(&with_override(), RECEIVER);
+        check_under(&outside, Memory::ReferenceCounting, None);
+        check_under(&outside, Memory::NoGc, None);
+        check_under(
+            &outside,
+            Memory::HostGc,
+            Some("unsealed call outcome: Virtual"),
+        );
+    }
+
+    /// An interface receiver that a `declare class` satisfies structurally.
+    /// Its row names a signature: no native product can make an instance
+    /// (`new` of a `declare class` is NTS1001, a foreign function cannot
+    /// return a class object, and C cannot name a static descriptor), so
+    /// the executable rows are the slot's whole set.
+    #[test]
+    fn an_interface_receiver_beside_a_declared_class_dispatches_to_executable_rows() {
+        let mut program = with_override();
+        let face = TypeId(9);
+        let host = TypeId(10);
+        program
+            .layouts
+            .push(layout(face, vec![Some("face".into())], None));
+        program
+            .layouts
+            .push(layout(host, vec![Some("host".into())], None));
+        for (name, ty) in [("face", face), ("host", host)] {
+            let mut signature = body(name, Some(object(ty)), Vec::new());
+            signature.abstract_declaration = true;
+            signature.blocks.clear();
+            program.funcs.push(signature);
+        }
+        let outside = from_outside(&program, face);
+        check(&outside, None);
+        check_under(
+            &outside,
+            Memory::HostGc,
+            Some("unsealed call outcome: Virtual"),
+        );
     }
 
     #[test]
