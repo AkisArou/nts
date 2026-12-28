@@ -45,7 +45,7 @@ All six repeats of each row agree to the instruction per operation. At main `b0f
 
 ## The linked code is the same under both clangs
 
-The 12-27 nightly's own build receipts, from `face-fields.row.json`, were replayed by hand under each clang. The verbose link under 23.1.5 names the gold plugin from the unpacked tree, `clang-23.1.5/usr/bin/../lib/LLVMgold.so`. For `face-fields`, the whole `.text` of the C and LLVM binaries is identical at the same addresses. The only difference is the ThinLTO `.llvm.<hash>` suffixes on local symbols. `work` is 241 instructions on C and 252 on LLVM, with two `nts_alloc` calls and one `nts_release_counted` call. The nightly binary's `.text` differs from the 23.1.7 replay only in `.rodata` string offsets, from include paths of different lengths.
+The 12-27 nightly's own build receipts, from `face-fields.row.json`, were replayed by hand under each clang. The verbose link under 23.1.5 names the gold plugin from the unpacked tree, `clang-23.1.5/usr/bin/../lib/LLVMgold.so`. For `face-fields`, the whole `.text` of the C and LLVM binaries is identical at the same addresses. The only difference is the ThinLTO `.llvm.<hash>` suffixes on local symbols. `work` is 238 instructions on C and 249 on LLVM, counting only instruction lines (`awk '/^\t/' manual/dis-nts-23.1.7-work.s | wc -l`, and the same for `manual/dis-ntsllvm-23.1.7-work.s`), with two `nts_alloc` calls and one `nts_release_counted` call. The nightly binary's `.text` differs from the 23.1.7 replay only in `.rodata` string offsets, from include paths of different lengths.
 
 The same replay was attempted for each nts C row of that nightly, with the shared runtime and `main.cpp`. The script tries 23.1.5 first and stops a row at its first failure, so a failed row was never built under 23.1.7.
 
@@ -113,7 +113,7 @@ Three agent sittings ran under `with-lock.sh --wait --key bench-session target/r
 | `256fac685309` | 23.1.7 | 20.6 → 26.8 | 3596.9 / 3620.6 | 1.007 / 1.012 | 1.087× / 1.088× | C slower across comparators; LLVM slower against node, Bun JIT and ScriptC |
 | `b0f4b864bd12` | 23.1.7 | 22.3 → 29.0 | 3627.9 / 3630.1 | 1.005 / 1.008 | 1.096× / 1.091× | C and LLVM slower across comparators |
 
-The `upcast` control flagged nothing in any sitting. Its backend-time factors, the range over the four comparators:
+Neither measured native backend (C, LLVM) received a SLOWER THAN BEST verdict for the `upcast` control in any sitting. In `sittings/256fac-clang-23.1.5/full.md:40`, nts JVM against ScriptC is SLOWER THAN BEST (ratio 1.22060× against an allowance of 1.19163×), and the C and LLVM Bun AOT comparisons show RATIO LOSS; none of that bears on the native `face-fields` finding. Its backend-time factors, the range over the four comparators:
 
 | Sitting | nts C | nts LLVM |
 | --- | --- | --- |
