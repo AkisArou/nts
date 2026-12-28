@@ -1081,6 +1081,7 @@ fn measure_cases(
         if let Some(observation) = observation {
             results::print_row(
                 root,
+                out,
                 &metadata,
                 observation,
                 lanes.as_deref(),
@@ -1797,6 +1798,7 @@ fn variants(
             binary: &binary,
             defines,
             libraries: &libraries,
+            support: out,
             host,
             column: variant.column(),
         };
@@ -3403,6 +3405,10 @@ struct NativeBuild<'a> {
     binary: &'a Utf8Path,
     defines: &'a [&'a str],
     libraries: &'a reference_link::Libraries,
+    /// The run's build directory, where the generated support headers
+    /// (`nts_runtime.h`, `nts_uv_host.h`) were written: a checkout source
+    /// such as `benchmarks/common/settle.c` finds them only through this.
+    support: &'a Utf8Path,
     /// The libuv host and its library, for a promised workload's columns.
     host: Option<&'a loop_host::LoopHost>,
     column: &'a str,
@@ -3438,6 +3444,7 @@ fn compile(
         binary,
         defines,
         libraries,
+        support,
         host,
         column,
     } = request;
@@ -3453,7 +3460,7 @@ fn compile(
         "-I".to_owned(),
         root.join("benchmarks/common").to_string(),
         "-I".to_owned(),
-        root.join("target/bench").to_string(),
+        support.to_string(),
     ];
     // Are We Fast Yet's own C++ port, where it has been cloned. As a *system*
     // include: it is somebody else's source, so its warnings are not ours to

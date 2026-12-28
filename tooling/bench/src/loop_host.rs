@@ -24,7 +24,10 @@ pub(super) struct LoopHost {
 }
 
 /// The host, its sources written beside the runtime's in `out` and libuv
-/// ensured once per process: every case shares one build directory.
+/// ensured once per process: every case shares one build directory. That
+/// directory is the one `compile` puts on the include path, so `settle.c`,
+/// a checkout source, reads the header written here and never a copy some
+/// other run left in the tree's `target/bench`.
 pub(super) fn loop_host(root: &Utf8Path, out: &Utf8Path) -> Result<&'static LoopHost> {
     static HOST: OnceLock<LoopHost> = OnceLock::new();
     if let Some(host) = HOST.get() {

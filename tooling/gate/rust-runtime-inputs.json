@@ -15707,6 +15707,7 @@
           "../source-identity.ts",
           "../../bootstrap/awfy.ts",
           "../../gate/case-bound.ts",
+          "../../../benchmarks/cases/event-loop-promises/case.ts",
           "../../../benchmarks/cases/fib/case.ts",
           "../../../benchmarks/common/bench.mjs"
         ],
@@ -15731,6 +15732,13 @@
             "kind": "generated-project",
             "role": "compiled-program",
             "path": "../../../tsconfig.fixtures.json",
+            "directory": "./benchmarks/cases/event-loop-promises",
+            "include": "directory"
+          },
+          {
+            "kind": "generated-project",
+            "role": "compiled-program",
+            "path": "../../../tsconfig.fixtures.json",
             "directory": "./benchmarks/cases/fib",
             "include": "directory"
           },
@@ -15741,6 +15749,10 @@
           {
             "kind": "file",
             "path": "../../../benchmarks/common/harness.h"
+          },
+          {
+            "kind": "file",
+            "path": "../../../benchmarks/common/settle.c"
           },
           {
             "kind": "file",

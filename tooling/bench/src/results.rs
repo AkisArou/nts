@@ -111,6 +111,7 @@ pub(super) fn host_measured(
 /// The console is another view of the same validated row, not a second verdict policy.
 pub(super) fn print_row(
     root: &Utf8Path,
+    out: &Utf8Path,
     metadata: &serde_json::Value,
     measured: &super::Measurements,
     lanes: Option<&[String]>,
@@ -122,9 +123,8 @@ pub(super) fn print_row(
         |f| serde_json::json!({measured.shown.clone():f}),
     );
     let raw = serde_json::json!({"metadata":metadata,"cases":[measured.shown],"measured":[measured],"lanes":lanes,"spoiled":[],"failed":[],"row_failures":failures,"builds":{measured.shown.clone():builds}});
-    let path = root
-        .join("target/bench")
-        .join(format!("{}.row.json", measured.shown));
+    // Beside the row's build, in the run's own directory.
+    let path = out.join(format!("{}.row.json", measured.shown));
     std::fs::write(&path, serde_json::to_string(&raw)?)?;
     println!("{}", command(root, "row", &[path.as_str()])?);
     Ok(())

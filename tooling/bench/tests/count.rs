@@ -141,6 +141,16 @@ impl CountCheckout {
         Ok(checkout)
     }
 
+    /// Copies more of the repository's files into the checkout, at their
+    /// own paths, for a test that counts more than `fib`.
+    fn stage(&self, sources: &[std::path::PathBuf]) -> Result<()> {
+        let workspace = workspace()?;
+        for source in sources {
+            fs::copy(source, self.stage_path(&workspace, source)?)?;
+        }
+        Ok(())
+    }
+
     fn stage_path(&self, workspace: &Utf8Path, source: &Path) -> Result<Utf8PathBuf> {
         let relative = source.strip_prefix(workspace.as_std_path())?;
         let destination = self
@@ -670,5 +680,80 @@ fn a_structured_count_writes_its_rows_and_builds_in_its_own_directory() -> Resul
         row["cells"]["C++"]["absent"].is_string(),
         "an unselected column says why it has no count: {row}"
     );
+    Ok(())
+}
+
+/// A promised workload's native columns compile `benchmarks/common/settle.c`,
+/// a checkout source that includes the generated `nts_runtime.h` and
+/// `nts_uv_host.h`. A count with a build directory of its own reads both from
+/// there: the staged checkout has no `target/bench` where an earlier run
+/// could have left a copy to hide a wrong include path.
+#[test]
+fn a_promised_count_reads_its_support_headers_from_its_own_build_directory() -> Result<()> {
+    if !perf_counts() {
+        return Ok(());
+    }
+    let checkout = CountCheckout::new()?;
+    checkout.stage(&[
+        repo_input::file("benchmarks/common/settle.c"),
+        repo_input::file("benchmarks/cases/event-loop-promises/case.ts"),
+    ])?;
+    let (out, counts) = (
+        checkout.scratch.join("build"),
+        checkout.scratch.join("event-loop-promises.jsonl"),
+    );
+    let output = count_lanes(
+        &checkout.root,
+        Some("c,llvm"),
+        &[
+            "--count",
+            "--out",
+            out.as_str(),
+            "--counts",
+            counts.as_str(),
+            "event-loop-promises",
+        ],
+    )?;
+    ensure!(
+        output.status.success(),
+        "settle.c finds nts_runtime.h and nts_uv_host.h in the row's own build directory \
+         {out}, and the promised row counts: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for header in ["nts_runtime.h", "nts_uv_host.h"] {
+        ensure!(
+            out.join(header).is_file(),
+            "{header} is written to the row's build directory {out}"
+        );
+    }
+    // Nothing under the checkout's own build root either: no default
+    // directory there could have held a copy of either header.
+    let tree = checkout.root.join("target");
+    ensure!(
+        !tree.exists(),
+        "a count with its own build directory writes nothing under the checkout's {tree}"
+    );
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&counts)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let row = lines
+        .iter()
+        .find(|line| line["row"] == "event-loop-promises")
+        .context("no structured event-loop-promises row")?;
+    // `counted` is printed only once every built column agreed with node's
+    // checksum (`agreed`): the oracle ran and matched.
+    ensure!(
+        row["status"] == "counted",
+        "event-loop-promises counted, its checksum agreeing with node: {row}"
+    );
+    for column in ["nts C", "nts LLVM"] {
+        let cell = &row["cells"][column];
+        ensure!(
+            cell["instructions"].as_u64().is_some_and(|count| count > 0)
+                && cell["reps"].as_u64().is_some_and(|reps| reps > 0),
+            "{column} counted the promised row on the libuv host: {cell}"
+        );
+    }
     Ok(())
 }
