@@ -32,6 +32,7 @@ import { copyModuleClosure } from '../gate/module-closure-fixture.ts';
 import { directoryMembership, fileInput } from '../gate/reader-inputs/main.ts';
 import { STEPS } from '../gate/step-table.mjs';
 import { REVIEWED_TEST_TIMING } from '../gate/test-timing-reviewed.ts';
+import { HOST_READ_OWNERS, KERNEL_WIRING_TESTS } from '../gate/test-host-owners.ts';
 import { runOwedTests, runTreeChecks, selectProof, treeCheckSteps } from './dry-run.ts';
 import { holdSelection } from './selection-memory.ts';
 import { landingSelection, machineBudget, type StepRow } from './selection.ts';
@@ -656,8 +657,9 @@ ${midFileToolingFailure(failed)}`);
 /**
  * A run fixture's tree holding the real test-host and test-timing audits as
  * those steps' commands, committed clean, with `source` as one test file.
- * The timing lint's reviewed list is the real one, less the files this tree
- * does not hold, whose reviews would otherwise be missing sites.
+ * The timing lint's reviewed list and the host audit's kernel-wiring opt-ins
+ * are the real ones, less the files this tree does not hold, whose entries
+ * would otherwise be missing sites or stale opt-ins.
  */
 function auditTree(t: TestContext) {
   const f = fixture(t);
@@ -665,6 +667,10 @@ function auditTree(t: TestContext) {
   copyModuleClosure(["tooling/gate/test-host-audit.ts", "tooling/gate/test-timing.ts"], f.tree);
   writeFileSync(join(f.tree, "tooling/gate/test-timing-reviewed.ts"), `export type ReviewedTiming = {file:string;source:string;kind:string;reason:string;count:number};
 export const REVIEWED_TEST_TIMING: readonly ReviewedTiming[] = ${JSON.stringify(REVIEWED_TEST_TIMING.filter(row => existsSync(join(f.tree, row.file))))};\n`);
+  const wiring = Object.fromEntries(Object.entries(KERNEL_WIRING_TESTS).filter(([file]) => existsSync(join(f.tree, file))));
+  writeFileSync(join(f.tree, "tooling/gate/test-host-owners.ts"), `import type {HostReadKind,LiveFormKind} from './test-host-audit.ts';
+export const HOST_READ_OWNERS: Readonly<Record<string,{reason:string;kinds:readonly HostReadKind[];generatedKinds?:readonly HostReadKind[]}>> = ${JSON.stringify(HOST_READ_OWNERS)};
+export const KERNEL_WIRING_TESTS: Readonly<Record<string,{reason:string;kinds:readonly Exclude<LiveFormKind,'date'>[]}>> = ${JSON.stringify(wiring)};\n`);
   for (const dir of ["compiler", "runtime", "tooling/dry-run-case"]) mkdirSync(join(f.tree, dir), { recursive: true });
   writeFileSync(join(f.tree, ".gitignore"), "target/\n");
   f.control("test-host", `exec node ${JSON.stringify(join(f.tree, "tooling/gate/test-host-audit.ts"))}`);

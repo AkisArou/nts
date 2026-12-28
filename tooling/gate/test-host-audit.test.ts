@@ -13,6 +13,7 @@ import {commandObservationFixture} from './command-observations-fixture.ts';
 import {waitFor} from './test-wait.ts';
 import {installTestHost,poisonedTestEnvironment} from './test-host-bootstrap.ts';
 import {cgroupReadProblems} from './cgroup-read-audit.ts';
+import {KERNEL_WIRING_TESTS} from './test-host-owners.ts';
 
 test('cgroup reads follow fs aliases, path aliases, local walkers and generated launch code',()=>{
   const inspect=(source:string)=>inspectHostSource('tooling/new-reader.ts',source).cgroupReads;
@@ -45,6 +46,9 @@ test('every tooling test dependency closure obeys module ownership',()=>{
   const result=auditTestHost(fileURLToPath(new URL('../..',import.meta.url)));
   assert.deepEqual(result.problems,[],result.problems.join('\n'));
   assert.ok(result.closures.length>200);
+  // An opt-in naming a file the repository does not hold stays red: a deleted or renamed wiring test.
+  assert.deepEqual(kernelWiringProblems(result.reads,{...KERNEL_WIRING_TESTS,'tooling/gate/renamed-away.test.ts':{reason:'kernel subject',kinds:['live-observation']}}),
+    ['tooling/gate/renamed-away.test.ts: stale kernel-wiring opt-in: it uses no live-observation']);
 });
 
 test('raw manager calls in test commands and generated payloads spend per-file debt',t=>{
