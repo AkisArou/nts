@@ -51,6 +51,8 @@ test("a compiler change runs build, lint, tests and the tree checks; its suites 
   assert.deepEqual(names(s), ["build", "clippy", "old-paths", "rustfmt", "tests"]);
   assert.equal(why(s, "examples"), "not its own fixtures");
   assert.equal(why(s, "blockers"), "not its own fixtures");
+  const jvm = select([...owed, "jvm-verifies"], ["compiler/codegen/jvm/src/landing-example.rs"]);
+  assert.equal(why(jvm, "jvm-verifies"), "not its own fixtures");
   assert.equal(why(s, "typescript-c"), "sample not built yet");
   assert.equal(why(s, "test262-cases"), "sample not built yet");
   assert.equal(why(s, "integrity"), "after landing");
@@ -63,6 +65,8 @@ test("a fixture is checked by its own steps before it lands, on every backend", 
   const owedSteps = ["build", "clippy", "tests", "rustfmt", "old-paths", "outcomes", "integrity", "jvm-verifies"];
   const s = select(owedSteps, ["tests/outcomes/a-new-defect/src/main.ts", "tests/outcomes/a-new-defect/outcome.json"]);
   assert.ok(names(s).includes("outcomes"));
+  // The JVM verifies the fixture before it lands, as C and LLVM run it.
+  assert.ok(names(s).includes("jvm-verifies"));
   assert.equal(why(s, "integrity"), "after landing");
   const program = select(["build", "clippy", "tests", "examples", "llvm", "llvm-rc", "jvm", "rc", "expect-ir", "example-refusals", "integrity", "dex"],
     ["tests/programs/new-case/src/main.ts", "tests/programs/new-case/tsconfig.json"]);

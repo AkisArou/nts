@@ -347,7 +347,11 @@ export const LANDING = {
   "c-compiles": { form: "after" },
   types: { form: "after" },
   "provider-resolution-census": { form: "as-is" },
-  "jvm-verifies": { form: "after" },
+  // An outcomes fixture's JVM output verifies before it lands: a new fixture
+  // whose dispatch decline jvm-declines.known does not classify reddened the
+  // core twice in a day, and this step needs no program oracles, so it fits
+  // beside the fixed steps. Owed for any other reason, it runs after landing.
+  "jvm-verifies": { form: "fixtures", corpora: ["the outcomes"] },
   corpus: { form: "after" },
   "frontend-tsrs": { form: "after" },
   "react-sources": { form: "after" },
@@ -969,7 +973,9 @@ export const RULES = [
   {
     name: "an outcomes fixture",
     when: (p) => /^tests\/outcomes\//.test(p),
-    steps: ["outcomes", "integrity"],
+    // jvm-verifies reads every outcomes fixture (`--outcomes`): a fixture the
+    // JVM declines needs its jvm-declines.known row in the same commit.
+    steps: ["outcomes", "integrity", "jvm-verifies"],
     arms: [
       { kind: "hygiene", asks: "is the record a claim about main", run: "record it with NTS_BIN=<a clean main build> node tooling/conformance/outcomes-check.ts --record <name>" },
       { kind: "answers", asks: "is the defect specific to what the fixture names", run: "a control differing in one thing, measured" },

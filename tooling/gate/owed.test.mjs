@@ -2051,6 +2051,11 @@ test("documentation owes its two readers, not the gate", () => {
 
 test("the hand-written rules still decide what they name", () => {
   owes("tests/programs/strings/src/main.ts", ["examples", "llvm", "llvm-rc", "jvm", "rc"]);
+  // An outcomes fixture owes the JVM verifier, not only reaches it: the
+  // landing runs it on the fixture before it lands (LANDING's fixtures form).
+  const outcome = owes("tests/outcomes/a-new-defect/src/main.ts", ["outcomes", "jvm-verifies"]);
+  for (const step of ["outcomes", "jvm-verifies"]) assert.ok(outcome.includes(step), `an outcomes fixture should owe ${step}; owes ${outcome.join(" ")}`);
+  assert.deepEqual(policy.LANDING["jvm-verifies"], { form: "fixtures", corpora: ["the outcomes"] });
   owes("runtime/c/nts_runtime.h", ["tests", "bench-agree", "format"]);
   owes("compiler/core/src/hir/lower.rs", ["test262-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "jvm-verifies", "benches"]);
   // The JVM runtime owes the program step that runs it and the JVM's test262

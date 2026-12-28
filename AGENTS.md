@@ -34,7 +34,10 @@ streams.
 - A change to the compiler's core (`compiler/`, `runtime/c/`), the gate or the
   landing tools is read by the coordinator before it is submitted.
 - Report a compiler defect as a fixture (below), then an issue made with
-  `tooling/tasks/new.ts`, not as prose.
+  `tooling/tasks/new.ts`, not as prose. One that blocks nothing, in code that
+  never worked, is a comment with its fixture on its area's `kind:backlog`
+  batch issue instead; a wrong answer, crash, regression or flake is its own
+  issue.
 
 ## Your tree, and the shared checkout
 
@@ -88,7 +91,13 @@ checker is compiled into nts, and every tree shares the object store.
   select live sampling and wait for readiness. Run the runner under
   `systemd-run --user --unit=<name> --collect`, so a runner that outlives its
   test is stopped by name. Neither the machine's resources and queue nor the
-  tree's measured peaks decide a fixture's result.
+  tree's measured peaks decide a fixture's result. The test-host audit
+  ratchets the forms by which a test's verdict comes to depend on the
+  machine: the live date (`new Date()`), a wall bound other than
+  `TEST_HANG_MS`, and a `{kind:'live'}` observation. They are kept in
+  `tooling/gate/test-live-debt.json`, which only shrinks; a kernel-wiring
+  control opts in by name in `KERNEL_WIRING_TESTS`
+  (`tooling/gate/test-host-owners.ts`).
   On 2026-11-07 an inner run waited silently for host memory inside a gate
   run, and an orphaned runner spun a core in the tmux pane's own cgroup. On
   2026-11-11 a fixture with owned memory still waited on the real disk's floor
@@ -230,25 +239,56 @@ NTS_BIN="$pin" node tooling/gate/admit.ts --key typescript-records -- \
 
 Use the `NTS_BIN` experiment only as worker proof. Submit the run directory
 and pin with the commit. Before accepting the change for queueing, the task
-reviewer checks that `summary.json` reports the submitted SHA in
-`identities.commit` and zero in `identities.dirty`. The pin's
-`provenance.json` must have the same `sha`, with `clean: true`, `applied: null`
-and `binary_sha256` equal to the run's `identities.nts.sha256`. All four steps
+reviewer checks that `summary.json` reports the submitted SHA, or the commit
+the proof carries from (below), in `identities.commit` and zero in
+`identities.dirty`. The pin's `provenance.json` must have the same `sha`,
+with `clean: true`, `applied: null` and `binary_sha256` equal to the run's `identities.nts.sha256`. All four steps
 must report PASS in `summary.json`, and each backend log must show zero
 `CHANGED` and zero `REGRESSED`. Fix the cause of an outcome mismatch or
 confirm and re-record the outcome under the records policy, then prove the
 resulting commit. The full check submits its automatic record updates through
 the [Records workflow](docs/workflow.md#records).
 
-**A tooling-only change proves with both `node tooling/landing/check.ts <commit>
---dry-run` and `node tooling/landing/check.ts <commit> --owed-tests`**, without
-`inner.ts`. They run the owed tree checks and tooling tests at the commit in
-your clean pool tree. Tooling-only means every path is tooling TypeScript, a tooling script or
-docs; Rust under `tooling/` (any Cargo package's directory) is not. Its
-landing owes the tree checks and the tooling test files its change reaches
-(the tests whose declared imports and readers include a changed path), less
-the slow list in `tooling/gate/tooling-slow.json`, which only the full check
-runs.
+**Proofs carry across unchanged inputs** (owner, 2026-12-29). A proof run at
+an earlier commit A of the same task stands for the submitted commit B when
+`git diff --name-only A B` lists none of that proof's inputs. The diff
+compares the two trees, so a rebase onto a newer `main` brings main's changes
+into it. An empty diff, such as a reworded commit message, carries every
+proof: never rerun one for a reword. The inputs:
+
+- The TypeScript records, the five test262 records, hir-compare, native or
+  instance counts and `inner.ts` read every path except `docs/` and the
+  Markdown files at the root. That is the compiler, the runtime, every Rust
+  crate and Cargo file, `tests/`, `benchmarks/`, `results/`, `third_party/`,
+  `build/`, the toolchain pins and root configuration, and their drivers'
+  modules all over `tooling/`. The test is
+  `git diff --name-only A B -- . ':(exclude)docs' ':(exclude,glob)*.md'`
+  printing nothing.
+- Counts by group also read `docs/foundations/`, where each group's rows are
+  declared: for them `git diff --name-only A B -- docs/foundations` prints
+  nothing too.
+- The `third_party/` corpora that no commit carries (test262, the
+  TypeScript suite) are inputs too: a proof carries only while
+  `~/Projects/nts` supplies the same checkouts it ran against.
+
+The worker names each carried proof in its report with the run, A and the
+diff's output, and the reviewer checks them. A carried run and pin keep
+their own identities (`sha` A, `clean: true`): the checks above read A where
+they read the submitted SHA.
+
+**A tooling-only or docs-only change proves with its focused tests**, without
+`inner.ts` (owner, 2026-12-29). Tooling-only means every path is tooling
+TypeScript, a tooling script or docs; Rust under `tooling/` (any Cargo
+package's directory) is not. Its landing runs the tree checks and the tooling
+test files its change reaches (the tests whose declared imports and readers
+include a changed path), less the slow list in `tooling/gate/tooling-slow.json`,
+which only the full check runs. Neither form ever moves to the full check, so
+the landing check is where they run: a worker does not owe
+`node tooling/landing/check.ts <commit> --dry-run` or `--owed-tests` before
+submitting, and a reviewer does not ask for them. Both stay as tools, run in
+your clean pool tree at the commit: the dry run prints the selection and its
+estimate and names every red tree check, and `--owed-tests` runs the
+landing's tooling step, which helps after a refused landing.
 
 Before a change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust
 crate lands, run `node tooling/gate/inner.ts --no-agree`. It uses the gate's

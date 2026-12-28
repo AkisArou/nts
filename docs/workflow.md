@@ -110,6 +110,23 @@ follows; this page is the why and the whole picture.
 - **TypeScript record proof before submission.** For a task change that owes
   any TypeScript record step, the worker supplies the admitted pin run
   described in [AGENTS.md](../AGENTS.md) to the task reviewer.
+- **A proof follows its inputs, not the commit.** A proof run at an earlier
+  commit of the task carries to the submitted one when the diff between them
+  touches none of its inputs ([AGENTS.md](../AGENTS.md), "Proofs carry across
+  unchanged inputs"). A review round or a reword reruns only the proofs whose
+  inputs it changed; the worker lists the carried ones with their commit and
+  diff, and the reviewer checks them.
+- **Review asks once.** The first review lists every finding, ranked, each
+  marked blocking or non-blocking. Blocking is a correctness defect (a wrong
+  answer, crash, hang, unsound deletion or data loss), a broken AGENTS.md
+  rule, a proof that does not show what it claims, or a factual error that
+  changes a record's conclusion. Wording, style, naming, record phrasing or
+  numbers that change no conclusion, and extra tests that would be nice, are
+  non-blocking. A review whose findings are all non-blocking accepts, with
+  them as notes. A later round checks the earlier blocking findings against
+  the diff since the last reviewed commit, then reviews only that diff. It
+  raises a new blocking finding on unchanged code only for a correctness
+  defect, saying why the earlier rounds could not see it.
 - **Which agents** (Codex or Claude sessions, started by hand or by
   signalbox) is decided separately; this page does not depend on it.
 - **The coordinator** keeps the issues: it makes and slices them with
@@ -146,6 +163,16 @@ already maps them. Examples:
 
 A Chromium change never waits for the compiler's suites, and a compiler
 change never runs Chromium's.
+
+**A fixture is checked by its corpus's steps that fit.** An outcomes fixture
+owes `jvm-verifies`, which runs at landing (`LANDING`'s `fixtures` form): a
+fixture the JVM declines needs its `jvm-declines.known` row in the same
+commit. The program steps (`examples`, `llvm`, `llvm-rc`, `jvm`, `rc`,
+`outcomes`) need `program-oracles`, which captures the whole corpus and takes
+longer than the budget alone, so the selection moves them to the full check.
+A worker adding a `tests/programs/` or `tests/outcomes/` fixture runs those
+steps itself, with their policy rows (`verdict-policy.ts`,
+`jvm-declines.known`), before it reports the change.
 
 **Only a Rust input owes the Rust checks.** clippy, rustfmt and the Rust
 tests are owed by `compiler/`, `runtime/`, Rust sources, Cargo's manifests,
@@ -261,12 +288,14 @@ group CPU counters, or a runnable or uninterruptible thread restarts its
 window. An endpoint that stays silent and inactive is reported as an
 instrument failure naming its revision.
 
-**A tooling-only change proves with both `check.ts <commit> --dry-run` and
-`check.ts <commit> --owed-tests`**, without `inner.ts`. The dry run runs the
-owed tree checks (below). The owed-tests command runs the selected landing
-tooling files with the landing's slow-list deferrals on the same candidate,
-at agent rank. The landing runs its own tooling step.
-`inner.ts --no-agree` is for a
+**A tooling-only change proves with its focused tests**, without
+`inner.ts`. The landing runs every tree check it owes and its owed tooling
+files: both forms are fixed, so the selection never moves them to the full
+check, and a worker owes neither `check.ts <commit> --dry-run` nor
+`--owed-tests` before submitting. They remain tools for diagnosis: the dry
+run runs the owed tree checks (below), and the owed-tests command runs the
+selected landing tooling files with the landing's slow-list deferrals on the
+same candidate, at agent rank. `inner.ts --no-agree` is for a
 change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust crate.
 
 The decisions log is append-only: dated entries go at its end, and a correction
@@ -636,7 +665,8 @@ cost keeps them under ten minutes, moving the costliest deferrable ones to
 the full check. `node tooling/landing/check.ts <commit> --dry-run` prints the
 landing steps, the deferred ones and the estimate for the landing candidate.
 
-**A dry run runs the owed tree checks.** The landing steps a change owes
+**A dry run runs the owed tree checks.** It is optional: the landing runs
+the same steps. The landing steps a change owes
 whose step-table row is `treeOnly` run in the dry run. This includes the
 tooling diagnostic inventory check and the other checks that need no compiler build.
 Both worker proofs use accepted `main` to orchestrate replay, admission,
@@ -750,10 +780,11 @@ the coordinator reviews diffs that touch the compiler's core, the gate or
 the landing tools. The task reviewer verifies the worker's TypeScript record
 proof for any task submission that owes a TypeScript record step. The
 reviewer checks that the run was made from a clean checkout of the submitted
-commit and that the clean pin's provenance names that commit and matches the
-run's compiler digest. The reviewer requires PASS for `typescript-oracles`,
-`typescript-c`, `typescript-llvm` and `typescript-jvm`, and zero `CHANGED`
-and zero `REGRESSED` in each backend log. The full check submits its automatic
+commit, or of the earlier commit it carries from, and that the clean pin's
+provenance names that commit and matches the run's compiler digest. The
+reviewer requires PASS for `typescript-oracles`, `typescript-c`,
+`typescript-llvm` and `typescript-jvm`, and zero `CHANGED` and zero
+`REGRESSED` in each backend log. The full check submits its automatic
 record updates through the [Records workflow](#records).
 
 **Outside contributions land the same way.** Pull requests from other agents
@@ -3437,6 +3468,14 @@ the first node task.
   record updates through the [Records workflow](#records).
   [Decision record](records/notebooks/decisions-log.md#typescript-records-are-a-worker-proof-12-01)
 
+- **Proofs carry across unchanged inputs, and review asks once** (12-29). A
+  proof stands for a later commit of its task when the diff between them
+  touches none of its inputs, an empty diff carrying every proof. The first
+  review lists every finding, ranked and marked blocking or non-blocking; a
+  later round reviews only the diff since the last reviewed commit. An
+  outcomes fixture's `jvm-verifies` runs at landing.
+  [Decision record](records/notebooks/decisions-log.md#proofs-carry-across-unchanged-inputs-12-29)
+
 - **Cargo data is attributed to its readers.** A Rust include names its
   exact file. A non-Rust file in a tooling package owes Rust checks through
   its build or runtime reader. Cargo's default package watch still applies
@@ -4788,11 +4827,11 @@ death; an absent timestamp remains explicit after forced termination.
   `test-timing`, rather than a whole-tree assertion inside the tooling suite
   ([log](records/notebooks/decisions-log.md#a-dry-run-runs-the-owed-tree-checks-11-29)).
 
-- **Tooling changes prove their owed tests before landing.** The worker runs
-  `--dry-run` for the tree audits and `--owed-tests` for the landing's tooling
-  selection, with its slow-list deferrals and scoped runner. Both proofs run
-  at agent rank. The landing runs its own tooling step
-  ([log](records/notebooks/decisions-log.md#tooling-changes-prove-their-owed-tests-before-landing-12-03)).
+- **The landing check is a tooling change's tree and test proof** (12-29).
+  The landing runs every owed tree check and the owed tooling files, which
+  never move to the full check, so a worker submits with its focused tests.
+  `--dry-run` and `--owed-tests` are diagnosis tools at agent rank
+  ([log](records/notebooks/decisions-log.md#the-landing-check-is-a-tooling-changes-tree-and-test-proof-12-29)).
 
 - **A step is forecast by its whole peak at full width, and a nested run by
   what its own line counts** (12-18). An elastic step's per-token peak times

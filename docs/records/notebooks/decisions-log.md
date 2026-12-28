@@ -6741,3 +6741,48 @@ extra CPU per direct `nts_*` call site spans 1.42×.
 | clbg-k-nucleotide | 45,904 | 0.346728 | 162 | 2,140.296 |
 
 [Measurement record](../native-thinlto-isa-proof-1837.md)
+
+## Proofs carry across unchanged inputs (12-29)
+
+For #1846 the owner approved on 2026-12-29 three workflow changes from the
+coordinator's report of 12-28. A proof run at an earlier commit of a task
+carries to the submitted commit when `git diff --name-only` between them
+touches none of the proof's inputs; an empty diff, such as a reword, carries
+every proof. The heavy proofs (the TypeScript and test262 records,
+hir-compare, counts and `inner.ts`) read every path outside `docs/` and the
+root's Markdown files, counts by group also `docs/foundations/`; the list was
+checked against the static import closure of their drivers, whose only
+`docs/` readers are the scratch keeper (no verdict) and the benchmark groups.
+
+The first review lists every finding, ranked and marked blocking or
+non-blocking, and a review with only non-blocking findings accepts; later
+rounds review only the diff since the last reviewed commit. Minor defects in
+code that never worked go to one `kind:backlog` batch issue per area.
+
+From 12-14 to 12-28 about a fifth of tasks took three or more review rounds,
+each rerunning every exact-commit proof. Since 12-22, core runs went red on
+`jvm` or `jvm-verifies` five times, from two fixtures: a `tests/programs/`
+fixture added with a compiler change (`81651a5f5709`) and a `tests/outcomes/`
+fixture added alone (`b0f4b864bd12`), whose dispatch decline had no
+`jvm-declines.known` row. An outcomes fixture now owes `jvm-verifies` at
+landing, which needs no program oracles. The program steps, `jvm` among
+them, need `program-oracles`, which the landing record measured at 1,158 s
+wall for the whole corpus, more than the budget alone. A dry run of a sample
+fixture change at `a8966cc85f` deferred them over the budget, with the fixed
+`tests` step alone at 10.4 minutes. Running `jvm` at landing needs the
+oracle capture and its consumers scoped to the changed fixtures, which no
+landing scope does yet. [Workflow](../../workflow.md#decisions)
+
+## The landing check is a tooling change's tree and test proof (12-29)
+
+For #1846 the coordinator, under the owner's approval of the day, retired the
+worker proofs of [12-03](#tooling-changes-prove-their-owed-tests-before-landing-12-03).
+`check.ts --dry-run` runs `treeCheckSteps`, the `treeOnly` members of the
+landing's own `landingSteps`; `--owed-tests` runs the landing's `tooling`
+step with the same scope. The landing service runs every step of
+`landingSteps`, and the `tree` and `as-is` forms never move to the full
+check, so no tree check or owed tooling test is covered by the two commands
+alone. #1844's worker queued about two hours over three attempts for a dry
+run, and #1841's more than 34 minutes, before the landing ran the same
+steps at its own rank. Both commands remain diagnosis tools.
+[Workflow](../../workflow.md#decisions)
