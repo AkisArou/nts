@@ -3656,6 +3656,13 @@
       }
     },
     {
+      "source": "compiler/codegen/jvm/src/builder/slots.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/jvm/src/closures.rs",
       "declarations": {
         "imports": [],

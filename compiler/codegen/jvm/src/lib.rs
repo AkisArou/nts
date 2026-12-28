@@ -280,10 +280,9 @@ fn emit_program(
     // exports it, for the reason the C backend makes it `static`: a name
     // outside the program is a name something outside can collide with.
     for (at, global) in program.globals.iter().enumerate() {
-        let Some(descriptor) = types::descriptor(
-            types::Shape::packaged(program, package).global(at),
-            &global.ty,
-        ) else {
+        let Some(descriptor) =
+            program.global_descriptor(types::Shape::packaged(program, package), at)
+        else {
             diagnostics.push(Diagnostic::error(
                 "NTS4002",
                 format!(
@@ -1931,7 +1930,7 @@ fn thrown_message_method(
     };
     let class = builder.name.clone();
     let owner = types::class_name(package, layout);
-    let field = hierarchy::field_name(program, layout, field as usize).ok_or_else(|| {
+    let name = hierarchy::field_name(program, layout, field as usize).ok_or_else(|| {
         Diagnostic::error(
             "NTS4009",
             format!(
@@ -1941,9 +1940,24 @@ fn thrown_message_method(
             origin.location,
         )
     })?;
+    // The symbolic reference qualifies the read with the receiver's type.
+    // An inherited slot's declaring class decides its physical descriptor.
+    let carrier = hierarchy::resolved_field(program, layout, field as usize).is_some_and(|field| {
+        program
+            .slot_strings
+            .field(program, field.owner, field.index)
+    });
+    let descriptor = if carrier {
+        builder::slots::DESCRIPTOR
+    } else {
+        "Ljava/lang/String;"
+    };
     let mut code = Code::new(vec![VType::Object(class)], 1);
     code.load(origin, Kind::Ref, 0);
-    code.get_field(origin, pool, &owner, &field, "Ljava/lang/String;");
+    code.get_field(origin, pool, &owner, &name, descriptor);
+    if carrier {
+        builder::slots::snapshot(&mut code, pool, origin);
+    }
     code.ret(origin, Some(Kind::Ref));
     let rendered = code.finish(pool).map_err(|error| {
         Diagnostic::error(

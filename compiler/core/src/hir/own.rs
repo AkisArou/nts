@@ -856,7 +856,6 @@ fn classify(
             foreign_counts: summaries.foreign_counts,
             exit: summaries.exit,
             settled_globals: &summaries.settled_globals,
-            effects: &summaries.effects,
         };
         // Read once, by the first value in the block that asks.
         let windows = std::cell::OnceCell::new();
@@ -2793,16 +2792,15 @@ fn slot_ownership(
     // their own, even though all their reads precede the overwrite.
     settle(&mut crossing);
     let mut take_pairs = if has_loads {
-        let around = Surroundings {
+        let around = Takes {
             live,
-            mutates: &summaries.mutates,
-            mutating_slots: &summaries.mutating_slots,
-            foreign_counts: summaries.foreign_counts,
             exit: summaries.exit,
             settled_globals: &summaries.settled_globals,
             effects: &summaries.effects,
+            harmless: &summaries.harmless,
+            appends: None,
         };
-        taking(func, layouts, &summaries.harmless, &around)
+        taking(func, layouts, &around)
     } else {
         rustc_hash::FxHashMap::default()
     };
@@ -3304,8 +3302,6 @@ struct Surroundings<'a> {
     exit: Exit,
     /// The globals whose one write ends no borrow ([`settled_globals`]).
     settled_globals: &'a rustc_hash::FxHashSet<u32>,
-    /// What each operation may load and store ([`super::slot_effects`]).
-    effects: &'a super::slot_effects::SlotEffects,
 }
 
 /// The operations `func`'s blocks hold: what it does, where its value arena
@@ -3895,6 +3891,258 @@ enum Slot {
     Global(u32),
 }
 
+struct Takes<'a> {
+    live: &'a liveness::Liveness,
+    exit: Exit,
+    settled_globals: &'a rustc_hash::FxHashSet<u32>,
+    effects: &'a super::slot_effects::SlotEffects,
+    harmless: &'a rustc_hash::FxHashSet<String>,
+    /// Loads whose append leaves the slot intact on refusal.
+    appends: Option<&'a rustc_hash::FxHashMap<ValueId, ValueId>>,
+}
+
+impl Takes<'_> {
+    fn append_refused(&self, func: &Func, from: BlockId, to: BlockId, load: ValueId) -> bool {
+        self.appends
+            .and_then(|appends| appends.get(&load))
+            .is_some_and(|append| proves_null(func, from, to.0 as usize).contains(append))
+    }
+}
+
+/// One linear append whose result goes back to the slot that supplied its left
+/// operand. A carrier may mutate on success if refusal leaves it intact.
+#[derive(Clone, Copy, Debug)]
+pub struct SlotAppend {
+    pub load: ValueId,
+    pub append: ValueId,
+    pub store: ValueId,
+    /// The store cannot receive the refused result of the append.
+    pub store_on_success: bool,
+    block: usize,
+}
+
+/// Slot effects shared by the append and scalar-read proofs.
+pub struct StringSlotProof<'a> {
+    transfers: rustc_hash::FxHashMap<&'a str, Vec<SlotAppend>>,
+    effects: Option<super::slot_effects::SlotEffects>,
+}
+
+impl std::fmt::Debug for StringSlotProof<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("StringSlotProof")
+            .field("transfers", &self.transfers)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Prove slot transfers for a backend that snapshots every other read. Unlike
+/// reference counting, that backend can abandon a refused append even when
+/// execution resumes: the slot still holds the old contents.
+#[must_use]
+pub fn string_slot_appends(program: &Program) -> StringSlotProof<'_> {
+    let mut effects = None;
+    let no_globals = rustc_hash::FxHashSet::default();
+    let no_calls = rustc_hash::FxHashSet::default();
+    let mut transfers = rustc_hash::FxHashMap::default();
+    for func in &program.funcs {
+        let mut candidates = append_stores(func);
+        if candidates.is_empty() {
+            continue;
+        }
+        let appends = candidates
+            .iter()
+            .map(|one| (one.load, one.append))
+            .collect();
+        let Ok(live) = liveness::analyze(func) else {
+            continue;
+        };
+        let around = Takes {
+            live: &live,
+            exit: Exit::Unknown,
+            settled_globals: &no_globals,
+            effects: effects.get_or_insert_with(|| super::slot_effects::SlotEffects::of(program)),
+            harmless: &no_calls,
+            appends: Some(&appends),
+        };
+        let pairs = taking(func, &program.layouts, &around);
+        candidates.retain(|one| pairs.get(&one.store) == Some(&one.load));
+        if !candidates.is_empty() {
+            let incoming = super::loops::predecessors(func);
+            for one in &mut candidates {
+                one.store_on_success =
+                    !super::string_limit::may_refuse(program.string_limit, func, one.append)
+                        || (one.block != 0
+                            && !func.blocks[one.block].ops.contains(&one.append)
+                            && !incoming[one.block].is_empty()
+                            && incoming[one.block].iter().all(|(from, _)| {
+                                append_succeeded_on_edge(func, *from, one.block, one.append)
+                            }));
+            }
+            transfers.insert(func.name.as_str(), candidates);
+        }
+    }
+    StringSlotProof { transfers, effects }
+}
+
+impl StringSlotProof<'_> {
+    #[must_use]
+    pub fn appends(&self, func: &Func) -> &[SlotAppend] {
+        self.transfers
+            .get(func.name.as_str())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Loads used only for scalar observations before any possible change to
+    /// their storage. An append changes the carrier at the concatenation,
+    /// which can precede the HIR store.
+    #[must_use]
+    pub fn measurements(
+        &self,
+        func: &Func,
+        eligible: impl Fn(ValueId) -> bool,
+    ) -> rustc_hash::FxHashSet<ValueId> {
+        let Some(effects) = &self.effects else {
+            return rustc_hash::FxHashSet::default();
+        };
+        let storage = |load| match func.value(load).kind {
+            OpKind::GlobalGet(global) => Some(super::slot_effects::Key::Global(global)),
+            OpKind::FieldGet { object, field } => Some(effects.field(func, object, field)),
+            _ => None,
+        };
+        let mut measured = rustc_hash::FxHashSet::default();
+        let mut snapshots = rustc_hash::FxHashSet::default();
+        for block in &func.blocks {
+            for &value in &block.ops {
+                match &func.value(value).kind {
+                    OpKind::Length(of) | OpKind::StringUnitAt { string: of, .. } => {
+                        if eligible(*of) {
+                            measured.insert(*of);
+                        }
+                    }
+                    other => snapshots.extend(super::operands_of(other)),
+                }
+            }
+            snapshots.extend(super::operands_of_terminator(&block.terminator));
+        }
+        measured.retain(|load| !snapshots.contains(load));
+        if measured.is_empty() {
+            return measured;
+        }
+        let Ok(live) = liveness::analyze(func) else {
+            return rustc_hash::FxHashSet::default();
+        };
+        let mutations: rustc_hash::FxHashMap<_, _> = self
+            .appends(func)
+            .iter()
+            .filter_map(|one| Some((one.append, storage(one.load)?)))
+            .collect();
+        measured.retain(|&load| {
+            let Some(slot) = storage(load) else {
+                return false;
+            };
+            func.blocks.iter().enumerate().all(|(at, block)| {
+                let id = BlockId(u32::try_from(at).expect("HIR block index"));
+                let start = if live.live_in(id).contains(&load) {
+                    0
+                } else if let Some(position) = block.ops.iter().position(|&op| op == load) {
+                    position + 1
+                } else {
+                    return true;
+                };
+                block
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .all(|(position, &op)| {
+                        let writes = effects.access(func, op).stores;
+                        let appends = mutations.get(&op).is_some_and(|&key| {
+                            effects.reaches(&super::slot_effects::Reach::One(key), slot)
+                        });
+                        (!appends && !effects.reaches(&writes, slot))
+                            || dies_at(func, &live, at, position, load)
+                    })
+            })
+        });
+        measured
+    }
+}
+
+/// A store reached only by the success edge of the append's refusal test can
+/// leave the carrier in its slot. Other paths may still need to store null.
+fn append_succeeded_on_edge(func: &Func, from: BlockId, to: usize, append: ValueId) -> bool {
+    let super::Terminator::Branch {
+        then_target,
+        else_target,
+        ..
+    } = func.blocks[from.0 as usize].terminator
+    else {
+        return false;
+    };
+    let other = match (then_target.0 as usize == to, else_target.0 as usize == to) {
+        (true, false) => else_target,
+        (false, true) => then_target,
+        _ => return false,
+    };
+    proves_null(func, from, other.0 as usize).contains(&append)
+}
+
+fn append_stores(func: &Func) -> Vec<SlotAppend> {
+    let stores: Vec<_> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(block, content)| content.ops.iter().map(move |&store| (block, store)))
+        .filter_map(|(block, store)| {
+            let (OpKind::GlobalSet { value: append, .. } | OpKind::FieldSet { value: append, .. }) =
+                func.value(store).kind
+            else {
+                return None;
+            };
+            let OpKind::Binary {
+                op: super::BinOp::Concat,
+                lhs: load,
+                ..
+            } = func.value(append).kind
+            else {
+                return None;
+            };
+            (func.value(load).ty == HirType::Managed(ManagedType::String)
+                && matches!(
+                    func.value(load).kind,
+                    OpKind::GlobalGet(_) | OpKind::FieldGet { .. }
+                ))
+            .then_some(SlotAppend {
+                load,
+                append,
+                store,
+                store_on_success: false,
+                block,
+            })
+        })
+        .collect();
+    if stores.is_empty() {
+        return stores;
+    }
+    let mut uses = vec![0u32; func.values.len()];
+    for block in &func.blocks {
+        for op in block.ops.iter().map(|&id| func.value(id)) {
+            if super::string_limit::refused(func, op).is_none() {
+                for value in super::operands_of(&op.kind) {
+                    uses[value.0 as usize] += 1;
+                }
+            }
+        }
+        for value in super::operands_of_terminator(&block.terminator) {
+            uses[value.0 as usize] += 1;
+        }
+    }
+    stores
+        .into_iter()
+        .filter(|one| uses[one.load.0 as usize] == 1 && uses[one.append.0 as usize] == 1)
+        .collect()
+}
+
 /// The pending takes that reach a block, agreed across every way in.
 ///
 /// A predecessor must either carry the take, or say the value is not there on
@@ -3913,7 +4161,7 @@ fn arriving_at(
     rank: &[usize],
     leaving: &[rustc_hash::FxHashMap<Slot, ValueId>],
     known_absent: &[rustc_hash::FxHashSet<ValueId>],
-    exit: Exit,
+    around: &Takes<'_>,
 ) -> rustc_hash::FxHashMap<Slot, ValueId> {
     let mut ways_in = Vec::with_capacity(incoming[at].len());
     for (from, _) in &incoming[at] {
@@ -3952,12 +4200,13 @@ fn arriving_at(
                         // read the slot, which would still name what the take
                         // moved out -- and an append that refused past the
                         // length limit has already given that up.
-                        (exit == Exit::Terminates
+                        (around.exit == Exit::Terminates
                             && func.blocks.get(to.0 as usize).is_some_and(|block| {
                                 matches!(block.terminator, super::Terminator::Unreachable)
                             }))
                             || proves_null(func, *from, to.0 as usize).contains(*pending)
                             || known_absent[before].contains(*pending)
+                            || around.append_refused(func, *from, *to, **pending)
                     })
                 })
                 .map(|(slot, pending)| (*slot, *pending))
@@ -4015,8 +4264,7 @@ fn arriving_at(
 fn taking(
     func: &Func,
     layouts: &[Layout],
-    harmless: &rustc_hash::FxHashSet<String>,
-    around: &Surroundings<'_>,
+    around: &Takes<'_>,
 ) -> rustc_hash::FxHashMap<ValueId, ValueId> {
     let mut pairs = rustc_hash::FxHashMap::default();
     let incoming = super::loops::predecessors(func);
@@ -4044,15 +4292,7 @@ fn taking(
         // That is the whole of `popDiskFrom`: read `slots[at]`, return early if
         // it is null, and otherwise overwrite the slot in the block after the
         // branch. See `arriving_at`.
-        let mut held = arriving_at(
-            func,
-            at,
-            &incoming,
-            &rank,
-            &leaving,
-            &known_absent,
-            around.exit,
-        );
+        let mut held = arriving_at(func, at, &incoming, &rank, &leaving, &known_absent, around);
         for (position, &value) in block.ops.iter().enumerate() {
             let kind = &func.values[value.0 as usize].kind;
             // A store gives the slot it overwrites to the most recent load of
@@ -4085,7 +4325,7 @@ fn taking(
                 } => pair(&mut held, &mut pairs, Slot::Global(*global), value, *stored),
                 _ => {}
             }
-            ends_takes(func, harmless, around, &mut held, (at, position), value);
+            ends_takes(func, around, &mut held, (at, position), value);
             match kind {
                 OpKind::FieldGet { object, field, .. } => {
                     if counted(func, layouts, value) {
@@ -4153,8 +4393,7 @@ fn taking(
 /// unless the program ends there.
 fn ends_takes(
     func: &Func,
-    harmless: &rustc_hash::FxHashSet<String>,
-    around: &Surroundings<'_>,
+    around: &Takes<'_>,
     held: &mut rustc_hash::FxHashMap<Slot, ValueId>,
     (at, position): (usize, usize),
     op: ValueId,
@@ -4170,7 +4409,7 @@ fn ends_takes(
         OpKind::Call {
             callee: super::Callee::Direct(name),
             ..
-        } if harmless.contains(name)
+        } if around.harmless.contains(name)
     );
     let calls = matches!(kind, OpKind::Call { .. });
     held.retain(|slot, taken| {
@@ -6131,7 +6370,6 @@ mod tests {
             foreign_counts: summaries.foreign_counts,
             exit: summaries.exit,
             settled_globals: &settled,
-            effects: &summaries.effects,
         };
         let ends = |kind: OpKind| super::Ends::of(&kind, &around);
         let (object, value) = (ValueId(0), ValueId(1));

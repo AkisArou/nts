@@ -21,6 +21,7 @@ use nts_jvm_emitter::code::{Code, Label};
 use nts_jvm_emitter::{Compare, Kind, Pool, insn};
 
 use crate::body::{Emitter, Placed, RUNTIME, comparison, refuse};
+use crate::builder::slots::WriteBack;
 use crate::program_runtime::{NORMALIZE, NORMALIZE_COMPAT};
 use crate::types::{self, ArrayGrowth};
 
@@ -1983,7 +1984,7 @@ impl Emitter<'_> {
             }
 
             OpKind::GlobalGet(_) | OpKind::GlobalSet { .. } => {
-                self.global(code, pool, &op.kind, &origin)?
+                self.global(code, pool, value, &op.kind, &origin)?
             }
 
             OpKind::Call { callee, args, .. } => {
@@ -2144,6 +2145,7 @@ impl Emitter<'_> {
         &mut self,
         code: &mut Code,
         pool: &mut Pool,
+        value: ValueId,
         kind: &OpKind,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<Placed, Diagnostic> {
@@ -2160,8 +2162,7 @@ impl Emitter<'_> {
         let Some(entry) = self.program.globals.get(index as usize) else {
             return Err(refuse(self.func, "a global this program does not declare"));
         };
-        let Some(descriptor) = types::descriptor(self.shape.global(index as usize), &entry.ty)
-        else {
+        let Some(descriptor) = self.program.global_descriptor(self.shape, index as usize) else {
             return Err(refuse(self.func, "a global of unrepresentable type"));
         };
         let name = self.program.global_field(index as usize).to_owned();
@@ -2182,31 +2183,15 @@ impl Emitter<'_> {
         // carries. Two bound classes with one simple name would be ambiguous,
         // and ambiguity is refused rather than guessed -- picking the first
         // would be a wrong field that loads.
-        let foreign_static = {
-            let (class, member) = entry.name.split_once('.').unwrap_or(("", ""));
-            let mut hits = self.program.foreign.iter().filter(|(key, row)| {
-                matches!(row.kind, nts_core::hir::runtime::ForeignKind::StaticField)
-                    && key.split_once(':').is_some_and(|(head, _)| {
-                        head.rsplit_once('.').is_some_and(|(owner, name)| {
-                            name == member
-                                && (owner == class || owner.ends_with(&format!("/{class}")))
-                        })
-                    })
-            });
-            match (hits.next(), hits.next()) {
-                (Some((key, _)), None) => Some(key.clone()),
-                (Some(_), Some(_)) => {
-                    return Err(refuse(
-                        self.func,
-                        &format!(
-                            "the bound static `{}`, which more than one binding row names",
-                            entry.name
-                        ),
-                    ));
-                }
-                _ => None,
-            }
-        };
+        let foreign_static = self.program.foreign_static(&entry.name).map_err(|()| {
+            refuse(
+                self.func,
+                &format!(
+                    "the bound static `{}`, which more than one binding row names",
+                    entry.name
+                ),
+            )
+        })?;
         if let Some(key) = foreign_static {
             let Some((head, field)) = key.split_once(':') else {
                 return Err(refuse(
@@ -2241,6 +2226,9 @@ impl Emitter<'_> {
             );
             if matches!(entry.ty, HirType::Managed(ManagedType::Array(_))) {
                 self.narrow_result(code, pool, &entry.ty, &descriptor, origin)?;
+            }
+            if descriptor == crate::builder::slots::DESCRIPTOR && !self.holds_slot_string(value) {
+                crate::builder::slots::snapshot(code, pool, origin);
             }
             return Ok(Placed::OnStack);
         };
@@ -2303,8 +2291,23 @@ impl Emitter<'_> {
             }
             self.assignable_types(&held, &entry.ty)?;
         }
-        self.load(code, pool, stored)?;
-        self.cast_for_storage(code, pool, stored, &descriptor, origin);
+        let complete = match self.slot_writeback(value) {
+            Some(WriteBack::Omit) => return Ok(Placed::Stored),
+            Some(WriteBack::RefusalOnly) => {
+                Some(self.skip_successful_slot_store(code, pool, stored, origin)?)
+            }
+            None => None,
+        };
+        if complete.is_some() {
+            code.const_null(origin);
+        } else {
+            self.load(code, pool, stored)?;
+            if descriptor == crate::builder::slots::DESCRIPTOR {
+                crate::builder::slots::seed(code, pool, origin);
+            } else {
+                self.cast_for_storage(code, pool, stored, &descriptor, origin);
+            }
+        }
         code.put_static(
             origin,
             pool,
@@ -2312,6 +2315,9 @@ impl Emitter<'_> {
             &name,
             &descriptor,
         );
+        if let Some(complete) = complete {
+            code.bind(complete);
+        }
         Ok(Placed::Stored)
     }
 
@@ -3176,7 +3182,9 @@ impl Emitter<'_> {
                 code.dup(origin);
             }
             code.get_field(origin, pool, &owner, &name, &descriptor);
-            if matches!(declared, HirType::Managed(ManagedType::Array(_))) {
+            if descriptor == crate::builder::slots::DESCRIPTOR {
+                crate::builder::slots::snapshot(code, pool, origin);
+            } else if matches!(declared, HirType::Managed(ManagedType::Array(_))) {
                 self.narrow_result(code, pool, &declared, &descriptor, origin)?;
             }
             code.store(origin, kind, slot);
@@ -3239,7 +3247,12 @@ impl Emitter<'_> {
                 code.dup(origin);
             }
             self.load(code, pool, stored)?;
-            self.cast_for_storage(code, pool, stored, &descriptor, origin);
+            if descriptor == crate::builder::slots::DESCRIPTOR {
+                self.cast_for_storage(code, pool, stored, "Ljava/lang/String;", origin);
+                crate::builder::slots::seed(code, pool, origin);
+            } else {
+                self.cast_for_storage(code, pool, stored, &descriptor, origin);
+            }
             code.put_field(origin, pool, &owner, &name, &descriptor);
             if let Some(defined) = defined {
                 code.load(origin, Kind::Int, self.flag_slot(stored)?);
@@ -5515,9 +5528,16 @@ impl Emitter<'_> {
 
             // An accumulator's length is the builder's: `StringBuilder` counts
             // UTF-16 units, as JavaScript does, and reading it copies nothing.
-            OpKind::Length(of) if self.accumulated.contains(of) => {
+            OpKind::Length(of)
+                if self.accumulated.contains(of) || self.measures_slot_string(*of) =>
+            {
                 self.load_held(code, pool, *of)?;
-                code.invoke_virtual(origin, pool, crate::builder::BUILDER, "length", "()I");
+                let owner = if self.measures_slot_string(*of) {
+                    crate::builder::slots::CLASS
+                } else {
+                    crate::builder::BUILDER
+                };
+                code.invoke_virtual(origin, pool, owner, "length", "()I");
                 self.adapt_to(code, Kind::Int, value, origin)?;
                 Ok(Placed::OnStack)
             }
@@ -5717,8 +5737,9 @@ impl Emitter<'_> {
             } => {
                 // A unit read observes the held accumulator directly. Materialising
                 // it here would copy the whole string for every read in a loop.
+                let slot = self.measures_slot_string(*string);
                 let accumulated = self.accumulated.contains(string);
-                if accumulated {
+                if accumulated || slot {
                     self.load_held(code, pool, *string)?;
                 } else {
                     self.load(code, pool, *string)?;
@@ -5730,7 +5751,7 @@ impl Emitter<'_> {
                         pool,
                         RUNTIME,
                         "charCodeAt",
-                        if accumulated {
+                        if accumulated || slot {
                             "(Ljava/lang/CharSequence;D)D"
                         } else {
                             "(Ljava/lang/String;D)D"
@@ -5739,7 +5760,9 @@ impl Emitter<'_> {
                     self.adapt(code, Kind::Double, ty, origin)?;
                 } else {
                     self.push_as(code, pool, *index, Kind::Int, origin)?;
-                    let owner = if accumulated {
+                    let owner = if slot {
+                        crate::builder::slots::CLASS
+                    } else if accumulated {
                         crate::builder::BUILDER
                     } else {
                         types::STRING
@@ -5899,11 +5922,14 @@ impl Emitter<'_> {
             ));
         };
         let mut resolved = self.field_ref_of(id, field)?;
-        if let Some(face) = self.split_type(id)
-            && let Some(descriptor) =
+        if let Some(face) = self.split_type(id) {
+            if let Some(descriptor) =
                 crate::field_storage::array_accessor_descriptor(self.shape, face, field)
-        {
-            resolved.2 = descriptor;
+            {
+                resolved.2 = descriptor;
+            } else if resolved.2 == crate::builder::slots::DESCRIPTOR {
+                "Ljava/lang/String;".clone_into(&mut resolved.2);
+            }
         }
         // **A bound class has no fields of ours, and this is where that stops
         // being true.** A foreign layout is deliberately field-less -- the
@@ -6163,11 +6189,10 @@ impl Emitter<'_> {
                     self.func,
                     value,
                 );
-                // An accumulator is already a builder, and `append` returns the
-                // same builder -- so the result of the concatenation is the
-                // receiver and the store that follows writes the reference back
-                // to its own slot. See `builder` for what makes that invisible.
-                if self.accumulated.contains(&lhs) {
+                // A successful append returns the same builder or slot carrier.
+                // A carrier stays in its field or module binding throughout.
+                let slot = self.slot_load(lhs);
+                if self.accumulated.contains(&lhs) || slot {
                     // `out += String.fromCharCode(c)` builds a one-character
                     // string, appends it, and drops it. Where nothing else
                     // reads that string it is the whole cost of the append: on
@@ -6184,42 +6209,67 @@ impl Emitter<'_> {
                         self.load_held(code, pool, lhs)?;
                         self.push_as(code, pool, unit, Kind::Double, &origin)?;
                         if within {
-                            self.within(
+                            let (owner, descriptor) = if slot {
+                                (
+                                    crate::builder::slots::CLASS,
+                                    "(Lnts/rt/NtsStringSlot;DI)Lnts/rt/NtsStringSlot;",
+                                )
+                            } else {
+                                (
+                                    RUNTIME,
+                                    "(Ljava/lang/StringBuilder;DI)Ljava/lang/StringBuilder;",
+                                )
+                            };
+                            self.within_on(
                                 code,
                                 pool,
                                 &origin,
-                                "appendCharCodeWithin",
-                                "(Ljava/lang/StringBuilder;DI)Ljava/lang/StringBuilder;",
+                                (owner, "appendCharCodeWithin", descriptor),
                             );
                         } else {
-                            code.invoke_static(
-                                &origin,
-                                pool,
-                                RUNTIME,
-                                "appendCharCode",
-                                "(Ljava/lang/StringBuilder;D)Ljava/lang/StringBuilder;",
-                            );
+                            let (owner, descriptor) = if slot {
+                                (
+                                    crate::builder::slots::CLASS,
+                                    "(Lnts/rt/NtsStringSlot;D)Lnts/rt/NtsStringSlot;",
+                                )
+                            } else {
+                                (
+                                    RUNTIME,
+                                    "(Ljava/lang/StringBuilder;D)Ljava/lang/StringBuilder;",
+                                )
+                            };
+                            code.invoke_static(&origin, pool, owner, "appendCharCode", descriptor);
                         }
                         return Ok(Some(Placed::OnStack));
                     }
                     self.load_held(code, pool, lhs)?;
                     self.load(code, pool, rhs)?;
                     if within {
-                        self.within(
-                            code,
-                            pool,
-                            &origin,
-                            "appendWithin",
-                            "(Ljava/lang/StringBuilder;Ljava/lang/String;I)Ljava/lang/StringBuilder;",
-                        );
+                        let (owner, descriptor) = if slot {
+                            (
+                                crate::builder::slots::CLASS,
+                                "(Lnts/rt/NtsStringSlot;Ljava/lang/String;I)Lnts/rt/NtsStringSlot;",
+                            )
+                        } else {
+                            (
+                                RUNTIME,
+                                "(Ljava/lang/StringBuilder;Ljava/lang/String;I)Ljava/lang/StringBuilder;",
+                            )
+                        };
+                        self.within_on(code, pool, &origin, (owner, "appendWithin", descriptor));
                     } else {
-                        code.invoke_virtual(
-                            &origin,
-                            pool,
-                            crate::builder::BUILDER,
-                            "append",
-                            "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
-                        );
+                        let (owner, descriptor) = if slot {
+                            (
+                                crate::builder::slots::CLASS,
+                                "(Ljava/lang/String;)Lnts/rt/NtsStringSlot;",
+                            )
+                        } else {
+                            (
+                                crate::builder::BUILDER,
+                                "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+                            )
+                        };
+                        code.invoke_virtual(&origin, pool, owner, "append", descriptor);
                     }
                     return Ok(Some(Placed::OnStack));
                 }
@@ -6278,7 +6328,7 @@ impl Emitter<'_> {
         pool: &mut Pool,
         value: ValueId,
     ) -> Result<(), Diagnostic> {
-        if self.accumulated.contains(&value) {
+        if self.accumulated.contains(&value) || self.holds_slot_string(value) {
             self.load_held(code, pool, value)
         } else {
             self.load(code, pool, value)
@@ -7561,7 +7611,13 @@ impl Emitter<'_> {
                 } else {
                     code.get_field(origin, pool, &class, &name, &descriptor);
                 }
-                self.convert_field(code, pool, &descriptor, &declared, true, origin)?;
+                if descriptor == crate::builder::slots::DESCRIPTOR {
+                    if !self.holds_slot_string(id) {
+                        crate::builder::slots::snapshot(code, pool, origin);
+                    }
+                } else {
+                    self.convert_field(code, pool, &descriptor, &declared, true, origin)?;
+                }
                 Some(Placed::OnStack)
             }
             OpKind::FieldSet {
@@ -7602,10 +7658,25 @@ impl Emitter<'_> {
                 // is the whole of what `unverifiable class` being a hard zero
                 // in the corpus is worth.
                 self.assignable_types(&self.ty(*stored).clone(), &declared)?;
+                let complete = match self.slot_writeback(id) {
+                    Some(WriteBack::Omit) => return Ok(None),
+                    Some(WriteBack::RefusalOnly) => {
+                        Some(self.skip_successful_slot_store(code, pool, *stored, origin)?)
+                    }
+                    None => None,
+                };
                 self.load(code, pool, *object)?;
-                self.load(code, pool, *stored)?;
-                self.cast_for_storage(code, pool, *stored, &descriptor, origin);
-                self.convert_field(code, pool, &descriptor, &declared, false, origin)?;
+                if complete.is_some() {
+                    code.const_null(origin);
+                } else {
+                    self.load(code, pool, *stored)?;
+                    if descriptor == crate::builder::slots::DESCRIPTOR {
+                        crate::builder::slots::seed(code, pool, origin);
+                    } else {
+                        self.cast_for_storage(code, pool, *stored, &descriptor, origin);
+                        self.convert_field(code, pool, &descriptor, &declared, false, origin)?;
+                    }
+                }
                 if let Some(face) = self.split_receiver(*object) {
                     code.invoke_interface(
                         origin,
@@ -7617,6 +7688,9 @@ impl Emitter<'_> {
                     );
                 } else {
                     code.put_field(origin, pool, &class, &name, &descriptor);
+                }
+                if let Some(complete) = complete {
+                    code.bind(complete);
                 }
                 // **`None`, not `Placed::Stored`.** A store produces no value, and
                 // the original arm returned from `operation` early rather than

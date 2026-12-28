@@ -29,6 +29,7 @@ pub struct JvmProgram<'a> {
     by_type: FxHashMap<TypeId, usize>,
     pub(crate) bases: crate::hierarchy::Bases,
     pub(crate) strings: crate::builder::Plan<'a>,
+    pub(crate) slot_strings: crate::builder::slots::Plan<'a>,
     guarded_members: FxHashMap<usize, crate::guarded_members::Member>,
     /// Every type a split face's layout holds; see [`crate::split_faces`].
     split: FxHashSet<TypeId>,
@@ -267,6 +268,7 @@ impl<'a> JvmProgram<'a> {
             by_type,
             bases: crate::hierarchy::Bases::default(),
             strings: crate::builder::Plan::new(program),
+            slot_strings: crate::builder::slots::Plan::default(),
             guarded_members: FxHashMap::default(),
             split: FxHashSet::default(),
             members: FxHashMap::default(),
@@ -289,6 +291,7 @@ impl<'a> JvmProgram<'a> {
         facts.positional = facts.positional_accesses();
         facts.declared = facts.declared_ancestry();
         facts.settle_faces();
+        facts.slot_strings = crate::builder::slots::Plan::new(&facts);
         facts.guarded_members = crate::guarded_members::plan(&facts);
         facts.field_components = crate::field_storage::Names::new(&facts);
         facts
@@ -862,6 +865,41 @@ impl<'a> JvmProgram<'a> {
     #[must_use]
     pub fn global_field(&self, index: usize) -> &str {
         &self.global_fields[index]
+    }
+
+    pub(crate) fn foreign_static(&self, binding: &str) -> Result<Option<&str>, ()> {
+        let Some((class, member)) = binding.split_once('.') else {
+            return Ok(None);
+        };
+        let mut hits = self.foreign.iter().filter(|(key, row)| {
+            matches!(row.kind, nts_core::hir::runtime::ForeignKind::StaticField)
+                && key.split_once(':').is_some_and(|(head, _)| {
+                    head.rsplit_once('.').is_some_and(|(owner, name)| {
+                        name == member
+                            && (owner == class
+                                || owner
+                                    .strip_suffix(class)
+                                    .is_some_and(|prefix| prefix.ends_with('/')))
+                    })
+                })
+        });
+        match (hits.next(), hits.next()) {
+            (Some((key, _)), None) => Ok(Some(key.as_str())),
+            (None, _) => Ok(None),
+            _ => Err(()),
+        }
+    }
+
+    pub(crate) fn global_descriptor(
+        &self,
+        shape: crate::types::Shape<'_>,
+        index: usize,
+    ) -> Option<String> {
+        if self.slot_strings.global(index) {
+            Some(crate::builder::slots::DESCRIPTOR.to_owned())
+        } else {
+            crate::types::descriptor(shape.global(index), &self.globals.get(index)?.ty)
+        }
     }
 
     #[must_use]

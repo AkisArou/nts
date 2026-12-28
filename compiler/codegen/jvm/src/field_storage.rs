@@ -85,13 +85,18 @@ pub(crate) fn plan(
         }
         _ => &ty,
     };
+    let descriptor = if program.slot_strings.field(program, owner, at) {
+        crate::builder::slots::DESCRIPTOR.to_owned()
+    } else {
+        types::field_descriptor(
+            types::Shape::packaged(program, package).field(owner, at),
+            payload,
+        )?
+    };
     Some(Field {
         owner: types::class_name(package, owner),
         name: resolved.name.to_owned(),
-        descriptor: types::field_descriptor(
-            types::Shape::packaged(program, package).field(owner, at),
-            payload,
-        )?,
+        descriptor,
         defined: if optional::split(&ty) {
             Some(program.field_defined_name(owner, at)?.to_owned())
         } else {

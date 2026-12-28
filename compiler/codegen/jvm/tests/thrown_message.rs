@@ -202,3 +202,63 @@ fn an_inherited_authored_facade_keeps_the_actual_message_projection() {
     Fixture::new(&format!("{} throw make();", inherited_source("message")))
         .run("nts: uncaught Derived: kept\n");
 }
+
+#[test]
+fn thrown_message_qualifies_the_inherited_field_with_the_exception_class() {
+    let javap = common::tool("javap").expect("JDK required for the message field reference guard");
+    for (append, descriptor) in [
+        ("", "Ljava/lang/String;"),
+        (
+            "for (let i = 0; i < n; i++) range.message += '!';",
+            "Lnts/rt/NtsStringSlot;",
+        ),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "export function base(): Error {{ return new Error('base'); }}
+             export function fail(n: number): void {{
+                 const range = new RangeError('range');
+                 {append}
+                 if (n > 0) throw range;
+                 throw new TypeError('type');
+             }}"
+        ));
+        let classpath = fixture.write_classes();
+        for class in ["RangeError", "TypeError"] {
+            let listed = nts_codegen_jvm::toolchain::command(&javap)
+                .args(["-v", "-c", "-p", "-cp"])
+                .arg(&classpath)
+                .arg(format!("nts.gen.{class}"))
+                .output()
+                .unwrap();
+            assert!(listed.status.success(), "{listed:?}");
+            let listing = String::from_utf8(listed.stdout).unwrap();
+            assert!(listing.contains("extends nts.gen.Error"), "{listing}");
+            let body = common::method_listing(
+                &listing,
+                nts_codegen_jvm::generated_members::THROWN_MESSAGE,
+            );
+            let field = body
+                .lines()
+                .find_map(|line| {
+                    let (_, operand) = line.split_once("getfield")?;
+                    operand.split_whitespace().next()
+                })
+                .expect("the projection reads the inherited field");
+            let reference = listing
+                .lines()
+                .find_map(|line| {
+                    let (index, entry) = line.trim().split_once(" = Fieldref")?;
+                    (index == field).then(|| entry.split_once("// ").unwrap().1)
+                })
+                .expect("getfield names a constant-pool Fieldref");
+            let (qualifier, physical) = reference.rsplit_once(':').unwrap();
+            let (owner, _) = qualifier.rsplit_once('.').unwrap();
+            assert_eq!(owner, format!("nts/gen/{class}"), "{reference}");
+            assert_eq!(physical, descriptor, "{reference}");
+            assert_eq!(
+                body.contains("nts/rt/NtsStringSlot.snapshot:"),
+                !append.is_empty()
+            );
+        }
+    }
+}

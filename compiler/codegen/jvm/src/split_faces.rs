@@ -300,8 +300,15 @@ pub(crate) fn field_descriptor(
 ) -> Option<String> {
     let owner = hierarchy::declares_field(program, face, at as usize);
     let shape = types::Shape::packaged(program, package);
-    crate::field_storage::array_accessor_descriptor(shape, face, at)
-        .or_else(|| held(program, package, plan, owner, at as usize))
+    crate::field_storage::array_accessor_descriptor(shape, face, at).or_else(|| {
+        held(program, package, plan, owner, at as usize).map(|descriptor| {
+            if descriptor == crate::builder::slots::DESCRIPTOR {
+                "Ljava/lang/String;".to_owned()
+            } else {
+                descriptor
+            }
+        })
+    })
 }
 
 /// Every method a split face's interface declares: its slots, then a getter
@@ -815,9 +822,10 @@ fn plain_field_body(
             &face.fields[at as usize].ty,
             nts_core::hir::HirType::Managed(nts_core::hir::ManagedType::Array(_))
         );
+    let string_slot = have == crate::builder::slots::DESCRIPTOR && wanted == "Ljava/lang/String;";
     let (into, out) = match (have.as_str(), wanted.as_str()) {
         (h, w) if h == w => (None, None),
-        (_, _) if shared_array => (None, None),
+        (_, _) if shared_array || string_slot => (None, None),
         ("D", "I") => (Some(insn::I2D), Some(insn::D2I)),
         ("I", "D") => (Some(insn::D2I), Some(insn::I2D)),
         _ => {
@@ -849,21 +857,23 @@ fn plain_field_body(
     code.load(origin, Kind::Ref, 0);
     if writes {
         code.load(origin, kind_of(&wanted), 1);
-        if shared_array && have != wanted {
+        if string_slot {
+            crate::builder::slots::seed(&mut code, pool, origin);
+        } else if shared_array && have != wanted {
             code.check_cast(origin, pool, &have);
-        }
-        if let Some(opcode) = into {
+        } else if let Some(opcode) = into {
             code.convert(origin, opcode, kind_of(&wanted), kind_of(&have));
         }
         code.put_field(origin, pool, &owner_class, &name, &have);
-        code.ret(origin, None);
     } else {
         code.get_field(origin, pool, &owner_class, &name, &have);
-        if let Some(opcode) = out {
+        if string_slot {
+            crate::builder::slots::snapshot(&mut code, pool, origin);
+        } else if let Some(opcode) = out {
             code.convert(origin, opcode, kind_of(&have), kind_of(&wanted));
         }
-        code.ret(origin, Some(kind_of(&wanted)));
     }
+    code.ret(origin, (!writes).then_some(kind_of(&wanted)));
     code.finish(pool).map_err(|error| {
         Diagnostic::error(
             "NTS4003",

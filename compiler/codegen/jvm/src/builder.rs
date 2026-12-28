@@ -6,6 +6,8 @@
 use nts_core::hir::{BinOp, Callee, Func, OpKind, Program, ValueId};
 use rustc_hash::FxHashSet;
 
+pub(crate) mod slots;
+
 /// The verification type an accumulator is held as.
 ///
 /// Split out so `body::Emitter::new` reads one call rather than a branch, for
@@ -154,10 +156,15 @@ impl crate::body::Emitter<'_> {
 pub(crate) fn char_code_appends(
     func: &Func,
     uses: &[u32],
-    accumulated: &FxHashSet<ValueId>,
+    carries: impl Fn(ValueId) -> bool,
 ) -> FxHashSet<ValueId> {
     let mut fused = FxHashSet::default();
-    for op in &func.values {
+    for op in func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .map(|&id| func.value(id))
+    {
         let OpKind::Binary {
             op: BinOp::Concat,
             lhs,
@@ -166,7 +173,7 @@ pub(crate) fn char_code_appends(
         else {
             continue;
         };
-        if !accumulated.contains(lhs) || uses.get(rhs.0 as usize).copied() != Some(1) {
+        if !carries(*lhs) || uses.get(rhs.0 as usize).copied() != Some(1) {
             continue;
         }
         let Some(source) = func.values.get(rhs.0 as usize) else {

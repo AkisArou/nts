@@ -522,6 +522,7 @@ impl<'a> Emitter<'a> {
         let order = block_order(func);
 
         let plans = held_values(package, program, func, plan)?;
+        let slot_strings = program.slot_strings.body(func);
         let crosses = crossing_values(program, func, &plans.unboxed_operands);
         let mut slots = vec![None; func.values.len()];
         let mut locals = Vec::new();
@@ -618,7 +619,9 @@ impl<'a> Emitter<'a> {
             if rematerialised(func, value) {
                 continue;
             }
-            let held = held_differently(&plans, value);
+            let held = slot_strings
+                .and_then(|body| body.held(value))
+                .or_else(|| held_differently(&plans, value));
             let Some(vtype) = held.or_else(|| {
                 types::vtype(
                     types::Shape::packaged(program, package).value(func, value),
@@ -689,7 +692,10 @@ impl<'a> Emitter<'a> {
 
         // Asked once, so `ops` and `block` cannot disagree about it; see
         // `builder::char_code_appends` for what happened when they did.
-        let char_codes = crate::builder::char_code_appends(func, &uses, &plans.accumulated);
+        let char_codes = crate::builder::char_code_appends(func, &uses, |value| {
+            plans.accumulated.contains(&value)
+                || slot_strings.is_some_and(|body| body.loads.contains(&value))
+        });
 
         Ok(Self {
             program,
@@ -894,6 +900,8 @@ impl<'a> Emitter<'a> {
                 "toString",
                 "()Ljava/lang/String;",
             );
+        } else if self.holds_slot_string(value) {
+            crate::builder::slots::snapshot(code, pool, &self.func.value(value).origin);
         }
         Ok(())
     }
