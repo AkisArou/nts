@@ -16,7 +16,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { generatedJavaScript } from "./generated-javascript.ts";
 import { killCause } from "./scopes/step-scope.ts";
-import { describeProtection, landingProtectionStatus, MACHINE_KILL_RUNS, parseLineStatus, retriesMachineKill, runKill } from "./admit.ts";
+import { describeProtection, killSaying, landingProtectionStatus, MACHINE_KILL_RUNS, parseLineStatus, retriesMachineKill, runKill } from "./admit.ts";
 import { lineView, LOG_DIR, rankGroup, STARTED_DIR } from "./live-admission.ts";
 import { keyPeak } from "./job-admission.ts";
 import { hostObservations } from "./host-observations.ts";
@@ -117,10 +117,24 @@ test("only a kill with no limit reached is the machine's, and it runs again once
   assert.equal(runKill({ ...none, oom_kill: 3 }, { ...none, oom_kill: 3 }, [0], [0]), null, "an earlier run's kills are not this run's");
   assert.equal(killCause({ oom: 0, oom_kill: 1, own_oom: 0 }, [0], [0]), "machine");
   assert.equal(MACHINE_KILL_RUNS, 2);
-  assert.equal(retriesMachineKill("machine", 1, false), true);
-  assert.equal(retriesMachineKill("machine", 2, false), false, "a second machine kill is never run again");
-  assert.equal(retriesMachineKill("machine", 1, true), false, "a command being stopped is not run again");
-  for (const cause of ["own", "inside", "ancestor", null] as const) assert.equal(retriesMachineKill(cause, 1, false), false, String(cause));
+  assert.equal(retriesMachineKill("machine", 1, false, 137), true);
+  assert.equal(retriesMachineKill("machine", 1, false, 101), true, "a build whose compiler the machine killed failed by a code");
+  assert.equal(retriesMachineKill("machine", 1, false, 0), false, "a command that succeeded keeps its result");
+  assert.equal(retriesMachineKill("machine", 2, false, 137), false, "a second machine kill is never run again");
+  assert.equal(retriesMachineKill("machine", 1, true, 137), false, "a command being stopped is not run again");
+  for (const cause of ["own", "inside", "ancestor", null] as const) assert.equal(retriesMachineKill(cause, 1, false, 137), false, String(cause));
+});
+
+test("only a command that ended by SIGKILL is said to be killed; one that ended by a code outlived a process killed inside it", () => {
+  const killed = { code: null, signal: "SIGKILL" as const }, exited = (code: number) => ({ code, signal: null });
+  assert.match(killSaying("x", "inside", killed, 1, "kept"), /^admit: x was killed by the OOM killer at a memory limit \(inside\); a limit's kill is the command's own/);
+  const outlived = killSaying("x", "inside", exited(1), 1, "kept");
+  assert.match(outlived, /^admit: x exited 1; a process inside it was killed by the OOM killer at a memory limit \(inside\), which the command outlived/);
+  assert.doesNotMatch(outlived, /x was killed/);
+  assert.match(killSaying("x", "machine", killed, 1, "again"), /^admit: x was killed by the machine's OOM killer with no memory limit reached \(infrastructure\); it waits its turn and runs once more$/);
+  assert.match(killSaying("x", "machine", killed, 2, "last"), /^admit: x was killed by the machine's OOM killer again with no memory limit reached \(infrastructure\); not retried again$/);
+  assert.match(killSaying("x", "machine", exited(101), 1, "again"), /^admit: x exited 101 after the machine's OOM killer killed a process inside it with no memory limit reached \(infrastructure\); it waits its turn and runs once more$/);
+  assert.match(killSaying("x", "machine", exited(0), 1, "kept"), /^admit: x exited 0 after .*; it succeeded, so it is not run again$/);
 });
 
 /**
@@ -128,11 +142,11 @@ test("only a kill with no limit reached is the machine's, and it runs again once
  * listed in `kills` injects its kill -- the slice's memory events raised in
  * the owned observations, at its own limit when `own` -- and SIGKILLs itself.
  */
-function command(dir: string, kills: readonly number[], own = false, measured?: { lock: string; pause: boolean }) {
+function command(dir: string, kills: readonly number[], own = false, measured?: { lock: string; pause: boolean }, outlived?: { inside: boolean; exit: number }) {
   const runs = join(dir, "runs"), script = join(dir, "command.mjs");
   writeFileSync(script, generatedJavaScript(`import {appendFileSync,readFileSync,readSync} from 'node:fs';
 import {durableRecord} from ${JSON.stringify(new URL("./durable-record.ts", import.meta.url).href)};
-const runs=${JSON.stringify(runs)},kills=${JSON.stringify(kills)},own=${own};
+const runs=${JSON.stringify(runs)},kills=${JSON.stringify(kills)},own=${own},inside=${outlived?.inside ?? false},exit=${outlived?.exit ?? null};
 ${measured ? `process.stdout.write('lock owner '+readFileSync(${JSON.stringify(join(measured.lock, "pid"))},'utf8'));` : ""}
 appendFileSync(runs,'run\\n');
 const run=readFileSync(runs,'utf8').trim().split('\\n').length;
@@ -140,9 +154,10 @@ ${measured?.pause ? "if(run===1&&readSync(0,Buffer.alloc(1))!==1)throw Error('mi
 if(kills.includes(run)){
   const file=process.env.NTS_HOST_OBSERVATIONS,packet=JSON.parse(readFileSync(file,'utf8'));
   const files=packet.resident.defaultFiles,count=name=>Number(new RegExp('^'+name+' (\\\\d+)$','m').exec(files['memory.events'])[1]);
-  files['memory.events']=${JSON.stringify(events(0))}.replace('oom_kill 0','oom_kill '+(count('oom_kill')+1)).replace(/^oom 0$/m,'oom '+(count('oom')+(own?1:0)));
+  files['memory.events']=${JSON.stringify(events(0))}.replace('oom_kill 0','oom_kill '+(count('oom_kill')+1)).replace(/^oom 0$/m,'oom '+(count('oom')+(own||inside?1:0)));
   if(own)files['memory.events.local']=files['memory.events.local'].replace(/^oom \\d+$/m,'oom '+run);
   durableRecord(file,packet);
+  if(exit!==null)process.exit(exit);
   process.kill(process.pid,'SIGKILL');
 }
 `));
@@ -162,10 +177,10 @@ function lineRecords(ledger: string) {
 }
 
 /** admit.ts in a private unit, with the test's own line and observations; its status, stdout and stderr. */
-function admitInUnit(t: TestContext, root: string, kills: readonly number[], own = false, lock?: string) {
+function admitInUnit(t: TestContext, root: string, kills: readonly number[], own = false, lock?: string, outlived?: { inside: boolean; exit: number }) {
   const memory = ownMemory(join(root, "memory"), { resident: { kind: "fixed", defaultBytes: 0, defaultFiles: { ...quiet } } });
   const env = withoutHanded(fixtureEnvironment(t, memory));
-  const job = command(root, kills, own, lock ? { lock, pause: false } : undefined), unit = `nts-1147-admit-oom-${randomUUID().slice(0, 8)}`;
+  const job = command(root, kills, own, lock ? { lock, pause: false } : undefined, outlived), unit = `nts-1147-admit-oom-${randomUUID().slice(0, 8)}`;
   t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); });
   const result = spawnTestUnit(unitArgs(unit, env, [process.execPath, ADMIT, "--key", "oom-probe", "--what", "an OOM probe",
     ...(lock ? ["--measurement-lock", lock, "--measurement-no-quiet"] : []), "--", process.execPath, job.script]), { env });
@@ -191,6 +206,25 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
   ], "admit status JSON version 12 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
+});
+
+test("a machine kill inside a command that then succeeds is not run again, and none is recorded as a retry", t => {
+  const root = testScratch(t, "admit-oom-outlived");
+  const ran = admitInUnit(t, root, [1], false, undefined, { inside: false, exit: 0 });
+  assert.equal(ran.result.status, 0, ran.output);
+  assert.equal(ran.runs, 1, "the command's own success stands");
+  assert.deepEqual(ran.retries, []);
+  assert.match(ran.output, /exited 0 after the machine's OOM killer killed a process inside it with no memory limit reached \(infrastructure\); it succeeded, so it is not run again/);
+});
+
+test("a command that fails by a code after a test's capped fixture inside it was killed keeps its exit, and is not said to have been killed", t => {
+  const root = testScratch(t, "admit-oom-inside");
+  const ran = admitInUnit(t, root, [1], false, undefined, { inside: true, exit: 1 });
+  assert.equal(ran.result.status, 1, ran.output);
+  assert.equal(ran.runs, 1);
+  assert.deepEqual(ran.retries, []);
+  assert.match(ran.output, /an OOM probe exited 1; a process inside it was killed by the OOM killer at a memory limit \(inside\), which the command outlived/);
+  assert.doesNotMatch(ran.output, /an OOM probe was killed/);
 });
 
 test("a second machine kill of a measurement keeps the command's status and releases its lock", t => {

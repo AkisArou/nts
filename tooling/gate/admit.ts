@@ -25,11 +25,16 @@
 // slice's own `--memory-max`, or a limit inside it, the command's own
 // failure, never retried; at an enclosing cgroup's limit, not the machine's
 // either; with no limit reached, the machine ran out of memory, which is
-// infrastructure, not the command. That kill is recorded (`oom-retry` in the
-// line's log, which `--status` shows) and the command waits its turn again,
-// in its first place, and runs once more. A second machine kill is recorded
-// and ends with the command's status, named as infrastructure: it is never
-// retried again. A command ended by a signal it was passed is never retried.
+// infrastructure, not the command. That kill, when the command failed, is
+// recorded (`oom-retry` in the line's log, which `--status` shows) and the
+// command waits its turn again, in its first place, and runs once more. A
+// second machine kill is recorded and ends with the command's status, named
+// as infrastructure: it is never retried again. A command ended by a signal it
+// was passed is never retried, and neither is one that succeeded: a kill
+// inside it, such as a test's fixture or a gate step its runner already ran
+// again, did not decide its result. A command that ended by a code rather
+// than the kill's signal is said to have outlived a process killed inside it,
+// never to have been killed.
 //
 // **An evicted command runs again.** At an agent's or the full check's rank,
 // outside the measurement lock, the command's run is evictable: when memory
@@ -218,9 +223,33 @@ export function runKill(before: MemoryEvents, after: MemoryEvents, ancestorsBefo
   return killCause({ oom: after.oom - before.oom, oom_kill: after.oom_kill - before.oom_kill, own_oom: after.own_oom - before.own_oom }, ancestorsBefore, ancestorsAfter);
 }
 
-/** Whether a run that ended with `cause` runs again: only the machine's kill, and only while runs are left. */
-export function retriesMachineKill(cause: KillCause | null, run: number, signalled: boolean): boolean {
-  return cause === "machine" && !signalled && run < MACHINE_KILL_RUNS;
+/** Whether a run that ended with `cause` and `status` runs again: only the machine's kill of a command that failed, and only while runs are left. */
+export function retriesMachineKill(cause: KillCause | null, run: number, signalled: boolean, status: number): boolean {
+  return cause === "machine" && status !== 0 && !signalled && run < MACHINE_KILL_RUNS;
+}
+
+/**
+ * What admit.ts says of a run the OOM killer killed something in. The command
+ * itself was killed only when it ended by SIGKILL; a command that ended by a
+ * code outlived a process killed inside it (a test's capped fixture, a step
+ * its runner ran again), and that code is its result. `then` is what follows:
+ * `again` for a machine kill run once more, `again-stopped` when the command
+ * was being stopped, `last` for a second machine kill, `kept` otherwise.
+ */
+export function killSaying(what: string, cause: KillCause, ended: { code: number | null; signal: NodeJS.Signals | null }, run: number,
+  then: "again" | "again-stopped" | "last" | "kept"): string {
+  const status = ended.code ?? 128 + (SIGNAL_CODE[ended.signal ?? ""] ?? 1), killed = ended.signal === "SIGKILL";
+  const repeat = run > 1 ? "again " : "";
+  if (cause === "machine") {
+    const head = killed ? `${what} was killed by the machine's OOM killer ${repeat}with no memory limit reached (infrastructure)`
+      : `${what} exited ${status} after the machine's OOM killer ${repeat}killed a process inside it with no memory limit reached (infrastructure)`;
+    const next = then === "again" ? "it waits its turn and runs once more" : then === "again-stopped" ? "it was being stopped, so it is not run again"
+      : then === "last" ? "not retried again" : "it succeeded, so it is not run again";
+    return `admit: ${head}; ${next}`;
+  }
+  return killed
+    ? `admit: ${what} was killed by the OOM killer at a memory limit (${cause}); a limit's kill is the command's own, so it is not run again`
+    : `admit: ${what} exited ${status}; a process inside it was killed by the OOM killer at a memory limit (${cause}), which the command outlived, so its exit is its own result and it is not run again`;
 }
 
 // ---------------------------------------------------------------------------
@@ -440,13 +469,13 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
         retryStatus = statusOf(result);
         continue;
       }
-      if (cause === "machine") {
-        const run = ++kills, retry = retriesMachineKill(cause, run, signalled);
+      // A command that succeeded keeps its result: whatever was killed inside it did not decide it.
+      if (cause === "machine" && statusOf(result) !== 0) {
+        const run = ++kills, retry = retriesMachineKill(cause, run, signalled, statusOf(result));
         appendLog(dir, { kind: "oom-retry", id, key: options.key, what: options.what, rank: options.priority, run, retried: retry,
           status: statusOf(result), cgroup: group }, say);
         if (!retry) {
-          say(`admit: ${options.what} was killed by the machine's OOM killer ${run === 1 ? "" : "again "}with no memory limit reached (infrastructure); `
-            + (signalled ? "it was being stopped, so it is not run again" : "not retried again"));
+          say(killSaying(options.what, cause, result, run, signalled ? "again-stopped" : "last"));
           return statusOf(result);
         }
         try { await waitForEmptyCgroup(() => populated(group!)); }
@@ -454,13 +483,13 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
           say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure), but its slice did not empty (${String(error)}); not run again`);
           return statusOf(result);
         }
-        say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure); it waits its turn and runs once more`);
+        say(killSaying(options.what, cause, result, run, "again"));
         await retire();
         forgetDrained();
         retryStatus = statusOf(result);
         continue;
       }
-      if (cause !== null) say(`admit: ${options.what} was killed by the OOM killer at a memory limit (${cause}); a limit's kill is the command's own, so it is not run again`);
+      if (cause !== null) say(killSaying(options.what, cause, result, kills + 1, "kept"));
       return statusOf(result);
     }
   } finally {

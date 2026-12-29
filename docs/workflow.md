@@ -2832,13 +2832,17 @@ the tooling strict checker owns the source's type checking.
     with no cgroup limit reached (`killCause`), is a `memory-pressure`
     instrument result, run again like any other.
   - `admit.ts` runs its command in a slice of its own, with `--memory-max` on
-    that slice. A command the machine's OOM killer takes with no limit
-    reached, its own or an ancestor's, is an infrastructure failure: an
-    `oom-retry` record goes to the line's log (`live/<UTC day>.jsonl`), and
-    the job waits in the line again at its first arrival and runs once more.
-    A second such kill is recorded and ends with the command's status, as
-    does a kill at its own limit. `admit.ts --status` shows the last day's
-    retries.
+    that slice. A command that fails after the machine's OOM killer took a
+    process in it with no limit reached, its own or an ancestor's, is an
+    infrastructure failure: an `oom-retry` record goes to the line's log
+    (`live/<UTC day>.jsonl`), and the job waits in the line again at its
+    first arrival and runs once more. A second such kill is recorded and ends
+    with the command's status, as does a kill at its own limit. A command
+    that succeeds keeps its result, whatever was killed inside it. Only a
+    command that ended by SIGKILL is said to have been killed; one that ended
+    by a code outlived a process killed inside it, such as a test's capped
+    fixture, and its code is its result. `admit.ts --status` shows the last
+    day's retries.
   - The line's log gives every `admit.ts` run's time (`job-run`).
   - A scoped `admitJob` owner calls `release()` and awaits `closed` before
     removing anything its sampler or reporter can use, so a late diagnostic
