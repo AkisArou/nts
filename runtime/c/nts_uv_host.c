@@ -30,7 +30,11 @@ typedef struct NtsUvTimer {
   /* Which slot holds it, so firing a one-shot can release the slot without
    * searching for it. */
   uint32_t slot;
-  uint64_t interval; /* repeating period in milliseconds, or 0 */
+  /* The milliseconds between two runs of a repeating timer, or 0. In the
+   * padding after `slot`, so a one-shot pays nothing for it: a program's own
+   * delays end at 2^31, and a longer one of the host's repeats after the 49
+   * days this holds. */
+  uint32_t interval;
 } NtsUvTimer;
 
 /* A slot table rather than a list, so `clearTimeout` is a lookup rather than a
@@ -307,7 +311,9 @@ static NtsTimerId nts_uv_post_delayed(void *state, NtsTask task,
   /* Already whole, non-negative and bounded: `nts_delay` is the one place
    * that decides, so a host cannot decide differently. */
   uint64_t ms = (uint64_t)delay_ms;
-  timer->interval = repeating ? ms : 0;
+  timer->interval = !repeating        ? 0
+                    : ms > UINT32_MAX ? UINT32_MAX
+                                      : (uint32_t)ms;
   if (uv_timer_start(&timer->handle, nts_uv_timer_fired, ms, 0) != 0) {
     nts_uv_fail("could not start a timer");
   }
