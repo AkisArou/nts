@@ -212,13 +212,23 @@ void nts_promise_fulfill_number(NtsPromise *promise, double number) {
   nts_promise_fulfill(promise, nts_value_of_number(number));
 }
 
+/* Its own tag, since a promise read as `unknown` answers with it. */
+void nts_promise_fulfill_boolean(NtsPromise *promise, bool boolean) {
+  nts_promise_require_owner("nts_promise_fulfill_boolean");
+  if (promise->state != NTS_PROMISE_PENDING) {
+    return;
+  }
+  nts_promise_fulfill(promise, nts_value_of_boolean(boolean));
+}
+
 void nts_promise_fulfill_tagged(NtsPromise *promise, NtsHeader *object,
-                                uint32_t tag) {
+                                uint32_t tag, uint32_t absent) {
   nts_promise_require_owner("nts_promise_fulfill_tagged");
   if (promise->state != NTS_PROMISE_PENDING) {
     return;
   }
-  nts_promise_fulfill(promise, nts_value_of_reference(object, tag));
+  nts_promise_fulfill(promise,
+                      nts_value_of_reference(object, object ? tag : absent));
 }
 
 /* For a caller that has a reference and does not know which kind.
@@ -229,7 +239,8 @@ void nts_promise_fulfill_tagged(NtsPromise *promise, NtsHeader *object,
  * promise fulfilled with a string, raced, then awaited as `unknown` would
  * answer `typeof` with "object". */
 void nts_promise_fulfill_reference(NtsPromise *promise, NtsHeader *object) {
-  nts_promise_fulfill_tagged(promise, object, nts_tag_of_reference(object));
+  uint32_t tag = nts_tag_of_reference(object);
+  nts_promise_fulfill_tagged(promise, object, tag, tag);
 }
 
 static void nts_promise_validate_value(NtsValue value) {
@@ -306,6 +317,16 @@ double nts_promise_number(const NtsPromise *promise) {
   return nts_value_number(promise->value);
 }
 
+bool nts_promise_boolean(const NtsPromise *promise) {
+  if (promise->state != NTS_PROMISE_FULFILLED ||
+      nts_value_tag(promise->value) != NTS_TAG_BOOLEAN) {
+    fprintf(stderr,
+            "nts: read a boolean from a promise holding something else\n");
+    abort();
+  }
+  return nts_value_boolean(promise->value);
+}
+
 void nts_promise_fulfill_pointer(NtsPromise *promise, void *pointer) {
   nts_promise_require_owner("nts_promise_fulfill_pointer");
   if (promise->state != NTS_PROMISE_PENDING) {
@@ -325,14 +346,34 @@ void *nts_promise_pointer(const NtsPromise *promise) {
   return nts_value_native(nts_value_load(&promise->value));
 }
 
+/* A null pointer for `undefined` and `null`, which is how a slot of a type
+ * with one absence holds it: a `Promise<void>` among strings, raced. */
 NtsHeader *nts_promise_reference(const NtsPromise *promise) {
-  if (promise->state != NTS_PROMISE_FULFILLED ||
-      !NTS_TAG_IS_MANAGED(promise->value.tag)) {
+  if (promise->state == NTS_PROMISE_FULFILLED &&
+      NTS_TAG_IS_MANAGED(promise->value.tag)) {
+    return nts_value_reference(nts_value_load(&promise->value));
+  }
+  uint32_t tag = nts_value_tag(promise->value);
+  if (promise->state != NTS_PROMISE_FULFILLED || promise->native ||
+      (tag != NTS_TAG_UNDEFINED && tag != NTS_TAG_NULL)) {
     fprintf(stderr,
             "nts: read a reference from a promise holding something else\n");
     abort();
   }
-  return nts_value_reference(nts_value_load(&promise->value));
+  return NULL;
+}
+
+/* What it holds, by its tag. A reference's null is told apart by the tag its
+ * fulfilment gave it, where the fulfilment could say. */
+static NtsValue nts_promise_said(const NtsPromise *promise) {
+  NtsValue value = nts_value_load(&promise->value);
+  if (NTS_TAG_IS_MANAGED(value.tag) && value.payload == 0) {
+    fprintf(stderr, NTS_REFUSED
+            "a promise's absent value read where nothing says whether it is "
+            "`null` or `undefined`\n");
+    abort();
+  }
+  return value;
 }
 
 /* No assertion about *how* it was settled, only that it was.
@@ -354,7 +395,7 @@ NtsValue nts_promise_value(const NtsPromise *promise) {
     fprintf(stderr, "nts: read a C handle from a promise as a value\n");
     abort();
   }
-  return nts_value_load(&promise->value);
+  return nts_promise_said(promise);
 }
 
 /* Whether an `await` has to propagate a rejection instead of reading a value.
@@ -513,6 +554,7 @@ static void nts_combinator_settled(void *state) {
     NtsValue settled = nts_value_load(&slot->source->value);
     const NtsDescriptor *laid = values->header.descriptor;
     if (laid->element == NTS_ARRAY_VALUE) {
+      settled = nts_promise_said(slot->source);
       nts_value_retain(settled);
       NTS_ITEMS(values, NtsValue)[slot->index] = settled;
     } else if (laid->element == NTS_ARRAY_REFERENCE) {
@@ -520,10 +562,7 @@ static void nts_combinator_settled(void *state) {
       nts_retain(value);
       NTS_ITEMS(values, NtsHeader *)[slot->index] = value;
     } else if (laid->element == NTS_ARRAY_BOOL) {
-      /* A typed boolean promise is settled through
-       * `nts_promise_fulfill_number`, as 0 or 1, and an erased one with a
-       * boolean: truthiness reads both. */
-      NTS_ITEMS(values, bool)[slot->index] = nts_value_truthy(settled);
+      NTS_ITEMS(values, bool)[slot->index] = nts_value_boolean(settled);
     } else if (laid->element == NTS_ARRAY_FLOAT &&
                laid->size == sizeof(double)) {
       NTS_ITEMS(values, double)[slot->index] = nts_value_number(settled);

@@ -1,9 +1,9 @@
 //! Emit the entry and suspension operations of generators and async bodies, including their frame and promise setup.
 
 use super::{
-    ClosureInfo, ClosureSource, DeclarationModifiers, Diagnostic, FuncBuilder, GeneratorKind,
-    HirType, Layout, ManagedType, NodeId, OpKind, Representation, SemanticSnapshot, Step, TypeId,
-    ValueId, Walk, provided, representation_within, syntax,
+    Absent, ClosureInfo, ClosureSource, DeclarationModifiers, Diagnostic, FuncBuilder,
+    GeneratorKind, HirType, Layout, ManagedType, NodeId, OpKind, Representation, SemanticSnapshot,
+    Step, TypeId, ValueId, Walk, provided, representation_within, syntax,
 };
 
 /// Which generator each `function*` is, in source order. See
@@ -177,6 +177,10 @@ pub(super) struct AsyncResult {
     /// The payload's representation, which is what says whether settling emits
     /// `nts_promise_fulfill_number`, `_reference` or `_void`.
     pub(super) payload: HirType,
+    /// What a null reference it settles with is, for a reader that has only
+    /// the promise's tag to ask. `Impossible` where the type admits neither
+    /// absence, and where it does not say ([`FuncBuilder::settles_absent`]).
+    pub(super) absent: Absent,
     /// The scalar kind the payload was written as (`Promise<c_long>`).
     pub(super) written: Option<crate::hir::native::Scalar>,
 }
@@ -341,6 +345,7 @@ impl FuncBuilder<'_> {
         let result = AsyncResult {
             promise,
             payload: (**payload).clone(),
+            absent: self.settles_absent(id),
             written: self.written_return(id),
         };
         self.async_result = Some(result.clone());
@@ -617,9 +622,20 @@ impl FuncBuilder<'_> {
                 rejects_to: None,
             },
             *payload,
-            origin,
+            origin.clone(),
         );
         self.record_rejection(awaited);
+        // A cast to a promise of `unknown` hides which absence a null pointer
+        // is from whoever reads the `await`; the promise it casts says.
+        let cast = self.through_assertions(operand);
+        let absent = self.settles_absent(cast);
+        if cast != operand
+            && absent != Absent::Impossible
+            && self.type_of(id) == Some(HirType::Erased)
+            && self.values[awaited.0 as usize].ty.is_managed()
+        {
+            return Ok(self.erased(awaited, absent, &origin));
+        }
         Ok(awaited)
     }
 

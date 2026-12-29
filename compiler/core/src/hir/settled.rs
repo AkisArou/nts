@@ -64,7 +64,9 @@ enum Fulfilment {
 fn fulfilment(name: &str) -> Option<Fulfilment> {
     match name {
         "nts_promise_fulfill_void" => Some(Fulfilment::Nothing),
-        "nts_promise_fulfill_number" | "nts_promise_fulfill_tagged" => Some(Fulfilment::Value(1)),
+        "nts_promise_fulfill_boolean"
+        | "nts_promise_fulfill_number"
+        | "nts_promise_fulfill_tagged" => Some(Fulfilment::Value(1)),
         _ => None,
     }
 }

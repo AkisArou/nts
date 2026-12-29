@@ -64,11 +64,19 @@ public final class NtsPromise {
     public static void fulfillNumber(NtsPromise promise, double value) {
         if (promise.state == PENDING) { settle(promise, FULFILLED, NtsValue.ofNumber(value)); }
     }
+    public static void fulfillBoolean(NtsPromise promise, boolean value) {
+        if (promise.state == PENDING) { settle(promise, FULFILLED, NtsValue.ofBoolean(value)); }
+    }
     public static void fulfillReference(NtsPromise promise, Object value) {
         if (promise.state == PENDING) { settle(promise, FULFILLED, NtsValue.ofReference(value)); }
     }
-    public static void fulfillTagged(NtsPromise promise, Object value, int tag) {
-        if (promise.state == PENDING) { settle(promise, FULFILLED, NtsValue.ofTagged(tag, value)); }
+    /** {@code absent} is the tag a null value has, or {@code tag} where the caller cannot say. */
+    public static void fulfillTagged(NtsPromise promise, Object value, int tag, int absent) {
+        if (promise.state != PENDING) { return; }
+        NtsValue held = value != null ? NtsValue.ofTagged(tag, value)
+            : absent == NtsValue.UNDEFINED ? NtsValue.UNDEFINED_VALUE
+            : absent == NtsValue.NULL ? NtsValue.NULL_VALUE : UNSAID;
+        settle(promise, FULFILLED, held);
     }
     public static void fulfillValue(NtsPromise promise, NtsValue value) {
         settle(promise, FULFILLED, value);
@@ -190,8 +198,17 @@ public final class NtsPromise {
     static void markHandled(NtsPromise promise) { promise.handled = true; }
     public static boolean isSettled(NtsPromise promise) { return promise.state != PENDING; }
     public static double number(NtsPromise promise) { return promise.settled.num; }
+    public static boolean bool(NtsPromise promise) { return promise.settled.num != 0; }
     public static Object reference(NtsPromise promise) { return promise.settled.ref; }
-    public static NtsValue value(NtsPromise promise) { return promise.settled; }
+    public static NtsValue value(NtsPromise promise) { return said(promise.settled); }
+    /** A reference's null whose fulfilment could not say which absence it is. */
+    private static final NtsValue UNSAID = new NtsValue(NtsValue.OBJECT, 0.0, null);
+    private static NtsValue said(NtsValue value) {
+        if (value == UNSAID) {
+            throw new NtsRefusal("a promise's absent value read where nothing says whether it is `null` or `undefined`");
+        }
+        return value;
+    }
 
     /**
      * The reason a rejected promise carries, as an erased value.
@@ -258,12 +275,7 @@ public final class NtsPromise {
         AllNumbers(double[] items, Object values) { super(values); this.items = items; }
         @Override void store(int index, NtsValue value) { items[index] = value.num; }
     }
-    /**
-     * A typed boolean settles through the number channel as 0 or 1, and
-     * {@link NtsValue#ofBoolean} carries 1.0 or 0.0: either way true is a
-     * nonzero {@code num}. There was no boolean entry at all, so every
-     * {@code Promise.all} over booleans was a {@code NoSuchMethodError}.
-     */
+    /** {@link NtsValue#ofBoolean} carries 1.0 or 0.0. */
     private static final class AllBooleans extends All {
         private final boolean[] items;
         AllBooleans(boolean[] items, Object values) { super(values); this.items = items; }
@@ -282,7 +294,7 @@ public final class NtsPromise {
     private static final class AllValues extends All {
         private final Object[] items;
         AllValues(Object[] items, Object values) { super(values); this.items = items; }
-        @Override void store(int index, NtsValue value) { items[index] = value; }
+        @Override void store(int index, NtsValue value) { items[index] = said(value); }
     }
     private static final class Waiting implements NtsResumable {
         private final NtsPromise element;

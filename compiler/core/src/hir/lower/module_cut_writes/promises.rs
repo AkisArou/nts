@@ -100,7 +100,8 @@ pub(super) fn analyze(values: &[Op], blocks: &[Block]) -> Promises {
 fn fulfills(name: &str) -> bool {
     matches!(
         name,
-        "nts_promise_fulfill_number"
+        "nts_promise_fulfill_boolean"
+            | "nts_promise_fulfill_number"
             | "nts_promise_fulfill_pointer"
             | "nts_promise_fulfill_reference"
             | "nts_promise_fulfill_tagged"

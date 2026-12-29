@@ -188,10 +188,7 @@ static void promise_fulfil_buffer(void *state, NtsPromise *promise,
 static void promise_fulfil_bool(void *state, NtsPromise *promise,
                                 uint8_t value) {
   request_checkpoint_end(state);
-  /* A boolean promise settles through the number slot, as the compiler
-     fulfils its own (nts_promise_fulfill_number, read back with
-     nts_promise_number). */
-  nts_promise_fulfill_number(promise, value != 0 ? 1.0 : 0.0);
+  nts_promise_fulfill_boolean(promise, value != 0);
   nts_release((NtsHeader *)promise);
 }
 static void promise_reject(void *state, NtsPromise *promise, const char *name,

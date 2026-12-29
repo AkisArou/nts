@@ -2413,6 +2413,12 @@ static SIGNATURES: &[Declared] = &[
     ("nts_promise_adopt", None, None, Raising::MayRaise),
     ("nts_promise_all", None, None, Raising::MayRaise),
     (
+        "nts_promise_boolean",
+        Some(&[None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
         "nts_promise_claim",
         Some(&[
             None,
@@ -2423,6 +2429,12 @@ static SIGNATURES: &[Declared] = &[
         ]),
         Some(HirType::Bool),
         Raising::NoRaise,
+    ),
+    (
+        "nts_promise_fulfill_boolean",
+        Some(&[None, Some(HirType::Bool)]),
+        None,
+        Raising::MayRaise,
     ),
     (
         "nts_promise_fulfill_number",
@@ -2447,6 +2459,10 @@ static SIGNATURES: &[Declared] = &[
         Some(&[
             None,
             None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
             Some(HirType::Int {
                 bits: 32,
                 signed: false,
@@ -4680,6 +4696,7 @@ pub fn records_string_facts(name: &str) -> bool {
 /// cyclic object at a count above one, so the promise became a cycle candidate
 /// on every `await` and was taken out of the buffer again when it died.
 pub const READS_A_SETTLEMENT: &[&str] = &[
+    "nts_promise_boolean",
     "nts_promise_number",
     "nts_promise_pointer",
     "nts_promise_reason",
@@ -4842,6 +4859,7 @@ pub(super) fn settles_private_promise(name: &str) -> bool {
     matches!(
         name,
         "nts_promise_adopt"
+            | "nts_promise_fulfill_boolean"
             | "nts_promise_fulfill_number"
             | "nts_promise_fulfill_pointer"
             | "nts_promise_fulfill_reference"

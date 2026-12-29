@@ -453,6 +453,7 @@ impl FuncBuilder<'_> {
         let result = AsyncResult {
             promise,
             payload: shape.answer.clone(),
+            absent: self.settles_absent(site),
             written: None,
         };
         self.layouts.push(self.closure_layout(index, fields));

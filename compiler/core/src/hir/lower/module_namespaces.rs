@@ -4,7 +4,7 @@ use nts_semantic_schema::{SymbolId, walk};
 
 use super::property_keys::{constant_member_name, proven_member_name};
 use super::{
-    AsyncResult, CallSite, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
+    Absent, AsyncResult, CallSite, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
     FuncBuilder, HirType, Layout, LoweringSnapshot, ManagedType, ModuleRoles, ModuleScope, Naming,
     NodeId, OpKind, Param, ParamShape, SemanticSnapshot, SymbolRecord, Terminator, TypeId,
     TypeKind, ValueId, closure_names, closure_type, initializer_function, module_evaluate_name,
@@ -936,6 +936,7 @@ impl FuncBuilder<'_> {
             &AsyncResult {
                 promise,
                 payload,
+                absent: Absent::Impossible,
                 written: None,
             },
             Some(value),

@@ -13,6 +13,17 @@ pub(super) const PAIR: HirType = HirType::Int {
     signed: false,
 };
 
+/// Whether what a promise of `held` holds is what a reader of `wanted` reads:
+/// one that is never fulfilled, or a value whose tag says all of it, which is
+/// every one but a C handle in the promise's slot for one.
+pub(super) fn reads_as(held: &HirType, wanted: &HirType) -> bool {
+    match held {
+        HirType::Never => true,
+        HirType::NativePointer(_) => false,
+        _ => *wanted == HirType::Erased,
+    }
+}
+
 /// A promise whose payload this closure does not know.
 ///
 /// **The job and the resolving functions are payload-generic**, one per
@@ -234,9 +245,53 @@ impl FuncBuilder<'_> {
 
     /// The type of the promise an executor's parameter settles.
     pub(super) fn executor_promise_type(&self, parameter: NodeId) -> Option<HirType> {
-        let constructed = self.ancestor(parameter, syntax::NEW_EXPRESSION)?;
-        self.type_of(constructed)
+        self.type_of(self.executor_promise(parameter)?)
             .filter(|ty| matches!(ty, HirType::Managed(ManagedType::Promise(_))))
+    }
+
+    /// The `new Promise` whose executor declares `parameter`.
+    pub(super) fn executor_promise(&self, parameter: NodeId) -> Option<NodeId> {
+        self.ancestor(parameter, syntax::NEW_EXPRESSION)
+    }
+
+    /// [`Self::settles_absent`] of the promise the executor's parameter
+    /// `symbol` settles.
+    pub(super) fn executor_absent(&self, symbol: u32) -> Absent {
+        self.snapshot.symbols[symbol as usize]
+            .declarations
+            .iter()
+            .find(|&&declaration| self.kind_of(declaration) == Some(syntax::PARAMETER))
+            .and_then(|&parameter| self.executor_promise(parameter))
+            .map_or(Absent::Impossible, |promise| self.settles_absent(promise))
+    }
+
+    /// Which absence a null reference is, where a promise of the checker's
+    /// type at `at` settles with it: an expression that makes the promise, or
+    /// a function that answers it.
+    pub(super) fn settles_absent(&self, at: NodeId) -> Absent {
+        let Some(mut ty) = self.snapshot.node_types.get(&at).copied() else {
+            return Absent::Impossible;
+        };
+        if let Some(TypeKind::Function(signature)) =
+            self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind)
+            && let Some(signature) = self.snapshot.signatures.get(signature.0 as usize)
+        {
+            ty = signature.return_type;
+        }
+        match self.snapshot.type_arguments.get(&ty).map(Vec::as_slice) {
+            Some([payload]) => super::returns::absent_of_result(self.snapshot, *payload),
+            _ => Absent::Impossible,
+        }
+    }
+
+    /// Which absence a null reference of the checker's type at `at` is.
+    fn stated_absent(&self, at: NodeId) -> Absent {
+        self.snapshot
+            .node_types
+            .get(&at)
+            .map_or(Absent::Impossible, |&ty| {
+                super::returns::absent_of_result(self.snapshot, ty)
+            })
     }
 
     pub(super) fn lower_promise_static(
@@ -470,6 +525,7 @@ impl FuncBuilder<'_> {
         let result = AsyncResult {
             promise,
             payload,
+            absent: Absent::Impossible,
             written: None,
         };
         self.settle(id, &result, value)
@@ -494,6 +550,7 @@ impl FuncBuilder<'_> {
         let result = AsyncResult {
             promise,
             payload,
+            absent: self.stated_absent(id),
             written: None,
         };
         self.settle(id, &result, Some(value))?;
@@ -530,14 +587,10 @@ impl FuncBuilder<'_> {
             && let HirType::Managed(ManagedType::Promise(inner)) =
                 self.values[value.0 as usize].ty.clone()
         {
-            // **The payloads have to agree**, and the checker is not enough to
-            // say so: `Promise<Buffer>` and `Promise<unknown>` are assignable
-            // in TypeScript and are a pointer and a tagged value here. The
-            // forward copies one `NtsValue` across, so a disagreement would put
-            // the inner's spelling in a slot the outer's readers unpack
-            // differently -- which is the shape the comment this replaced was
-            // written about, one layer along.
-            if *inner != result.payload {
+            // The forward copies one tagged value across, which a reader of
+            // `unknown` takes whatever it is; a reader of any other payload
+            // reads only its own.
+            if *inner != result.payload && !reads_as(&inner, &result.payload) {
                 return Err(self.unsupported(
                     id,
                     "a promise settled with a promise whose payload is represented differently",
@@ -685,14 +738,17 @@ impl FuncBuilder<'_> {
                 );
                 (
                     "nts_promise_fulfill_tagged",
-                    vec![result.promise, boxed, tag],
+                    vec![result.promise, boxed, tag, tag],
                 )
             }
             (HirType::NativePointer(_), Some(value)) => {
                 ("nts_promise_fulfill_pointer", vec![result.promise, value])
             }
             (HirType::Void, _) | (_, None) => ("nts_promise_fulfill_void", vec![result.promise]),
-            (HirType::Float { .. } | HirType::Int { .. } | HirType::Bool, Some(value)) => {
+            (HirType::Bool, Some(value)) => {
+                ("nts_promise_fulfill_boolean", vec![result.promise, value])
+            }
+            (HirType::Float { .. } | HirType::Int { .. }, Some(value)) => {
                 ("nts_promise_fulfill_number", vec![result.promise, value])
             }
             // Logical BigInt uses the existing tagged payload; late boxing
@@ -715,18 +771,25 @@ impl FuncBuilder<'_> {
             // already answered.
             (HirType::Managed(managed), Some(value)) => {
                 let tag = crate::hir::tags::of_reference(managed);
-                let origin = self.origin(id);
-                let tag = self.push(
-                    OpKind::ConstInt(i128::from(tag)),
-                    HirType::Int {
-                        bits: 32,
-                        signed: false,
-                    },
-                    origin,
-                );
+                let absent = match result.absent {
+                    Absent::Impossible => tag,
+                    Absent::Null => crate::hir::tags::NULL,
+                    Absent::Undefined => crate::hir::tags::UNDEFINED,
+                };
+                let mut constant = |tag: u32| {
+                    self.push(
+                        OpKind::ConstInt(i128::from(tag)),
+                        HirType::Int {
+                            bits: 32,
+                            signed: false,
+                        },
+                        origin.clone(),
+                    )
+                };
+                let (tag, absent) = (constant(tag), constant(absent));
                 (
                     "nts_promise_fulfill_tagged",
-                    vec![result.promise, value, tag],
+                    vec![result.promise, value, tag, absent],
                 )
             }
             (HirType::Never, Some(_)) => {
@@ -803,6 +866,7 @@ impl FuncBuilder<'_> {
         let result = AsyncResult {
             promise,
             payload: payload.clone(),
+            absent: self.settles_absent(id),
             written: None,
         };
 

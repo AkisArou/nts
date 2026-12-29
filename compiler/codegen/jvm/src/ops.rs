@@ -1160,6 +1160,9 @@ fn collection_external(name: &str) -> Option<(&'static str, &'static str, &'stat
         "nts_promise_fulfill_number" => {
             (types::PROMISE, "fulfillNumber", "(Lnts/rt/NtsPromise;D)V")
         }
+        "nts_promise_fulfill_boolean" => {
+            (types::PROMISE, "fulfillBoolean", "(Lnts/rt/NtsPromise;Z)V")
+        }
         "nts_promise_fulfill_reference" => (
             types::PROMISE,
             "fulfillReference",
@@ -1168,7 +1171,7 @@ fn collection_external(name: &str) -> Option<(&'static str, &'static str, &'stat
         "nts_promise_fulfill_tagged" => (
             types::PROMISE,
             "fulfillTagged",
-            "(Lnts/rt/NtsPromise;Ljava/lang/Object;I)V",
+            "(Lnts/rt/NtsPromise;Ljava/lang/Object;II)V",
         ),
         "nts_promise_fulfill_value" => (
             types::PROMISE,
@@ -1199,6 +1202,7 @@ fn collection_external(name: &str) -> Option<(&'static str, &'static str, &'stat
         "nts_promise_claim" => (types::PROMISE, "claim", "(Lnts/rt/NtsPromise;I)Z"),
         "nts_promise_pair" => (types::PROMISE, "pair", "(Lnts/rt/NtsPromise;)I"),
         "nts_promise_is_rejected" => (types::PROMISE, "isRejected", "(Lnts/rt/NtsPromise;)Z"),
+        "nts_promise_boolean" => (types::PROMISE, "bool", "(Lnts/rt/NtsPromise;)Z"),
         "nts_promise_number" => (types::PROMISE, "number", "(Lnts/rt/NtsPromise;)D"),
         "nts_promise_reference" => (
             types::PROMISE,

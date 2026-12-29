@@ -685,6 +685,10 @@ impl FuncBuilder<'_> {
                 &AsyncResult {
                     promise,
                     payload,
+                    absent: match self.executor_promise(parameter) {
+                        Some(promise) if executor => self.settles_absent(promise),
+                        _ => Absent::Impossible,
+                    },
                     written: None,
                 },
                 value,
@@ -738,6 +742,7 @@ impl FuncBuilder<'_> {
         let result = AsyncResult {
             promise,
             payload: *payload,
+            absent: self.settles_absent(id),
             written: None,
         };
         self.settle(id, &result, value)?;

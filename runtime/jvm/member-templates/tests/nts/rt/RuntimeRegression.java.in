@@ -827,7 +827,7 @@ public final class RuntimeRegression {
         a = NtsPromise.newPromise(); b = NtsPromise.newPromise();
         Object[] refs = new Object[2];
         all = NtsPromise.all(new NtsPromise[] {a, b}, refs);
-        NtsPromise.fulfillTagged(b, "b", NtsValue.STRING); NtsPromise.fulfillTagged(a, "a", NtsValue.STRING); NtsEnv.drain(NtsEnv.current());
+        NtsPromise.fulfillTagged(b, "b", NtsValue.STRING, NtsValue.STRING); NtsPromise.fulfillTagged(a, "a", NtsValue.STRING, NtsValue.STRING); NtsEnv.drain(NtsEnv.current());
         equal(Arrays.toString(refs), "[a, b]", "all references input order");
         a = NtsPromise.newPromise(); b = NtsPromise.newPromise();
         NtsPromise race = NtsPromise.race(new NtsPromise[] {a, b});

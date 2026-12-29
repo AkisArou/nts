@@ -969,12 +969,7 @@ impl Build {
 
 /// The promise one step of an async generator settles.
 ///
-/// `Promise<f64>`, carrying `done` as `0` or `1`. A boolean would read better
-/// and would cost a `nts_promise_fulfill_bool` that does not exist -- and a new
-/// runtime helper is not a line of C, it is every backend that has not learned
-/// the name refusing until it does, with `bench-agree` having no allowance list
-/// to land through. The number is already carried by `nts_promise_fulfill_number`
-/// and read back by `nts_promise_number`, both of which all three backends name.
+/// `Promise<f64>`, carrying `done` as `0` or `1`.
 ///
 /// The *element* does not ride this promise. It is left in `yielded`, where a
 /// synchronous generator leaves it and where the walk already reads it from, so
@@ -2106,6 +2101,7 @@ pub(super) fn settled_reader(payload: &HirType) -> Option<&'static str> {
         // a string aborted with "read a number from a promise holding
         // something else" in C and was `typeof` "number" on the JVM.
         HirType::Erased | HirType::BigInt => "nts_promise_value",
+        HirType::Bool => "nts_promise_boolean",
         _ => "nts_promise_number",
     })
 }

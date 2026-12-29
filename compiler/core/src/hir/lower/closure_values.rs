@@ -188,6 +188,7 @@ impl FuncBuilder<'_> {
                         result: AsyncResult {
                             promise: value,
                             payload: *payload,
+                            absent: self.executor_absent(capture.symbol),
                             written: None,
                         },
                         rejects,

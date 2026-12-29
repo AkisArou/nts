@@ -17,7 +17,8 @@ use nts_semantic_schema::syntax;
 use super::{
     Absent, ArrayFill, AsyncResult, BinOp, ClosureInfo, ClosureSource, Diagnostic, Facts, Field,
     Func, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, Param, ParamShape, Terminator,
-    TypeId, ValueId, closure_names, closure_type, promise_settlement::erased_promise,
+    TypeId, ValueId, closure_names, closure_type,
+    promise_settlement::{erased_promise, reads_as},
 };
 
 /// Why a tuple gathered inside a generic is refused, for the reason a reaction
@@ -646,6 +647,7 @@ impl FuncBuilder<'_> {
             &AsyncResult {
                 promise: result,
                 payload: HirType::Managed(ManagedType::Object(tuple)),
+                absent: Absent::Impossible,
                 written: None,
             },
             Some(built),
@@ -731,18 +733,5 @@ impl FuncBuilder<'_> {
             self.field_set(built, field, value, origin);
         }
         Ok(built)
-    }
-}
-
-/// Whether what a promise of `held` holds is what a reader of `wanted` reads:
-/// one that is never fulfilled, or a value whose tag says all of it. A boolean
-/// is held as the number a reader of booleans tests, which its tag calls one.
-fn reads_as(held: &HirType, wanted: &HirType) -> bool {
-    match held {
-        HirType::Never => true,
-        HirType::Float { bits: 64 } | HirType::Managed(_) | HirType::Void => {
-            *wanted == HirType::Erased
-        }
-        _ => false,
     }
 }

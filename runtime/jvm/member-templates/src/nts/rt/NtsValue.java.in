@@ -27,7 +27,7 @@ public final class NtsValue {
     public final double num;
     public final Object ref;
 
-    private NtsValue(int tag, double num, Object ref) {
+    NtsValue(int tag, double num, Object ref) {
         this.tag = tag;
         this.num = num;
         this.ref = ref;

@@ -1481,6 +1481,7 @@ impl FuncBuilder<'_> {
                 result: AsyncResult {
                     promise: value,
                     payload: *payload,
+                    absent: Absent::Impossible,
                     written: None,
                 },
                 rejects,

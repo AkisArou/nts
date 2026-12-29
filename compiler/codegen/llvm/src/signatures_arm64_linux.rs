@@ -2463,9 +2463,21 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_promise_boolean",
+        returns: "i1",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_promise_claim",
         returns: "i1",
         params: &["ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_promise_fulfill_boolean",
+        returns: "void",
+        params: &["ptr", "i1"],
         attributes: &[],
     },
     Signature {
@@ -2489,7 +2501,7 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
     Signature {
         name: "nts_promise_fulfill_tagged",
         returns: "void",
-        params: &["ptr", "ptr", "i32"],
+        params: &["ptr", "ptr", "i32", "i32"],
         attributes: &[],
     },
     Signature {

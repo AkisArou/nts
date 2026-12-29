@@ -5501,15 +5501,20 @@ NtsPromise *nts_promise_new(void);
  * it. Each asserts the owner thread. */
 void nts_promise_fulfill_void(NtsPromise *promise);
 void nts_promise_fulfill_number(NtsPromise *promise, double value);
+void nts_promise_fulfill_boolean(NtsPromise *promise, bool value);
 void nts_promise_fulfill_reference(NtsPromise *promise, NtsHeader *value);
 /* The same, with the tag supplied rather than derived.
  *
  * What the compiler calls, because the compiler already knows: it emitted the
  * type. `nts_promise_fulfill_reference` derives the tag by reading the
  * header's descriptor, which is two comparisons that only exist because its
- * caller did not say. A caller that knows should not pay to be asked. */
+ * caller did not say. A caller that knows should not pay to be asked.
+ *
+ * `absent` is the tag a null `value` has: `undefined`'s or `null`'s, or `tag`
+ * again where the caller cannot say, and then a reader of an unknown value
+ * stops by name (`nts_promise_value`). */
 void nts_promise_fulfill_tagged(NtsPromise *promise, NtsHeader *value,
-                                uint32_t tag);
+                                uint32_t tag, uint32_t absent);
 /* Settle with a value whose kind is not known until run time.
  *
  * The plain case of storing what it is given: every other fulfilment helper is
@@ -5539,6 +5544,7 @@ void nts_promise_subscribe(NtsPromise *promise, NtsTask reaction);
  * would be a pointer reinterpreted as a double, so these assert rather than
  * guess. */
 double nts_promise_number(const NtsPromise *promise);
+bool nts_promise_boolean(const NtsPromise *promise);
 NtsHeader *nts_promise_reference(const NtsPromise *promise);
 /* The C handle a promise fulfilled with through `nts_promise_fulfill_pointer`.
  */
