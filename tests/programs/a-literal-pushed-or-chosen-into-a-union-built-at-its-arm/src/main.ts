@@ -3,6 +3,7 @@
 // discriminant selects, as one written into a declaration is. Built at its own
 // type, it is a second layout of that arm, which the narrowing to the arm
 // reads as the arm's. The control declares each literal at its union first.
+// The pushed step also builds the `block` arm, so every arm is made.
 
 type Expr = { kind: "lit"; value: number } | { kind: "block"; stmt: Stmt };
 type Stmt = { kind: "emit"; expr: Expr } | { kind: "seq"; steps: Stmt[] };
@@ -28,7 +29,11 @@ function spell(xs: number[]): string {
 /** A literal pushed: each argument fills one element of the rest array. */
 export function pushed(seed: number): string {
   const steps: Stmt[] = [];
-  steps.push({ kind: "emit", expr: { kind: "lit", value: seed } }, { kind: "seq", steps: [] });
+  steps.push(
+    { kind: "emit", expr: { kind: "lit", value: seed } },
+    { kind: "emit", expr: { kind: "block", stmt: { kind: "emit", expr: { kind: "lit", value: -seed } } } },
+    { kind: "seq", steps: [] },
+  );
   return spell(fromStmt({ kind: "seq", steps }));
 }
 
@@ -44,7 +49,11 @@ export function pushedControl(seed: number): string {
   const one: Stmt = { kind: "emit", expr: lit };
   const none: Stmt[] = [];
   const two: Stmt = { kind: "seq", steps: none };
-  steps.push(one, two);
+  const inner: Expr = { kind: "lit", value: -seed };
+  const innerStmt: Stmt = { kind: "emit", expr: inner };
+  const block: Expr = { kind: "block", stmt: innerStmt };
+  const three: Stmt = { kind: "emit", expr: block };
+  steps.push(one, three, two);
   const stmt: Stmt = { kind: "seq", steps };
   return spell(fromStmt(stmt));
 }
