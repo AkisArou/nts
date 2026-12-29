@@ -6839,6 +6839,25 @@ most moments out of memory, so it waits for eviction. Each start's log now
 records the counted jobs' charges.
 [Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
 
+## Only young jobs count, and a short machine evicts an agent's job (12-29)
+
+The owner approved replacing the line's growth forecasts with measured
+pressure and eviction (the tooling research of 12-29, trial 1). A start now
+counts the growth of jobs younger than three minutes at their key's peak; a
+watch held by whichever admit.ts holds the line's watch lock evicts the
+newest admit.ts job of the full check's rank, else of an agent's, when
+available memory stays below 3 GiB for 3 s or pressure reaches the line's
+bound, and admit.ts runs it again in its first place. After two evictions a
+job starts only when its own forecast fits and is not evicted again. In the
+replay of 12-26 to 12-29 agents' waiting fell 21% with no moment out of
+memory; pressure alone cut 37% but left five moments no eviction could
+catch, so it was rejected. The 48-hour trial passes when agents' waiting is
+at least 15% lower for a comparable load, no landing or measurement is
+killed, the kernel kills nothing, the median landing takes at most 10%
+longer and evictions throw away under 5% of job time; then the forecast
+code listed in the record goes.
+[Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
+
 ## A core runs the tooling tests its range reaches (12-29)
 
 For #1854 the coordinator, with the owner told of the plan and its cost,

@@ -4937,6 +4937,14 @@ death; an absent timestamp remains explicit after forced termination.
   largest growth whole and the others' at a share waits for eviction
   ([log](records/notebooks/decisions-log.md#a-long-runs-own-holding-bounds-its-growth-12-29)).
 
+- **Only young jobs count, and a short machine evicts an agent's job**
+  (12-29). A start counts the growth of jobs younger than three minutes; the
+  eviction watch stops the newest admit.ts job of the full check's rank,
+  else of an agent's, when available memory stays below 3 GiB for 3 s or
+  pressure reaches its bound, and runs it again in its first place. It is on
+  trial for 48 hours against the forecasts, which one switch restores
+  ([log](records/notebooks/decisions-log.md#only-young-jobs-count-and-a-short-machine-evicts-an-agents-job-12-29)).
+
 - **A core runs the tooling tests its range reaches, and every file once a
   day** (12-29). The core's tooling step held up to 16.6 GiB and 2.6
   CPU-hours on every core, compiler-only changes included. A missed tooling

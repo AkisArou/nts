@@ -79,8 +79,77 @@ Raw output, in `~/.cache/nts-scratch/1864/`:
 
 | File | SHA-256 |
 |---|---|
-| replay.ts | 98900e81f74677d19418d777eba628968c1f8856c019cb36ef402a0bfa7a751d |
+| replay.ts (since extended with the eviction model below; without `EVICT_MARK_GIB` it replays as above) | 166d1d316a6ec125509b640f2267325f0d75f834a1f5b526e63d72a96ec41e8b |
 | forecast-error.ts | 5231a5e46e7c78ddc133a07002a844a285b7a3eefa4710c0467ebc1786877a0a |
 | replay-4d.log | b2e237c83e184c5af651ab7e4c1208f6eff3c4a14c737c77239b1333e0f1a5f1 |
 | replay-4d.json | d02775036b49697008b8cd212cf14428f91706f24f9cd28b3fa09625ccfa4a2f |
 | forecast-error.log | 66bee0286e3e40ac6be0da82780bf944e799a3ba184f07fe81bd8e5dcb699fa7 |
+
+## Step 2: pressure and eviction in place of the forecasts
+
+The tooling research of 12-29 proposed starting on measured memory and
+evicting under pressure instead of forecasting each job's growth; the owner
+approved it as a trial. The replay (12-26 to 12-29, 6,126 moments) models
+the watch: where the real available memory less what the replay's early
+starts hold is below a 3 GiB mark, or pressure is at its bound while an
+early start holds memory, the newest early start (the full check's first,
+then agents') is evicted, one per 15 s between two logged moments, and
+waits until its real start; the time it ran is thrown away. Below zero
+counts the moments left out of memory after every eviction the watch could
+have made. Every row keeps the landing's headroom.
+
+| Rule | Agents' wait | Full check's wait | Evictions | Thrown away | Below zero | Least left |
+|---|---|---|---|---|---|---|
+| Forecasts (the old rule) | 15,272 min | 3,010 min | 16 | 123 min | 0 | 3.3 GiB |
+| Pressure only | 9,650 min (−37%) | 3,588 min | 420 | 901 min | 5 | −10.3 GiB |
+| Jobs younger than 1 min count | 11,676 min (−24%) | 3,449 min | 202 | 492 min | 0 | 1.0 GiB |
+| Younger than 2 min | 11,868 min (−22%) | 3,354 min | 171 | 464 min | 0 | 1.7 GiB |
+| **Younger than 3 min** | **12,002 min (−21%)** | 3,354 min | 146 | 453 min | 0 | 3.0 GiB |
+| Younger than 5 min | 12,301 min (−19%) | 3,392 min | 131 | 473 min | 0 | 0.5 GiB |
+| Younger than 20 min | 13,967 min (−9%) | 3,184 min | 58 | 511 min | 0 | 3.0 GiB |
+| One start per 30 s | 15,664 min (+3%) | 3,727 min | 24 | 68 min | 0 | 3.0 GiB |
+| Largest whole, others at half | 13,266 min (−13%) | 2,923 min | 64 | 388 min | 0 | 3.0 GiB |
+
+The replay starts each early job holding its whole forecast peak, so its
+moments below zero overstate the risk; the five of pressure alone are still
+moments no eviction in the model could reach, at up to 10 GiB, and a landing
+would meet them. Spacing the starts waits longer than the forecasts, as
+starts were often closer together than 30 s. The landed rule counts jobs
+younger than three minutes (`YOUNG_MS`), with the eviction watch at a 3 GiB
+mark held 3 s or pressure at the line's bound (eviction.ts); the 3 GiB mark
+is the near miss of 12-28 23:46Z and 12-29 00:09Z, where pressure reached
+3.5 to 4.1 at 4.7 to 6.2 GiB available. Two minutes saves 1 point more for
+25 more evictions and leaves 1.7 GiB at the worst moment.
+
+**The trial.** For 48 hours of ordinary work against the 48 before it, the
+young rule passes when agents' waiting is at least 15% lower for a
+comparable load, no landing or measurement is killed, the kernel kills
+nothing, the median landing takes at most 10% longer, and evictions throw
+away under 5% of admit.ts job time (the log's `job-run` records give each
+run's time; `evicted` and `evict-skipped` give the watch's acts and the
+moments it found nothing to evict). `ADMISSION_RULE` = `forecast` restores
+the old rule.
+
+**What goes if it passes.** In `tooling/gate/live-admission.ts`: the
+switch; `OWN_RUN_AGE_MS` and `OWN_RUN_MARGIN` and the own-run and refuted
+branches of `jobGrowth`; the nested claims (`NestedNeed`, `isNestedChild`,
+`nestedChildren`, `measuredCharge`, `containsMeasure`, `nestedRemaining`,
+`effectiveJobGrowth`, `nestedForecastPeak`, `claimNestedGrowth`, about 140
+lines); a gate run's published growth (`partsProblem`, `largestPart`,
+`publishRunGrowth`, `apportion`, `growthDetail`, `gateRunWaiting`,
+`gateRunEntry`, `NestedForecast`, `nestedRunForecast`,
+`nestedRunForecaster`, about 140 lines); about 300 lines in all. Their
+callers: the run's growth publication in `tooling/gate/run.mjs` (about 70
+lines around `runGrowth`, `runEntry` and `publishToCome`), the nested claim
+in `admit.ts`'s `insideJob` and `job-admission.ts`, and
+`nestedRunForecaster`'s use in `tooling/full-check/measure-command.ts`.
+About 400 lines of their tests go with them (14 tests in
+`live-admission.test.ts`, one in `step-bound.test.ts`). A young job's key
+peak, the landing's envelope and headroom, and the scheduling histories
+stay: a young job and a strict start still read a key's peak.
+
+| File | SHA-256 |
+|---|---|
+| guard-multi-3.log | cc677e95685fa5ee54f46480d1fed4ebf561e9107c01a82486e5f31cc83bdc2b |
+| guard-multi-3b.log (1 and 2 minutes) | d1d4d935e0470d12e1a889e180303a29bdadff202a736a35664dd743ddb494e0 |
+| pressure-3.log | 7cd7a445a2f6e7f0c49602b07968fa5e3b8b703c9b6c9c9bbcb966d39f73d137 |

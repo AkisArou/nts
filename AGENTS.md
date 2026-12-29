@@ -441,13 +441,15 @@ An oracle test's supplied canonical environment is already sealed with
   other runs; arrival orders a rank. A job starts when the room left covers
   one start floor and memory pressure is low. That room is available memory,
   less the landing's kept headroom and the growth still to come of the jobs
-  already started. The start is decided again under the line's lock and
+  that started in the last three minutes (`YOUNG_MS`); an older job's growth
+  shows in available memory, and a machine that runs short evicts one
+  instead (below). The start is decided again under the line's lock and
   registered before the job leaves the line, so two heavy starts never pass
-  on one reading. Nothing is reserved or held. A started job's growth still
+  on one reading. Nothing is reserved or held. A young job's growth still
   to come is its key's measured peak, from its tree's scheduling history
-  (`tooling/gate/step-scheduling.ts`), less what it holds now; once it has
-  run an hour, at most the most it has held in this run, plus half, less
-  what it holds now (`OWN_RUN_AGE_MS`, `OWN_RUN_MARGIN`). A key its tree
+  (`tooling/gate/step-scheduling.ts`), less what it holds now. Until the
+  trial of this rule ends, `ADMISSION_RULE` = `forecast` restores counting
+  every started job's growth for as long as it runs. A key its tree
   never measured takes the largest peak any history on the machine has
   measured for it, and a key no history on the machine has measured counts a
   quarter of what it holds. Run a heavy command of your own
@@ -459,7 +461,17 @@ An oracle test's supplied canonical environment is already sealed with
   the machine's memory. A command the machine's OOM killer takes with no
   memory limit reached is an infrastructure failure: admit.ts records it,
   waits its turn again and runs it once more. A second such kill, or a kill
-  at its own `--memory-max`, ends with the command's status. A job started
+  at its own `--memory-max`, ends with the command's status. **A short
+  machine evicts an agent's job:** when available memory stays below 3 GiB
+  for 3 s, or pressure reaches the line's bound, the eviction watch
+  (`tooling/gate/eviction.ts`, run by whichever admit.ts holds its lock)
+  kills the newest admit.ts job of the full check's rank, else of an
+  agent's, by its scope's unit name, one at a time. Its admit.ts records it
+  as `evicted`, not a failure, and runs it again in its first place; after
+  two evictions it starts only when its whole forecast fits and is not
+  evicted again until it ends. A landing's work, a measurement under the CPU
+  lock, a nested job and a gate or full-check run are never evicted. The
+  line's log gives every admit.ts run's time (`job-run`). A job started
   inside another (`NTS_MACHINE_JOB` set: a gate step's tools, an admit.ts
   command) starts at once, with no ticket, after the line verifies the live
   parent measures it. The parent's growth is the larger of its own remaining

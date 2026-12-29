@@ -31,6 +31,14 @@
 // and ends with the command's status, named as infrastructure: it is never
 // retried again. A command ended by a signal it was passed is never retried.
 //
+// **An evicted command runs again.** At an agent's or the full check's rank,
+// outside the measurement lock, the command's run is evictable: when memory
+// runs short, the line's eviction watch (eviction.ts), which every admit.ts
+// in the line takes its turn at, kills the newest such run's scope. That is
+// recorded as `evicted`, never as a failure, and the command waits its turn
+// again in its first place. After EVICTIONS_MAX evictions it starts only when
+// its whole forecast fits and is not evicted again.
+//
 // Started inside another job (JOB_ENV, set for a gate step's tools and an
 // admit.ts command's), it runs at once inside that one, attaches its growth
 // there and becomes the command (execve), as its retry belongs to the job outside.
@@ -64,6 +72,7 @@ import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { describeLayer, landingProtectionLayers, userManagerShow, type ManagerShow, type ProtectionLayer } from "./landing-protection.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, measurementWaiters, MeasurementBusy } from "./measurement-admission.ts";
+import { EVICTIONS_MAX, evictableEntry, takeEviction, watchEvictions } from "./eviction.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
 import { ancestorOoms, killCause, populated, waitForEmptyCgroup, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
@@ -220,10 +229,10 @@ type OwnedGroup = NonNullable<ReturnType<typeof ownedProcessGroup>>;
 const statusOf = (ended: Ended) => ended.code ?? 128 + (SIGNAL_CODE[ended.signal ?? ""] ?? 1);
 
 /** One run of the command in `slice`'s scope, in a process group of its own; resolves when it ends. */
-function runOnce(launcher: string, slice: string, program: readonly string[], env: NodeJS.ProcessEnv, onStart: (group: OwnedGroup) => void): Promise<Ended> {
+function runOnce(launcher: string, slice: string, scope: string, program: readonly string[], env: NodeJS.ProcessEnv, onStart: (group: OwnedGroup) => void): Promise<Ended> {
   return new Promise((done, fail) => {
     const child = spawn(launcher, ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", `--slice=${slice}`,
-      `--unit=nts-job-${randomUUID()}`, "--", ...program], { stdio: "inherit", env, detached: true });
+      `--unit=${scope}`, "--", ...program], { stdio: "inherit", env, detached: true });
     child.once("error", fail);
     child.once("exit", (code, signal) => done({ code, signal }));
     // Its group is captured at once, before a fast command can be reaped; it is the only group this signals.
@@ -361,6 +370,8 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     close: () => { waiting.abort(); },
     closed: async () => { await ended; await cleanup(); },
   });
+  // Every admit.ts in the line takes its turn at the eviction watch: it lasts while any of them does.
+  const watch = watchEvictions(dir, host, say);
   try {
     // The job's payload inherits the launcher descriptors in this slice.
     // startBoundSlice publishes the new boundary before the payload enters.
@@ -369,22 +380,26 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     catch (error) { throw new Refusal(`cannot start the command's slice ${name}: ${(error as Error).message}`, 125); }
     slice = name;
     let arrived: number | undefined, retryStatus: number | undefined;
-    for (let run = 1; ; run++) {
+    // Machine OOM kills and evictions so far: each run again keeps its first place in line.
+    let kills = 0, evictions = 0;
+    for (;;) {
       if (waiting.signal.aborted) return undefined;
       retired = undefined;
-      const attempt = newJobId(dir);
+      const attempt = newJobId(dir), scope = `nts-job-${randomUUID()}.scope`;
       id = attempt;
-      const entry = { ...startedEntry(attempt, { key: options.key, what: options.what }, options.priority, { cgroup: group }, forecast), drain: true as const };
+      const entry = { ...startedEntry(attempt, { key: options.key, what: options.what }, options.priority, { cgroup: group }, forecast), drain: true as const,
+        ...evictableEntry(options.priority, Boolean(options.measurement), evictions, scope) };
       const childEnv = { ...env, [JOB_ENV]: attempt, NTS_TOOLING_SLICE: name };
       let start;
       try {
         joint = measurement();
         start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id: attempt, report: say, signal: waiting.signal, forecast,
-          commit: place => writeStarted(dir, { ...entry, place }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
+          commit: place => writeStarted(dir, { ...entry, place }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }),
+          ...(evictions >= EVICTIONS_MAX ? { strict: { peakBytes: forecast.peakBytes } } : {}) });
       } catch (error) {
         if (waiting.signal.aborted) return undefined;
         if (retryStatus === undefined) throw error;
-        say(`admit: ${options.what}: cannot re-admit after a machine OOM kill: ${String(error)}`);
+        say(`admit: ${options.what}: cannot re-admit after ${evictions && !kills ? "an eviction" : "a machine OOM kill"}: ${String(error)}`);
         return retryStatus;
       }
       arrived = start.arrived;
@@ -394,17 +409,37 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill will be named: ${String(error)}`); }
       const ancestorsBefore = ancestorOoms(host, group);
       const program = scopedInvocation(invocation(file, options.args), name, caller);
-      const running = runOnce(launcher, name, program, childEnv, group => { child = group; });
+      const runFrom = host.now();
+      const running = runOnce(launcher, name, scope, program, childEnv, group => { child = group; });
       ended = running.catch(() => {});
       let result: Ended;
       try { result = await running; }
       catch (error) { throw new Refusal(`cannot run ${options.command}: ${(error as Error).message}`, 126); }
       finally { child = undefined; }
+      const evicted = takeEviction(dir, attempt, result.signal) && !signalled;
       let cause: KillCause | null = null;
-      if (before !== null) try { cause = runKill(before, cgroupEvents(host, group), ancestorsBefore, ancestorOoms(host, group)); }
+      if (!evicted && before !== null) try { cause = runKill(before, cgroupEvents(host, group), ancestorsBefore, ancestorOoms(host, group)); }
       catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill is named: ${String(error)}`); }
+      // Every run's time, so the share of job time evictions throw away can be measured.
+      appendLog(dir, { kind: "job-run", id: attempt, key: options.key, what: options.what, rank: options.priority, run_s: (host.now() - runFrom) / 1000,
+        status: statusOf(result), end: evicted ? "evicted" : cause === null ? "exit" : `oom-${cause}` }, say);
+      // The eviction watch's kill: no failure, and the command waits its turn again in its first place.
+      if (evicted) {
+        evictions++;
+        try { await waitForEmptyCgroup(() => populated(group!)); }
+        catch (error) {
+          say(`admit: ${options.what} was evicted to free memory, but its slice did not empty (${String(error)}); not run again`);
+          return statusOf(result);
+        }
+        say(`admit: ${options.what} was evicted to free memory (${evictions} of ${EVICTIONS_MAX}); it waits its turn and runs again`
+          + (evictions >= EVICTIONS_MAX ? ", starting only when its whole forecast fits, and is not evicted again" : ""));
+        await retire();
+        forgetDrained();
+        retryStatus = statusOf(result);
+        continue;
+      }
       if (cause === "machine") {
-        const retry = retriesMachineKill(cause, run, signalled);
+        const run = ++kills, retry = retriesMachineKill(cause, run, signalled);
         appendLog(dir, { kind: "oom-retry", id, key: options.key, what: options.what, rank: options.priority, run, retried: retry,
           status: statusOf(result), cgroup: group }, say);
         if (!retry) {
@@ -427,6 +462,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       return statusOf(result);
     }
   } finally {
+    watch.stop();
     try { await cleanup(); } finally { unregister(); }
   }
 }

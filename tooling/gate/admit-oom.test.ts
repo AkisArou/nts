@@ -441,3 +441,79 @@ process.stdout.write('grew past its limit: '+kept.length+'\\n');
   assert.match(output, /killed by the OOM killer at a memory limit \(own\); a limit's kill is the command's own/, "the slice's live events name the kill its own");
   assert.doesNotMatch(output, /runs once more|infrastructure/);
 });
+
+// The eviction control: the line's watch, in admit.ts's own process, sees the
+// owned available memory fall below the mark, kills the running command's
+// real scope by its unit name, and admit.ts runs the command again in its
+// first place, recorded as evicted, never as an OOM retry or a failure.
+test("an evicted command's scope is killed by name and the command runs again, recorded as evicted", async t => {
+  const root = testScratch(t, "admit-evicted"), memoryDir = join(root, "memory"), runs = join(root, "runs"), script = join(root, "evicted.mjs");
+  const resident = { kind: "fixed" as const, defaultBytes: 0, defaultFiles: { ...quiet } };
+  const memory = ownMemory(memoryDir, { availableKiB: 20 * 2 ** 20, resident });
+  const env = withoutHanded(fixtureEnvironment(t, memory)), unit = `nts-1864-admit-evict-${randomUUID().slice(0, 8)}`;
+  // The first run holds until it is stopped; the second completes.
+  // A watch on its own scratch keeps the first run live with no timer.
+  writeFileSync(script, generatedJavaScript(`import {appendFileSync,readFileSync,watch} from 'node:fs';
+appendFileSync(${JSON.stringify(runs)},'run\\n');
+if(readFileSync(${JSON.stringify(runs)},'utf8').trim().split('\\n').length===1)watch(${JSON.stringify(root)},()=>{});
+`));
+  const ranTimes = () => existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0;
+  const session = startTestUnit(unitArgs(unit, env, [process.execPath, ADMIT, "--key", "evict-probe", "--what", "an eviction probe", "--", process.execPath, script]), { env });
+  t.after(async () => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); await session.ended.catch(() => {}); });
+  await waitFor("the first run", () => ranTimes() === 1, { stopped: session.stopped });
+  ownMemory(memoryDir, { availableKiB: 2 ** 20, resident });
+  await waitFor("its eviction", () => lineRecords(memory.NTS_MEMORY_LEDGER).some(row => row.kind === "evicted"), { stopped: session.stopped });
+  ownMemory(memoryDir, { availableKiB: 20 * 2 ** 20, resident });
+  const done = await session.ended;
+  const output = done.stdout + done.stderr, records = lineRecords(memory.NTS_MEMORY_LEDGER);
+  assert.equal(done.status, 0, output);
+  assert.equal(ranTimes(), 2, "evicted once, run again, and the second run completed");
+  assert.match(output, /was evicted to free memory \(1 of 2\); it waits its turn and runs again/);
+  const evicted = records.filter(row => row.kind === "evicted");
+  assert.deepEqual(evicted.map(row => [row.key, row.rank, row.evictions]), [["evict-probe", "agent", 0]]);
+  assert.match(evicted[0].scope, /^nts-job-[\w-]+\.scope$/);
+  assert.deepEqual(records.filter(row => row.kind === "oom-retry"), [], "an eviction is no OOM kill");
+  const starts = records.filter(row => row.kind === "start");
+  assert.equal(starts.length, 2);
+  assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER), { waiting: [], started: [] });
+});
+
+// After EVICTIONS_MAX evictions the command is not evicted again until it
+// ends: a third short spell finds nothing evictable, logs that once, and the
+// third run completes.
+test("a command evicted twice is not evicted a third time, and completes", async t => {
+  const root = testScratch(t, "admit-evicted-twice"), memoryDir = join(root, "memory"), runs = join(root, "runs"), release = join(root, "release");
+  const script = join(root, "evicted.mjs"), resident = { kind: "fixed" as const, defaultBytes: 0, defaultFiles: { ...quiet } };
+  const memory = ownMemory(memoryDir, { availableKiB: 20 * 2 ** 20, resident });
+  const env = withoutHanded(fixtureEnvironment(t, memory)), unit = `nts-1864-admit-evict2-${randomUUID().slice(0, 8)}`;
+  // Every run holds until it is stopped or released: the release file's
+  // creation in the watched scratch ends it.
+  writeFileSync(script, generatedJavaScript(`import {appendFileSync,existsSync,watch} from 'node:fs';
+appendFileSync(${JSON.stringify(runs)},'run\\n');
+const released=()=>{if(existsSync(${JSON.stringify(release)}))process.exit(0);};
+watch(${JSON.stringify(root)},released);released();
+`));
+  const ranTimes = () => existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0;
+  const recorded = (kind: string) => lineRecords(memory.NTS_MEMORY_LEDGER).filter(row => row.kind === kind).length;
+  const session = startTestUnit(unitArgs(unit, env, [process.execPath, ADMIT, "--key", "evict-probe", "--what", "an eviction probe", "--", process.execPath, script]), { env });
+  t.after(async () => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); await session.ended.catch(() => {}); });
+  for (const run of [1, 2]) {
+    await waitFor(`run ${run}`, () => ranTimes() === run, { stopped: session.stopped });
+    ownMemory(memoryDir, { availableKiB: 2 ** 20, resident });
+    await waitFor(`eviction ${run}`, () => recorded("evicted") === run, { stopped: session.stopped });
+    ownMemory(memoryDir, { availableKiB: 20 * 2 ** 20, resident });
+  }
+  await waitFor("run 3", () => ranTimes() === 3, { stopped: session.stopped });
+  ownMemory(memoryDir, { availableKiB: 2 ** 20, resident });
+  await waitFor("a due eviction with nothing evictable", () => recorded("evict-skipped") === 1, { stopped: session.stopped });
+  ownMemory(memoryDir, { availableKiB: 20 * 2 ** 20, resident });
+  writeFileSync(release, "");
+  const done = await session.ended;
+  const output = done.stdout + done.stderr, records = lineRecords(memory.NTS_MEMORY_LEDGER);
+  assert.equal(done.status, 0, output);
+  assert.equal(ranTimes(), 3);
+  assert.deepEqual(records.filter(row => row.kind === "evicted").map(row => row.evictions), [0, 1]);
+  assert.match(output, /\(2 of 2\); it waits its turn and runs again, starting only when its whole forecast fits, and is not evicted again/);
+  assert.deepEqual(records.filter(row => row.kind === "job-run").map(row => row.end), ["evicted", "evicted", "exit"], "every run's time is logged");
+  assert.ok(records.filter(row => row.kind === "job-run").every(row => typeof row.run_s === "number" && row.run_s >= 0));
+});
