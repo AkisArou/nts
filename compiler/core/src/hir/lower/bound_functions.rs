@@ -756,7 +756,11 @@ impl FuncBuilder<'_> {
         // [`Self::wrapped_call`], which knows the receiver's type. Checked here
         // rather than trusted: a plain callee passed on would let the `throw` end
         // the program from inside a `try` that compiled.
-        if info.source == ClosureSource::Method && names_a_raising_copy(&callee) {
+        if matches!(
+            info.source,
+            ClosureSource::Method | ClosureSource::PrivateMethod
+        ) && names_a_raising_copy(&callee)
+        {
             return Ok(callee);
         }
         Err(self.unsupported(
@@ -773,6 +777,9 @@ impl FuncBuilder<'_> {
         this_argument: Option<ValueId>,
         forwarded: Vec<ValueId>,
     ) -> Result<(Callee, Vec<ValueId>), Diagnostic> {
+        if info.source == ClosureSource::PrivateMethod {
+            return self.private_method_call(id, this_argument, forwarded);
+        }
         if !info.source.binds_receiver() {
             if let Some(helper) = self.intrinsic_declared_by(id) {
                 return Ok((Callee::External(helper), forwarded));
@@ -818,6 +825,42 @@ impl FuncBuilder<'_> {
         let receiver = match this_argument {
             Some(this) => self.method_receiver(id, &callee, receiver, this)?,
             None => receiver,
+        };
+        let mut args = vec![receiver];
+        args.extend(forwarded);
+        Ok((callee, args))
+    }
+
+    /// A private method's value calls the declaring class's method directly:
+    /// nothing overrides `#m`, so there is no receiver to dispatch on, and the
+    /// call's `this` is proven an instance of the class where the body reads
+    /// it ([`Self::receive_this`]). A body that does not read it runs with
+    /// none, as `const f = c.#twice; f(3)` does in node.
+    fn private_method_call(
+        &mut self,
+        id: NodeId,
+        this_argument: Option<ValueId>,
+        forwarded: Vec<ValueId>,
+    ) -> Result<(Callee, Vec<ValueId>), Diagnostic> {
+        let owner = self
+            .syntactic_parent(id)
+            .and_then(|class| self.declared_instance_type(class))
+            .ok_or_else(|| self.unsupported(id, "a private method outside a class"))?;
+        let member = member_dispatch_key(self, id)
+            .ok_or_else(|| self.unsupported(id, "a method declaration with no name"))?;
+        let suffix = if self.raises && self.raising.contains(&self.implementation_of(id)) {
+            RAISING_SUFFIX
+        } else {
+            ""
+        };
+        let callee = self.method_callee(id, owner, &member, suffix)?;
+        let receiver = match this_argument {
+            Some(this) => self.receive_this(id, this)?,
+            None => self.push(
+                OpKind::ConstNull,
+                HirType::Managed(ManagedType::Object(owner)),
+                self.origin(id),
+            ),
         };
         let mut args = vec![receiver];
         args.extend(forwarded);
@@ -1178,7 +1221,10 @@ impl FuncBuilder<'_> {
         }
         let Some(index) = record.declarations.iter().find_map(|declaration| {
             self.closures.iter().position(|closure| {
-                closure.source == ClosureSource::Method && closure.node == *declaration
+                matches!(
+                    closure.source,
+                    ClosureSource::Method | ClosureSource::PrivateMethod
+                ) && closure.node == *declaration
             })
         }) else {
             return Ok(None);
@@ -1191,6 +1237,11 @@ impl FuncBuilder<'_> {
 
         let origin = self.origin(id);
         let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
+        // One function for the class: the same static instance from every read.
+        if info.source == ClosureSource::PrivateMethod {
+            self.layouts.push(self.closure_layout(index, Vec::new()));
+            return Ok(Some(self.push(OpKind::ClosureStatic, ty, origin)));
+        }
         let object = self.allocate(ty.clone(), &origin);
         let held = self.values[receiver.0 as usize].ty.clone();
         self.field_set(object, 0, receiver, &origin);

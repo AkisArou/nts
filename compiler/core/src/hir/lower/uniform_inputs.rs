@@ -871,7 +871,7 @@ impl FuncBuilder<'_> {
     fn uniform_owner(&self, info: &ClosureInfo) -> Option<NodeId> {
         match info.source {
             ClosureSource::Authored => Some(info.node),
-            ClosureSource::Function | ClosureSource::Method => {
+            ClosureSource::Function | ClosureSource::Method | ClosureSource::PrivateMethod => {
                 Some(self.implementation_of(info.node))
             }
             _ => None,

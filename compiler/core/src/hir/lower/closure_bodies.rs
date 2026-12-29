@@ -987,6 +987,7 @@ impl FuncBuilder<'_> {
             ClosureSource::Authored
             | ClosureSource::Function
             | ClosureSource::Method
+            | ClosureSource::PrivateMethod
             | ClosureSource::LiteralEnvironment => None,
         }
     }

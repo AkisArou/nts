@@ -589,6 +589,16 @@ impl FuncBuilder<'_> {
         // type table for the class's symbol, because a declaration node in this
         // snapshot carries no symbol at all -- which is what made the first two
         // attempts at this return nothing.
+        //
+        // A class *expression* is a value, the constructor, and its type is
+        // the constructor's: the instance type is what that constructs.
+        if self.kind_of(class) == Some(syntax::CLASS_EXPRESSION) {
+            let instance = super::instance_type_of(self.snapshot, class)?;
+            return match self.represent(instance)? {
+                HirType::Managed(ManagedType::Object(ty)) => Some(ty),
+                _ => None,
+            };
+        }
         match self.type_of(class)? {
             HirType::Managed(ManagedType::Object(ty)) => Some(ty),
             _ => None,

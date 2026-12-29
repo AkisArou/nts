@@ -144,6 +144,17 @@ pub(super) enum ClosureSource {
     /// through `this`, not through the enclosing scope, so field 0 is the whole
     /// environment and `bind_captures` starts after it.
     Method,
+    /// A **private** instance method used as a value: `this.#m`.
+    ///
+    /// `#m` lives with the class, not with the object, and nothing overrides
+    /// it, so the value is one function however often and from whichever
+    /// instance it is read (`a.#m === b.#m`, test262
+    /// `private-method-comparison.js`): one static instance, as for
+    /// [`Self::Function`]. Its `call` calls the declaring class's method
+    /// directly with the call's `this`, proven an instance as a `function`'s is
+    /// ([`FuncBuilder::receive_this`]); a body that does not read `this` runs
+    /// with none. A private method that is only called gets no closure.
+    PrivateMethod,
     /// The specification's `NewPromiseResolveThenableJob` for one `then`:
     /// `x.then(resolve, reject)`, run as a microtask. The node is what it
     /// calls -- a class's `then` method, or the function a binding's `then`
@@ -192,7 +203,7 @@ impl ClosureSource {
 
     /// Whether `call` forwards to a declaration rather than running a body.
     pub(super) const fn wraps(self) -> bool {
-        matches!(self, Self::Function | Self::Method)
+        matches!(self, Self::Function | Self::Method | Self::PrivateMethod)
     }
 
     /// Whether field 0 is the receiver of a method it forwards to.
@@ -272,6 +283,49 @@ fn collect_method_used_as_value(
             list.push(*declaration);
         }
     }
+}
+
+/// Whether the class declaring `member` is evaluated at most once: nothing
+/// around it is a function, a loop or a field initializer. Each evaluation of
+/// a class makes its private methods anew (test262
+/// `private-method-comparison-multiple-evaluations-of-class.js`), so only a
+/// class evaluated once has one function per private method.
+fn evaluated_once(probe: &FuncBuilder, member: NodeId) -> bool {
+    let mut at = probe
+        .syntactic_parent(member)
+        .and_then(|class| probe.syntactic_parent(class));
+    while let Some(node) = at {
+        if matches!(
+            probe.kind_of(node),
+            Some(
+                syntax::FUNCTION_DECLARATION
+                    | syntax::FUNCTION_EXPRESSION
+                    | syntax::ARROW_FUNCTION
+                    | syntax::METHOD_DECLARATION
+                    | syntax::GET_ACCESSOR
+                    | syntax::SET_ACCESSOR
+                    | syntax::CONSTRUCTOR
+                    | syntax::PROPERTY_DECLARATION
+                    | syntax::FOR_STATEMENT
+                    | syntax::FOR_IN_STATEMENT
+                    | syntax::FOR_OF_STATEMENT
+                    | syntax::WHILE_STATEMENT
+                    | syntax::DO_STATEMENT
+            )
+        ) {
+            return false;
+        }
+        at = probe.syntactic_parent(node);
+    }
+    true
+}
+
+/// Whether a method declaration's name is a private name, `#m`.
+fn names_privately(probe: &FuncBuilder, method: NodeId) -> bool {
+    probe
+        .children(method)
+        .into_iter()
+        .any(|child| probe.kind_of(child) == Some(syntax::PRIVATE_IDENTIFIER))
 }
 
 /// Does this method's body reach its receiver?
@@ -1087,7 +1141,11 @@ fn collect_function_values(
     // read does not bind it ([`FuncBuilder::method_receiver`]).
     closures.extend(bound.into_iter().map(|declaration| ClosureInfo {
         reads_this: uses_its_receiver(probe, declaration),
-        source: ClosureSource::Method,
+        source: if names_privately(probe, declaration) && evaluated_once(probe, declaration) {
+            ClosureSource::PrivateMethod
+        } else {
+            ClosureSource::Method
+        },
         ..ClosureInfo::as_written(declaration)
     }));
 }

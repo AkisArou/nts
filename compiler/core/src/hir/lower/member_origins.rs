@@ -442,7 +442,7 @@ fn closure_sources(
         let kind = match closure.source {
             super::ClosureSource::LiteralEnvironment => continue,
             super::ClosureSource::Authored => Kind::Authored,
-            super::ClosureSource::Function => Kind::Function,
+            super::ClosureSource::Function | super::ClosureSource::PrivateMethod => Kind::Function,
             super::ClosureSource::Method => Kind::Method,
             super::ClosureSource::Job {
                 calls: super::Then::Method(_),
