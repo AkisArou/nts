@@ -132,6 +132,7 @@ export const PROGRAM_PARTIALS: ReadonlyMap<string, ProgramPartial> = new Map([
   ["an-array-of-references-grown-by-its-length", {kind: "runtime_declined", count: 174, reason: "the JVM refuses to grow an array by its length, so it has no holes", task: 1750}],
   ["an-array-of-subclasses-grown-through-its-base", {kind: "runtime_declined", count: 196, reason: "the JVM refuses to grow an array by its length, so it has no holes", task: 1750}],
   ["an-array-of-numbers-beside-a-grown-array-at-its-field-position", {kind: "runtime_declined", count: 16, reason: "the JVM refuses to grow an array by its length, so it has no holes", task: 1750}],
+  ["promise-all-of-a-tuple", {kind: "runtime_declined", count: 14, reason: "`objects` reads a promise's absent value where nothing says whether it is `null` or `undefined`, which the run refuses by name", task: 1858}],
 ]);
 
 /** The refusal a listed launch row must still decline with: its diagnostic's code and the start of its message, and the task that removes it. */
