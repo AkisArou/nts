@@ -983,6 +983,8 @@
         "tooling/gate/phase-sequence.test.ts",
         "tooling/gate/phase-sequence.ts",
         "tooling/gate/pinned.test.ts",
+        "tooling/gate/pool-folders.test.ts",
+        "tooling/gate/pool-folders.ts",
         "tooling/gate/population-inputs.test.ts",
         "tooling/gate/precise-changes.test.ts",
         "tooling/gate/precise-changes.ts",
@@ -1600,7 +1602,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:b21ae55d840a47eff54cbd4859c75400b8f33a209470edf7f4183211be6a563f"
+      "source": "sha256:ddc18330f95b218634ca048f110857502b7c52e8cb5a985701102d076f3443ab"
     }
   }
 }
