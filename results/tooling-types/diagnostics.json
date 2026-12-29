@@ -898,8 +898,6 @@
         "tooling/gate/file-lock.test.ts",
         "tooling/gate/fixed-members-fixture.ts",
         "tooling/gate/fixed-members.test.ts",
-        "tooling/gate/forget-forecasts.test.ts",
-        "tooling/gate/forget-forecasts.ts",
         "tooling/gate/format-checks.test.ts",
         "tooling/gate/format-checks.ts",
         "tooling/gate/frontend-cap.test.ts",
@@ -1611,7 +1609,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:a6998ae552ffef4aa86013356e6f920a8e2119fc815ca9e6cd3947b6cfd220d7"
+      "source": "sha256:77243c4c3fa586756af1ceff6d1798c8ece67059f41ded6bafa232d31e9d5056"
     }
   }
 }
