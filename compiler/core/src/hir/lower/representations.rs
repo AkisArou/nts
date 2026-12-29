@@ -572,6 +572,13 @@ fn provided_representation(
         return Some(HirType::Managed(ManagedType::Promise(Box::new(payload))));
     }
 
+    // `PromiseLike<T>` is a promise or any object with a `then`, and only the
+    // value says which: so it is erased, and what resolves with one asks it
+    // (`settle`, and the census of `thenable_jobs`).
+    if provided(snapshot, ty) == Some("PromiseLike") {
+        return Some(HirType::Erased);
+    }
+
     // `PromiseWithResolvers<T>` is *represented as* `Promise<T>`, because it
     // holds nothing else. The interface is `{ promise, resolve, reject }`, and
     // `resolve` and `reject` are derivable from the promise alone -- they are

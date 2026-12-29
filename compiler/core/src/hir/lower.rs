@@ -156,7 +156,7 @@ pub(super) use self::printed::settle_printer_checks;
 use self::promise_reactions::{a_reaction_site, reactions};
 pub(crate) use self::promise_settlement::REJECT_ERROR;
 use self::promise_settlement::{
-    CapabilityBinding, PAIR, Settler, erased_promise, lower_reject_error, settler_symbols,
+    CapabilityBinding, PAIR, Settler, erased_promise, executor_parameters, lower_reject_error,
 };
 use self::property_presence::{AddedKeys, Declares, PRESENCE_INDEX, added_keys, presence_keys};
 use self::provided_errors::provided_error_identities;

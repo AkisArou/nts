@@ -466,10 +466,10 @@ impl FuncBuilder<'_> {
         }
         let empty = self.push(OpKind::ConstString("".into()), STRING, cx.origin.clone());
         let written = self.json_write_held(empty, value, &plan, Undefined::Tested, &cx);
-        self.throw_walk_failure(id, &cx)?;
         // The writers carry a refusal past the string limit to their answer
         // without reading it (`json_concat`), and the call throws here.
         self.guard_refusal(id, written)?;
+        self.throw_walk_failure(id, &cx)?;
         match gap {
             Some(gap) => self.json_indented(id, written, gap),
             None => Ok(written),

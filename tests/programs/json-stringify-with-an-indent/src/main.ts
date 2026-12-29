@@ -20,11 +20,12 @@ interface Tree {
 }
 
 function leaf(at: number): Leaf {
-  const made: Leaf = { name: "l{e},[a]:f \"" + at + "\\", "odd: {key}": at };
-  if ((at & 1) === 0) {
-    made.note = at % 4 === 0 ? "plain" : "wide €";
-  }
-  return made;
+  const name = "l{e},[a]:f \"" + at + "\\";
+  return {
+    name,
+    "odd: {key}": at,
+    note: (at & 1) !== 0 ? undefined : at % 4 === 0 ? "plain" : "wide €",
+  };
 }
 
 function tree(seed: number): Tree {
@@ -67,7 +68,7 @@ console.log(JSON.stringify(tree(1), null, "→ "));
 for (const space of [-1, 0.9, 1.9, 11, NaN, Infinity]) {
   console.log(JSON.stringify([space > 0, [1]], null, space));
 }
-console.log(JSON.stringify("a,b:{c}", null, 2), JSON.stringify([], null, 2), JSON.stringify({}, null, 2));
+console.log(JSON.stringify("a,b:{c}", null, 2) + JSON.stringify([], null, 2) + JSON.stringify({}, null, 2));
 const untyped: unknown = { a: [1, { b: null }], c: "x" };
 console.log(JSON.stringify(untyped, null, 4));
 console.log(without(5));

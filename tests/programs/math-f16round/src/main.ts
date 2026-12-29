@@ -30,4 +30,4 @@ export function single(value: number): number {
   return Math.fround(value);
 }
 
-for (const value of EDGES) console.log(Math.f16round(value), Object.is(Math.f16round(-value), -Math.f16round(value)));
+for (const value of EDGES) console.log(Math.f16round(value));

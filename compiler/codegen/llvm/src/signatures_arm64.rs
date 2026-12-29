@@ -1057,6 +1057,18 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_casing_of_host",
+        returns: "double",
+        params: &[],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_casing_of_locale",
+        returns: "double",
+        params: &["ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_cell_unready",
         returns: "void",
         params: &["ptr"],
@@ -1759,6 +1771,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_json_indent",
+        returns: "ptr",
+        params: &["ptr", "ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_json_key_index",
         returns: "double",
         params: &["ptr", "ptr", "double", "ptr", "double"],
@@ -2084,6 +2102,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
     },
     Signature {
         name: "nts_math_expm1",
+        returns: "double",
+        params: &["double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_math_f16round",
         returns: "double",
         params: &["double"],
         attributes: &[],
@@ -3246,6 +3270,18 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         name: "nts_str_substring_range",
         returns: "i64",
         params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_to_locale_lower_case",
+        returns: "ptr",
+        params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_str_to_locale_upper_case",
+        returns: "ptr",
+        params: &["ptr", "double"],
         attributes: &[],
     },
     Signature {

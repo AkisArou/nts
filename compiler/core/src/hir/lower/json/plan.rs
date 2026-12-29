@@ -355,9 +355,9 @@ impl FuncBuilder<'_> {
     fn json_element_type(&self, ty: TypeId) -> Option<TypeId> {
         let kind = |ty: TypeId| self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind);
         let array = match kind(ty)? {
-            TypeKind::Union(members) => *members
-                .iter()
-                .find(|member| super::absence_of_member(self.snapshot, **member).is_none())?,
+            TypeKind::Union(members) => *members.iter().find(|member| {
+                crate::hir::lower::absence_of_member(self.snapshot, **member).is_none()
+            })?,
             _ => ty,
         };
         match kind(array)? {
