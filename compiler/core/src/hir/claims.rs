@@ -663,6 +663,12 @@ fn require_a_primitive(
 /// absences `use_` gives a number, and a stop by name for anything else.
 /// Splits the block there; answers the projection and the block that now
 /// holds the use and everything after it.
+///
+/// Where the payload is the only way to the use, the use reads the payload
+/// itself, in the block that unerased it. A parameter there would have one
+/// source and hide the unerase from what follows a value to its reads: a
+/// field read through it loses its proof that every stored layout keeps the
+/// field in that place (`interface_access::read_contracts`).
 fn project(
     func: &mut Func,
     read: ValueId,
@@ -673,7 +679,6 @@ fn project(
 ) -> (ValueId, BlockId) {
     let origin = func.value(read).origin.clone();
     let mut build = Build { func, origin };
-    let rest = build.block();
     let present = build.block();
     let stop = build.block();
     // Without an absence the use can take, any other tag stops at once.
@@ -684,7 +689,21 @@ fn project(
         stop
     };
 
-    // The block ends before the use, with the test.
+    // Keep the use after the checked payload, or after the absence join.
+    let rest = if null_reads_as.is_some() {
+        build.block()
+    } else {
+        present
+    };
+    let payload = build.push(
+        present,
+        OpKind::Unerase {
+            value: read,
+            failure: None,
+            licence: Licence::Proved,
+        },
+        ty.clone(),
+    );
     build.split(block, position, rest);
     let held = build.push(block, OpKind::TagOf { value: read }, TAG);
     let mut carries = None;
@@ -706,18 +725,14 @@ fn project(
     let carries = carries.expect("a claimed tag accepts itself");
     build.end(block, branch(carries, present, other));
 
+    build.stop(stop, tag);
+
+    let Some(null_is) = null_reads_as else {
+        return (payload, present);
+    };
+
     let projected = build.value(OpKind::BlockParam(0), ty.clone());
     build.func.blocks[rest.0 as usize].params.push(projected);
-
-    let payload = build.push(
-        present,
-        OpKind::Unerase {
-            value: read,
-            failure: None,
-            licence: Licence::Proved,
-        },
-        ty.clone(),
-    );
     build.end(
         present,
         Terminator::Jump {
@@ -725,39 +740,34 @@ fn project(
             args: vec![payload],
         },
     );
-
-    if let Some(null_is) = null_reads_as {
-        let undefined = build.compare(other, held, tags::UNDEFINED);
-        let null = build.compare(other, held, tags::NULL);
-        let absent = build.push(
-            other,
-            OpKind::Binary {
-                op: BinOp::BitOr,
-                lhs: undefined,
-                rhs: null,
+    let undefined = build.compare(other, held, tags::UNDEFINED);
+    let null = build.compare(other, held, tags::NULL);
+    let absent = build.push(
+        other,
+        OpKind::Binary {
+            op: BinOp::BitOr,
+            lhs: undefined,
+            rhs: null,
+        },
+        HirType::Bool,
+    );
+    let absences = build.block();
+    build.end(other, branch(absent, absences, stop));
+    // Each absence reaches the merge on an edge of its own: a block
+    // passing two values to one successor is not a phi LLVM can spell.
+    let when_null = build.block();
+    let when_undefined = build.block();
+    build.end(absences, branch(null, when_null, when_undefined));
+    for (at, number) in [(when_null, null_is), (when_undefined, f64::NAN)] {
+        let constant = build.push(at, OpKind::ConstFloat(number), ty.clone());
+        build.end(
+            at,
+            Terminator::Jump {
+                target: rest,
+                args: vec![constant],
             },
-            HirType::Bool,
         );
-        let absences = build.block();
-        build.end(other, branch(absent, absences, stop));
-        // Each absence reaches the merge on an edge of its own: a block
-        // passing two values to one successor is not a phi LLVM can spell.
-        let when_null = build.block();
-        let when_undefined = build.block();
-        build.end(absences, branch(null, when_null, when_undefined));
-        for (at, number) in [(when_null, null_is), (when_undefined, f64::NAN)] {
-            let constant = build.push(at, OpKind::ConstFloat(number), ty.clone());
-            build.end(
-                at,
-                Terminator::Jump {
-                    target: rest,
-                    args: vec![constant],
-                },
-            );
-        }
     }
-
-    build.stop(stop, tag);
     (projected, rest)
 }
 
@@ -809,13 +819,13 @@ impl Build<'_> {
     }
 
     /// Move what `block` holds from `position` on, with its terminator, into
-    /// the empty block `rest`.
+    /// the block `rest`, after any operations already there.
     fn split(&mut self, block: BlockId, position: usize, rest: BlockId) {
         let from = &mut self.func.blocks[block.0 as usize];
         let ops = from.ops.split_off(position);
         let terminator = std::mem::replace(&mut from.terminator, Terminator::Unreachable);
         let rest = &mut self.func.blocks[rest.0 as usize];
-        rest.ops = ops;
+        rest.ops.extend(ops);
         rest.terminator = terminator;
     }
 

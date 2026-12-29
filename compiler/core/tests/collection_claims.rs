@@ -49,6 +49,14 @@ fn interpolated() -> nts_semantic_schema::SemanticSnapshot {
     ))
 }
 
+/// A tested `Set` element's field, read from the element itself (`idle`) or,
+/// the control, from one of two elements (`idleOf`).
+fn field_read() -> nts_semantic_schema::SemanticSnapshot {
+    capture(repo_input::project(
+        "compiler/core/tests/programs/a-checked-set-element-read-for-a-field",
+    ))
+}
+
 fn capture(project: std::path::PathBuf) -> nts_semantic_schema::SemanticSnapshot {
     let project = Utf8PathBuf::try_from(project).expect("a UTF-8 fixture path");
     let snapshot = Frontend::new(&project)
@@ -241,6 +249,43 @@ fn a_proved_claim_reads_its_payload_unchecked() {
                 ..
             }
         )));
+    }
+}
+
+/// The test of an element with one way to its use must not hide the element
+/// from the proof of where its field is stored; one of two elements reaches
+/// its read by two ways, and has no proof.
+#[test]
+fn a_tested_element_keeps_its_field_read_contract_only_with_one_way_in() {
+    let snapshot = field_read();
+    for route in ROUTES {
+        let options = hir::Options {
+            provider: route.1,
+            ..hir::Options::new(route.0, hir::EntryUnwind::Terminal)
+        };
+        let program = hir::prepare_with(&snapshot, &options)
+            .unwrap_or_else(|error| panic!("{route:?} prepares: {error:?}"))
+            .program;
+        let contracts = hir::interface_access::read_contracts(&program);
+        for (name, wanted) in [("Pool#get idle", 1), ("Pool#idleOf", 0)] {
+            let at = program
+                .funcs
+                .iter()
+                .position(|func| func.name == name)
+                .unwrap_or_else(|| panic!("{route:?} keeps {name}"));
+            assert!(
+                tests_a_tag(std::slice::from_ref(&program.funcs[at])),
+                "{route:?}: {name} tests its element"
+            );
+            assert_eq!(
+                contracts
+                    .iter()
+                    .filter(|contract| contract.function == at)
+                    .count(),
+                wanted,
+                "{route:?}: {name}"
+            );
+        }
     }
 }
 
