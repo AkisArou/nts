@@ -929,6 +929,7 @@ fn run_command() -> Result<()> {
     let Some(given) = arguments()? else {
         return Ok(());
     };
+    GIVEN.get_or_init(|| given.clone());
     let mut args = given.into_iter();
     match args.next().as_deref() {
         Some("frontend") => {
@@ -1586,10 +1587,14 @@ fn capture_project(
     )
 }
 
+/// The command line as [`arguments`] parsed it, without the program's name,
+/// for the helpers a command reaches without being handed it.
+static GIVEN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 fn bare_source_target(profile: &str) -> nts_build::source_builtins::SourceTarget<'_> {
-    let arguments: Vec<_> = std::env::args().collect();
-    let command = arguments.get(1).map(String::as_str);
-    let backend = arguments::value_of(&arguments, "--backend").unwrap_or(match command {
+    let arguments = GIVEN.get().map_or(&[][..], Vec::as_slice);
+    let command = arguments.first().map(String::as_str);
+    let backend = arguments::value_of(arguments, "--backend").unwrap_or(match command {
         Some("emit-jvm") => "jvm",
         Some("emit-llvm") => "llvm",
         _ => match profile {
