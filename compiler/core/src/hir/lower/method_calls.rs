@@ -896,6 +896,41 @@ impl FuncBuilder<'_> {
         })
     }
 
+    /// **An iterator method an object literal's body answers, through an
+    /// interface that declares a rest parameter.** `it.next()` through
+    /// `Iterator<T>` packs its rest arguments, none or some, into one array,
+    /// and where only object literals implement the interface the call names
+    /// the literal's body directly, which may declare no position for that
+    /// array: the call was invalid HIR (`CallArgumentCount`). A dispatch
+    /// through a slot is checked by `interfaces::packed_rest_reach`; this
+    /// direct route is refused by name, as main refused the whole call, until
+    /// the body takes the arguments the interface declares.
+    fn refuse_a_packed_call_to_a_literal_body(
+        &self,
+        id: NodeId,
+        member: NodeId,
+        type_id: TypeId,
+        member_name: &str,
+    ) -> Result<(), Diagnostic> {
+        let packs = || self.parameter_shapes(id).iter().any(|(_, rest)| *rest);
+        if matches!(member_name, "next" | "return" | "throw")
+            && self.hierarchy.faces.contains(&type_id)
+            && self.hierarchy.literal_methods.contains(type_id)
+            && packs()
+        {
+            return Err(self.unsupported(
+                member,
+                &format!(
+                    "a `{member_name}` call through an interface whose method declares a rest \
+                     parameter, answered by an object literal's method -- the call packs its \
+                     rest arguments into one array, which the literal's method is not known \
+                     to take"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "keep semantic text and key projection beside its existing dispatch"
@@ -942,6 +977,7 @@ impl FuncBuilder<'_> {
                 ),
             ));
         }
+        self.refuse_a_packed_call_to_a_literal_body(id, member, type_id, &member_name)?;
         if let Some(contract) = self.projected_callable(type_id, &key) {
             let object = self
                 .children(id)
