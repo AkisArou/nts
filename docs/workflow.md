@@ -612,6 +612,31 @@ they cannot poison the reusable baseline for unchanged artifacts.
   step verdicts under the same canonical environment contract and executes
   the remaining core steps. A missing or incompatible receipt executes the
   complete core.
+- **A core measured in parts.** Steps of one core can run on several machines
+  and still move `verified`. Each machine runs its part through the full
+  check's own gate (`pinnedGate`), at the same paths. Its run folder is then
+  copied to the same path here, with the `verdict-contract.json` measured
+  before it, so the evidence outlives that machine. Then
+  `node tooling/full-check/core-parts.ts <commit> here=<run> <machine>=<run>...`
+  writes one receipt in the landing's format to
+  `~/.cache/nts-full-check/verdicts/<commit>.json`. It names, for each step,
+  the machine, the run folder and the SHA-256 of its summary.
+
+  `here` is this machine's own run, which every other part is held to. A part
+  counts only for the exact commit, from a clean tree, in the canonical
+  environment, with the same compiler bytes and the same verdict contract,
+  which names the test262 and TypeScript checkouts; anything else refuses the
+  receipt by name. A step that is red or missing in the parts runs here; the
+  receipt keeps each red with its machine and log.
+  `tooling` counts only when the files the parts passed are exactly the
+  commit's test files. `build` and `native-counts` always run here, because
+  the core's own run supplies the binaries and the count snapshot.
+
+  The full check takes the newest such commit that is on `main` and beyond
+  `verified` before a newer `main`, without waiting for the cadence. It reads
+  the receipt as it reads a landing's, runs every other step, and a green end
+  moves `verified` as any core does. A green or red end removes the receipt;
+  the run keeps a copy in `landing-verdict.json`.
 - **The wide steps** (integrity, the profile, compile time, addons, interop,
   on-device and the rest, about an hour more) run on the newest `verified`
   commit when it has advanced since their last run and at least four hours

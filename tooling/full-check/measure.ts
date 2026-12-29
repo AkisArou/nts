@@ -30,7 +30,7 @@ import { LANDING_HOME } from "../landing/queue.ts";
 import { treeOf } from "../landing/git.ts";
 import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
 import type { VerdictStore } from "../landing/verdict.ts";
-import { measureWithLanding } from "./landing-verdict.ts";
+import { measureWithLanding, receiptHome } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
 import { PRIORITIES, RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { versionedRecord } from "../gate/state-file.ts";
@@ -908,7 +908,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
           return measureAt(requested, lastGreen);
         }
         return measureWithLanding({
-          home: options.landingHome ?? LANDING_HOME, commit, tree, contract,
+          home: receiptHome(layout, commit, options.landingHome ?? LANDING_HOME), commit, tree, contract,
           requested, blockers: reuse.blockers, evidenceRun, lastGreen, log, measure: measureAt, verdictStore: options.verdictStore,
         });
       };

@@ -29,8 +29,9 @@ export type Budget = { slots: number; frontends: number; seconds: number };
 /** A step's recorded cost. `source` says where it was read; `measured` is false for the default. */
 export type StepCost = { cpu: number; wall?: number; measured: boolean; source: string };
 export type Landing = { step: string; seconds: number; cost: StepCost };
-/** `files`: the slow tooling tests the change owes, which only the full check runs. */
-export type Deferred = { step: string; why: "after landing" | "slow tests"; files?: string[] };
+/** `files`: the slow tooling tests the change owes, which only the full check runs.
+ * A core in parts names the machine and log of a red here (core-parts.ts). */
+export type Deferred = { step: string; why: "after landing" | "slow tests" | `red on ${string}` | `held on ${string}`; files?: string[] };
 /**
  * What the `tooling` step runs at landing: `files`, the test files the change
  * owes (null: the whole suite), less `deferred`, the slow ones among them.

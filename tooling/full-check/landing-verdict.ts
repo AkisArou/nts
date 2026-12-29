@@ -1,11 +1,13 @@
 import {GNU_CPU_MEASURE,cpuByMeasure,zeroGnuTime,type GnuTime} from '../gate/step-time.ts';
 // Combine the exact commit's landing evidence with its newly measured work.
 // The caller supplies the candidate's current contract under its tree lock.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { BLOCKERS_RAW_LOG, blockerFixtureLog, coversBlockerFixtures } from "../conformance/blocker-evidence.ts";
-import { readLandingVerdict, type VerdictStore } from "../landing/verdict.ts";
+import { readLandingVerdict, verdictPath, type VerdictStore } from "../landing/verdict.ts";
 import type { VerdictContract } from "../gate/verdict-contract.ts";
+import type { Git } from "./git.ts";
+import type { Layout } from "./layout.ts";
 import type { RunRecord } from "./state.ts";
 import { verdictOf, type Measurement } from "./measure.ts";
 
@@ -118,4 +120,20 @@ export function measureWithLanding(options: {
   writeFileSync(join(run, "summary.json"), JSON.stringify(combined, null, 2) + "\n");
   writeFileSync(join(run, "landing-verdict.json"), JSON.stringify(plan.receipt, null, 2) + "\n");
   return { commit: options.commit, run, steps, reasons, verdict, reused: reusedNames };
+}
+
+/** Where core-parts.ts leaves the receipt of a core measured in parts on several machines. */
+export const partsReceipt = (layout: Pick<Layout, "home">, commit: string): string => verdictPath(layout.home, commit);
+
+/** The folder whose receipt a core of `commit` reuses: its parts' own when there is one, else the landing's. */
+export const receiptHome = (layout: Pick<Layout, "home">, commit: string, landing: string): string =>
+  existsSync(partsReceipt(layout, commit)) ? layout.home : landing;
+
+/** The newest commit on main, beyond verified, that a parts' receipt covers. */
+export function partsOwed(layout: Pick<Layout, "home">, git: Git, main: string, verified: string | null): string | undefined {
+  const folder = dirname(partsReceipt(layout, main));
+  if (!verified || !existsSync(folder)) return undefined;
+  return readdirSync(folder).filter(name => /^[a-f0-9]{40}\.json$/.test(name)).map(name => name.slice(0, 40))
+    .filter(commit => commit !== verified && git.commit(commit) !== null && git.isAncestor(verified, commit) && git.isAncestor(commit, main))
+    .reduce<string | undefined>((newest, commit) => newest && git.isAncestor(commit, newest) ? newest : commit, undefined);
 }

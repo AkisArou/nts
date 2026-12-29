@@ -26,6 +26,7 @@ import { BLOCKERS_RAW_LOG, blockerFixtureLog } from "../conformance/blocker-evid
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, repository as diskRepository, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import {interopLog} from "./culprit-history-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
+import {partsReceipt} from "./landing-verdict.ts";
 import type { ObservedCommand } from "./filesystem-observations-fixture.ts";
 import { CADENCE, STEADY_CADENCE, SPRINT_CADENCE } from "./schedule.ts";
 const observedGit=(tree:string)=>new Git(tree,{});
@@ -10180,6 +10181,55 @@ test("under the sprint cadence a newer main waits six hours for its core, a red'
   now = new Date(2026, 10, 7, 0, 20);
   await cycle(fx);
   assert.deepEqual(cores(), [first, second, red, red, fixed]);
+});
+
+test("a core measured in parts is taken before a newer main, at once and once, and moves verified", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["tests"], wide: [] });
+  const fx = harness(repo, gate, { schedule: { nightly: "03:00", cadence: SPRINT_CADENCE } });
+  let now = new Date(2026, 10, 6, 12, 0);
+  fx.now = () => now;
+  const cores = () => gate.measured.filter(p => p.label === "core").map(p => p.commit);
+  const receipt = (commit: string) => { const file = partsReceipt(repo.layout, commit); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, "{}"); return file; };
+  const first = repo.commit({ "src.txt": "good" }, "good");
+  await cycle(fx);
+  const inParts = repo.commit({ "src.txt": "second" }, "measured in parts");
+  repo.commit({ "src.txt": "third" }, "newer main");
+  now = new Date(2026, 10, 6, 13, 0);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first], "without a receipt the newer main waits for the cadence");
+
+  // A receipt whose commit is not one of main's moves nothing.
+  const stray = receipt("d".repeat(40));
+  await cycle(fx);
+  assert.deepEqual(cores(), [first]);
+  assert.equal(repo.git.commit("refs/heads/verified"), first);
+  rmSync(stray);
+
+  const file = receipt(inParts);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first, inParts]);
+  assert.equal(repo.git.commit("refs/heads/verified"), inParts);
+  assert.equal(existsSync(file), false, "a finished core has used the receipt up");
+  await cycle(fx);
+  assert.deepEqual(cores(), [first, inParts], "the newer main waits for the cadence again");
+});
+
+test("a red core measured in parts moves nothing and is not taken again", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["tests"], wide: [] });
+  const fx = harness(repo, gate);
+  const first = repo.commit({ "src.txt": "good" }, "good");
+  await cycle(fx);
+  const red = repo.commit({ "RED/tests": "broken" }, "tests go red");
+  const fixed = repo.commit({ "RED/tests": null }, "fix tests forward");
+  const file = partsReceipt(repo.layout, red);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "{}");
+  await cycle(fx);
+  assert.equal(repo.git.commit("refs/heads/verified"), first);
+  assert.equal(existsSync(file), false);
+  for (let i = 0; i < 3; i++) await cycle(fx);
+  assert.deepEqual(gate.measured.filter(p => p.label === "core").map(p => p.commit), [first, red, fixed]);
+  assert.equal(repo.git.commit("refs/heads/verified"), fixed);
 });
 
 test("under the sprint cadence the core before the nightly benchmarks starts in their lead window", async t => {

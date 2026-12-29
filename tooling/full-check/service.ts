@@ -38,6 +38,7 @@ import { changeSteps, readTree, type Tree } from '../gate/change-steps.ts';
 import { STEPS } from '../gate/step-table.mjs';
 import {isToolingTest} from "../gate/tooling-discovery.ts";
 import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, RevertExecutionError, revertedBy, revertsIn, type RevertSpan } from "./git.ts";
+import { partsOwed, partsReceipt } from "./landing-verdict.ts";
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { MACHINE_DISK_RECLAIM, measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
@@ -287,8 +288,9 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
     state.wide.waiting = wide.waiting ?? undefined;
     writeState(fx.layout.state, state);
   }
-  const main = fx.git.commit("refs/heads/main");
-  if (!main) throw new Error("no main");
+  const newest = fx.git.commit("refs/heads/main");
+  if (!newest) throw new Error("no main");
+  const main = coreCommit(fx, state, newest, verified, now);
   const confirmation = coreConfirmationAt(fx, state, main);
   const postponed = state.wide.postponed_for_verified === verified;
   if (!postponed && (state.wide.postponed_for_verified || state.wide.postponed_by_confirmation)) {
@@ -400,9 +402,20 @@ function coreRankReason(fx: Effects, commit: string): { rank: Priority; why?: st
   return { rank: CULPRIT_SEARCH_RANK, why: `verified ${short(verified)} leaves ${short(oldest)} unverified on main for ${Math.floor(age / 1000)} s since landing ${landedAt}, beyond ${stale / 1000} s` };
 }
 
+/**
+ * The commit a core checks next: one measured in parts whose receipt can
+ * still move verified (core-parts.ts), else the newest main. Held there, it
+ * is taken up again after the same wait as any held core.
+ */
+function coreCommit(fx: Effects, state: State, main: string, verified: string | null, now: Date): string {
+  const parts = partsOwed(fx.layout, fx.git, main, verified), last = state.core.last_run;
+  return parts && (last?.commit !== parts || now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ? parts : main;
+}
+
 /** The core owes a run at main, apart from a pending confirmation. */
 function coreOwed(fx: Effects, state: State, main: string, verified: string | null, now: Date): boolean {
-  const last = state.core.last_run, waits = coreCadenceWait(fx, state, main, now);
+  // A core measured in parts has cost its time already: it does not wait for the cadence.
+  const last = state.core.last_run, waits = existsSync(partsReceipt(fx.layout, main)) ? null : coreCadenceWait(fx, state, main, now);
   return (main !== last?.commit && !waits) || (last !== undefined && (recordsRestartOwed(fx.git, state.core, main) || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
     (last.approval_evidence_retry === true && coreApprovalEvidenceReady(fx, main, verified))));
 }
@@ -429,8 +442,9 @@ function verifiedWorkDue(fx: Effects, state: State, now: Date):
   { kind: "search"; red: RunRecord; why: string } | { kind: "core"; main: string; why: string } | undefined {
   const search = state.searching;
   if (search?.part !== "wide" || (search.probeNext && !benchmarkBusy(fx, state))) return undefined;
-  const main = fx.git.commit("refs/heads/main");
-  if (main && (coreConfirmationAt(fx, state, main) || coreOwed(fx, state, main, fx.git.commit("refs/heads/verified"), now))) {
+  const newest = fx.git.commit("refs/heads/main"), verified = fx.git.commit("refs/heads/verified");
+  const main = newest && coreCommit(fx, state, newest, verified, now);
+  if (main && (coreConfirmationAt(fx, state, main) || coreOwed(fx, state, main, verified, now))) {
     const { rank, why } = coreRankReason(fx, main);
     if (rank === CULPRIT_SEARCH_RANK) return { kind: "core", main, why: `core at ${short(main)} takes ${rank} rank: ${why}` };
   }
@@ -634,6 +648,8 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     return;
   }
   state[part].last_run = record;
+  // A red or green core has used its parts' receipt up; the run's own landing-verdict.json keeps it.
+  if (part === "core") rmSync(partsReceipt(fx.layout, commit), { force: true });
   const completed = part === "wide" ? completedWide(record) : undefined;
   if (completed) {
     state.wide.last_completed = completed;
