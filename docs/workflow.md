@@ -1872,9 +1872,11 @@ the tooling strict checker owns the source's type checking.
   then compares the generation before its detach; a changed generation
   discards the observation and repeats preparation outside the lock, including
   a change whose bytes were subsequently restored. Bounded Git, ref and
-  presence receipts of the candidate tree and the build policy also invalidate
-  preparation. Generation and intents live only in the separate
-  `.lock.state.json`.
+  presence receipts of the candidate tree and of main also invalidate
+  preparation. A landing during a pass does not end it: only one that changes
+  main's build policy, `Cargo.toml` or `rust-toolchain.toml`, keeps the
+  remaining build output for the next pass. Generation and intents live only
+  in the separate `.lock.state.json`.
   A reclamation intent names its root, unique token, PID and process birth.
   The tree resource fence rejects attachment and switching. Preflight
   validates presence, Git and physical identity outside the shared lock. The

@@ -453,6 +453,8 @@ export function describeReclamation(...reports:(ReclaimReport|null|undefined)[])
 
 export const DISK_TRASH='.disk-trash';
 const trashId=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** What a profile's completion marker, and so main's build policy, decides on. */
+const buildOutputKinds:ReadonlySet<ReclaimKind>=new Set<ReclaimKind>(['obsolete-profile','free-build-output','detached-build-output']);
 const reclaimKinds:readonly ReclaimKind[]=['obsolete-profile','unbuilt-checkout','free-build-output','detached-build-output','test-scratch','legacy-scratch'];
 type TrashManifest={version:1;id:string;at:number;state:'prepared'|'detached';identity:{dev:number;ino:number;uid:number};removal:ReclaimRemoval;checkout?:CheckoutMove};
 export type TrashEntry={path:string;allocatedBytes:number|null;ageMs:number;kind:ReclaimKind|null;diagnostic?:string};
@@ -668,6 +670,10 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     return gitRead(pool.git,['cat-file','blob',match[1]!]);
   };
   const manifest=policyFile('Cargo.toml',true),toolchain=policyFile('rust-toolchain.toml',false);
+  // Main moves during a long pass. Only a landing that changes these files
+  // makes the generations below a decision about another policy.
+  const policyAt=(commit:string)=>gitRead(pool.git,['ls-tree','-z',commit,'--','Cargo.toml','rust-toolchain.toml']);
+  const policy=policyAt(revision);
   const generations=Object.fromEntries((['nts-dev','clippy'] as const).map(name=>[name,buildGenerationFromInputs(manifest,toolchain,name)])) as Record<BuildOutputName,string>;
   const registered=()=>registeredPoolTrees(pool);
   const free=(tree:string):void=>{
@@ -678,7 +684,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     if(presence?.diagnostic)throw Error(presence.diagnostic);
     if(presence?.state==='attached')throw new TaskBranch('detached checkout remains owned by an attached worker: '+presence.recordedBranch);
     if(gitRead(pool.git,['status','--porcelain','--untracked-files=all'],tree))throw Error('uncommitted changes');
-    if(Number(gitRead(pool.git,['rev-list','--count',revision+'..HEAD'],tree))!==0)throw Error('unpublished detached commits');
+    if(Number(gitRead(pool.git,['rev-list','--count','refs/heads/main..HEAD'],tree))!==0)throw Error('unpublished detached commits');
     // Between two steps a rebase or bisect leaves HEAD detached on main and the status clean.
     const gitDir=gitRead(pool.git,['rev-parse','--absolute-git-dir'],tree);
     const operation=['rebase-merge','rebase-apply','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','BISECT_LOG'].find(name=>existsSync(join(gitDir,name)));
@@ -784,7 +790,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       const allocatedBytes=host.allocatedBytes(root);
       const certify=()=>{
         sameRoot(candidate.identity);
-        if(gitRead(pool.git,['rev-parse','refs/heads/main'])!==revision)throw Error('current build policy changed during reclamation');
+        if(buildOutputKinds.has(kind)&&policyAt('refs/heads/main')!==policy)throw Error('current build policy changed during reclamation');
         assertUnclaimed(root);
         if(candidate.branch)detached(tree,candidate.branch);
         else if(!candidate.service)free(tree);
@@ -847,7 +853,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       if(!held.drainer)throw Error('new disk trash entry has an owner: '+held.entry);
       const entry=held.entry,drainer=held.drainer,payload=join(entry,'payload');
       const destination=physical(entry);
-      let git:GitReceipt,policy:GitReceipt;
+      let git:GitReceipt,main:GitReceipt;
       const staged=state.prepared('reclaim-detach',root,()=>{
           state.assertIntent(held.intent!);
           certify();
@@ -868,7 +874,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           // Preparation and its drainer acquisition are outside the pool lock.
           durableRecord(join(entry,'manifest.json'),manifest);
           const record=new DetachRecord(join(entry,'manifest.json'),{...manifest,state:'detached'});
-          return {git,policy,manifest,record,before};
+          return {git,main,manifest,record,before};
       },approved=>{
         state.assertIntent(held.intent!);sameRoot(candidate.identity);sameRoot(destination);
         // The shared lock is also the fence that pre-intent owners honor.
@@ -879,8 +885,8 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
         syncDiskDirectory(dirname(root));approved.record.publish();
         return {entry,drainer,before:approved.before};
       },30_000,{
-        capture:()=>{git=new GitReceipt(tree,[join(root,'.nts-complete.json')]);policy=new GitReceipt(pool.git.root);},
-        validate:approved=>approved.git.valid()&&approved.policy.valid(),
+        capture:()=>{git=new GitReceipt(tree,[join(root,'.nts-complete.json')]);main=new GitReceipt(pool.git.root);},
+        validate:approved=>approved.git.valid()&&approved.main.valid(),
         dispose:approved=>approved.record.close(),
       });
       state.end(held.intent!);held.intent=undefined;

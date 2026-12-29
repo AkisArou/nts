@@ -838,6 +838,37 @@ test('detached targets recheck attachment and build claims after measuring',t=>{
   }
 });
 
+test('a landing that leaves the build policy alone stops nothing, and a tree reset to it is published',t=>{
+  const f=fixture(t),built=['1','2'].map(f.tree),unbuilt=['3','4'].map(f.tree);
+  const profiles=built.map(tree=>f.output(tree,'debug',GiB));
+  let landed=false;
+  const report=reclaimDisk({...f.options,ownership:()=>{
+    if(landed)return;
+    landed=true;f.s.commit({'notes.md':'another task'},'a landing');
+    f.s.git(['switch','-q','--detach','main'],unbuilt[1]);
+  }});
+  assert.equal(landed,true);
+  assert.deepEqual([...profiles,...unbuilt].filter(existsSync),[],JSON.stringify(report.kept));
+  assert.deepEqual(report.kept,[]);
+});
+
+test('a landing that changes a build policy file keeps the remaining build output, and unbuilt checkouts still go',t=>{
+  for(const changed of ['Cargo.toml','rust-toolchain.toml']){
+    const f=fixture(t),built=['1','2'].map(f.tree),unbuilt=['3','4'].map(f.tree);
+    const profiles=built.map(tree=>f.output(tree,'debug',GiB));
+    let landed=false;
+    const report=reclaimDisk({...f.options,ownership:()=>{
+      if(!landed){landed=true;f.s.commit({[changed]:'[workspace]\n[profile.nts-dev]\ndebug=1\n'},'a landing');}
+    }});
+    assert.equal(landed,true);
+    assert.deepEqual(new Set(report.removed.map(row=>row.root)),new Set(unbuilt),JSON.stringify(report.kept));
+    for(const profile of profiles){
+      assert.ok(existsSync(profile));
+      assert.match(report.kept.find(row=>row.root===profile)?.reason??'',/build policy changed/);
+    }
+  }
+});
+
 test('free build output keeps the checkout and two warm targets; unbuilt removal uses Git',t=>{
   const f=fixture(t),trees=['1','2','3'].map(f.tree),unbuilt=f.tree('4');
   for(const tree of trees)f.output(tree);
