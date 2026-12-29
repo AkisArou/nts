@@ -41,8 +41,8 @@
 use rustc_hash::FxHashMap;
 
 use super::{
-    Absent, Block, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Origin, Program,
-    Terminator, TypeId, ValueId,
+    Absent, Block, BlockId, Callee, ClassTest, Func, HirType, ManagedType, Op, OpKind, Origin,
+    Program, Terminator, TypeId, ValueId,
 };
 
 /// The most classes one access tests before the table is cheaper.
@@ -332,7 +332,7 @@ pub(super) fn matching_read_routes(
                     OpKind::InstanceOf {
                         value,
                         classes: actual,
-                        by_layout: false,
+                        test: ClassTest::Class,
                     },
                 ..
             }) = func.values.get(cond.0 as usize)
@@ -628,7 +628,7 @@ fn class_arm(
         OpKind::InstanceOf {
             value: site.erased,
             classes: classes.to_vec(),
-            by_layout: false,
+            test: ClassTest::Class,
         },
         HirType::Bool,
     );

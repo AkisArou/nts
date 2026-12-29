@@ -140,8 +140,8 @@ impl Stamp {
             OpKind::InstanceOf {
                 value,
                 classes,
-                by_layout,
-            } => (value, classes, by_layout).hash(&mut self.0),
+                test,
+            } => (value, classes, test).hash(&mut self.0),
             OpKind::ConcatParts(parts) => parts.hash(&mut self.0),
             OpKind::StringFragment { input, format } => (input, format).hash(&mut self.0),
             OpKind::Call {

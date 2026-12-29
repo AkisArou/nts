@@ -3,12 +3,12 @@
 use nts_semantic_schema::SymbolId;
 
 use super::{
-    BinOp, Builtin, Callee, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, Native,
-    NodeId, OpKind, Origin, Program, Terminator, TypeId, TypeKind, UnOp, ValueId, construction,
-    syntax, synthesized,
+    BinOp, Builtin, Callee, ClassTest, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
+    Native, NodeId, OpKind, Origin, Program, Terminator, TypeId, TypeKind, UnOp, ValueId,
+    construction, syntax, synthesized,
 };
 
-/// Each layout test (`OpKind::InstanceOf::by_layout`), widened to every
+/// Each layout test ([`ClassTest::Layout`]), widened to every
 /// identity laid out where one of its types is.
 ///
 /// A `this:` type is where the body reads its object, so every object laid
@@ -26,7 +26,7 @@ pub(super) fn expand_layout_tests(program: &mut Program) {
     for op in program.funcs.iter().flat_map(|func| &func.values) {
         let OpKind::InstanceOf {
             classes,
-            by_layout: true,
+            test: ClassTest::Layout,
             ..
         } = &op.kind
         else {
@@ -69,7 +69,7 @@ pub(super) fn expand_layout_tests(program: &mut Program) {
     for op in program.funcs.iter_mut().flat_map(|func| &mut func.values) {
         let OpKind::InstanceOf {
             classes,
-            by_layout: true,
+            test: ClassTest::Layout,
             ..
         } = &mut op.kind
         else {
@@ -112,6 +112,7 @@ pub(super) fn expand_layout_tests(program: &mut Program) {
 /// block, and the ops that produced it keep whatever effects they had; only the
 /// test itself goes.
 pub(super) fn prune_class_tests(program: &mut Program) {
+    leave_shared_keys_to_presence(program);
     // A class extending a typed array has a descriptor and no layout.
     let laid_out: std::collections::HashSet<TypeId> = program
         .layouts
@@ -128,6 +129,62 @@ pub(super) fn prune_class_tests(program: &mut Program) {
             if classes.is_empty() {
                 op.kind = OpKind::ConstBool(false);
             }
+        }
+    }
+}
+
+/// Drop from each key test ([`ClassTest::Key`]) the types a descriptor does
+/// not tell from one whose values may lack the key.
+///
+/// An object of the first records the key's presence bit where it is made
+/// (`FuncBuilder::required_presence`), so the bit test beside this one answers
+/// for both. Naming the first here answered `true` for every object of the
+/// second, whichever keys it had.
+///
+/// **Over the finished program**: a copy of a generic lays `{ p: T }` out for
+/// its own `T`, and which other type's descriptor that name ends up at is the
+/// collected layouts' to say.
+fn leave_shared_keys_to_presence(program: &mut Program) {
+    let index = crate::hir::fields::LayoutIndex::build(program);
+    // An object's descriptor: its layout's, or its class's where that has one
+    // of its own.
+    let descriptor = |ty: TypeId| {
+        let at = index.of_class(ty)?;
+        let class = program
+            .distinct_identities(&program.layouts[at])
+            .iter()
+            .position(|class| class.types.contains(&ty));
+        Some((at, class))
+    };
+    let mut kept: Vec<Vec<TypeId>> = Vec::new();
+    for op in program.funcs.iter().flat_map(|func| &func.values) {
+        if let OpKind::InstanceOf {
+            classes,
+            test: ClassTest::Key { lacking },
+            ..
+        } = &op.kind
+        {
+            let bits: rustc_hash::FxHashSet<_> =
+                lacking.iter().filter_map(|&ty| descriptor(ty)).collect();
+            kept.push(
+                classes
+                    .iter()
+                    .copied()
+                    .filter(|&ty| descriptor(ty).is_none_or(|own| !bits.contains(&own)))
+                    .collect(),
+            );
+        }
+    }
+    let mut kept = kept.into_iter();
+    for op in program.funcs.iter_mut().flat_map(|func| &mut func.values) {
+        if let OpKind::InstanceOf {
+            classes,
+            test: test @ ClassTest::Key { .. },
+            ..
+        } = &mut op.kind
+        {
+            *classes = kept.next().expect("one answer for each key test");
+            *test = ClassTest::Class;
         }
     }
 }
@@ -636,7 +693,7 @@ impl FuncBuilder<'_> {
             OpKind::InstanceOf {
                 value,
                 classes,
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
             origin,
@@ -776,7 +833,7 @@ impl FuncBuilder<'_> {
             OpKind::InstanceOf {
                 value,
                 classes,
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
             origin,

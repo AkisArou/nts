@@ -6,7 +6,7 @@
 
 use super::LoweringSnapshot;
 use super::{
-    Absent, BinOp, BlockId, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
+    Absent, BinOp, BlockId, Callee, ClassTest, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
     FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, Param, ParamShape, RAISING_SUFFIX,
     SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, closure_names, closure_type,
     declaration_initializer, is_generic_function, representation, syntax,
@@ -735,7 +735,7 @@ fn emit_guard(
                 OpKind::InstanceOf {
                     value,
                     classes,
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

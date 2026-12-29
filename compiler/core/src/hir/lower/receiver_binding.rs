@@ -1,8 +1,8 @@
 //! Resolve and bind JavaScript receivers.
 
 use super::{
-    Diagnostic, FuncBuilder, HeritageKind, HirType, ManagedType, NodeId, OpKind, PropertyKey,
-    Terminator, TypeId, TypeKind, ValueId, describe, instance_type_of, syntax,
+    ClassTest, Diagnostic, FuncBuilder, HeritageKind, HirType, ManagedType, NodeId, OpKind,
+    PropertyKey, Terminator, TypeId, TypeKind, ValueId, describe, instance_type_of, syntax,
     the_constructor_declared_by,
 };
 
@@ -567,7 +567,7 @@ impl FuncBuilder<'_> {
             OpKind::InstanceOf {
                 value: this,
                 classes,
-                by_layout: true,
+                test: ClassTest::Layout,
             },
             HirType::Bool,
             origin.clone(),

@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use super::{
-    BinOp, Branch, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId, OpKind,
-    PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId,
+    BinOp, Branch, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
+    OpKind, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId,
 };
 
 pub(super) const SUPPLIER_BUDGET: usize = 64;
@@ -170,7 +170,7 @@ impl FuncBuilder<'_> {
             OpKind::InstanceOf {
                 value: projection.receiver,
                 classes: vec![supplier.owner],
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
             origin,

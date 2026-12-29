@@ -221,9 +221,9 @@ use nts_semantic_schema::{
 use super::facts::Facts;
 use super::member_key::{Accessor as MethodAccessor, MemberKey};
 use super::{
-    Absent, ArrayFill, BinOp, Block, BlockId, Callee, Field, FieldArm, Func, GeneratorKind,
-    HirType, Layout, ManagedType, Op, OpKind, Param, ParamShape, Program, Terminator, UnOp,
-    ValueId, ViewClass,
+    Absent, ArrayFill, BinOp, Block, BlockId, Callee, ClassTest, Field, FieldArm, Func,
+    GeneratorKind, HirType, Layout, ManagedType, Op, OpKind, Param, ParamShape, Program,
+    Terminator, UnOp, ValueId, ViewClass,
 };
 use closure_context::SharedClosures;
 use implementations::LoweringSnapshot;

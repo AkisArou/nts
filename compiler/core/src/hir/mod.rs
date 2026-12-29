@@ -1418,6 +1418,28 @@ impl Digits {
     }
 }
 
+/// What the types of an [`OpKind::InstanceOf`] name.
+///
+/// Which types share a layout is settled only once every function is lowered,
+/// so the last two are a question for `lower::type_tests`, which leaves the
+/// list a backend compares descriptors against.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ClassTest {
+    /// Classes: `x instanceof C`.
+    Class,
+    /// **Layouts**, not classes: the test a body makes before reading an
+    /// object at a type's storage -- a `function`'s `this:` -- which every
+    /// object laid out there passes, whatever its identity. Two classes of one
+    /// shape, or a literal typed as a class, each have a descriptor of their
+    /// own (`Program::distinct_identities`), so a test naming one shape's
+    /// descriptor stopped the others.
+    Layout,
+    /// Types whose every value has a key that a value of one of `lacking` may
+    /// not have. A type whose objects answer with the same descriptor as one
+    /// of those is no answer: the object's presence bit is.
+    Key { lacking: Vec<TypeId> },
+}
+
 /// What an operation does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpKind {
@@ -1948,16 +1970,8 @@ pub enum OpKind {
         /// `C` and its subclasses, in a stable order so two runs of one
         /// compiler on one input emit the same program.
         classes: Vec<TypeId>,
-        /// Whether `classes` name **layouts**, not classes: the test a body
-        /// makes before reading an object at a type's storage -- a
-        /// `function`'s `this:` -- which every object laid out there passes,
-        /// whatever its identity. Two classes of one shape, or a literal typed
-        /// as a class, each have a descriptor of their own
-        /// (`Program::distinct_identities`), so a test naming one shape's
-        /// descriptor stopped the others. Lowering cannot list them: which
-        /// types share a layout is settled after it. `expand_layout_tests`
-        /// adds each identity once it is, so a backend reads an ordinary list.
-        by_layout: bool,
+        /// What `classes` name.
+        test: ClassTest,
     },
     /// Make `view`, which the operation just before this one made, an
     /// instance of `class`: a class extending a typed array ([`ViewClass`]),

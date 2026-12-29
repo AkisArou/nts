@@ -1,10 +1,10 @@
 //! Lower property existence and presence-bit tests for records, unions, and native class arms.
 
 use super::{
-    Absent, BinOp, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, MemberKind,
-    NodeData, NodeId, OpKind, Origin, PropertyKey, PropertyRecord, SemanticSnapshot, Terminator,
-    TypeId, TypeKind, UnOp, ValueId, access, class_symbol, compound_operator, logical_assignment,
-    own_keys::enumerated_optional_keys, property_keys, syntax,
+    Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
+    MemberKind, NodeData, NodeId, OpKind, Origin, PropertyKey, PropertyRecord, SemanticSnapshot,
+    Terminator, TypeId, TypeKind, UnOp, ValueId, access, class_symbol, compound_operator,
+    logical_assignment, own_keys::enumerated_optional_keys, property_keys, syntax,
 };
 
 /// The property names a write may add to an object after it was made.
@@ -873,7 +873,6 @@ impl FuncBuilder<'_> {
         // program does not declare; folding the natives onto it would have made
         // it the *common* case, so what looked like an economy in one backend
         // was a decline in another.
-        self.without_shared_layouts(id, &mut declaring, &optional)?;
         let mut answer = if declaring.is_empty() {
             self.push(OpKind::ConstBool(false), HirType::Bool, origin.clone())
         } else {
@@ -881,7 +880,13 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value,
                     classes: declaring,
-                    by_layout: false,
+                    test: if optional.is_empty() {
+                        ClassTest::Class
+                    } else {
+                        ClassTest::Key {
+                            lacking: optional.clone(),
+                        }
+                    },
                 },
                 HirType::Bool,
                 origin.clone(),
@@ -902,34 +907,6 @@ impl FuncBuilder<'_> {
         } else {
             Ok(answer)
         }
-    }
-
-    /// Drop from `always` each type laid out as one of `optional` is: no class
-    /// test tells the two apart, and [`Self::required_presence`] records the
-    /// key on a value of the first, so the bit answers for both.
-    fn without_shared_layouts(
-        &mut self,
-        at: NodeId,
-        always: &mut Vec<TypeId>,
-        optional: &[TypeId],
-    ) -> Result<(), Diagnostic> {
-        if always.is_empty() || optional.is_empty() {
-            return Ok(());
-        }
-        for class in optional {
-            self.candidate_layout(at, *class)?;
-        }
-        for class in always.iter() {
-            // One with no layout has no value either.
-            let _ = self.candidate_layout(at, *class);
-        }
-        let shared = |class: &TypeId| {
-            self.layouts.iter().any(|layout| {
-                layout.types.contains(class) && optional.iter().any(|ty| layout.types.contains(ty))
-            })
-        };
-        always.retain(|class| !shared(class));
-        Ok(())
     }
 
     /// Record on a new object the keys its type always has and a type of the
@@ -1011,7 +988,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value,
                     classes: vec![class],
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),
@@ -1576,7 +1553,7 @@ impl FuncBuilder<'_> {
             OpKind::InstanceOf {
                 value,
                 classes: declaring,
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
             origin,

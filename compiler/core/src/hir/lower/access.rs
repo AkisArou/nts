@@ -11,6 +11,7 @@ use super::{
     BinOp, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Place,
     Terminator, ValueId, syntax,
 };
+use crate::hir::instantiate::mentions_a_parameter;
 use crate::hir::tags;
 
 #[derive(Debug)]
@@ -796,10 +797,14 @@ impl FuncBuilder<'_> {
                     Some(TypeKind::Object { .. })
                 );
             if structural {
+                // A template is no object's layout: each copy of the generic
+                // makes its own instance, which is an owner here itself.
                 holders.extend(
                     self.hierarchy
                         .access_families
-                        .structural_owners(self, *member),
+                        .structural_owners(self, *member)
+                        .into_iter()
+                        .filter(|owner| !mentions_a_parameter(self.snapshot, *owner)),
                 );
             }
         }

@@ -32,8 +32,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::fields::{LayoutIndex, shares_storage};
 use super::{
-    Absent, Block, BlockId, Func, HirType, Layout, ManagedType, Op, OpKind, Program, Terminator,
-    TypeId, ValueId,
+    Absent, Block, BlockId, ClassTest, Func, HirType, Layout, ManagedType, Op, OpKind, Program,
+    Terminator, TypeId, ValueId,
 };
 
 /// The classes that hold an interface's field somewhere other than the
@@ -218,7 +218,7 @@ fn guard_func(
             OpKind::InstanceOf {
                 value: erased,
                 classes,
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
         );

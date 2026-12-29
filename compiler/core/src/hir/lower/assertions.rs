@@ -5,8 +5,8 @@
 //! the licence first. The plan is shared with synchronous-effect analysis.
 
 use super::{
-    Absent, BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, TypeId, ValueId,
-    syntax,
+    Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
+    TypeId, ValueId, syntax,
 };
 use crate::hir::tags;
 
@@ -235,7 +235,7 @@ pub(super) fn lower(
                 OpKind::InstanceOf {
                     value: erased,
                     classes: builder.classes_under(class),
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

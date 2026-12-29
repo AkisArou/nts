@@ -9,8 +9,8 @@ use nts_semantic_schema::{NodeId, syntax};
 use std::collections::BTreeMap;
 
 use super::{
-    Absent, BinOp, Callee, ClosureInfo, ClosureSource, Func, FuncBuilder, HirType, ManagedType, Op,
-    OpKind, Origin, Param, ParamShape, Terminator, TypeId, UnOp, ValueId,
+    Absent, BinOp, Callee, ClassTest, ClosureInfo, ClosureSource, Func, FuncBuilder, HirType,
+    ManagedType, Op, OpKind, Origin, Param, ParamShape, Terminator, TypeId, UnOp, ValueId,
 };
 use crate::hir::{native, tags};
 
@@ -342,7 +342,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value: subject,
                     classes: classes.clone(),
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

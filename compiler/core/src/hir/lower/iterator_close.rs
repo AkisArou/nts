@@ -3,8 +3,8 @@
 
 use super::iterator_calls::Method;
 use super::{
-    BinOp, ClosureEntry, Diagnostic, Exit, FuncBuilder, Handler, HirType, ManagedType, OpKind,
-    Terminator, ValueId, for_each_parts, syntax,
+    BinOp, ClassTest, ClosureEntry, Diagnostic, Exit, FuncBuilder, Handler, HirType, ManagedType,
+    OpKind, Terminator, ValueId, for_each_parts, syntax,
 };
 use crate::hir::tags;
 use nts_semantic_schema::{Accessor, MemberKind, NodeId, TypeId, TypeKind};
@@ -445,7 +445,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value: erased,
                     classes: vec![contract.receiver],
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

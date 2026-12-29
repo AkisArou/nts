@@ -6,8 +6,8 @@ use rustc_hash::FxHashMap;
 
 use super::uniform_inputs::{PositionalCall, SpreadAbsence, SuppliedShape, packed_arguments_type};
 use super::{
-    Absent, Arrivals, Func, FuncBuilder, HirType, LoweringSnapshot, ManagedType, Op, OpKind,
-    ParamShape, Program, Terminator, TypeId, UniformSite, ValueId,
+    Absent, Arrivals, ClassTest, Func, FuncBuilder, HirType, LoweringSnapshot, ManagedType, Op,
+    OpKind, ParamShape, Program, Terminator, TypeId, UniformSite, ValueId,
 };
 use crate::hir::{
     Block, BlockId, Callee, SuppliedCall, UNIFORM_ARGUMENTS, typed_signatures::SignatureEntry,
@@ -713,7 +713,7 @@ fn dispatch_supplied(func: &mut Func, site: &UniformSite, slot: u32, classes: Ve
         OpKind::InstanceOf {
             value: subject,
             classes,
-            by_layout: false,
+            test: ClassTest::Class,
         },
         HirType::Bool,
     );

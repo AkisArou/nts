@@ -3,7 +3,7 @@ use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
 use super::super::{
-    Absent, BinOp, Callee, ClosureEntry, Copy, Func, FuncBuilder, HirType, Lowered,
+    Absent, BinOp, Callee, ClassTest, ClosureEntry, Copy, Func, FuncBuilder, HirType, Lowered,
     LoweringSnapshot, ManagedType, NodeId, OpKind, Param, ParamShape, SemanticSnapshot, Shared,
     Terminator, TypeId, ValueId, interfaces,
 };
@@ -447,7 +447,7 @@ fn kind_test(
             OpKind::InstanceOf {
                 value,
                 classes: builder.classes_under(class),
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
             origin,

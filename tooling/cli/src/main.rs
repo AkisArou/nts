@@ -4110,12 +4110,16 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
         OpKind::InstanceOf {
             value,
             classes,
-            by_layout,
+            test,
         } => format!(
             "%{index} = instanceof %{} against {} class(es){} : {ty}",
             value.0,
             classes.len(),
-            if *by_layout { " by layout" } else { "" }
+            if *test == hir::ClassTest::Layout {
+                " by layout"
+            } else {
+                ""
+            }
         ),
         OpKind::ViewOfClass { view, class } => {
             format!("view.class %{} as obj#{}", view.0, class.0)

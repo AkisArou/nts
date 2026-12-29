@@ -908,7 +908,7 @@ impl FuncBuilder<'_> {
         // the reader after a representation gap that is not there. What is
         // missing is a type for the literal to take, and only the branch that
         // discarded `never[]` knows that.
-        let own = self.type_of(id);
+        let own = self.contextual_union_array(id).or_else(|| self.type_of(id));
         // Kept because the chain below consumes `own`, and the last resort needs
         // to know whether there was a representation to settle or nothing at all.
         let own_shape = own.clone();
@@ -995,6 +995,13 @@ impl FuncBuilder<'_> {
             // which the contextual type below reads, is the answer, and the
             // array is erased into the slot as a non-empty literal already is.
             .or_else(|| self.expecting.clone().filter(|ty| *ty != HirType::Erased))
+            // `[] as number[]`: the assertion says what it holds.
+            .or_else(|| {
+                let parent = self.syntactic_parent(id)?;
+                (self.kind_of(parent) == Some(syntax::AS_EXPRESSION))
+                    .then(|| self.type_of(parent))?
+                    .filter(|ty| matches!(ty, HirType::Managed(ManagedType::Array(_))))
+            })
             // And where nothing is expecting it, what its *position* says --
             // the same question `null` asks, and the same answer. `expecting`
             // is set by whatever is lowering the enclosing expression, which a

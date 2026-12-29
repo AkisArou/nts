@@ -73,6 +73,20 @@ export function overAnother(n: number): string {
   return `${merged.depth} ${merged.name} ${"loose" in merged} ${Object.keys(merged).length}`;
 }
 
+function inACopy<T>(present: boolean, value: T): string {
+  const source: { p?: T } = present ? { p: value } : {};
+  const copy = { ...source };
+  return `${"p" in source} ${"p" in copy} ${Object.hasOwn(copy, "p")}`;
+}
+
+export function inEveryCopy(n: number): string {
+  const present = n % 2 === 0;
+  return [
+    inACopy(present, n), inACopy(present, `s${n}`), inACopy(!present, present),
+    inACopy<{ id: number } | null | undefined>(present, n % 3 === 0 ? { id: n } : undefined),
+  ].join(",");
+}
+
 console.log(control(3));
 console.log(lacks(2));
 console.log(lacks(5));
@@ -82,3 +96,5 @@ console.log(overADefault(1));
 console.log(overADefault(6));
 console.log(overAnother(1));
 console.log(overAnother(6));
+console.log(inEveryCopy(1));
+console.log(inEveryCopy(6));

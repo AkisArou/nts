@@ -21,8 +21,8 @@ use super::{
     Cx, HirType, Lowered, ManagedType, Named, Plan, STRING, Shape, Undefined, Value, json_param,
 };
 use crate::hir::lower::{
-    Absent, BinOp, Callee, Diagnostic, FuncBuilder, NodeId, OpKind, Origin, Terminator, TypeId,
-    ValueId,
+    Absent, BinOp, Callee, ClassTest, Diagnostic, FuncBuilder, NodeId, OpKind, Origin, Terminator,
+    TypeId, ValueId,
 };
 use crate::hir::{ArrayFill, SYNTHETIC_TYPE_FLOOR, made_class, tags};
 use nts_semantic_schema::TypeKind;
@@ -626,7 +626,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value: erased,
                     classes: vec![*owner],
-                    by_layout: true,
+                    test: ClassTest::Layout,
                 },
                 HirType::Bool,
                 cx.origin.clone(),

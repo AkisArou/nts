@@ -124,7 +124,7 @@ fn a_live_layout_test_keeps_the_shape_but_a_dead_test_does_not() {
         kind: hir::OpKind::InstanceOf {
             value: hir::ValueId(0),
             classes: vec![ty],
-            by_layout: true,
+            test: hir::ClassTest::Layout,
         },
         ty: hir::HirType::Bool,
         origin: reader.origin.clone(),

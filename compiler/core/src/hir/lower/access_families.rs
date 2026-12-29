@@ -382,7 +382,7 @@ impl FuncBuilder<'_> {
         face: TypeId,
         key: &str,
     ) {
-        use super::{ManagedType, OpKind, Terminator};
+        use super::{ClassTest, ManagedType, OpKind, Terminator};
         let origin = self.origin(at);
         let mut owners = self.hierarchy.access_families.structural_owners(self, face);
         owners.sort_unstable();
@@ -394,7 +394,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value,
                     classes: owners,
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

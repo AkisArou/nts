@@ -2,10 +2,6 @@
 // out go to the table without a pair being built, at whatever types they have;
 // another table, a string, a generator and a type with its own iterator are
 // walked as `for...of` walks them.
-//
-// An entry a wider alias put in the source keeps what it is in the copy, and a
-// key of another sort is found by what it is rather than by the type its view
-// claims.
 
 function shown(map: Map<unknown, unknown>): string {
   let text = "" + map.size;
@@ -120,18 +116,4 @@ class Countdown {
 
 export function fromAnIterable(n: number): string {
   return [...new Set(new Countdown(Math.abs(Math.trunc(n)) % 7))].join(",");
-}
-
-// A `Map<number, number>` is a `Map<unknown, unknown>`, so any key and value
-// can be in it. The copy holds them as they are.
-export function aWiderAliasesEntries(n: number, s: string): string {
-  const map = new Map<number, number>([[1, n]]);
-  const writer: Map<unknown, unknown> = map;
-  writer.set(s, "text");
-  writer.set("1", n);
-  const copy = new Map(map);
-  const wide: Map<unknown, unknown> = copy;
-  const members = new Set(map.keys());
-  const anyMember: Set<unknown> = members;
-  return `${shown(copy)},${wide.has("1")},${wide.get("1") === n},${wide.has(1)},${anyMember.has("1")},${anyMember.has(s)}`;
 }

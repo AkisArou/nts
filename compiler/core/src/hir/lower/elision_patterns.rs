@@ -9,8 +9,8 @@
 use nts_semantic_schema::{NodeId, TypeId, syntax};
 
 use super::{
-    BinOp, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, Native, OpKind, Origin,
-    PatternScope, Terminator, ValueId, abstract_generator_kind,
+    BinOp, BlockId, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, Native, OpKind,
+    Origin, PatternScope, Terminator, ValueId, abstract_generator_kind,
 };
 use crate::hir::{GeneratorKind, SYNTHETIC_GENERATOR_FRAMES, tags};
 
@@ -262,7 +262,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value,
                     classes: vec![generator],
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),
@@ -297,7 +297,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value,
                     classes: iterables,
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

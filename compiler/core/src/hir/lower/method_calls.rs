@@ -2,11 +2,11 @@
 
 use super::interfaces::unfilled_interface_method;
 use super::{
-    Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, MethodAccessor,
-    MethodsOf, NodeId, NumericBuiltin, OpKind, Place, RAISING_SUFFIX, Terminator, TypeId, TypeKind,
-    ValueId, a_declaration_that_can_raise, a_method_with_its_own_instances, access,
-    call_site::MemberReference, callable_fields, interface_family_can_raise, is_static_member,
-    member_dispatch_key, named_representation, syntax,
+    Branch, Callee, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey,
+    MethodAccessor, MethodsOf, NodeId, NumericBuiltin, OpKind, Place, RAISING_SUFFIX, Terminator,
+    TypeId, TypeKind, ValueId, a_declaration_that_can_raise, a_method_with_its_own_instances,
+    access, call_site::MemberReference, callable_fields, interface_family_can_raise,
+    is_static_member, member_dispatch_key, named_representation, syntax,
 };
 
 /// The raising route of the member on the receiver this copy actually uses.
@@ -837,7 +837,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value: receiver,
                     classes,
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

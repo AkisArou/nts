@@ -15,6 +15,7 @@
 //! literal is built as one.
 
 use super::{FuncBuilder, HirType, ManagedType, NodeId, TypeId, TypeKind, interfaces, syntax};
+use crate::hir::instantiate::mentions_a_parameter;
 use nts_semantic_schema::{DeclarationModifiers, LiteralValue, PropertyRecord};
 
 /// How far out a literal's destination is looked for.
@@ -38,12 +39,53 @@ impl FuncBuilder<'_> {
         }
         let fits = self.members_written(id, &target);
         let (&first, rest) = fits.split_first()?;
+        // A copy of a generic lays its own instance out, never the template
+        // every copy shares.
+        if mentions_a_parameter(self.snapshot, first) {
+            return None;
+        }
         (rest.is_empty()
             || self.held_as_a_table(first).is_some_and(|held| {
                 rest.iter()
                     .all(|&other| self.held_as_a_table(other).as_ref() == Some(&held))
             }))
         .then_some(first)
+    }
+
+    /// The array the literal `id`, written for a union, is built as: the
+    /// union's own array member, or several held alike.
+    ///
+    /// The literal's own type says what its elements are. `[{ b: 1 }]` for a
+    /// `string | Json[]` is read as an array of `Json`, whose elements are held
+    /// erased, and an array of pointers to `{ b: number }` is not one. A tuple
+    /// of the literal's length is another member it could be, so it is left
+    /// alone there.
+    pub(super) fn contextual_union_array(&self, id: NodeId) -> Option<HirType> {
+        let target = self.destinations(id, 0);
+        if target.len() < 2 {
+            return None;
+        }
+        let written = self.children(id).len();
+        let mut found = None;
+        for member in target {
+            if let Some(TypeKind::Tuple(tuple)) =
+                self.snapshot.types.get(member.0 as usize).map(|r| &r.kind)
+            {
+                if written > 0 && tuple.elements.len() == written {
+                    return None;
+                }
+                continue;
+            }
+            let held = self.represent(member);
+            if !matches!(held, Some(HirType::Managed(ManagedType::Array(_)))) {
+                continue;
+            }
+            if mentions_a_parameter(self.snapshot, member) || found.is_some() && found != held {
+                return None;
+            }
+            found = held;
+        }
+        found
     }
 
     /// Which of `candidates` the object literal `literal` can be: those that
@@ -184,14 +226,16 @@ impl FuncBuilder<'_> {
     /// them, a union as its members. More than one is a literal's own
     /// ambiguity: each is a member some enclosing literal can be written as.
     ///
-    /// A union held as one object -- `T | undefined`, an `IteratorResult` -- is
-    /// that object: its members are laid out alike, so there is no choice.
+    /// A union held as one object -- `T | undefined`, an `IteratorResult`, whose
+    /// object is the union's own -- is that object, so there is no choice.
     fn destinations(&self, id: NodeId, depth: u32) -> Vec<TypeId> {
         let mut members = Vec::new();
         for ty in self.destination_types(id, depth).unwrap_or_default() {
             match self.represent(ty) {
                 Some(HirType::Managed(ManagedType::Object(held))) => {
-                    self.flattened(held, &mut members);
+                    if !members.contains(&held) {
+                        members.push(held);
+                    }
                 }
                 _ => self.flattened(ty, &mut members),
             }
@@ -200,6 +244,7 @@ impl FuncBuilder<'_> {
     }
 
     fn flattened(&self, ty: TypeId, into: &mut Vec<TypeId>) {
+        let ty = self.substitution.instance_of(ty).unwrap_or(ty);
         match self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind) {
             Some(TypeKind::Union(members)) => {
                 for &member in members {

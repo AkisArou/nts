@@ -3,10 +3,11 @@
 use crate::hir::native::TypePath;
 
 use super::{
-    Copy, Diagnostic, FuncBuilder, HirType, LiteralValue, Lowered, LoweringSnapshot, ManagedType,
-    Nameless, NodeId, OpKind, Origin, SemanticSnapshot, Shared, SymbolFlags, SymbolId, Terminator,
-    TypeId, TypeKind, TypeRecord, ValueId, construction, contains_kind, feature_of, has_finally,
-    is_anonymous_shape, kind_at, named, provided, qualified_name, syntax, uninstantiated, walk,
+    ClassTest, Copy, Diagnostic, FuncBuilder, HirType, LiteralValue, Lowered, LoweringSnapshot,
+    ManagedType, Nameless, NodeId, OpKind, Origin, SemanticSnapshot, Shared, SymbolFlags, SymbolId,
+    Terminator, TypeId, TypeKind, TypeRecord, ValueId, construction, contains_kind, feature_of,
+    has_finally, is_anonymous_shape, kind_at, named, provided, qualified_name, syntax,
+    uninstantiated, walk,
 };
 
 /// A scalar where a reference is wanted, or the reverse.
@@ -1340,7 +1341,7 @@ impl FuncBuilder<'_> {
             OpKind::InstanceOf {
                 value,
                 classes: foreign,
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
             origin.clone(),

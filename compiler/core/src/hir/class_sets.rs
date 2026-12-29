@@ -49,8 +49,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Absent, Block, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Program, Terminator,
-    TypeId, ValueId,
+    Absent, Block, BlockId, Callee, ClassTest, Func, HirType, ManagedType, Op, OpKind, Program,
+    Terminator, TypeId, ValueId,
 };
 
 /// The most classes one call tests.
@@ -806,7 +806,7 @@ fn push_arm(
             kind: OpKind::InstanceOf {
                 value: guard.erased,
                 classes: vec![class],
-                by_layout: false,
+                test: ClassTest::Class,
             },
             ty: HirType::Bool,
             origin: origin.clone(),

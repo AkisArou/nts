@@ -1,9 +1,9 @@
 //! Recognize thenables and emit the jobs that assimilate and resolve them.
 
 use super::{
-    Absent, AsyncResult, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Field, Func,
-    FuncBuilder, Hierarchy, HirType, ManagedType, MemberKey, NodeId, OpKind, Origin, PAIR, Param,
-    ParamShape, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, binding_thens,
+    Absent, AsyncResult, Callee, ClassTest, ClosureInfo, ClosureSource, Diagnostic, Facts, Field,
+    Func, FuncBuilder, Hierarchy, HirType, ManagedType, MemberKey, NodeId, OpKind, Origin, PAIR,
+    Param, ParamShape, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, binding_thens,
     closure_names, closure_type, erased_promise, in_a_slot, instantiation_suffix,
     is_anonymous_shape, is_generic_function, named, parameters_of, signature_key, syntax,
 };
@@ -824,7 +824,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value: erased,
                     classes,
-                    by_layout: false,
+                    test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),

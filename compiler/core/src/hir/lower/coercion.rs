@@ -1,9 +1,10 @@
 //! Coerce HIR values and check representation and layout compatibility.
 
 use super::{
-    Absent, Declares, Diagnostic, Field, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin,
-    Place, PropertyKey, TypeId, TypeKind, ValueId, assertions, callable_fields, class_symbol,
-    erasable, is_a_generic_declaration, literal_methods, representation_mismatch, syntax,
+    Absent, ClassTest, Declares, Diagnostic, Field, FuncBuilder, HirType, ManagedType, NodeId,
+    OpKind, Origin, Place, PropertyKey, TypeId, TypeKind, ValueId, assertions, callable_fields,
+    class_symbol, erasable, is_a_generic_declaration, literal_methods, representation_mismatch,
+    syntax,
 };
 
 pub(super) fn readable_back(ty: &HirType) -> bool {
@@ -1310,7 +1311,7 @@ impl FuncBuilder<'_> {
             OpKind::InstanceOf {
                 value: erased,
                 classes: declaring,
-                by_layout: false,
+                test: ClassTest::Class,
             },
             HirType::Bool,
             origin,
