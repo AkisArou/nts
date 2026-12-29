@@ -369,20 +369,17 @@ if(result.verdict!=="green") throw Error(JSON.stringify(result));
     assert.match(observedLines[1]!,rustEvidence);
     assert.doesNotMatch(observedLines[1]!,/\/root\/holder/);
 
+    const upkeepUnits=stubUnits();
     const survey=async (age:number)=>{
       const unused=()=>assert.fail("the hourly survey uses neither maintenance nor admission");
       const lines:string[]=[];
-      // The survey's own upkeep, the Node cache trim, ends at once.
-      const trim=stubUnits();
-      const trimmed=async()=>trim.finish("nts-full-check-upkeep-node-cache",({command})=>
-        writeOutcome(command.at(-1)!.replace("--outcome=",""),{status:0},now()));
       const now=()=>new Date(Date.parse(clippyAt)+age);
       assert.equal(await dispatchCountCommand(["--count-survey"],{
         layout:paths,root:paths.controllerRun,env,now,log:line=>lines.push(line),
         surveyInput:now=>({now,cache:repo.dir,root:repo.root,shared:repo.root,main:commit,verified:null,
           plan:"",local:[],remote:[],pulls:[],issues:[],worktrees:[],slices:[],activeUnits:[]}),
-        full:unused,upkeep:unused,owners:{units:trim,clock:()=>0,wait:trimmed,print:()=>{}},followController:unused,
-        releaseBootstrapLock:unused,admit:unused,scope:unused,flock:unused,
+        full:unused,upkeep:unused,owners:{units:upkeepUnits,clock:unused},followController:unused,
+        releaseBootstrapLock:unused,admit:unused,scope:unused,flock:()=>"/usr/bin/flock",
       }),0);
       const record=readCount(paths.lightCount);
       assert.ok(record);

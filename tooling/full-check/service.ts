@@ -1,6 +1,6 @@
 import { coverageText, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {runCleanup} from './cleanup.ts';
-import {ALL_OWNERS,isUpkeepOwner,runUpkeepOwners,MAINTENANCE_OWNERS,SURVEY_OWNERS,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type MaintenanceOwner,type UpkeepUnitOptions} from './upkeep.ts';
+import {ALL_OWNERS,isUpkeepOwner,runUpkeepOwners,MAINTENANCE_OWNERS,startUpkeepPass,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type MaintenanceOwner,type UpkeepUnitOptions} from './upkeep.ts';
 import {runCountMaintenance,runLightCount} from './hourly-count.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 // The full-check controller owns scheduling and state. Its independent units
@@ -4015,8 +4015,8 @@ export async function dispatchCountCommand(argv: readonly string[], fx: CountCom
     await waitForCountMaintenance(fx);
     return 0;
   }
-  if (options.count === "upkeep") {
-    const { owner, outcome } = options.upkeep!;
+  if (options.upkeep && options.upkeep.owner !== "all") {
+    const { owner, outcome } = options.upkeep;
     const completed = owner === "count" ? countOnce(fx.full()).completed : upkeepOwner(owner, fx.upkeep());
     const status = completed ? 0 : 1;
     // The outcome is the owner's last act: its unit gone without one was stopped.
@@ -4028,18 +4028,29 @@ export async function dispatchCountCommand(argv: readonly string[], fx: CountCom
     if (selected !== null) return selected;
   }
   if (options.count === "survey") {
-    const failed = await runBoundedUpkeep(fx, SURVEY_OWNERS).then(() => null, (error: unknown) => (error as Error).message);
+    // The pass holds the controller tree itself: it outlives this survey.
+    const pass = startUpkeepPass({ units: fx.owners.units, dir: layout.upkeep, cwd: layout.controller, now: fx.now(),
+      command: [fx.flock(fx.env), "--shared", "--wait", "60", layout.controllerLock,
+        process.execPath, join(layout.controller, "tooling/full-check/service.ts"), "--count-upkeep", "all"],
+      print: text => { for (const line of text.split("\n").filter(Boolean)) fx.log(`last upkeep pass: ${line}`); } });
     runLightCount(layout, fx.now, at => {
       const input = fx.surveyInput(+at);
       const measurement = liveMeasurement(layout.runs, currentWork(readState(layout.state))?.commit);
       const wait = measurement?.progress.disk;
       const result = countSurvey({ ...input, diskWait: measurement && wait ? { run: measurement.run, wait } : undefined });
-      if (failed !== null) {
-        result.red.push(`upkeep: ${failed}`);
+      if (pass.notice) (result.notices ??= []).push(`upkeep: ${pass.notice}`);
+      if (pass.red) {
+        result.red.push(`upkeep: ${pass.red}`);
         result.verdict = "FAIL";
       }
       return result;
     }, fx.log);
+  }
+  else if (options.upkeep) {
+    const { outcome } = options.upkeep;
+    const why = await runBoundedUpkeep(fx, UPKEEP_OWNERS).then(() => null, (error: unknown) => (error as Error).message);
+    if (outcome) writeOutcome(outcome, why === null ? { status: 0 } : { status: 1, why }, fx.now());
+    return why === null ? 0 : 1;
   }
   else if (options.count === "maintenance") await runBoundedUpkeep(fx, MAINTENANCE_OWNERS);
   else if (options.count === "legacy")
@@ -4306,8 +4317,8 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
 
 export type Options = {
   once: boolean; status: boolean; json: boolean; count: "legacy" | "survey" | "wait" | "maintenance" | "upkeep" | null;
-  /** The one upkeep owner `--count-upkeep <owner>` runs. */
-  upkeep: { owner: MaintenanceOwner; outcome?: string } | null;
+  /** The one upkeep owner `--count-upkeep <owner>` runs; `all` is a pass over UPKEEP_OWNERS. */
+  upkeep: { owner: MaintenanceOwner | "all"; outcome?: string } | null;
   answer: { id: string; answer: TaskAnswer } | null;
   /** `--recompose-revert <sha>`: a refused culprit revert the controller recomposes on newest main. */
   recompose: string | null;
@@ -4362,7 +4373,7 @@ export function parseOptions(argv: readonly string[]): Options {
       count = COUNT_COMMANDS.get(arg)!;
       if (count === "upkeep") {
         const owner = argv[++index];
-        if (!owner || !isUpkeepOwner(owner)) throw Error(`--count-upkeep takes one owner: ${ALL_OWNERS.join(", ")}`);
+        if (!owner || owner !== "all" && !isUpkeepOwner(owner)) throw Error(`--count-upkeep takes one owner: ${ALL_OWNERS.join(", ")}, or all`);
         upkeep = { owner };
       }
     }

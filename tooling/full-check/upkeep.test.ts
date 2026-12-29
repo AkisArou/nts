@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, openSync, readSync } from "node:fs";
+import { appendFileSync, closeSync, constants, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
@@ -12,9 +12,10 @@ import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 import { testUserManager } from "../gate/test-unit.ts";
 import { TEST_HANG_MS } from "../gate/test-wait.ts";
-import { systemdUnits, type Units } from "./background.ts";
+import { systemdUnits, writeOutcome, type Units } from "./background.ts";
+import { stubUnits } from "./repository-fixture.ts";
 import { lowPriority } from "./unit.ts";
-import { MAINTENANCE_OWNERS, runUpkeepOwners, UPKEEP_BOUNDS_S, UPKEEP_OWNERS, upkeepUnit, type MaintenanceOwner, type OwnerRun, type UpkeepOwner } from "./upkeep.ts";
+import { MAINTENANCE_OWNERS, runUpkeepOwners, startUpkeepPass, UPKEEP_BOUNDS_S, UPKEEP_OWNERS, UPKEEP_PASS_UNIT, upkeepUnit, type MaintenanceOwner, type OwnerRun, type UpkeepOwner } from "./upkeep.ts";
 
 test("each owner runs once, cheap bounded owners first, and one owner's failure or timeout never stops the next", async () => {
   const ran: [UpkeepOwner, number][] = [], lines: string[] = [];
@@ -42,13 +43,33 @@ test("each owner runs once, cheap bounded owners first, and one owner's failure 
   ]);
 });
 
-test("admitted maintenance bounds the full count separately from pool upkeep", async () => {
+test("the full count alone waits for the machine line, with its own bound", async () => {
   const ran: [MaintenanceOwner, number][] = [];
-  await assert.rejects(runUpkeepOwners(async (owner, bound) => {
-    ran.push([owner, bound]);
-    return owner === "pool" ? { state: "INSTRUMENT", why: "pool control failed" } : { state: "PASS" };
-  }, () => {}, () => 0, MAINTENANCE_OWNERS), { message: "pool pool control failed" });
-  assert.deepEqual(ran, [["cleanup", 900], ["pool", 240], ["count", 1800]]);
+  await runUpkeepOwners(async (owner, bound) => { ran.push([owner, bound]); return { state: "PASS" }; }, () => {}, () => 0, MAINTENANCE_OWNERS);
+  assert.deepEqual(ran, [["count", 1800]]);
+});
+
+test("one upkeep pass runs at a time, and the next survey says how the last one ended", t => {
+  const units = stubUnits(), dir = testScratch(t, "upkeep-pass"), printed: string[] = [];
+  const hour = () => startUpkeepPass({ units, command: ["pass"], cwd: dir, dir, print: text => printed.push(text), now: new Date(0) });
+  const end = (outcome?: { status: number; why?: string }) => units.finish(UPKEEP_PASS_UNIT, spec => {
+    appendFileSync(spec.log, "upkeep pool: PASS\n");
+    if (outcome) writeOutcome(spec.command.at(-1)!.replace("--outcome=", ""), outcome);
+  });
+  assert.deepEqual(hour(), {});
+  assert.deepEqual(hour(), { notice: "the last pass still runs" });
+  assert.equal(units.specs.length, 1);
+  assert.deepEqual(units.specs[0]!.properties, ["IOSchedulingClass=idle"]);
+  end({ status: 0 });
+  assert.deepEqual(hour(), {});
+  assert.deepEqual(printed, ["upkeep pool: PASS\n"]);
+  end({ status: 1, why: "cleanup exited 1" });
+  assert.deepEqual(hour(), { red: "cleanup exited 1" });
+  end();
+  assert.deepEqual(hour(), { red: "the last pass ended without an outcome" });
+  end({ status: 0 });
+  units.start = () => "no user manager";
+  assert.deepEqual(hour(), { red: "this hour's pass did not start: no user manager" });
 });
 
 function ownedPrefix(t: TestContext): string {

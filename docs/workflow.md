@@ -868,12 +868,15 @@ they cannot poison the reusable baseline for unchanged artifacts.
   cannot publish one. The survey disables systemd's start rate limit so a
   burst of failed starts still reaches its skip reporter. Its optional working
   directory lets the reporter start when the controller checkout is unavailable.
-  Before it counts, the survey trims Node's compile cache to its bound
-  (`tooling/full-check/node-cache-retention.ts`), in a unit of its own and
-  outside the machine line: test processes write it by gigabytes an hour, so
-  its bound cannot wait for memory. A failed trim is red in the survey.
+  What frees disk never waits for memory: each survey starts one upkeep pass
+  in the unit `nts-full-check-upkeep`, outside the machine line, at the lowest
+  CPU and disk priority, and leaves it running. The pass trims Node's compile
+  cache to its bound (`tooling/full-check/node-cache-retention.ts`), removes
+  aged folders and keeps the worktree pool, one after the other. A survey that
+  finds the last pass still running starts none. The next survey journals a
+  pass's lines, and is red when it failed or ended without an outcome.
   The timer also requests `nts-full-check-count-maintenance.service`, which
-  removes aged folders, keeps the worktree pool and runs the full count.
+  runs the full count.
   That service starts as `Type=exec` with no start timeout and waits at
   full-check rank. Further timer ticks coalesce with the service while it
   waits or works. The controller tree lock is held while loading code and
@@ -2525,7 +2528,7 @@ the tooling strict checker owns the source's type checking.
   worktrees and 120 GB of evidence folders pile up by 11-06; a red step does
   not.
 - **Scratch, runs and pins are cleaned by age.** `tooling/full-check/cleanup.ts`
-  runs in the admitted maintenance pass and has one rule. `keep.json` lists
+  runs in the hourly upkeep pass and has one rule. `keep.json` lists
   every folder nts tools keep under `~/.cache`; each of its `aged` rows is a
   root with a number of days. Each folder directly inside such a root (one
   issue's scratch, one run, one pin) goes whole once nothing anywhere inside

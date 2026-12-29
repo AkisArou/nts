@@ -1,30 +1,28 @@
-// The hourly upkeep (docs/workflow.md, "After landing: the full check"). The
-// survey trims Node's compile cache itself: tests fill it by gigabytes an
-// hour, so its bound never waits in the machine line. The admitted count
-// maintenance looks after the folders that have aged out (cleanup.ts), the
-// worktree pool, and the count. Each owner runs in a unit of its own with its own bound, cheap bounded owners first, so one
-// owner's hang or failure never starves the others and the journal names the
-// owner a bound stopped. A unit's bound stops its whole cgroup, children
-// included.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+// The hourly upkeep (docs/workflow.md, "After landing: the full check"). What
+// frees disk never waits for memory: the survey starts one pass over Node's
+// compile cache, the folders that have aged out (cleanup.ts) and the worktree
+// pool, in a unit of its own outside the machine line. The full count waits in
+// that line, as the admitted maintenance. Each owner runs in a unit of its own
+// with its own bound, cheap bounded owners first, so one owner's hang or
+// failure never starves the others and the journal names the owner a bound
+// stopped. A unit's bound stops its whole cgroup, children included.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { look, newJob, start, type Units } from "./background.ts";
+import { look, newJob, readOutcome, start, type Units } from "./background.ts";
 import type { Cleanup } from "./cleanup.ts";
 import type { NodeCacheRetention } from "./node-cache-retention.ts";
 
 export const UPKEEP_OWNERS = ["node-cache", "cleanup", "pool"] as const;
 export type UpkeepOwner = (typeof UPKEEP_OWNERS)[number];
-/** What the hourly survey runs itself, outside the machine line. */
-export const SURVEY_OWNERS = ["node-cache"] as const;
 /** What the maintenance runs once the machine line admits it. */
-export const MAINTENANCE_OWNERS = ["cleanup", "pool", "count"] as const;
+export const MAINTENANCE_OWNERS = ["count"] as const;
 export type MaintenanceOwner = UpkeepOwner | "count";
 const COUNT_BOUND_S = 30 * 60;
 /** Each owner's bound, in seconds. */
 export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-cache": 120, cleanup: 900, pool: 240 };
 export const UPKEEP_UNIT_PREFIX = "nts-full-check-upkeep";
 
-export const ALL_OWNERS: readonly MaintenanceOwner[] = [...SURVEY_OWNERS, ...MAINTENANCE_OWNERS];
+export const ALL_OWNERS: readonly MaintenanceOwner[] = [...UPKEEP_OWNERS, ...MAINTENANCE_OWNERS];
 export const isUpkeepOwner = (value: string): value is MaintenanceOwner => (ALL_OWNERS as readonly string[]).includes(value);
 
 export type UpkeepEffects = {
@@ -122,4 +120,32 @@ export async function upkeepUnit(owner: MaintenanceOwner, boundS: number, option
   if (seen.state === "ended") return seen.outcome.status === 0 ? { state: "PASS" } : { state: "INSTRUMENT", why: `exited ${seen.outcome.status}` };
   if (seen.state === "running") return { state: "INSTRUMENT", why: `${name} still runs` };
   return { state: "INSTRUMENT", why: elapsedS >= boundS ? `timed out after ${boundS} s, its unit stopped` : `its unit ended without an outcome after ${elapsedS.toFixed(1)} s` };
+}
+
+/** The unit of one pass over UPKEEP_OWNERS: its name lets only one run. */
+export const UPKEEP_PASS_UNIT = UPKEEP_UNIT_PREFIX;
+export type UpkeepPassOptions = Pick<UpkeepUnitOptions, "units" | "command" | "cwd" | "dir"> & { print: (text: string) => void; now: Date };
+/**
+ * Start a pass over UPKEEP_OWNERS and leave it running, unless the last one
+ * still runs. Its owners take their own locks and bounds. The last pass's
+ * lines go to `print`; the answer is what it leaves to report, red when it
+ * failed, ended without an outcome, or this one could not start.
+ */
+export function startUpkeepPass({ units, command, cwd, dir, print, now }: UpkeepPassOptions): { red?: string; notice?: string } {
+  let running: boolean;
+  try { running = units.running(UPKEEP_PASS_UNIT); } catch (error) { return { red: `no pass started: ${message(error)}` }; }
+  if (running) return { notice: "the last pass still runs" };
+  const log = join(dir, "pass.log"), outcome = join(dir, "pass.outcome.json");
+  mkdirSync(dir, { recursive: true });
+  const ran = existsSync(log), last = readOutcome<{ why?: string }>(outcome);
+  if (ran) print(readFileSync(log, "utf8"));
+  writeFileSync(log, "");
+  const refused = start(units, { name: UPKEEP_PASS_UNIT, cwd, command: [...command, `--outcome=${outcome}`], log,
+    properties: ["IOSchedulingClass=idle"] }, newJob(UPKEEP_PASS_UNIT, outcome, now), () => {});
+  const red = [
+    ...ran && !last ? ["the last pass ended without an outcome"] : [],
+    ...last && last.status !== 0 ? [last.why ?? `the last pass exited ${last.status}`] : [],
+    ...refused === null ? [] : [`this hour's pass did not start: ${refused}`],
+  ];
+  return red.length ? { red: red.join("; ") } : {};
 }

@@ -13,6 +13,7 @@ import { readOutcome } from "./background.ts";
 import { count, type CountInput, type Keep } from "./count.ts";
 import { dispatchCountCommand, type CountCommandEffects } from "./service.ts";
 import { layout, readCount } from "./state.ts";
+import { UPKEEP_PASS_UNIT } from "./upkeep.ts";
 import { COUNT_DISPATCH_UNIT, COUNT_MAINTENANCE_UNIT, countMaintenanceServiceText, countServiceText, countTimerText } from "./unit.ts";
 
 const HOUR = 60 * 60_000, EPOCH = Date.UTC(2026, 11, 20, 2);
@@ -83,11 +84,11 @@ function fixture(t: TestContext, held = false, fault?: "count" | "survey" | "nod
     owners: {
       clock: host.now,
       print: text => lines.push(...text.trim().split("\n").filter(Boolean)),
-      wait: async () => { await Promise.all(children.values()); },
+      wait: async () => { await Promise.all([...children].flatMap(([name, child]) => name === UPKEEP_PASS_UNIT ? [] : [child])); },
       units: {
         start: spec => {
           const output = (line: string) => appendFileSync(spec.log, line + "\n");
-          const owner = dispatchCountCommand(spec.command.slice(2), {
+          const owner = dispatchCountCommand(spec.command.slice(spec.command.findIndex(argument => argument.endsWith("/service.ts")) + 1), {
             ...fx, log: output,
             upkeep: () => ({ ...fx.upkeep(), log: output }),
             full: () => ({ ...fx.full(), log: output }),
@@ -151,7 +152,7 @@ function fixture(t: TestContext, held = false, fault?: "count" | "survey" | "nod
     wake?.();
   };
   return { paths, separate, lines, now, state, dir, tick, surveyOnly, advance, ready: ready.promise,
-    job: () => job, releaseLine: () => { if (agent) leaveLine(agent); } };
+    pass: () => children.get(UPKEEP_PASS_UNIT), job: () => job, releaseLine: () => { if (agent) leaveLine(agent); } };
 }
 
 for (const held of [true, false]) test(held
@@ -170,6 +171,7 @@ for (const held of [true, false]) test(held
     for (let hour = 1; hour <= 7; hour++) {
       f.advance(hour * HOUR);
       await Promise.resolve();
+      await f.pass();
       assert.equal(await f.tick(), 0);
       const light = readCount(f.paths.lightCount);
       assert.equal(light?.at, f.now().toISOString());
@@ -179,15 +181,17 @@ for (const held of [true, false]) test(held
     assert.deepEqual(readLine(f.dir, () => true).map(row => row.what), ["agent compiler control", "hourly count maintenance"]);
     assert.equal(f.state.admits, 0);
     assert.equal(f.state.dispatches, 0);
-    assert.equal(f.state.cleanups, 0);
-    assert.equal(f.state.cacheTrims, 8, "every hour trims Node's compile cache while the maintenance waits in the line");
+    await f.pass();
+    assert.equal(f.state.cleanups, 8, "every hour's pass cleans up while the machine is short of memory and the count waits in the line");
+    assert.equal(f.state.cacheTrims, 8);
     assert.equal(readCount(f.paths.count), null);
     f.releaseLine();
     f.advance(7 * HOUR + 1);
   }
   assert.equal(await activation, 0);
   assert.equal(await f.job(), 0);
-  assert.deepEqual(f.state, { admits: 1, releases: 1, dispatches: 1, requests: 1, unlocks: 1, scopeClosed: 1, cleanups: 1, cacheTrims: held ? 8 : 1 });
+  await f.pass();
+  assert.deepEqual(f.state, { admits: 1, releases: 1, dispatches: 1, requests: 1, unlocks: 1, scopeClosed: 1, cleanups: held ? 8 : 1, cacheTrims: held ? 8 : 1 });
   assert.equal(readCount(f.paths.lightCount)?.verdict, held ? "FAIL" : "PASS");
   assert.equal(readCount(f.paths.count)?.verdict, "PASS");
   assert.ok(f.lines.includes("maintenance: PASS"));
@@ -215,12 +219,17 @@ test("an unavailable generated survey publishes a named skip", async t => {
   assert.equal(await f.job(), 0);
 });
 
-test("a failed trim of Node's compile cache is red in the hourly survey", async t => {
+test("a pass whose cache trim fails still cleans up, and is red in the next survey", async t => {
   const f = fixture(t, false, "node-cache");
   assert.equal(await f.tick(), 0);
+  assert.equal(await f.pass(), 1);
+  assert.equal(f.state.cleanups, 1);
+  assert.equal(readCount(f.paths.lightCount)?.verdict, "PASS");
+  assert.equal(await f.surveyOnly(), 0);
   const report = readCount(f.paths.lightCount);
   assert.equal(report?.verdict, "FAIL");
   assert.match(report!.lines.join("\n"), /^upkeep: node-cache exited 1$/m);
+  assert.ok(f.lines.some(line => /^last upkeep pass: upkeep cleanup: PASS/.test(line)));
   assert.equal(await f.job(), 0);
 });
 

@@ -5628,8 +5628,9 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
     parseOptions(["--count-wait"]).count, parseOptions(["--count-maintenance"]).count, parseOptions([]).count],
   ["legacy", "survey", "upkeep", "wait", "maintenance", null]);
   assert.deepEqual(parseOptions(["--count-upkeep", "cleanup"]).upkeep, { owner: "cleanup" });
+  assert.deepEqual(parseOptions(["--count-upkeep", "all"]).upkeep, { owner: "all" });
   assert.equal(parseOptions(["--count"]).upkeep, null);
-  assert.throws(() => parseOptions(["--count-upkeep"]), /--count-upkeep takes one owner: node-cache, cleanup, pool, count/);
+  assert.throws(() => parseOptions(["--count-upkeep"]), /--count-upkeep takes one owner: node-cache, cleanup, pool, count, or all/);
   assert.throws(() => parseOptions(["--count-upkeep", "everything"]), /takes one owner/);
   assert.equal(parseOptions(["--nightly", commit]).nightly, commit);
   assert.throws(() => parseOptions(["--nightly", "main"]), /--nightly takes a full commit name/);
