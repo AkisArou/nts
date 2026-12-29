@@ -95,14 +95,16 @@ console.log(landingQueue({root:process.cwd()}).busy());`;
 
 for (const failFirst of [true, false]) test(`a no-wait submit exits before the full check polls (${failFirst ? "failed" : "healthy"} first start)`, t => {
   const { c, env, attempts, observeFullCheck } = cliWithManager(t, failFirst);
-  const submitted = c.run(["HEAD", "--no-wait"], c.s.root, env);
+  const submitted = c.run(["HEAD", "--no-wait", ...(failFirst ? ["--alone"] : [])], c.s.root, env);
   assert.equal(submitted.status, 0, submitted.out);
   const [entry] = c.queue.waiting();
   assert.ok(entry);
+  assert.equal(entry.alone, failFirst ? "its submitter asked" : undefined);
   assert.match(submitted.out, new RegExp(`queued ${entry.id}`));
   assert.equal(attempts(), 1);
   const listed = JSON.parse(c.run(["status", "--json"]).out);
   assert.equal(listed.waiting[0].id, entry.id);
+  assert.equal(listed.waiting[0].alone, entry.alone, "the status says it lands alone, and nothing when it need not");
 
   observeFullCheck(new Date(Date.parse(listed.at) + 60_000).toISOString());
   assert.equal(attempts(), failFirst ? 2 : 1, "the full check wakes the idle queue after the CLI has exited");

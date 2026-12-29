@@ -6916,3 +6916,15 @@ reads a file outside the table's rows is caught by the full check instead of
 the landing, as is a Rust test reached only through the modules of a tool it
 launches.
 [Workflow](../../workflow.md#decisions)
+
+## Waiting changes land together (12-29)
+
+For #1865 the owner agreed to shared landings. A landing had checked one
+change at a time, at about nine minutes and 15 GiB each, and ready branches
+were being combined by hand. The landing service now stacks up to four
+waiting changes and checks the stack once, with the union of their steps. A
+red prefix only locates the change; the refusal comes from that change by
+itself on main, since a red that needs another change is not its fault. The
+rest is always checked again as a whole, which costs a second run after each
+red.
+[Workflow](../../workflow.md#decisions)

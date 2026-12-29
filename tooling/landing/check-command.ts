@@ -115,7 +115,7 @@ async function serve(root: string): Promise<number> {
   return 0;
 }
 
-const USAGE = "usage: check.ts <commit> [--dry-run | --owed-tests | --no-wait] [--branch <name>] | rerun <id> --step <name> [--trace-rust-inputs] | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
+const USAGE = "usage: check.ts <commit> [--dry-run | --owed-tests | --no-wait] [--alone] [--branch <name>] | rerun <id> --step <name> [--trace-rust-inputs] | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
 
 export async function main(argv: string[]): Promise<number> {
   const parsed = parseCheckArguments(argv), [first, second] = parsed.positionals;
@@ -159,7 +159,7 @@ export async function main(argv: string[]): Promise<number> {
   const missing = gateEnvironmentError(root, ["tests", "tooling"], null);
   if (missing) { say(missing); return 2; }
   const branch = option("--branch") ?? (tree && revParse({ root: tree }, "HEAD") === sha ? currentBranch(tree) : null);
-  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option("--note"), root });
+  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option("--note"), ...(flag("--alone") ? { alone: "its submitter asked" } : {}), root });
   say(`queued ${entry.id}${branch ? ` (task ${branch})` : ""}: \`check.ts status\` shows the queue; \`check.ts withdraw ${entry.id}\` takes it out`);
   if (service?.state === "failed") say(service.message);
   return flag("--no-wait") ? 0 : wait(root, entry.id);

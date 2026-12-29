@@ -470,7 +470,7 @@ for (const withdraw of [false, true]) test(withdraw
     const [receipt] = readdirSync(groups);
     const birth: unknown = JSON.parse(readFileSync(join(groups, receipt!), "utf8"));
     assert.throws(() => certifyCandidateGroups(groups), /has not drained: live member/);
-    const held = await recover();
+    const [held] = await recover();
     assert.ok(held);
     assert.equal(held.state, "held");
     assert.match(held.message, /cannot certify recovered tooling-types observation/);
@@ -484,7 +484,7 @@ for (const withdraw of [false, true]) test(withdraw
     assert.equal(copies(), 1);
     if (withdraw) {
       assert.equal(queue.withdraw(entry.id), "requested");
-      assert.equal((await recover())?.state, "held", "withdrawal waits for the recorded checker");
+      assert.equal((await recover())[0]?.state, "held", "withdrawal waits for the recorded checker");
       assert.equal(queue.withdrawRequested(entry.id), true);
       assert.equal(copies(), 1);
     }
@@ -499,12 +499,12 @@ for (const withdraw of [false, true]) test(withdraw
     assert.throws(() => queue.retry(entry.id), /no held change/);
     assert.equal(copies(), withdraw ? 0 : 1);
     if (withdraw) {
-      assert.equal(recovered?.state, "withdrawn");
+      assert.deepEqual(recovered.map(row => row.state), ["withdrawn"]);
       assert.equal(queue.result(entry.id)?.state, "withdrawn");
       assert.equal(queue.withdrawRequested(entry.id), false);
       assert.equal(queue.take(), null, "withdrawal left no waiting copy for the service to take");
     } else {
-      assert.equal(recovered, null);
+      assert.deepEqual(recovered, []);
       assert.equal(queue.take()?.id, entry.id);
       assert.equal(copies(), 1);
     }
@@ -576,7 +576,8 @@ test("withdrawal survives every durable write boundary of a recovered observatio
       await finish(home, entry.id, next.id);
     });
   }
-  for (const origin of ["take", "retry"] as const) await t.test(`alternate waiting key after interrupted ${origin}`, async () => {
+  // A change put back returns to its own key, so an interrupted take leaves no second one; an interrupted retry does.
+  for (const [origin, alternates] of [["take", 0], ["retry", 1]] as const) await t.test(`alternate waiting key after interrupted ${origin}`, async () => {
     const home = join(repo.dir, "alternate", origin);
     let stamp = "2026-01-01T00:00:00.000Z";
     const now = () => stamp;
@@ -596,8 +597,8 @@ test("withdrawal survives every durable write boundary of a recovered observatio
     const checked = queue.take()!;
     assert.equal(checked.id, entry.id);
     const alternate = queue.waiting().filter(row => row.id === entry.id);
-    assert.equal(alternate.length, 1);
-    assert.notDeepEqual([alternate[0]!.first, alternate[0]!.queued_at], [checked.first, checked.queued_at]);
+    assert.equal(alternate.length, alternates);
+    for (const other of alternate) assert.notDeepEqual([other.first, other.queued_at], [checked.first, checked.queued_at]);
     assert.equal(queue.withdraw(entry.id), "requested");
     await interruptQueueWrite(home, answer, 0, recover);
     await finish(home, entry.id, next.id);
@@ -651,14 +652,16 @@ test("the service retains a checked withdrawal while its alternate waiting row i
       const home = join(repo.dir, "live-withdrawal", name), queue = new Queue(home);
       const ordinary = name === "ordinary failure";
       const entry = queue.submit(revert, { first: ordinary });
-      const file = join(home, "queue", readdirSync(join(home, "queue"))[0]!);
-      const original = readFileSync(file, "utf8");
       if (!ordinary) {
-        // The interrupted take left its original key behind. The service will
-        // take the requeued copy (with first priority) before we change any bytes.
-        await interruptQueueWrite(home, ["write checking.json"], 0, fault => fault.take());
-        queue.requeue();
+        // The interrupted retry left a second key behind. The service will
+        // take the earlier one before we change any bytes of the other.
+        const at = (second: number) => () => `2026-01-01T00:00:0${second}.000Z`;
+        queue.answer(queue.take()!, { state: "held", message: "fixture change awaiting retry" });
+        await interruptQueueWrite(home, ["write queue"], 0, fault => fault.retry(entry.id), at(1));
+        new Queue(home, { ...liveQueueEffects, now: at(2) }).retry(entry.id);
       }
+      const file = join(home, "queue", readdirSync(join(home, "queue")).sort().at(-1)!);
+      const original = readFileSync(file, "utf8");
       const next = queue.submit(culprit);
       const versionRefused = invalid === future;
       const reason = versionRefused ? `${file}: unsupported future state version 2; this reader supports through 1; left untouched`
@@ -706,7 +709,7 @@ test("the service retains a checked withdrawal while its alternate waiting row i
             bytes: existsSync(file) ? readFileSync(file, "utf8") : null,
             marker: queue.withdrawalMarker(entry.id), answer: queue.result(entry.id)?.state ?? null,
             nextWaiting: readdirSync(join(home, "queue")).some(name => name.endsWith(`${next.id}.json`)),
-          }, { drain: "held", owner: entry.id, bytes: invalid, marker, answer: null, nextWaiting: true });
+          }, { drain: "held", owner: entry.id, bytes: invalid, marker, answer: "held", nextWaiting: true }, "the only answer is the one retried before this check");
           assert.equal(readFileSync(join(home, "checking.json"), "utf8"), owner);
           assert.deepEqual(drained.answered, []);
           assert.equal(queue.status().message, message);

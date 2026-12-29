@@ -838,7 +838,8 @@ test("a service that stopped after moving main finishes the landing; one that st
   const ea = f.submit("fix/a", a.sha);
   const taken = f.queue.take()!;
   const base = f.main();
-  f.queue.update({ base, tip: a.sha, phase: "landing" });
+  f.queue.stack(taken.id, base, a.sha);
+  f.queue.update({ phase: "landing" });
   f.s.git(["merge", "-q", "--ff-only", a.sha]); // the fast-forward happened, then the service died
   const drained = await drain(f.config);
   assert.equal(drained.answered[0]?.id, taken.id);

@@ -65,6 +65,26 @@ export class WithdrawalWatch {
   }
   close():void{this.watcher.close();}
 }
+/** The withdrawals of one landing: a request for any change of it stops the
+ * check they share. A change that leaves the landing no longer stops it. */
+export class LandingWithdrawals {
+  private readonly controller=new AbortController();
+  private readonly entries=new Map<string,ReturnType<WithdrawalWatch['entry']>>();
+  private readonly watch:WithdrawalWatch;
+  readonly hold:(reason:string)=>void;
+  constructor(watch:WithdrawalWatch,hold:(reason:string)=>void){this.watch=watch;this.hold=hold;}
+  get signal():AbortSignal{return this.controller.signal;}
+  add(id:string):void{
+    if(this.entries.has(id))return;
+    const entry=this.watch.entry(id);this.entries.set(id,entry);
+    const stop=()=>{if(this.entries.get(id)===entry)this.controller.abort(entry.signal.reason);};
+    if(entry.signal.aborted)stop();else entry.signal.addEventListener('abort',stop,{once:true});
+  }
+  drop(id:string):void{const entry=this.entries.get(id);this.entries.delete(id);entry?.close();}
+  /** A repeated request for any of them asks for the drain's certification again. */
+  readonly waitForRetry=():Promise<void>=>Promise.race([...this.entries.values()].map(entry=>entry.waitForRetry()));
+  close():void{for(const id of [...this.entries.keys()])this.drop(id);}
+}
 /** The production service's source-owned watch capability. */
 export const createWithdrawalWatch=(queue:Queue,onFailure:(error:Error)=>void)=>new WithdrawalWatch(queue,onFailure);
 

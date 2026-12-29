@@ -5,11 +5,15 @@ import {FutureStateVersionError} from '../gate/state-version.ts';
 import {revParse} from './git.ts';
 import {holder} from './lock.ts';
 import {describePool,type Pool} from './pool.ts';
-import {describeStartFailure,Queue,SERVICE_UNIT,type Checking,type Entry,type Result,type StartFailure,type Status} from './queue.ts';
+import {describeStartFailure,landsAlone,membersOf,Queue,SERVICE_UNIT,type Checking,type Entry,type Result,type StartFailure,type Status} from './queue.ts';
 const short=(sha:string)=>sha.slice(0,12);
 
-/** A change as the status gives it, with the issue its task's branch names. */
-export type Change = { id: string; sha: string; branch: string | null; issue: number | null; by: string; first: boolean; submitted_at: string; note: string | null };
+/** A change as the status gives it, with the issue its task's branch names; `alone` says why it lands by itself, when it does. */
+export type Change = { id: string; sha: string; branch: string | null; issue: number | null; by: string; first: boolean; submitted_at: string; note: string | null; alone?: string };
+/** A change of the landing being checked, with its own range once it is on the stack. */
+export type BatchMember = Change & { base: string | null; tip: string | null };
+/** A change not answered yet and not first in the landing being checked: `landing` names the check it is part of already. */
+export type Waiting = Change & { landing?: string };
 /** An answer as the status gives it: its times in seconds, as numbers. */
 export type Answer = {
   id: string; sha: string; state: Result["state"]; at: string; message: string; branch: string | null; issue: number | null;
@@ -32,8 +36,11 @@ export type LandingStatus = {
   version: 2; kind: "landing"; at: string;
   service: { running: boolean; pid: number | null; unit: string; state: Status["state"]; since: string; message: string | null;run:string|null };
   startFailure?: StartFailure;
-  checking: (Change & { phase: Checking["phase"] | null; base: string | null; tip: string | null; run: string | null; started_at: string; seconds: number; unprotected: string | null }) | null;
-  waiting: Change[];
+  checking: (Change & { phase: Checking["phase"] | null; base: string | null; tip: string | null; run: string | null; started_at: string; seconds: number; unprotected: string | null;
+    /** Every change of the landing, the first included, in the order they land; the fields beside it are the first one's and the whole range's. */
+    batch: BatchMember[] }) | null;
+  /** The changes to come, in order. Those checked with the first are here too, marked `landing`: a reader looking for a commit finds it. */
+  waiting: Waiting[];
   /** Named waiting records whose version this reader cannot decode. */
   waitingDiagnostics?: string[];
   held: (Change & { message: string;retryWhen?:'disk-capacity' })[];
@@ -55,13 +62,18 @@ export function landingStatus(root: string, home:string, now:number): LandingSta
 
 export function describeLandingStatus(queue: Queue, pid: number | null, now: number, readRef:(name:string)=>string,s=queue.status()): LandingStatus {
   const issue = (branch: string | null) => branch === null ? null : issueOfBranch(branch);
-  const change = (e: Entry): Change => ({ id: e.id, sha: e.sha, branch: e.branch, issue: issue(e.branch), by: e.by, first: e.first, submitted_at: e.submitted_at, note: e.note ?? null });
-  const waiting: Change[] = [], waitingDiagnostics: string[] = [];
+  const change = (e: Entry): Change => {
+    const alone = landsAlone(e);
+    return { id: e.id, sha: e.sha, branch: e.branch, issue: issue(e.branch), by: e.by, first: e.first, submitted_at: e.submitted_at, note: e.note ?? null, ...(alone ? { alone } : {}) };
+  };
+  const waiting: Waiting[] = [], waitingDiagnostics: string[] = [];
   for (const { record } of queue.waitingRecords()) {
     if (record instanceof FutureStateVersionError) waitingDiagnostics.push(record.message);
     else if (record) waiting.push(change(record));
   }
   const checking = queue.checking(), results = queue.results();
+  const batch = checking ? membersOf(checking).map(member => ({ ...change(member), base: member.base ?? null, tip: member.tip ?? null })) : [];
+  waiting.unshift(...batch.slice(1).map(({ base: _base, tip: _tip, ...member }) => ({ ...member, landing: checking!.id })));
   const day = results.filter(r => now - Date.parse(r.at) < DAY_MS);
   const walls = day.flatMap(r => r.state === "landed" && typeof r.wall_s === "number" ? [r.wall_s] : []).sort((a, b) => a - b);
   const count = (state: Result["state"]) => day.filter(r => r.state === state).length;
@@ -73,7 +85,7 @@ export function describeLandingStatus(queue: Queue, pid: number | null, now: num
     service: { running: pid !== null, pid, unit: SERVICE_UNIT, state: s.state, since: s.since ?? s.at, message: s.message ?? null,run:s.run??null },
     ...(startFailure && { startFailure }),
     checking: checking && { ...change(checking), phase: checking.phase ?? null, base: checking.base ?? null, tip: checking.tip ?? null, run: checking.run ?? null,
-      started_at: checking.started_at, seconds: Math.round((now - Date.parse(checking.started_at)) / 1000), unprotected: checking.unprotected ?? null },
+      started_at: checking.started_at, seconds: Math.round((now - Date.parse(checking.started_at)) / 1000), unprotected: checking.unprotected ?? null, batch },
     waiting,
     ...(waitingDiagnostics.length ? { waitingDiagnostics } : {}),
     held: queue.held().map(e => {const answer=queue.result(e.id);return { ...change(e), message: answer?.message ?? "",...(answer?.diskHold?{retryWhen:'disk-capacity' as const}:{}) };}),
@@ -96,8 +108,13 @@ export function statusText(m: LandingStatus): string {
   if (m.startFailure) lines.push(`  ${describeStartFailure(m.startFailure)}`);
   const c = m.checking;
   if (c) lines.push(`checking: ${c.id} ${c.branch ?? "(no branch)"} ${c.phase ?? ""}${c.tip ? ` as ${short(c.tip)}` : ""}${c.run ? `, logs ${c.run}` : ""}${c.unprotected ? `; LANDING UNPROTECTED: ${c.unprotected}` : ""}`);
-  lines.push(`waiting (${m.waiting.length}):${m.waiting.length ? "" : " none"}`);
-  m.waiting.forEach((e, i) => lines.push(`  ${i + 1}. ${e.id} ${e.branch ?? "(no branch)"} by ${e.by}${e.first ? ", first" : ""}${e.note ? ` -- ${e.note}` : ""}`));
+  if (c && c.batch.length > 1) {
+    lines.push(`  ${c.batch.length} changes land together, in this order:`);
+    c.batch.forEach((e, i) => lines.push(`  ${i + 1}. ${e.id} ${e.branch ?? "(no branch)"}${e.tip ? ` as ${short(e.tip)}` : " joining"}`));
+  }
+  const waiting = m.waiting.filter(e => !e.landing);
+  lines.push(`waiting (${waiting.length}):${waiting.length ? "" : " none"}`);
+  waiting.forEach((e, i) => lines.push(`  ${i + 1}. ${e.id} ${e.branch ?? "(no branch)"} by ${e.by}${e.first ? ", first" : ""}${e.alone ? `, alone: ${e.alone}` : ""}${e.note ? ` -- ${e.note}` : ""}`));
   for (const diagnosis of m.waitingDiagnostics ?? []) lines.push(`  unreadable waiting record: ${diagnosis}`);
   if (m.held.length) { lines.push(`held (${m.held.length}): ${m.held.every(e=>e.retryWhen==='disk-capacity')?'automatic retry when disk permits; or withdraw':'retry with `check.ts retry <id>` or withdraw'}`); for (const e of m.held) lines.push(`  ${e.id} ${e.branch ?? ""}: ${e.message}${e.retryWhen==='disk-capacity'?' (automatic retry when disk permits)':''}`); }
   const recent = m.recent.slice(-8);

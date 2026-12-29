@@ -2,6 +2,7 @@
 //
 //   node tooling/landing/check.ts <commit>             queue it, and wait for its answer
 //   node tooling/landing/check.ts <commit> --no-wait   queue it and return
+//   node tooling/landing/check.ts <commit> --alone     queue it to land by itself, never beside another change
 //   node tooling/landing/check.ts <commit> --dry-run   its landing steps, deferred steps and estimate,
 //                                                      and its owed tree checks on the landing candidate
 //                                                      (0 they ran green, 1 one is red, 3 not run or held)
@@ -16,8 +17,9 @@
 //                                                      start the service to release a protection no
 //                                                      landing holds (the machine line runs this)
 //
-// A queued change is rebased onto the newest main, checked with the landing
-// steps its paths owe, and, green, lands: main fast-forwards and is pushed,
+// A queued change is rebased onto the newest main, with the changes waiting
+// beside it stacked on one another, checked with the landing steps their
+// paths owe, and, green, lands: main fast-forwards and is pushed,
 // the task's branch is deleted here and on GitHub, and its pool tree is reset
 // to the new main. `--branch <name>` names the task's branch when the tree's
 // checked-out branch is not it. Exit status: 0 landed, 1 refused or

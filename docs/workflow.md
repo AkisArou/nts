@@ -643,7 +643,9 @@ says whether HEAD's tree is the refused tip's (a reproduction) or another
 The tree must be clean, with no live gate runner, and the rerun holds the
 tree's resource lock; it runs at an agent's rank in a scope of its own. A
 landing already landed or withdrawn, and a run already pruned (after
-`KEEP_DAYS` in `tooling/landing/service.ts`), are refused by name.
+`KEEP_DAYS` in `tooling/landing/service.ts`), are refused by name. A change
+refused out of a landing of several names the run that checked it by itself,
+so its rerun is of that check.
 
 **Choosing is heavy work, and it starts through the line.** Evaluating the
 rules at both endpoints holds a few GiB, so every selection is a job in the
@@ -674,16 +676,57 @@ receipt. Installs lock one of a fixed set of stripes in `locks/`, a tree's
 before an identity's, never an inode per key. An importer inventory written
 without `writer: 2` names a writer older than this contract.
 
-**One queue.** One service, `nts-landing-check`, checks changes
-one at a time, each rebased onto the newest `main`. Green: `main`
-fast-forwards and is pushed, the task's branch is deleted here and on
+**One queue.** One service, `nts-landing-check`, runs one landing at a time.
+A landing takes the changes waiting when it starts, in queue order, up to
+`TOGETHER` in `tooling/landing/service.ts`, and never waits for more: one
+change waiting lands at once. It rebases the first onto the newest `main` and
+each other onto the one before it, and checks the whole stack once, with the
+steps chosen from every path any of them touches. Green: `main`
+fast-forwards once and is pushed, and each change is finished by itself. Its
+answer holds its own range (`base..tip`), so it closes its own issue, is
+timed and can be reverted alone, and `batch` in it names the changes it
+landed with. The regenerated inventories belong to the last change's range.
+The task's branch is deleted here and on
 GitHub (on GitHub it stays while an open pull request is based on it, since
 deleting a base closes the pull request), and its pool tree is reset. A
 tree that a process still uses (its working directory, executable or an open
 file is there; a shell or editor counts too), or one with uncommitted work,
 stays on its branch, marked landed in the pool's status, and the pool's next
-upkeep resets it once neither holds. Red: the change goes back to its agent
-with the failing check's log.
+upkeep resets it once neither holds. Red: the change at fault goes back to its
+agent with the failing check's log.
+
+**A landing ends at the first change that cannot join it.** No change passes
+another, so none is starved. These end it:
+
+- a change that lands alone: one submitted with `check.ts <commit> --alone`
+  (a large representation change, say), a revert from the full check, and one
+  a shared red could not be laid to;
+- a change that rebases onto `main` but not onto the changes ahead of it. It
+  keeps its place for the next landing, which is no refusal. One that does
+  not rebase onto `main` itself is refused, naming the files;
+- a change that leaves no commit of its own on the changes ahead of it.
+
+While the target's disk is below its floor, every change lands by itself.
+
+**A red landing of several refuses only the change at fault.** The failed
+step runs again, with what it needs, on prefixes of the stack, by bisection,
+which finds the first red one. That change is then checked for the step by
+itself on `main`. Only a red there refuses it, and
+the refusal names that run. The others return to their places in the queue
+and are checked again without it, with every step: `main` never moves to a
+combination that was not checked as a whole. When no change is at fault (the
+red needs two of them, does not come back, or a rerun does not finish), each
+lands by itself next, and is answered by its own check.
+
+**What stops a landing stops it for every change in it.** A hold, for memory,
+disk or a person, holds each, and each is retried by itself. Withdrawing one
+cancels the check they share. Once its work has drained, that change is
+answered and the others return to their places. A restarted service finishes
+a landing `main` already moved to, answering only the changes not answered
+yet, and otherwise puts them all back in order. `check.ts status` shows the
+landing's changes under the one being checked; `--json` lists them in
+`checking.batch`, and those after the first also at the head of `waiting`,
+marked `landing`, so a commit asked for is always found.
 
 **No per-landing approval.** A green landing check lands. Before queueing,
 the coordinator reviews diffs that touch the compiler's core, the gate or
@@ -3481,6 +3524,12 @@ the first node task.
   later round reviews only the diff since the last reviewed commit. An
   outcomes fixture's `jvm-verifies` runs at landing.
   [Decision record](records/notebooks/decisions-log.md#proofs-carry-across-unchanged-inputs-12-29)
+
+- **Waiting changes land together, and each stays its own** (12-29). The
+  landing service stacks what waits, checks it once and answers each change
+  with its own range. A shared red only says where to look: a change is
+  refused for what its own landing would have refused it for.
+  [Decision record](records/notebooks/decisions-log.md#waiting-changes-land-together-12-29)
 
 - **Cargo data is attributed to its readers.** A Rust include names its
   exact file. A non-Rust file in a tooling package owes Rust checks through

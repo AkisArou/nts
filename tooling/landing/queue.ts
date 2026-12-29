@@ -1,11 +1,13 @@
 import {assertWritableState,FutureStateVersionError} from '../gate/state-version.ts';
 import {withStateLock,versionedRecord,withStateWrite} from '../gate/state-file.ts';
-// The landing queue: one durable file per change waiting to land, checked one
-// at a time against the newest main, each answered by a result file.
+// The landing queue: one durable file per change waiting to land, taken in
+// order into one landing at a time against the newest main, each change
+// answered by a result file of its own.
 //
 //   <home>/queue/<key>.json     waiting, in key order; a revert from the full
 //                               check sorts first (`first`)
-//   <home>/checking.json        the change being checked now
+//   <home>/checking.json        the landing being checked now: its first change
+//                               and every change of it (`members`)
 //   <home>/held/<id>.json       a change whose check could not finish for a
 //                               reason only a person can clear
 //   <home>/results/<id>.json    every answer: landed, refused, withdrawn, held
@@ -46,18 +48,43 @@ export type Entry = {
   first: boolean; submitted_at: string; by: string; note?: string;
   /** Manual retry changes queue order while retaining the submission time. */
   queued_at?: string;
+  /** Why it lands by itself, never beside another change: its submitter asked, or a red it shared had no one change at fault. */
+  alone?: string;
   first_checking_at?: string;
   /** The latest completed selection for this queue id. */
   selected_at?: string;
 };
+/** A change of the landing being checked. Its own range, once it is on the stack: from the change before it (main, for the first) to itself. */
+export type Member = Entry & { base?: string; tip?: string };
+/**
+ * The landing being checked: its first change's entry, and the landing's own
+ * facts, whose range runs from main to the top of the stack. `members` holds
+ * every change of it, in queue order (absent in a record from before several
+ * landed together); each leaves as it is answered or put back.
+ */
 export type Checking = Entry & { started_at: string; base?: string; tip?: string; run?: string; phase?: "checking" | "landing"; inventoryPublication?: InventoryPublication | null;
+  members?: Member[];
   /** Why the landing's kernel protection could not be raised for this check (service.ts's protectLanding); its answer carries it. */
   unprotected?: string };
 /** The current run belongs to checking; its queue history follows the entry. */
-function entryOf(current:Entry | Checking):Entry{
-  if (!("started_at" in current)) return current;
-  const {started_at,base:_b,tip:_t,run:_r,phase:_p,inventoryPublication:_inventory,unprotected:_unprotected,...entry}=current;
-  return {...entry,first_checking_at:entry.first_checking_at??started_at};
+function entryOf(current:Entry | Member | Checking):Entry{
+  const {started_at,base:_b,tip:_t,run:_r,phase:_p,inventoryPublication:_inventory,unprotected:_unprotected,members:_members,...entry}=current as Checking;
+  return started_at===undefined?entry:{...entry,first_checking_at:entry.first_checking_at??started_at};
+}
+/** The changes of a landing, in queue order; a record from before several landed together is of one. */
+export function membersOf(checking: Checking): Member[] {
+  if (checking.members) return checking.members;
+  const { base, tip } = checking;
+  return [{ ...entryOf(checking), ...(base ? { base } : {}), ...(tip ? { tip } : {}) }];
+}
+/** The same landing with other changes: the first one's entry leads it. */
+function withMembers(checking: Checking, members: Member[]): Checking {
+  const { started_at, base, tip, run, phase, inventoryPublication, unprotected } = checking;
+  return { ...entryOf(members[0]!), started_at, base, tip, run, phase, inventoryPublication, unprotected, members };
+}
+/** Why a change lands by itself, or undefined when others may land beside it. A full-check revert waits for nothing but its own check. */
+export function landsAlone(entry: Entry): string | undefined {
+  return entry.alone ?? (entry.by === "full-check" && entry.first ? "a full-check revert" : undefined);
 }
 export type State = "landed" | "refused" | "withdrawn" | "held";
 export type Result = {
@@ -70,8 +97,10 @@ export type Result = {
   withdrawnHold?: string;
   /** The task's branch the change came from (Entry.branch); absent in answers from before it was kept. */
   task?: string | null;
-  /** main before and after; `commits` are base..tip, the change as it landed. */
+  /** The change's own range on main; `commits` are base..tip, the change as it landed. */
   base?: string; tip?: string; commits?: string[]; run?: string;
+  /** Every change the same check answered for, by id, when there was more than one. */
+  batch?: string[];
   /** The authenticated culprit that this landing reverted. */
   censusRevert?: string;
   censusRevertRange?: RevertRange;
@@ -123,7 +152,7 @@ export type QueueEffects = {
   now: typeof now;
   uuid(): string;
 };
-type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string };
+type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string; alone?: string };
 export type HoldExpectation = { id: string; answerNonce: string };
 export type WithdrawOptions = { once?: boolean; held?: HoldExpectation; mayWithdraw?: () => boolean };
 export type AnswerOptions = { liveOnly?: boolean; excluding?: string };
@@ -185,7 +214,7 @@ export class Queue {
         }
         return this.enqueue(sha, options, id);
       }
-      if (this.checking()?.sha === sha || this.waiting().some(entry => entry.sha === sha) ||
+      if (this.members().some(member => member.sha === sha) || this.waiting().some(entry => entry.sha === sha) ||
         this.held().some(entry => entry.sha === sha) || this.results().some(result => result.sha === sha)) return null;
       return this.enqueue(sha, options);
     });
@@ -198,7 +227,7 @@ export class Queue {
     this.checkCommit(sha);
     const first = options.first === true;
     const entry: Entry = { version: 1, id, sha, branch: options.branch ?? null,
-      tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}) };
+      tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}), ...(options.alone ? { alone: options.alone } : {}) };
     this.record(this.waitingPath(entry), entry);
     return entry;
   }
@@ -210,7 +239,8 @@ export class Queue {
     return this.path("queue", `${this.key(entry)}.json`);
   }
 
-  private checkedWithdrawalPaths(entry: Checking): string[] {
+  /** What a withdrawn change of the landing leaves behind, but for its place in `checking.json`. */
+  private checkedWithdrawalPaths(entry: Entry): string[] {
     // Ordering keys can change while a submission's ID remains the same.
     const waiting: string[] = [];
     for (const { path, record } of this.waitingRecords()) {
@@ -218,7 +248,7 @@ export class Queue {
       if (typeof record?.id !== "string" || !record.id) throw new UnreadableWaitingSubmissionError(path);
       if (record.id === entry.id) waiting.push(path);
     }
-    return [...waiting, this.path("held", `${entry.id}.json`), this.path("withdraw", entry.id), this.path("checking.json")];
+    return [...waiting, this.path("held", `${entry.id}.json`), this.path("withdraw", entry.id)];
   }
 
   /** Read every waiting record in order, preserving version refusals at their path. */
@@ -251,7 +281,8 @@ export class Queue {
         const entry = this.effects.readJson<Entry>(this.path("queue", name));
         if (!entry) { this.remove(this.path("queue", name)); continue; }
         const started_at = this.effects.now();
-        const checking: Checking = { ...entry, started_at, first_checking_at: entry.first_checking_at ?? started_at, phase: "checking" };
+        const taken: Entry = { ...entry, first_checking_at: entry.first_checking_at ?? started_at };
+        const checking: Checking = { ...taken, started_at, phase: "checking", members: [taken] };
         this.record(this.path("checking.json"), checking);
         this.remove(this.path("queue", name));
         return checking;
@@ -260,36 +291,84 @@ export class Queue {
     });
   }
   checking(): Checking | null { return this.effects.readJson<Checking>(this.path("checking.json")); }
+  /** The changes of the landing being checked, in queue order. */
+  members(): Member[] {
+    const checking = this.checking();
+    return checking ? membersOf(checking) : [];
+  }
+  private landing(): Checking {
+    const current = this.checking();
+    if (!current) throw new Error("no change is being checked");
+    return current;
+  }
   update(fields: Partial<Checking>): Checking {
     return this.mutate(()=>{
-      const current = this.checking();
-      if (!current) throw new Error("no change is being checked");
-      const next = { ...current, ...fields };
+      const current = this.landing();
+      // The selection answers for every change of the landing.
+      const { selected_at } = fields;
+      const next = { ...current, ...fields,
+        ...(selected_at ? { members: membersOf(current).map(member => ({ ...member, selected_at })) } : {}) };
       this.record(this.path("checking.json"), next);
       return next;
     });
   }
-  /** Put the change being checked back at the front: its check starts again. */
-  requeue(): Entry | null {
+  /** Take the next waiting change into the landing being checked; null when none waits, or it or a change already there lands alone. */
+  join(): Member | null {
+    return this.mutate(() => {
+      const current = this.landing(), members = membersOf(current);
+      if (members.some(landsAlone)) return null;
+      for (const { path, record } of this.waitingRecords()) {
+        if (record instanceof FutureStateVersionError) throw record;
+        // An interrupted retry leaves a second key for one submission; the landing already owns it.
+        if (record && members.some(member => member.id === record.id)) { this.remove(path); continue; }
+        if (!record || landsAlone(record)) return null;
+        const member: Member = { ...record, first_checking_at: record.first_checking_at ?? this.effects.now() };
+        this.record(this.path("checking.json"), withMembers(current, [...members, member]));
+        this.remove(path);
+        return member;
+      }
+      return null;
+    });
+  }
+  /** Put a change of the landing on its stack, over `base`: the landing's range now ends at its tip. */
+  stack(id: string, base: string, tip: string): void {
+    this.mutate(() => {
+      const current = this.landing();
+      const members = membersOf(current).map(member => member.id === id ? { ...member, base, tip } : member);
+      this.record(this.path("checking.json"), { ...current, base: members[0]!.base, tip, phase: "checking", members });
+    });
+  }
+  /** Take answered or returned changes out of the landing, which ends with its last one. */
+  private leave(current: Checking, gone: ReadonlySet<string>): void {
+    const members = membersOf(current), rest = members.filter(member => !gone.has(member.id));
+    if (!rest.length) this.remove(this.path("checking.json"));
+    else if (rest.length < members.length) this.record(this.path("checking.json"), withMembers(current, rest));
+  }
+  /**
+   * Put changes of the landing being checked back in their own places in the
+   * queue, every one by default: ahead of what was queued after them, behind a
+   * revert. `alone` says why they land by themselves from here on. A change
+   * whose withdrawal is already answered is only cleaned up.
+   */
+  requeue(options: { ids?: readonly string[]; alone?: string } = {}): Entry[] {
     return this.mutate(()=>{
       const current = this.checking();
-      if (!current) return null;
-      if (this.result(current.id)?.state === "withdrawn") {
+      if (!current) return [];
+      const { ids, alone } = options;
+      const leaving = membersOf(current).filter(member => !ids || ids.includes(member.id));
+      const steps = leaving.map(member => {
         // A crash after the marker unlink leaves checking as the cleanup owner.
         // The durable answer still forbids a replay of this check.
-        const cleanup = this.checkedWithdrawalPaths(current);
-        for (const path of cleanup) this.effects.assertWritable(path);
+        if (this.result(member.id)?.state === "withdrawn") return { cleanup: this.checkedWithdrawalPaths(member) };
+        return { again: { ...entryOf(member), ...(alone ? { alone } : {}) } satisfies Entry, cleanup: [this.path("held", `${member.id}.json`)] };
+      });
+      for (const { cleanup } of steps) for (const path of cleanup) this.effects.assertWritable(path);
+      for (const { again, cleanup } of steps) {
+        if (again) this.record(this.waitingPath(again), again);
         for (const path of cleanup) this.remove(path);
-        return null;
       }
-      const entry=entryOf(current);
-      const again: Entry = { ...entry, first: true };
-      const held = this.path("held", `${entry.id}.json`);
-      this.effects.assertWritable(held);
-      this.record(this.waitingPath(again), again);
-      this.remove(held);
-      this.remove(this.path("checking.json"));
-      return again;
+      this.leave(current, new Set(leaving.map(member => member.id)));
+      return steps.flatMap(({ again }) => again ? [again] : []);
     });
   }
 
@@ -300,18 +379,21 @@ export class Queue {
       // Validate every existing destination before publishing any part of a
       // transition; an incompatible checking/held record cannot leave an answer.
       const checking=this.checking();
-      const cleanup = result.state === "withdrawn" && checking?.id === entry.id ? this.checkedWithdrawalPaths(checking) : undefined;
-      const destinations = cleanup ?? [this.path("withdraw", entry.id), this.path("held", `${entry.id}.json`)];
+      const member = checking ? membersOf(checking).find(one => one.id === entry.id) : undefined;
+      const cleanup = result.state === "withdrawn" && member ? this.checkedWithdrawalPaths(member) : undefined;
+      const destinations = cleanup ? [...cleanup, this.path("checking.json")] : [this.path("withdraw", entry.id), this.path("held", `${entry.id}.json`)];
+      const leave = () => { if (checking && member) this.leave(checking, new Set([entry.id])); };
       for (const path of [this.path("results", `${entry.id}.json`), ...destinations]) this.effects.assertWritable(path);
       if (cleanup) {
         const prior = this.result(entry.id);
         if (prior?.state === "withdrawn") {
           for (const path of cleanup) this.remove(path);
+          leave();
           return prior;
         }
       }
-      const history = entryOf(checking?.id === entry.id ? checking : entry);
-      const unprotected = checking?.id === entry.id ? checking.unprotected : undefined;
+      const history = entryOf(member ?? entry);
+      const unprotected = member ? checking!.unprotected : undefined;
       const loud = unprotected ? { message: `${result.message}; LANDING UNPROTECTED: ${unprotected}`, unprotected } : {};
       const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: this.effects.now(), task: entry.branch, ...result, ...loud, answerNonce:this.effects.uuid(),
         submitted_at: history.submitted_at, first_checking_at: history.first_checking_at ?? null, selected_at: history.selected_at ?? null };
@@ -320,11 +402,12 @@ export class Queue {
         // Retire the marker while checking still owns cleanup. After a crash,
         // requeue can finish this sequence from the durable answer alone.
         for (const path of cleanup) this.remove(path);
+        leave();
         return full;
       }
       if (result.state === "held") this.record(this.path("held", `${entry.id}.json`), history);
       else this.remove(this.path("held",`${entry.id}.json`));
-      if (checking?.id === entry.id&&!options.retainChecking) this.remove(this.path("checking.json"));
+      if (!options.retainChecking) leave();
       // A held cancellation has not proved its drain. Keep the request so a
       // repeated withdrawal cannot turn live ownership into a terminal answer.
       if(result.state!=="held")this.remove(this.path("withdraw", entry.id));
@@ -346,7 +429,7 @@ export class Queue {
       if (!entry) throw new Error(`no held change ${id}`);
       if (this.result(id)?.state === "withdrawn") throw Error(`withdrawal of ${id} is already recorded`);
       if(this.withdrawRequested(id))throw Error(`withdrawal of ${id} has not drained; its check cannot be retried`);
-      if (this.checking()?.id === id) throw Error(`still checking under ${id}; its check cannot be retried`);
+      if (this.members().some(member => member.id === id)) throw Error(`still checking under ${id}; its check cannot be retried`);
       const again: Entry = { ...entryOf(entry), first: true, queued_at: this.effects.now() };
       this.record(this.waitingPath(again), again);
       this.remove(this.path("held", `${id}.json`));
@@ -368,8 +451,8 @@ export class Queue {
   /** The entry an id or a commit (or its prefix) names, waiting, checked or held. */
   find(asked: string): { entry: Entry; where: "waiting" | "checking" | "held" } | null {
     const match = (e: Entry) => e.id === asked || (asked.length >= 7 && e.sha.startsWith(asked));
-    const checking = this.checking();
-    if (checking && match(checking)) return { entry: checking, where: "checking" };
+    const member = this.members().find(match);
+    if (member) return { entry: member, where: "checking" };
     for (const e of this.waiting()) if (match(e)) return { entry: e, where: "waiting" };
     for (const e of this.held()) if (match(e)) return { entry: e, where: "held" };
     return null;
@@ -388,8 +471,7 @@ export class Queue {
 
   private liveAnswer(asked: string, excluding?: string): Result | "waiting" | null {
     const matches = (entry: Entry) => entry.id !== excluding && (entry.id === asked || entry.sha === asked);
-    const checking = this.checking();
-    if ((checking && matches(checking)) || this.waiting().some(matches)) return "waiting";
+    if (this.members().some(matches) || this.waiting().some(matches)) return "waiting";
     let ordinary: Result | null = null;
     for (const entry of this.held().filter(matches)) {
       const result = this.result(entry.id);
@@ -402,7 +484,9 @@ export class Queue {
 
   /**
    * Withdraw a change: one waiting or held is answered at once; the one being
-   * checked is cancelled and answered only after its owned work drains.
+   * checked is cancelled and answered only after its owned work drains. Its
+   * check was of every change it landed with, so the others are checked again
+   * without it (service.ts).
    * Publication and this request share the same lock: after main advances,
    * a withdrawal is too late rather than a promise that it cannot land.
    * A held expectation permits only that ordinary hold or replay of its receipt.
@@ -459,16 +543,19 @@ export class Queue {
     catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
   }
 
-  /** The final withdrawal check and main's compare-and-swap are one queue
-   * transition. A failed compare-and-swap restores the cancellable phase. */
+  /** The final withdrawal check, of every change of the landing `id` leads,
+   * and main's compare-and-swap are one queue transition. A failed
+   * compare-and-swap restores the cancellable phase. The published tip is the
+   * last change's: the inventory commit on top of the stack lands with it. */
   publish<T extends {ok:boolean}>(id:string,advance:()=>T,inventoryPublication?:InventoryPublication):{withdrawn:true}|{withdrawn:false;result:T}{
     return this.mutate(()=>{
       const current=this.checking();
       if(current?.id!==id||current.phase==='landing')throw Error(`no cancellable landing check ${id}`);
-      if(this.withdrawRequested(id))return {withdrawn:true};
-      this.update({phase:'landing',...(inventoryPublication?{tip:inventoryPublication.tip,inventoryPublication}:{})});
+      if(membersOf(current).some(member=>this.withdrawRequested(member.id)))return {withdrawn:true};
+      const members=membersOf(current);
+      this.update({phase:'landing',...(inventoryPublication?{tip:inventoryPublication.tip,inventoryPublication,members:[...members.slice(0,-1),{...members.at(-1)!,tip:inventoryPublication.tip}]}:{})});
       const result=advance();
-      if(!result.ok)this.update({phase:'checking',tip:current.tip,inventoryPublication:null});
+      if(!result.ok)this.update({phase:'checking',tip:current.tip,inventoryPublication:null,members});
       return {withdrawn:false,result};
     });
   }
@@ -650,10 +737,10 @@ function startService(sharedRoot: () => string, home: string, detached: StartRec
  * Queue `commit` to land, and make sure a service drains the queue. The full
  * check submits a revert with `first`, ahead of every change waiting.
  */
-export function submit(commit: string, options: { first?: boolean; branch?: string | null; tree?: string | null; by?: string; note?: string; root?: string; home?: string } = {}): Submission<Entry> {
+export function submit(commit: string, options: { alone?: string; first?: boolean; branch?: string | null; tree?: string | null; by?: string; note?: string; root?: string; home?: string } = {}): Submission<Entry> {
   const root = options.root ?? sharedCheckout(), home = options.home ?? LANDING_HOME;
   const sha = revParse({ root }, commit);
   const queue = new Queue(home);
-  const entry = queue.submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note });
+  const entry = queue.submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note, alone: options.alone });
   return { entry, service: queue.reconcileService(root) };
 }

@@ -64,8 +64,8 @@ test("an answer is durable before the change leaves checking, and a crash puts i
   q.update({ base: sha("0"), tip: sha("1"), phase: "landing" });
   assert.equal(q.checking()?.phase, "landing");
   // The service died here: restart puts the change back ahead of the others.
-  const again = q.requeue()!;
-  assert.equal(again.id, a.id);
+  const [again] = q.requeue();
+  assert.equal(again!.id, a.id);
   assert.equal(q.checking(), null);
   assert.deepEqual(q.waiting().map(e => e.id), [a.id, b.id]);
   const taken = q.take()!;
@@ -170,7 +170,7 @@ test("queue timing survives restart and retry under the same id", t => {
   writeFileSync(join(q.home, "checking.json"), JSON.stringify(legacy));
   clock.setTime(Date.parse(time(2)));
   q.update({ run: "/runs/first", selected_at: time(2) });
-  assert.equal(q.requeue()?.first_checking_at, time(1));
+  assert.equal(q.requeue()[0]?.first_checking_at, time(1));
   clock.setTime(Date.parse(time(3)));
   assert.equal(q.take()?.started_at, time(3));
   const held = q.answer(entry, { state: "held", message: "awaiting retry" });
