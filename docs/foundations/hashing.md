@@ -76,10 +76,10 @@ collide, making every insert and lookup scan the whole table, so a `Map` or a
    Both widths allocate the same index bytes per reserved entry. A probe
    checks the full cached hash before comparing a key. Tiny-table reads
    without an insertion slot compare the existing hash column as one
-   fixed-size group using baseline SIMD where available. The scalar path
-   compares the same column. The probe selects the index width once. On an
-   insertion probe, finding a tombstone records its slot and continues
-   looking for the key.
+   fixed-size group using one AVX2 vector or two SSE2 or NEON vectors when
+   available. The scalar path compares the same column. The probe selects the
+   index width once. On an insertion probe, finding a tombstone records its
+   slot and continues looking for the key.
 
    A paired read and write passes one opaque 64-bit token for the same table
    and key. Its high word holds the table generation. Its low word is the

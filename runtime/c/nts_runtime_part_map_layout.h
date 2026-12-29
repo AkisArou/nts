@@ -109,10 +109,17 @@ static inline uint32_t nts_map_tiny_mask_scalar(const uint32_t *hashes,
   return mask;
 }
 
-/* The tiny entry column fills two baseline vectors. Its unwritten hashes
- * are zero, so every matching bit names a live entry. */
+/* The eight cached hashes fit in one AVX2 vector or two baseline vectors.
+ * Empty and deleted entries hold zero, so a matching bit names a live entry. */
 static inline uint32_t nts_map_tiny_mask(const uint32_t *hashes, uint32_t tag) {
-#if defined(__x86_64__) && defined(__SSE2__)
+  _Static_assert(NTS_MAP_TINY_CAPACITY == 8u, "tiny masks cover eight hashes");
+#if defined(__x86_64__) && defined(__AVX2__)
+  const __m256i needle = _mm256_set1_epi32((int32_t)tag);
+  const __m256i entries = _mm256_loadu_si256((const __m256i_u *)hashes);
+  const __m256i equal = _mm256_cmpeq_epi32(entries, needle);
+  const uint32_t mask =
+      (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(equal));
+#elif defined(__x86_64__) && defined(__SSE2__)
   const __m128i needle = _mm_set1_epi32((int32_t)tag);
   const __m128i low = _mm_loadu_si128((const __m128i_u *)hashes);
   const __m128i high = _mm_loadu_si128((const __m128i_u *)(hashes + 4));
