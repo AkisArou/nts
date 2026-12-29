@@ -2562,8 +2562,8 @@ the tooling strict checker owns the source's type checking.
   objects, case roots, JVM CDS and Node compile caches. A fixture marker travels
   with the declared bundle. Nested fixtures inherit only declared caches; a
   missing cache fails by name before its production resolver runs. Node compile
-  caches resolve lazily, and are off inside a fixture and for a package manager
-  unpacked for one run: Node keys an entry by the module's path, so nothing
+  caches resolve lazily, and are off inside a fixture, for an oracle child and for a
+  package manager unpacked for one run: Node keys an entry by the module's path, so nothing
   later would read what a private copy writes. Caches are never discovered through the
   fixture's private HOME. A fixture testing cache behavior declares its own
   cache capability. A generated shim declares any additional protocol fields

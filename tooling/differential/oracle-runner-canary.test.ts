@@ -31,6 +31,7 @@ async function checkSourceOwnedHostProject(t:TestContext){
     let result:Awaited<ReturnType<typeof boundedCompiler>>|undefined;
     const [prepared]=await worker.prepareBatch([{entry,project,directory:join(output,'emit')}],async(...args)=>result=await boundedCompiler(...args));
     assert.ok(result);assert.equal(reference.status,0,reference.stdout+reference.stderr);assert.equal(result.status,0,result.stdout+result.stderr);
+    assert.equal(prepared.env.NODE_DISABLE_COMPILE_CACHE,'1','an oracle child writes no compile cache for modules only its case has');
     assert.equal(JSON.parse(result.stdout).diagnostics,reference.stdout+reference.stderr);
     assert.deepEqual(diagnostics(result.stdout+result.stderr,cwd),diagnostics(reference.stdout+reference.stderr,cwd));
     const stored=JSON.parse(readFileSync(prepared.manifest,'utf8'));

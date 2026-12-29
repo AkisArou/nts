@@ -238,6 +238,10 @@ export function nodeResolutionDirectory(owner:NodeResolutionRun|undefined,nodeVe
 }
 /** A flag that sets V8's heap limit, as node and V8 spell it, dashes or underscores. */
 export const V8_HEAP_FLAG=/^--max[-_](?:old[-_]space[-_]size(?:[-_]percentage)?|semi[-_]space[-_]size|heap[-_]size)(?:=|$)/;
+/** What every oracle child's environment adds. Its modules sit in a folder made
+ * for the case, and Node keys a compile cache entry by the module's path, so
+ * nothing later could read what the child writes. */
+export const ORACLE_CHILD_ENVIRONMENT={NODE_DISABLE_COMPILE_CACHE:'1'} as const;
 export function nodeResolutionOptions(flags:string[],env:NodeJS.ProcessEnv=process.env,bootstrap?:string,preloads:readonly string[]=[]):NodeResolutionOptions{
   // Keep all execution flags, except the exact owned bootstrap, these
   // presentation/profiling options and the heap bounds, which resolve nothing:

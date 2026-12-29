@@ -18,7 +18,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {dependencySealReady,dependencySealError,ownsDependencyRun,checkerImportIdentity,OracleFilesystem,OraclePathPrefixes,readHostObservation,validateHostObservations,OracleResolutionDomain,capturedPackageMetadata,ORACLE_NODE_RESOLUTION_RECIPE,capturedModuleIdentity,writeOracleSnapshotIndex,readOracleSnapshotIndex,type OracleSnapshotReference,type CheckerImportRelation,type CapturedModulePath,type CapturedAlias,type HostObservation,type ObservationKind} from './oracle-filesystem.ts';
 
 import {startNodeResolutionSession,queryNodeResolutions,nodeResolutionOptions,type NodeResolutionSession,type NodeResolutionQuery} from './oracle-resolution.ts';
-import {ORACLE_RUNTIME_FILES,ORACLE_EXECUTION_FILES,oracleIdentityFor,nodeResolutionDirectory,parseOracleLoaderEvents,sourceAssetPath,oracleTranspileFileName,type SourceAssetRule,type OracleManifest} from './oracle-runtime.ts';
+import {ORACLE_CHILD_ENVIRONMENT,ORACLE_RUNTIME_FILES,ORACLE_EXECUTION_FILES,oracleIdentityFor,nodeResolutionDirectory,parseOracleLoaderEvents,sourceAssetPath,oracleTranspileFileName,type SourceAssetRule,type OracleManifest} from './oracle-runtime.ts';
 export type {OracleManifest} from './oracle-runtime.ts';
 const HERE=dirname(fileURLToPath(import.meta.url));
 const hash=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
@@ -36,7 +36,7 @@ export type OracleRuntimeTree={root:string;aliases:CapturedAlias[];roots:string[
 export type OracleRuntimeDescriptor={captureSha256:string;drivers?:{commonjsWorker:{source:string;path:string;sha256:string}};version:1;identity:OracleIdentity;entry:string;trees:OracleRuntimeTree[];dependencies?:{root:string;roots:string[];source:string;sourceRevision:string;semanticSha256:string;nodeVersion:string};declarationsSha256?:string;resolution?:NodeResolutionSession;runtimeAssets?:Record<string,string>;preloads?:string[]};
 export type OracleOptions={sourceAssets?:SourceAssetRule[];runtimeRoots?:string[];outputRoots?:string[];entry:string;directory:string;project?:string|null;preloads?:(string|{entry:string;project?:string|null;roots?:string[]})[];toolchain?:string;roots?:string[];observations?:HostObservation[];declarations?:{descriptor:unknown;files:Record<string,string>;absent:string[];observations:HostObservation[]}};
 export type OracleSnapshotIdentity={version:1;index:OracleSnapshotReference;manifestSha256:string;assets?:Record<string,string>};
-export type OraclePrepared={manifest:string;loaderState:string;identity:OracleIdentity;snapshot?:OracleSnapshotIdentity;args:string[];env:{NTS_ORACLE_EMIT_MANIFEST:string;NTS_ORACLE_EMIT_STATUS:string;NTS_ORACLE_TYPESCRIPT:string;NTS_ORACLE_SNAPSHOT?:string}};
+export type OraclePrepared={manifest:string;loaderState:string;identity:OracleIdentity;snapshot?:OracleSnapshotIdentity;args:string[];env:{NTS_ORACLE_EMIT_MANIFEST:string;NTS_ORACLE_EMIT_STATUS:string;NTS_ORACLE_TYPESCRIPT:string;NTS_ORACLE_SNAPSHOT?:string;NODE_DISABLE_COMPILE_CACHE?:string}};
 
 type OracleHealth={ready:true}|{ready:false;why:string};
 type EventStream={read():string;close():void};
@@ -1661,7 +1661,7 @@ export class OracleWorker{
       this.io.files.write(manifest+'.pending',manifestBytes);
       const snapshot:OracleSnapshotIdentity={version:1,index:stored.runtimeIndex,manifestSha256:hash(manifestBytes),assets:stored.runtimeAssets};
       pending.push({manifest,loaderState,identity,snapshot,args:JSON.parse(this.io.files.read(fileURLToPath(new URL('./oracle-toolchain.json',import.meta.url))).toString('utf8')).execution.args,
-        env:{NTS_ORACLE_EMIT_MANIFEST:manifest,NTS_ORACLE_EMIT_STATUS:loaderState,NTS_ORACLE_TYPESCRIPT:this.binding.root,NTS_ORACLE_SNAPSHOT:JSON.stringify(snapshot)}});
+        env:{NTS_ORACLE_EMIT_MANIFEST:manifest,NTS_ORACLE_EMIT_STATUS:loaderState,NTS_ORACLE_TYPESCRIPT:this.binding.root,NTS_ORACLE_SNAPSHOT:JSON.stringify(snapshot),...ORACLE_CHILD_ENVIRONMENT}});
     }
     // Conflicting roots, changed declarations or a missing output invalidate
     // the whole batch before any member becomes consumable.

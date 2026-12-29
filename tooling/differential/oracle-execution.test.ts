@@ -340,6 +340,13 @@ test("a run V8 stops at its heap limit is held to the policy's heap, never to th
   assert.equal(capped.budget?.outcome,'memory-cap');assert.equal(capped.budget?.bound,512*2**20);
 });
 
+test('an oracle child uses no compile cache, and its caller\'s environment does not change',async()=>{
+  const env:NodeJS.ProcessEnv={...testEnvironment(),NODE_COMPILE_CACHE:'/one/shared/cache'};delete env.NODE_DISABLE_COMPILE_CACHE;
+  const before={...env},value=await runOracleCommand(process.execPath,[...ORACLE_HEAP_FLAGS,'-p','String(process.env.NODE_DISABLE_COMPILE_CACHE)+require("node:module").getCompileCacheDir()'],{source:'tests/programs/private/main.ts',env});
+  assert.equal(Buffer.from(value.stdoutHex,'hex').toString(),'1undefined\n');
+  assert.deepEqual(env,before);
+});
+
 test('the shared execution transports stdout and stderr byte for byte',async()=>{
   const value=await runOracleCommand(process.execPath,[...ORACLE_HEAP_FLAGS,'-e','process.stdout.write(Buffer.from([0,255,128]));process.stderr.write(Buffer.from([254,0]));'],{source:'tests/programs/private/main.ts',env:testEnvironment()});
   assert.equal(value.run.status,0);assert.equal(value.stdoutHex,'00ff80');assert.equal(value.stderrHex,'fe00');

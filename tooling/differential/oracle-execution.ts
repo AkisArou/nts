@@ -21,7 +21,7 @@ import {CaseBudgetError,PressureError,ToolingInstrumentError,publishPressure,pub
 import {memoryRun,memoryCause,memoryDisposition,closeMemoryRun,compileActive} from '../census/worker-memory.ts';
 
 import {ORACLE_EXECUTION_POLICY as policy} from './oracle-execution-policy.ts';
-import {V8_HEAP_FLAG,type OracleBudget} from './oracle-runtime.ts';
+import {ORACLE_CHILD_ENVIRONMENT,V8_HEAP_FLAG,type OracleBudget} from './oracle-runtime.ts';
 export type {OracleBudget} from './oracle-runtime.ts';
 assert.equal(policy.version,2,'unknown oracle execution policy');
 for(const key of ['cpuSeconds','benchmarkCpuSeconds','residentBytes','heapBytes'] as const)assert.ok(Number.isSafeInteger(policy[key])&&policy[key]>0,'invalid oracle execution policy: '+key);
@@ -81,12 +81,13 @@ export function oracleChildProblem(command:string,args:readonly string[],env:Nod
   const option=(env.NODE_OPTIONS??'').split(/\s+/).find(word=>/^--max[-_]old[-_]space[-_]size[-_]percentage(?:=|$)/.test(word));
   return option?`NODE_OPTIONS sets ${option}, which overrides the oracle execution policy's heap; unset it`:null;
 }
+/** Runs one oracle child under its bounds. The caller's environment, which keys and seals are taken from, does not change. */
 export async function runOracleCommand(command:string,args:string[],options:{source:string;cwd?:string;env:NodeJS.ProcessEnv;limits?:OracleLimits;idleMs?:number}):Promise<OracleCommandResult>{
   const problem=oracleChildProblem(command,args,options.env);
   if(problem)throw new ToolingInstrumentError('tooling-setup','oracle execution refused: '+problem);
   const limits=options.limits??oracleExecutionLimits(options.source);
   const memory=memoryRun(),resident=memory.worker('execution'+ordinal++,limits.residentBytes);
-  const scope=resident.scope('prlimit',['--core=0',command,...args],options.env);
+  const scope=resident.scope('prlimit',['--core=0',command,...args],{...options.env,...ORACLE_CHILD_ENVIRONMENT});
   const before=resident.counters(),aggregateBefore=memory.aggregateOoms();
   try{
     const {stdoutRaw,stderrRaw,...result}=await activeCommand('systemd-run',scope.argv,{cwd:options.cwd??process.cwd(),env:scope.env,
