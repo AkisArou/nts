@@ -2062,9 +2062,7 @@ impl Emitter<'_> {
             OpKind::Unary {
                 op: UnOp::Trunc,
                 operand,
-            } if matches!(op.ty, HirType::Int { .. })
-                && matches!(self.ty(*operand), HirType::Float { .. }) =>
-            {
+            } if matches!(op.ty, HirType::Int { .. }) => {
                 self.conversion(code, pool, value, *operand, &op.ty, &origin)?
             }
             OpKind::Unary { op: un, operand } => self.unary(code, pool, &op.ty, *un, *operand)?,

@@ -330,8 +330,12 @@ pub fn specialize(
         //
         // A conversion is exact, so an operand that may hold a fraction or a
         // `-0` is truncated and says so: a backend that holds the result as a
-        // double leaves an exact one out.
-        if analysis.is_integral_within(operand, low, high) {
+        // double leaves an exact one out. One that is an integer already holds
+        // neither, whatever its facts say of the number it stands for: `-0` is
+        // what they say of `-flag`.
+        let whole = matches!(func.values[operand.0 as usize].ty, HirType::Int { .. })
+            && analysis.is_within(operand, low, high);
+        if whole || analysis.is_integral_within(operand, low, high) {
             func.values[index].kind = OpKind::Convert(operand);
         } else if analysis.is_within(operand, low, high) {
             func.values[index].kind = OpKind::Unary {
