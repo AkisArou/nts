@@ -71,7 +71,7 @@ for(const route of TEST_ROUTES)test(route+' checks the actual invocation against
 
 test('manifest and caller conflicts cannot silently select another build',()=>{
   assertTestProfileManifest(manifest);
-  for(const [before,after] of [['debug = 0','debug = 2'],['incremental = true','incremental = false'],['lto = false','lto = true']]){
+  for(const [before,after] of [['debug = 0','debug = 2'],['incremental = true','incremental = false'],['lto = "off"','lto = false']]){
     assert.throws(()=>assertTestProfileManifest(manifest.replace(before!,after!)),/manifest nts-dev/);
   }
   for(const env of [{CARGO_INCREMENTAL:'0'},{NTS_TEST_PROFILE:'release'},{CARGO_PROFILE_NTS_DEV_DEBUG:'2'},{RUSTFLAGS:'-Cdebuginfo=2'}]){

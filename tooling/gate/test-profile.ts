@@ -26,7 +26,9 @@ export const TEST_ROUTES=['workspace','inner','frontend'] as const;
 export type TestRoute=typeof TEST_ROUTES[number];
 export type TestInvocation={route:TestRoute;args:string[];env:NodeJS.ProcessEnv;cwd:string;profileDirectory:string;targetDirectory:string};
 function fail(why:string):never {throw new ToolingInstrumentError('tooling-setup','Rust test profile: '+why);}
-const fields={inherits:'"release"',debug:'0',incremental:'true',lto:'false','codegen-units':'16','overflow-checks':'true','debug-assertions':'true'} as const;
+// `lto` is "off": `false` still runs thin-local LTO, which re-optimizes nearly
+// every unit of a crate after an edit to one.
+const fields={inherits:'"release"',debug:'0',incremental:'true',lto:'"off"','codegen-units':'16','overflow-checks':'true','debug-assertions':'true'} as const;
 
 export function assertTestProfileManifest(source:string):void {
   const section=source.split(/(?=^\[)/m).find(part=>part.startsWith('[profile.'+TEST_PROFILE+']\n'));

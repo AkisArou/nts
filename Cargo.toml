@@ -120,7 +120,10 @@ codegen-units = 1
 [profile.nts-dev]
 inherits = "release"
 debug = 0
-lto = false
+# "off", not `false`: `false` still runs thin-local LTO, which optimizes a
+# crate's code generation units against each other, so an edit to one unit of
+# nts-core re-optimized fifteen of its sixteen.
+lto = "off"
 codegen-units = 16
 incremental = true
 overflow-checks = true
