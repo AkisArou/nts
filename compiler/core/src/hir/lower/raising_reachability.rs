@@ -322,7 +322,8 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
                 super::returns::derived_return_is_a_primitive(probe, at, *expression)
             }))
         || (probe.kind_of(at).is_some_and(declares_a_class)
-            && probe.static_named_prototype(at).is_some())
+            && (probe.static_named_prototype(at).is_some()
+                || probe.heritage_never_constructs(at).is_some()))
 }
 
 /// A write to a binding no assignment may change, which throws `TypeError`

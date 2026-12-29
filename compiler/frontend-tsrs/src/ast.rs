@@ -148,7 +148,9 @@ impl<'p, S: ViewPhase> Node<'p, S> {
         std::str::from_utf8(self.native.text().as_bytes()).ok()
     }
 
-    fn raw(self) -> Option<&'p str> {
+    /// The node's spelling in the checked source, from its first token.
+    #[must_use]
+    pub fn raw(self) -> Option<&'p str> {
         let start = self.native.loc().source_pos()?;
         let end = self.native.loc().source_end()?;
         let start = if self.native.kind() == Kind::JsxText || start == end {

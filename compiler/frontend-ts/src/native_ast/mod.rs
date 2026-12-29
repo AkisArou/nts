@@ -89,7 +89,7 @@ pub(crate) fn capture(file: File<'_>, source: SourceId) -> Result<Captured<'_>, 
                     edges,
                     contents,
                 } = projection::children(node, kind)?;
-                let text = text(node);
+                let text = text(node, kind);
                 let (kind, data) = if let Some(nodes) = &contents {
                     (
                         NodeKind::List,
@@ -269,7 +269,25 @@ impl<'p> Captured<'p> {
     }
 }
 
-fn text(node: Node<'_>) -> Option<nts_semantic_schema::JsText> {
+// V8 includes the function's source in the catchable error raised by `extends`.
+// Capture it from the checked text, including trivia inside the function span.
+fn heritage_arrow_source(node: Node<'_>) -> Option<nts_semantic_schema::JsText> {
+    let mut parent = node.parent()?;
+    while native_syntax::to_semantic(parent.kind()) == Some(syntax::PARENTHESIZED_EXPRESSION) {
+        parent = parent.parent()?;
+    }
+    if native_syntax::to_semantic(parent.kind()) != Some(syntax::EXPRESSION_WITH_TYPE_ARGUMENTS)
+        || native_syntax::to_semantic(parent.parent()?.kind()) != Some(syntax::HERITAGE_CLAUSE)
+    {
+        return None;
+    }
+    node.raw().map(Into::into)
+}
+
+fn text(node: Node<'_>, kind: u16) -> Option<nts_semantic_schema::JsText> {
+    if kind == syntax::ARROW_FUNCTION {
+        return heritage_arrow_source(node);
+    }
     if let Some(name) = node.name_text() {
         return Some(name.into());
     }

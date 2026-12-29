@@ -459,6 +459,52 @@ impl FuncBuilder<'_> {
         self.lower_expecting(initializer, &want)
     }
 
+    /// **A class whose heritage is never a constructor throws as it is
+    /// defined.** `ClassDefinitionEvaluation` evaluates the `extends` operand
+    /// and throws a `TypeError` when it is not a constructor (15.7.14, step
+    /// 8.g). An arrow function, async or not, has no `[[Construct]]` whatever
+    /// it closes over, so `class extends (() => {}) {}` is known to throw from
+    /// its syntax alone. TypeScript refuses it (TS2507); unchecked JavaScript
+    /// may write it. Answers the operand.
+    pub(super) fn heritage_never_constructs(&self, class: NodeId) -> Option<NodeId> {
+        let operand = self.through_parentheses(self.extends_operand(class)?);
+        (self.kind_of(operand) == Some(syntax::ARROW_FUNCTION)).then_some(operand)
+    }
+
+    fn throw_invalid_heritage(&mut self, arrow: NodeId) -> Result<(), Diagnostic> {
+        use nts_semantic_schema::JsText;
+
+        let source = self.node(arrow).text.as_ref().ok_or_else(|| {
+            self.unsupported(
+                arrow,
+                "an arrow used as heritage without captured source text",
+            )
+        })?;
+        let units = source.utf16();
+        // V8's diagnostic formatter caps function source at 128 UTF-16 units.
+        let source = if units.len() > 128 {
+            JsText::from_utf16(
+                units[..111]
+                    .iter()
+                    .copied()
+                    .chain("...<omitted>...".encode_utf16())
+                    .chain(units[units.len() - 2..].iter().copied())
+                    .collect(),
+            )
+        } else {
+            source.clone()
+        };
+        let message = JsText::from("Class extends value ")
+            .concat(&source)
+            .concat(&" is not a constructor or null".into());
+        let message = self.push(
+            OpKind::ConstString(message),
+            HirType::Managed(super::ManagedType::String),
+            self.origin(arrow),
+        );
+        self.throw_provided_error_text(arrow, "TypeError", message)
+    }
+
     /// The static member of `class` named `prototype`, where it has one.
     ///
     /// Defining one throws `TypeError` -- [`Self::lower_static_fields`] throws
@@ -617,6 +663,9 @@ impl FuncBuilder<'_> {
             })
         {
             return Err(self.unsupported(class, "an unresolved class definition in a cut"));
+        }
+        if let Some(operand) = self.heritage_never_constructs(class) {
+            return self.throw_invalid_heritage(operand);
         }
         if let Some(base) = self.inline_heritage_class(class) {
             self.lower_module_heritage(base)?;
