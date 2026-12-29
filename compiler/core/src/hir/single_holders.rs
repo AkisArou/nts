@@ -269,16 +269,21 @@ impl Direct {
                 }
             }
         }
-        let mut by_generator: FxHashMap<usize, Vec<Event>> = FxHashMap::default();
-        for event in events {
-            by_generator
-                .entry(root(&mut same, event.value))
-                .or_default()
-                .push(event);
+        let mut generators: FxHashMap<usize, (Vec<ValueId>, Vec<Event>)> = FxHashMap::default();
+        for value in (0..func.values.len()).map(value_at) {
+            if self.holds(func, value) {
+                let (names, _) = generators.entry(root(&mut same, value)).or_default();
+                names.push(value);
+            }
         }
-        by_generator
+        for event in events {
+            if let Some((_, events)) = generators.get_mut(&root(&mut same, event.value)) {
+                events.push(event);
+            }
+        }
+        generators
             .values()
-            .filter_map(|events| used_again(func, events))
+            .filter_map(|(names, events)| used_again(func, names, events))
             .min()
     }
 
@@ -462,35 +467,58 @@ fn gives_away(kind: &OpKind, answered: &FxHashSet<TypeId>, func: &Func) -> bool 
     )
 }
 
-/// The generator of these events, where it is used after it was handed on by a
-/// path on which it is not a new one. Each block is entered once.
-fn used_again(func: &Func, events: &[Event]) -> Option<ValueId> {
+/// The generator of these events, where it is used after it was handed on.
+///
+/// `names` are the values that edges pass to one another, so any of them may be
+/// the one handed on, except that two made here are two generators. Each is
+/// followed by itself from there: it is another generator once it is made again,
+/// or once an edge gives it one. A block is entered once by each.
+fn used_again(func: &Func, names: &[ValueId], events: &[Event]) -> Option<ValueId> {
     let mut in_block: FxHashMap<usize, Vec<&Event>> = FxHashMap::default();
+    let mut made: FxHashSet<ValueId> = FxHashSet::default();
     for event in events {
         in_block.entry(event.block).or_default().push(event);
+        if event.what == What::Made {
+            made.insert(event.value);
+        }
     }
-    let mut from: Vec<(usize, Option<&Event>)> = Vec::new();
-    for here in in_block.values() {
-        for (event, next) in here.iter().zip(here.iter().skip(1).map(Some).chain([None])) {
+    let mut from: Vec<(usize, usize, ValueId)> = Vec::new();
+    for (&block, here) in &in_block {
+        for (at, event) in here.iter().enumerate() {
             if event.what == What::Moved {
-                from.push((event.block, next.copied()));
+                from.extend(
+                    names
+                        .iter()
+                        .filter(|name| {
+                            **name == event.value
+                                || !(made.contains(name) && made.contains(&event.value))
+                        })
+                        .map(|name| (block, at + 1, *name)),
+                );
             }
         }
     }
-    let mut entered: FxHashSet<usize> = FxHashSet::default();
-    while let Some((block, next)) = from.pop() {
+    let mut entered: FxHashSet<(usize, ValueId)> = FxHashSet::default();
+    while let Some((block, at, name)) = from.pop() {
+        let next = in_block
+            .get(&block)
+            .and_then(|here| here[at..].iter().find(|event| event.value == name));
         match next {
-            Some(event) if event.what == What::Made => {}
+            Some(event) if event.what == What::Made => continue,
             Some(event) => return Some(event.value),
-            None => from.extend(
-                func.blocks[block]
-                    .terminator
-                    .successors()
-                    .into_iter()
-                    .map(|to| to.0 as usize)
-                    .filter(|to| entered.insert(*to))
-                    .map(|to| (to, in_block.get(&to).and_then(|here| here.first().copied()))),
-            ),
+            None => {}
+        }
+        for (target, args) in edges(&func.blocks[block].terminator) {
+            let params = &func.blocks[target].params;
+            let given = args
+                .iter()
+                .zip(params)
+                .filter_map(|(given, taken)| (*given == name).then_some(*taken));
+            for name in given.chain((!params.contains(&name)).then_some(name)) {
+                if entered.insert((target, name)) {
+                    from.push((target, 0, name));
+                }
+            }
         }
     }
     None

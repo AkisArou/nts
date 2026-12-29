@@ -163,6 +163,46 @@ fn a_loop_hands_it_on_again() {
     assert!(!shared(values(), inside));
 }
 
+/// `block 1` takes a generator by each edge, from `0` first, and `body` ends by
+/// passing one round to it again.
+fn carried(values: Vec<(OpKind, HirType)>, body: &[u32], round: u32) -> bool {
+    let to_the_loop = |given: u32| Terminator::Jump {
+        target: BlockId(1),
+        args: vec![ValueId(given)],
+    };
+    let mut head = block(&[1], branch(1, 2, 3));
+    head.params = vec![ValueId(2)];
+    shared(
+        values,
+        vec![
+            block(&[0], to_the_loop(0)),
+            head,
+            block(body, to_the_loop(round)),
+            block(&[], END),
+        ],
+    )
+}
+
+#[test]
+fn a_loop_carries_it_round() {
+    let more = (OpKind::ConstBool(true), HirType::Bool);
+    let taken = (OpKind::BlockParam(0), GENERATOR);
+    let start =
+        |rest: Vec<(OpKind, HirType)>| [vec![make(), more.clone(), taken.clone()], rest].concat();
+    // Handed on and carried round, then handed on again.
+    assert!(carried(start(vec![walk(2)]), &[3], 2));
+    // Stepped, and only then carried round.
+    assert!(!carried(start(vec![step(2)]), &[3], 2));
+    // Handed on, and a new one carried round in its place.
+    assert!(!carried(start(vec![walk(2), make()]), &[3, 4], 4));
+    // The new one is handed on and carried round, and stepped after the next is made.
+    assert!(carried(
+        start(vec![make(), step(2), walk(3)]),
+        &[3, 4, 5],
+        3
+    ));
+}
+
 #[test]
 fn a_branch_that_handed_it_on_reaches_the_join() {
     let which = (OpKind::ConstBool(true), HirType::Bool);

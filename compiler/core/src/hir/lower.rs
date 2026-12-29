@@ -1205,6 +1205,7 @@ pub fn lower_within(
     indexed.error_copies = copies.unwrap_or_default();
     indexed.rebound_static_calls = rebound_sites;
     indexed.string_limit = limit;
+    indexed.entry_files = entry.to_vec();
     let snapshot = &indexed;
     let mut lowered = Lowered::default();
     lowered.program.string_limit = limit;
@@ -1481,13 +1482,7 @@ pub fn lower_within(
     finish_dispatch_tables(snapshot, hierarchy, &mut lowered.program);
     literal_environments::refuse_indexed_reads(snapshot, hierarchy, &closures, &mut lowered);
 
-    publish_surface(
-        &mut lowered,
-        snapshot,
-        &shared.naming,
-        &shared.module,
-        entry,
-    );
+    publish_surface(&mut lowered, snapshot, &shared.naming, &shared.module);
     let parameter_entries = std::mem::take(&mut lowered.arrivals.parameter_entries);
     lowered.diagnostics.extend(parameter_entries::split(
         &mut lowered.program,

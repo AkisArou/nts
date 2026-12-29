@@ -90,7 +90,7 @@ type, before any body is lowered (`hir::lower::queued_generators`):
 | | where | a step |
 |---|---|---|
 | direct | everything that holds one can only walk it, one walk at a time | the walk makes a promise, the body settles it with *done*, and the element stays in the frame |
-| queued | something calls `next()`, `return()` or `throw()`, or the generator escapes | a request: its own promise and its own `IteratorResult`, served in order |
+| queued | something calls `next()`, `return()` or `throw()`, the generator escapes, or a host can hand one to an exported function | a request: its own promise and its own `IteratorResult`, served in order |
 
 The body settles, not whoever resumes it: nothing is standing around a
 resumption when it ends. A `for await` left early closes its generator and

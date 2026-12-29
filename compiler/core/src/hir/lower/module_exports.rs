@@ -496,35 +496,49 @@ fn optional_scalars(snapshot: &LoweringSnapshot<'_>, declaration: NodeId) -> Vec
     found
 }
 
+/// Which modules the program's surface starts at, by module.
+///
+/// Explicit project entry files define the product. Otherwise the program
+/// publishes the unimported modules and falls back to the same entry as
+/// module evaluation when an import cycle leaves no unimported module.
+pub(super) fn entry_modules(snapshot: &LoweringSnapshot<'_>) -> Vec<bool> {
+    let named = &snapshot.entry_files;
+    if !named.is_empty() {
+        return snapshot
+            .modules
+            .iter()
+            .map(|module| {
+                snapshot
+                    .sources
+                    .get(module.file.0 as usize)
+                    .is_some_and(|source| named.contains(&source.uri))
+            })
+            .collect();
+    }
+    let roots = snapshot.module_roots();
+    let cycle_entry = roots.cycle_entry();
+    roots
+        .imported
+        .iter()
+        .enumerate()
+        .map(|(at, imported)| !*imported || cycle_entry == Some(at))
+        .collect()
+}
+
 pub(super) fn public_api(
     snapshot: &LoweringSnapshot<'_>,
     naming: &Naming,
     module: &ModuleScope,
-    entry_files: &[String],
 ) -> PublicSurface {
-    let roots = snapshot.module_roots();
     let mut api: Vec<(String, String)> = Vec::new();
     let mut namespaces: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut functions: Vec<String> = Vec::new();
     let mut unpublished: Vec<(String, String, usize)> = Vec::new();
     let mut opaque: Vec<String> = Vec::new();
     let mut optional: Vec<(String, u32, HirType)> = Vec::new();
-    // Explicit entry files define the product. With no explicit entry, keep
-    // publishing the unimported modules. If an entry's own imports lead back
-    // to it and no project root is unimported, select the same entry as Node's
-    // comparison workload. Its linked export table already contains the
-    // declaration bindings, even when evaluation has not started yet.
-    for (at, (entry, imported)) in snapshot.modules.iter().zip(&roots.imported).enumerate() {
-        let is_entry = if entry_files.is_empty() {
-            !*imported || roots.cycle_entry() == Some(at)
-        } else {
-            snapshot
-                .sources
-                .get(entry.file.0 as usize)
-                .is_some_and(|source| entry_files.contains(&source.uri))
-        };
+    for (entry, is_entry) in snapshot.modules.iter().zip(entry_modules(snapshot)) {
         if !is_entry {
-            if entry_files.is_empty() && *imported {
+            if snapshot.entry_files.is_empty() {
                 record_unpublished(snapshot, entry, &mut unpublished);
             }
             continue;
@@ -754,10 +768,9 @@ pub(super) fn publish_surface(
     snapshot: &LoweringSnapshot<'_>,
     naming: &Naming,
     module: &ModuleScope,
-    entry: &[String],
 ) {
     let (api, namespaces, functions, unpublished, opaque, optional) =
-        public_api(snapshot, naming, module, entry);
+        public_api(snapshot, naming, module);
     record_unstorable_exports(lowered, snapshot, module, &api);
     // Only the ones that are not functions: a name in `functions` is published
     // by calling something, and a global that happens to share it is a

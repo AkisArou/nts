@@ -30,6 +30,9 @@ pub(super) struct LoweringSnapshot<'a> {
     dictionary_members: OnceLock<FxHashMap<SymbolId, Vec<String>>>,
     /// The longest string the program may build (`Options::string_limit`).
     pub(super) string_limit: crate::hir::string_limit::StringLimit,
+    /// The files the project names as its product, by `SourceFile::uri`; none
+    /// where it names none.
+    pub(super) entry_files: Vec<String>,
 }
 
 impl<'a> LoweringSnapshot<'a> {
@@ -50,6 +53,7 @@ impl<'a> LoweringSnapshot<'a> {
             written: OnceLock::new(),
             dictionary_members: OnceLock::new(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
+            entry_files: Vec::new(),
         }
     }
 

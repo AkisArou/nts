@@ -25,11 +25,14 @@
 //! only while no generator is held as anything else. A parameter `x: T` holds
 //! one whatever `T` was instantiated at, and its two mentions are typed `T`. The
 //! same goes for one that never was an expression of its class: what a function
-//! answers, where the function is called as a `() => T` ([`super::answered_generators`]).
+//! answers, where the function is called as a `() => T`, and what a host hands to
+//! an exported function ([`super::answered_generators`]).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::answered_generators::{Members, answers, functions_answering, is_a_callee};
+use super::answered_generators::{
+    Members, Reach, Reached, functions_answering, handed_in, is_a_callee,
+};
 use super::generator_iteration::iterator_result_element;
 use super::parameters::parameters_of;
 use super::suspended_bodies::abstract_generators;
@@ -129,29 +132,38 @@ pub(super) fn queued_generators(probe: &FuncBuilder<'_>) -> Queued {
         queued: FxHashSet::default(),
         delegates: Vec::new(),
     };
-    let members = Members::of(probe, &classes);
-    join_declarations(probe, &classes, &mut found);
-    for (node, ty) in functions_answering(probe, &classes) {
-        if place_of(probe, &classes, &members, &mut found, node, ty) == Place::Escapes {
-            found
-                .queued
-                .extend(answers(probe.snapshot, &classes, ty).map(|(_, class)| class));
+    let reached = Reached::of(probe.snapshot, &classes);
+    let members = Members::of(probe, &reached);
+    join_declarations(probe, &classes, &reached, &mut found);
+    for (node, ty) in functions_answering(probe, &reached) {
+        if place_of(probe, &reached, &members, &mut found, node, ty) == Place::Escapes {
+            found.queued.extend(reached.classes(ty));
         }
     }
-    found.queued.extend(members.seen_wider(probe, &classes));
-    let mut expressions: Vec<(NodeId, TypeId)> = probe
-        .snapshot
-        .node_types
-        .iter()
-        .filter(|(node, ty)| classes.contains(ty) && is_an_expression(probe, **node))
-        .map(|(node, ty)| (*node, *ty))
-        .collect();
+    found
+        .queued
+        .extend(members.seen_wider(probe, &classes, &reached));
+    found.queued.extend(handed_in(probe, &classes));
+    let mut expressions: Vec<(NodeId, TypeId)> = Vec::new();
+    for (&node, &ty) in &probe.snapshot.node_types {
+        let is_a_generator = reached.get(ty).is_some_and(|reach| !reach.is_called());
+        if !is_a_generator || !is_an_expression(probe, node) {
+            continue;
+        }
+        if classes.contains(&ty) {
+            expressions.push((node, ty));
+        } else {
+            // `made?.()`, a generator or nothing: its holders are typed as
+            // either, and are not counted here.
+            found.queued.extend(reached.classes(ty));
+        }
+    }
     expressions.sort_unstable();
     let mut mentions: FxHashMap<u32, Vec<(NodeId, bool)>> = FxHashMap::default();
     let mut results: Vec<(TypeId, TypeId)> = Vec::new();
     let mut thrown: FxHashSet<TypeId> = FxHashSet::default();
     for &(node, ty) in &expressions {
-        let place = place_of(probe, &classes, &members, &mut found, node, ty);
+        let place = place_of(probe, &reached, &members, &mut found, node, ty);
         if place == Place::Escapes {
             found.queued.insert(ty);
         }
@@ -210,7 +222,12 @@ pub(super) fn queued_generators(probe: &FuncBuilder<'_>) -> Queued {
 /// A generator's frame extends the class its declaration returns -- or its
 /// context's -- while a call of it is typed as that class instantiated. Both
 /// are one frame.
-fn join_declarations(probe: &FuncBuilder<'_>, classes: &FxHashSet<TypeId>, found: &mut Classes) {
+fn join_declarations(
+    probe: &FuncBuilder<'_>,
+    classes: &FxHashSet<TypeId>,
+    reached: &Reached,
+    found: &mut Classes,
+) {
     let declared = |node: NodeId| {
         let modifiers = probe.node(node).modifiers;
         if !modifiers.contains(nts_semantic_schema::DeclarationModifiers::GENERATOR) {
@@ -237,17 +254,18 @@ fn join_declarations(probe: &FuncBuilder<'_>, classes: &FxHashSet<TypeId>, found
         let Some(ty) = probe.snapshot.node_types.get(&call) else {
             continue;
         };
-        if !classes.contains(ty) {
-            // An overload may promise something wider than the body answers.
-            let body = probe.implementation_of(callee);
-            if body != callee
-                && let Some((0, class)) = probe
-                    .declared_result_type(body)
-                    .and_then(|own| answers(probe.snapshot, classes, own))
-            {
-                found.queued.insert(class);
-            }
-        } else if let Some((own, _)) = declared(callee) {
+        // An overload may promise something wider than the body answers.
+        let body = probe.implementation_of(callee);
+        if body != callee
+            && let Some(own) = probe.declared_result_type(body)
+            && own != *ty
+        {
+            found.queued.extend(reached.classes(own));
+            found.queued.extend(reached.classes(*ty));
+        }
+        if classes.contains(ty)
+            && let Some((own, _)) = declared(callee)
+        {
             found.join(*ty, own);
         }
     }
@@ -324,7 +342,7 @@ fn declaration_value(probe: &FuncBuilder<'_>, declaration: NodeId) -> Option<Nod
 
 fn place_of(
     probe: &FuncBuilder<'_>,
-    classes: &FxHashSet<TypeId>,
+    reached: &Reached,
     members: &Members,
     found: &mut Classes,
     node: NodeId,
@@ -341,26 +359,28 @@ fn place_of(
         if to == Some(ty) {
             return Place::Moved;
         }
-        let Some((depth, to)) = to.and_then(|to| answers(probe.snapshot, classes, to)) else {
+        let Some(taken) = to.and_then(|to| reached.get(to)) else {
             return Place::Escapes;
         };
         // Two function types that answer one frame are one holder's.
-        if depth > 0
-            && let Some((own, class)) = answers(probe.snapshot, classes, ty)
-            && own == depth
-            && found.root(class) == found.root(to)
+        if reached
+            .get(ty)
+            .is_some_and(|own| own.answers_as(taken, |class| found.root(class)))
         {
             return Place::Moved;
         }
-        found.queued.insert(to);
+        found
+            .queued
+            .extend(taken.classes.iter().map(|(_, class)| *class));
         Place::Escapes
     };
-    let is_a_function = !classes.contains(&ty);
+    let is_a_function = reached.get(ty).is_some_and(Reach::is_called);
     match probe.kind_of(parent) {
         Some(syntax::EXPRESSION_STATEMENT) => Place::Walked,
         Some(syntax::CALL_EXPRESSION) if is_a_function && is_a_callee(probe, parent, node) => {
             Place::Walked
         }
+        Some(_) if is_a_function && is_only_asked_after(probe, parent, node) => Place::Walked,
         // Read back out by its name, which `Members` follows.
         Some(syntax::PROPERTY_ASSIGNMENT | syntax::PROPERTY_DECLARATION)
             if is_a_function && probe.member_key(parent).is_some() =>
@@ -379,9 +399,10 @@ fn place_of(
         {
             if let Some(outer) = enclosing_function(probe, parent)
                 .and_then(|outer| probe.declared_result_type(outer))
-                .filter(|outer| classes.contains(outer))
             {
-                found.delegates.push((outer, ty));
+                found
+                    .delegates
+                    .extend(reached.classes(outer).map(|outer| (outer, ty)));
             }
             Place::Walked
         }
@@ -405,6 +426,37 @@ fn place_of(
             moved(parameter_for(probe, members, parent, node), found)
         }
         _ => Place::Escapes,
+    }
+}
+
+/// Whether a function is asked whether it is there, or what it is, and not
+/// handed on: the condition of a statement, or an operand no result keeps.
+fn is_only_asked_after(probe: &FuncBuilder<'_>, parent: NodeId, node: NodeId) -> bool {
+    let children = probe.children(parent);
+    match probe.kind_of(parent) {
+        Some(
+            syntax::IF_STATEMENT
+            | syntax::WHILE_STATEMENT
+            | syntax::DO_STATEMENT
+            | syntax::PREFIX_UNARY_EXPRESSION
+            | syntax::TYPE_OF_EXPRESSION,
+        ) => true,
+        Some(syntax::CONDITIONAL_EXPRESSION) => children.first() == Some(&node),
+        Some(syntax::BINARY_EXPRESSION) => match children[..] {
+            [left, operator, _] => match probe.kind_of(operator) {
+                Some(
+                    syntax::EQUALS_EQUALS_TOKEN
+                    | syntax::EQUALS_EQUALS_EQUALS_TOKEN
+                    | syntax::EXCLAMATION_EQUALS_TOKEN
+                    | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN,
+                ) => true,
+                // A function is never what `&&` stops at.
+                Some(syntax::AMPERSAND_AMPERSAND_TOKEN) => left == node,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
     }
 }
 
