@@ -203,6 +203,9 @@ impl FuncBuilder<'_> {
             let HirType::Managed(ManagedType::Object(type_id)) =
                 self.values[value.0 as usize].ty.clone()
             else {
+                if let Some(absent) = self.absent_from_a_fresh_object(element, value, &key)? {
+                    return Ok(absent);
+                }
                 return Err(self.unsupported(element, "destructuring something with no fields"));
             };
             let layout = self.layout_of(element, type_id)?;
@@ -802,6 +805,46 @@ impl FuncBuilder<'_> {
         .map(Some)
     }
 
+    /// `const { y = 2 } = {}`: a key an object literal's allocation lacks.
+    ///
+    /// A literal with no members gets no layout, so its value arrives erased
+    /// and the read above has no field to name. Where the value is that
+    /// allocation itself, through its erasure, the allocated type's layout is
+    /// every own key the object has, and a key outside it that
+    /// `Object.prototype` does not supply either reads `undefined`, so a
+    /// default is the only arm. A changed prototype is outside the language
+    /// nts compiles. Any other erased source, a name bound to a literal that
+    /// something reassigns included, still refuses.
+    fn absent_from_a_fresh_object(
+        &mut self,
+        at: NodeId,
+        value: ValueId,
+        key: &super::PropertyKey,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        let Some(name) = key.public_name() else {
+            return Ok(None);
+        };
+        if super::property_keys::OBJECT_PROTOTYPE_MEMBERS.contains(&name) {
+            return Ok(None);
+        }
+        let mut source = value;
+        while let OpKind::Erase { value: inner, .. } = self.values[source.0 as usize].kind {
+            source = inner;
+        }
+        let Some(owner) = self.known_allocation(source) else {
+            return Ok(None);
+        };
+        if self.layout_of(at, owner)?.index_of_key(key).is_some() {
+            return Ok(None);
+        }
+        let origin = self.origin(at);
+        Ok(Some(self.push(
+            OpKind::ConstUndefined,
+            HirType::Erased,
+            origin,
+        )))
+    }
+
     fn read_for_pattern(
         &mut self,
         element: NodeId,
@@ -833,6 +876,9 @@ impl FuncBuilder<'_> {
             let HirType::Managed(ManagedType::Object(type_id)) =
                 self.values[value.0 as usize].ty.clone()
             else {
+                if let Some(absent) = self.absent_from_a_fresh_object(element, value, &key)? {
+                    return Ok(absent);
+                }
                 return Err(self.unsupported(element, "destructuring something with no fields"));
             };
             let layout = self.layout_of(element, type_id)?;
@@ -1267,27 +1313,8 @@ impl FuncBuilder<'_> {
                 }
                 continue;
             }
-            // **`const { y = 2 } = {}` is refused and the fix is not here.**
-            //
-            // It reads *"destructuring something with no fields"*, and the
-            // checker types that `{}` as `Object { properties: [] }` --- so the
-            // absence of `y` is a compile-time fact, the language says the read
-            // is `undefined`, and the default is the only arm. `nts types` shows
-            // the annotated spelling, `{} as { y?: number }`, carrying `y` as an
-            // optional field, which is why that one has always worked.
-            //
-            // A guard here asking `declared_type_of` never fires, because the
-            // value's *representation* is `Erased` rather than
-            // `Managed(Object(..))` --- a literal with no members gets no
-            // layout. Written, built, and measured: it changed nothing and
-            // every control still passed, which is what a guard that never runs
-            // looks like from the outside.
-            //
-            // What it needs is the source's **checker type** reaching this walk.
-            // `bind_pattern` has a `ValueId` and no node, and its three callers
-            // --- a declaration, a nested pattern, a `for...of` head --- name
-            // the source differently, so threading it is a signature change
-            // rather than a lookup. Three files of the census slice wait on it.
+            // `const { y = 2 } = {}` reads its absent key in `read_for_pattern`
+            // ([`Self::absent_from_a_fresh_object`]).
             //
             // Asked *before* the read, because for an array element with a
             // default the read is the thing being avoided.
