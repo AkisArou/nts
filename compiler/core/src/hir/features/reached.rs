@@ -11,7 +11,7 @@ use nts_semantic_schema::{
     syntax, walk,
 };
 
-use super::{AskedNames, FeatureBindings, GlobalMeaning, Use};
+use super::{FeatureBindings, GlobalMeaning, InvalidGlobals, Use};
 use crate::hir::lower::{assigns, checked_boolean, decided_boolean, function_typed, hoists_out_of};
 
 /// One canonical library global, independent of aliases and value/type uses.
@@ -541,21 +541,21 @@ impl ModuleEvaluation {
 /// Unknown guards retain both arms. Results and witnesses have stable ordering
 /// independent of root/discovery order. A reached `import()` evaluates its
 /// module ([`ModuleEvaluation`]); `nodes` are the evaluation that needs no
-/// call to start, usually [`ModuleEvaluation::startup`]. Only `asked` names
-/// are attributed to features ([`AskedNames`]).
+/// call to start, usually [`ModuleEvaluation::startup`]. `invalid` says what an
+/// invalid global identity does to the walk ([`InvalidGlobals`]).
 pub fn reached_features(
     snapshot: &SemanticSnapshot,
     roots: impl IntoIterator<Item = SymbolId>,
     nodes: impl IntoIterator<Item = NodeId>,
     context: ReachContext,
     available: impl Fn(&FeatureId) -> Option<bool>,
-    asked: AskedNames<'_>,
+    invalid: InvalidGlobals,
 ) -> Result<ReachedFeatures, SnapshotError> {
     let roots = ordered(roots);
     let nodes = ordered(nodes);
     let evaluates = ModuleEvaluation::of(snapshot).on_import;
     let contexts = contexts(snapshot)?;
-    let mut facts = Facts::new(snapshot, &contexts, available, asked)?;
+    let mut facts = Facts::new(snapshot, &contexts, available, invalid)?;
     // Branches are selected before their edges reach a declaration. Guard
     // answers never depend on the accumulated requirements.
     let mut failure = None;
@@ -813,7 +813,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
         snapshot: &'a SemanticSnapshot,
         contexts: &'a [Context],
         available: A,
-        asked: AskedNames<'a>,
+        invalid: InvalidGlobals,
     ) -> Result<Self, SnapshotError> {
         let (normalized, normalization_visits) = normalized_operands(snapshot)?;
         Ok(Self {
@@ -834,7 +834,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
             normalized,
             bindings: HashMap::new(),
             probes: HashMap::new(),
-            attribution: FeatureBindings::asking(snapshot, asked),
+            attribution: FeatureBindings::judging(snapshot, invalid),
         })
     }
 

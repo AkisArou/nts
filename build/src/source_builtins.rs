@@ -7,7 +7,7 @@ use crate::features::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
-use nts_core::hir::features::{AskedNames, ModuleEvaluation, ReachContext, reached_features};
+use nts_core::hir::features::{InvalidGlobals, ModuleEvaluation, ReachContext, reached_features};
 use nts_frontend_ts::{Frontend, planning::BundledSource};
 use nts_semantic_schema::{
     DeclarationIdentity, ModuleId, NodeId, SemanticSnapshot, SymbolFlags,
@@ -239,17 +239,16 @@ fn select(
     };
     let roots = roots.symbols(snapshot);
     let evaluation = ModuleEvaluation::of(snapshot);
-    // Only a feature with a source provider can bind a call here, so only its
-    // name is looked up: another builtin the program re-declares with its own
-    // type stays the program's, and lowering refuses a use of it by name.
-    let asked: BTreeSet<&str> = features.keys().copied().collect();
+    // A builtin the program re-declares with its own type is no feature this
+    // selection binds: lowering refuses each use of it by name, as without the
+    // source provider.
     let reached = reached_features(
         snapshot,
         roots,
         evaluation.startup().iter().copied(),
         context,
         |_| None,
-        AskedNames::Only(&asked),
+        InvalidGlobals::Skip,
     )?;
     let mut calls = BTreeMap::new();
     for reached in reached.features() {

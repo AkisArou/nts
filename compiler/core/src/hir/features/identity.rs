@@ -8,32 +8,20 @@ use nts_semantic_schema::{
     SymbolRecord,
 };
 
-/// The global names an attribution answers for as library features.
+/// What a walk does with a global whose library identity is invalid: a builtin
+/// the program re-declares with a type of its own.
 ///
-/// A walk that wants only some features asks about only their names. Another
-/// name still resolves, since an owner or a constructor relation runs through
-/// it, but an invalid global identity of it is not the walk's to report: a
-/// program that re-declares an unasked builtin with its own type compiles as it
-/// would without the walk, and lowering refuses a use of that declaration by
-/// name, as [`global_binding`] tells it to. An asked name's error stands.
-#[derive(Debug, Clone, Copy)]
-pub enum AskedNames<'a> {
-    /// Every global name.
-    Every,
-    /// These names, and no other.
-    Only(&'a std::collections::BTreeSet<&'a str>),
-}
-
-impl AskedNames<'_> {
-    fn asks(self, record: &SymbolRecord) -> bool {
-        match self {
-            Self::Every => true,
-            Self::Only(names) => record
-                .name
-                .public_name()
-                .is_some_and(|name| names.contains(name)),
-        }
-    }
+/// A walk that names every feature the program reaches fails on one, since it
+/// cannot say which feature the name is. A walk that only selects what can bind
+/// a call skips it: the name is then no feature of that walk's, the program
+/// compiles as it would without the walk, and lowering refuses each use of the
+/// declaration by name, as [`global_binding`] tells it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidGlobals {
+    /// The walk fails with [`global_binding`]'s error.
+    Fail,
+    /// The name is no library feature of the walk's.
+    Skip,
 }
 
 /// The two independent meanings in the checker's global binding tables.
@@ -278,7 +266,7 @@ pub struct AttributionWork {
 pub struct FeatureBindings<'a> {
     symbols: &'a [SymbolRecord],
     declaration_sources: &'a [DeclarationSource],
-    asked: AskedNames<'a>,
+    invalid: InvalidGlobals,
     answers: rustc_hash::FxHashMap<Key, Answer>,
     work: AttributionWork,
 }
@@ -286,15 +274,15 @@ pub struct FeatureBindings<'a> {
 impl<'a> FeatureBindings<'a> {
     #[must_use]
     pub fn new(snapshot: &'a SemanticSnapshot) -> Self {
-        Self::asking(snapshot, AskedNames::Every)
+        Self::judging(snapshot, InvalidGlobals::Fail)
     }
-    /// An attribution that looks up only `asked` as library globals.
+    /// An attribution that treats an invalid global identity as `invalid` says.
     #[must_use]
-    pub fn asking(snapshot: &'a SemanticSnapshot, asked: AskedNames<'a>) -> Self {
+    pub fn judging(snapshot: &'a SemanticSnapshot, invalid: InvalidGlobals) -> Self {
         Self {
             symbols: &snapshot.symbols,
             declaration_sources: &snapshot.declaration_sources,
-            asked,
+            invalid,
             answers: rustc_hash::FxHashMap::default(),
             work: AttributionWork::default(),
         }
@@ -397,9 +385,7 @@ impl<'a> FeatureBindings<'a> {
         }
         let global = match global_binding(self.symbols, key.symbol, key.meaning) {
             Ok(global) => global,
-            // A name the walk does not ask about is none of its features, so
-            // a conflicting re-declaration of it is not this walk's to judge.
-            Err(_) if !self.asked.asks(record) => None,
+            Err(_) if self.invalid == InvalidGlobals::Skip => None,
             Err(error) => return Err(failure(error)),
         };
         if global.is_some() {

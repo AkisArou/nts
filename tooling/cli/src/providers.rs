@@ -16,7 +16,7 @@ use nts_build::features::{
     choice_reason, describe, kind, standing,
 };
 use nts_core::hir::features::{
-    AskedNames, FeatureUse, ModuleEvaluation, ReachContext, ReachedFeatures, reached_features,
+    FeatureUse, InvalidGlobals, ModuleEvaluation, ReachContext, ReachedFeatures, reached_features,
 };
 use nts_semantic_schema::{Library, NodeId, SemanticSnapshot, SymbolId};
 
@@ -536,7 +536,7 @@ fn reach_every(
         nodes,
         context,
         |_| None,
-        AskedNames::Every,
+        InvalidGlobals::Fail,
     )
     .map_err(|error| format!("the reach walk failed: {error:?}"))
 }

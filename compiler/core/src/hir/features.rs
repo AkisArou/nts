@@ -30,7 +30,7 @@ mod reached;
 pub use compiler::{CompilerProvider, ProviderKind, Use, compiler_providers};
 pub(super) use compiler::{compiler_global, provides_static_data_property};
 pub use identity::{
-    AskedNames, AttributionWork, FeatureBinding, FeatureBindings, GlobalBinding, GlobalMeaning,
+    AttributionWork, FeatureBinding, FeatureBindings, GlobalBinding, GlobalMeaning, InvalidGlobals,
     feature_binding, global_binding,
 };
 pub use reached::{
