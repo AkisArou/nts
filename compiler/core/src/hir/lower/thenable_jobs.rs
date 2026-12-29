@@ -358,7 +358,10 @@ fn thenable_job(
     });
     for (parameter, rejects) in parameters.iter().zip([false, true]) {
         closures.push(ClosureInfo {
-            source: ClosureSource::Resolving { rejects },
+            source: ClosureSource::Resolving {
+                rejects,
+                executor: false,
+            },
             ..ClosureInfo::as_written(*parameter)
         });
     }
@@ -505,8 +508,8 @@ impl FuncBuilder<'_> {
     }
 
     /// One of a promise's resolving functions, as a value: the closure a job
-    /// hands `then`.
-    fn resolving_function(
+    /// hands `then`, and an executor's parameter that something reads.
+    pub(super) fn resolving_function(
         &mut self,
         index: usize,
         promise: ValueId,
@@ -548,6 +551,7 @@ impl FuncBuilder<'_> {
         index: usize,
         parameter: NodeId,
         rejects: bool,
+        executor: bool,
     ) -> Result<Func, Diagnostic> {
         let (_, name) = closure_names(index);
         let receiver_ty = HirType::Managed(ManagedType::Object(closure_type(index)));
@@ -660,7 +664,15 @@ impl FuncBuilder<'_> {
             let delivered = value.map_or(HirType::Void, |value| {
                 self.values[value.0 as usize].ty.clone()
             });
-            let payload = if self.thenable_candidates(&delivered).is_empty() {
+            //
+            // An executor's settles the promise it was written for, whose
+            // payload its `new Promise` says.
+            let payload = if executor {
+                match self.executor_promise_type(parameter) {
+                    Some(HirType::Managed(ManagedType::Promise(payload))) => *payload,
+                    _ => return Err(self.unrepresentable(parameter, "an executor's promise")),
+                }
+            } else if self.thenable_candidates(&delivered).is_empty() {
                 delivered
             } else {
                 HirType::Erased

@@ -991,8 +991,8 @@ impl FuncBuilder<'_> {
                 resolve,
                 reject,
             } => Some(self.lower_thenable_job(index, info.node, calls, [resolve, reject])),
-            ClosureSource::Resolving { rejects } => {
-                Some(self.lower_resolving_function(index, info.node, rejects))
+            ClosureSource::Resolving { rejects, executor } => {
+                Some(self.lower_resolving_function(index, info.node, rejects, executor))
             }
             ClosureSource::Reaction => Some(self.lower_reaction(index, info)),
             ClosureSource::Bound => Some(self.lower_bound_function(index, info)),

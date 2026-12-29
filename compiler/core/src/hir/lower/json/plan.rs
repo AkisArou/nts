@@ -1,0 +1,750 @@
+//! What each value of a `JSON.stringify` is written as, decided from its type:
+//! the writers a call names ([`FuncBuilder::json_plan`]).
+//!
+//! **Two modes.** A type whose every part the program states, and which cannot
+//! lead back to itself, is planned *direct*: its writers take only the output.
+//! What a value of any other type holds is known only while it is written, so
+//! it is planned as a *walk*: its writers also take the walk's state, the
+//! containers that are open, which finds a cycle and names it, and where a
+//! `TypeError` is left for the call to throw. Every part of a walk that can be
+//! planned direct is, so only what needs the state pays for it.
+
+use super::{
+    Absent, Enumerated, Held, HirType, Layout, ManagedType, Member, Named, Plan, Shape, Value,
+    Writer, quoted, same_members, walk,
+};
+use crate::hir::lower::{self, FuncBuilder};
+use nts_semantic_schema::{MemberKind, NodeId, TupleElementKind, TypeId, TypeKind, syntax};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Why a value has no plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Why {
+    /// Planned direct, it needs the walk's state.
+    Walks,
+    /// The noun phrase for what cannot be written.
+    Refused(String),
+}
+
+impl Why {
+    pub(super) fn refused(what: &str) -> Self {
+        Self::Refused(what.to_owned())
+    }
+
+    fn within(self, place: &str) -> Self {
+        match self {
+            Self::Walks => Self::Walks,
+            Self::Refused(why) => Self::Refused(format!("{why}, {place}")),
+        }
+    }
+}
+
+impl From<String> for Why {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
+}
+
+/// An owner's writer, and what it writes once that is planned: `None` while it
+/// is being planned, which is where a recursive type meets itself.
+type Owned = (Named, Option<(Layout, Vec<Member>)>);
+
+/// One planning: the writers it names, which join the builder's only when all
+/// of it succeeds, since one of a type that leads to a refused one calls a
+/// writer nobody makes.
+#[derive(Debug)]
+pub(super) struct Planning {
+    /// The call, or the walk's first call, for a layout's refusal to name.
+    at: NodeId,
+    walk: bool,
+    writers: Vec<(String, Shape)>,
+    /// Each static type's dispatcher, and whether its arms are planned.
+    faces: FxHashMap<TypeId, bool>,
+    owners: FxHashMap<TypeId, Owned>,
+    /// The owners each dispatcher tells apart, checked once all are planned.
+    dispatched: Vec<Vec<TypeId>>,
+    /// The types a walk already planned direct.
+    direct: FxHashMap<TypeId, Named>,
+    /// The types known to need the walk, which planning them direct again
+    /// would only find again.
+    walked: FxHashSet<TypeId>,
+}
+
+impl Planning {
+    fn new(at: NodeId, walk: bool, walked: FxHashSet<TypeId>) -> Self {
+        Self {
+            at,
+            walk,
+            writers: Vec::new(),
+            faces: FxHashMap::default(),
+            owners: FxHashMap::default(),
+            dispatched: Vec::new(),
+            direct: FxHashMap::default(),
+            walked,
+        }
+    }
+
+    fn request(&mut self, name: &str, shape: Shape) {
+        if !self.writers.iter().any(|(had, _)| had == name) {
+            self.writers.push((name.to_owned(), shape));
+        }
+    }
+
+    /// The functions every writer that walks calls.
+    fn request_walk(&mut self) {
+        for (name, shape) in walk::state() {
+            self.request(name, shape);
+        }
+    }
+
+    /// A value whose kind only its tag says, held as `absent` says.
+    fn any(&mut self, absent: Absent) -> Result<Plan, Why> {
+        if !self.walk {
+            return Err(Why::Walks);
+        }
+        self.request_walk();
+        self.request(super::QUOTE, Shape::Quote);
+        for (name, shape) in walk::erased() {
+            self.request(name, shape);
+        }
+        Ok(Plan::present(Value::Any { absent }))
+    }
+}
+
+impl FuncBuilder<'_> {
+    /// How a value held as `have`, of checker type `ty`, is written, with the
+    /// writers that takes asked for; or the noun phrase for why it cannot be.
+    pub(super) fn json_plan(
+        &mut self,
+        at: NodeId,
+        have: &HirType,
+        ty: TypeId,
+    ) -> Result<Plan, String> {
+        let mut direct = Planning::new(at, false, FxHashSet::default());
+        let planned = self
+            .json_value(&mut direct, have, Some(ty))
+            .and_then(|plan| self.json_told_apart(&direct).map(|()| plan));
+        match planned {
+            Ok(plan) => {
+                self.commit_json(at, direct);
+                return Ok(plan);
+            }
+            Err(Why::Refused(why)) => return Err(why),
+            Err(Why::Walks) => {}
+        }
+        let mut walk = Planning::new(at, true, direct.walked);
+        let planned = self
+            .json_value(&mut walk, have, Some(ty))
+            .and_then(|plan| self.json_told_apart(&walk).map(|()| plan));
+        match planned {
+            Ok(plan) => {
+                self.commit_json(at, walk);
+                Ok(plan)
+            }
+            Err(Why::Refused(why)) => Err(why),
+            Err(Why::Walks) => Err("a value whose parts are known only at run time".to_owned()),
+        }
+    }
+
+    /// The writer of objects laid out as `owner`, for the walk of an erased
+    /// value, with the layout and members it writes.
+    pub(super) fn json_owner_plan(
+        &mut self,
+        at: NodeId,
+        owner: TypeId,
+    ) -> Result<(Named, Layout, Vec<Member>), String> {
+        let mut planning = Planning::new(at, true, FxHashSet::default());
+        let planned = self
+            .json_owner(&mut planning, owner)
+            .and_then(|named| self.json_told_apart(&planning).map(|()| named));
+        match planned {
+            Ok(named) => {
+                let written = planning.owners.get(&owner).and_then(|(_, had)| had.clone());
+                self.commit_json(at, planning);
+                written
+                    .map(|(layout, members)| (named, layout, members))
+                    .ok_or_else(|| "an object with no writer".to_owned())
+            }
+            Err(Why::Refused(why)) => Err(why),
+            Err(Why::Walks) => Err("a value whose parts are known only at run time".to_owned()),
+        }
+    }
+
+    fn commit_json(&mut self, site: NodeId, planning: Planning) {
+        for (name, shape) in planning.writers {
+            if !self.json_writers.iter().any(|writer| writer.name == name) {
+                self.json_writers.push(Writer { name, shape, site });
+            }
+        }
+    }
+
+    /// How a value of checker type `ty`, held as `have`, is written. `ty` is
+    /// absent only for an array's or a tuple's element, whose every absence is
+    /// written `null` whichever it is.
+    fn json_value(
+        &mut self,
+        planning: &mut Planning,
+        have: &HirType,
+        ty: Option<TypeId>,
+    ) -> Result<Plan, Why> {
+        let managed = match have {
+            // A number held as an integer is converted where it is written.
+            HirType::Float { bits: 64 } | HirType::Int { .. } => {
+                return Ok(Plan::present(Value::Number));
+            }
+            HirType::Bool => return Ok(Plan::present(Value::Bool)),
+            HirType::Erased => return self.json_erased(planning, ty),
+            HirType::BigInt => {
+                return if planning.walk {
+                    Ok(Plan::present(Value::BigInt))
+                } else {
+                    Err(Why::Walks)
+                };
+            }
+            HirType::Managed(managed) => managed,
+            _ => return Err(Why::Refused(format!("a value held as {have:?}"))),
+        };
+        let held = self.json_reference(ty)?;
+        let value = match managed {
+            ManagedType::String => {
+                planning.request(super::QUOTE, Shape::Quote);
+                Value::String
+            }
+            // `object`, or a function's type: what it holds is whatever was
+            // put there.
+            ManagedType::Object(object) if !self.json_has_members(*object) => {
+                return planning.any(match held {
+                    Held::OrNull => Absent::Null,
+                    Held::OrUndefined => Absent::Undefined,
+                    Held::Present | Held::Erased { .. } => Absent::Impossible,
+                });
+            }
+            ManagedType::Object(object) => Value::Object {
+                dispatcher: self.json_dispatch(planning, *object)?,
+            },
+            ManagedType::Array(slot) => {
+                let element_ty = ty.and_then(|ty| self.json_element_type(ty));
+                let element = self.json_value(planning, slot, element_ty)?;
+                let writer = Named {
+                    name: format!("Array<{}>#json", element.key()),
+                    walks: element.walks(),
+                };
+                if writer.walks {
+                    planning.request_walk();
+                }
+                let have = (**slot).clone();
+                planning.request(&writer.name, Shape::Array { element, have });
+                Value::Array { writer }
+            }
+            ManagedType::Table(_, slot) => {
+                let element = self.json_entry(planning, slot)?;
+                let writer = Named {
+                    name: format!("Table<{}>#json", element.key()),
+                    walks: element.walks(),
+                };
+                if writer.walks {
+                    planning.request_walk();
+                }
+                planning.request(&writer.name, Shape::Table { element });
+                Value::Table { writer }
+            }
+            // None has an own enumerable property.
+            ManagedType::Map(..)
+            | ManagedType::Set(_)
+            | ManagedType::Promise(_)
+            | ManagedType::RegExp => Value::Empty,
+            ManagedType::Date => {
+                return Err(Why::refused(
+                    "a `Date`, which `JSON.stringify` writes through its `toJSON`",
+                ));
+            }
+            _ => return Err(Why::Refused(format!("a value held as {have:?}"))),
+        };
+        Ok(Plan { value, held })
+    }
+
+    /// Whether `ty` is an object type with members a writer can name.
+    fn json_has_members(&self, ty: TypeId) -> bool {
+        matches!(
+            self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind),
+            Some(TypeKind::Object { .. } | TypeKind::Tuple(_))
+        )
+    }
+
+    /// How a table's entry is written, where the table's values are `slot`:
+    /// each is read back erased, so its tag says which absence it holds.
+    fn json_entry(&mut self, planning: &mut Planning, slot: &HirType) -> Result<Plan, Why> {
+        let have = match slot {
+            HirType::Int { .. } => HirType::NUMBER,
+            other => other.clone(),
+        };
+        let plan = self.json_value(planning, &have, None)?;
+        Ok(match plan.value {
+            Value::Any { .. } => plan,
+            value => Plan {
+                value,
+                held: Held::Erased {
+                    have,
+                    nullable: true,
+                },
+            },
+        })
+    }
+
+    /// What a null pointer of checker type `ty` means: `null`, `undefined`,
+    /// or nothing. A reference that may be both is held erased, so a null
+    /// pointer that could be either does not arise; refused where it would.
+    fn json_reference(&self, ty: Option<TypeId>) -> Result<Held, Why> {
+        let Some(ty) = ty else {
+            return Ok(Held::OrNull);
+        };
+        match lower::absent_of_result(self.snapshot, ty) {
+            Absent::Null => Ok(Held::OrNull),
+            Absent::Undefined => Ok(Held::OrUndefined),
+            Absent::Impossible if lower::admits_absence(self.snapshot, ty) => Err(Why::refused(
+                "a reference that may be `null` or `undefined`, which one null pointer cannot \
+                 tell apart",
+            )),
+            Absent::Impossible => Ok(Held::Present),
+        }
+    }
+
+    /// An erased value of checker type `ty`. `T`, `T | null`, `T | undefined`
+    /// or all three, where every `T` is held alike, is the one kind its tag
+    /// leaves -- an optional property, or a union of absences with one kind.
+    /// Any other is written as whatever its tag says it is.
+    fn json_erased(&mut self, planning: &mut Planning, ty: Option<TypeId>) -> Result<Plan, Why> {
+        let members = match ty.map(|ty| (ty, self.snapshot.types.get(ty.0 as usize))) {
+            None => return planning.any(Absent::Impossible),
+            Some((ty, record)) => match record.map(|record| &record.kind) {
+                Some(TypeKind::Union(members)) => members.clone(),
+                _ => vec![ty],
+            },
+        };
+        let nullable = members.iter().any(|member| {
+            lower::absence_of_member(self.snapshot, *member) == Some(lower::Absence::Null)
+        });
+        let present: Vec<TypeId> = members
+            .into_iter()
+            .filter(|member| lower::absence_of_member(self.snapshot, *member).is_none())
+            .collect();
+        let Some((&first, rest)) = present.split_first() else {
+            return planning.any(Absent::Impossible);
+        };
+        let one = self
+            .represent(first)
+            .filter(|have| *have != HirType::Erased)
+            .filter(|have| {
+                rest.iter()
+                    .all(|member| self.represent(*member).as_ref() == Some(have))
+            });
+        let Some(have) = one else {
+            return planning.any(Absent::Impossible);
+        };
+        let inner = self.json_value(planning, &have, Some(first))?;
+        if inner.held != Held::Present || matches!(inner.value, Value::Any { .. }) {
+            return planning.any(Absent::Impossible);
+        }
+        Ok(Plan {
+            value: inner.value,
+            held: Held::Erased { have, nullable },
+        })
+    }
+
+    /// The element type of an array type, or of the array a `T[] | null` holds.
+    fn json_element_type(&self, ty: TypeId) -> Option<TypeId> {
+        let kind = |ty: TypeId| self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind);
+        let array = match kind(ty)? {
+            TypeKind::Union(members) => *members
+                .iter()
+                .find(|member| super::absence_of_member(self.snapshot, **member).is_none())?,
+            _ => ty,
+        };
+        match kind(array)? {
+            TypeKind::Array(element) => Some(*element),
+            _ => self
+                .snapshot
+                .type_arguments
+                .get(&array)
+                .and_then(|arguments| arguments.first())
+                .copied(),
+        }
+    }
+
+    /// The dispatcher for a value of static object type `face`, planned and
+    /// named: one arm per owner the source flow proves reaches the type
+    /// (`Families::structural_owners`), each the writer of that owner's own
+    /// layout -- an object's own properties are its layout's, whatever the
+    /// static type says, which is a lower bound. An object no arm matches
+    /// stops by name rather than be read at a layout it does not have.
+    fn json_dispatch(&mut self, planning: &mut Planning, face: TypeId) -> Result<Named, Why> {
+        if planning.walk
+            && let Some(direct) = self.json_direct(planning, face, Self::json_dispatch)?
+        {
+            return Ok(direct);
+        }
+        if !planning.walk && planning.walked.contains(&face) {
+            return Err(Why::Walks);
+        }
+        let layout = self
+            .layout_of(planning.at, face)
+            .map_or_else(|_| "Object".to_owned(), |layout| layout.name);
+        let mode = if planning.walk { "Walk" } else { "" };
+        let named = Named {
+            name: format!("{layout}#jsonOf{mode}{}", face.0),
+            walks: planning.walk,
+        };
+        match planning.faces.get(&face) {
+            // Met again while its own arms are planned: a recursive type,
+            // whose cycles only the walk finds.
+            Some(false) if !planning.walk => return Err(Why::Walks),
+            Some(_) => return Ok(named),
+            None => {}
+        }
+        planning.faces.insert(face, false);
+        // The type's own layout first: a literal written where the type is
+        // wanted is laid out as the type, interface or not.
+        let mut owners = vec![face];
+        let mut reaching = self.hierarchy.access_families.structural_owners(self, face);
+        reaching.sort_unstable();
+        owners.extend(reaching.into_iter().filter(|owner| *owner != face));
+        let mut arms = Vec::with_capacity(owners.len());
+        for &owner in &owners {
+            arms.push((owner, self.json_owner(planning, owner)?));
+        }
+        planning.faces.insert(face, true);
+        planning.dispatched.push(owners);
+        planning.request(
+            &named.name,
+            Shape::Dispatch {
+                owners: arms,
+                walks: named.walks,
+            },
+        );
+        Ok(named)
+    }
+
+    /// `plan` of `ty` without the walk, where it needs none, its writers
+    /// joining `planning`'s; `None` where it does need it.
+    fn json_direct(
+        &mut self,
+        planning: &mut Planning,
+        ty: TypeId,
+        plan: impl FnOnce(&mut Self, &mut Planning, TypeId) -> Result<Named, Why>,
+    ) -> Result<Option<Named>, Why> {
+        if planning.walked.contains(&ty) {
+            return Ok(None);
+        }
+        if let Some(named) = planning.direct.get(&ty) {
+            return Ok(Some(named.clone()));
+        }
+        let mut direct = Planning::new(planning.at, false, std::mem::take(&mut planning.walked));
+        let planned = plan(self, &mut direct, ty)
+            .and_then(|named| self.json_told_apart(&direct).map(|()| named));
+        planning.walked = std::mem::take(&mut direct.walked);
+        match planned {
+            Ok(named) => {
+                for (name, shape) in direct.writers {
+                    planning.request(&name, shape);
+                }
+                planning.direct.insert(ty, named.clone());
+                Ok(Some(named))
+            }
+            Err(Why::Walks) => {
+                planning.walked.insert(ty);
+                Ok(None)
+            }
+            Err(refused) => Err(refused),
+        }
+    }
+
+    /// Two owners laid out alike are one layout once objects merge, and a
+    /// layout test cannot tell them apart; they must write alike.
+    fn json_told_apart(&self, planning: &Planning) -> Result<(), Why> {
+        for owners in &planning.dispatched {
+            let written: Vec<_> = owners
+                .iter()
+                .filter_map(|owner| {
+                    let (_, had) = planning.owners.get(owner)?;
+                    had.as_ref()
+                        .map(|(layout, members)| (*owner, layout, members))
+                })
+                .collect();
+            for (at, (owner, layout, members)) in written.iter().enumerate() {
+                if let Some((other, ..)) = written[..at].iter().find(|(_, laid, wrote)| {
+                    laid.same_shape(&layout.fields, &layout.methods, layout.base)
+                        && !same_members(wrote, members)
+                }) {
+                    return Err(Why::Refused(format!(
+                        "objects of two types laid out alike that write differently ({} and {})",
+                        lower::describe(self.snapshot, *other),
+                        lower::describe(self.snapshot, *owner)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The writer of an object laid out as `owner`, planned and named.
+    fn json_owner(&mut self, planning: &mut Planning, owner: TypeId) -> Result<Named, Why> {
+        if let Some((named, _)) = planning.owners.get(&owner) {
+            return Ok(named.clone());
+        }
+        let layout = self.layout_of(planning.at, owner).map_err(|refused| {
+            Why::Refused(format!(
+                "an object whose layout is refused: {}",
+                refused.message
+            ))
+        })?;
+        let named = |walks: bool| Named {
+            name: format!(
+                "{}#json{}{}",
+                layout.name,
+                if walks { "Walk" } else { "" },
+                owner.0
+            ),
+            walks,
+        };
+        planning.owners.insert(owner, (named(planning.walk), None));
+        let tuple = crate::hir::is_tuple_layout_name(&layout.name);
+        let members = if tuple {
+            self.json_positions(planning, owner, &layout)?
+        } else {
+            self.json_members(planning, owner, &layout)?
+        };
+        // Objects none of whose members needs the walk take no part in one.
+        let named = named(members.iter().any(|member| member.plan.walks()));
+        if named.walks {
+            planning.request_walk();
+        }
+        planning.request(
+            &named.name,
+            Shape::Object {
+                ty: owner,
+                members: members.clone(),
+                tuple,
+                constructor: self.json_constructor(owner, tuple),
+                walks: named.walks,
+            },
+        );
+        planning
+            .owners
+            .insert(owner, (named.clone(), Some((layout, members))));
+        Ok(named)
+    }
+
+    /// The name of the constructor V8 names in a cycle's message.
+    fn json_constructor(&self, owner: TypeId, tuple: bool) -> String {
+        if tuple {
+            return "Array".to_owned();
+        }
+        self.hierarchy
+            .name
+            .get(&owner)
+            .and_then(|name| self.name_of_type(owner).or(Some(name.as_str())))
+            .unwrap_or("Object")
+            .to_owned()
+    }
+
+    /// A tuple's positions, which JSON writes as an array's elements.
+    fn json_positions(
+        &mut self,
+        planning: &mut Planning,
+        owner: TypeId,
+        layout: &Layout,
+    ) -> Result<Vec<Member>, Why> {
+        let fixed = match self.snapshot.types.get(owner.0 as usize).map(|r| &r.kind) {
+            Some(TypeKind::Tuple(tuple)) => {
+                tuple.elements.len() == layout.fields.len()
+                    && tuple
+                        .element_flags
+                        .iter()
+                        .all(|flag| *flag == TupleElementKind::Required)
+            }
+            _ => false,
+        };
+        if !fixed {
+            return Err(Why::refused(
+                "a tuple whose length its type does not fix, which JSON writes as long as it is",
+            ));
+        }
+        let mut members = Vec::with_capacity(layout.fields.len());
+        for (index, field) in layout.fields.iter().enumerate() {
+            let plan = self
+                .json_value(planning, &field.ty, None)
+                .map_err(|why| why.within(&format!("in the element {index}")))?;
+            members.push(Member {
+                key: String::new(),
+                name: index.to_string(),
+                field: u32::try_from(index).unwrap_or(u32::MAX),
+                ty: field.ty.clone(),
+                plan,
+            });
+        }
+        Ok(members)
+    }
+
+    /// An object's members in the order `JSON.stringify` writes them.
+    fn json_members(
+        &mut self,
+        planning: &mut Planning,
+        object: TypeId,
+        layout: &Layout,
+    ) -> Result<Vec<Member>, Why> {
+        if lower::interfaces::property(
+            self.snapshot,
+            object,
+            &nts_semantic_schema::PropertyKey::Name("toJSON".to_owned()),
+        )
+        .is_some()
+        {
+            return Err(Why::refused(
+                "an object with a `toJSON` member, which `JSON.stringify` calls",
+            ));
+        }
+        let mut names: Vec<String> = layout
+            .fields
+            .iter()
+            .filter_map(|f| f.name.public_name().map(str::to_owned))
+            .collect();
+        names.sort();
+        if self.written_order.disputed.contains(&names) {
+            return Err(Why::Refused(format!(
+                "an object whose literals write its keys `{}` in more than one order, where one \
+                 writer has one",
+                names.join("`, `")
+            )));
+        }
+        let enumerable = self.enumerable_fields(object, layout);
+        // Literals agreeing on the whole set is enough for a type whose every
+        // property is always there. One with an optional property is also
+        // built by literals that omit it, each a subset in its own order.
+        let mut literal_order_checked = false;
+        let mut members = Vec::new();
+        for (index, _) in lower::property_order(enumerable.iter().map(|(_, name)| name.as_str())) {
+            let (enumerated, name) = &enumerable[index];
+            let slot = match enumerated {
+                Enumerated::Slot(slot) => *slot,
+                // A function, which JSON omits.
+                Enumerated::Method => continue,
+                Enumerated::Getter => {
+                    return Err(Why::Refused(format!(
+                        "an object with a getter `{name}`, which `JSON.stringify` calls"
+                    )));
+                }
+            };
+            let Some(property) = lower::interfaces::property(
+                self.snapshot,
+                object,
+                &nts_semantic_schema::PropertyKey::Name(name.clone()),
+            ) else {
+                return Err(Why::Refused(format!(
+                    "the member `{name}`, which has no property type"
+                )));
+            };
+            if property.kind != MemberKind::Field {
+                return Err(Why::Refused(format!(
+                    "the member `{name}`, which is not a field"
+                )));
+            }
+            if self.added_keys.deleted.contains(name) {
+                return Err(Why::Refused(format!(
+                    "the property `{name}`, which the program deletes, and a write after that \
+                     puts last"
+                )));
+            }
+            let constructed = self.defined_at_construction(property)
+                || property.declaration.is_some_and(|declaration| {
+                    self.kind_of(declaration) == Some(syntax::PARAMETER)
+                });
+            if property.optional && !constructed {
+                if self.added_keys.unknown {
+                    return Err(Why::Refused(format!(
+                        "the optional property `{name}`, where the program adds properties it does \
+                         not name (`Object.defineProperty`, `Reflect.set`)"
+                    )));
+                }
+                if self.added_keys.assigned.contains(name) {
+                    return Err(Why::Refused(format!(
+                        "the optional property `{name}`, which the program assigns where it may \
+                         be absent, and JavaScript then puts it last"
+                    )));
+                }
+                if !literal_order_checked {
+                    self.json_literal_orders(layout)?;
+                    literal_order_checked = true;
+                }
+            }
+            let property_ty = property.ty;
+            let is_function = matches!(
+                self.snapshot
+                    .types
+                    .get(property_ty.0 as usize)
+                    .map(|r| &r.kind),
+                Some(TypeKind::Function(_))
+            );
+            if is_function {
+                continue;
+            }
+            let field = &layout.fields[slot];
+            let ty = field.ty.clone();
+            let plan = self
+                .json_value(planning, &ty, Some(property_ty))
+                .map_err(|why| why.within(&format!("in the member `{name}`")))?;
+            members.push(Member {
+                key: format!("{}:", quoted(name)),
+                name: name.clone(),
+                field: u32::try_from(slot).unwrap_or(u32::MAX),
+                ty,
+                plan,
+            });
+        }
+        Ok(members)
+    }
+
+    /// Every literal writing a subset of the layout's keys writes them in the
+    /// layout's order, so an object a literal made without its optional
+    /// properties holds the rest as the writer writes them. By name, over
+    /// every literal in the program: a literal of another type with the same
+    /// names counts too, which refuses more than it must and never less.
+    fn json_literal_orders(&self, layout: &Layout) -> Result<(), String> {
+        let position = |name: &str| {
+            layout
+                .fields
+                .iter()
+                .position(|field| field.name.is_name(name))
+        };
+        let within = |names: &[String]| names.iter().all(|name| position(name).is_some());
+        if let Some(disputed) = self
+            .written_order
+            .disputed
+            .iter()
+            .find(|names| within(names))
+        {
+            return Err(format!(
+                "an object whose literals write its keys `{}` in more than one order",
+                disputed.join("`, `")
+            ));
+        }
+        for (names, written) in &self.written_order.agreed {
+            if !within(names) {
+                continue;
+            }
+            // Array-index keys come first whatever the order, so only the
+            // others have one to keep.
+            let order: Vec<usize> = lower::property_order(written.iter().map(String::as_str))
+                .into_iter()
+                .filter(|(_, name)| name.parse::<u32>().map_or(true, |i| i.to_string() != *name))
+                .filter_map(|(_, name)| position(&name))
+                .collect();
+            if order.windows(2).any(|pair| pair[0] > pair[1]) {
+                return Err(format!(
+                    "an object some literal writes as `{}`, in an order other than its layout's",
+                    written.join("`, `")
+                ));
+            }
+        }
+        Ok(())
+    }
+}

@@ -1067,6 +1067,11 @@ fn math_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         "nts_str_normalize" => (NORMALIZE_COMPAT, "normalize", STRING_D_TO_STRING),
         "nts_str_to_locale_lower_case" => (LOCALE_CASE, "lower", STRING_D_TO_STRING),
         "nts_str_to_locale_upper_case" => (LOCALE_CASE, "upper", STRING_D_TO_STRING),
+        "nts_json_indent" => (
+            types::JSON,
+            "indent",
+            "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+        ),
         "nts_casing_of_locale" => (LOCALE_CASE, "ofLocale", "(Ljava/lang/String;)D"),
         "nts_casing_of_host" => (LOCALE_CASE, "ofHost", "()D"),
         "nts_str_normalization_form" => (RUNTIME, "strNormalizationForm", "(Ljava/lang/String;)D"),

@@ -6,7 +6,7 @@
 //
 // # Why this is a separate blocker from the other promise ones
 //
-// `blockers/a-promise-that-settles-from-a-callback` is about *constructing* a
+// `programs/a-promise-resolving-function-as-a-value` is about *constructing* a
 // promise in TypeScript, and this is about *exporting* one. They are opposite
 // sides of the same boundary and nothing links them:
 //

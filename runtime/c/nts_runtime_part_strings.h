@@ -373,6 +373,17 @@ static inline NtsString *nts_str_allocate_total(uint64_t length, int wide) {
   return nts_str_raw((uint32_t)length, wide != 0);
 }
 
+/* Descriptor printing uses the storage check. A source join supplies its own
+ * semantic limit, past which it answers the refused string, which the program
+ * turns into a catchable RangeError. */
+static inline NtsString *nts_str_join_allocation(uint64_t total, int wide,
+                                                 uint32_t limit) {
+  if (limit != UINT32_MAX && total > limit) {
+    return NULL;
+  }
+  return nts_str_allocate_total(total, wide);
+}
+
 /* The emitters supply one scalar descriptor per part. ThinLTO can specialize
  * each fill to its part and width without importing a variable-arity loop. */
 NtsString *nts_str_concat_alloc(uint64_t length, int wide) {

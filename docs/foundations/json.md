@@ -23,6 +23,27 @@ unchanged (`compiler/core/src/hir/lower/json.rs`):
 Each concatenation becomes an append in place, so the output is one string,
 written once.
 
+**What the type leaves open is asked of the value.** An erased value (`any`,
+`unknown`, a union of unlike members) and a recursive type are written by a
+walk (`json/walk.rs`), which joins the same writers:
+
+- the walk asks an erased value for its kind, and an object for its layout;
+  each layout the program can erase has the writer its static type would use,
+  so an object is written by one rule however it is reached;
+- one array holds what the walk knows: the containers it is inside, by which a
+  cycle is found and named in V8's words, and a failure, which every writer
+  passes on and the call throws;
+- a value no type asks this of pays nothing: a writer that meets no erased and
+  no recursive value takes no such array.
+
+**An indent** (`JSON.stringify(x, null, 2)`) opens up the compact text in one
+runtime pass (`nts_json_indent`): the grammar alone places every line break, so
+the writers know nothing of it.
+
+**Refused by name,** in the program or, where only the value says so, when the
+walk meets it: a replacer, `toJSON` and with it `Date`, a getter, and an object
+whose key order its layout does not hold.
+
 ## Reading: `JSON.parse`
 
 **`JSON.parse(text) as T`**, `T` a plain object type, is a parser the compiler

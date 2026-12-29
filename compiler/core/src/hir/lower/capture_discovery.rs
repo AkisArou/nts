@@ -6,10 +6,10 @@ use super::snapshot_queries::{binding_parents, names_a_member};
 use super::{
     A_GENERIC_DECLARATION_READING_THIS, ClassCopy, FuncBuilder, HirType, LoweringSnapshot, NodeId,
     NodeKind, Retyped, SemanticSnapshot, Structural, SymbolFlags, SymbolId, SymbolRecord,
-    THIS_CAPTURE, Then, TypeId, binds_its_own_this, declaration_initializer, initialization,
-    is_generic_function, is_static_member, names_a_body, names_only_a_type_parameter,
-    parameter_entries, reads_a_name, retyped_symbols_of, settler_symbols, signature_key, syntax,
-    the_function_of,
+    THIS_CAPTURE, Then, TypeId, binds_its_own_this, declaration_initializer, executor_parameters,
+    initialization, is_generic_function, is_static_member, names_a_body,
+    names_only_a_type_parameter, parameter_entries, reads_a_name, retyped_symbols_of,
+    signature_key, syntax, the_function_of,
 };
 
 /// How many parameters the erased entry takes: the widest closure in the program.
@@ -160,7 +160,12 @@ pub(super) enum ClosureSource {
     /// One of the resolving functions a [`Self::Job`] makes. The node is the
     /// `then` parameter it is passed as, whose function type is its
     /// signature -- so the `then` that calls it calls exactly what it built.
-    Resolving { rejects: bool },
+    Resolving {
+        rejects: bool,
+        /// Or one an executor's parameter names, where something reads it as a
+        /// value. The node is that parameter.
+        executor: bool,
+    },
     /// The reaction a `.then`, `.catch` or `.finally` on a promise subscribes:
     /// the specification's `PromiseReaction` pair and the `NewPromiseReactionJob`
     /// that runs it, as one closure. The node is the call. See [`reactions`](super::reactions).
@@ -853,7 +858,12 @@ pub(super) fn collect_closures(
     readers: &initialization::PrivateReaders,
 ) -> Vec<ClosureInfo> {
     let probe = FuncBuilder::probe(snapshot);
-    let settlers = settler_symbols(snapshot, &probe);
+    let executors = executor_parameters(snapshot, &probe);
+    let settlers = executors
+        .iter()
+        .filter(|parameter| !parameter.is_a_value)
+        .map(|parameter| (parameter.symbol, parameter.rejects))
+        .collect();
 
     let assigned = assigned_anywhere(snapshot, &probe);
     // Before the loop, because `reached_by_name` consults it for every name any
@@ -917,6 +927,18 @@ pub(super) fn collect_closures(
     }
 
     collect_function_values(snapshot, &probe, &mut closures);
+    closures.extend(
+        executors
+            .iter()
+            .filter(|parameter| parameter.is_a_value)
+            .map(|parameter| ClosureInfo {
+                source: ClosureSource::Resolving {
+                    rejects: parameter.rejects,
+                    executor: true,
+                },
+                ..ClosureInfo::as_written(parameter.node)
+            }),
+    );
     closures.extend(literal_environments);
     closures
 }

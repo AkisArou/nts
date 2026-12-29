@@ -769,6 +769,70 @@ public final class NtsJson {
         out.append('"');
     }
 
+    /**
+     * {@code text}, compact JSON, with {@code gap} at every level, or null past
+     * {@code limit}: {@code nts_json_indent}. The grammar alone places every
+     * line break, so what the writers made is read once and copied in runs.
+     */
+    public static String indent(String text, String gap, int limit) {
+        if (gap.isEmpty()) { return text; }
+        int length = text.length();
+        StringBuilder out = new StringBuilder(length + (length >> 1));
+        int depth = 0;
+        int copied = 0;
+        int at = 0;
+        while (at < length) {
+            char unit = text.charAt(at);
+            if (unit == '"') {
+                at = stringEnd(text, at);
+                continue;
+            }
+            if (unit == '}' || unit == ']') {
+                out.append(text, copied, at);
+                copied = at++;
+                if (!lineBreak(out, gap, --depth, limit)) { return null; }
+                continue;
+            }
+            at++;
+            if (unit == '{' || unit == '[') {
+                char next = text.charAt(at);
+                if (next == '}' || next == ']') {
+                    at++;
+                    continue;
+                }
+                depth++;
+            } else if (unit != ',' && unit != ':') {
+                continue;
+            }
+            out.append(text, copied, at);
+            copied = at;
+            if (unit == ':') {
+                out.append(' ');
+            } else if (!lineBreak(out, gap, depth, limit)) {
+                return null;
+            }
+        }
+        if ((long) out.length() + (length - copied) > limit) { return null; }
+        return out.append(text, copied, length).toString();
+    }
+
+    /** The unit after the string that opens at {@code at}. */
+    private static int stringEnd(String text, int at) {
+        for (at++;; at++) {
+            char unit = text.charAt(at);
+            if (unit == '"') { return at + 1; }
+            if (unit == '\\') { at++; }
+        }
+    }
+
+    /** A line break and {@code depth} gaps, or false past {@code limit}. */
+    private static boolean lineBreak(StringBuilder out, String gap, int depth, int limit) {
+        if (out.length() + 1L + (long) gap.length() * depth > limit) { return false; }
+        out.append('\n');
+        for (int level = 0; level < depth; level++) { out.append(gap); }
+        return true;
+    }
+
     private static String kindName(double kind) {
         switch ((int) kind) {
             case OBJECT: return "an object";

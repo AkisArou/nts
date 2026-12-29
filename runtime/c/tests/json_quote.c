@@ -259,6 +259,22 @@ static uint16_t wide_unit(void) {
   return edges[draw(sizeof edges / sizeof edges[0])];
 }
 
+/* Whether `text` opened up by `gap` is `expected`, exactly at the limit and
+ * refused one unit below it. */
+static bool opens(const char *text, const char *gap, const char *expected) {
+  NtsString *from = ascii(text);
+  NtsString *with = ascii(gap);
+  const uint32_t length = (uint32_t)strlen(expected);
+  NtsString *out = nts_json_indent(from, with, length);
+  const bool same =
+      says(out, expected) &&
+      nts_json_indent(from, with, length - 1u) == NTS_REFUSED_STRING;
+  nts_release(out);
+  nts_release(with);
+  nts_release(from);
+  return same;
+}
+
 int main(void) {
   char what[160];
 
@@ -543,5 +559,28 @@ int main(void) {
   }
 
   printf("%s\n", failures ? "FAILED" : "json quote checks passed");
+  /* 25.5.2's space. */
+  check("an indent opens each level",
+        opens("{\"a\":[1,{\"b\":2}]}", "  ",
+              "{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    }\n  ]\n}"));
+  check("empty containers stay closed",
+        opens("[{},[],[[]]]", "-", "[\n-{},\n-[],\n-[\n--[]\n-]\n]"));
+  check("nothing inside a string is touched",
+        opens("[\"{,:]\\\"[\",\"\\\\\"]", " ",
+              "[\n \"{,:]\\\"[\",\n \"\\\\\"\n]"));
+  check("a primitive has no level", opens("\"a,b\"", " ", "\"a,b\""));
+  check("no gap leaves the text", opens("{\"a\":[1]}", "", "{\"a\":[1]}"));
+  {
+    const uint16_t arrow[] = {0x2192};
+    NtsString *from = ascii("[1]");
+    NtsString *with = made(arrow, 1, 1);
+    NtsString *out = nts_json_indent(from, with, UINT32_MAX);
+    const uint16_t expected[] = {'[', '\n', 0x2192, '1', '\n', ']'};
+    check("a wide gap widens the text", holds(out, expected, 6));
+    nts_release(out);
+    nts_release(with);
+    nts_release(from);
+  }
+
   return failures ? 1 : 0;
 }

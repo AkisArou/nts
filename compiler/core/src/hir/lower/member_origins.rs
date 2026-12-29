@@ -452,8 +452,8 @@ fn closure_sources(
                 calls: super::Then::Function,
                 ..
             } => Kind::ThenFunction,
-            super::ClosureSource::Resolving { rejects: false } => Kind::Resolve,
-            super::ClosureSource::Resolving { rejects: true } => Kind::Reject,
+            super::ClosureSource::Resolving { rejects: false, .. } => Kind::Resolve,
+            super::ClosureSource::Resolving { rejects: true, .. } => Kind::Reject,
             super::ClosureSource::Reaction => Kind::Reaction,
             super::ClosureSource::ModuleJob { .. } => Kind::ModuleJob,
             super::ClosureSource::Bound => Kind::Bound,

@@ -1,9 +1,9 @@
 //! Construct and settle promises and capabilities, including static combinators and the foreign rejection helper.
 
 use super::{
-    Absent, ArrayFill, AsyncResult, Copy, Diagnostic, Facts, Func, FuncBuilder, HirType,
-    LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NO_FOREIGN, NodeId, NodeKind, OpKind,
-    Param, ParamShape, SemanticSnapshot, Shared, Terminator, TypeKind, ValueId,
+    Absent, ArrayFill, AsyncResult, ClosureSource, Copy, Diagnostic, Facts, Func, FuncBuilder,
+    HirType, LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NO_FOREIGN, NodeId, NodeKind,
+    OpKind, Param, ParamShape, SemanticSnapshot, Shared, Terminator, TypeKind, ValueId,
     call_site::CallSite, provided, representation, syntax,
 };
 
@@ -27,23 +27,37 @@ pub(super) fn erased_promise() -> HirType {
     HirType::Managed(ManagedType::Promise(Box::new(HirType::Erased)))
 }
 
-/// Every symbol naming a `new Promise` executor's `resolve` or `reject`, and
-/// which of the two it is.
+/// An executor's `resolve` or `reject` parameter.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExecutorParameter {
+    /// The parameter, whose function type is the signature a value of it has.
+    pub(super) node: NodeId,
+    pub(super) symbol: u32,
+    /// `reject` rather than `resolve`: position decides, exactly as
+    /// [`FuncBuilder::lower_new_promise`] decides it.
+    pub(super) rejects: bool,
+    /// Whether something reads it other than to call it, so that it is a
+    /// function object: a [`ClosureSource::Resolving`] made where the executor
+    /// starts. A name that is only called has no value at all, and each call is
+    /// the settle it stands for, also from a closure that captures it
+    /// ([`Capture::settles`](super::Capture::settles)).
+    pub(super) is_a_value: bool,
+}
+
+/// Every parameter of an executor written at its `new Promise`.
 ///
 /// Wanted by [`collect_closures`](super::collect_closures) rather than by lowering, for the reason
 /// [`Capture::settles`](super::Capture::settles) gives: the closure table is built once and cloned, so
 /// this has to be known before any body is lowered.
 ///
-/// `Promise.withResolvers` settlers are deliberately **not** here. They are
-/// settlers too and a closure capturing one refuses identically, but nothing in
-/// the corpus writes that, and a name list that covers a shape no program uses
-/// is a claim with no evidence behind it. The refusal names the construct, so
-/// the day one appears it says so.
-pub(super) fn settler_symbols(
+/// `Promise.withResolvers` settlers are deliberately **not** here: nothing in
+/// the corpus uses one as a value or captures one, and the refusal names the
+/// construct, so the day one appears it says so.
+pub(super) fn executor_parameters(
     snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
-) -> rustc_hash::FxHashMap<u32, bool> {
-    let mut found = rustc_hash::FxHashMap::default();
+) -> Vec<ExecutorParameter> {
+    let mut found: Vec<ExecutorParameter> = Vec::new();
     for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
         let Some(site) = probe.invocation(id).filter(|site| site.construct) else {
@@ -55,47 +69,56 @@ pub(super) fn settler_symbols(
         {
             continue;
         }
-        // **`arguments_of`, not the remaining children.** `new Promise<number>(
-        // (resolve, reject) => ...)` carries its type argument as a child too,
-        // so the first thing after the callee is `number` and the arrow is
-        // never reached. The first version of this walked raw children, found
-        // no executor in any program, and every capture came back `settles:
-        // None` -- a silent miss, because a settler that is not marked simply
-        // takes the refusal it took before.
-        //
-        // `lower_new_promise` reads the executor the same way, which is the
-        // point: two derivations of "which argument is the executor" would
-        // disagree exactly here.
-        let arguments = site.arguments(probe);
-        let Some(executor) = arguments.first().copied() else {
+        // `arguments_of`, not the remaining children, whose first is the type
+        // argument of `new Promise<number>(...)`.
+        let Some(executor) = site.arguments(probe).first().copied() else {
             continue;
         };
         if probe.kind_of(executor) != Some(syntax::ARROW_FUNCTION) {
             continue;
         }
-        // Position decides which is which, exactly as `lower_new_promise`
-        // decides it: `rejects: at == 1`. One derivation would be better than
-        // two, and this is the cheaper half to keep honest -- the two are
-        // checked against each other by `a-promise-settler-captured-by-a-closure`
-        // answering with the right word.
         let parameters = probe
             .children(executor)
             .into_iter()
             .filter(|child| probe.kind_of(*child) == Some(syntax::PARAMETER));
-        for (at, parameter) in parameters.enumerate() {
-            let Some(name) = probe
-                .children(parameter)
-                .into_iter()
-                .find(|field| probe.kind_of(*field) == Some(syntax::IDENTIFIER))
-            else {
-                continue;
-            };
-            if let Some(symbol) = probe.node(name).symbol {
-                found.insert(symbol.0, at == 1);
+        for (at, node) in parameters.enumerate() {
+            let symbol = parameter_name(probe, node).and_then(|name| probe.node(name).symbol);
+            if let Some(symbol) = symbol {
+                found.push(ExecutorParameter {
+                    node,
+                    symbol: symbol.0,
+                    rejects: at == 1,
+                    is_a_value: false,
+                });
             }
         }
     }
+    if found.is_empty() {
+        return found;
+    }
+    let mut read = rustc_hash::FxHashSet::default();
+    for (index, node) in snapshot.nodes.iter().enumerate() {
+        let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
+        if node.kind == NodeKind::Syntax(syntax::IDENTIFIER)
+            && let Some(symbol) = node.symbol
+            && !probe.is_callee(id)
+            && node.parent.and_then(|parent| probe.kind_of(parent)) != Some(syntax::PARAMETER)
+        {
+            read.insert(symbol.0);
+        }
+    }
+    for parameter in &mut found {
+        parameter.is_a_value = read.contains(&parameter.symbol);
+    }
     found
+}
+
+/// The name a parameter declares, where it is one name.
+fn parameter_name(probe: &FuncBuilder, parameter: NodeId) -> Option<NodeId> {
+    probe
+        .children(parameter)
+        .into_iter()
+        .find(|field| probe.kind_of(*field) == Some(syntax::IDENTIFIER))
 }
 
 /// The C name a host rejects a promise with ([`FuncBuilder::lower_reject_error`]).
@@ -195,21 +218,25 @@ impl FuncBuilder<'_> {
     /// arrived at from the declaration rather than from a value, because the
     /// body's builder has no value in hand.
     pub(super) fn settler_promise_type(&self, name: NodeId) -> Option<HirType> {
-        // Bounded at 64 like every other parent walk here, and not at 8: the
-        // read is inside a *nested* closure, so the chain to the
-        // `NewExpression` runs call -> if -> block -> arrow -> declaration ->
-        // block -> arrow -> new, and a program with one more `if` around it is
-        // longer still. Eight hops missed the shape this exists for.
-        let mut at = self.node(name).parent;
-        for _ in 0..64 {
-            let here = at?;
-            if self.kind_of(here) == Some(syntax::NEW_EXPRESSION) {
-                let ty = self.type_of(here)?;
-                return matches!(ty, HirType::Managed(ManagedType::Promise(_))).then_some(ty);
-            }
-            at = self.node(here).parent;
-        }
-        None
+        // From the declaration rather than from the read, which may stand in
+        // a `new` of its own: `new Timer(() => resolve())`.
+        let symbol = self.node(name).symbol?;
+        let parameter = self
+            .snapshot
+            .symbols
+            .get(symbol.0 as usize)?
+            .declarations
+            .iter()
+            .copied()
+            .find(|declaration| self.kind_of(*declaration) == Some(syntax::PARAMETER))?;
+        self.executor_promise_type(parameter)
+    }
+
+    /// The type of the promise an executor's parameter settles.
+    pub(super) fn executor_promise_type(&self, parameter: NodeId) -> Option<HirType> {
+        let constructed = self.ancestor(parameter, syntax::NEW_EXPRESSION)?;
+        self.type_of(constructed)
+            .filter(|ty| matches!(ty, HirType::Managed(ManagedType::Promise(_))))
     }
 
     pub(super) fn lower_promise_static(
@@ -612,6 +639,15 @@ impl FuncBuilder<'_> {
                 origin,
             ));
         }
+        // **An erased value may be a promise too**, which only it says: what a
+        // resolving function is called with is `T | PromiseLike<T>`. Where the
+        // payload is erased as well, `nts_promise_resolve_value` asks it.
+        if let Some(value) = value
+            && self.values[value.0 as usize].ty == HirType::Erased
+            && result.payload != HirType::Erased
+        {
+            return self.settle_erased(id, result, value);
+        }
         // **Then a thenable**, which is the other half of the specification's
         // resolve procedure: it reads `then` off whatever it is given, and
         // where there is one, the promise follows it instead of holding it.
@@ -621,6 +657,53 @@ impl FuncBuilder<'_> {
             return Ok(settled);
         }
         self.fulfil(id, result, value)
+    }
+
+    /// Settle a promise whose payload is not erased with a value that is: one
+    /// that is a promise is adopted, at the payload the types say it has.
+    fn settle_erased(
+        &mut self,
+        id: NodeId,
+        result: &AsyncResult,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let is_promise =
+            self.runtime_call("nts_is_promise", vec![value], HirType::Bool, origin.clone());
+        let (adopts, settles, join) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: is_promise,
+            then_target: adopts,
+            then_args: Vec::new(),
+            else_target: settles,
+            else_args: Vec::new(),
+        });
+        self.switch_to(adopts);
+        let inner = self.push(
+            OpKind::unerase(value),
+            HirType::Managed(ManagedType::Promise(Box::new(result.payload.clone()))),
+            origin.clone(),
+        );
+        self.runtime_call(
+            "nts_promise_adopt",
+            vec![result.promise, inner],
+            HirType::Void,
+            origin.clone(),
+        );
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(settles);
+        if self.settle_through_thenables(id, result, value)?.is_none() {
+            self.fulfil(id, result, Some(value))?;
+        }
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        Ok(self.push(OpKind::ConstUndefined, HirType::Void, origin))
     }
 
     /// Settle with what is neither a promise nor a thenable: the
@@ -804,6 +887,7 @@ impl FuncBuilder<'_> {
         // nested inside another one rebinds the same names, and the outer
         // meanings have to come back when it ends.
         let outer = self.settlers.clone();
+        self.bind_resolving_functions(executor, &names, promise)?;
         for (at, symbol) in names.into_iter().enumerate() {
             self.settlers.insert(
                 symbol,
@@ -824,6 +908,42 @@ impl FuncBuilder<'_> {
         lowered?;
 
         Ok(promise)
+    }
+
+    /// The executor's parameters that something reads as values, each bound to
+    /// its resolving function: made once, as the executor starts, so every
+    /// read is the same function object.
+    fn bind_resolving_functions(
+        &mut self,
+        executor: NodeId,
+        names: &[u32],
+        promise: ValueId,
+    ) -> Result<(), Diagnostic> {
+        let parameters: Vec<NodeId> = self
+            .children(executor)
+            .into_iter()
+            .filter(|child| self.kind_of(*child) == Some(syntax::PARAMETER))
+            .collect();
+        for (parameter, symbol) in parameters.into_iter().zip(names) {
+            let Some(index) = self.capture_index(parameter, |source| {
+                matches!(source, ClosureSource::Resolving { executor: true, .. })
+            }) else {
+                continue;
+            };
+            let origin = self.origin(parameter);
+            let held = self.erased(promise, Absent::Impossible, &origin);
+            let held = self.push(OpKind::unerase(held), erased_promise(), origin.clone());
+            // An executor's pair is the promise's first: `nts_promise_claim`.
+            let pair = self.push(OpKind::ConstInt(0), PAIR, origin.clone());
+            let function = self.resolving_function(index, held, pair, &origin);
+            // At the parameter's own type, which is what a read of it is.
+            let ty = self
+                .type_of(parameter)
+                .ok_or_else(|| self.unrepresentable(parameter, "an executor's parameter"))?;
+            let function = self.coerce(function, &ty, parameter)?;
+            self.bindings.insert(*symbol, function);
+        }
+        Ok(())
     }
 
     /// `resolve(v)` or `reject(e)` inside a `new Promise` executor.

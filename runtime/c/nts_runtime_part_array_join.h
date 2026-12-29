@@ -56,17 +56,6 @@ static void nts_join_put(NtsString *out, uint32_t offset, const char *from,
   }
 }
 
-/* Descriptor printing uses the storage check. A source join supplies its own
- * semantic limit, past which it answers the refused string, which the program
- * turns into a catchable RangeError. */
-static inline NtsString *nts_str_join_allocation(uint64_t total, int wide,
-                                                 uint32_t limit) {
-  if (limit != UINT32_MAX && total > limit) {
-    return NULL;
-  }
-  return nts_str_allocate_total(total, wide);
-}
-
 /* `join`, on an array of numbers.
  *
  * The same two passes `nts_array_join_str` takes and one difference that

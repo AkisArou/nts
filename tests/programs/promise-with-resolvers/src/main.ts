@@ -1,10 +1,9 @@
 // `Promise.withResolvers()`, the deferred pattern.
 //
-// `tests/programs/promise-constructor` refuses `new Promise(r => { saved = r })` --
-// a `resolve` used as a value rather than called -- and says it needs a real
-// closure over the promise. This is the same pattern with a standard spelling,
-// and it needs no closure either, for a reason that is about the *type* rather
-// than about the syntax.
+// `new Promise(r => { saved = r })` makes `r` a real closure over the promise
+// (`tests/programs/a-promise-resolving-function-as-a-value`). This is the same
+// pattern with a standard spelling, and it needs no closure, for a reason that
+// is about the *type* rather than about the syntax.
 //
 // `PromiseWithResolvers<T>` is `{ promise, resolve, reject }` and holds nothing
 // besides the promise: `resolve` and `reject` are the two settles the runtime

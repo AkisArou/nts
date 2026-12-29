@@ -1669,6 +1669,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_json_indent",
+        BOUNDED_JOIN_PARAMETERS,
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_json_number",
         Some(&[None, None, Some(HirType::Float { bits: 64 })]),
         Some(HirType::Float { bits: 64 }),
@@ -4199,6 +4205,7 @@ fn returns_acyclic_string(name: &str) -> bool {
             | "nts_array_join_str_bounded"
             | "nts_array_join_num_bounded"
             | "nts_view_join_bounded"
+            | "nts_json_indent"
             | "nts_json_quote"
             | "nts_json_syntax_message"
             | "nts_json_string"
@@ -4372,6 +4379,7 @@ pub fn keeps(name: &str) -> Option<&'static [usize]> {
         // `nts_map_next` / `nts_map_key_at` walk they replace never made the
         // table escape.
         "nts_concat"
+        | "nts_json_indent"
         | "nts_json_quote"
         | "nts_json_first_escape"
         // A typed `JSON.parse`'s scan and reads: text, tape and keys read,
@@ -4894,6 +4902,7 @@ pub const CONSUMES_STRING: &[&str] = &[
 pub const MAKES_A_LEAF_STRING: &[&str] = &[
     "nts_bigint_to_string",
     "nts_bool_to_string",
+    "nts_json_indent",
     "nts_json_quote",
     "nts_number_to_string",
     "nts_str_at",

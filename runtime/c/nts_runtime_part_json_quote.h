@@ -440,3 +440,115 @@ NtsString *nts_str_concat_json_quoted(const NtsString *a, const NtsString *s) {
   NTS_NOT_REFUSED(s);
   return nts_str_add_json_quoted((NtsString *)a, s, 0);
 }
+
+/* # The indent: 25.5.2's `space`
+ *
+ * `text` is what the writers made, so it is JSON with no space outside a
+ * string, and its grammar alone places every line break: after an opening
+ * bracket, after a comma and before a closing one, each followed by `gap` once
+ * per level, and one space after a colon. An empty object or array stays
+ * closed. The walk runs twice, to size the result and to fill it; everything
+ * between two breaks is copied as one run. */
+
+/* The unit after the string that opens at `at`. */
+static inline uint32_t nts_json_string_end(const NtsString *text, uint32_t at) {
+  for (at++;; at++) {
+    const uint32_t unit = nts_unit(text, at);
+    if (unit == '"') {
+      return at + 1u;
+    }
+    at += unit == '\\';
+  }
+}
+
+/* A line break and `depth` gaps, at unit `into` of `out`; where they end. With
+ * no `out`, only where they would. */
+__attribute__((always_inline)) static inline uint64_t
+nts_json_break(NtsString *out, uint64_t into, const NtsString *gap,
+               uint32_t depth) {
+  if (out == NULL) {
+    return into + 1u + (uint64_t)gap->length * depth;
+  }
+  uint32_t at = nts_json_put_text(out, (uint32_t)into, "\n", 1u);
+  while (depth-- != 0u) {
+    at = nts_json_put_units(out, at, gap, 0u, gap->length);
+  }
+  return at;
+}
+
+/* Units [from, to) of `text`, the same way. */
+__attribute__((always_inline)) static inline uint64_t
+nts_json_run(NtsString *out, uint64_t into, const NtsString *text,
+             uint32_t from, uint32_t to) {
+  return out == NULL ? into + (to - from)
+                     : nts_json_put_units(out, (uint32_t)into, text, from, to);
+}
+
+/* `text` opened up into `out`, or only measured where `out` is NULL: how many
+ * units it takes. */
+__attribute__((always_inline)) static inline uint64_t
+nts_json_open_up(NtsString *out, const NtsString *text, const NtsString *gap) {
+  const uint32_t length = text->length;
+  uint64_t into = 0;
+  uint32_t depth = 0;
+  uint32_t copied = 0;
+  uint32_t at = 0;
+  while (at < length) {
+    const uint32_t unit = nts_unit(text, at);
+    if (unit == '"') {
+      at = nts_json_string_end(text, at);
+      continue;
+    }
+    if (unit == '}' || unit == ']') {
+      into = nts_json_run(out, into, text, copied, at);
+      copied = at;
+      depth--;
+      into = nts_json_break(out, into, gap, depth);
+      at++;
+      continue;
+    }
+    at++;
+    if (unit == '{' || unit == '[') {
+      const uint32_t next = nts_unit(text, at);
+      if (next == '}' || next == ']') {
+        at++;
+        continue;
+      }
+      depth++;
+    } else if (unit != ',' && unit != ':') {
+      continue;
+    }
+    into = nts_json_run(out, into, text, copied, at);
+    copied = at;
+    if (unit != ':') {
+      into = nts_json_break(out, into, gap, depth);
+    } else if (out == NULL) {
+      into++;
+    } else {
+      into = nts_json_put_text(out, (uint32_t)into, " ", 1u);
+    }
+  }
+  return nts_json_run(out, into, text, copied, length);
+}
+
+NtsString *nts_json_indent(const NtsString *text, const NtsString *gap,
+                           uint32_t limit) {
+  NTS_NOT_REFUSED(text);
+  NTS_NOT_REFUSED(gap);
+  /* No gap leaves the compact text, which may still be the caller's own to
+   * append to, so the answer is a string of its own. */
+  const int opened = gap->length != 0u;
+  const int wide = ((text->flags | gap->flags) & NTS_TWO_BYTE) != 0;
+  const uint64_t total =
+      opened ? nts_json_open_up(NULL, text, gap) : text->length;
+  NtsString *out = nts_str_join_allocation(total, wide, limit);
+  if (out == NULL) {
+    return NTS_REFUSED_STRING;
+  }
+  if (opened) {
+    nts_json_open_up(out, text, gap);
+  } else {
+    nts_json_put_units(out, 0u, text, 0u, text->length);
+  }
+  return out;
+}

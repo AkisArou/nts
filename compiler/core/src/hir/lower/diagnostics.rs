@@ -1206,22 +1206,6 @@ impl FuncBuilder<'_> {
             // `Object.defineProperty` is a shape it does not have.
             return self.library_global(id, record);
         }
-        // `resolve` and `reject` are not values. The executor's body is lowered
-        // where the promise is built, so a call to one is the settle it stands
-        // for -- and there is nothing to hand to anything that wants it as a
-        // function. Saying so beats "a name from an enclosing scope", which is
-        // true of the symbol and says nothing about why.
-        if self
-            .node(id)
-            .symbol
-            .is_some_and(|symbol| self.settlers.contains_key(&symbol.0))
-        {
-            return Nameless::Unsupported(format!(
-                "`{}` used as a value rather than called, which needs the executor to be a \
-                 real closure over the promise",
-                record.name
-            ));
-        }
         if is(SymbolFlags::FUNCTION) {
             return Nameless::Unsupported(format!("`{}`, a function used as a value", record.name));
         }

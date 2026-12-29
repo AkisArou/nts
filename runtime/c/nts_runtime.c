@@ -31,6 +31,7 @@
 #include "nts_runtime_storage.h"
 
 #if !defined(_WIN32)
+#include <locale.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>

@@ -13,9 +13,10 @@
 //     nts_promise_fulfill_number(v1, v0);
 //     return v1;
 //
-// What is refused is an executor that is not an arrow written at the call, and
-// a `resolve` used as a value rather than called -- `new Promise(r => { saved =
-// r })`. Both need a real closure over the promise, and both say so.
+// A `resolve` read as a value -- `new Promise(r => { saved = r })` -- is a real
+// closure over the promise
+// (`tests/programs/a-promise-resolving-function-as-a-value`). What is refused
+// is an executor that is not an arrow written at the call.
 //
 // **The deferred pattern itself is not refused**, and this comment said it was.
 // `Promise.withResolvers()` is the standard spelling of it and lowers without a

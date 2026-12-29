@@ -3020,6 +3020,11 @@ double nts_json_first_escape(const NtsString *s, double from);
 NtsString *nts_str_append_json_quoted(NtsString *a, const NtsString *s);
 NtsString *nts_str_concat_json_quoted(const NtsString *a, const NtsString *s);
 
+/* `text`, compact JSON, with `gap` at every level: a line per element, and a
+ * space after a colon. The refused string past `limit`. */
+NtsString *nts_json_indent(const NtsString *text, const NtsString *gap,
+                           uint32_t limit);
+
 /* `JSON.parse(text) as T`: the scan and the reads a reader the compiler
  * generates for `T` makes (`hir/lower/json_parse.rs`). Defined in
  * `nts_json.c`, a translation unit only a program that parses links, except
