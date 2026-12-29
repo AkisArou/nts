@@ -1832,6 +1832,46 @@ test("a request that could not measure is tried again when asked again; a found 
   assert.equal(ask().result, `culprit ${b}`, "a culprit is not searched again");
 });
 
+test("asking with --revert while the search runs keeps the revert, and the next cycle reverts the culprit found", async t => {
+  const { repo, gate, fx, b, d, ask } = await wideRedLine(t);
+  const run = gate.run.bind(gate);
+  let upgraded = false;
+  gate.run = (commit, steps, label, ...rest) => {
+    if (label === "wide-probe" && !upgraded) upgraded = ask(true).revert === true;
+    return run(commit, steps, label, ...rest);
+  };
+  ask();
+  await cycle(fx);
+  assert.ok(upgraded);
+  const answered = readState(repo.layout.state).bisects![0]!;
+  assert.equal(answered.revert, true, "the controller's answer keeps the asker's --revert");
+  assert.equal(answered.result, `culprit ${b}`);
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.deepEqual(state.culprits.map(c => c.commit), [b]);
+  assert.equal(fx.submitted.length, 1);
+  assert.equal(state.bisects?.[0]?.reverted, `reverted on main ${d.slice(0, 12)}`);
+});
+
+test("a retry is not undone by the controller writing its answer to the older ask", async t => {
+  const { repo, fx, b, ask } = await wideRedLine(t);
+  repo.commit({ "HELD/integrity": "" }, "e: integrity cannot be measured");
+  await cycle(fx);
+  const first = ask();
+  await cycle(fx);
+  const controller = readState(repo.layout.state);
+  assert.match(controller.bisects?.[0]?.result ?? "", /^could not measure: /);
+  repo.commit({ "HELD/integrity": null }, "f: integrity measures again");
+  const retried = ask();
+  assert.notEqual(retried.asked, first.asked, "a retry is a new ask");
+  writeState(repo.layout.state, controller);
+  const kept = readState(repo.layout.state).bisects![0]!;
+  assert.equal(kept.result, undefined, "the answer to the older ask is dropped");
+  assert.equal(kept.asked, retried.asked);
+  for (let turn = 0; turn < 3 && !readState(repo.layout.state).bisects?.[0]?.result; turn++) await cycle(fx);
+  assert.equal(readState(repo.layout.state).bisects?.[0]?.result, `culprit ${b}`);
+});
+
 test("an answered request goes with the task history of its age; an open one stays", async t => {
   const { repo, fx, good, a, ask } = await wideRedLine(t);
   ask();
@@ -8390,6 +8430,9 @@ test("native counts: a count red holds the core red, searches and reverts nothin
     failing: ["c benchmarks/cases/awfy-towers"], count: 1, rows: ["c benchmarks/cases/awfy-towers rose: 1,000 -> 1,100"],
     seen: ["c benchmarks/cases/awfy-towers"], news: state.reds![0]!.news, command }]);
   assert.ok(state.reds![0]!.news, "the first appearance wakes the watcher");
+  const { seen: _seen, ...shown } = state.reds![0]!;
+  assert.deepEqual(fullCheckStatus(state, { main: tip, verified: good, unverified: [tip], landedAt: () => fx.now().toISOString(),
+    controller: null, now: fx.now() }).reds, [shown], "the status JSON carries the red without its seen names");
   assert.equal(await cycle(fx), "idle", "nothing follows a count red up by itself");
   assert.throws(() => askBisect(repo.layout.state, { steps: [NATIVE_COUNTS], green: good, red: tip }, new Date()),
     (error: Error) => error.message.includes(command));

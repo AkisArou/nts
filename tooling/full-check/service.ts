@@ -3909,6 +3909,8 @@ export type FullCheckStatus = {
   wide: PartStatus & { waiting: string | null };
   culprits: Culprit[];
   withheld_records: (WithheldRecord & { age_s: number })[];
+  /** The reds a person follows up (state.ts's Red, without `seen`): a watcher wakes when an entry's `news` moves. */
+  reds: Omit<Red, "seen">[];
   /** The last attempt or night and how it ended, its slower rows, the night still due and what holds it, and when the nightly slot was last answered. */
   benchmarks: { last: State["bench"] | null; slower: string[]; coverage: OwnBestCoverage | null; due: State["benchmarks_due"] | null; slot: string | null; publication: BenchPublication | null };
   /** What the hourly count last found, from the count's own file. */
@@ -3966,6 +3968,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     wide: { ...part(state.wide), waiting: state.wide.waiting ?? null },
     culprits: state.culprits,
     withheld_records: (state.withheld_records ?? []).map(row => ({...row, age_s: Math.max(0, Math.floor((now - Date.parse(row.at)) / 1000))})),
+    reds: (state.reds ?? []).map(({ seen: _seen, ...red }) => red),
     benchmarks: { last: lastBench ?? null, slower: lastBench?.slower ?? [], coverage: lastBench?.coverage ?? null,
       due: state.benchmarks_due ?? null, slot: state.nightly ?? null, publication: publication ?? null },
     count: withAge(inputs.count),

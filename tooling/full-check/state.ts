@@ -571,13 +571,30 @@ export function writeState(file: string, state: State, requests: "ask" | "answer
     if (current.task_history_since && (!state.task_history_since || current.task_history_since > state.task_history_since)) state.task_history_since = current.task_history_since;
     if (state.task_history_since) state.tasks = state.tasks.filter(task => !task.answer || task.answer.at >= state.task_history_since!);
     if (requests === "answer") {
-      const answered = new Map(state.bisects?.map(request => [request.key, request]));
+      const answers = new Map(state.bisects?.map(request => [request.key, request]));
       // An answered request goes with the task history of the same age.
-      state.bisects = current.bisects?.map(request => answered.get(request.key) ?? request)
+      state.bisects = current.bisects?.map(asked => answerBisect(asked, answers.get(asked.key)))
         .filter(request => !request.at || !state.task_history_since || request.at >= state.task_history_since);
     }
     durableRecord(file,state);
   });
+}
+
+/**
+ * A request as the file holds it, with the controller's answer to it. The
+ * asker owns the ask (steps, green, red, revert, asked) and the file's wins;
+ * the controller owns the answer (result, at, finding, reverted), which
+ * applies only to the same ask: a retry is a new ask, and an answer to the
+ * older one is dropped. The controller's own object is updated in place, so
+ * a search still running answers the request as it now stands.
+ */
+function answerBisect(asked: BisectRequest, mine: BisectRequest | undefined): BisectRequest {
+  if (!mine) return asked;
+  const same = mine.asked === asked.asked, { result, at, finding, reverted } = mine;
+  for (const key of Object.keys(mine)) delete (mine as Record<string, unknown>)[key];
+  const { result: _result, at: _at, finding: _finding, reverted: _reverted, ...ask } = asked;
+  return Object.assign(mine, ask, same ? { ...(result !== undefined ? { result } : {}), ...(at !== undefined ? { at } : {}),
+    ...(finding !== undefined ? { finding } : {}), ...(reverted !== undefined ? { reverted } : {}) } : {});
 }
 
 /**
@@ -596,7 +613,10 @@ export function askBisect(file: string, ask: Pick<BisectRequest, "steps" | "gree
       state.reds?.find(red => red.step === NATIVE_COUNTS)?.command ?? "at <green> and at <red>: target/release/nts-bench --count <case>..."}`);
     if (known) {
       const retry = known.result?.startsWith("could not measure") === true, upgrade = ask.revert === true && !known.revert;
-      if (retry) { delete known.result; delete known.at; }
+      if (retry) {
+        delete known.result; delete known.at; delete known.finding; delete known.reverted;
+        known.asked = now.toISOString();
+      }
       if (upgrade) known.revert = true;
       if (retry || upgrade) writeState(file, state, "ask");
       return known;
