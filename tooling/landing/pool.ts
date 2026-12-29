@@ -379,10 +379,17 @@ export class Pool {
   /** Each tree, with its target measured. */
   measured<T extends PoolTree>(trees: readonly T[]): MeasuredTree<T>[] { return trees.map(t => ({ ...t, targetBytes: this.target(t.path) })); }
 
-  /** The folder the next new tree goes in: the added one while its disk is above its floor, else the home. */
-  private newFolder(): string {
+  /** The folder whose free trees `take` hands out: the added one while its disk is above its floor, else the home. */
+  private freeFolder(): string {
     const {dir,added}=this.folders;
     return added!==undefined&&this.capacity.reading(added).admitted?added:dir;
+  }
+  /** The folder a new tree is made in: the one whose disk has more room above its own floor. */
+  private newFolder(): string {
+    const {dir,added}=this.folders;
+    if(added===undefined||this.freeFolder()===dir)return dir;
+    const above=(folder:string)=>{const {freeBytes,floorBytes}=this.capacity.reading(folder);return freeBytes-floorBytes;};
+    return above(dir)>above(added)?dir:added;
   }
   /** Whether a disk can host one more tree (`Room`): statfs only. */
   room(): Room { return roomOf(this.capacity.reading(this.newFolder())); }
@@ -450,9 +457,9 @@ export class Pool {
 
   /**
    * A tree on `branch`: the task's own if it holds one; else a free tree in
-   * the folder new trees go in, warm first; else a new one there. So trees in
-   * the home are taken again only while the added folder's disk is full, and
-   * otherwise go idle and are removed by the upkeep. A new one is made when the disk can host it (`PoolFull` when it
+   * the added folder, warm first; else a new one, on the disk with more room
+   * above its floor. Free trees in the home are taken again only while the
+   * added folder's disk is full, and otherwise the upkeep removes them. A new one is made when the disk can host it (`PoolFull` when it
    * cannot). The task's branch is checked out if it exists, else made at the
    * newest main. While a gate run or reclamation holds the chosen tree's
    * resource lock, `TreeInUse` refuses before anything changes. A task whose
@@ -479,11 +486,11 @@ export class Pool {
         }
         const elsewhere=this.effects.worktrees(this.git).find(tree=>tree.branch===branch);
         if(elsewhere)throw new Error(`${branch} is checked out in ${elsewhere.path}, outside the pool`);
-        const folder=this.newFolder();
+        const folder=this.freeFolder();
         const candidate=trees.filter(tree=>tree.state==='free'&&!unavailable.has(tree.name)&&dirname(tree.path)===folder)
           .sort((a,b)=>compatible(b,this.effects.completedBuild)-compatible(a,this.effects.completedBuild)||Number(a.name)-Number(b.name))
           .find(tree=>this.observeUsers(tree).state==='free');
-        const name=candidate?.name??this.nextName(folder);
+        const name=candidate?.name??this.nextName(this.newFolder());
         const path=treePath(this.folders,name),lock=this.treeLock(path);
         try{
           const result=this.pinned(path,true,pin=>{
@@ -847,7 +854,7 @@ export class Pool {
         }
       }
     }, OPERATION_WAIT_MS));
-    out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep,newTrees:this.newFolder(),
+    out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep,newTrees:this.freeFolder(),
       removed:row=>log(`disk: removed ${row.root}, ${row.kind}, ${row.allocatedBytes} allocated bytes; free-space change ${row.freeBytesChange} bytes; ${row.facts.join('; ')}`)}));
     for(const {kind,root} of out.reclamation.removed){
       const name=kind==='unbuilt-checkout'?treeName(this.folders,root):null;

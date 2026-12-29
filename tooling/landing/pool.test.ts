@@ -162,6 +162,33 @@ test("with a folder on a second disk, a task's tree is there, and in the home on
   assert.deepEqual(names(p), ["1 held fix/d", "2 free", "101 held fix/b", "102 free"]);
 });
 
+test("a new tree goes to the disk with more room above its own floor", t => {
+  const floor = (mount: string, floorBytes: number) => ({ mount, floorBytes, lowBytes: floorBytes + 12 * GB, highBytes: floorBytes + 24 * GB });
+  const place = (home: number, data?: number, floors = [floor("/", 40 * GB), floor("/mnt/nts-data", 40 * GB)]) => {
+    const f = pool(t, 0, { floors, ...(data === undefined ? {} : { added: { folder: "/data/pool", freeBytes: data * GB } }) });
+    f.observe({ freeBytes: home * GB, freeInodes: 1000 });
+    return { ...f, take: () => f.p.take("fix/a").path };
+  };
+  const home = "/observed-pool/pool/1", data = "/data/pool/101";
+  assert.equal(place(165, 98).take(), home, "the home's disk has more");
+  assert.equal(place(98, 165).take(), data, "the second disk has more");
+  assert.equal(place(130, 90, [floor("/", 100 * GB), floor("/mnt/nts-data", 40 * GB)]).take(), data, "30 above a floor of 100 against 50 above one of 40");
+  assert.equal(place(98).take(), home, "no second folder is named");
+  const full = place(39, 38);
+  assert.deepEqual([full.p.room().ok, full.p.room().mount], [false, "/"], "both are below their floors: the home's answers");
+  assert.throws(full.take, PoolFull);
+});
+
+test("a free tree on the second disk is handed out before a new one on a roomier home", t => {
+  const added = { folder: "/data/pool", freeBytes: 1000 * GB }, { p } = pool(t, 0, { added });
+  p.take("fix/a");
+  added.freeBytes = 90 * GB;
+  p.give("fix/a");
+  assert.deepEqual(p.prune({ now: NOW }).removed, [], "and the upkeep leaves it its time");
+  assert.equal(p.take("fix/b").path, "/data/pool/101");
+  assert.equal(p.take("fix/c").path, "/observed-pool/pool/1");
+});
+
 test('take --issue leaves an attached task with a detached HEAD in its own tree',async t=>{
   const f=pool(t,2),{p,s}=f,tree=p.take('1129');
   const file=workerPresenceFile(tree.path),presence=readFileSync(file,'utf8');

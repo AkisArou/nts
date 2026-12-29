@@ -46,8 +46,8 @@ export type ReclaimOptions={
   removePayload?:(path:string,kind:ReclaimKind,remove:()=>void)=>void;
   /** The ordinary idle upkeep uses the same remover and safety checks. */
   maintenance?:{before:number;keep:number;
-    /** The folder new trees go in: `take` hands out no free tree outside it, so
-     * those are kept neither warm nor for a time. Every folder's, when absent. */
+    /** The folder whose free trees `take` hands out: those outside it are kept
+     * neither warm nor for a time. Every folder's, when absent. */
     newTrees?:string;
     /** Told each removal as it is done, so a pass that stops early has said it. */
     removed?:(row:ReclaimRemoval)=>void};

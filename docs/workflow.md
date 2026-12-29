@@ -1731,7 +1731,7 @@ the tooling strict checker owns the source's type checking.
   current toolchain and Cargo settings. An idle checkout without Cargo output is
   removed through Git, with what tools wrote in it and scratch untouched for
   fourteen days; any other file keeps it, by name.
-  While new trees go in a folder on another disk, `take` hands out no free tree
+  While the pool has a folder on another disk, `take` hands out no free tree
   of the pool's home, so the upkeep removes those at once and keeps none warm.
   Agents do not make worktrees of their own. The shared checkout
   `~/Projects/nts` stays on `main`.
@@ -2064,10 +2064,11 @@ the tooling strict checker owns the source's type checking.
 - **Where things live:** the pool's home is `~/.cache/nts-pool`
   (`node tooling/landing/pool.ts status`), with its records and trees 1 to
   100. On a machine with a second disk, the home's `new-trees` file names a
-  folder there (`/mnt/nts-data/nts-pool` on this one). New trees go in it,
-  numbered from 101, and `take` hands out a free tree there first. It uses
-  the home again only while that disk is below its floor, so free trees in
-  the home go idle and the upkeep removes them. A held tree never moves,
+  folder there (`/mnt/nts-data/nts-pool` on this one). Trees in it are
+  numbered from 101, and `take` hands out a free one first. A new tree is made
+  on the disk with more room above its floor. `take` hands out the home's free
+  trees only while the second disk is below its floor, so the upkeep removes
+  them otherwise. A held tree never moves,
   because its task finds it by its path
   (`tooling/gate/pool-folders.ts`). The landing check keeps
   `~/.cache/nts-landing/{tree,target,runs}`; the full check keeps
@@ -3058,7 +3059,7 @@ the first node task.
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
   pidless-lock grace use the shared monotonic clock capability. Every declared target uses its own generation for obsolete profiles;
   current output stays. Pressure and idle upkeep keep two compatible warm
-  free trees, in the folder new trees go in. Compiler tests and interop write into explicit scratch roots;
+  free trees, in the folder whose free trees `take` hands out. Compiler tests and interop write into explicit scratch roots;
   only clean free trees offer those roots and the bounded legacy migration
   ([reclamation decision](records/notebooks/decisions-log.md#gate-disk-deletion-policies-11-25),
   [hourly survey decision](records/notebooks/decisions-log.md#the-hourly-survey-runs-outside-the-machine-line-12-20)).

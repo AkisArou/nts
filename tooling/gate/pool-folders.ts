@@ -1,14 +1,15 @@
 // Where the pool's trees are. The pool's home, ~/.cache/nts-pool, holds its
 // records (locks, presence, trash) and trees 1 to 100. A machine with a second
-// disk names a folder there in the home's `new-trees` file; trees made from
-// then on go in it, numbered from 101, so a number says where its tree is. A
+// disk names a folder there in the home's `new-trees` file. A new tree goes to
+// the disk with more room above its floor (pool.ts); those in that folder are
+// numbered from 101, so a number says where its tree is. A
 // tree never moves: a task's worker finds it again by its path.
 import {existsSync,readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {basename,dirname,isAbsolute,join,resolve} from 'node:path';
 
 export type PoolFolders={dir:string;
-  /** The folder new trees go in, when it is not the home. */
+  /** The folder on a second disk, when the home names one. */
   added?:string};
 export const POOL_HOME=join(homedir(),'.cache/nts-pool');
 /** The home's file that names `added`: one absolute path. */

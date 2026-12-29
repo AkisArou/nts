@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { dirname, join } from "node:path";
-import { DiskCapacity } from "../gate/disk-capacity.ts";
+import { DiskCapacity, type DiskFloor } from "../gate/disk-capacity.ts";
 import { DISK_TRASH, orderReclamation, type ReclaimKind, type ReclaimOptions, type ReclaimReport, type TrashEntry } from "../gate/disk-reclamation.ts";
 import type { HostObservations } from "../gate/host-observations.ts";
 import { deleteBranch, revParse, worktrees } from "./git.ts";
@@ -16,8 +16,8 @@ export const GB = 2 ** 30, DAY = 86_400_000, FLOOR = 40 * GB;
 export const NOW = Date.parse("2026-11-06T12:00:00Z");
 const boot = "11111111-1111-1111-1111-111111111111";
 
-/** `added` is the pool's folder on a second disk, with its own free bytes. */
-export function observedPool(size = 2, options: PoolOptions & { added?: { folder: string; freeBytes: number } } = {}, dir = "/observed-pool") {
+/** `added` is the pool's folder on a second disk, with its own free bytes; `floors` replaces the disks' declared floors. */
+export function observedPool(size = 2, options: PoolOptions & { added?: { folder: string; freeBytes: number }; floors?: readonly DiskFloor[] } = {}, dir = "/observed-pool") {
   const { added } = options;
   let now = NOW, freeBytes = 1000 * GB, freeInodes = 1000;
   let allocated: Record<string, number> = {};
@@ -87,7 +87,7 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
     migrationPending: (tree, branch) => migrationPending(tree, branch, presence),
     migratePresence: (tree, branch) => migrateWorkerPresence(tree, branch, presence),
     capacity(settings) {
-      const capacity = new DiskCapacity({ ...settings,
+      const capacity = new DiskCapacity({ ...settings, ...(options.floors ? { floors: options.floors } : {}),
         transactionOwner: { pid: 1000, identity: boot + " 1000 1", unit: "observed.service" },
       });
       const diskHost = capacity.host, owns = settings?.reclamation?.ownership ?? (() => {});
