@@ -1,8 +1,9 @@
 //! Build loop and labelled control edges, carrying the values assigned across iterations and exits.
 
+use super::closure_values::cell_type;
 use super::{
-    BinOp, BlockId, Diagnostic, FuncBuilder, HirType, NodeData, NodeId, OpKind, Origin, Terminator,
-    ValueId, Walk, compound_operator, logical_assignment, syntax,
+    BinOp, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, NodeData, NodeId, OpKind,
+    Origin, Terminator, ValueId, Walk, compound_operator, logical_assignment, syntax,
 };
 
 /// What a loop does between one iteration and the next.
@@ -18,6 +19,14 @@ pub(super) enum Step {
     None,
     /// A source expression, as `for (;; i++)` writes it.
     Expression(NodeId),
+    /// A `for` loop's per-iteration copy of the cells its head's `let`s live
+    /// in, then its update, if it has one: the copy runs first, as the
+    /// language's `CreatePerIterationEnvironment` does
+    /// ([`FuncBuilder::renewed_each_iteration`]).
+    Renewed {
+        cells: Vec<u32>,
+        update: Option<NodeId>,
+    },
     /// A carried name moved by a constant, for a loop this compiler
     /// synthesized.
     ///
@@ -749,6 +758,15 @@ impl FuncBuilder<'_> {
                 Step::Expression(update) => {
                     self.lower_expression(update)?;
                 }
+                Step::Renewed { cells, update } => {
+                    let at = record.id;
+                    for symbol in cells {
+                        self.renew_cell(symbol, at);
+                    }
+                    if let Some(update) = update {
+                        self.lower_expression(update)?;
+                    }
+                }
                 Step::Walk {
                     cursor,
                     walk,
@@ -956,6 +974,12 @@ impl FuncBuilder<'_> {
                 self.lower_expression(initializer)?;
             }
         }
+        // The first iteration's copy, before the first test: a closure the
+        // initializer made keeps the binding it was made with.
+        let renewed = self.renewed_each_iteration(initializer);
+        for symbol in &renewed {
+            self.renew_cell(*symbol, id);
+        }
 
         // Every part evaluated repeatedly contributes writes. The initializer
         // runs once; the body, update and condition can each change a name the
@@ -971,13 +995,92 @@ impl FuncBuilder<'_> {
         let mut declared = Vec::new();
         self.declared_symbols(body, &mut declared);
         carried.retain(|symbol| !declared.contains(symbol));
+        // A renewed cell is a new value each iteration, carried like a write.
+        for symbol in &renewed {
+            if !carried.contains(symbol) {
+                carried.push(*symbol);
+            }
+        }
 
         let origin = self.origin(id);
-        let record = self.begin_loop(id, &carried, update.is_some(), &origin)?;
+        let steps = update.is_some() || !renewed.is_empty();
+        let record = self.begin_loop(id, &carried, steps, &origin)?;
         self.enter_loop(&record, condition)?;
 
         self.lower_statement(body)?;
-        self.end_loop(&record, update.map_or(Step::None, Step::Expression))
+        let step = if renewed.is_empty() {
+            update.map_or(Step::None, Step::Expression)
+        } else {
+            Step::Renewed {
+                cells: renewed,
+                update,
+            }
+        };
+        self.end_loop(&record, step)
+    }
+
+    /// The `let`s a `for` loop's head declares that live in a cell: capture
+    /// discovery gives one only where a closure made in the update or the
+    /// test captures a binding that expression writes
+    /// (`Rebinding::CellPerIteration`), and then each iteration needs its own.
+    fn renewed_each_iteration(&self, initializer: Option<NodeId>) -> Vec<u32> {
+        let Some(list) = initializer
+            .filter(|list| self.kind_of(*list) == Some(syntax::VARIABLE_DECLARATION_LIST))
+        else {
+            return Vec::new();
+        };
+        if nts_semantic_schema::VariableKind::from_flags(self.node(list).flags)
+            != nts_semantic_schema::VariableKind::Let
+        {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        for declaration in self.children(list) {
+            if let Some(name) = self.children(declaration).first().copied() {
+                if self.kind_of(name) == Some(syntax::IDENTIFIER) {
+                    names.push(name);
+                } else {
+                    self.pattern_names(name, &mut names);
+                }
+            }
+        }
+        names
+            .into_iter()
+            .filter_map(|name| self.node(name).symbol)
+            .map(|symbol| symbol.0)
+            .filter(|symbol| self.cell_of(*symbol).is_some())
+            .collect()
+    }
+
+    /// Give a cell-held binding a fresh cell holding its current value, so
+    /// what holds the old cell keeps the old binding.
+    fn renew_cell(&mut self, symbol: u32, at: NodeId) {
+        let (Some(index), Some(cell)) = (self.cell_of(symbol), self.bindings.get(&symbol).copied())
+        else {
+            return;
+        };
+        let Some(ty) = self.program_layout_field(index) else {
+            return;
+        };
+        let origin = self.origin(at);
+        let value = self.push(
+            OpKind::FieldGet {
+                object: cell,
+                field: 0,
+            },
+            ty,
+            origin.clone(),
+        );
+        let fresh = self.allocate(
+            HirType::Managed(ManagedType::Object(cell_type(index))),
+            &origin,
+        );
+        self.field_set(fresh, 0, value, &origin);
+        if self.is_guarded(index) {
+            let ready = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+            self.field_set(fresh, 1, ready, &origin);
+        }
+        self.bindings.insert(symbol, fresh);
     }
 
     /// `outer: for (…) { … }`.

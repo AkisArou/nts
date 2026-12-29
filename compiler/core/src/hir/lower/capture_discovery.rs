@@ -543,6 +543,11 @@ enum Rebinding {
     /// Rebound per iteration, and copying the value is **exact** rather than an
     /// approximation of a cell.
     CopyIsExact,
+    /// Rebound per iteration where a copy is **not** exact: a closure made in
+    /// the loop's update or test captures the binding that same expression
+    /// then writes. Each iteration gets a cell of its own, which the closure
+    /// holds ([`FuncBuilder::renewed_each_iteration`]).
+    CellPerIteration,
     /// Refused, and the message says which of the two reasons it is.
     Refused(&'static str),
 }
@@ -768,13 +773,13 @@ fn captures_of(
         }
         let mut by_reference = assigned.contains(&symbol.0) || below || readiness_only;
         if by_reference {
-            match probe.rebinding_refusal(record, symbol.0, below) {
+            match probe.rebinding_refusal(record, symbol.0, below, id) {
                 Rebinding::Refused(message) => {
                     info.refusal = Some(message);
                     break;
                 }
                 Rebinding::CopyIsExact => by_reference = false,
-                Rebinding::NotTheLoops => {}
+                Rebinding::CellPerIteration | Rebinding::NotTheLoops => {}
             }
         }
         info.captures.push(Capture {
@@ -1536,7 +1541,21 @@ impl FuncBuilder<'_> {
     ///
     /// `below` keeps its refusal: a name declared after the arrow that reads it
     /// has no value to copy where the closure is built, whatever the loop does.
-    fn rebinding_refusal(&self, record: &SymbolRecord, symbol: u32, below: bool) -> Rebinding {
+    ///
+    /// **A closure made in the update or the test is the exception to the
+    /// copy.** Those run in the next iteration's binding, after its copy: in
+    /// `for (let i = 0; i < 5; fns.push(() => i), ++i)` the closure captures
+    /// the binding the same update then increments, so node answers `k + 1`
+    /// for `fns[k]()` where a copy answers `k`. Only where that expression both
+    /// makes the closure (`closure`) and writes the name: a cell per
+    /// iteration, which the closure keeps.
+    fn rebinding_refusal(
+        &self,
+        record: &SymbolRecord,
+        symbol: u32,
+        below: bool,
+        closure: NodeId,
+    ) -> Rebinding {
         let Some((owner, declaration)) = self.per_iteration_loop(record) else {
             return Rebinding::NotTheLoops;
         };
@@ -1552,6 +1571,31 @@ impl FuncBuilder<'_> {
                  body also writes, which JavaScript rebinds on every iteration",
             );
         }
+        if self.loop_part_holding(owner, closure).is_some_and(|part| {
+            let mut written = Vec::new();
+            self.assigned_symbols(part, &mut written);
+            written.contains(&symbol)
+        }) {
+            return Rebinding::CellPerIteration;
+        }
         Rebinding::CopyIsExact
+    }
+
+    /// The test or the update of the `for` loop `owner` that holds `at`.
+    fn loop_part_holding(&self, owner: NodeId, at: NodeId) -> Option<NodeId> {
+        let [_, condition, update, _] = self.child_slots::<4>(owner)?;
+        let mut node = self.node(at).parent;
+        let mut child = at;
+        while let Some(parent) = node {
+            if parent == owner {
+                return [condition, update]
+                    .into_iter()
+                    .flatten()
+                    .find(|part| *part == child);
+            }
+            child = parent;
+            node = self.node(parent).parent;
+        }
+        None
     }
 }
