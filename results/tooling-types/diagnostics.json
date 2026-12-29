@@ -814,6 +814,8 @@
         "tooling/gate/cgroup-read-audit.ts",
         "tooling/gate/change-paths.test.ts",
         "tooling/gate/change-paths.ts",
+        "tooling/gate/change-steps.test.ts",
+        "tooling/gate/change-steps.ts",
         "tooling/gate/check-report-consumers.test.ts",
         "tooling/gate/check-report-outcomes.test.ts",
         "tooling/gate/check-report.test.ts",
@@ -1609,7 +1611,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:52388b7d49ad380a851226299af6735ccd76e34d70835a186e1aa1d0345fb8cc"
+      "source": "sha256:a6998ae552ffef4aa86013356e6f920a8e2119fc815ca9e6cd3947b6cfd220d7"
     }
   }
 }
