@@ -9,7 +9,7 @@ import {recordPath} from "./oracle-records.ts";
 
 // Source plans preserve these deliberate lowering boundaries as measured Node
 // populations without compiled bindings. Each allowance covers only that verdict.
-const UNAVAILABLE_ALLOWED = new Set(["array-from-unsupported", "calls", "dates-unsupported",
+const UNAVAILABLE_ALLOWED = new Set(["array-from-unsupported", "calls",
   "enum-reverse-map-unsupported", "generic-classes-unsupported",
   "mathops-unsupported", "using-unsupported"]);
 
