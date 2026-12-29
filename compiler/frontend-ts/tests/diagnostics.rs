@@ -165,6 +165,49 @@ fn a_plain_javascript_early_error_is_reported() {
     );
 }
 
+/// Valid plain JS one step from an early error on the list draws no error: each
+/// regular expression sits beside a rule from TS1499 to TS1535, and the class
+/// deletes a public field, never a private one (TS18011). These forms are here
+/// rather than in a compiled control because lowering does not take them yet
+/// (the `m` flag, a `\c` escape, `delete` of a field not declared optional) and
+/// the JVM declines every RegExp literal (#1541); the controls in
+/// `tests/programs/valid-*-beside-*` hold the rest.
+#[test]
+fn valid_plain_javascript_beside_an_early_error_draws_none() {
+    let dir = scratch::ScratchDir::in_target("plain-js-beside-early-errors");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "allowJs": true, "module": "esnext", "target": "esnext", "noEmit": true }, "files": ["main.js"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.js"),
+        r#"export const flags = [/AB/gimsuy, /(?:ab){1,2}/d, /^(ab){2,3}$/, /b{0}/v];
+export const escapes = [/\cA/, /(?<x>x)\k<x>/, /\u{10FFFF}/u, /[\-]/u];
+export const classes = [/[a-z\d]/u, /\p{Script=Greek}/u, /\P{L}/u, /[\p{L}--[a-z]]/v];
+export class Spare {
+  spare = 1;
+  #count = 0;
+  /** @returns {boolean} */
+  drop() {
+    this.#count += 1;
+    return delete this.spare;
+  }
+}
+"#,
+    )
+    .unwrap();
+    let snapshot = frontend().snapshot(&dir.join("tsconfig.json")).unwrap();
+    let errors: Vec<_> = snapshot
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect();
+    assert!(errors.is_empty(), "valid JS drew early errors: {errors:?}");
+}
+
 #[test]
 fn unchecked_javascript_and_plain_javascript_keep_distinct_diagnostic_policies() {
     let dir = scratch::ScratchDir::in_target("js-checking-policy");

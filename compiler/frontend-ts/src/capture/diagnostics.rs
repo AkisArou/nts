@@ -15,7 +15,7 @@ pub(crate) fn append(
     // Ordinary diagnostics retain TypeScript's checkJs/directive filtering.
     // Only the separate plain-JS facts are narrowed by nts's measured policy.
     for diagnostic in project.plain_js_unfiltered() {
-        if crate::early_errors::EARLY_ERRORS.contains(&diagnostic.code)
+        if crate::early_errors::is_early_error(diagnostic.code)
             && !reported.iter().any(|seen| {
                 seen.code == diagnostic.code
                     && seen.path == diagnostic.path
