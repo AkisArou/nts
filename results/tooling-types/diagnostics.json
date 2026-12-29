@@ -1301,6 +1301,8 @@
         "tooling/jvm/member-name.ts",
         "tooling/jvm/members.ts",
         "tooling/jvm/vm-flags.ts",
+        "tooling/landing/attribution.ts",
+        "tooling/landing/batch.test.ts",
         "tooling/landing/candidate-environment.ts",
         "tooling/landing/check-arguments.test.ts",
         "tooling/landing/check-arguments.ts",
@@ -1609,7 +1611,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:77243c4c3fa586756af1ceff6d1798c8ece67059f41ded6bafa232d31e9d5056"
+      "source": "sha256:f93b3f38056500387d305b8af53a1c48aef7d70ae10bdb6e174c674823580263"
     }
   }
 }
