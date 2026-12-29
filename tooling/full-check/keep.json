@@ -16,7 +16,7 @@
   "nts-inner": { "kind": "aged", "days": 14, "writer": "tooling/gate/inner.ts", "why": "logs of inner runs" },
   "nts-chromium-bus": { "kind": "aged", "days": 14, "writer": "tooling/chromium/browser.ts", "why": "what stopped runs left" },
   "nts-handover": { "kind": "kept", "why": "each agent's handover notes, from which a stopped agent resumes its task" },
-  "nts-scratch": { "kind": "aged", "days": 14, "names": "issue", "why": "one task's or one investigation's scratch; an open issue's stays",
+  "nts-scratch": { "kind": "aged", "days": 14, "names": "issue", "output": { "folder": "build", "days": 1 }, "why": "one task's or one investigation's scratch; an open issue's stays",
     "except": {
       "keep": "the evidence records and issues cite, by index.tsv",
       "coordinator": "the coordinator's",

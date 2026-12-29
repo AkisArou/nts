@@ -13,6 +13,8 @@ export type AgedRoot={kind:'aged';days:number;why:string;writer?:string;
   match?:string;
   /** What a unit's name is checked against: the issues whose numbers are in it, or the full check's state, main and verified. */
   names?:'issue'|'full-check';
+  /** In an issue's folder: the subfolder whose files a build makes again. Once the issue is closed it goes this many days after its last change. */
+  output?:{folder:string;days:number};
   /** Reading a file inside counts as a change, for a cache whose hits write nothing. */
   reads?:true;
   /** Folders that never go, and why. */
@@ -39,6 +41,7 @@ export function readKeep(file = KEEP_FILE): Record<string, Keep> {
       if (!Number.isSafeInteger(keep.days) || keep.days < 1) bad("has no whole number of days");
       if (keep.names !== undefined && keep.names !== "issue" && keep.names !== "full-check") bad(`checks names against an unknown source ${String(keep.names)}`);
       if (keep.match !== undefined) new RegExp(keep.match);
+      if (keep.output !== undefined && (keep.names !== "issue" || !/^\w+$/.test(keep.output.folder) || !(keep.output.days > 0))) bad("has an output that is not one folder of an issue's with its days");
       if (keep.reads !== undefined && keep.reads !== true) bad(`has reads ${String(keep.reads)}; it is true or absent`);
     }
     if (keep.targetScratch !== undefined || keep.legacyTargetScratch !== undefined) {

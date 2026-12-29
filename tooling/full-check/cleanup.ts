@@ -2,7 +2,9 @@
 // the only folders it looks in. Each folder directly inside one is a unit:
 // it goes whole once nothing inside it has changed for the row's days, or it
 // stays. One that main or an issue still cites stays, by name, until keep/
-// holds what they cite. A guard that cannot be read keeps everything in its root.
+// holds what they cite. The build output in a closed issue's scratch, a folder
+// of its own there, goes sooner by the same checks. A guard that cannot be
+// read keeps everything in its root.
 //
 //   node tooling/full-check/cleanup.ts [--dry-run]   path, size, age and rule of each folder it removes, or would
 import {spawnSync} from 'node:child_process';
@@ -45,8 +47,8 @@ export type Guards = {
 };
 export type Cleanup = {lines: string[]; removed: {path: string; bytes: number}[]; complete: boolean};
 
-/** Why a unit's name keeps it, or null. */
-function named(name: string, rule: AgedRoot, guards: Guards, now: number): string | null {
+/** Why a unit's name keeps it, or null; with `closedDays`, how long its issues must have been closed. */
+function named(name: string, rule: AgedRoot, guards: Guards, now: number, closedDays = rule.days): string | null {
   if (rule.names === 'full-check') {
     const token = /^[0-9a-f]{12}/.exec(name)?.[0] ?? name;
     return guards.fullCheck().includes(token) ? 'named by the full check, main or verified' : null;
@@ -58,7 +60,7 @@ function named(name: string, rule: AgedRoot, guards: Guards, now: number): strin
     const closed = issues.get(number);
     if (closed === undefined) return `GitHub knows no issue #${number}`;
     if (closed === null) return `issue #${number} is open`;
-    if (now - closed < rule.days * DAY) return `issue #${number} closed less than ${rule.days} days ago`;
+    if (now - closed < closedDays * DAY) return `issue #${number} closed less than ${closedDays} days ago`;
   }
   return null;
 }
@@ -124,26 +126,33 @@ export function cleanup(cache: string, keep: Record<string, Keep>, guards: Guard
       guards.copied();
       if (rule.names === 'issue') guards.issues();
       else if (rule.names === 'full-check') guards.fullCheck();
-      for (const unit of units) {
-        if (unit.startsWith(REMOVING) || !match.test(unit) || rule.except?.[unit] !== undefined) continue;
-        if (named(unit, rule, guards, now) !== null) continue;
+      const goes = (unit: string, days: number): boolean => {
         const path = join(root, unit);
-        if (worktrees.some(tree => tree === path || tree.startsWith(path + '/'))) continue;
+        if (worktrees.some(tree => tree === path || tree.startsWith(path + '/'))) return false;
         try {
-          const old = settled(path, now - rule.days * DAY, rule.reads);
-          if (!old) continue;
+          const old = settled(path, now - days * DAY, rule.reads);
+          if (!old) return false;
           const citation = cited(join(name, unit), cache, guards);
           if (citation) throw Error(citation);
           guards.assertUnused(path);
           if (!dryRun) {
-            if (!settled(path, now - rule.days * DAY, rule.reads)) continue;
-            const going = join(root, REMOVING + unit);
+            if (!settled(path, now - days * DAY, rule.reads)) return false;
+            const going = join(root, REMOVING + unit.replace('/', '-'));
             renameSync(path, going);
             discard(going);
           }
           result.removed.push({path, bytes: old.bytes});
-          result.lines.push(`${dryRun ? 'would remove' : 'removed'} ${join(shown, unit)}: ${gib(old.bytes)}, unchanged for ${Math.floor((now - old.newest) / DAY)} days (rule ${name}: ${rule.days} days)`);
+          result.lines.push(`${dryRun ? 'would remove' : 'removed'} ${join(shown, unit)}: ${gib(old.bytes)}, unchanged for ${Math.floor((now - old.newest) / DAY)} days (rule ${name}: ${days} days)`);
+          return true;
         } catch (error) { result.lines.push(`kept ${join(shown, unit)}: ${message(error)}`); }
+        return false;
+      };
+      for (const unit of units) {
+        if (unit.startsWith(REMOVING) || !match.test(unit) || rule.except?.[unit] !== undefined) continue;
+        if (named(unit, rule, guards, now) === null && goes(unit, rule.days)) continue;
+        if (!rule.output || !guards.issues().has(parseInt(unit)) || named(unit, rule, guards, now, 0) !== null) continue;
+        const output = join(unit, rule.output.folder);
+        if (lstatSync(join(root, output), {throwIfNoEntry: false})?.isDirectory()) goes(output, rule.output.days);
       }
     } catch (error) {
       result.complete = false;

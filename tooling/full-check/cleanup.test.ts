@@ -49,6 +49,26 @@ test("one recent change deep inside keeps the whole folder", t => {
   assert.ok(f.there("7/old") && f.there("7/a/b/recent"));
 });
 
+test("a closed issue's build output goes a day after its last change, and the rest of its scratch stays", t => {
+  const f = fixture(t, { ...RULE, output: { folder: "build", days: 1 } });
+  // #8 is open and #99 closed; a folder no issue's number starts has no build output.
+  for (const path of ["7/build/bin/program", "7/notes", "8/build/program", "99/build/recent", "99/a/build/program", "50/build/program", "run-20261201/build/program", "keep/build/program"]) f.file(path);
+  const build = join(f.root, "7", "build"), later = new Date(lstatSync(f.root).ctimeMs + DAY);
+  utimesSync(join(f.root, "99/build/recent"), later, later);
+  const gone = (days: number, changed: Partial<Guards> = {}) => f.run(true, days, changed).removed.map(row => row.path);
+  assert.deepEqual(gone(0.9), []);
+  assert.deepEqual(gone(1.5), [build]);
+  // With the whole folder aged out, its output is not counted apart.
+  assert.deepEqual(gone(15).filter(path => path.startsWith(join(f.root, "7"))), [join(f.root, "7")]);
+  assert.deepEqual(gone(1.5, { issues: () => new Map([[7, null], [8, null], [99, 0]]) }), [], "reopened");
+  const used = f.run(false, 1.5, { assertUnused: () => { throw Error("pid 42 runs a program in it"); } });
+  assert.deepEqual([used.removed, used.lines[0]], [[], "kept ~/.cache/nts-scratch/7/build: pid 42 runs a program in it"]);
+  assert.deepEqual(gone(1.5, { citations: () => new Map([["#8", "nts-scratch/7/build/bin"]]) }), []);
+  assert.deepEqual(gone(1.5, { citations: () => new Map([["#8", "nts-scratch/7/notes"]]) }), [build]);
+  assert.match(f.run(false, 1.5).lines[0]!, /^removed ~\/\.cache\/nts-scratch\/7\/build: 0\.00 GiB, unchanged for 1 days \(rule nts-scratch: 1 days\)$/);
+  assert.ok(f.there("7/notes") && !f.there("7/build") && f.there("8/build/program") && f.there("99/a/build/program"));
+});
+
 test("in a cache's root, a file read lately keeps its folder", t => {
   for (const reads of [true, undefined]) {
     const f = fixture(t, { kind: "aged", days: 14, ...reads && { reads }, why: "fixture" });

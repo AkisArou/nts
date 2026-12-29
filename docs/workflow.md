@@ -2201,6 +2201,12 @@ the tooling strict checker owns the source's type checking.
   issue's scratch, one run, one pin) goes whole once nothing anywhere inside
   it has changed for that long, by modification or change time. It is never
   thinned file by file, and nothing outside an `aged` row is looked at.
+  - **Compiled output goes sooner.** `~/.cache/nts-scratch/<N>/build/` holds
+    what a build makes again: programs, objects, emitted code. Once issue N is
+    closed it goes 24 hours after its last change, by the same checks as a
+    whole folder, and the rest of the scratch stays (`output` in the row).
+    Evidence never goes there. A compiler is not copied: name the shared pin
+    (`tooling/conformance/pin.ts`), which every task can read.
   - **Ages.** 14 days. `nts-full-check/runs` and `nts-gate/runs` have three,
     because they grow by gigabytes a day. In a row with `reads`, a cache whose
     hits write nothing, reading a file inside counts as a change.

@@ -123,6 +123,10 @@ at a time.
   before bytes; a full one makes writes fail silently. Use `~/.cache/...` for
   build output, logs and `TMPDIR`; an issue's scratch is
   `~/.cache/nts-scratch/<N>/`.
+- **Compiled output goes into `~/.cache/nts-scratch/<N>/build/`:** programs,
+  objects and emitted code that a build makes again. Once the issue is closed
+  it goes 24 hours after its last change. Name the shared pin
+  (`tooling/conformance/pin.ts`), don't copy a compiler.
 - **Cited evidence goes into `~/.cache/nts-scratch/keep/` when a record, a page
   or an issue cites it** (a large folder as one `.tar.zst`): add its row to
   `keep/index.tsv` there, and cite the kept path. Everything else goes 14 days
