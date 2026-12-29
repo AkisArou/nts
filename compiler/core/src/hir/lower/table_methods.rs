@@ -459,6 +459,22 @@ impl FuncBuilder<'_> {
                 ),
             ));
         }
+        // The table is handed over as it is, so a parameter declared wider than
+        // it, whose keys would hash as anything, is not given it.
+        let taken = self
+            .children(callback)
+            .into_iter()
+            .filter(|child| self.kind_of(*child) == Some(syntax::PARAMETER))
+            .nth(2)
+            .and_then(|parameter| self.children(parameter).first().copied());
+        if let Some(name) = taken
+            && self.type_of(name).as_ref() != Some(table)
+        {
+            return Err(self.unsupported(
+                name,
+                "a `forEach` callback that takes its table at another type than the table's",
+            ));
+        }
         let body = *self
             .children(callback)
             .last()

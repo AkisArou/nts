@@ -6,13 +6,11 @@
 // which sounds like a restriction and was not one: they took **nothing**. An
 // array argument refused exactly as a `Set` argument did.
 //
-// # An array only, and that is the whole feature
+// # An array is one of three ways in
 //
-// The constructors take any iterable, and an arbitrary one needs `Iterable<T>`
-// to be representable — a library interface whose `[Symbol.iterator]` has to be
-// dispatched, which is the larger piece the whole iteration family sits behind.
-// An array needs none of it: the length is known and the elements are indexed.
-// `new Set(anotherSet)` is still refused, by name.
+// `new-map-and-set-from-any-iterable` has the others: pairs written out, which
+// `mapSize` and `mapLastWins` below also are, and anything else a `for...of`
+// walks.
 //
 // # Nothing new in the runtime, deliberately
 //
@@ -36,9 +34,7 @@
 // `new Set<number>([])` types its literal `never[]` and falls back to the
 // *contextual* type, which is the constructor's `Iterable<T>` — not an array,
 // so the literal refused for the shape it was about to be given. The contents
-// are lowered at `T[]` instead. A Map's element is a two-field tuple this has
-// no representation for at that point, so `new Map<K, V>([])` keeps refusing
-// and `emptyMap` is deliberately absent below.
+// are lowered at `T[]` instead.
 
 export function setSize(n: number): number {
   const s = new Set<number>([n, n + 1, n + 2]);

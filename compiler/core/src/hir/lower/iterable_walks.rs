@@ -562,11 +562,10 @@ impl FuncBuilder<'_> {
     /// spellings differ over, so it can answer all of them -- and the name is
     /// carried out as `forced` for [`Self::walk_of`] to hold against the arity.
     ///
-    /// Carrying the name rather than deciding here is what keeps
-    /// `for (const pair of xs.entries())` **refused** instead of silently
+    /// Carrying the name rather than deciding here is what lets
+    /// `for (const pair of xs.entries())` build its pairs instead of silently
     /// walking elements: the fold has already replaced the call by then, so the
-    /// arity check in `walk_of` is the only thing between a one-name head and
-    /// the wrong sequence.
+    /// name is all that says which sequence was written.
     pub(super) fn sequence_source(&self, sequence: NodeId) -> (NodeId, Option<&'static str>) {
         let plain = (sequence, None);
         let Some(site) = self.call_site(sequence) else {
@@ -674,11 +673,10 @@ impl FuncBuilder<'_> {
             // reads through `ArrayGet`, and that already takes both.
             //
             // `values()` is the same walk written the other way, which is what
-            // JavaScript says too. `entries()` is **not** here: with one name it
-            // would bind the `[index, element]` pair, which a collection builds
-            // (`collection_walk`) and a `for...of` does not yet, so it falls to
-            // the refusal below rather than quietly walking elements -- the
-            // hazard `sequence_source` names.
+            // JavaScript says too. `entries()` is **not** here: its element is
+            // the `[index, element]` pair, which is a walk of two values
+            // (`pair_walk`), and a caller that asked for one is refused below
+            // rather than walked over elements quietly.
             (
                 HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)),
                 None | Some("values"),
@@ -712,14 +710,13 @@ impl FuncBuilder<'_> {
                 read: "nts_map_value_at",
                 element: (**value).clone(),
             }),
-            // Iterating a `Map` itself yields a `[key, value]` pair. A
-            // collection builds one per entry (`collection_walk`); a `for...of`
-            // binding one name would bind it, and building it there is a
-            // feature of its own, so it says which.
+            // Iterating a `Map` itself yields a `[key, value]` pair, which is a
+            // walk of two values (`pair_walk`): a caller that wants one builds
+            // the pair.
             (HirType::Managed(ManagedType::Map(_, _)), None) => Err(self.unsupported(
                 sequence,
-                "a `for...of` over a `Map` binding one name, which would be the \
-                 `[key, value]` pair itself; bind `[key, value]` instead",
+                "a walk over a `Map` that takes one value, where its elements are \
+                 `[key, value]` pairs",
             )),
             // A user type that declares `[Symbol.iterator]`. Last, so every
             // built-in above keeps its own walk: an array is a counted loop and
@@ -1256,18 +1253,19 @@ impl FuncBuilder<'_> {
 
     /// Which of `[a, b]`'s two readings this sequence asks for.
     ///
-    /// **Over a `Map` the names are a key and a value**: the walk produces two
-    /// values per step and there is no pair object to take apart, which is what
-    /// [`Head::InOrder`] says. **Over an array of tuples** the walk produces one
-    /// value per step and the brackets are an ordinary destructuring of it,
-    /// exactly as `const [a, b] = pair` is.
+    /// **Over a walk of pairs the names are its two values**
+    /// ([`Self::pair_walk`]): a `Map`'s key and value, or an index and its
+    /// element. There is no pair object to take apart, which is what
+    /// [`Head::InOrder`] says, and a name the brackets leave out is a hole:
+    /// `[k]` binds the key and nothing else. **Over anything else** the walk
+    /// produces one value per step and the brackets are an ordinary
+    /// destructuring of it, exactly as `const [a, b] = pair` is.
     ///
     /// [`Self::for_of_head`] cannot tell them apart -- the pattern is identical
     /// in both and the difference is entirely in what is being walked -- so it
     /// is asked here, of the *lowered* sequence, which is also after
-    /// `m.entries()` has been folded back to `m`. Before this the second reading
-    /// was refused as ``a `for...of` binding 2 names over this sequence``: a
-    /// true sentence, about the first.
+    /// `m.entries()` has been folded back to `m`. Whether brackets were written
+    /// is asked too, since `const x` and `const [x]` both arrive as one name.
     fn head_for_the_sequence(
         &mut self,
         head: Head,
@@ -1275,38 +1273,34 @@ impl FuncBuilder<'_> {
         sequence: ValueId,
         forced: Option<&'static str>,
     ) -> Head {
-        // `xs.entries()` is the third reading and it is positional like the
-        // first: the two names are the position and the element, and there is
-        // no pair to take apart -- `sequence_source` has already folded the
-        // call away, so by here the value is the array itself and the only
-        // thing still saying which of the two readings was written is the name
-        // it carried out. Without this, `for (const [i, v] of xs.entries())`
-        // became a destructuring of an element and then refused, because an
-        // element is not a pair.
-        if forced == Some("entries") {
+        let Head::InOrder(mut names) = head else {
             return head;
+        };
+        let Some(pattern) = self.for_of_pattern(initializer, syntax::ARRAY_BINDING_PATTERN) else {
+            return Head::InOrder(names);
+        };
+        if Self::pair_walk(&self.values[sequence.0 as usize].ty, forced).is_none() {
+            return Head::Pattern(pattern);
         }
-        if !matches!(head, Head::InOrder(_))
-            || matches!(
-                self.values[sequence.0 as usize].ty,
-                HirType::Managed(ManagedType::Map(_, _) | ManagedType::Set(_))
+        while names.len() < 2 {
+            names.push(None);
+        }
+        Head::InOrder(names)
+    }
+
+    /// The type of the pair a head takes whole, where it takes one: a bare
+    /// name's, or its pattern's or target's.
+    fn pair_type_of(&mut self, id: NodeId, head: &Head) -> Result<HirType, Diagnostic> {
+        let at = match head {
+            Head::InOrder(names) => names.first().copied().flatten(),
+            Head::Pattern(at) | Head::Assign(at) => Some(*at),
+        };
+        at.and_then(|at| self.type_of(at)).ok_or_else(|| {
+            self.unsupported(
+                id,
+                "a `for...of` over pairs whose own type has no representation",
             )
-        {
-            return head;
-        }
-        // **Whether brackets were written, not how many names are in them.**
-        // `Head::InOrder` cannot tell `for (const x of xs)` from
-        // `for (const [x] of xs)` -- a bare name and a one-element pattern both
-        // arrive as one name -- so counting names answered the first question
-        // for `[a, b]` and the wrong one for `[k]`, which bound the whole tuple
-        // to `k` and then refused converting it to a string.
-        //
-        // `for_of_pattern` returns `None` for a bare name, which is the
-        // distinction the count could not make.
-        match self.for_of_pattern(initializer, syntax::ARRAY_BINDING_PATTERN) {
-            Some(pattern) => Head::Pattern(pattern),
-            None => head,
-        }
+        })
     }
 
     fn for_of_head(&self, initializer: NodeId) -> Result<Head, Diagnostic> {
@@ -1374,9 +1368,7 @@ impl FuncBuilder<'_> {
             // rows)` was `a destructuring element that is more than a name`,
             // which is a true sentence about the reading it was not.
             //
-            // Over a `Map` this now falls to `walk_of`'s one-name refusal,
-            // which names the pair and says to bind `[key, value]` -- a better
-            // sentence for that case than this one was.
+            // Over a `Map` the pair is built for it (`pair_type_of`).
             let [name] = inner.as_slice() else {
                 return Ok(Head::Pattern(pattern));
             };
@@ -1666,6 +1658,13 @@ impl FuncBuilder<'_> {
             Head::InOrder(names) => names.len(),
             Head::Pattern(_) | Head::Assign(_) => 1,
         };
+        // A walk of pairs hands over two values. A head that takes the pair
+        // itself is given one, built where it is bound.
+        let pair = (wanted == 1
+            && Self::pair_walk(&self.values[sequence_value.0 as usize].ty, forced).is_some())
+        .then(|| self.pair_type_of(id, &head))
+        .transpose()?;
+        let wanted = if pair.is_some() { 2 } else { wanted };
         let walk = self.walk_of(sequence, sequence_value, forced, wanted)?;
         let walk = self.element_as_declared(walk, &head);
         // **`for await` over a synchronous iterable awaits each element**, and
@@ -1751,7 +1750,11 @@ impl FuncBuilder<'_> {
         let values = if stepped.is_some() {
             vec![self.walk_element(&walk, sequence_value, at, stepped, &origin)?]
         } else {
-            self.read_element(&walk, sequence_value, at, &origin)?
+            let read = self.read_element(&walk, sequence_value, at, &origin)?;
+            match (&pair, <[ValueId; 2]>::try_from(read)) {
+                (Some(pair), Ok(halves)) => vec![self.pair_of(id, pair, halves)?],
+                (_, read) => read.map_or_else(|one| one, Vec::from),
+            }
         };
         if let Walk::Protocol { iterator, .. } = &walk {
             self.lower_iterator_body(id, *iterator, record.depth, &[initializer, body], |this| {
