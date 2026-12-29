@@ -50,6 +50,19 @@ pub(super) fn counted_helper(element: &HirType, op: Counts) -> &'static str {
     }
 }
 
+/// How a `push` or an `unshift` inserts one element.
+#[derive(Clone, Copy)]
+pub(super) enum Append<'a> {
+    /// A runtime helper taking the array and the element, answering the new
+    /// length: the double, reference and erased families.
+    Helper(&'a str),
+    /// A checked store at the current length, which grows the array by one
+    /// (`OpKind::ArraySet`): an element no helper family is written for, a
+    /// boolean, whose slot is one byte. Every backend already compiles it,
+    /// because `xs[xs.length] = v` is the same store.
+    Store,
+}
+
 /// One argument of a `push` or an `unshift`, evaluated before any insert.
 pub(super) enum Pending {
     Value(ValueId),
@@ -735,6 +748,35 @@ impl FuncBuilder<'_> {
         )
     }
 
+    /// `xs.forEach(v => ...)`, `map` or `reduce` with its arrow written at the
+    /// call: the loop the call stands for ([`Self::lower_iteration`]).
+    fn lower_iteration_method(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        element: &HirType,
+        name: &str,
+        walked: super::iteration_callbacks::Walked,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let (callback, seed) = self.iteration_arguments(id, name, walked, arguments)?;
+        if self.kind_of(callback) != Some(syntax::ARROW_FUNCTION) {
+            // `xs.map(f)` where `f` is a name is a genuine dispatch: which
+            // body runs is not written at the call. Monomorphization is the
+            // answer to that one, and it is a different lowering rather
+            // than a harder version of this one -- so it says which.
+            return Err(self.unsupported(
+                id,
+                &format!("a `{name}` whose callback is not an arrow written at the call"),
+            ));
+        }
+        let seed = match seed {
+            Some(seed) => Some(self.lower_seed(id, seed)?),
+            None => None,
+        };
+        self.lower_iteration(id, receiver, element, callback, walked, seed)
+    }
+
     /// A method on an array.
     ///
     /// The same shape as a string's: a runtime call, because an array has no
@@ -840,22 +882,7 @@ impl FuncBuilder<'_> {
         // and `reduce`. All three are compiled as the loop. See
         // [`Self::lower_iteration`].
         if let Some(walked) = iteration_method(&name) {
-            let (callback, seed) = self.iteration_arguments(id, &name, walked, arguments)?;
-            if self.kind_of(callback) != Some(syntax::ARROW_FUNCTION) {
-                // `xs.map(f)` where `f` is a name is a genuine dispatch: which
-                // body runs is not written at the call. Monomorphization is the
-                // answer to that one, and it is a different lowering rather
-                // than a harder version of this one -- so it says which.
-                return Err(self.unsupported(
-                    id,
-                    &format!("a `{name}` whose callback is not an arrow written at the call"),
-                ));
-            }
-            let seed = match seed {
-                Some(seed) => Some(self.lower_seed(id, seed)?),
-                None => None,
-            };
-            return self.lower_iteration(id, receiver, element, callback, walked, seed);
+            return self.lower_iteration_method(id, receiver, element, &name, walked, arguments);
         }
 
         // `fill` is the one method whose element type does not have to be a
@@ -878,6 +905,11 @@ impl FuncBuilder<'_> {
             return self
                 .lower_reference_array_method(id, member, &name, receiver, element, arguments);
         }
+        // `push` onto an array of booleans: a growing store per element,
+        // since no helper family is written for a one-byte slot.
+        if name == "push" && matches!(element, HirType::Bool) {
+            return self.lower_pushes(id, Append::Store, receiver, arguments, element);
+        }
         if !matches!(element, HirType::Float { .. } | HirType::Int { .. }) {
             return Err(self.unsupported(member, "an array method on a non-numeric array"));
         }
@@ -898,12 +930,18 @@ impl FuncBuilder<'_> {
         // `push` returns the new length, which is what the expression is worth
         // in JavaScript, and takes as many elements as it was given.
         if name == "push" {
-            return self.lower_pushes(id, "nts_array_push", receiver, arguments, &HirType::NUMBER);
+            return self.lower_pushes(
+                id,
+                Append::Helper("nts_array_push"),
+                receiver,
+                arguments,
+                &HirType::NUMBER,
+            );
         }
         if name == "unshift" {
             return self.lower_pushes(
                 id,
-                "nts_array_unshift",
+                Append::Helper("nts_array_unshift"),
                 receiver,
                 arguments,
                 &HirType::NUMBER,
@@ -982,13 +1020,14 @@ impl FuncBuilder<'_> {
     fn lower_pushes(
         &mut self,
         id: NodeId,
-        helper: &str,
+        append: Append<'_>,
         receiver: ValueId,
         arguments: &[NodeId],
         element: &HirType,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
-        let unshift = !helper.starts_with("nts_array_push");
+        let unshift =
+            matches!(append, Append::Helper(helper) if !helper.starts_with("nts_array_push"));
         // **Every argument first, then the inserts.** JavaScript evaluates a
         // call's arguments before the call: `a.push(a.length, a.length)` reads
         // the length twice before either append, and `[9].unshift(1, 2)` puts
@@ -1026,17 +1065,9 @@ impl FuncBuilder<'_> {
         let mut length = None;
         for item in pending {
             length = Some(match item {
-                Pending::Value(value) => self.push(
-                    OpKind::Call {
-                        callee: Callee::External(helper.to_owned()),
-                        args: vec![receiver, value],
-                        frame: None,
-                    },
-                    HirType::NUMBER,
-                    origin.clone(),
-                ),
+                Pending::Value(value) => self.append_one(append, receiver, value, &origin),
                 Pending::Spread(spread) => {
-                    self.append_each(id, helper, receiver, spread, element)?
+                    self.append_each(id, append, receiver, spread, element)?
                 }
             });
         }
@@ -1073,6 +1104,50 @@ impl FuncBuilder<'_> {
         })
     }
 
+    /// Insert one element, answering the array's new length.
+    fn append_one(
+        &mut self,
+        append: Append<'_>,
+        receiver: ValueId,
+        value: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        match append {
+            Append::Helper(helper) => self.push(
+                OpKind::Call {
+                    callee: Callee::External(helper.to_owned()),
+                    args: vec![receiver, value],
+                    frame: None,
+                },
+                HirType::NUMBER,
+                origin.clone(),
+            ),
+            Append::Store => {
+                let length = self.push(OpKind::Length(receiver), HirType::NUMBER, origin.clone());
+                self.push(
+                    OpKind::ArraySet {
+                        array: receiver,
+                        index: length,
+                        value,
+                        checked: true,
+                    },
+                    HirType::Void,
+                    origin.clone(),
+                );
+                let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+                self.push(
+                    OpKind::Binary {
+                        op: BinOp::Add,
+                        lhs: length,
+                        rhs: one,
+                    },
+                    HirType::NUMBER,
+                    origin.clone(),
+                )
+            }
+        }
+    }
+
     /// `xs.push(...ys)`'s appends: every element of `ys` the argument saw, in
     /// order, through the helper one argument takes, each coerced to what `xs`
     /// holds. An earlier append only grows `xs` at its end, so the elements
@@ -1080,7 +1155,7 @@ impl FuncBuilder<'_> {
     fn append_each(
         &mut self,
         id: NodeId,
-        helper: &str,
+        append: Append<'_>,
         receiver: ValueId,
         spread: Spread,
         element: &HirType,
@@ -1129,15 +1204,7 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let value = self.coerce(read, element, source_node)?;
-        self.push(
-            OpKind::Call {
-                callee: Callee::External(helper.to_owned()),
-                args: vec![receiver, value],
-                frame: None,
-            },
-            HirType::NUMBER,
-            origin.clone(),
-        );
+        self.append_one(append, receiver, value, &origin);
         let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
         let next = self.push(
             OpKind::Binary {
@@ -1444,7 +1511,7 @@ impl FuncBuilder<'_> {
         if name == "push" {
             return self.lower_pushes(
                 id,
-                "nts_array_push_value",
+                Append::Helper("nts_array_push_value"),
                 receiver,
                 arguments,
                 &HirType::Erased,
@@ -1530,12 +1597,18 @@ impl FuncBuilder<'_> {
         let array = HirType::Managed(ManagedType::Array(Box::new(of_element.clone())));
         let text = matches!(element, HirType::Managed(ManagedType::String));
         if name == "push" {
-            return self.lower_pushes(id, "nts_array_push_ref", receiver, arguments, &of_element);
+            return self.lower_pushes(
+                id,
+                Append::Helper("nts_array_push_ref"),
+                receiver,
+                arguments,
+                &of_element,
+            );
         }
         if name == "unshift" {
             return self.lower_pushes(
                 id,
-                "nts_array_unshift_ref",
+                Append::Helper("nts_array_unshift_ref"),
                 receiver,
                 arguments,
                 &of_element,
