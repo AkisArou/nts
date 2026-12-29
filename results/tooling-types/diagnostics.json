@@ -314,7 +314,6 @@
         "tooling/census/harness-throws.ts",
         "tooling/census/harness.ts",
         "tooling/census/kept-answers.test.ts",
-        "tooling/census/kept-answers.ts",
         "tooling/census/line-record.ts",
         "tooling/census/materialise262.ts",
         "tooling/census/messages.ts",
@@ -606,6 +605,8 @@
         "tooling/differential/command-entry/main.ts",
         "tooling/differential/comparison-failures.ts",
         "tooling/differential/file-lock.ts",
+        "tooling/differential/kept-answers.test.ts",
+        "tooling/differential/kept-answers.ts",
         "tooling/differential/launch-agree.test.ts",
         "tooling/differential/launch-agree.ts",
         "tooling/differential/new-projects.ts",
@@ -667,9 +668,13 @@
         "tooling/differential/oracle-workspace-fixture.ts",
         "tooling/differential/process-stat.test.ts",
         "tooling/differential/process-stat/main.ts",
+        "tooling/differential/program-kept-answers.test.ts",
+        "tooling/differential/program-kept-answers.ts",
         "tooling/differential/program-oracle-worker.ts",
         "tooling/differential/program-oracles.test.ts",
         "tooling/differential/program-oracles.ts",
+        "tooling/differential/program-plan-worker.ts",
+        "tooling/differential/program-planner.ts",
         "tooling/differential/record-call-costs.ts",
         "tooling/differential/record-oracles-admission.test.ts",
         "tooling/differential/record-oracles.test.ts",
@@ -680,6 +685,7 @@
         "tooling/full-check/bench-session.ts",
         "tooling/full-check/bench.test.ts",
         "tooling/full-check/bench.ts",
+        "tooling/full-check/bisect.ts",
         "tooling/full-check/census-log-fixture.ts",
         "tooling/full-check/cleanup.test.ts",
         "tooling/full-check/cleanup.ts",
@@ -745,6 +751,7 @@
         "tooling/gate/admission-replay.ts",
         "tooling/gate/admission.test.ts",
         "tooling/gate/admission.ts",
+        "tooling/gate/admit-disk.test.ts",
         "tooling/gate/admit-oom.test.ts",
         "tooling/gate/admit.ts",
         "tooling/gate/affinity.ts",
@@ -1480,7 +1487,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:31daade7589e49e9b2c60a87302b66bc712ab558c886d49dbc0f6bb4fee5dfd4"
+      "source": "sha256:4b45d48fb3783716f7e2ada71d8cff2b3da236838216b7f959ee61514d23b710"
     }
   }
 }
