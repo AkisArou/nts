@@ -226,6 +226,34 @@ fn a_counted_loop_verifies_and_sums() {
 }
 
 #[test]
+fn a_loop_at_the_first_instruction_verifies() {
+    // Every slot is a parameter, so no prologue stands before the loop and its
+    // head is offset zero -- where the entry frame is implicit and a branch
+    // still needs one written.
+    let Some(stdout) = run_main(
+        "LoopAtStart",
+        vec![VType::Object(ARGS.into())],
+        |code, pool, o| {
+            let head = code.label();
+            let done = code.label();
+            code.bind(head);
+            code.load(o, Kind::Ref, 0);
+            code.branch_present(o, false, done);
+            out(code, pool, o);
+            code.const_int(o, pool, 1);
+            println(code, pool, o, "I");
+            code.const_null(o);
+            code.store(o, Kind::Ref, 0);
+            code.goto(o, head);
+            code.bind(done);
+        },
+    ) else {
+        return;
+    };
+    assert_eq!(stdout, "1", "once with the arguments and once without");
+}
+
+#[test]
 fn a_wide_local_is_one_frame_entry_and_two_slots() {
     // JVMS 4.7.4: a `Long` entry stands for the slot after it too. Counting
     // slots where the format counts entries shifts every later local by one,

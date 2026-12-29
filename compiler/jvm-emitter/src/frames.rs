@@ -90,8 +90,8 @@ impl VType {
 ///
 /// `locals` is the whole slot table as verification entries, in slot order.
 /// `offsets` are the bytecode offsets needing a frame, sorted and without
-/// duplicates; offset zero is dropped because the method's entry frame is
-/// implicit and describes the parameters rather than the prologue's result.
+/// duplicates. Offset zero is one only where a branch returns to it
+/// ([`super::code::Code::finish`]): the method's entry frame is implicit.
 ///
 /// Returns `None` when there is nothing to write, which is the common case for
 /// a straight-line method and means the attribute must be omitted rather than
@@ -114,11 +114,7 @@ pub fn stack_map_table(
     // costs one encoding rather than the abstract interpreter the general
     // problem needs. Written down because the plan priced this as the expensive
     // part and it is not.
-    let mut frames: Vec<(u16, Option<VType>)> = offsets
-        .iter()
-        .filter(|&&at| at != 0)
-        .map(|&at| (at, None))
-        .collect();
+    let mut frames: Vec<(u16, Option<VType>)> = offsets.iter().map(|&at| (at, None)).collect();
     for (at, thrown) in handlers {
         if *at == 0 {
             continue;
@@ -196,10 +192,6 @@ mod tests {
     fn nothing_to_write_for_straight_line_code() {
         let mut pool = Pool::new();
         assert!(stack_map_table(&mut pool, &[VType::Integer], &[], &[]).is_none());
-        assert!(
-            stack_map_table(&mut pool, &[VType::Integer], &[0], &[]).is_none(),
-            "the entry frame is implicit"
-        );
     }
 
     #[test]

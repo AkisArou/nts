@@ -1045,6 +1045,16 @@ impl Code {
         if let Some(error) = self.error {
             return Err(error);
         }
+        // The method's entry frame is implicit, and a branch back to it is not:
+        // a loop at the first instruction names its frame like any other. Only
+        // a method whose slots are all parameters has one there, since a
+        // prologue would stand before it.
+        let returns_to_the_start = self
+            .fixups
+            .iter()
+            .any(|fixup| self.labels.get(fixup.label.0 as usize) == Some(&Some(0)));
+        self.frame_offsets
+            .retain(|at| *at != 0 || returns_to_the_start);
         self.frame_offsets.sort_unstable();
         self.frame_offsets.dedup();
         // Resolved here rather than as they are declared, because a handler
