@@ -78,6 +78,7 @@ pub mod possibly_undefined;
 pub mod presence;
 pub mod reference_presence;
 mod settled;
+mod single_holders;
 mod slot_effects;
 mod small_dispatch;
 mod stale_lengths;
@@ -8160,6 +8161,9 @@ fn settle(lowered: &mut lower::Lowered) {
     }
     lowered.arrivals.module_statements.clear();
     dce::prune_unreachable_blocks(&mut lowered.program);
+    if single_holders::refuse_shared(&mut lowered.program, &mut lowered.diagnostics) {
+        drop_callers_of_refused(lowered);
+    }
     // Before anything looks at the shape of a function: a suspension rewrites
     // one function into two and moves its locals into a frame, and every
     // analysis after this should see the result rather than the source.

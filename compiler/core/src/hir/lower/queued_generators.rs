@@ -15,15 +15,23 @@
 //!
 //! A class is stepped directly where *every* expression of it stands somewhere
 //! that can only walk it, one walk after another: the head of a `for await`,
-//! the operand of a `yield*`, a statement that drops it, a variable of the same
-//! class, a `return` or an argument typed as it. A variable is moved out of --
+//! the operand of a `yield*`, a statement that drops it, a variable, a `return`
+//! or a parameter **declared** as the class. A variable is moved out of --
 //! returned, passed on, given to another variable -- only where that is its one
 //! mention, so no two holders can walk one generator at once. Anything else,
 //! `g.next()` first of all, makes the class a queued one.
+//!
+//! That counts holders by the class their expressions are typed as, so it holds
+//! only while no generator is held as anything else. A parameter `x: T` holds
+//! one whatever `T` was instantiated at, and its two mentions are typed `T`. The
+//! same goes for one that never was an expression of its class: what a function
+//! answers, where the function is called as a `() => T` ([`super::answered_generators`]).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::answered_generators::{Members, answers, functions_answering, is_a_callee};
 use super::generator_iteration::iterator_result_element;
+use super::parameters::parameters_of;
 use super::suspended_bodies::abstract_generators;
 use super::{
     FuncBuilder, GeneratorKind, NodeId, TypeId, abstract_generator_kind,
@@ -54,6 +62,7 @@ pub(super) struct Requests {
 pub(super) type Queued = FxHashMap<TypeId, Requests>;
 
 /// Where an expression of a class stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     /// Somewhere that walks it, or drops it.
     Walked,
@@ -120,7 +129,16 @@ pub(super) fn queued_generators(probe: &FuncBuilder<'_>) -> Queued {
         queued: FxHashSet::default(),
         delegates: Vec::new(),
     };
+    let members = Members::of(probe, &classes);
     join_declarations(probe, &classes, &mut found);
+    for (node, ty) in functions_answering(probe, &classes) {
+        if place_of(probe, &classes, &members, &mut found, node, ty) == Place::Escapes {
+            found
+                .queued
+                .extend(answers(probe.snapshot, &classes, ty).map(|(_, class)| class));
+        }
+    }
+    found.queued.extend(members.seen_wider(probe, &classes));
     let mut expressions: Vec<(NodeId, TypeId)> = probe
         .snapshot
         .node_types
@@ -133,8 +151,8 @@ pub(super) fn queued_generators(probe: &FuncBuilder<'_>) -> Queued {
     let mut results: Vec<(TypeId, TypeId)> = Vec::new();
     let mut thrown: FxHashSet<TypeId> = FxHashSet::default();
     for &(node, ty) in &expressions {
-        let place = place_of(probe, &classes, &mut found, node, ty);
-        if matches!(place, Place::Escapes) {
+        let place = place_of(probe, &classes, &members, &mut found, node, ty);
+        if place == Place::Escapes {
             found.queued.insert(ty);
         }
         results.extend(result_of_a_request(probe, node).map(|result| (ty, result)));
@@ -146,7 +164,7 @@ pub(super) fn queued_generators(probe: &FuncBuilder<'_>) -> Queued {
                 Some(symbol) => mentions
                     .entry(symbol.0)
                     .or_default()
-                    .push((node, matches!(place, Place::Moved))),
+                    .push((node, place == Place::Moved)),
                 None => {
                     found.queued.insert(ty);
                 }
@@ -216,10 +234,20 @@ fn join_declarations(probe: &FuncBuilder<'_>, classes: &FxHashSet<TypeId>, found
         .collect();
     calls.sort_unstable();
     for (call, callee) in calls {
-        if let Some(ty) = probe.snapshot.node_types.get(&call)
-            && classes.contains(ty)
-            && let Some((own, _)) = declared(callee)
-        {
+        let Some(ty) = probe.snapshot.node_types.get(&call) else {
+            continue;
+        };
+        if !classes.contains(ty) {
+            // An overload may promise something wider than the body answers.
+            let body = probe.implementation_of(callee);
+            if body != callee
+                && let Some((0, class)) = probe
+                    .declared_result_type(body)
+                    .and_then(|own| answers(probe.snapshot, classes, own))
+            {
+                found.queued.insert(class);
+            }
+        } else if let Some((own, _)) = declared(callee) {
             found.join(*ty, own);
         }
     }
@@ -227,7 +255,7 @@ fn join_declarations(probe: &FuncBuilder<'_>, classes: &FxHashSet<TypeId>, found
 
 /// Whether a node is a value the program computes, rather than a type or the
 /// name a declaration gives.
-fn is_an_expression(probe: &FuncBuilder<'_>, node: NodeId) -> bool {
+pub(super) fn is_an_expression(probe: &FuncBuilder<'_>, node: NodeId) -> bool {
     match probe.kind_of(node) {
         Some(
             syntax::CALL_EXPRESSION
@@ -263,6 +291,21 @@ fn names_what_its_parent_declares(probe: &FuncBuilder<'_>, node: NodeId) -> bool
             | syntax::PROPERTY_DECLARATION
             | syntax::PROPERTY_SIGNATURE,
         ) => declaration_value(probe, parent) != Some(node),
+        Some(
+            syntax::FUNCTION_DECLARATION
+            | syntax::FUNCTION_EXPRESSION
+            | syntax::METHOD_DECLARATION
+            | syntax::METHOD_SIGNATURE
+            | syntax::GET_ACCESSOR
+            | syntax::SET_ACCESSOR
+            | syntax::PROPERTY_ASSIGNMENT,
+        ) => probe.name_node(parent) == Some(node),
+        Some(
+            syntax::IMPORT_CLAUSE
+            | syntax::IMPORT_SPECIFIER
+            | syntax::EXPORT_SPECIFIER
+            | syntax::NAMESPACE_IMPORT,
+        ) => true,
         // `x.name`: the access is the expression.
         Some(syntax::PROPERTY_ACCESS_EXPRESSION) => {
             probe.children(parent).last().copied() == Some(node)
@@ -282,6 +325,7 @@ fn declaration_value(probe: &FuncBuilder<'_>, declaration: NodeId) -> Option<Nod
 fn place_of(
     probe: &FuncBuilder<'_>,
     classes: &FxHashSet<TypeId>,
+    members: &Members,
     found: &mut Classes,
     node: NodeId,
     ty: TypeId,
@@ -297,13 +341,32 @@ fn place_of(
         if to == Some(ty) {
             return Place::Moved;
         }
-        if let Some(to) = to.filter(|to| classes.contains(to)) {
-            found.queued.insert(to);
+        let Some((depth, to)) = to.and_then(|to| answers(probe.snapshot, classes, to)) else {
+            return Place::Escapes;
+        };
+        // Two function types that answer one frame are one holder's.
+        if depth > 0
+            && let Some((own, class)) = answers(probe.snapshot, classes, ty)
+            && own == depth
+            && found.root(class) == found.root(to)
+        {
+            return Place::Moved;
         }
+        found.queued.insert(to);
         Place::Escapes
     };
+    let is_a_function = !classes.contains(&ty);
     match probe.kind_of(parent) {
         Some(syntax::EXPRESSION_STATEMENT) => Place::Walked,
+        Some(syntax::CALL_EXPRESSION) if is_a_function && is_a_callee(probe, parent, node) => {
+            Place::Walked
+        }
+        // Read back out by its name, which `Members` follows.
+        Some(syntax::PROPERTY_ASSIGNMENT | syntax::PROPERTY_DECLARATION)
+            if is_a_function && probe.member_key(parent).is_some() =>
+        {
+            Place::Walked
+        }
         Some(syntax::FOR_OF_STATEMENT) => match super::for_each_parts(probe, parent) {
             Some((true, [_, sequence, _])) if sequence == node => Place::Walked,
             _ => Place::Escapes,
@@ -339,7 +402,7 @@ fn place_of(
             moved(returned_from(probe, node), found)
         }
         Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => {
-            moved(parameter_for(probe, parent, node), found)
+            moved(parameter_for(probe, members, parent, node), found)
         }
         _ => Place::Escapes,
     }
@@ -359,24 +422,58 @@ fn returned_from(probe: &FuncBuilder<'_>, node: NodeId) -> Option<TypeId> {
     probe.declared_result_type(function)
 }
 
-/// The type of the parameter an argument is passed to, where this program's own
-/// code receives it.
-fn parameter_for(probe: &FuncBuilder<'_>, call: NodeId, argument: NodeId) -> Option<TypeId> {
-    let target = probe.snapshot.call_targets.get(&call)?;
-    if !probe.has_a_body(target.callee?) {
+/// The type the parameter an argument is passed to is **declared** as, where
+/// this program's own code receives it and only as a parameter.
+///
+/// Not the type the call instantiated it at: `x: T` holds a generator as a `T`,
+/// and what the body does with it is said of `T`.
+fn parameter_for(
+    probe: &FuncBuilder<'_>,
+    members: &Members,
+    call: NodeId,
+    argument: NodeId,
+) -> Option<TypeId> {
+    let callee = probe.implementation_of(probe.snapshot.call_targets.get(&call)?.callee?);
+    if !probe.has_a_body(callee) {
         return None;
     }
-    let at = probe
-        .invocation(call)?
-        .arguments(probe)
+    let arguments = probe.invocation(call)?.arguments(probe);
+    let at = arguments.iter().position(|given| *given == argument)?;
+    if arguments[..at]
         .iter()
-        .position(|given| *given == argument)?;
-    let signature = probe.snapshot.signatures.get(target.signature.0 as usize)?;
-    signature
-        .parameters
-        .get(at)
-        .filter(|parameter| !parameter.rest)
-        .map(|parameter| parameter.ty)
+        .any(|given| probe.kind_of(*given) == Some(syntax::SPREAD_ELEMENT))
+    {
+        return None;
+    }
+    let ty = declared_parameter(probe, callee, at)?;
+    // What runs may be an override, whose parameter may be declared wider.
+    members
+        .overrides(probe, callee)
+        .all(|other| {
+            parameters_of(probe, other).len() <= at
+                || declared_parameter(probe, other, at) == Some(ty)
+        })
+        .then_some(ty)
+}
+
+/// What a parameter is declared as, where it is a variable and nothing else:
+/// not a pattern, which reads members, a rest, which gathers an array, nor a
+/// parameter property, which is a field as well.
+fn declared_parameter(probe: &FuncBuilder<'_>, function: NodeId, at: usize) -> Option<TypeId> {
+    let parameter = *parameters_of(probe, function).get(at)?;
+    let is_a_property =
+        probe.node(parameter).modifiers != nts_semantic_schema::DeclarationModifiers::default();
+    let is_a_rest = probe
+        .children(parameter)
+        .iter()
+        .any(|child| probe.kind_of(*child) == Some(syntax::DOT_DOT_DOT_TOKEN));
+    if is_a_property || is_a_rest {
+        return None;
+    }
+    let name = probe
+        .name_node(parameter)
+        .filter(|name| probe.kind_of(*name) == Some(syntax::IDENTIFIER))?;
+    probe.snapshot.node_types.get(&name).copied()
 }
 
 /// Whether this is the receiver of a `throw`.

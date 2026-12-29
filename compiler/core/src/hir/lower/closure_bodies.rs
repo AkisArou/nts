@@ -1,5 +1,6 @@
 //! Emit wanted closure bodies and raising copies, with the generated ABI names and input setup they use.
 
+use super::super::single_holders::ERASED_ENTRY;
 use super::{
     Absent, Arrivals, Callee, ClassCopy, ClosureInfo, ClosureSource, Copy, Diagnostic, Facts, Func,
     FuncBuilder, HirType, Layout, LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NodeId,
@@ -104,7 +105,7 @@ pub(super) fn names_a_raising_copy(callee: &Callee) -> bool {
 
 /// The name of a closure's erased entry. See [`Hierarchy::erased_call_slot`](super::Hierarchy::erased_call_slot).
 pub(super) fn erased_call_name(index: usize) -> String {
-    format!("Closure{index}#erased_call")
+    format!("Closure{index}{ERASED_ENTRY}")
 }
 
 /// The name of a closure's **raising** body and erased entry, for a call inside a
@@ -115,7 +116,7 @@ pub(super) fn erased_call_name(index: usize) -> String {
 fn raising_closure_names(index: usize) -> (String, String) {
     (
         format!("Closure{index}#call{RAISING_SUFFIX}"),
-        format!("Closure{index}#erased_call{RAISING_SUFFIX}"),
+        format!("Closure{index}{ERASED_ENTRY}{RAISING_SUFFIX}"),
     )
 }
 
