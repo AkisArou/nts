@@ -141,7 +141,6 @@ tests/typescript/array-contents-controls/write-copy-within-overlap-control.ts	{"
 tests/typescript/array-contents-controls/write-fill-sparse-range-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-contents-controls/write-filter-snapshot-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-contents-controls/write-flat-sparse-nested-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/array-contents-controls/write-index-past-length-holes-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-contents-controls/write-index-within-length-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-contents-controls/write-length-extend-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-contents-controls/write-length-truncate-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -344,7 +343,6 @@ tests/typescript/array-method-routes-controls/writes-splice-private-field-insert
 tests/typescript/array-method-routes-controls/writes-splice-public-field-delete-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/writes-splice-readonly-negative-ranges-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/writes-unshift-generic-order-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 3 is outside [0, 2)"}}
-tests/typescript/array-method-routes-controls/writes-unshift-map-arrays-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/callbacks-every-readonly-operations.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/callbacks-every-this-captured-let.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes/callbacks-filter-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -7222,7 +7220,6 @@ tests/typescript/proofs/bounds-loop-fixed-view-resize-back-edge.ts	{"kind":"runt
 tests/typescript/proofs/bounds-loop-labelled-break-index.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 4 is outside [0, 4)"}}
 tests/typescript/proofs/bounds-loop-nested-inner-shrinks.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 3 is outside [0, 3)"}}
 tests/typescript/proofs/bounds-loop-replaced-class-iterable-body.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.NoSuchMethodError: 'void nts.gen.erased.Callable.call()'"}}
-tests/typescript/proofs/bounds-loop-replaced-for-update-destructure.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.NoSuchMethodError: 'void nts.gen.erased.Callable.call()'"}}
 tests/typescript/proofs/bounds-loop-replaced-generator-resume-spread.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/proofs/bounds-loop-string-char-at-continue.ts	{"kind":"pass"}
 tests/typescript/proofs/bounds-loop-string-char-code-back-edge.ts	{"kind":"pass"}
