@@ -52,6 +52,8 @@ export type Entry = {
   queued_at?: string;
   /** Why it lands by itself, never beside another change: its submitter asked, or a red it shared had no one change at fault. */
   alone?: string;
+  /** The change it was submitted to land after (`--after`): it lands once that one has, or in the same landing behind it, and ends when that one does. */
+  after?: { id: string; sha: string };
   first_checking_at?: string;
   /** The latest completed selection for this queue id. */
   selected_at?: string;
@@ -157,7 +159,11 @@ export type QueueEffects = {
   now: typeof now;
   uuid(): string;
 };
-type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string; alone?: string; issue?: number };
+type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string; alone?: string; issue?: number;
+  /** The commit it lands after: queued, landed or refused, else the submission is refused. */
+  after?: string;
+  /** Give back the entry this commit already waits under, instead of a second one. */
+  same?: boolean };
 export type HoldExpectation = { id: string; answerNonce: string };
 export type WithdrawOptions = { once?: boolean; held?: HoldExpectation; mayWithdraw?: () => boolean };
 export type AnswerOptions = { liveOnly?: boolean; excluding?: string };
@@ -194,7 +200,44 @@ export class Queue {
 
   /** Queue `sha` to land. `first` puts it ahead of every change waiting (the full check's reverts). */
   submit(sha: string, options: Placement = {}): Entry {
-    return this.mutate(() => this.enqueue(sha, options));
+    return this.mutate(() => (options.same ? this.open(sha) : undefined) ?? this.enqueue(sha, options));
+  }
+
+  /** The newest entry of `sha` that can still land. */
+  private open(sha: string): Entry | undefined {
+    return [...this.members(), ...this.waiting(), ...this.held()].findLast(entry => entry.sha === sha && !this.withdrawRequested(entry.id));
+  }
+  private predecessor(sha: string): { id: string; sha: string } {
+    const { id } = this.open(sha) ?? this.find(sha)?.entry ?? this.results().findLast(result => result.sha === sha) ?? {};
+    if (!id) throw Error(`${sha.slice(0, 12)} is neither queued nor landed, so nothing can land after it`);
+    return { id, sha };
+  }
+  /** Whether the queue still has an entry: by its file, so one it cannot read is not taken for lost. */
+  private keeps(id: string): boolean {
+    return this.members().some(member => member.id === id) || this.effects.exists(this.path("held", `${id}.json`)) ||
+      this.effects.files(this.path("queue")).some(name => name.endsWith(`-${id}.json`));
+  }
+  /** What the change `entry` lands after leaves it: free to land, also in a landing `beside` it; waiting; or ended, with it or because the queue lost it. */
+  turn(entry: Entry, beside: readonly Entry[] = []): "free" | "waits" | "ended" {
+    const { after } = entry;
+    if (!after || beside.some(other => other.id === after.id)) return "free";
+    const state = this.result(after.id)?.state;
+    return state === "landed" ? "free" : state === "refused" || state === "withdrawn" || !this.keeps(after.id) ? "ended" : "waits";
+  }
+  /** Answer every change whose predecessor was refused, withdrawn or lost, and so each one behind it. */
+  endFollowers(): Result[] {
+    return this.mutate(() => {
+      const answers: Result[] = [];
+      for (;;) {
+        const checking = this.members();
+        const entry = [...this.waiting(), ...this.held()].find(one => this.turn(one) === "ended" && !checking.some(member => member.id === one.id));
+        if (!entry) return answers;
+        const { id } = entry.after!, ended = this.result(id);
+        const why = ended?.state === "refused" || ended?.state === "withdrawn" ? `was ${ended.state}: ${ended.message}` : "the queue no longer has: submit both again";
+        answers.push(this.answer(entry, { state: "withdrawn", message: `withdrawn: it lands after ${id}, which ${why}` }));
+        this.remove(this.waitingPath(entry));
+      }
+    });
   }
 
   /** A reserved entry can publish its owner's state just before it becomes runnable. */
@@ -230,9 +273,9 @@ export class Queue {
   }
   private enqueue(sha: string, options: Placement, id = `${sha.slice(0, 12)}-${this.effects.uuid().slice(0, 8)}`): Entry {
     this.checkCommit(sha);
-    const first = options.first === true;
+    const first = options.first === true, after = options.after === undefined ? undefined : this.predecessor(options.after);
     const entry: Entry = { version: 1, id, sha, branch: options.branch ?? null,
-      tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}), ...(options.alone ? { alone: options.alone } : {}), ...(options.issue === undefined ? {} : { issue: options.issue }) };
+      tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}), ...(options.alone ? { alone: options.alone } : {}), ...(options.issue === undefined ? {} : { issue: options.issue }), ...(after ? { after } : {}) };
     this.record(this.waitingPath(entry), entry);
     return entry;
   }
@@ -279,12 +322,13 @@ export class Queue {
     }
     return entries;
   }
-  /** Move the next waiting change to `checking.json`; null when none waits. */
+  /** Move the next waiting change whose turn it is to `checking.json`; null when there is none. */
   take(): Checking | null {
     return this.mutate(()=>{
       for (const name of this.effects.files(this.path("queue"))) {
         const entry = this.effects.readJson<Entry>(this.path("queue", name));
         if (!entry) { this.remove(this.path("queue", name)); continue; }
+        if (this.turn(entry) !== "free") continue;
         const started_at = this.effects.now();
         const taken: Entry = { ...entry, first_checking_at: entry.first_checking_at ?? started_at };
         const checking: Checking = { ...taken, started_at, phase: "checking", members: [taken] };
@@ -326,6 +370,8 @@ export class Queue {
         if (record instanceof FutureStateVersionError) throw record;
         // An interrupted retry leaves a second key for one submission; the landing already owns it.
         if (record && members.some(member => member.id === record.id)) { this.remove(path); continue; }
+        // A change that lands after one outside this landing holds nobody up.
+        if (record && this.turn(record, members) !== "free") continue;
         if (!record || landsAlone(record)) return null;
         const member: Member = { ...record, first_checking_at: record.first_checking_at ?? this.effects.now() };
         this.record(this.path("checking.json"), withMembers(current, [...members, member]));
@@ -597,7 +643,7 @@ export class Queue {
   }
 
   private needsService(): boolean {
-    return !!this.checking() || !this.waitingRecords().next().done ||
+    return !!this.checking() || [...this.waitingRecords()].some(({ record }) => !record || record instanceof FutureStateVersionError || this.turn(record) !== "waits") ||
       this.held().some(entry => this.result(entry.id)?.diskHold !== undefined);
   }
 
@@ -673,6 +719,7 @@ export class Queue {
 /** Report the queue's withdrawal effect through the command's exit status. */
 export function withdrawChange(queue:Queue,id:string,report:(line:string)=>void):number {
   const done=queue.withdraw(id);
+  for (const { sha, message } of queue.endFollowers()) report(`${sha.slice(0, 12)} ${message}`);
   report(done === "unknown" ? `no queued, checked or held change is ${id}`
     : done === "requested" ? `${id}: cancellation requested; withdrawn only after its owned work drains, held if the drain cannot be proved`
     : done === "too-late" ? `${id}: too late to withdraw; publication has started`
@@ -761,6 +808,7 @@ export function submit(commit: string, options: Placement & { root?: string; hom
   const root = options.root ?? sharedCheckout(), home = options.home ?? LANDING_HOME;
   const sha = revParse({ root }, commit);
   const queue = new Queue(home);
-  const entry = queue.submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note, alone: options.alone, issue: options.issue });
+  const entry = queue.submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note, alone: options.alone, issue: options.issue,
+    after: options.after === undefined ? undefined : revParse({ root }, options.after), same: !options.first });
   return { entry, service: queue.reconcileService(root) };
 }

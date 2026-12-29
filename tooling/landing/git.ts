@@ -196,11 +196,12 @@ function staleOracleEdits(git:Git,shards:{path:string;fixture:string}[],measured
  * Only the commits whose change `onto` does not already have are replayed, as
  * `git rebase` skips them (`git cherry`): a fixture that landed on its own
  * ahead of its fix is not replayed again. A conflict names the commit and the
- * files it conflicts in.
+ * files it conflicts in. `after` is the commit its own ones start after, when
+ * that is another queued change and not where it left main.
  */
-export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
+export function rebaseOnto(git: Git, onto: string, sha: string, after?: string): Rebased {
   const onLine=isAncestor(git, onto, sha);
-  const from = checked(git, ["merge-base", onto, sha]);
+  const from = after ?? checked(git, ["merge-base", onto, sha]);
   // `git replay` does not replay merges, and a task's branch is a line of commits.
   const merge = checked(git, ["rev-list", "--merges", `${from}..${sha}`]).split("\n").filter(Boolean).at(-1);
   if (merge) return { conflict: merge, files: [], reason: "it is a merge: rebase the branch onto main by hand, as a line of commits" };

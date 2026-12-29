@@ -125,6 +125,24 @@ test("--issue says which issue a change is for; a value that is no issue's numbe
   assert.deepEqual([listed.branch, listed.issue], ["900-a", 901], "the status gives the issue it was submitted for");
 });
 
+test("--after orders a change behind another; one the queue does not know queues nothing, and a second submission adds nothing", t => {
+  const { c, env } = cliWithManager(t, false);
+  c.s.commit({ "src/first.txt": "first\n" }, "first");
+  c.s.commit({ "src/second.txt": "second\n" }, "second");
+  const unknown = c.run(["HEAD", "--no-wait", "--after", "HEAD^"], c.s.root, env);
+  assert.equal(unknown.status, 2, unknown.out);
+  assert.match(unknown.out, /[0-9a-f]{12} is neither queued nor landed/);
+  assert.deepEqual(c.queue.waiting(), []);
+  for (const args of [["HEAD^"], ["HEAD", "--after", "HEAD^"], ["HEAD", "--after", "HEAD^"], ["HEAD^"]]) {
+    const submitted = c.run([...args, "--no-wait"], c.s.root, env);
+    assert.equal(submitted.status, 0, submitted.out);
+  }
+  const [first, second, ...more] = c.queue.waiting();
+  assert.deepEqual(more, []);
+  assert.deepEqual(second!.after, { id: first!.id, sha: first!.sha });
+  assert.equal(JSON.parse(c.run(["status", "--json"]).out).waiting[1].after, first!.id, "the status names it");
+});
+
 test("the CLI names a failed start and its waiter and the full check start the same entry once", async t => {
   const { c, barrier, env, attempts, observeFullCheck } = cliWithManager(t, true);
   const launch = lockFileSync(barrier, "fixture service startup", fileLockDeadline())!;

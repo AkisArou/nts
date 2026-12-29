@@ -42,7 +42,7 @@ import { cpus } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setImmediate as yieldToSignals } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, hasInventoryWriters, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git, type Pushed } from "./git.ts";
+import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, hasInventoryWriters, isAncestor, landingReplay, pushedMain, pushMain, rebaseOnto, revParse, treeOf, type BranchOutcome, type Git, type Pushed } from "./git.ts";
 import { acquire } from "./lock.ts";
 import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
 import { issueOf, membersOf, Queue, readLandedSpan, UnreadableWaitingSubmissionError, type Entry, type Member, type Result } from "./queue.ts";
@@ -245,6 +245,7 @@ export async function drain(config: Config): Promise<Drained> {
         if(typeof answer.answerNonce!=='string'||!answer.answerNonce)throw Error('disk-held answer has no unique identity: '+held.id);
         if(queue.retryDiskReady(held.id,answer.answerNonce))config.log(`disk admits: ${held.id} returns at its original queue arrival`);
       }
+      for(const ended of queue.endFollowers()){answered.push(ended);config.log(`WITHDRAWN ${short(ended.sha)}: ${ended.message}`);}
       const entry=queue.take();
       if(!entry){
         if(reading&&!reading.admitted){
@@ -415,6 +416,12 @@ function pushIfBehind(config: Config): void {
   config.log(pushed.ok ? `pushed main to ${config.remote}` : `main is not on ${config.remote}: ${pushed.reason}`);
 }
 
+/** Replay a change; one that lands after another brings only its own commits, the other's being below it already. */
+function replayOn(config: Config, onto: string, entry: Entry, report: (line: string) => void): ReturnType<typeof landingReplay> {
+  const { after } = entry;
+  return effectsOf(config).git.replay(git(config), onto, entry.sha, issueOf(entry), report, after && ((g, on, sha) => rebaseOnto(g, on, sha, after.sha)));
+}
+
 /** A change on the stack, and the paths it touches there. */
 type Stacked = Member & { base: string; tip: string; paths: string[] };
 type Stack = { base: string; tip: string; members: Stacked[] };
@@ -444,6 +451,7 @@ function stackChanges(config: Config, queue: Queue, cancellation: LandingWithdra
     const joined = own.length ? undefined : members.length && members.length < room ? queue.join() : null;
     const entry = joined === undefined ? own.shift()! : joined;
     if (!entry) break;
+    if (queue.turn(entry, members) !== "free") { waits(entry, `lands after ${entry.after!.id}, which has not landed`); break; }
     cancellation.add(entry.id);
     const known = effects.hasCommit(g, entry.sha);
     if (queue.withdrawRequested(entry.id)) {
@@ -453,11 +461,13 @@ function stackChanges(config: Config, queue: Queue, cancellation: LandingWithdra
     const answer = (result: Parameters<Queue["answer"]>[1]) => { cancellation.drop(entry.id); answers.push(queue.answer(entry, result)); };
     if (!known) { answer({ state: "refused", message: `${short(entry.sha)} is not a commit in ${config.root}` }); continue; }
     queue.setStatus({ state: "checking", id: queue.checking()!.id, sha: queue.checking()!.sha, message: `rebasing ${members.length ? `${short(entry.sha)} ` : ""}onto ${members.length ? "the changes ahead of it" : "main"} ${short(tip)}` });
-    let replay = effects.replay(g, tip, entry.sha, issueOf(entry), config.log);
+    let replay = replayOn(config, tip, entry, config.log);
     if (replay.state !== "check" && members.length) {
       const { message } = replay;
-      replay = effects.replay(g, base, entry.sha, issueOf(entry), () => {});
-      if (replay.state === "check") { waits(entry, `waits for the next landing: on the changes ahead of it, ${message}`); break; }
+      // Main lacks the change it lands after while that one is on the stack, so nothing can be tried there.
+      const follows = members.some(member => member.id === entry.after?.id);
+      if (!follows) replay = replayOn(config, base, entry, () => {});
+      if (follows || replay.state === "check") { waits(entry, `waits for the next landing: on the changes ahead of it, ${message}`); break; }
     }
     if (replay.state === "already") { cancellation.drop(entry.id); answers.push(finishLanding(config, queue, entry, base, base, null, null, replay.message)); continue; }
     if (replay.state !== "check") { answer({ state: replay.state, base, message: replay.message }); continue; }
@@ -569,10 +579,17 @@ async function findFault(config: Config, queue: Queue, { base, members }: Stack,
     }
   };
   const alone = async (member: Stacked): Promise<Rerun> => {
-    const replay = effects.git.replay(g, base, member.sha, issueOf(member), () => {});
-    if (replay.state !== "check") return "unknown";
-    const { verdict, ran, selected } = await check(replay.tip, effects.git.changedPaths(g, base, replay.tip), `${short(member.sha)} by itself`);
-    solo = verdict === "red" ? { found: { ...member, base, tip: replay.tip }, ran: ran!, selected: selected! } : undefined;
+    // By itself is with the changes of this landing it lands after, which are below it.
+    const line: Stacked[] = [];
+    for (let one: Stacked | undefined = member; one; one = members.find(other => other.id === line[0]!.after?.id)) line.unshift(one);
+    let below = base, tip = base;
+    for (const one of line) {
+      const replay = replayOn(config, tip, one, () => {});
+      if (replay.state !== "check") return "unknown";
+      [below, tip] = [tip, replay.tip];
+    }
+    const { verdict, ran, selected } = await check(tip, effects.git.changedPaths(g, base, tip), `${short(member.sha)} by itself`);
+    solo = verdict === "red" ? { found: { ...member, base: below, tip }, ran: ran!, selected: selected! } : undefined;
     return verdict;
   };
   const at = await firstRedPrefix(members.length, async prefix => prefix === 1 ? alone(lead)
@@ -597,7 +614,7 @@ async function refuseFault(config: Config, queue: Queue, stack: Stack, checked: 
   const { found, ran, selected } = fault;
   const refused = queue.answer(found, { state: "refused", base: found.base, tip: found.tip, run: ran.run, batch: members.map(member => member.id),
     landing: ran.steps.map(row => row.name), deferred: deferredSteps(selected.selection), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh,
-    message: `red: ${ran.message}; by itself on main ${short(found.base)}, after ${members.length} changes together were red in ${red.run}` });
+    message: `red: ${ran.message}; by itself on main ${short(stack.base)}, after ${members.length} changes together were red in ${red.run}` });
   putBack(config, queue, `${short(found.sha)} was refused; the rest is checked without it`);
   return [refused];
 }

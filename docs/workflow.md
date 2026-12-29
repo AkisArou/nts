@@ -466,6 +466,14 @@ another, so none is starved. These end it:
 
 While the target's disk is below its floor, every change lands by itself.
 
+**A change can be ordered behind another.** `check.ts <commit> --after
+<commit>` queues a change built on another queued one. It lands behind that
+one, in the same landing or a later one, with only its own commits, and never
+before it. While that one is held the change waits, and others pass it. When
+that one is refused, withdrawn or lost, the change is `withdrawn`, naming
+it. Naming a commit that is neither queued nor landed is refused at once.
+Submitting a commit that is already queued gives back the same entry.
+
 **A red landing of several refuses only the change at fault.** The failed
 step runs again, with what it needs, on prefixes of the stack, by bisection,
 which finds the first red one. That change is then checked for the step by

@@ -10,7 +10,7 @@ import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquire, holder, withLock } from "./lock.ts";
-import { liveQueueEffects, Queue, serviceRunning, submit } from "./queue.ts";
+import { liveQueueEffects, Queue, serviceRunning, submit, withdrawChange } from "./queue.ts";
 import { lastReleaseWake } from "./release-wake.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import {WithdrawalRequested,WithdrawalWatch} from './withdrawal-watch.ts';
@@ -37,6 +37,92 @@ test("changes are checked in the order they were queued, and a revert goes first
   assert.equal(q.checking()?.id, revert.id);
   assert.deepEqual(q.waiting().map(e => e.id), [a.id, b.id]);
   assert.throws(() => q.submit("main"), /full commit id/);
+});
+
+test("a change waits for the one it lands after, and holds nobody up", t => {
+  const q = new Queue(home(t));
+  const a = q.submit(sha("a")), b = q.submit(sha("b"), { after: sha("a") }), c = q.submit(sha("c"), { after: sha("b") }), free = q.submit(sha("d"));
+  q.answer(q.take()!, { state: "held", message: "its check did not finish" });
+  assert.equal(q.take()!.id, free.id, "the change behind them does not wait");
+  assert.equal(q.join(), null, "nor do they join a landing without the one they name");
+  q.answer(q.checking()!, { state: "landed", message: "LANDED" });
+  assert.equal(q.take(), null);
+  // A refused start is outstanding only while there is work for a service.
+  q.serviceRefused("the fixture has none");
+  assert.equal(q.startFailure(), null, "nothing here is for a service to do");
+  q.retry(a.id);
+  assert.ok(q.startFailure(), "now there is");
+  assert.equal(q.take()!.id, a.id);
+  assert.deepEqual([q.join()?.id, q.join()?.id], [b.id, c.id], "one landing may hold all three, in order");
+  q.requeue();
+  q.answer(q.take()!, { state: "landed", message: "LANDED" });
+  assert.equal(q.take()!.id, b.id, "and so may one after another");
+});
+
+test("a refused or withdrawn change ends each one behind it by name", t => {
+  const q = new Queue(home(t)), says: string[] = [];
+  const a = q.submit(sha("a")), b = q.submit(sha("b"), { after: sha("a") }), c = q.submit(sha("c"), { after: sha("b") }), free = q.submit(sha("d"));
+  q.answer(q.take()!, { state: "refused", message: "red: tests FAIL" });
+  assert.deepEqual(q.endFollowers().map(result => [result.id, result.state, result.message]), [
+    [b.id, "withdrawn", `withdrawn: it lands after ${a.id}, which was refused: red: tests FAIL`],
+    [c.id, "withdrawn", `withdrawn: it lands after ${b.id}, which was withdrawn: withdrawn: it lands after ${a.id}, which was refused: red: tests FAIL`],
+  ]);
+  assert.deepEqual(q.waiting().map(entry => entry.id), [free.id]);
+  const late = q.submit(sha("e"), { after: sha("a") });
+  assert.deepEqual(q.endFollowers().map(result => result.id), [late.id], "also when it ended before the submission");
+  const e = q.submit(sha("e"), { after: sha("d") });
+  assert.equal(withdrawChange(q, free.id, line => says.push(line)), 0);
+  assert.equal(q.result(e.id)?.state, "withdrawn");
+  assert.match(says.join("\n"), /^e{12} withdrawn: it lands after /m);
+});
+
+test("a change behind one the queue lost is ended by name, and one it cannot read is not lost", t => {
+  const q = new Queue(home(t));
+  const a = q.submit(sha("a")), b = q.submit(sha("b"), { after: sha("a") });
+  q.serviceRefused("the fixture has none");
+  const [file] = readdirSync(join(q.home, "queue")).filter(name => name.endsWith(`${a.id}.json`)), path = join(q.home, "queue", file!);
+  const written = readFileSync(path, "utf8");
+  writeFileSync(path, "{");
+  assert.deepEqual([q.turn(b), q.endFollowers()], ["waits", []], "its file is still there");
+  writeFileSync(path, written);
+  // Held, then its entry and its answer lost in turn: neither may leave the next one waiting.
+  q.answer(q.take()!, { state: "held", message: "its check did not finish" });
+  assert.deepEqual([q.turn(b), q.startFailure()], ["waits", null]);
+  rmSync(join(q.home, "held", `${a.id}.json`));
+  assert.ok(q.startFailure(), "there is work for a service: to say so");
+  rmSync(join(q.home, "results", `${a.id}.json`));
+  assert.ok(q.startFailure());
+  assert.deepEqual(q.endFollowers().map(result => [result.id, result.state, result.message]),
+    [[b.id, "withdrawn", `withdrawn: it lands after ${a.id}, which the queue no longer has: submit both again`]]);
+  assert.deepEqual(q.waiting(), []);
+});
+
+test("a change lands after a queued or landed one, never after one the queue does not know", t => {
+  const q = new Queue(home(t));
+  assert.throws(() => q.submit(sha("b"), { after: sha("a") }), /^Error: a{12} is neither queued nor landed/);
+  assert.deepEqual(q.waiting(), []);
+  q.submit(sha("a"));
+  q.answer(q.take()!, { state: "landed", message: "LANDED" });
+  const b = q.submit(sha("b"), { after: sha("a") });
+  assert.equal(q.take()!.id, b.id);
+});
+
+test("submitting a commit again gives back the entry it waits under, until that one is withdrawn", t => {
+  const dir = home(t), q = new Queue(dir), again = { same: true } as const;
+  q.submit(sha("a"));
+  const b = q.submit(sha("b"), { ...again, after: sha("a") });
+  assert.equal(new Queue(dir).submit(sha("b"), { ...again, after: sha("a") }).id, b.id, "waiting");
+  q.answer(q.take()!, { state: "landed", message: "LANDED" });
+  q.take();
+  assert.equal(q.submit(sha("b"), again).id, b.id, "being checked");
+  q.answer(q.checking()!, { state: "held", message: "held" });
+  assert.equal(q.submit(sha("b"), again).id, b.id, "held");
+  q.retry(b.id);
+  q.take();
+  assert.equal(q.withdraw(b.id), "requested");
+  const fresh = q.submit(sha("b"), again);
+  assert.notEqual(fresh.id, b.id, "one on its way out answers for nobody else");
+  assert.notEqual(q.submit(sha("b")).id, fresh.id, "the full check's own submissions keep an entry each");
 });
 
 test("durable revert actions keep one queue entry and one cancellation request across replay", t => {

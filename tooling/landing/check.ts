@@ -3,6 +3,9 @@
 //   node tooling/landing/check.ts <commit>             queue it, and wait for its answer
 //   node tooling/landing/check.ts <commit> --no-wait   queue it and return
 //   node tooling/landing/check.ts <commit> --alone     queue it to land by itself, never beside another change
+//   node tooling/landing/check.ts <commit> --after <commit>
+//                                                      queue it to land only once the other one has, or
+//                                                      behind it in the same landing; it ends if that one does
 //   node tooling/landing/check.ts <commit> --dry-run   print its landing steps, tooling tests and estimate; run nothing
 //   node tooling/landing/check.ts rerun <id> --step <name>
 //                                                      one step of a refused landing, again, in this tree

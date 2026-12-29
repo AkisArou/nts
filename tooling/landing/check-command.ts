@@ -92,7 +92,8 @@ async function wait(root: string, id: string): Promise<number> {
     const position = found?.where === "waiting" ? queue.waiting().findIndex(e => e.id === id) + 1 : 0;
     const s = queue.status();
     const service = found && (found.where !== "held" || result?.diskHold) ? queue.reconcileService(root) : null;
-    const waiting = found?.where === "checking" ? `${s.state}: ${s.message ?? ""}` : position ? `waiting, ${position} in the queue`
+    const after = found?.where === "waiting" && queue.turn(found.entry) === "waits" ? found.entry.after!.id : undefined;
+    const waiting = found?.where === "checking" ? `${s.state}: ${s.message ?? ""}` : position ? `waiting, ${position} in the queue${after ? `; it lands after ${after}${queue.result(after)?.state === "held" ? ", which is held" : ""}` : ""}`
       :result?.diskHold?`held on disk: ${result.message}; automatically queued when capacity returns`:"waiting for the service";
     const now = service?.state === "failed" ? `${waiting}; ${service.message}` : waiting;
     if (now !== said) { say(now); said = now; }
@@ -135,7 +136,7 @@ function dryRun(root: string, sha: string): number {
   return 0;
 }
 
-const USAGE = "usage: check.ts <commit> [--dry-run | --no-wait] [--alone] [--branch <name>] [--issue <N>] | rerun <id> --step <name> | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
+const USAGE = "usage: check.ts <commit> [--dry-run | --no-wait] [--alone] [--after <commit>] [--branch <name>] [--issue <N>] | rerun <id> --step <name> | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
 
 export async function main(argv: string[]): Promise<number> {
   const parsed = parseCheckArguments(argv), [first, second] = parsed.positionals;
@@ -170,16 +171,20 @@ export async function main(argv: string[]): Promise<number> {
   if (issue !== undefined && !/^[1-9][0-9]{0,8}$/.test(issue)) { say(`--issue takes an issue's number, not ${issue}`); return 2; }
   try { assertLandingEnvironment(); } catch (error) { say((error as Error).message); return 2; }
   const tree = toplevel() || null;
-  let sha: string;
+  let sha: string, after: string | undefined;
   try {
     sha = revParse({ root: tree ?? root }, first);
+    if (option("--after")) after = revParse({ root: tree ?? root }, option("--after")!);
   } catch (error) { say((error as Error).message); return 2; }
   if (flag("--dry-run")) return dryRun(root, sha);
   // The steps every change with Rust in reach owes need the JVM and the SDK: say so before queueing.
   const missing = gateEnvironmentError(root, ["tests", "tooling"], null);
   if (missing) { say(missing); return 2; }
   const branch = option("--branch") ?? (tree && revParse({ root: tree }, "HEAD") === sha ? currentBranch(tree) : null);
-  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option("--note"), ...(issue === undefined ? {} : { issue: Number(issue) }), ...(flag("--alone") ? { alone: "its submitter asked" } : {}), root });
+  let submission: ReturnType<typeof submit>;
+  try { submission = submit(sha, { branch, tree, by: "agent", note: option("--note"), ...(issue === undefined ? {} : { issue: Number(issue) }), ...(flag("--alone") ? { alone: "its submitter asked" } : {}), after, root }); }
+  catch (error) { say((error as Error).message); return 2; }
+  const { entry, service } = submission;
   say(`queued ${entry.id}${branch ? ` (task ${branch})` : ""}: \`check.ts status\` shows the queue; \`check.ts withdraw ${entry.id}\` takes it out`);
   if (service?.state === "failed") say(service.message);
   return flag("--no-wait") ? 0 : wait(root, entry.id);

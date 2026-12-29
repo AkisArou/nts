@@ -575,3 +575,56 @@ test("a jar whose merged sources do not build, or that is not the only conflict,
   assert.match(f.answer(caller).message, /does not rebase onto main [0-9a-f]{12}: [0-9a-f]{12} conflicts in runtime\/jvm\/nts-runtime\.jar, which does not build from the merged sources: [^]*Right\.java[^]*cannot find symbol/);
   assert.match(f.answer(other).message, /conflicts with main [0-9a-f]{12} in runtime\/jvm\/nts-runtime\.jar, runtime\/jvm\/src\/Left\.java/);
 });
+
+/** A change built on another's commit, as a stack's members are, and submitted to land after it. */
+const behind = (f: Service, branch: string, edits: Readonly<Record<string, string | null>>, before: Entry, after = true): Entry =>
+  f.queue.submit(f.task(branch, edits, before.sha), { branch, ...(after ? { after: before.sha } : {}) });
+
+test("a change lands behind the one it names in one check, with only its own commits", async t => {
+  const f = service(t), inventory = INVENTORY_PATHS["tooling-types"];
+  // The landing drops a change's inventory edits, so what lands is not the commits the next one is built on.
+  const pair = (n: number, after: boolean) => {
+    const branch = `${n}-first`, path = `src/${n}.txt`;
+    f.task(branch, { [path]: "one\n", [inventory]: `${n}\n` });
+    const first = f.queue.submit(f.repo.commit({ [path]: "two\n", [inventory]: "0\n" }, "its second commit", join(f.repo.dir, "trees", branch)), { branch });
+    return [first, behind(f, `${n + 1}-second`, { [path]: "three\n" }, first, after)] as const;
+  };
+  const [a, b] = pair(101, true);
+  await drain(f.config);
+  assert.deepEqual(f.states(a, b), ["landed", "landed"], f.logs.join("\n"));
+  assert.equal(f.checks.length, 1, "checked together");
+  assert.equal(f.answer(b).base, f.answer(a).tip);
+  assert.equal(f.answer(b).commits?.length, 1);
+  const [c, control] = pair(201, false);
+  await drain(f.config);
+  assert.deepEqual(f.states(c, control), ["landed", "refused"], "unnamed, it brings the other's commits again, and they conflict");
+});
+
+test("a refused change ends the ones behind it, and lands nothing of them", async t => {
+  const f = service(t);
+  const a = f.submit("101-a", { "RED-tests": "", "src/a.txt": "one\n" }), b = behind(f, "102-b", { "src/a.txt": "two\n" }, a), c = behind(f, "103-c", { "src/a.txt": "three\n" }, b);
+  const free = f.submit("104-free", { "src/free.txt": "free\n" });
+  const drained = await drain(f.config);
+  assert.deepEqual(f.states(a, b, c, free), ["refused", "withdrawn", "withdrawn", "landed"], f.logs.join("\n"));
+  assert.match(f.answer(b).message, new RegExp(`^withdrawn: it lands after ${a.id}, which was refused: red: `));
+  assert.deepEqual(new Set(drained.answered.map(one => one.id)), new Set([a, b, c, free].map(one => one.id)), "each is among the drain's answers");
+  assert.equal(existsSync(join(f.repo.root, "src/a.txt")), false);
+});
+
+test("a red change is found and refused on the change it lands after, which lands", async t => {
+  const f = service(t);
+  const a = f.submit("101-a", { "src/a.txt": "one\n" }), b = behind(f, "102-b", { "RED-tests": "", "src/a.txt": "two\n" }, a);
+  await drain(f.config);
+  assert.deepEqual(f.states(a, b), ["landed", "refused"], f.logs.join("\n"));
+  assert.match(f.answer(b).message, /by itself on main [0-9a-f]{12}, after 2 changes together were red/);
+  assert.equal(f.answer(a).batch, undefined, "it was checked again without the red one");
+});
+
+test("a change that conflicts beside the one it lands after waits, and is judged on the main that has it", async t => {
+  const f = service(t);
+  const other = f.submit("100-other", { "src/shared.txt": "other\n" });
+  const a = f.submit("101-a", { "src/a.txt": "one\n" }), b = behind(f, "102-b", { "src/a.txt": "two\n", "src/shared.txt": "b\n" }, a);
+  await drain(f.config);
+  assert.deepEqual(f.states(other, a, b), ["landed", "landed", "refused"], f.logs.join("\n"));
+  assert.match(f.answer(b).message, new RegExp(`conflicts with main ${f.answer(a).tip!.slice(0, 12)} in src/shared.txt `));
+});
