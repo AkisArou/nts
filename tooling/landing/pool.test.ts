@@ -761,9 +761,9 @@ test("a tree a process still uses stays on its landed branch, says what uses it,
   assert.equal(p.statusTrees()[0]!.ownershipError,undefined,"a departed PID is ignored after an ESRCH read without a path");
   assert.ok(reads.includes(join(shell.task,"stat")),"the process is rechecked");
   assert.match(describePool(p.statusTrees(), NOW), / 1 {2}\S+ {2}landed fix\/a \(1 ahead of main, 1 behind\), reset at the next upkeep, idle 0m/);
-  const settled = p.prune({ now: NOW });
+  const log: string[] = [], settled = p.prune({ now: NOW, log: line => log.push(line) });
   assert.deepEqual(settled.released.map(r => `${r.tree.name} ${r.branch}: ${r.outcome.map(o => `${o.where} ${o.state}`).join(", ")}`), ["1 fix/a: local deleted"]);
-  assert.match(pruneLines(settled)[0]!, /^pool: reset tree 1, whose task fix\/a landed, now that nothing uses it; its branch here deleted$/);
+  assert.deepEqual(log, ["pool: reset tree 1, whose task fix/a landed, now that nothing uses it; its branch here deleted"]);
   assert.deepEqual(names(p), ["1 free", "2 held fix/b"]);
   assert.equal(p.trees()[0]!.head, s.git(["rev-parse", "main"]), "at the newest main");
   assert.equal(p.landed().size, 0);
@@ -817,6 +817,18 @@ test("a landed tree a unit names, or whose units cannot be read, waits by name a
   assert.deepEqual(p.prune({ now: NOW }).released.map(row => row.branch), ["fix/a", "fix/b"]);
 });
 
+test("a pass that stops early has said each reset it made", t => {
+  let defect = false, busy = false;
+  const f = pool(t, 0), p = f.openPool(() => {}, { host: f.p.capacity.host, users: () => [], reclamation: { services: [], ownership: tree => {
+    if (defect ? tree.endsWith("/2") : busy) throw defect ? new TypeError("a defect") : new TreeOwned("unit work.service owns " + tree);
+  } } });
+  for (const task of ["fix/a", "fix/b"]) { const tree = p.take(task); busy = true; assert.equal(p.release(task, tree.head).state, "kept"); busy = false; }
+  defect = true;
+  const log: string[] = [];
+  assert.throws(() => p.prune({ now: NOW, log: line => log.push(line) }), TypeError);
+  assert.deepEqual(log, ["pool: reset tree 1, whose task fix/a landed, now that nothing uses it; its branch here deleted"]);
+});
+
 test("a landed branch that moves on is its task's again: its mark goes and its tree stays held", t => {
   let observeUsers=(_tree:string):TreeUser[]=>[];
   const { s, p } = pool(t,2,{users:tree=>observeUsers(tree)});
@@ -866,7 +878,8 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   assert.deepEqual(names(p), ["1 held fix/held", "2 free", "3 free", "4 free", "5 free", "6 dirty"]);
 
   const phases: string[] = [];
-  const pruned = p.prune({ now: NOW, phase: name => { phases.push(`${name} starts`); return () => phases.push(`${name} ends`); } });
+  const log: string[] = [];
+  const pruned = p.prune({ now: NOW, log: line => log.push(line), phase: name => { phases.push(`${name} starts`); return () => phases.push(`${name} ends`); } });
   assert.deepEqual(phases, ["landed tree resets", "worker presence migration", "landed branch cleanup", "disk reclamation"]
     .flatMap(name => [`${name} starts`, `${name} ends`]), "each phase is named as it starts and ends, so a hang names its phase");
   assert.deepEqual(pruned.removed.map(r => r.name), ["3"], "the unbuilt checkout goes through Git");
@@ -876,7 +889,8 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   for(const n of ['4','5'])assert.ok(existsSync(join(p.dir,n,'target/nts-dev')),'two useful targets stay warm');
   assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], join(p.dir, "1")), "fix/held");
   assert.equal(readFileSync(join(p.dir, "6", "uncommitted.txt"), "utf8"), "nobody committed this\n");
-  assert.match(pruneLines(pruned).join("\n"), /disk: removed .*unbuilt-checkout/);
+  assert.deepEqual(log.map(line => /^disk: removed (\S+), (\S+), /.exec(line)?.slice(1)),
+    pruned.reclamation?.removed.map(row => [row.root, row.kind]), "each removal is said once");
   assert.deepEqual(p.prune({now:NOW}).removed.map(row=>row.name),['2'],'a later idle upkeep can remove the now unbuilt checkout');
   assert.deepEqual(names(p), ["1 held fix/held", "4 free", "5 free", "6 dirty"]);
   assert.throws(()=>p.prune({keep:1,now:NOW}),/at least two warm/);

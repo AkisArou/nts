@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { dirname, join } from "node:path";
 import { DiskCapacity } from "../gate/disk-capacity.ts";
-import { DISK_TRASH, orderReclamation, type ReclaimKind, type ReclaimReport, type TrashEntry } from "../gate/disk-reclamation.ts";
+import { DISK_TRASH, orderReclamation, type ReclaimKind, type ReclaimOptions, type ReclaimReport, type TrashEntry } from "../gate/disk-reclamation.ts";
 import type { HostObservations } from "../gate/host-observations.ts";
 import { deleteBranch, revParse, worktrees } from "./git.ts";
 import { Pool, type PoolEffects, type PoolOptions, runPoolCommand } from "./pool.ts";
@@ -117,7 +117,7 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
           return { path, allocatedBytes: null, ageMs: diskHost.wallNow() - files.statSync(path).mtimeMs, kind: null, diagnostic: "missing trash receipt" };
         });
       };
-      const reclaim = (path: string, protect: readonly { root: string; target: string }[] = [], maintenance?: { before: number; keep: number; newTrees?: string }) => {
+      const reclaim = (path: string, protect: readonly { root: string; target: string }[] = [], maintenance?: NonNullable<ReclaimOptions["maintenance"]>) => {
         const before = capacity.reading(path);
         const triggered = before.freeBytes < before.lowBytes;
         const report: ReclaimReport = {
@@ -176,6 +176,7 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
           report.removed.push({ root: candidate.root, kind: candidate.kind, allocatedBytes: bytes, freeBytesChange: report.after - previous,
             facts: [candidate.branch ? "explicit detached worker; task checkout retained" : "detached clean published worktree"],
             ...(candidate.branch ? { tree: candidate.tree, task: candidate.branch } : {}) });
+          maintenance?.removed?.(report.removed.at(-1)!);
         }
         return report;
       };

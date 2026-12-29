@@ -48,7 +48,9 @@ export type ReclaimOptions={
   maintenance?:{before:number;keep:number;
     /** The folder new trees go in: `take` hands out no free tree outside it, so
      * those are kept neither warm nor for a time. Every folder's, when absent. */
-    newTrees?:string};
+    newTrees?:string;
+    /** Told each removal as it is done, so a pass that stops early has said it. */
+    removed?:(row:ReclaimRemoval)=>void};
 };
 type Identity={path:string;dev:number;ino:number;uid:number};
 type Candidate={tree:string;root:string;kind:ReclaimKind;identity:Identity[];service:boolean;target:string;movedAt:number;branch?:string;lock?:TargetLock};
@@ -652,6 +654,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   const first=options.freeBytes(),trigger=watermarks.lowBytes;
   const report:ReclaimReport={get lockHeldMs(){return (options.locked&&!options.state?lockHeldMs:0)+state.transactions.totalLockHeldMs-previousHeldMs;},get maxLockHeldMs(){return Math.max(maxLockHeldMs,state.transactions.maximumLockHeldMs);},triggered:first<trigger,before:first,after:first,
     triggerBytes:trigger,goalBytes:watermarks.highBytes,removed:recovered,kept:trashKept};
+  for(const row of recovered)options.maintenance?.removed?.(row);
   if(!report.triggered&&!options.maintenance)return report;
   /** The pool folder on `disk`'s mount: what goes from there is renamed into its trash. */
   const folderOn=(disk:DiskSpace)=>poolFolders(pool).find(folder=>sameMount(disk,host.disk(folder)));
@@ -885,7 +888,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       held.drainer=null; // drainTrash owns close, including on failure.
       const removal=drainTrash(options,location,staged.entry,locked,staged.drainer,requested);
       report.after=options.freeBytes();
-      if(removal){removal.freeBytesChange=report.after-staged.before;report.removed.push(removal);}
+      if(removal){removal.freeBytesChange=report.after-staged.before;report.removed.push(removal);options.maintenance?.removed?.(removal);}
     }catch(error){
       if(error instanceof ToolingInstrumentError)throw error;
       keep(held.entry&&present(join(held.entry,'payload'))?held.entry:root,error);

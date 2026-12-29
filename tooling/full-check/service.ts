@@ -3894,7 +3894,7 @@ function upkeepEffects(): UpkeepEffects {
   return {
     prunePool: () => {
       const host = hostObservations();
-      return pruneLines(new Pool(POOL_HOME, { root: sharedCheckout(ROOT) }).prune({
+      return pruneLines(new Pool(POOL_HOME, { root: sharedCheckout(ROOT) }).prune({ log: stamp,
         phase: name => { stamp(`pool: ${name} starts`); const started = host.now();
           return () => stamp(`pool: ${name} took ${((host.now() - started) / 1000).toFixed(1)} s`); },
       }));

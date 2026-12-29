@@ -799,8 +799,10 @@ export class Pool {
    * a reset, scan or removal. `phase` is told as each phase starts and is
    * called back when it ends, so the hourly journal names a hang's phase.
    */
-  prune({ idleMs = IDLE_LIMIT_MS, keep = WARM_MINIMUM, now = this.effects.clock(), phase = () => () => {} }:
-    { idleMs?: number; keep?: number; now?: number; phase?: (name: string) => () => void } = {}): Pruned {
+  prune({ idleMs = IDLE_LIMIT_MS, keep = WARM_MINIMUM, now = this.effects.clock(), phase = () => () => {}, log = () => {} }:
+    { idleMs?: number; keep?: number; now?: number; phase?: (name: string) => () => void;
+      /** Each reset, branch deletion and removal as it is done, so a pass that stops early has said it; `pruneLines` has the rest. */
+      log?: (line: string) => void } = {}): Pruned {
     if(keep<WARM_MINIMUM)throw Error('pool upkeep must keep at least two warm targets');
     const out: Pruned = { released: [], waiting: [], branchCleanups: [], removed: [], kept: [], free: 0,reclamation:null,migrated:[],detachWaiting:[] };
     if (!this.effects.exists(this.dir)) return out;
@@ -814,7 +816,10 @@ export class Pool {
           if (landed === undefined) return;
           const settled = this.settle(tree, landed);
           if (settled && "why" in settled) out.waiting.push({ tree, why: settled.why });
-          else if (settled) out.released.push({ tree: this.inventory([name])[0]!, branch: tree.branch!, outcome: settled.outcome });
+          else if (settled) {
+            log(`pool: reset tree ${name}, whose task ${tree.branch} landed, now that nothing uses it${settled.outcome.map(b => `; its branch here ${b.state}${b.reason ? ` (${b.reason})` : ""}`).join("")}`);
+            out.released.push({ tree: this.inventory([name])[0]!, branch: tree.branch!, outcome: settled.outcome });
+          }
         });
       }
     });
@@ -825,10 +830,15 @@ export class Pool {
       const attempted=new Set(out.released.map(row=>row.branch));
       for(const [branch,landed] of this.landed()){
         if(this.branchTip(branch)!==landed)this.forgetLanded(branch,landed);
-        else if(!held.has(branch)&&!attempted.has(branch))out.branchCleanups.push({branch,outcome:this.deleteLandedBranch(branch,landed)});
+        else if(!held.has(branch)&&!attempted.has(branch)){
+          const outcome=this.deleteLandedBranch(branch,landed);
+          out.branchCleanups.push({branch,outcome});
+          log(`pool: local landed branch ${branch} ${outcome.state}${outcome.reason?` (${outcome.reason})`:''}`);
+        }
       }
     }));
-    out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep,newTrees:this.newFolder()}));
+    out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep,newTrees:this.newFolder(),
+      removed:row=>log(`disk: removed ${row.root}, ${row.kind}, ${row.allocatedBytes} allocated bytes; free-space change ${row.freeBytesChange} bytes; ${row.facts.join('; ')}`)}));
     for(const {kind,root} of out.reclamation.removed){
       const name=kind==='unbuilt-checkout'?treeName(this.folders,root):null;
       if(name!==null)out.removed.push({name,path:root});
@@ -912,14 +922,10 @@ export function presenceUpkeepLines(upkeep: PresenceUpkeep): string[] {
   ];
 }
 
-/** The upkeep's lines, for the full check's log. */
+/** What a finished upkeep kept, and why; `prune`'s log has said what it reset and removed. */
 export function pruneLines(pruned: Pruned): string[] {
-  const lines = pruned.released.map(({ tree, branch, outcome }) =>
-    `pool: reset tree ${tree.name}, whose task ${branch} landed, now that nothing uses it${outcome.map(b => `; its branch here ${b.state}${b.reason ? ` (${b.reason})` : ""}`).join("")}`);
-  lines.push(...presenceUpkeepLines(pruned));
-  for(const {branch,outcome} of pruned.branchCleanups)lines.push(`pool: local landed branch ${branch} ${outcome.state}${outcome.reason?` (${outcome.reason})`:''}`);
+  const lines = presenceUpkeepLines(pruned);
   for (const { tree, why } of pruned.waiting) lines.push(`pool: kept tree ${tree.name} on its landed branch ${tree.branch}: ${why}`);
-  for(const row of pruned.reclamation?.removed??[])lines.push(`disk: removed ${row.root}, ${row.kind}, ${row.allocatedBytes} allocated bytes; free-space change ${row.freeBytesChange} bytes; ${row.facts.join('; ')}`);
   for(const row of pruned.reclamation?.kept??[])if(!row.routine)lines.push(`disk: kept ${row.root}: ${row.reason}`);
   for (const { tree, why } of pruned.kept) lines.push(`pool: kept tree ${tree.name}, which could not be removed: ${why}`);
   if (pruned.removed.length) lines.push(`pool: ${pruned.free} free checkout${pruned.free === 1 ? "" : "s"} remain`);
@@ -962,7 +968,12 @@ export function runPoolCommand(argv: string[], open:(dir:string)=>Pool=livePool,
       output.log(`pool tree ${given.tree.name} is free, at main ${given.tree.head.slice(0, 12)}`);
       for (const b of given.branch) output.log(`  branch ${b.where === "local" ? "here" : `on ${pool.remote}`}: ${b.state}${b.reason ? ` (${b.reason})` : ""}`);
     } else if (command === "init" && target) { pool.init(Number(target)); output.log(describePool(pool.statusTrees(),now?.())); }
-    else if (command === "prune") { const lines = pruneLines(pool.prune()); output.log(lines.length ? lines.join("\n") : "pool: nothing to remove"); }
+    else if (command === "prune") {
+      let said = false;
+      const say = (line: string) => { said = true; output.log(line); };
+      for (const line of pruneLines(pool.prune({ log: say }))) say(line);
+      if (!said) output.log("pool: nothing to remove");
+    }
     else { output.error(POOL_USAGE); return 2; }
     return 0;
   } catch (error) {

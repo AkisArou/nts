@@ -7658,7 +7658,7 @@ for (const legacy of [false, true]) test(legacy
 
   let surveys = 0, releases = 0;
   const fx = counting({ layout: fullCheckLayout(s.dir) }, {
-    prunePool: () => pruneLines(p.prune({ now: host.wallNow() })),
+    prunePool: () => pruneLines(p.prune({ now: host.wallNow(), log: line => fx.log(line) })),
     count: () => {
       surveys++;
       return { verdict: "PASS", red: [], notes: [], stoppable: [] };
