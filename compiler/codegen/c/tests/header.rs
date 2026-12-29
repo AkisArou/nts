@@ -783,8 +783,8 @@ fn ships_only_its_notices(name: &str, source: &str, needs: nts_codegen_c::Unicod
         // Only the called direction's tables ship; the other direction
         // is compiled out of the runtime with them.
         let tables = std::fs::read_to_string(dir.join("nts_unicode_tables.h")).unwrap();
-        assert_eq!(tables.contains("__nts_case_lower_tables"), needs.lower);
-        assert_eq!(tables.contains("__nts_case_upper_tables"), needs.upper);
+        assert_eq!(tables.contains("__nts_case_lower_tables"), needs.lowers());
+        assert_eq!(tables.contains("__nts_case_upper_tables"), needs.uppers());
     } else {
         assert!(!dir.join("nts_unicode_tables.h").exists());
     }

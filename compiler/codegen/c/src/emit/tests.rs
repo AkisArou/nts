@@ -894,9 +894,10 @@ fn a_dropped_bodys_case_calls_select_no_tables() {
 
 #[test]
 fn changed_only_case_entries_select_their_unicode_tables() {
+    use crate::Casing::{None, Root};
     for (helper, lower, upper) in [
-        ("nts_str_to_lower_case_changed", true, false),
-        ("nts_str_to_upper_case_changed", false, true),
+        ("nts_str_to_lower_case_changed", Root, None),
+        ("nts_str_to_upper_case_changed", None, Root),
     ] {
         let mut needs = UnicodeNeeds::NONE;
         needs.record(helper);
