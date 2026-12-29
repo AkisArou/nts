@@ -30,7 +30,7 @@ import { launcherEnvironment } from "../landing/run.ts";
 import { readRun, results, strippedResults } from "../bench/run-record.ts";
 import { durableBytes } from "../gate/durable-record.ts";
 import { writeOutcome } from "./background.ts";
-import { assertMeasurementDrained, BENCH_BUDGET_NO_JOURNAL, observedStatus, readMeasurementExit, readMeasurementUnit, recoverSession, recoveryJournal, SESSION_JOURNAL, SESSION_OUTCOME } from "./bench-session.ts";
+import { assertMeasurementDrained, BENCH_BUDGET_NO_JOURNAL, observedStatus, readMeasurementExit, readMeasurementUnit, recoverSession, SESSION_JOURNAL, SESSION_OUTCOME } from "./bench-session.ts";
 import { Git } from "./git.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 
@@ -108,9 +108,7 @@ function readSessionOutcome(run: string): BenchAttempt | undefined {
 /** Called after both units have drained, while the measurement checkout
  * still contains any ordinary JSON the producer sealed before it stopped. */
 export function recoverLostBenchmark(tree: string, run: string, observed?: BenchmarkResult): BenchmarkResult | null {
-  let journal: string;
-  try { journal = recoveryJournal(run); }
-  catch (error) { return { admitted: true, status: observed?.status ?? null, none: `benchmark journal could not be identified: ${error}` }; }
+  const journal = join(run, SESSION_JOURNAL);
   const previous = readSessionOutcome(run);
   const measurement = readMeasurementUnit(run);
   const priorBudget = observed?.budget ?? previous?.budget;

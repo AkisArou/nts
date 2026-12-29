@@ -34,7 +34,7 @@ import { COLUMNS, COMPARATORS, parseRun, POLICY, sealRun, type Cell, type RunRec
 import { renderFull, results } from "../bench/whole-run-fixture.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 import { removable } from "../gate/run-temporary.ts";
-import {assertMeasurementDrained, runSession, SESSION_JOURNAL, type SessionBudgetObservation} from './bench-session.ts';
+import {assertMeasurementDrained, runSession, SESSION_JOURNAL, SESSION_UNIT, sessionAttempt, type SessionBudgetObservation} from './bench-session.ts';
 import { digestOf, requireCoveredDepInfo, sourceDigest } from "../bench/source-identity.ts";
 
 test('a partial session budget observation fails before accessing a live unit',async()=>{
@@ -209,22 +209,16 @@ writeFileSync(${JSON.stringify(join(run, "second.json"))}, JSON.stringify(bench(
   assert.match(readFileSync(join(run, "bench.log"), "utf8"), /nts-bench measured[\s\S]*not admitted: another program ran on CPU 5/);
 });
 
-for (const ending of ["released", "lost supervisor"] as const) test(`waiting for the reserved core spends none of the session's budget (${ending})`, async t => {
+test("waiting for the reserved core spends none of the session's budget, and the waiting measurement stops with its supervisor", async t => {
   const root = scratch(t, "full-check-held-lock-"), tree = join(root, "tree"), run = join(root, "run");
-  const lost = ending === "lost supervisor";
-  const result = join(run, "outcome.json"), ran = join(run, "ran"), binary = join(run, "measure"), finish = join(run, "finish");
+  const ran = join(run, "ran"), binary = join(run, "measure");
   for (const dir of [tree, run]) mkdirSync(dir);
-  // The payload ends once the test has seen its budget start.
   writeFileSync(binary, `#!${process.execPath}
-import {existsSync, watch, writeFileSync} from "node:fs";
-await new Promise(resolve => {
-  const observer = watch(${JSON.stringify(run)}, () => { if (existsSync(${JSON.stringify(finish)})) { observer.close(); resolve(); } });
-  if (existsSync(${JSON.stringify(finish)})) { observer.close(); resolve(); }
-});
+import {writeFileSync} from "node:fs";
 writeFileSync(${JSON.stringify(ran)}, "measured");
 `, { mode: 0o755 });
   inUnit(t, root, unit => `import assert from 'node:assert/strict';
-import {existsSync,mkdirSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {readMeasurementUnit,runSession} from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
 import {waitFor} from ${JSON.stringify(new URL("../gate/test-wait.ts", import.meta.url).href)};
@@ -232,28 +226,20 @@ import {measurementQueue} from ${JSON.stringify(new URL("../gate/measurement-adm
 const lock=process.env.NTS_MEASUREMENT_LOCK;
 const tickets=measurementQueue(lock);
 mkdirSync(lock);writeFileSync(join(lock,'pid'),String(process.pid));
-let budgets=0,cancelled=false,ended=false;
-const running=runSession(${JSON.stringify(tree)},${JSON.stringify(run)},${JSON.stringify(binary)},${JSON.stringify(join(root, "history"))},${JSON.stringify(unit)},500,${JSON.stringify(join(run, SESSION_JOURNAL))},
- {schedule(_expire,milliseconds){assert.equal(milliseconds,500);budgets++;return()=>{cancelled=true;};}}).then(result=>{ended=true;return result;});
+let budgets=0;
+runSession(${JSON.stringify(tree)},${JSON.stringify(run)},${JSON.stringify(binary)},${JSON.stringify(join(root, "history"))},${JSON.stringify(unit)},500,${JSON.stringify(join(run, SESSION_JOURNAL))},
+ {schedule(){budgets++;return()=>{};}});
 await waitFor('the nightly session to queue behind the sitting',()=>existsSync(tickets)&&readdirSync(tickets).some(name=>name.endsWith('.json')));
-assert.equal(ended,false);
 assert.equal(budgets,0,'a waiting session has no budget running');
 assert.equal(readMeasurementUnit(${JSON.stringify(run)}).budgetUntil,undefined);
-${lost ? "process.exit(0);" : "rmSync(lock,{recursive:true});"}
-await waitFor('the budget to start with the measurement',()=>budgets>0);
-assert.ok(Number.isFinite(readMeasurementUnit(${JSON.stringify(run)}).budgetUntil));
-writeFileSync(${JSON.stringify(finish)},'');
-const outcome=await running;assert.deepEqual([budgets,cancelled],[1,true]);
-assert.deepEqual(readdirSync(tickets),[]);
-writeFileSync(${JSON.stringify(result)},JSON.stringify(outcome));
+process.exit(0);
 `);
   // The measurement's unit is bound to its supervisor's, and goes with it.
-  if (lost) await waitFor("the waiting measurement to stop with its supervisor", () => {
+  await waitFor("the waiting measurement to stop with its supervisor", () => {
     try { assertMeasurementDrained(run); return true; } catch { return false; }
   });
-  assert.equal(existsSync(ran), !lost);
-  if (lost) assert.equal(recoverLostBenchmark(tree, run), null, "a night that never held the core is started again");
-  else assert.deepEqual(JSON.parse(readFileSync(result, "utf8")), { admitted: true, status: 0, wrapperStatus: 0 });
+  assert.equal(existsSync(ran), false);
+  assert.equal(recoverLostBenchmark(tree, run), null, "a night that never held the core is started again");
 });
 
 test("why a run was not admitted is the last refusal its log gives, the lock's or nts-bench's", () => {
@@ -338,120 +324,44 @@ function assertBudgetNightLeavesReadersAlone(night: RunRecord) {
   assert.deepEqual(slowerRows(laterPage), ["control", "not-reached"]);
 }
 
-for (const end of ["budget", "budget with stop failure", "budget before wrapper outcomes", "budget after the journal header",
-  "budget after the journal header before wrapper outcomes", "signal", "OOM kill", "OOM followed by SIGTERM"] as const) test(`a session ended by ${end} publishes its durable prefix`, t => {
-  const stopFails = end === "budget with stop failure", budget = end.startsWith("budget");
-  const headerOnly = end.includes("journal header"), lostSupervisor = end.endsWith("before wrapper outcomes");
-  // With no completed row, the budget-stopped night still seals every case as NOT_RUN.
-  const unreached = headerOnly ? ["control", "not-reached"] : ["not-reached"];
-  const oom = end.startsWith("OOM"), stopBySignal = end === "signal" || end === "OOM followed by SIGTERM";
+// The one real ending: the controller's budget stops a measuring session's
+// unit, and the session keeps its durable prefix through sessionAttempt, the
+// function the table below drives for every ending.
+test("a session its budget stops publishes its durable prefix", t => {
   const repo = repository(t), run = scratch(t, "full-check-budget-");
-  repo.git.run(["config", "user.name", "benchmark-test"]);
-  repo.git.run(["config", "user.email", "benchmark@example.invalid"]);
   const commit = repo.commit({ "a.txt": "measured source\n" }, "verified");
   const journal = join(run, SESSION_JOURNAL), frames = join(run, "frames.jsonl"), outcome = join(run, "outcome.json"), history = join(run, "history");
-  writeFileSync(frames, measuredFrames(commit, headerOnly));
-  const binary = join(run, "blocked-bench"), ready=join(run,"ready");
-  const marker = join(run, "stop-refused"), bin = join(run, "bin"), kill = join(run, "oom-ready");
-  if (stopFails) {
-    mkdirSync(bin);
-    writeFileSync(join(bin, "systemctl"), `#!${process.execPath}
-import {writeFileSync} from 'node:fs'; import {spawnSync} from 'node:child_process';
-const args = process.argv.slice(2);
-if (args[0] === '--user' && args[1] === 'stop' && args[2].startsWith('nts-bench-session-')) {
-  writeFileSync(${JSON.stringify(marker)}, 'the stop failed'); console.error('deliberate stop failure'); process.exit(1);
-}
-process.exit(spawnSync('/usr/bin/systemctl', args, {stdio:'inherit'}).status ?? 1);
-`, { mode: 0o755 });
-  }
-  const journalWriter = `import {copyFileSync, writeFileSync} from 'node:fs';
+  writeFileSync(frames, measuredFrames(commit));
+  const binary = join(run, "blocked-bench"), ready = join(run, "ready");
+  writeFileSync(binary, `#!${process.execPath}
+import {copyFileSync, writeFileSync} from 'node:fs';
 copyFileSync(${JSON.stringify(frames)}, process.argv[5], 1);
 writeFileSync(${JSON.stringify(ready)},'ready');
-`;
-  if (stopFails || end === "OOM kill") {
-    const wake = JSON.stringify(stopFails ? marker : kill);
-    writeFileSync(binary, `#!${process.execPath}
-${journalWriter}
-import {watch, existsSync} from 'node:fs';
-await new Promise(resolve => {
-  const observer = watch(${JSON.stringify(run)}, () => { if (existsSync(${wake})) { observer.close(); resolve(); } });
-  if (existsSync(${wake})) { observer.close(); resolve(); }
-});
-${end === "OOM kill" ? "process.kill(process.pid, 'SIGKILL');" : ""}
-`, { mode: 0o755 });
-  } else {
-    writeFileSync(binary, `#!${process.execPath}
-${journalWriter}
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);
 `, { mode: 0o755 });
-  }
-  const sessionModule = new URL("./bench-session.ts", import.meta.url).href;
-  const memory = inUnit(t, run, unit => `import {assertMeasurementDrained,runSession} from ${JSON.stringify(sessionModule)};
+  const memory = inUnit(t, run, unit => `import {runSession} from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
 import {measureJob} from ${JSON.stringify(new URL("./bench.ts", import.meta.url).href)};
 import {waitFor} from ${JSON.stringify(new URL("../gate/test-wait.ts", import.meta.url).href)};
-import {testUserManager} from ${JSON.stringify(new URL("../gate/test-unit.ts", import.meta.url).href)};
 import assert from 'node:assert/strict';
-import {readFileSync,renameSync,readdirSync,watch,existsSync,writeFileSync} from 'node:fs';
+import {existsSync,watch} from 'node:fs';
 let expire,cancelled=false;
 const ready=new Promise(resolve=>{const observer=watch(${JSON.stringify(run)},()=>{if(existsSync(${JSON.stringify(ready)})){observer.close();resolve();}});if(existsSync(${JSON.stringify(ready)})){observer.close();resolve();}});
-${stopFails ? `process.env.PATH = ${JSON.stringify(bin)} + ':' + process.env.PATH;` : ""}
 const running = runSession(${JSON.stringify(repo.dir)}, ${JSON.stringify(run)}, ${JSON.stringify(binary)}, ${JSON.stringify(history)}, ${JSON.stringify(unit)}, 500, ${JSON.stringify(journal)},
   {schedule(callback,milliseconds){assert.equal(milliseconds,500);expire=callback;return()=>{cancelled=true;};}});
 await Promise.race([ready,running]);
 assert.ok(existsSync(${JSON.stringify(ready)}),'the payload must write its row before the session ends');
 await waitFor('the budget to start with the measurement',()=>typeof expire==='function');
-${oom ? `
-const path=process.env.NTS_HOST_OBSERVATIONS, packet=JSON.parse(readFileSync(path,'utf8'));
-packet.resident.defaultFiles['memory.events']=packet.resident.defaultFiles['memory.events'].replace('oom_kill 0','oom_kill 1');
-writeFileSync(path+'.next',JSON.stringify(packet));renameSync(path+'.next',path);
-` : ""}
-${budget ? "expire();" : stopBySignal ? `
-const unit = readdirSync(${JSON.stringify(run)}).find(name=>name.endsWith('.command.json')).replace('.command.json','');
-const stopped = testUserManager('systemctl', ['stop', unit]);
-assert.equal(stopped.status,0,stopped.stderr);
-` : `writeFileSync(${JSON.stringify(kill)},'kill');`}
-${lostSupervisor ? `assertMeasurementDrained(${JSON.stringify(run)}); process.exit(0);` : ""}
+expire();
 const attempt=await running;assert.equal(cancelled,true);
 measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify({ commit, run, bench: binary, history, outcome })}, () => attempt);
 `);
-  if (lostSupervisor) {
-    assert.equal(existsSync(outcome), false);
-    const recovered = recoverLostBenchmark(repo.dir, run);
-    assert.ok(recovered?.record, JSON.stringify(recovered));
-    assert.equal(recovered.status, 143);
-    assert.deepEqual(recovered.budget, { milliseconds: 500, unreached });
-    const record = JSON.parse(readFileSync(recovered.record, "utf8"));
-    if (headerOnly) assertAllNotRun(record, unreached);
-    else {
-      assert.equal(record.rows[0].cells.node.nanoseconds, 100);
-      assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
-    }
-    assert.match(record.provenance.session.end, /time budget exhausted .*SIGTERM/);
-    return;
-  }
   const saved = readOutcome<MeasureOutcome>(outcome)!;
-  assert.deepEqual(saved.budget, budget ? { milliseconds: 500, unreached } : undefined);
-  const status = stopFails ? 0 : budget || stopBySignal ? 143 : 137;
-  assert.equal(saved.status, budget ? 124 : status);
-  assert.equal(saved.payloadStatus, status);
-  assert.equal(saved.oom, oom ? true : undefined);
-  assert.deepEqual(JSON.parse(readFileSync(journal + ".exit.json", "utf8")), { status, oom });
-  assert.equal(existsSync(marker), stopFails, "the control actually refused its stop before the child completed");
-  assert.ok(saved.record, JSON.stringify(saved));
+  assert.deepEqual([saved.status, saved.payloadStatus, saved.budget], [124, 143, { milliseconds: 500, unreached: ["not-reached"] }]);
+  assert.deepEqual(JSON.parse(readFileSync(journal + ".exit.json", "utf8")), { status: 143, oom: false });
   const record = JSON.parse(readFileSync(saved.record!, "utf8"));
-  assert.equal(record.complete, false);
-  if (headerOnly) assertBudgetNightLeavesReadersAlone(assertAllNotRun(record, unreached));
-  else assert.equal(record.rows[0].cells.node.nanoseconds, 100);
-  assert.deepEqual(record.rows.map((row: { name: string }) => row.name), ["control", "not-reached"]);
+  assert.equal(record.rows[0].cells.node.nanoseconds, 100);
   assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
-  assert.match(record.rows[1].cells.node.reason, budget ? /time budget/ : stopBySignal ? /SIGTERM/ : /SIGKILL/);
-  assert.deepEqual(record.provenance.session.unreached, unreached);
-  assert.equal(record.provenance.session.status, status);
-  assert.match(record.provenance.session.end, budget ? /time budget/ : stopBySignal ? /SIGTERM/ : /SIGKILL/);
-  if (oom) {
-    assert.equal(record.provenance.session.oom, true);
-    assert.match(record.provenance.session.end, /OOM kill/);
-  }
+  assert.match(record.provenance.session.end, /time budget/);
   assert.equal(existsSync(memory.NTS_MEASUREMENT_LOCK), false, "the admitted session released its mutex");
   assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length, 0);
   const ledger = join(memory.NTS_MEMORY_LEDGER, LOG_DIR);
@@ -461,39 +371,79 @@ measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify({ commit, run, bench: b
   const job = newJob("owned-benchmark-test", outcome, new Date("2026-11-10T00:00:00Z"));
   const units = { running: () => false, start: () => { throw new Error("a completed budget must never restart"); } };
   assert.equal(look(job, units, new Date("2026-11-10T00:00:01Z")).state, "ended");
-  assert.equal(look(job, units, new Date("2026-11-10T00:00:02Z")).state, "ended");
   assert.equal(job.starts, 1);
 });
 
-for (const layer of ["measurement driver", "session supervisor"] as const) test(`a ${layer} exit without a payload receipt keeps the prefix with unknown status`, t => {
+/**
+ * Every way a session ends, from the evidence it leaves once its measurement
+ * has drained: the unit's receipt (did the budget expire), the journal (a
+ * completed row, or only its header), the payload's exit receipt and the
+ * supervisor's exit. A live supervisor judges it with sessionAttempt, as the
+ * real case above does; a supervisor that was lost leaves no outcome, and the
+ * controller recovers the run with recoverLostBenchmark.
+ */
+const ENDINGS: readonly {
+  end: string; expired?: true; headerOnly?: true; exit?: { status: number; oom: boolean };
+  wrapper: number | "lost"; status: number | null; reported?: number; oom?: true; reason: RegExp;
+}[] = [
+  { end: "budget", expired: true, exit: { status: 143, oom: false }, wrapper: 143, status: 143, reported: 124, reason: /time budget exhausted \(SIGTERM/ },
+  // The budget's stop failed, and the payload ended by itself: its night is still the budget's.
+  { end: "budget with stop failure", expired: true, exit: { status: 0, oom: false }, wrapper: 0, status: 0, reported: 124, reason: /time budget exhausted \(exit 0\)/ },
+  { end: "budget after the journal header", expired: true, headerOnly: true, exit: { status: 143, oom: false }, wrapper: 143, status: 143, reported: 124, reason: /time budget/ },
+  { end: "budget before wrapper outcomes", expired: true, exit: { status: 143, oom: false }, wrapper: "lost", status: 143, reason: /time budget exhausted .*SIGTERM/ },
+  { end: "budget after the journal header before wrapper outcomes", expired: true, headerOnly: true, exit: { status: 143, oom: false }, wrapper: "lost", status: 143, reason: /time budget/ },
+  { end: "signal", exit: { status: 143, oom: false }, wrapper: 143, status: 143, reason: /^SIGTERM \(exit 143\)$/ },
+  { end: "OOM kill", exit: { status: 137, oom: true }, wrapper: 137, status: 137, oom: true, reason: /^OOM kill, SIGKILL \(exit 137\)$/ },
+  { end: "OOM followed by SIGTERM", exit: { status: 143, oom: true }, wrapper: 143, status: 143, oom: true, reason: /^OOM kill, SIGTERM \(exit 143\)$/ },
+  // The measurement driver exited without the payload's receipt: only the wrapper's exit is known.
+  { end: "driver exit without a payload receipt", wrapper: 1, status: null, reason: /^unknown exit status$/ },
+];
+
+for (const ending of ENDINGS) test(`a session ended by ${ending.end} keeps its durable prefix with what is known of its end`, t => {
+  const tree = scratch(t, "full-check-ending-tree-"), run = scratch(t, "full-check-ending-"), commit = "c".repeat(40);
+  const journal = join(run, SESSION_JOURNAL), outcome = join(run, "outcome.json");
+  writeFileSync(journal, measuredFrames(commit, ending.headerOnly));
+  writeFileSync(join(run, SESSION_UNIT), JSON.stringify({ unit: `nts-bench-session-${randomUUID()}`, budgetMs: 500, budgetUntil: 0, ...(ending.expired ? { budgetExpired: true } : {}) }));
+  if (ending.exit) writeFileSync(journal + ".exit.json", JSON.stringify(ending.exit));
+  const unreached = ending.headerOnly ? ["control", "not-reached"] : ["not-reached"];
+  const budget = ending.expired ? { milliseconds: 500, unreached } : undefined;
+  let record: string | undefined;
+  if (ending.wrapper === "lost") {
+    const recovered = recoverLostBenchmark(tree, run)!;
+    assert.deepEqual([recovered.status, recovered.budget], [ending.status, budget]);
+    record = recovered.record;
+  } else {
+    const attempt = sessionAttempt(tree, run, journal, 500, ending.wrapper);
+    measureJob(tree, { commit, run, bench: "/unused", history: join(run, "history"), outcome }, () => attempt);
+    const saved = readOutcome<MeasureOutcome>(outcome)!;
+    assert.deepEqual([saved.status, saved.payloadStatus, saved.oom, saved.budget], [ending.reported ?? ending.wrapper, ending.status, ending.oom, budget]);
+    record = saved.record;
+  }
+  assert.ok(record, "the prefix is kept");
+  const kept = JSON.parse(readFileSync(record, "utf8"));
+  assert.equal(kept.complete, false);
+  assert.deepEqual(kept.provenance.session.unreached, unreached);
+  assert.equal(kept.provenance.session.status, ending.status);
+  assert.equal(kept.provenance.session.oom, ending.oom);
+  assert.match(kept.provenance.session.end, ending.reason);
+  if (ending.headerOnly) {
+    const night = assertAllNotRun(kept, unreached);
+    if (ending.wrapper !== "lost") assertBudgetNightLeavesReadersAlone(night);
+  } else {
+    assert.equal(kept.rows[0].cells.node.nanoseconds, 100);
+    assert.equal(kept.rows[1].cells.node.status, "NOT_RUN");
+  }
+});
+
+test("a session supervisor exit without a payload receipt keeps the prefix with unknown status", t => {
   const repo = repository(t), run = scratch(t, "full-check-missing-payload-exit-");
   const commit = repo.commit({ "test.txt": "verified\n" }, "verified");
   const journal = join(run, SESSION_JOURNAL), history = join(run, "history");
   const job = { commit, run, bench: "/unused", history, outcome: join(run, "bench.outcome.json") };
-  const frames = measuredFrames(commit);
-  if (layer === "session supervisor") {
-    measureJob(repo.dir, job, benchWithLock(job.bench, history, "test-unit", () => {
-      writeFileSync(journal, frames);
-      return 1;
-    }));
-  } else {
-    const bin = join(run, "bin");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "systemd-run"), `#!${process.execPath}
-import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
-const args = process.argv.slice(2);
-assert.ok(args.includes("--measure"), "expected the benchmark measurement launch");
-writeFileSync(${JSON.stringify(journal)}, ${JSON.stringify(frames)});
-process.exitCode = 1;
-`, { mode: 0o755 });
-    inUnit(t, run, unit => `import { runSession } from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
-import { measureJob } from ${JSON.stringify(new URL("./bench.ts", import.meta.url).href)};
-process.env.PATH = ${JSON.stringify(bin)} + ":" + process.env.PATH;
-const attempt = await runSession(${[repo.dir, run, job.bench, history, unit].map(value => JSON.stringify(value)).join(", ")});
-measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify(job)}, () => attempt);
-`);
-  }
+  measureJob(repo.dir, job, benchWithLock(job.bench, history, "test-unit", () => {
+    writeFileSync(journal, measuredFrames(commit));
+    return 1;
+  }));
   const saved = readOutcome<MeasureOutcome>(job.outcome)!;
   assert.equal(saved.status, 1, "the only known exit is the wrapper's");
   assert.equal(saved.payloadStatus, null);

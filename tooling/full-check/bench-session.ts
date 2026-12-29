@@ -4,9 +4,9 @@ import { registerCommandCloser, runAsCommand } from "../differential/command-ent
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { constants } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readJournal } from "../bench/run-journal.ts";
 import { readRun, type Cell } from "../bench/run-record.ts";
@@ -44,8 +44,6 @@ type SessionEnd = { status: number | null; oom?: boolean; budgetMs?: number };
 /** `budgetUntil` is absent while the measurement still waits for the reserved core and memory. */
 type MeasurementUnit = { unit: string; budgetUntil?: number; budgetMs: number; budgetExpired?: true };
 const unitPattern = /^nts-bench-session-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/;
-const legacyJournalPattern = /^bench-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.jsonl$/;
-const handoffSuffix = ".command.json";
 
 export function readMeasurementUnit(run: string): MeasurementUnit | undefined {
   const receipt = join(run, SESSION_UNIT);
@@ -56,34 +54,6 @@ export function readMeasurementUnit(run: string): MeasurementUnit | undefined {
     (value.budgetExpired === undefined || value.budgetExpired === true),
     `invalid benchmark measurement unit receipt at ${receipt}`);
   return value;
-}
-
-// Remove the legacy readers once verified contains this change and no active run uses the old layout.
-export function legacyMeasurementUnits(run: string): string[] {
-  if (!existsSync(run)) return [];
-  return readdirSync(run, { withFileTypes: true }).filter(entry => entry.isFile() && entry.name.endsWith(handoffSuffix))
-    .map(entry => entry.name.slice(0, -handoffSuffix.length)).filter(unit => unitPattern.test(unit));
-}
-
-/** Recover the journal only once the units have drained. A retained old handoff names its own journal. */
-export function recoveryJournal(run: string): string {
-  const journal = join(run, SESSION_JOURNAL);
-  if (existsSync(journal) || readMeasurementUnit(run) || !existsSync(run)) return journal;
-  const named = legacyMeasurementUnits(run).map(unit => {
-    const handoff = join(run, unit + handoffSuffix);
-    const command: unknown = JSON.parse(readFileSync(handoff, "utf8")).command;
-    assert.ok(Array.isArray(command), `invalid legacy benchmark command in ${handoff}`);
-    const flag = command.indexOf("--journal"), path: unknown = command[flag + 1];
-    assert.ok(flag >= 0 && command.lastIndexOf("--journal") === flag && typeof path === "string" &&
-      legacyJournalPattern.test(basename(path)) && path === join(resolve(run), basename(path)),
-      `invalid legacy benchmark journal in ${handoff}: ${String(path)}`);
-    return path;
-  }).filter(path => existsSync(path));
-  const candidates = named.length ? named : readdirSync(run).filter(name => legacyJournalPattern.test(name)).map(name => join(run, name));
-  const names = [...new Set(candidates)];
-  assert.ok(names.length <= 1, `ambiguous legacy benchmark journals: ${names.sort().join(", ")}`);
-  if (names[0] && existsSync(names[0])) assert.ok(lstatSync(names[0]).isFile(), `invalid legacy benchmark journal ${names[0]}`);
-  return names[0] ?? journal;
 }
 
 /** Either budget owner can record the same decision before requesting the stop. */
@@ -100,10 +70,7 @@ export function stopBenchmarkMeasurement(unit: string): void {
 /** A launch client's departure does not certify the service's departure. */
 export function assertMeasurementDrained(run: string): void {
   const measurement = readMeasurementUnit(run);
-  const manager = systemdUnits(lowPriority);
-  for (const unit of measurement ? [measurement.unit] : legacyMeasurementUnits(run)) {
-    if (manager.running(unit)) throw new Error(`benchmark measurement ${unit} has not drained`);
-  }
+  if (measurement && systemdUnits(lowPriority).running(measurement.unit)) throw new Error(`benchmark measurement ${measurement.unit} has not drained`);
 }
 export function observedStatus(code: number | null, signal: NodeJS.Signals | null): number {
   if (code !== null) return code;
@@ -298,6 +265,16 @@ export async function runSession(tree: string, run: string, binary: string, hist
     rmSync(handoff, { force: true });
     finishRunTemporary(planned.temporary, planned.env.HOME!, true,{host:planned.observations});
   }
+  return sessionAttempt(tree, run, journal, budgetMs, wrapperStatus);
+}
+
+/**
+ * What a drained session's evidence says: the unit's receipt (did the budget
+ * expire), the journal's completed rows, the payload's exit receipt, and the
+ * supervisor's exit `wrapperStatus`. An interrupted session keeps its durable
+ * prefix (recoverSession).
+ */
+export function sessionAttempt(tree: string, run: string, journal: string, budgetMs: number, wrapperStatus: number): BenchAttempt {
   const exhausted = readMeasurementUnit(run)?.budgetExpired === true;
   if (exhausted && !existsSync(journal)) {
     console.error(`not admitted: ${BENCH_BUDGET_NO_JOURNAL}`);

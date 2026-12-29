@@ -56,7 +56,7 @@ import { ghIn, issueComment, landingSpanLabel, makeRevert, reopenIssue, revertIs
 import { filterWithheldRecords, landedWithheldRecords, withheldRecordProof, withholdRecords } from "./withheld-records.ts";
 import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
-import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
+import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, nightlyMayStart, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, WIDE_OFF, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type ToolingCoverage, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
@@ -3208,7 +3208,7 @@ function benchmarkDrainPending(fx: Effects, state: State, measuring: Measuring, 
   let units: string[];
   try {
     measurement = readMeasurementUnit(measuring.run);
-    units = measurement ? [measurement.unit] : legacyMeasurementUnits(measuring.run);
+    units = measurement ? [measurement.unit] : [];
   }
   catch (error) { return defer(due.nestedDrain?.unit ?? "nested measurement", `cannot read the nested benchmark measurement identity (${message(error)})`); }
   for (const unit of units) {

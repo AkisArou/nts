@@ -6399,52 +6399,12 @@ test("publishing a partial night uses its named record and keeps the complete ta
   assert.ok(!night.lines.some(line => line.includes("slower than their own best") && line.includes(": unreached (")));
 });
 
-test("the December 4 recordless admitted outcome publishes its 81 committed rows and 106 NOT_RUN workloads", async t => {
-  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { publisher: publishTimedBenchmark });
-  const commit = repo.commit({ "a.txt": "verified\n" }, "verified");
-  await cycle(at(BEFORE));
-  const night = at(NIGHT);
-  await cycle(night); await cycle(night);
-  const { run, job } = readState(repo.layout.state).benchmarks_due!.measuring!;
-  const cases = Array.from({ length: 187 }, (_, index) => `workload-${index + 1}`), unreached = cases.slice(81);
-  const { rows: _rows, ...metadata } = timedBenchmark(commit, "07", Object.fromEntries(cases.map(name => [name, 100])));
-  const timing = { ns_per_op: 100, checksum: "4000000000000000", spread: 1 };
-  const frames = cases.slice(0, 81).map(name => JSON.stringify({
-    name, measured: { shown: name, results: [timing, timing, null, timing, timing, null], absences: { outcomes: {} }, node: timing },
-    failure: null, conditions: {}, spoiled: false, failed: [],
-  }));
-  writeFileSync(join(run, "bench-d3c82b44-a4a1-43b0-a30e-8e1d5659e6ea.jsonl"), [
-    JSON.stringify({ version: 1, metadata, cases, requested: [], lanes: null }), ...frames, "",
-  ].join("\n"));
-  writeOutcome(job!.outcome, { status: 143, admitted: true, none: "nts-bench committed no run record" }, new Date("2026-12-04T07:59:25.329Z"));
-  const originalOutcome = readFileSync(job!.outcome, "utf8");
-  night.units.stop(BENCH_UNIT);
-
-  assert.equal(await cycle(at(NIGHT)), "benchmarks");
-  const publication = readState(repo.layout.state).bench_publication;
-  assert.ok(publication?.submitted);
-  assert.equal(publication.exitStatus, null, "the legacy wrapper's exit is not the payload's");
-  assert.equal(readFileSync(job!.outcome, "utf8"), originalOutcome);
-  const record = parseRun(JSON.parse(repo.git.output(["show", `${publication.submitted}:${RUNS}/${basename(publication.record)}`])));
-  assert.equal(record.complete, false);
-  assert.deepEqual(record.inventory, cases);
-  assert.deepEqual(record.rows.filter(row => row.cells.node?.status === "OK").map(row => row.name), cases.slice(0, 81));
-  assert.deepEqual(record.rows.filter(row => Object.values(row.cells).every(cell => cell.status === "NOT_RUN")).map(row => row.name), unreached);
-  assert.match(repo.git.output(["show", `${publication.submitted}:${FULL_MD}`]), /measuring 81 of 187 workloads/);
-});
-
-for (const { sealed, exitStatus, tornCopy, legacy } of [
+for (const { sealed, exitStatus, tornCopy } of [
   { sealed: true, exitStatus: null },
   { sealed: true, exitStatus: null, tornCopy: true },
   { sealed: false, exitStatus: null },
   { sealed: false, exitStatus: 143 },
-  { sealed: true, exitStatus: null, legacy: "handoff" },
-  { sealed: false, exitStatus: null, legacy: "removed" },
-  { sealed: false, exitStatus: null, legacy: "ambiguous" },
-  { sealed: false, exitStatus: null, legacy: "outside" },
-  { sealed: false, exitStatus: null, legacy: "stale" },
-]) test(legacy === "stale" ? "a stale first benchmark handoff recovers the retry's sole UUID journal before checkout"
-  : `a lost benchmark unit recovers before checkout (sealed: ${sealed}, exit: ${exitStatus}, torn copy: ${Boolean(tornCopy)}, legacy: ${legacy ?? "no"})`, async t => {
+]) test(`a lost benchmark unit recovers before checkout (sealed: ${sealed}, exit: ${exitStatus}, torn copy: ${Boolean(tornCopy)})`, async t => {
   const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { publisher: publishTimedBenchmark });
   const commit = repo.commit({ "a.txt": "verified\n" }, "verified");
   await cycle(at(BEFORE));
@@ -6453,22 +6413,7 @@ for (const { sealed, exitStatus, tornCopy, legacy } of [
   const { run } = readState(repo.layout.state).benchmarks_due!.measuring!;
   const complete = timedBenchmark(commit, "07", { first: 100, second: 100 });
   const { rows: _rows, ...metadata } = complete;
-  const legacyName = "bench-377f4e2a-dc76-4387-90eb-42994e6266cc.jsonl";
-  const otherName = "bench-1cb23b74-0a6d-41ff-856b-75fc11f65d06.jsonl";
-  const journal = join(run, legacy ? legacyName : SESSION_JOURNAL), local = join(repo.layout.bench, RUNS, complete.id + ".json");
-  const legacyUnit = "nts-bench-session-b708c367-cedc-4681-a9aa-a3dba348fbae";
-  const handoff = (path: string) => writeFileSync(join(run, `${legacyUnit}.command.json`), JSON.stringify({
-    cwd: repo.layout.bench, env: {}, command: ["sh", join(repo.layout.bench, "tooling/gate/with-lock.sh"), "--wait", "--key", "bench-session",
-      join(run, "nts-bench"), "--root", repo.layout.bench, "--journal", path],
-  }));
-  if (legacy === "stale") {
-    handoff(join(run, otherName));
-    night.units.stop(BENCH_UNIT);
-    await cycle(at(NIGHT));
-    const retry = readState(repo.layout.state).benchmarks_due!.measuring!;
-    assert.equal(retry.run, run);
-    assert.equal(retry.job?.starts, 2, "the first attempt left neither an outcome nor a journal");
-  }
+  const journal = join(run, SESSION_JOURNAL), local = join(repo.layout.bench, RUNS, complete.id + ".json");
   const observation = { ns_per_op: 100, checksum: "4000000000000000", spread: 1 };
   const frame = (name: string) => JSON.stringify({
     name, measured: { shown: name, workload: null, source_capture: null, results: [observation, observation, null, observation, observation, null],
@@ -6479,12 +6424,6 @@ for (const { sealed, exitStatus, tornCopy, legacy } of [
     JSON.stringify({ version: 1, metadata, cases: complete.inventory, requested: [], lanes: null }),
     ...(sealed ? complete.inventory : ["first"]).map(frame), "",
   ].join("\n"));
-  if (legacy === "ambiguous") writeFileSync(join(run, otherName), readFileSync(journal));
-  if (legacy === "handoff") {
-    writeFileSync(join(run, otherName), "obsolete journal\n");
-    handoff(journal);
-  }
-  if (legacy === "outside") handoff(join(dirname(run), legacyName));
   if (exitStatus !== null) writeFileSync(journal + ".exit.json", JSON.stringify({ status: exitStatus, oom: true }));
   const bytes = JSON.stringify(complete, null, 2) + "\n";
   if (sealed) {
@@ -6493,7 +6432,7 @@ for (const { sealed, exitStatus, tornCopy, legacy } of [
   }
   if (tornCopy) writeFileSync(join(run, complete.id + ".json"), bytes.slice(0, 128));
   night.units.stop(BENCH_UNIT);
-  const restarted = at(legacy === "handoff" ? new Date(+NIGHT + 8 * 60 * 60_000) : NIGHT), checkout = restarted.checkout;
+  const restarted = at(NIGHT), checkout = restarted.checkout;
   let cleaned = false;
   restarted.checkout = (tree, revision) => {
     if (tree === repo.layout.bench && sealed) {
@@ -6504,31 +6443,10 @@ for (const { sealed, exitStatus, tornCopy, legacy } of [
       cleaned = true;
     } else checkout(tree, revision);
   };
-  if (legacy === "handoff") {
-    const running = restarted.units.running;
-    let active = true, stops = 0;
-    restarted.units.running = name => name === legacyUnit ? active : running(name);
-    restarted.stopBenchmarkUnit = () => { stops++; };
-    assert.notEqual(await cycle(restarted), "benchmarks");
-    assert.match(readState(repo.layout.state).benchmarks_due?.waiting ?? "", new RegExp(legacyUnit));
-    assert.equal(cleaned, false);
-    assert.equal(existsSync(join(run, complete.id + ".json")), false);
-    assert.equal(existsSync(join(run, "nts-bench")), true);
-    assert.equal(stops, 0, "even an old unit past the modern budget is only observed");
-    active = false;
-  }
   assert.equal(await cycle(restarted), "benchmarks");
   const state = readState(repo.layout.state), publication = state.bench_publication;
-  assert.equal(restarted.units.specs.filter(spec => spec.name === BENCH_UNIT).length, legacy === "stale" ? 2 : 1,
-    "the attempt with a journal is never started again");
+  assert.equal(restarted.units.specs.filter(spec => spec.name === BENCH_UNIT).length, 1, "the attempt with a journal is never started again");
   assert.equal(cleaned, sealed);
-  if (legacy === "ambiguous" || legacy === "outside") {
-    assert.equal(publication, undefined);
-    assert.equal(state.bench?.outcome, "no-record");
-    const result = state.bench?.result ?? "";
-    for (const name of [legacyName, legacy === "outside" ? `${legacyUnit}.command.json` : otherName]) assert.ok(result.includes(name));
-    return;
-  }
   assert.ok(publication, JSON.stringify(state.bench));
   assert.equal(publication.exitStatus, exitStatus);
   assert.equal(publication.oom, exitStatus === null ? undefined : true);
