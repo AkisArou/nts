@@ -91,20 +91,16 @@ pub fn monomorphize(program: &mut Program) -> usize {
         // (`Program::receiving`). Asking for the `#call` there refused every
         // such clone, because nothing calls that wrapper but the runtime, so
         // reachability had removed it.
-        let entry = super::is_closure_type(request.concrete).then(|| {
-            let written = super::lower::closure_method(request.concrete);
-            match program.receiving.get(&written) {
-                Some(body) => (body.clone(), true),
-                None => (written, false),
-            }
-        });
-        if let Some((target, _)) = &entry
-            && !program.funcs.iter().any(|func| &func.name == target)
-        {
+        let written = super::lower::closure_method(request.concrete);
+        let (target, takes_this) = match program.receiving.get(&written) {
+            Some(body) => (body.clone(), true),
+            None => (written, false),
+        };
+        let Some(entry) = program.funcs.iter().find(|func| func.name == target) else {
             let original = program.funcs[request.callee].name.clone();
             clones.insert((original.clone(), request.slot, request.concrete), original);
             continue;
-        }
+        };
 
         let name = clone_name(program, &request);
         let source = &program.funcs[request.callee];
@@ -116,57 +112,38 @@ pub fn monomorphize(program: &mut Program) -> usize {
         clone.params[request.slot as usize].ty =
             HirType::Managed(ManagedType::Object(request.concrete));
         // The written entry's name and shape, resolved here because the clone
-        // cannot see the program. Its absence is already handled above -- that
-        // check is what keeps a clone from naming a function reachability
-        // removed -- so this only fails for a `concrete` that is not a closure
-        // type at all, where there is nothing to make direct.
-        let written = entry.and_then(|(target, takes_this)| {
-            program
-                .funcs
-                .iter()
-                .find(|func| func.name == target)
-                .map(|func| {
-                    (
-                        target,
-                        func.params.clone(),
-                        func.return_type.clone(),
-                        takes_this,
-                        program.erased_call_slot.and_then(|slot| {
-                            program
-                                .layouts
-                                .iter()
-                                .find(|layout| layout.types.contains(&request.concrete))
-                                .and_then(|layout| layout.methods.get(&slot))
-                                .cloned()
-                        }),
-                    )
-                })
-        });
-        let result_absent = super::erased_entry_absent(program, request.concrete);
+        // cannot see the program.
+        let layout = program
+            .layouts
+            .iter()
+            .find(|layout| layout.types.contains(&request.concrete));
+        let uniform = program
+            .erased_call_slot
+            .and_then(|slot| layout?.methods.get(&slot))
+            .cloned();
         // The slot the class's written `#call` sits in, for a call that already
         // dispatches in the written ABI; see `retype_parameter`.
-        let written_slot = written.as_ref().and_then(|(target, ..)| {
-            program
-                .layouts
+        let written_slot = layout.and_then(|layout| {
+            layout
+                .methods
                 .iter()
-                .find(|layout| layout.types.contains(&request.concrete))
-                .and_then(|layout| {
-                    layout
-                        .methods
-                        .iter()
-                        .find_map(|(&slot, method)| (method == target).then_some(slot))
-                })
+                .find_map(|(&slot, method)| (*method == target).then_some(slot))
         });
-        if let Some(written) = written {
-            retype_parameter(
-                &mut clone,
-                request.slot,
-                request.concrete,
-                (program.erased_call_slot, written_slot),
-                written,
-                result_absent,
-            );
-        }
+        let written = (
+            target,
+            entry.params.clone(),
+            entry.return_type.clone(),
+            takes_this,
+            uniform,
+        );
+        retype_parameter(
+            &mut clone,
+            request.slot,
+            request.concrete,
+            (program.erased_call_slot, written_slot),
+            written,
+            super::erased_entry_absent(program, request.concrete),
+        );
         program.funcs.push(clone);
 
         clones.insert(
@@ -227,7 +204,7 @@ fn find_request(
                 // Only a closure class, which is final -- the whole argument is
                 // that the implementation is then known. A class from the
                 // checker can have a subclass, and the receiver may be one.
-                if concrete.0 < super::SYNTHETIC_TYPE_FLOOR {
+                if !super::is_closure_type(concrete) {
                     continue;
                 }
                 let Some(param) = program.funcs[callee].params.get(slot as usize) else {
