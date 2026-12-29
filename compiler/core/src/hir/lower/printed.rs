@@ -37,7 +37,7 @@ use super::{
     ManagedType, Naming, Op, OpKind, Param, ParamShape, Program, Terminator, ValueId,
     closure_index,
 };
-use crate::hir::Printed;
+use crate::hir::{Printed, reference_presence::Guards};
 
 mod edges;
 #[cfg(test)]
@@ -739,12 +739,15 @@ pub(super) fn finalize(
         functions: &functions,
     };
     for func in &mut program.funcs {
+        let guards = std::cell::OnceCell::new();
         let rewrites: Vec<(usize, Direct)> = func
             .values
             .iter()
             .enumerate()
             .filter_map(|(at, op)| {
-                direct_form(snapshot, hierarchy, &printing, func, op).map(|form| (at, form))
+                let present = |value| tested_present(func, &guards, at, value);
+                direct_form(snapshot, hierarchy, &printing, func, op, present)
+                    .map(|form| (at, form))
             })
             .collect();
         for (at, form) in rewrites {
@@ -819,13 +822,34 @@ enum Direct {
     Join(&'static str, ValueId),
 }
 
+/// Whether a test before the operation `at` settled that `value` is no null,
+/// where its type does not say so.
+fn tested_present(
+    func: &Func,
+    guards: &std::cell::OnceCell<Guards>,
+    at: usize,
+    value: ValueId,
+) -> bool {
+    let placed = func.blocks.iter().enumerate().find_map(|(index, block)| {
+        let position = block.ops.iter().position(|op| op.0 as usize == at)?;
+        Some((BlockId(u32::try_from(index).ok()?), position))
+    });
+    placed.is_some_and(|(block, position)| {
+        guards
+            .get_or_init(|| Guards::of(func))
+            .at(func, value, block, position)
+    })
+}
+
 /// The direct form of one operation, if it is a conversion the type settles.
+/// `present` says that a value which may be a null by its type is none here.
 fn direct_form(
     snapshot: &SemanticSnapshot,
     hierarchy: &Hierarchy,
     printing: &Printing<'_>,
     func: &Func,
     op: &Op,
+    present: impl Fn(ValueId) -> bool,
 ) -> Option<Direct> {
     let OpKind::Call {
         callee: super::Callee::External(name),
@@ -841,9 +865,13 @@ fn direct_form(
     if name != "nts_value_to_string" {
         return None;
     }
-    let OpKind::Erase { value, .. } = func.values[erased.0 as usize].kind else {
+    // A null has none of what its type prints by: the runtime reads its tag.
+    let OpKind::Erase { value, absent, .. } = func.values[erased.0 as usize].kind else {
         return None;
     };
+    if absent != super::Absent::Impossible && !present(value) {
+        return None;
+    }
     if crate::hir::claims::is_claim(&func.values[value.0 as usize].kind) {
         return None;
     }

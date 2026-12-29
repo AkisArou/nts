@@ -321,3 +321,20 @@ fn a_conversion_the_type_settles_is_direct() {
         "and nothing goes through the runtime: {calls:?}"
     );
 }
+
+/// A value that may be null is the runtime's to print, and one that a test has
+/// settled is not: the checker's own narrowing, or a test the lowering made of
+/// a value whose type still says `null`, as `normalize` does of its form.
+#[test]
+fn a_conversion_is_direct_where_a_test_has_settled_the_absence() {
+    let through_the_runtime = |project: &str, name: &str| {
+        let lowered = lower_project(&format!("../../tests/programs/{project}/tsconfig.json"));
+        let func = lowered.program.funcs.iter().find(|func| func.name == name);
+        calls(func.expect(name), "nts_value_to_string")
+    };
+    let absent = "an-array-or-null-written-as-text";
+    assert!(through_the_runtime(absent, "strings") > 0);
+    for (project, name) in [(absent, "tested"), ("normalize-absent-forms", "byNullable")] {
+        assert_eq!(through_the_runtime(project, name), 0, "{name}");
+    }
+}

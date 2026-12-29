@@ -439,9 +439,9 @@ fn placed(func: &Func) -> impl Iterator<Item = ValueId> + '_ {
     func.blocks.iter().flat_map(|block| &block.ops).copied()
 }
 
-/// Where a function proves a string value present on its own: the non-null
-/// edge of a test against `null` or `undefined`, and a read of the value's
-/// units or length, after which a null would have stopped the program.
+/// Where a function proves a reference present on its own: the non-null edge
+/// of a test against `null` or `undefined`, and a read of a string's units or
+/// length, after which a null would have stopped the program.
 pub(super) struct Guards {
     idom: Vec<Option<BlockId>>,
     /// Per value, each block whose ops from that position on (and every
@@ -522,7 +522,7 @@ impl Guards {
 }
 
 /// `value == null` (true on null) or `value != null` (false on null), for a
-/// string value compared with a null or undefined constant.
+/// reference compared with a null or undefined constant.
 fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
     let OpKind::Binary { op, lhs, rhs } = func.values[cond.0 as usize].kind else {
         return None;
@@ -545,7 +545,10 @@ fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
     } else {
         return None;
     };
-    (func.values[tested.0 as usize].ty == STRING).then_some((tested, null_on_true))
+    func.values[tested.0 as usize]
+        .ty
+        .is_managed()
+        .then_some((tested, null_on_true))
 }
 
 /// Which string fields every allocation fills before its object can be
