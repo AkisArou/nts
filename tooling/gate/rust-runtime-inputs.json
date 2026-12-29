@@ -3230,6 +3230,13 @@
       }
     },
     {
+      "source": "compiler/codegen/c/tests/shared_runtime_objects.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/codegen/c/tests/support/node_deps.rs",
       "declarations": {
         "imports": [],
@@ -15163,6 +15170,13 @@
     },
     {
       "source": "compiler/test-support/optional.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/test-support/runtime_objects.rs",
       "declarations": {
         "imports": [],
         "assets": []
