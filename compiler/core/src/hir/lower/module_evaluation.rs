@@ -157,7 +157,9 @@ fn namespace_has_unclaimed_code(probe: &FuncBuilder, namespace: NodeId) -> bool 
 }
 
 fn class_runs_at_module_scope(probe: &FuncBuilder, class: NodeId) -> bool {
-    runs_a_static_initializer(probe, class) || probe.evaluated_heritage(class).is_some()
+    runs_a_static_initializer(probe, class)
+        || probe.evaluated_heritage(class).is_some()
+        || probe.class_decorator(class).is_some()
 }
 
 /// Namespace bindings are flattened, but their evaluated classes still run

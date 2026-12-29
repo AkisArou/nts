@@ -419,11 +419,6 @@ test/language/expressions/class/async-method-static/returns-async-arrow.js	pass
 test/language/expressions/class/async-method-static/returns-async-function.js	pass	
 test/language/expressions/class/class-name-ident-await-escaped.js	pass	
 test/language/expressions/class/class-name-ident-await.js	pass	
-test/language/expressions/class/decorator/syntax/class-valid/decorator-member-expr-private-identifier.js	pass	
-test/language/expressions/class/decorator/syntax/valid/decorator-call-expr-identifier-reference.js	pass	
-test/language/expressions/class/decorator/syntax/valid/decorator-member-expr-decorator-member-expr.js	pass	
-test/language/expressions/class/decorator/syntax/valid/decorator-member-expr-identifier-reference.js	pass	
-test/language/expressions/class/decorator/syntax/valid/decorator-parenthesized-expr-identifier-reference.js	pass	
 test/language/expressions/class/dstr/async-gen-meth-static-ary-ptrn-elem-ary-val-null.js	pass	
 test/language/expressions/class/dstr/async-gen-meth-static-ary-ptrn-elem-obj-val-null.js	pass	
 test/language/expressions/class/dstr/async-gen-meth-static-ary-ptrn-elem-obj-val-undef.js	pass	
@@ -2693,15 +2688,6 @@ test/language/statements/class/async-method-static/returns-async-arrow.js	pass
 test/language/statements/class/async-method-static/returns-async-function.js	pass	
 test/language/statements/class/class-name-ident-await-escaped.js	pass	
 test/language/statements/class/class-name-ident-await.js	pass	
-test/language/statements/class/decorator/syntax/class-valid/decorator-member-expr-private-identifier.js	pass	
-test/language/statements/class/decorator/syntax/valid/class-element-decorator-call-expr-identifier-reference.js	pass	
-test/language/statements/class/decorator/syntax/valid/class-element-decorator-member-expr-decorator-member-expr.js	pass	
-test/language/statements/class/decorator/syntax/valid/class-element-decorator-member-expr-identifier-reference.js	pass	
-test/language/statements/class/decorator/syntax/valid/class-element-decorator-parenthesized-expr-identifier-reference.js	pass	
-test/language/statements/class/decorator/syntax/valid/decorator-call-expr-identifier-reference.js	pass	
-test/language/statements/class/decorator/syntax/valid/decorator-member-expr-decorator-member-expr.js	pass	
-test/language/statements/class/decorator/syntax/valid/decorator-member-expr-identifier-reference.js	pass	
-test/language/statements/class/decorator/syntax/valid/decorator-parenthesized-expr-identifier-reference.js	pass	
 test/language/statements/class/definition/class-method-returns-promise.js	pass	
 test/language/statements/class/definition/constructable-but-no-prototype.js	fail	nts: uncaught Test262Error: throws: nothing was thrown
 test/language/statements/class/definition/getters-non-configurable-err.js	pass	

@@ -149,7 +149,7 @@ nts reads the program's `tsconfig.json` and depends on some of its settings:
 |---|---|---|
 | `strict` | every strict setting on in effect, through `strict` or individually | `NTS1006`, naming each disabled setting and its configuration file when available |
 | `useDefineForClassFields` | `true`, class fields with define semantics | ``NTS1001 class field `x` needs useDefineForClassFields: true (effective false)`` at the first emitted field |
-| `experimentalDecorators`, `emitDecoratorMetadata` | `false` | ``NTS1001 a decorator needs experimentalDecorators: false (effective true)`` at the first decorator |
+| `experimentalDecorators`, `emitDecoratorMetadata` | either | a decorator on a class, class member or legacy parameter is refused at its application site |
 
 Compilation requires `noImplicitAny`, `strictNullChecks`, `strictFunctionTypes`,
 `strictBindCallApply`, `strictPropertyInitialization`,

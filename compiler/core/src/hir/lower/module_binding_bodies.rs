@@ -510,6 +510,37 @@ impl FuncBuilder<'_> {
         self.children(name).first().copied()
     }
 
+    pub(super) fn class_decorator(&self, class: NodeId) -> Option<NodeId> {
+        self.children(class).into_iter().find_map(|part| {
+            if self.kind_of(part) == Some(syntax::DECORATOR) {
+                return Some(part);
+            }
+            if !names_a_class_element(self.kind_of(part))
+                && self.kind_of(part) != Some(syntax::CONSTRUCTOR)
+            {
+                return None;
+            }
+            self.children(part)
+                .into_iter()
+                .find_map(|child| match self.kind_of(child) {
+                    Some(syntax::DECORATOR) => Some(child),
+                    // Legacy parameter decorators run at class definition too.
+                    Some(syntax::PARAMETER) => self
+                        .children(child)
+                        .into_iter()
+                        .find(|&modifier| self.kind_of(modifier) == Some(syntax::DECORATOR)),
+                    _ => None,
+                })
+        })
+    }
+
+    pub(super) fn check_class_decorators(&self, class: NodeId) -> Result<(), Diagnostic> {
+        match self.class_decorator(class) {
+            Some(at) => Err(self.unsupported(at, "a class decorator")),
+            None => Ok(()),
+        }
+    }
+
     /// A class's `static` field initializers, which run at class definition.
     ///
     /// Each initializer has its own disposition. Repeated definitions of the
@@ -517,23 +548,19 @@ impl FuncBuilder<'_> {
     /// static blocks. A field without representable storage still runs its
     /// initializer for effects.
     pub(super) fn lower_static_fields(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        self.check_class_decorators(class)?;
         if self.probing_cut_writes()
             && self.children(class).into_iter().any(|child| {
-                matches!(
-                    self.kind_of(child),
-                    Some(syntax::DECORATOR | syntax::HERITAGE_CLAUSE)
-                ) || self.computed_class_member_key(child).is_some_and(|key| {
-                    // Computing a property key and knowing its identity are
-                    // different facts. This class path only consumes the
-                    // identity, so the probe can certify literal keys alone.
-                    !matches!(
-                        self.kind_of(key),
-                        Some(syntax::STRING_LITERAL | syntax::NUMERIC_LITERAL)
-                    )
-                }) || self
-                    .children(child)
-                    .into_iter()
-                    .any(|part| self.kind_of(part) == Some(syntax::DECORATOR))
+                matches!(self.kind_of(child), Some(syntax::HERITAGE_CLAUSE))
+                    || self.computed_class_member_key(child).is_some_and(|key| {
+                        // Computing a property key and knowing its identity are
+                        // different facts. This class path only consumes the
+                        // identity, so the probe can certify literal keys alone.
+                        !matches!(
+                            self.kind_of(key),
+                            Some(syntax::STRING_LITERAL | syntax::NUMERIC_LITERAL)
+                        )
+                    })
             })
         {
             return Err(self.unsupported(class, "an unresolved class definition in a cut"));

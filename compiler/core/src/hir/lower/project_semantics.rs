@@ -11,65 +11,25 @@ pub(super) fn rejections(snapshot: &SemanticSnapshot) -> Vec<Diagnostic> {
     if !strict.is_empty() {
         return strict;
     }
-    if semantics.use_define_for_class_fields
-        && !semantics.experimental_decorators
-        && !semantics.emit_decorator_metadata
-    {
+    if semantics.use_define_for_class_fields {
         return Vec::new();
     }
-    let mut field = None;
-    let mut decorator = None;
-    for node in &snapshot.nodes {
-        match node.kind {
-            NodeKind::Syntax(syntax::PROPERTY_DECLARATION)
-                if !semantics.use_define_for_class_fields
-                    && field.is_none()
-                    && is_emitted(snapshot, node) =>
-            {
-                field = Some(node);
-            }
-            NodeKind::Syntax(syntax::DECORATOR)
-                if (semantics.experimental_decorators || semantics.emit_decorator_metadata)
-                    && decorator.is_none()
-                    && is_emitted(snapshot, node) =>
-            {
-                decorator = Some(node);
-            }
-            _ => {}
-        }
-    }
-    let mut rejected = Vec::new();
-    if !semantics.use_define_for_class_fields
-        && let Some(field) = field
-    {
-        // The declaration's name is a direct child; its initializer and type
-        // are never searched for a substitute spelling.
-        let name = field_name(snapshot, field);
-        let what = name.map_or_else(
-            || "a class field".to_owned(),
-            |name| format!("class field `{name}`"),
-        );
-        rejected.push(Diagnostic::error(
-            "NTS1001",
-            format!("{what} needs useDefineForClassFields: true (effective false)"),
-            field.origin.location,
-        ));
-    }
-    if let Some(decorator) = decorator {
-        for (enabled, setting) in [
-            (semantics.experimental_decorators, "experimentalDecorators"),
-            (semantics.emit_decorator_metadata, "emitDecoratorMetadata"),
-        ] {
-            if enabled {
-                rejected.push(Diagnostic::error(
-                    "NTS1001",
-                    format!("a decorator needs {setting}: false (effective true)"),
-                    decorator.origin.location,
-                ));
-            }
-        }
-    }
-    rejected
+    let Some(field) = snapshot.nodes.iter().find(|node| {
+        node.kind == NodeKind::Syntax(syntax::PROPERTY_DECLARATION) && is_emitted(snapshot, node)
+    }) else {
+        return Vec::new();
+    };
+    // The declaration's name is a direct child; its initializer and type
+    // are never searched for a substitute spelling.
+    let what = field_name(snapshot, field).map_or_else(
+        || "a class field".to_owned(),
+        |name| format!("class field `{name}`"),
+    );
+    vec![Diagnostic::error(
+        "NTS1001",
+        format!("{what} needs useDefineForClassFields: true (effective false)"),
+        field.origin.location,
+    )]
 }
 
 fn field_name<'a>(snapshot: &'a SemanticSnapshot, field: &NodeRecord) -> Option<&'a str> {

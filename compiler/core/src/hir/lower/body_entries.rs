@@ -1174,12 +1174,19 @@ impl FuncBuilder<'_> {
             let ty = self.type_of(id).unwrap_or(HirType::Erased);
             return Ok(self.unknown_cut_value(id, ty));
         }
+        if self.kind_of(id) == Some(syntax::CLASS_EXPRESSION) {
+            self.check_class_decorators(id)?;
+        }
         if let Some(site) = self.invocation(id).filter(|site| site.construct) {
             self.check_class_binding(site.callee)?;
         }
         if let Some(site) = self.template_argument_site(id) {
             return self.lower_template_object(site, id);
         }
+        self.lower_expression_kind(id)
+    }
+
+    fn lower_expression_kind(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         match self.kind_of(id) {
             Some(syntax::IDENTIFIER) => self.lower_identifier(id),
             Some(syntax::NUMERIC_LITERAL) => self.lower_number(id),

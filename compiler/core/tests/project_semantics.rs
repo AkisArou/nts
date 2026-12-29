@@ -26,7 +26,7 @@ fn project_semantics_reach_lowering_and_preparation_without_partial_emission() {
         ),
         (
             "tests/refusals/a-legacy-decorator-needs-runtime-semantics",
-            Some("experimentalDecorators"),
+            None,
         ),
         ("tests/programs/a-decorator-option-needs-a-decorator", None),
         // This checks the option-policy boundary only. Node strip-types
@@ -79,6 +79,31 @@ fn project_semantics_reach_lowering_and_preparation_without_partial_emission() {
                 "preparation must preserve the program rejection"
             );
         } else {
+            let decorators = match fixture {
+                "tests/refusals/a-legacy-decorator-needs-runtime-semantics" => 3,
+                "compiler/core/tests/programs/a-standard-decorator-keeps-the-class" => 1,
+                _ => 0,
+            };
+            assert_eq!(
+                lowered.program.module_evaluation_cuts.len(),
+                decorators,
+                "{fixture}: {:?}",
+                lowered.diagnostics
+            );
+            assert_eq!(
+                lowered
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| {
+                        diagnostic.code == "NTS1001"
+                            && diagnostic.message.contains("a class decorator")
+                            && !diagnostic.primary.span.is_empty()
+                    })
+                    .count(),
+                decorators,
+                "{fixture}: {:?}",
+                lowered.diagnostics
+            );
             assert!(
                 lowered.rejected.is_empty(),
                 "{fixture}: {:?}",
