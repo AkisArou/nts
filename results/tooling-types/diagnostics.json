@@ -302,6 +302,8 @@
         "tooling/census/checker-pin.ts",
         "tooling/census/conformance262.ts",
         "tooling/census/definitions.ts",
+        "tooling/census/early-errors.test.ts",
+        "tooling/census/early-errors.ts",
         "tooling/census/erased-calls.ts",
         "tooling/census/fixtures/resident-serial.ts",
         "tooling/census/fixtures/resident-worker.ts",
@@ -1487,7 +1489,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:4b45d48fb3783716f7e2ada71d8cff2b3da236838216b7f959ee61514d23b710"
+      "source": "sha256:d7622269f9782a0b1b37165280566d712b12930c633fceb886911c17581a345d"
     }
   }
 }
