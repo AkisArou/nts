@@ -882,6 +882,8 @@
         "tooling/gate/environment-values.ts",
         "tooling/gate/environment.test.ts",
         "tooling/gate/environment.ts",
+        "tooling/gate/eviction.test.ts",
+        "tooling/gate/eviction.ts",
         "tooling/gate/example-refusals-step.ts",
         "tooling/gate/example-refusals.ts",
         "tooling/gate/exit.test.ts",
@@ -1607,7 +1609,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:9179524d1c0d7d960790fd2e5b0771189e2cf4a63b166a4dd5c572e2b8994800"
+      "source": "sha256:52388b7d49ad380a851226299af6735ccd76e34d70835a186e1aa1d0345fb8cc"
     }
   }
 }
