@@ -36,7 +36,13 @@ impl Method {
         let mut declarations = if probe.hierarchy.overridden(receiver, key) {
             members_filling(probe.snapshot, probe, probe.hierarchy, owner, key)
         } else {
-            vec![probe.implementation_of(probe.member_declaration(owner, &key.key)?)]
+            // A library's interface, `Iterator<number>`, records no declaration
+            // of its own. The bodies a program gives it are its literals'.
+            probe
+                .member_declaration(owner, &key.key)
+                .map(|declaration| probe.implementation_of(declaration))
+                .into_iter()
+                .collect()
         };
         for literal in probe
             .hierarchy
@@ -50,6 +56,9 @@ impl Method {
                     .literal_methods
                     .method_declarations(probe, literal, key),
             );
+        }
+        if declarations.is_empty() {
+            return None;
         }
         let mut targets: Vec<_> = declarations
             .into_iter()
@@ -90,6 +99,9 @@ impl Method {
 
 struct Site {
     methods: Vec<Rc<Method>>,
+    /// Whether the site also calls a method no body was found for, which may
+    /// throw as any other may.
+    unknown: bool,
     steps: usize,
     close: Option<Rc<super::iterator_close::Selection>>,
     normal_close: bool,
@@ -130,6 +142,7 @@ impl Plan {
                     Site {
                         steps: conversions.len(),
                         methods: conversions,
+                        unknown: false,
                         close: None,
                         normal_close: false,
                     },
@@ -154,26 +167,25 @@ impl Plan {
             else {
                 continue;
             };
-            let Some(iterator) =
-                plan.resolve_method(probe, receiver, &super::MemberKey::method(key.clone()))
-            else {
-                continue;
-            };
+            let iterator =
+                plan.resolve_method(probe, receiver, &super::MemberKey::method(key.clone()));
             let frame = probe
                 .member_declaration(receiver, &key)
                 .is_some_and(|declaration| generators.contains_key(&declaration));
             let mut site = Site {
-                methods: vec![iterator],
-                steps: 1,
+                unknown: iterator.is_none(),
+                steps: usize::from(iterator.is_some()),
+                methods: iterator.into_iter().collect(),
                 close: None,
                 normal_close: false,
             };
             if let Some(HirType::Managed(ManagedType::Object(receiver))) =
                 probe.member_returns(receiver, &key)
-                && let Some(next) =
-                    plan.resolve_method(probe, receiver, &super::MemberKey::named("next"))
+                && abstract_generator_kind(probe.snapshot, receiver).is_none()
             {
-                site.methods.push(next);
+                let next = plan.resolve_method(probe, receiver, &super::MemberKey::named("next"));
+                site.unknown |= next.is_none();
+                site.methods.extend(next);
                 site.steps = site.methods.len();
                 if !frame
                     && !super::iterator_close::guarded_regions(probe, at).is_empty()
@@ -376,6 +388,12 @@ impl Plan {
             .flat_map(|method| &method.targets)
             .chain(self.generator_targets_at(at))
             .map(|target| Reached::Body(target.symbol))
+            .chain(
+                self.sites
+                    .get(&at)
+                    .is_some_and(|site| site.unknown)
+                    .then_some(Reached::Elsewhere),
+            )
     }
 
     pub(super) fn raising_callees(&self, at: NodeId, throwing: &FxHashSet<u32>) -> Vec<NodeId> {
@@ -442,6 +460,18 @@ fn input_of(probe: &FuncBuilder<'_>, at: NodeId) -> Option<NodeId> {
                         .copied()
                         .find(|child| probe.kind_of(*child) != Some(syntax::ASTERISK_TOKEN))
                 })?
+        }
+        // `new Set(items)` and `new Map(entries)` walk what they are given.
+        syntax::NEW_EXPRESSION
+            if probe
+                .invocation(at)
+                .and_then(|site| probe.builtin_global_reference(site.callee))
+                .is_some_and(|global| matches!(global.name.as_str(), "Set" | "Map")) =>
+        {
+            match probe.arguments_of(at).as_slice() {
+                [contents] => Some(*contents),
+                _ => None,
+            }
         }
         _ if probe.call_site(at).is_some() => {
             let callee = probe.call_site(at)?.callee;
@@ -559,10 +589,25 @@ impl FuncBuilder<'_> {
             .flatten()
             .or_else(|| Method::resolve(self, receiver, key).map(Rc::new));
         let member = &key.key;
-        let raises = method
-            .as_ref()
-            .is_some_and(|method| method.can_raise(self.throwing))
-            && (self.raises || !self.exits.is_empty());
+        let caught = self.raises || !self.exits.is_empty();
+        // No body found is not a body that cannot throw.
+        if caught
+            && method
+                .as_ref()
+                .is_none_or(|method| method.targets.is_empty())
+        {
+            return Err(self.unsupported(
+                at,
+                &format!(
+                    "a `{member}` called for a walk or a conversion inside a `try`, whose body \
+                     is not known, so neither is whether it throws"
+                ),
+            ));
+        }
+        let raises = caught
+            && method
+                .as_ref()
+                .is_some_and(|method| method.can_raise(self.throwing));
         if raises
             && let Some(method) = &method
             && method.targets.iter().any(|target| {

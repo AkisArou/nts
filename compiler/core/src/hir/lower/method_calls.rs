@@ -1346,20 +1346,42 @@ impl FuncBuilder<'_> {
                 },
             );
         }
-        let declaration = self.implementation_of(self.member_declaration(receiver, &member.key)?);
-        if self.kind_of(declaration) != Some(syntax::METHOD_DECLARATION) {
+        let bodies = self.directly_dispatched_bodies(receiver, member);
+        if bodies.is_empty() {
             return None;
         }
         // Throwing includes override edges, so a quiet Base with a throwing
         // Sub never becomes Quiet here, even in a structurally retyped copy.
-        if !a_declaration_that_can_raise(self.hierarchy, self.throwing, declaration) {
+        if !bodies
+            .iter()
+            .any(|body| a_declaration_that_can_raise(self.hierarchy, self.throwing, *body))
+        {
             return Some(MethodRaisingDispatch::Quiet);
         }
-        Some(if !overridden && self.raising.contains(&declaration) {
-            MethodRaisingDispatch::Direct
-        } else {
-            MethodRaisingDispatch::Unavailable
-        })
+        Some(
+            if !overridden && bodies.iter().all(|body| self.raising.contains(body)) {
+                MethodRaisingDispatch::Direct
+            } else {
+                MethodRaisingDispatch::Unavailable
+            },
+        )
+    }
+
+    /// The bodies a direct call of `member` on `receiver` can run: the declared
+    /// method's, or -- on an interface, whose own declaration has none -- those
+    /// the object literals built at that interface write.
+    fn directly_dispatched_bodies(&self, receiver: TypeId, member: &MemberKey) -> Vec<NodeId> {
+        self.member_declaration(receiver, &member.key)
+            .map(|declaration| self.implementation_of(declaration))
+            .filter(|body| self.kind_of(*body) == Some(syntax::METHOD_DECLARATION))
+            .map_or_else(
+                || {
+                    self.hierarchy
+                        .literal_methods
+                        .method_declarations(self, receiver, member)
+                },
+                |body| vec![body],
+            )
     }
 
     /// The class whose `member` an access at `at` reaches on a receiver of
