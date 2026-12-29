@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {COUNT_HASH_KEY,COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,type CountCalibration,PRIME_WINDOWS,PROBE_RESOLUTION,
-  WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,windowCounts,windowNames,
+  WARMUP_FLOOR_INSTRUCTIONS,type Judging,countedEnvironment,countedRunFailure,netCount,parseSettling,replayRepetitions,instructionEvent,windowCounts,windowNames,
   HORIZON_OPS,SETTLE_CAP_INSTRUCTIONS,CONFIRMATION_FLOOR,confirmationWarmup,reachOf,settlePointOf,type Recorded,GUARD_BASE_SECONDS,PARK_SECONDS,guardedRun,cpuBound,type Own,type Supervise,countDriver,CountedProgramFailed} from './count-driver.ts';
 import {TIMED_WARMUP_CALLS,TIMED_WARMUP_NS} from '../../benchmarks/common/bench.mjs';
 import {ChildProcess,spawn,spawnSync,type SpawnOptions} from 'node:child_process';
@@ -15,6 +15,14 @@ import {waitFor} from '../gate/test-wait.ts';
 import {liveProcessStat,readProcessStat,unreadableIsAbsent} from '../differential/process-stat/main.ts';
 import {testEnvironment} from '../gate/test-environment.ts';
 import {cpuList,gateCpus,inheritedCpus} from '../gate/affinity.ts';
+
+test('a window asks for the counter of the core it runs on, by the kernel\'s layout and not by the CPU\'s number',()=>{
+  // Two hybrid layouts give CPU 6 different kinds; a machine of one kind names no performance cores.
+  assert.equal(instructionEvent(6,'work-1','0-15'),'cpu_core/instructions,name=work-1/u');
+  assert.equal(instructionEvent(6,'work-1','0-3'),'cpu_atom/instructions,name=work-1/u');
+  assert.equal(instructionEvent(16,'empty-1','0-15'),'cpu_atom/instructions,name=empty-1/u');
+  for(const cpu of [0,16])assert.equal(instructionEvent(cpu,'work-1',undefined),'cpu/instructions,name=work-1/u');
+});
 
 test('each window is counted on one PMU for its whole window, or the count refuses by name',()=>{
   const names=windowNames(3,2);

@@ -5,6 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {closeSync,existsSync,mkdirSync,openSync,readFileSync,rmSync} from 'node:fs';
 import {basename,dirname,join} from 'node:path';
 import {durableRecord} from '../gate/durable-record.ts';
+import {cpuList,performanceCpus} from '../gate/affinity.ts';
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import {TIMED_WARMUP_CALLS} from '../../benchmarks/common/bench.mjs';
@@ -564,6 +565,15 @@ export async function guardedRun(command:readonly string[],cwd:string,env:NodeJS
   if(result.error!==undefined)throw new CountFailure(`count driver: counted run could not be run: ${result.error.message}`);
   return {command:[...command],cwd,status:result.status,signal:result.signal,stdout:result.stdout,stderr:result.stderr};
 }
+/**
+ * perf's event for one window on `cpu`: the counter of that core's own kind,
+ * given the kernel's performance cores (affinity.ts, performanceCpus). A
+ * machine whose cores are all the same names none, and its counter is cpu.
+ */
+export function instructionEvent(cpu:number,window:string,performance:string|undefined):string{
+  const pmu=performance===undefined?'cpu':cpuList(performance).includes(cpu)?'cpu_core':'cpu_atom';
+  return `${pmu}/instructions,name=${window}/u`;
+}
 /** A Sample that runs `program` under perf, one process an arm, each in its own folder under `folder`. */
 function perfSample(program:string,args:string[],cwd:string,folder:string,cpu:number,environment:NodeJS.ProcessEnv):Sample{
   return async(n,warmup,arm,empties,works,primes,planned)=>{
@@ -580,7 +590,7 @@ function perfSample(program:string,args:string[],cwd:string,folder:string,cpu:nu
       assert.equal(names.length,empties+primes+works,'count driver: at most one priming window');
       const env={...environment,NTS_BENCH_COUNT_MODE:'count',NTS_BENCH_COUNT_N:String(n),NTS_BENCH_COUNT_WARMUP:String(warmup),
         NTS_BENCH_COUNT_WINDOWS:names.join(','),NTS_BENCH_COUNT_CONTROL:control,NTS_BENCH_COUNT_ACK:ack};
-      const events=names.flatMap(window=>['-e',cpu<16?`cpu_core/instructions,name=${window}/u`:`instructions/name=${window}/u`]);
+      const performance=performanceCpus(),events=names.flatMap(window=>['-e',instructionEvent(cpu,window,performance)]);
       const receipt=await guardedRun(['perf','stat','-D','-1','--control',`fifo:${control},${ack}`,
         '-x,','-o',csv,...events,'--','taskset','-c',String(cpu),program,...args],cwd,env,planned);
       if(receipt.status!==0){
