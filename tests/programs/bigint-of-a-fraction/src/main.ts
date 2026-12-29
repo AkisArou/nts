@@ -15,11 +15,14 @@ function converted(n: number): string {
   }
 }
 
-export function refused(n: number): string {
+/** Inputs stay under a thousand: a bigint holds 128 bits. */
+export function refused(given: number): string {
+  const n = given % 1000;
   return `${converted(n + 0.5)}, ${converted(n / 0)}, ${converted(-n / 0)}, ${converted(n * NaN)}`;
 }
 
-export function small(n: number): string {
+export function small(given: number): string {
+  const n = given % 1000;
   return `${converted(n / 1024)}, ${converted(-0)}, ${converted(n * 1e30)}`;
 }
 

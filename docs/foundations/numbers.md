@@ -117,14 +117,13 @@ backend. Arbitrary precision is to come (see [Decisions](#decisions)).
 | `/`, `%`                   | C's operators, with the one overflowing case (`MIN / -1n`) stopped | a zero divisor throws `RangeError`, as JavaScript does                                                                  |
 | `<<`, `>>`, `**`           | runtime helpers                                                    | a call. An upward shift or a power past 128 bits stops; a downward shift saturates arithmetically, as JavaScript's does |
 | `BigInt.asIntN`, `asUintN` | runtime helpers                                                    | a call                                                                                                                  |
-| `BigInt(x)` of a number    | a range and integrality check                                      | a non-integer, or a value outside 128 bits, stops by name where JavaScript throws `RangeError`                          |
+| `BigInt(x)` of a number    | a range and integrality check                                      | a non-integer throws `RangeError`, as JavaScript does; an integer outside 128 bits stops by name                        |
 | comparisons, equality      | two-word compares                                                  | inline; comparison with a string is exact against `StringToBigInt`'s grammar                                            |
 | into an erased slot        | an owned, immutable box (`NtsBigIntBox`)                           | one allocation; compared by value, never by identity                                                                    |
 | in an array                | unboxed 128-bit slots                                              | none                                                                                                                    |
 
-The stops by name (a result past 128 bits, `BigInt(x)` of a non-integer) are
-not yet catchable errors, like the other run-time stops (L14 in
-[open questions](../open-questions.md)).
+The stop at a result past 128 bits is not a catchable error, like the other
+run-time stops (L14 in [open questions](../open-questions.md)).
 `BigInt64Array` and `BigUint64Array` are not provided; `DataView`'s 64-bit
 accessors read and write the low 64 bits.
 

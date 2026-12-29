@@ -122,7 +122,6 @@ export const PROGRAM_PARTIALS: ReadonlyMap<string, ProgramPartial> = new Map([
   ["a-length-read-through-a-field", {kind: "runtime_declined", count: 29, reason: "the compiled field-length fixture declines calls at runtime", task: 1683}],
   ["array-from", {kind: "runtime_declined", count: 10, reason: "the compiled Array.from fixture declines calls at runtime", task: 1683}],
   ["arrays", {kind: "runtime_declined", count: 39, reason: "the compiled arrays fixture declines calls at runtime", task: 1683}],
-  ["data-view", {kind: "runtime_declined", count: 3, reason: "the compiled DataView fixture declines calls at runtime", task: 1683}],
   ["growable", {kind: "runtime_declined", count: 16, reason: "the compiled growable buffer fixture declines calls at runtime", task: 1683}],
   ["number-conversions", {kind: "runtime_declined", count: 1, reason: "the compiled number conversion fixture declines a call at runtime", task: 1683}],
   ["number-tostring-radix", {kind: "runtime_declined", count: 72, reason: "the compiled radix conversion fixture declines calls at runtime", task: 1683}],
