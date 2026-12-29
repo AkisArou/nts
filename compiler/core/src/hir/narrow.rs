@@ -48,38 +48,13 @@
 //! A change with a threshold reads exactly like a change with no effect, right
 //! up until the last piece of it.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{BinOp, Func, HirType, OpKind, UnOp, ValueId};
+use super::{BinOp, BlockId, Func, HirType, OpKind, Terminator, UnOp, ValueId};
 
 /// Narrow every value whose width is not observable. Reports how many.
 pub fn narrow_truncated(func: &mut Func) -> usize {
-    let mut narrowable: FxHashSet<ValueId> = (0..func.values.len())
-        .map(|index| ValueId(u32::try_from(index).unwrap_or(0)))
-        .filter(|value| wide(&func.value(*value).ty) && retypeable(func, *value))
-        .collect();
-    if narrowable.is_empty() {
-        return 0;
-    }
-
-    // Optimistic, then removed to a fixpoint: a value stays only while every
-    // use of it is one that cannot observe its width. Starting pessimistic
-    // would take nothing, because the chains are cyclic through loop
-    // parameters -- an accumulator's width depends on its own.
-    loop {
-        let doomed: Vec<ValueId> = narrowable
-            .iter()
-            .copied()
-            .filter(|value| !uses_allow(func, *value, &narrowable))
-            .collect();
-        if doomed.is_empty() {
-            break;
-        }
-        for value in doomed {
-            narrowable.remove(&value);
-        }
-    }
-
+    let narrowable = unobserved_widths(func);
     for value in &narrowable {
         let at = value.0 as usize;
         // A constant carries its *value*, not just its width, so retyping one
@@ -131,80 +106,106 @@ fn retypeable(func: &Func, value: ValueId) -> bool {
     )
 }
 
-/// Whether every use of a value is one that cannot observe its width.
-fn uses_allow(func: &Func, value: ValueId, narrowable: &FxHashSet<ValueId>) -> bool {
-    for index in 0..func.values.len() {
-        let id = ValueId(u32::try_from(index).unwrap_or(0));
-        if !super::operands_of(&func.values[index].kind).contains(&value) {
-            continue;
+fn unobserved_widths(func: &Func) -> FxHashSet<ValueId> {
+    let mut narrowable: FxHashSet<ValueId> = (0..func.values.len())
+        .map(|index| ValueId(u32::try_from(index).unwrap_or(0)))
+        .filter(|value| wide(&func.value(*value).ty) && retypeable(func, *value))
+        .collect();
+    if narrowable.is_empty() {
+        return narrowable;
+    }
+
+    let mut blocked = Vec::new();
+    let mut dependents = FxHashMap::<ValueId, Vec<ValueId>>::default();
+    index_uses(func, |operand, reader| {
+        if narrowable.contains(&operand) {
+            match reader {
+                Some(reader) if narrowable.contains(&reader) => {
+                    dependents.entry(reader).or_default().push(operand);
+                }
+                _ => blocked.push(operand),
+            }
         }
-        let allowed = match &func.values[index].kind {
-            // A truncation is the whole point: below it the width is gone.
+    });
+
+    // Start optimistically so a loop-carried cycle can narrow as a unit.
+    // Once a reader must stay wide, its indexed operands must stay wide too.
+    while let Some(value) = blocked.pop() {
+        if narrowable.remove(&value)
+            && let Some(operands) = dependents.remove(&value)
+        {
+            blocked.extend(operands);
+        }
+    }
+    narrowable
+}
+
+/// Visit each width-sensitive operand once. A reader allows narrowing only
+/// when its result narrows too. An absent reader observes the full width.
+fn index_uses(func: &Func, mut record: impl FnMut(ValueId, Option<ValueId>)) {
+    // Keep the arena scan's conservative treatment of unplaced readers so
+    // that indexing the uses preserves the same narrowing decisions.
+    for (index, op) in func.values.iter().enumerate() {
+        let reader = match &op.kind {
             OpKind::Unary {
                 op: UnOp::ToInt32 | UnOp::ToUint32,
                 ..
-            } => true,
-            // Arithmetic is congruent modulo 2^32, so it may narrow with what
-            // it feeds; a conversion reads the width it converts *from*. Either
-            // way the answer is whether the reader itself moved.
+            } => continue,
+            // Arithmetic is congruent modulo 2^32. A conversion reads the
+            // width it converts from. Both can narrow along with their input.
             OpKind::Binary {
                 op: BinOp::Add | BinOp::Sub | BinOp::Mul,
                 ..
             }
-            | OpKind::Convert(_) => narrowable.contains(&id),
-            _ => false,
+            | OpKind::Convert(_) => Some(ValueId(u32::try_from(index).unwrap_or(0))),
+            _ => None,
         };
-        if !allowed {
-            return false;
+        for operand in super::operands_of(&op.kind) {
+            record(operand, reader);
         }
     }
-    // A block parameter is written by its edges rather than by an operation, so
-    // its uses include the jumps that carry it. Those keep the width only if
-    // the parameter they feed does, which the fixpoint decides -- but a
-    // terminator that *returns* or *branches on* it observes the width outright.
     for block in &func.blocks {
-        match &block.terminator {
-            super::Terminator::Return(Some(returned)) if *returned == value => return false,
-            super::Terminator::Branch { cond, .. } if *cond == value => return false,
-            _ => {}
-        }
-        for (target, args) in edges(&block.terminator) {
-            for (slot, arg) in args.iter().enumerate() {
-                if *arg != value {
-                    continue;
-                }
-                match func.blocks[target].params.get(slot) {
-                    Some(param) if narrowable.contains(param) => {}
-                    _ => return false,
-                }
-            }
-        }
+        index_terminator_uses(func, &block.terminator, &mut record);
     }
-    true
 }
 
-/// Where a terminator can go, and what it carries.
-fn edges(terminator: &super::Terminator) -> Vec<(usize, &Vec<ValueId>)> {
+fn index_terminator_uses(
+    func: &Func,
+    terminator: &Terminator,
+    record: &mut impl FnMut(ValueId, Option<ValueId>),
+) {
+    // Edge arguments follow the width of the corresponding block parameter.
+    let mut edge = |target: BlockId, args: &[ValueId]| {
+        let params = func
+            .blocks
+            .get(target.0 as usize)
+            .map_or(&[][..], |block| block.params.as_slice());
+        for (slot, &arg) in args.iter().enumerate() {
+            record(arg, params.get(slot).copied());
+        }
+    };
     match terminator {
-        super::Terminator::Jump { target, args } => vec![(target.0 as usize, args)],
-        super::Terminator::Branch {
+        Terminator::Return(Some(value)) => record(*value, None),
+        Terminator::Jump { target, args } => edge(*target, args),
+        Terminator::Branch {
+            cond,
             then_target,
             then_args,
             else_target,
             else_args,
-            ..
-        } => vec![
-            (then_target.0 as usize, then_args),
-            (else_target.0 as usize, else_args),
-        ],
-        _ => Vec::new(),
+        } => {
+            edge(*then_target, then_args);
+            edge(*else_target, else_args);
+            record(*cond, None);
+        }
+        Terminator::Return(None) | Terminator::Unreachable | Terminator::FellThrough => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hir::{Block, BlockId, Op, Param, Terminator};
+    use crate::hir::{Block, Op, Param};
     use nts_diagnostics::{Location, SourceId, Span};
     use nts_semantic_schema::Origin;
 
@@ -483,5 +484,66 @@ mod tests {
         assert_eq!(narrow_truncated(&mut it), 2);
         assert_eq!(it.values[2].ty, I32);
         assert_eq!(it.values[1].ty, I32);
+    }
+
+    #[test]
+    fn a_loop_carried_cycle_keeps_its_width_if_an_exit_observes_it() {
+        let mut it = func(
+            vec![
+                op(OpKind::Param(0), HirType::Bool),
+                op(OpKind::ConstInt(1), I64),
+                op(OpKind::BlockParam(0), I64),
+                op(
+                    OpKind::Binary {
+                        op: BinOp::Add,
+                        lhs: ValueId(2),
+                        rhs: ValueId(1),
+                    },
+                    I64,
+                ),
+                op(
+                    OpKind::Unary {
+                        op: UnOp::ToInt32,
+                        operand: ValueId(3),
+                    },
+                    I32,
+                ),
+                op(OpKind::BlockParam(0), I32),
+            ],
+            Terminator::Jump {
+                target: BlockId(1),
+                args: vec![ValueId(1)],
+            },
+        );
+        it.params[0].ty = HirType::Bool;
+        it.blocks[0].ops = vec![ValueId(1)];
+        it.blocks.extend([
+            Block {
+                params: vec![ValueId(2)],
+                ops: vec![ValueId(3), ValueId(4)],
+                terminator: Terminator::Branch {
+                    cond: ValueId(0),
+                    then_target: BlockId(1),
+                    then_args: vec![ValueId(3)],
+                    else_target: BlockId(2),
+                    else_args: vec![ValueId(4)],
+                },
+            },
+            Block {
+                params: vec![ValueId(5)],
+                ops: Vec::new(),
+                terminator: Terminator::Return(Some(ValueId(5))),
+            },
+        ]);
+        let mut observed = it.clone();
+        let Terminator::Branch { else_args, .. } = &mut observed.blocks[1].terminator else {
+            unreachable!();
+        };
+        else_args[0] = ValueId(3);
+        observed.values[5].ty = I64;
+        observed.return_type = I64;
+
+        assert_eq!(narrow_truncated(&mut it), 3);
+        assert_eq!(narrow_truncated(&mut observed), 0);
     }
 }
