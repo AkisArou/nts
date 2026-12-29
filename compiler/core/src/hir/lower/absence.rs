@@ -232,6 +232,21 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// Whether an argument is written as `null`, `undefined` or `void 0`,
+    /// through any assertion: what a builtin reads as an argument that is not
+    /// there. An operand of `void` that could do anything is not one.
+    pub(super) fn is_a_written_absence(&self, argument: NodeId) -> bool {
+        let source = self.through_assertions(argument);
+        match self.kind_of(source) {
+            Some(syntax::NULL_KEYWORD) => true,
+            Some(syntax::VOID_EXPRESSION) => self
+                .children(source)
+                .first()
+                .is_some_and(|&operand| self.kind_of(operand) == Some(syntax::NUMERIC_LITERAL)),
+            _ => self.is_the_undefined_literal(source),
+        }
+    }
+
     /// A literal undefined or a void expression always takes a parameter's
     /// default. The supplied expression still runs with all other arguments,
     /// before defaults are evaluated; this predicate does not fold its effects.

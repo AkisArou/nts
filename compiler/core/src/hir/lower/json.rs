@@ -437,7 +437,7 @@ impl FuncBuilder<'_> {
                 );
             }
         };
-        if replacer.is_some_and(|replacer| !self.json_argument_is_absent(replacer)) {
+        if replacer.is_some_and(|replacer| !self.is_a_written_absence(replacer)) {
             return Err(self.unsupported(id, "`JSON.stringify` with a replacer"));
         }
         let value = self.lower_expression(*argument)?;

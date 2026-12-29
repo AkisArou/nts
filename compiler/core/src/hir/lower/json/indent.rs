@@ -7,7 +7,7 @@
 
 use super::STRING;
 use nts_diagnostics::Diagnostic;
-use nts_semantic_schema::{NodeId, syntax};
+use nts_semantic_schema::NodeId;
 
 use crate::hir::lower::{FuncBuilder, HirType, OpKind, ValueId};
 use crate::hir::runtime::STRING_JOIN_LIMIT_TYPE;
@@ -23,7 +23,7 @@ impl FuncBuilder<'_> {
     /// or of the string. `substring` reads a bound as the specification reads
     /// `space`: truncated, `NaN` and anything negative as zero.
     pub(super) fn json_gap(&mut self, space: NodeId) -> Result<Option<ValueId>, Diagnostic> {
-        if self.json_argument_is_absent(space) {
+        if self.is_a_written_absence(space) {
             return Ok(None);
         }
         let value = self.lower_expression(space)?;
@@ -59,16 +59,6 @@ impl FuncBuilder<'_> {
             STRING,
             origin,
         )))
-    }
-
-    /// Whether an argument is written `null`, `undefined` or `void 0`, which
-    /// both the replacer and the indent read as none.
-    pub(super) fn json_argument_is_absent(&self, argument: NodeId) -> bool {
-        let source = self.through_assertions(argument);
-        matches!(
-            self.kind_of(source),
-            Some(syntax::NULL_KEYWORD | syntax::VOID_EXPRESSION)
-        ) || self.is_the_undefined_literal(source)
     }
 
     /// `text` with `gap` at every level, which throws past the string limit.

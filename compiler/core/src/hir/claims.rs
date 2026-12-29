@@ -476,6 +476,7 @@ fn unproved(func: &mut Func, claim: ValueId) {
         if matches!(func.value(id).kind, OpKind::Erase { value, .. } if value == claim)
             && func.value(id).ty == HirType::Erased
         {
+            ask_keyed_calls(func, id);
             replace_uses(func, id, read);
         }
     }
@@ -517,6 +518,42 @@ fn unproved(func: &mut Func, claim: ValueId) {
                 &mut func.blocks[rest.0 as usize].terminator,
                 replace,
             );
+        }
+    }
+}
+
+/// Tell every keyed table call that takes the erasure `key` to ask the key what
+/// it is (`tables::ERASED`). Lowering fixed the call's kind from its table's
+/// key type, a promise about the key which an unproved claim cannot keep: the
+/// string a wider alias put in a `Map<number, _>` would be hashed as a number.
+fn ask_keyed_calls(func: &mut Func, key: ValueId) {
+    for block in 0..func.blocks.len() {
+        let mut position = 0;
+        while position < func.blocks[block].ops.len() {
+            let id = func.blocks[block].ops[position];
+            position += 1;
+            let kind_at = match &func.value(id).kind {
+                OpKind::Call {
+                    callee: Callee::External(helper),
+                    args,
+                    ..
+                } if args.contains(&key) => super::tables::kind_at(helper),
+                _ => None,
+            };
+            let Some(kind_at) = kind_at else { continue };
+            // A constant of its own: the promised kind's may have other uses.
+            let origin = func.value(id).origin.clone();
+            let asked = ValueId(u32::try_from(func.values.len()).expect("HIR value limit"));
+            func.values.push(Op {
+                kind: OpKind::ConstInt(i128::from(super::tables::ERASED)),
+                ty: super::tables::KIND_TYPE,
+                origin,
+            });
+            func.blocks[block].ops.insert(position - 1, asked);
+            position += 1;
+            if let OpKind::Call { args, .. } = &mut func.values[id.0 as usize].kind {
+                args[kind_at] = asked;
+            }
         }
     }
 }

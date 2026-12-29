@@ -2800,6 +2800,7 @@ mod structural_copies;
 mod supplied_calls;
 mod suspended_bodies;
 mod symbol_builtins;
+mod table_contents;
 mod table_methods;
 mod thenable_jobs;
 mod tuples;
