@@ -66,7 +66,11 @@ integers.
 graph are one storage location, so they get one representation: a loop's
 counter is an integer on every edge or on none. A conversion appears only at a
 use that needs a double (a floating-point operation, a call whose parameter is
-a double, a return), and each is one instruction.
+a double, a return), and each is one instruction. A conversion is exact in both
+directions, so a backend may hold an integer as a double and leave the
+conversion out, as the JVM does for a field read as one. Dropping a fraction is
+not a conversion: `x | 0` of a double proved in range is a truncation
+(`UnOp::Trunc`, typed as the integer), which every backend performs.
 
 **Across calls.** A parameter that every caller in the program proves whole
 becomes an integer parameter (`hir::signatures`). A **root**, a function called

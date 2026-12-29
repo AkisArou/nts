@@ -378,7 +378,9 @@ fn strike_down(
                 }
                 // An `f64` narrowed to an `i32`. Held as a `double` this
                 // definition is nothing at all, which is what makes the class
-                // below a round trip rather than a relocation.
+                // below a round trip rather than a relocation. A conversion is
+                // exact; what drops a fraction, as `n | 0` of a `7.5` does, is
+                // a `UnOp::Trunc` and refuses the class.
                 OpKind::Convert(source) if is_f64(&func.values[source.0 as usize].ty) => {
                     from_f64.insert(classes.find(here));
                 }

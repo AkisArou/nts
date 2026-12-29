@@ -1785,6 +1785,11 @@ pub enum OpKind {
     /// where specialization decided two adjacent values should live in different
     /// machine types — and each one is a cost, so a pass that inserts many is
     /// telling you it chose badly.
+    ///
+    /// **From a double to an integer it is exact**: the double was proved whole
+    /// and in the integer's range, and not a `-0` whose sign anything reads. So
+    /// a backend may hold either side as the other. What drops a fraction is
+    /// [`UnOp::Trunc`].
     Convert(ValueId),
     /// Preserve object identity through a non-prefix interface field view.
     /// Source lowering licenses this through complete accessor families; it
@@ -2473,6 +2478,9 @@ pub enum UnOp {
     ///
     /// `Round` is not C's `round`: JavaScript rounds a half toward positive
     /// infinity, so `Math.round(-1.5)` is `-1` where C says `-2`.
+    ///
+    /// Typed as an integer, the result was proved to fit that type, and a `-0`
+    /// is its zero: `x | 0` of a double in range is a `Trunc` typed `i32`.
     Floor,
     Ceil,
     Trunc,

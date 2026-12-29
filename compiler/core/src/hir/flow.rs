@@ -2130,7 +2130,15 @@ fn transfer_op(
         OpKind::Unary {
             op: rounding @ (UnOp::Floor | UnOp::Ceil | UnOp::Trunc | UnOp::Round),
             operand,
-        } => facts::round_to_integer(*rounding, facts.get(refinements, *operand)),
+        } => {
+            let rounded = facts::round_to_integer(*rounding, facts.get(refinements, *operand));
+            // An integer has one zero.
+            Facts {
+                maybe_negative_zero: rounded.maybe_negative_zero
+                    && !matches!(op.ty, super::HirType::Int { .. }),
+                ..rounded
+            }
+        }
         OpKind::Unary {
             op: UnOp::Abs,
             operand,

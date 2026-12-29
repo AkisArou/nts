@@ -2058,6 +2058,15 @@ impl Emitter<'_> {
                     None => self.binary(code, pool, value, *bin, *lhs, *rhs)?,
                 }
             }
+            // `d2i` truncates by itself, where the result was proved to fit.
+            OpKind::Unary {
+                op: UnOp::Trunc,
+                operand,
+            } if matches!(op.ty, HirType::Int { .. })
+                && matches!(self.ty(*operand), HirType::Float { .. }) =>
+            {
+                self.conversion(code, pool, value, *operand, &op.ty, &origin)?
+            }
             OpKind::Unary { op: un, operand } => self.unary(code, pool, &op.ty, *un, *operand)?,
             OpKind::Convert(operand) => {
                 self.conversion(code, pool, value, *operand, &op.ty, &origin)?

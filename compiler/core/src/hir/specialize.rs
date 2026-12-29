@@ -327,8 +327,17 @@ pub fn specialize(
         // on the boundary -- and `ToInt32` is defined there, by wrapping. What
         // slack would buy is a fractional value just past the bound, which is
         // not a shape programs have.
-        if analysis.is_within(operand, low, high) {
+        //
+        // A conversion is exact, so an operand that may hold a fraction or a
+        // `-0` is truncated and says so: a backend that holds the result as a
+        // double leaves an exact one out.
+        if analysis.is_integral_within(operand, low, high) {
             func.values[index].kind = OpKind::Convert(operand);
+        } else if analysis.is_within(operand, low, high) {
+            func.values[index].kind = OpKind::Unary {
+                op: UnOp::Trunc,
+                operand,
+            };
         }
     }
 

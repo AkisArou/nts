@@ -951,6 +951,14 @@ pub(super) fn unary_text(
                     _ => format!("{name} = {};", widen(operand)?),
                 });
             }
+            // The cast truncates by itself.
+            if matches!(un, UnOp::Trunc) && matches!(result, HirType::Int { .. }) {
+                return Ok(format!(
+                    "{name} = ({}){};",
+                    c_type(result, origin)?,
+                    value_name(operand)
+                ));
+            }
             let call = match un {
                 UnOp::Floor => "floor",
                 UnOp::Ceil => "ceil",

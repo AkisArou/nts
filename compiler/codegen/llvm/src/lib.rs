@@ -8758,6 +8758,10 @@ fn unary(
         // also settles a value already integral near 2^53 and the negative
         // zero that [-0.5, 0) produces. Reproducing that here would be a
         // second implementation to keep in step with the first.
+        // The conversion truncates by itself.
+        UnOp::Trunc if matches!(func.value(value).ty, HirType::Int { .. }) => {
+            return representation_change(platform, func, value, operand, out);
+        }
         UnOp::Floor | UnOp::Ceil | UnOp::Trunc | UnOp::Round => {
             let intrinsic = match op {
                 UnOp::Floor => "@llvm.floor.f64",
