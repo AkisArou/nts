@@ -175,10 +175,16 @@ step() {
 # `cargo clippy ... | grep '^(warning|error)' && return 1; return 0`, which
 # passed for a clippy that died without printing a diagnostic -- killed by a
 # memory cap (SIGKILL prints nothing), or a cargo that could not take its lock.
+# A diagnostic prints whole, its `--> file:line:column` and source with it:
+# only Cargo's progress lines are left out. Printing the header lines alone
+# refused #1857 with "this function has too many lines (102/100)" and no file.
 lint() {
   out=$(node tooling/gate/clippy.ts --cache 2>&1)
   status=$?
-  if printf '%s\n' "$out" | grep -E '^(warning|error)'; then return 1; fi
+  if printf '%s\n' "$out" | grep -qE '^(warning|error)'; then
+    printf '%s\n' "$out" | grep -vE '^ *(Compiling|Checking|Blocking|Finished|Fresh|Updating|Locking|Adding|Downloading|Downloaded) '
+    return 1
+  fi
   if [ "$status" -ne 0 ]; then
     printf '%s\n' "$out" | tail -20 | sed 's/^/  /'
     echo "  ^ cargo clippy exited $status and printed no warning or error line"

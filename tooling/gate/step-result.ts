@@ -109,6 +109,26 @@ export function stepVerdictText(text:string):string {
     : text;
 }
 
+/**
+ * The first rustc or Clippy diagnostic in a step's output that gives its
+ * place, as `path:line:column: level: message`; undefined when none does.
+ * A failed step's reason names it, so a refusal says where without its log.
+ */
+export function firstLocatedDiagnostic(text:string):string|undefined {
+  let header:string|undefined;
+  for(const line of text.split("\n")){
+    const head=/^(error|warning)(?:\[[\w-]+\])?: (.+)$/.exec(line);
+    if(head){header=`${head[1]}: ${head[2]}`;continue;}
+    const place=/^\s*--> (\S+:\d+:\d+)\s*$/.exec(line);
+    if(place&&header)return `${place[1]}: ${header}`;
+  }
+  return undefined;
+}
+
+const FIRST_AT="first at ";
+/** The place a failed step's reason names (`completedStep`), for a refusal's one line; undefined when it names none. */
+export const failurePlace=(reason:string|undefined):string|undefined=>reason?.split("; ").find(part=>part.startsWith(FIRST_AT))?.slice(FIRST_AT.length);
+
 /** Classify an ordinary step exit and its own instrument after scope checks. */
 export function completedStep(code:number|null,signal:NodeJS.Signals|null,text:string,instrument?:StepInstrument):StepCompletion{
   const status=signal?`killed by ${signal}`:`exit ${code}`;
@@ -122,7 +142,8 @@ export function completedStep(code:number|null,signal:NodeJS.Signals|null,text:s
   const evidence=stepVerdictText(text);
   if(code===77)return {verdict:"SKIPPED",reason:evidence.split("\n").map(line=>line.trim()).filter(Boolean).at(-1)||"exited 77 without a reason"};
   const heap=nodeHeapOomReason(evidence);
-  const failed={verdict:"FAIL" as const,reason:heap?`${heap}; ${status}`:status};
+  const located=firstLocatedDiagnostic(evidence);
+  const failed={verdict:"FAIL" as const,reason:[heap,status,located&&FIRST_AT+located].filter(Boolean).join("; ")};
   // ENOSPC is infrastructure only on evidence: its own output's tail.
   const full=diskFullFromOutput(evidence,failed);
   return full?{verdict:"INSTRUMENT",reason:full.reason,instrument:full}:failed;

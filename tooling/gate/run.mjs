@@ -789,8 +789,13 @@ function preflight(step) {
 
 function order(names) {
   // Start the longest uncontended steps first: a step's work over the slots it
-  // can use, the same work estimate that weighs its claims on tokens.
-  return orderStepStarts(names, (name) => workEstimate(name) / width(name));
+  // can use, the same work estimate that weighs its claims on tokens. A
+  // fail-fast run (a landing) starts its steps of a minute or so first
+  // (`tiny`): clippy, rustfmt and the tree checks give their verdicts in the
+  // run's first minute, and one start waits in the machine's line at a time,
+  // so behind the long steps' forecasts they waited up to 9 minutes (12-29).
+  return orderStepStarts(names, (name) => workEstimate(name) / width(name),
+    (name) => FAIL_FAST && tiny(BY_NAME.get(name)));
 }
 const width = (name) => usableWidth(BY_NAME.get(name) ?? {}, { slots: SLOTS, frontends: FRONTENDS });
 // A step that takes a minute or so rides free beside the budget (up to a

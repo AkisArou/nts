@@ -47,6 +47,15 @@ test("equal and missing estimates have a deterministic name tie-break", () => {
     ["typescript-c", "tests", "blockers", "integrity"]);
 });
 
+test("the steps a fail-fast run starts first come ahead of longer ones, longest first among themselves", () => {
+  const seconds = (name: string) => ({ tests: 3000, tooling: 1600, records: 25, clippy: 20, rustfmt: 8 } as Record<string, number>)[name] ?? NaN;
+  const names = ["rustfmt", "tests", "clippy", "tooling", "records"];
+  assert.deepEqual(orderStepStarts(names, seconds), ["tests", "tooling", "records", "clippy", "rustfmt"], "without it, the longest first");
+  const quick = (name: string) => ["records", "clippy", "rustfmt"].includes(name);
+  for (const input of [names, [...names].reverse()])
+    assert.deepEqual(orderStepStarts(input, seconds, quick), ["records", "clippy", "rustfmt", "tests", "tooling"]);
+});
+
 test('Rust forecasts use the common stages and the selected binaries at the current grant',t=>{
   const file=join(testScratch(t,'rust-unit-costs'),COST_HISTORY_NAME);
   const [small,large,medium]=['core/a.rs','core/b.rs','core/c.rs'] as const;
@@ -382,6 +391,50 @@ fi
   assert.deepEqual(charge, written ? {
     run, targets: ["compiler/core/src/lib.rs"], width: 1, peak: 256 * MiB, forecast: 128 * MiB, train: true,
   } : undefined);
+});
+
+// #1857's landing started clippy thirteenth, after 9 minutes behind the long
+// steps' forecasts, and refused it after 16 minutes for two lints.
+test("a fail-fast run starts its quick checks before its long steps, and a lint's refusal names its place", t => {
+  const own = newTestScratch("step-scheduling-fail-fast");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
+  const root = join(own, "repo"), gate = join(root, "tooling/gate"), target = join(own, "target"), run = join(own, "gate-run");
+  mkdirSync(gate, { recursive: true }); mkdirSync(join(target, "gate-costs"), { recursive: true });
+  const source = fileURLToPath(new URL("./", import.meta.url));
+  copyModuleClosure(["tooling/gate/run.mjs"],root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
+  writeFileSync(join(gate, "times.tsv"), fixtureBaseline("tests\t900\t10000\t8\nclippy\t20\t30\t4\nrustfmt\t5\t5\t1\n"));
+  const memory = gateFixtureMemory(join(own, "memory"), root, {
+    cpu: { kind: "fixed", default: { usageUsec: 5_000_000, userUsec: 4_000_000, systemUsec: 1_000_000 } },
+    resident: { kind: "fixed", defaultBytes: 256 * MiB },
+  }), historyFile = schedulingHistoryFile(memory);
+  mkdirSync(memory.NTS_GATE_COSTS_DIR);
+  assert.equal(writeCostHistory(historyFile,{steps:[],
+    rustTests:{units:["workspace","compiler/core/src/lib.rs","native"].map(name=>({name,cpu:25,peak:128*2**20}))}}),undefined);
+  const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
+  assert.equal(listed.status, 0, listed.stderr);
+  // Clippy's own rendered output: the header, then its place.
+  writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh
+if [ "$1" = --list ]; then
+cat <<'NAMES'
+${listed.stdout.trim()}
+NAMES
+elif [ "$NTS_GATE_STEP" = clippy ]; then
+  printf '%s\\n' 'error: this function has too many lines (102/100)' '   --> compiler/core/src/lower/calls.rs:120:5' 'error: could not compile \`nts-core\` (lib) due to 1 previous error'
+  exit 1
+fi
+`);
+  const compiler = join(own, "nts"); writeFileSync(compiler, "controlled compiler identity\n");
+  const planned = gateEnvironment(hostEnvironment(process.env), { run, oracleRoot:root, owned: { ...cache.owned,
+    NTS_GATE_STEPS: "tests clippy rustfmt", NTS_GATE_SLOTS: "12", NTS_GATE_FAIL_FAST: "1", NTS_RUST_TARGETS:"compiler/core/src/lib.rs",
+    ...memory, CARGO_TARGET_DIR: target, NTS_BIN: compiler,
+  } });
+  const actual = spawnTest(process.execPath, [join(gate, "run.mjs")], { cwd: root, env: planned.env, encoding: "utf8" });
+  assert.equal(actual.status, 1, actual.stdout + actual.stderr);
+  const admissions = [...actual.stderr.matchAll(/^-- ([a-z-]+) started /gm)].map(match => match[1]);
+  assert.deepEqual(admissions.slice(0, 2), ["clippy", "rustfmt"], "the quick checks start first, the longer of them first");
+  const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string; reason?: string }[] };
+  assert.deepEqual(summary.steps.find(step => step.name === "clippy"), { ...summary.steps.find(step => step.name === "clippy"), verdict: "FAIL",
+    reason: "exit 1; first at compiler/core/src/lower/calls.rs:120:5: error: this function has too many lines (102/100)" });
 });
 
 const GiB = 2 ** 30, MiB = 2 ** 20;

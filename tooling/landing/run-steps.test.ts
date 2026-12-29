@@ -361,6 +361,15 @@ test("a failing step refuses the change and names itself and its log first", asy
   assert.match(ran.message, /; logs \S+$/);
 });
 
+test("a refusal names where the failing step's first diagnostic is", async () => {
+  const f = observedRun(), runner = f.candidate.runner;
+  const reason = "exit 1; first at compiler/core/src/lower/calls.rs:120:5: error: this function has too many lines (102/100)";
+  f.candidate.runner = request => runner(request, [{ name: "rustfmt", verdict: "PASS" }, { name: "clippy", verdict: "FAIL", reason }]);
+  const ran = await f.execute(["build", "rustfmt", "clippy"]);
+  assert.equal(ran.state, "red");
+  assert.match(ran.message, /^clippy FAIL at compiler\/core\/src\/lower\/calls\.rs:120:5: error: this function has too many lines \(102\/100\); log \S*clippy\.log; /);
+});
+
 // scopes/stop.test.ts exercises the runner's actual cancellation and drain.
 test("a fail-fast landing attributes stopped steps to the first failure and retains their logs", async () => {
   const f = observedRun(), runner = f.candidate.runner;

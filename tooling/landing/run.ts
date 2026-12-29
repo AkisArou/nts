@@ -69,7 +69,7 @@ import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import { gateEnvironmentError } from "../gate/environment.ts";
 import { hostEnvironment } from "../gate/host-environment.ts";
 import { PREPARED_COMPILER, gateBinaryPinRoot, gateBinarySources, pinBinaries, type BinaryPin, type PreparedCompiler } from "../gate/binary-pins.ts";
-import { diskFullFromOutput,instrumentPolicy,readStepInstrument,textOnlyDiskFull } from "../gate/step-result.ts";
+import { diskFullFromOutput,failurePlace,instrumentPolicy,readStepInstrument,textOnlyDiskFull } from "../gate/step-result.ts";
 import { TEST_PROFILE } from "../gate/test-profile.ts";
 import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {userManagerAnswers} from '../gate/user-manager.ts';
@@ -636,9 +636,11 @@ async function finishSteps(options: RunOptions, effects: LandingRunEffects, node
   const failed = results.filter(r => r.verdict === "FAIL" || (r.verdict === "SKIPPED" && !r.accepted));
   const cancelled = results.filter(r => r.verdict === "NOT RUN" && r.cancelledBy);
   if (failed.length) {
-    // The first red step and its log first: the one-line views show the start.
+    // The first red step and its log first: the one-line views show the start,
+    // and where its first diagnostic is when its reason names one (step-result.ts).
     const [first, ...others] = failed;
-    return finish("red", [`${first!.name} ${first!.verdict}; log ${first!.log ?? options.run}`,
+    const where = failurePlace(first!.reason);
+    return finish("red", [`${first!.name} ${first!.verdict}${where ? ` at ${where}` : ""}; log ${first!.log ?? options.run}`,
       ...(others.length ? [`also ${others.map(r => `${r.name} ${r.verdict}`).join(", ")}`] : []),
       ...(cancelled.length ? [`cancelled ${cancelled.length} step(s): ${cancelled.map(r => r.name).join(" ")}`] : []),
       `logs ${options.run}`].join("; "));

@@ -326,10 +326,14 @@ export function usableWidth(step: { readonly slots?: number; readonly fe?: boole
 }
 
 /** Start the longest uncontended steps first. Equal and absent estimates use
- * the same name ordering on every Node. */
-export function orderStepStarts(names: readonly string[], seconds: (name: string) => number): string[] {
+ * the same name ordering on every Node. The steps `first` names start ahead
+ * of all others, in the same order among themselves: a fail-fast run (a
+ * landing) starts its quick checks first, so a red among them ends the run
+ * before the long steps take its slots and its room in the machine's line. */
+export function orderStepStarts(names: readonly string[], seconds: (name: string) => number, first: (name: string) => boolean = () => false): string[] {
   const estimate = (name: string): number => { const value = seconds(name); return measured(value) ? value : 0; };
-  return [...names].sort((a, b) => estimate(b) - estimate(a) || nameOrder(a, b));
+  const rank = (name: string): number => first(name) ? 0 : 1;
+  return [...names].sort((a, b) => rank(a) - rank(b) || estimate(b) - estimate(a) || nameOrder(a, b));
 }
 
 // ---------------------------------------------------------------------------

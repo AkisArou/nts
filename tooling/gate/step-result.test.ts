@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { createRequire } from "node:module";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CaseBudgetError, completedStep, DIAGNOSTIC_ONLY_PREFIX, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument, stepVerdictText } from "./step-result.ts";
+import { CaseBudgetError, completedStep, DIAGNOSTIC_ONLY_PREFIX, firstLocatedDiagnostic, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument, stepVerdictText } from "./step-result.ts";
 import { memoryDisposition, caseBudgetMessage } from "../census/worker-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 import { UserBusUnreachableError } from "./user-manager.ts";
@@ -136,6 +136,32 @@ if(process.argv[2]==='metadata'){
   assert.equal(stepVerdictText(disk.log), diskControl.log);
   assert.equal(disk.completion, diskControl.completion);
   assert.equal(run(null).completion, success.completion);
+});
+
+// #1857 was refused with "this function has too many lines (102/100)" and no
+// file: a failed step's reason names its first located diagnostic.
+test("a failed step's reason names its first rustc or Clippy diagnostic with its place", () => {
+  const clippy = [
+    "    Checking nts-core v0.1.0 (/tree/compiler/core)",
+    "error: could not find the configuration file, using defaults",
+    "error: this function has too many lines (102/100)",
+    "   --> compiler/core/src/lower/calls.rs:120:5",
+    "    |",
+    "120 | /     pub fn lower(&mut self) {",
+    "    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#too_many_lines",
+    "",
+    "error[E0308]: mismatched types",
+    "  --> compiler/core/src/lib.rs:7:12",
+    "error: could not compile `nts-core` (lib) due to 2 previous errors",
+    "",
+  ].join("\n");
+  assert.equal(firstLocatedDiagnostic(clippy), "compiler/core/src/lower/calls.rs:120:5: error: this function has too many lines (102/100)");
+  assert.equal(firstLocatedDiagnostic(clippy.split("\n").slice(8).join("\n")), "compiler/core/src/lib.rs:7:12: error: mismatched types");
+  assert.equal(firstLocatedDiagnostic("error: could not compile `nts-core`\n  --> \n"), undefined, "a header with no place names none");
+  assert.equal(firstLocatedDiagnostic("   --> compiler/core/src/lib.rs:7:12\n"), undefined, "a place with no header names none");
+  assert.deepEqual(completedStep(1, null, clippy),
+    { verdict: "FAIL", reason: "exit 1; first at compiler/core/src/lower/calls.rs:120:5: error: this function has too many lines (102/100)" });
+  assert.deepEqual(completedStep(1, null, "FAILED: outcomes\n"), { verdict: "FAIL", reason: "exit 1" }, "a failure with no located diagnostic keeps its status alone");
 });
 
 test("an unmarked Node tooling failure keeps its prior completion", () => {
