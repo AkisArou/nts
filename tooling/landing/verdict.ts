@@ -83,8 +83,7 @@ export function writeLandingVerdict(home: string, input: {
       try { blockerFixtures = blockerFixtureEvidence(store.read(join(dirname(logPath), BLOCKERS_RAW_LOG), "utf8")); }
       catch { /* Older runners need not have written fixture evidence. */ }
     }
-    const narrowed = selection.form === "sample" ||
-      outcome.name === "interop" && !!selected.interop ||
+    const narrowed = outcome.name === "interop" && !!selected.interop ||
       outcome.name === "doctests" && !!selected.doctests ||
       outcome.name === "tooling" && !!selected.tooling && (selected.tooling.files !== null || selected.tooling.deferred.length > 0);
     return {

@@ -142,121 +142,41 @@ The landing check decides whether a change may go on `main`. It is small on
 purpose: it guards the failures that would stop everyone (a build or a unit
 test broken on `main`), and the checks that bear on what the change touched.
 
-**It runs only what the change can affect.** The paths a change touches
-decide its checks, as [`tooling/gate/owed.mjs`](../tooling/gate/owed.mjs)
-already maps them. Examples:
+**One table decides what it runs**, from folders to steps:
+[`tooling/gate/change-steps.ts`](../tooling/gate/change-steps.ts). A path
+takes every row that matches it, and a change owes the union over its paths.
 
-| A change to | Runs |
+| A change to | Runs before it lands |
 |---|---|
-| Chromium (`runtime/chromium`, `tooling/chromium`) | Chromium's own tests and binding checks |
-| `runtime/node` | the node module tests and their conformance cases |
-| the compiler (`compiler/`, `runtime/c`) | build, lint, the unit tests of the crates it touches and of the backends, and a smoke sample of the conformance suites on C |
-| tooling TypeScript (`tooling/`, outside a Cargo package) | the tree checks and the tooling test files the change reaches |
-| the landing tools (`tooling/landing`, `tooling/full-check`) | those, and `services-smoke`: both services load and read the live landing and full-check state, from the candidate tree |
-| tests only | the new or changed tests, on every backend |
-| comments in a Rust crate with doc examples | the tree checks and that crate's doctests, without the compiler build |
-| docs only | the tree checks, which take seconds |
+| anything | the tree checks, which take seconds |
+| docs | nothing more |
+| `compiler/`, `runtime/`, `tests/`, `benchmarks/`, `build/`, `third_party/`, a Cargo file, a Rust crate, or a tooling file a Rust source names | the build, clippy, every Rust test target, the test262 inventory, and the tooling tests that run the compiler |
+| `tests/programs/`, `tests/memory/`, `tests/outcomes/` | that corpus's own step as well |
+| a tooling folder | its own tests, every test whose imports reach the path, and `services-smoke`: both services load and read the live state |
+| the code in `tooling/gate/` or `tooling/landing/` | every tooling test |
+| the gate's runner, the linked inputs, or a path no row matches | the Rust tests and every tooling test |
 
-A Chromium change never waits for the compiler's suites, and a compiler
-change never runs Chromium's.
+The rules are coarse on purpose: nothing follows what a single test reads. A
+Rust test that reads a file outside these rows is caught by the full check,
+which runs every step for any change but a docs one. The landing service runs
+main's code, so main's table judges the change that edits it. A new gate step
+runs after landing until a row names it.
 
-**A fixture is checked by its corpus's steps that fit.** An outcomes fixture
-owes `jvm-verifies`, which runs at landing (`LANDING`'s `fixtures` form): a
-fixture the JVM declines needs its `jvm-declines.known` row in the same
-commit. The program steps (`examples`, `llvm`, `llvm-rc`, `jvm`, `rc`,
-`outcomes`) need `program-oracles`, which captures the whole corpus and takes
-longer than the budget alone, so the selection moves them to the full check.
-A worker adding a `tests/programs/` or `tests/outcomes/` fixture runs those
-steps itself, with their policy rows (`verdict-policy.ts`,
-`jvm-declines.known`), before it reports the change.
+**Fixtures.** An outcomes fixture runs `jvm-verifies`: a fixture the JVM
+declines needs its `jvm-declines.known` row in the same commit. The program
+steps (`examples`, `llvm`, `llvm-rc`, `jvm`, `rc`, `outcomes`) need
+`program-oracles`, which captures the whole corpus and takes longer than a
+landing alone, so they run in the full check. A worker adding a
+`tests/programs/` or `tests/outcomes/` fixture runs those steps itself, with
+their policy rows (`verdict-policy.ts`, `jvm-declines.known`), before it
+reports the change.
 
-**Only a Rust input owes the Rust checks.** clippy, rustfmt and the Rust
-tests are owed by `compiler/`, `runtime/`, Rust sources, Cargo's manifests,
-lock and configuration, the toolchain pin, format and lint configuration, and
-files named by a Cargo build or Rust include. An explicit build watch covers
-its declared paths. Cargo's default watch covers its package when its build
-emits neither a path nor an environment watch. Landing estimates use compile
-readers from the same committed endpoints that select the checks. A path the
-Rust tests read at run time owes the tests alone, through
-`tooling/gate/rust-runtime-inputs.json`'s declarations and the modules they
-import, walked fresh like any step's entries.
-Changes to Cargo manifests, build scripts, and incorporated modules and
-recipes owe `cargo-watch-parity` before landing. It compiles the workspace
-with the shared Rust test profile and compares the selector's decoded
-readers with the watches and dep-info of that invocation's build units.
-Selection retains the all-platform Cargo inventory. A linked include owns
-each link it traverses and the resolved repository file. Unresolved or
-external link targets fail by name. The build checks both binaries' dep-info
-against their commit's source roots and link targets.
-Every other ordinary landing owes only `old-paths`, `test-host` and
-`tooling-types` beyond its readers.
-
-**Doctests do not bring the build.** A doc example compiles against its
-crate's libraries and never runs the compiler: the doctest routes carry no
-`NTS_BIN` or `NTS_SUITE_BIN`, so an example that reached for one fails by
-name. The step table therefore states no dependency of `doctests` on `build`.
-Owed alone, doctests prepare their libraries with `build.ts --no-compiler`
-in the landing's admitted preparation, and their row keeps that
-preparation's evidence. Owed with the build, the one preparation serves both,
-and its failure leaves doctests NOT RUN. In a gate run that plans both, the
-step table orders doctests after the build step (`after`, not `needs`), so the
-build every compiler-driving step waits for starts first; a failed build step
-does not cancel them, and the shared Cargo lock keeps them apart.
-
-**The tests step runs the Cargo test targets a change reaches**
-([`tooling/gate/rust-target-reach.ts`](../tooling/gate/rust-target-reach.ts)),
-from the crate graph, the harness layout and the declarations, read fresh:
-
-- A Rust source owes its package's targets and those of every package that
-  links it by any Cargo kind, a dev-dependency included. A harness case owes
-  its harness alone, and a shared helper the harnesses that include it.
-- A test that runs a built binary (`CARGO_BIN_EXE_*`, `NTS_BIN`, a
-  `target/<profile>/<bin>` path), itself or through a module its declarations
-  execute, is owed by that binary's whole closure, which no Cargo edge shows.
-- A runtime input owes the targets whose declarations reach it.
-- The workspace's manifest, lock and configuration, the toolchain, and a path
-  none of these attributes owe every target, under a rule that names the path.
-  So does a hand-written rule that owes `tests`, unless it declares its
-  targets are its path's reach (`rustTargets: "reach"`).
-- The `rust-runtime-structure` tree check requires declarations for the
-  literal paths passed to `repo_input::file`, `repo_input::project` and
-  `repo_input::directory`. The shared owner under `compiler/test-support/`
-  resolves those paths from the harness's compiled-in manifest directory and
-  workspace depth. A declared directory can enumerate its entries and join
-  dynamically selected descendants within its scope.
-- The tree check also audits raw repository path construction in Rust tests.
-  Existing sites are tracked in `tooling/gate/rust-runtime-path-debt.json`.
-  Run `node tooling/gate/rust-runtime-structure.ts --record` when retiring
-  sites. The inventory can only shrink. The wide `rust-inputs` check verifies
-  actual reads, including those made by subprocesses, against target reach.
-
-The landing passes the targets, by root source, in `NTS_RUST_TARGETS`, which
-only its code sets. The range's doctest crates and test targets are resolved
-against the candidate's own `cargo metadata`
-([`tooling/gate/candidate-workspace.ts`](../tooling/gate/candidate-workspace.ts)):
-a crate or target only the base has, because the change deletes or renames it,
-is dropped and named in the landing's log, while its dependants stay owed
-through the files the change touches. A scope left empty drops its step, and a
-name neither workspace has is refused as a rule defect. `tests.mjs` still builds the workspace's tests, since a
-subset of packages would unify Cargo features differently, and replays only
-the named targets' binaries. The landing wall estimate uses the per-target
-elapsed costs in `gate-costs/tests.json`. The runner's CPU and memory forecasts
-use the measured workspace build and doctests, the selected replays and the
-native C tests. The full check uses the same measurements over every target.
-
-**The tooling step runs the test files a change reaches.** Each collected
-test file is walked as its own entry, so the selector keeps, per file, the
-static imports, `new URL` and reader inputs it reaches. A change owes the
-files whose reach includes a changed path, and every changed test file. A
-path the step's own runner reaches, or one no test file's reach includes,
-owes the whole suite, and the rule naming it lists the path. The landing
-passes the files in `NTS_TOOLING_FILES` and the slow ones in
-`NTS_TOOLING_DEFERRED`, which only its code sets: a shell that sets either is
-refused. The slow list, `tooling/gate/tooling-slow.json`, holds the slowest
-files with their measured seconds; a file in both main's list and the
-change's runs only in the full check, and the landing names each one it
-deferred. A file leaves the list when its rewrite lands. The full check runs
-every tooling test file. Its core also runs `gate-inputs`.
+**The slowest tooling tests run only in the full check.**
+`tooling/gate/tooling-slow.json` lists them with their measured seconds. A
+file is left out when main's list and the change's both name it, and the
+landing says which it left out. The landing passes the files to run in
+`NTS_TOOLING_FILES` and the slow ones in `NTS_TOOLING_DEFERRED`, which only
+its code sets: a shell that sets either is refused.
 
 **A change outside the corpus region builds no corpus Program.** A
 compiled-program project (a corpus fixture or benchmark case) may read only
@@ -514,10 +434,9 @@ it never starts a network request from the gate. An explicit `--data-dir`
 still verifies the same source identity. Fixture consumers receive the cache
 as a declared content capability or create their own private cache.
 
-**Ten minutes or less.** A check that cannot fit moves to the full check.
-The smoke sample is a few hundred TypeScript and test262 cases and the
-examples, on C; the full suites, LLVM, the JVM and the wide steps run after
-landing.
+**Ten minutes or less.** A check that cannot fit is not in the table: the
+conformance suites, the programs on every backend and the wide steps run
+after landing.
 
 **Nothing waits for ever.** Every gate step has a time bound
 ([`tooling/gate/step-bound.ts`](../tooling/gate/step-bound.ts)): the one its
@@ -651,15 +570,10 @@ or a compiled call past its allowance, is a `timeout`: a loud defect,
 recorded like any other outcome, so a spinning compile is a finding, never a
 stall.
 
-**How it chooses.** Each gate step has a landing form in `LANDING` beside the
-rules in `owed.mjs`: the tree checks, the build, lint, unit tests, tooling and
-the test262 inventory run as they are; a fixture corpus's steps run when the
-change touches that corpus; the TypeScript and test262 suites run as a
-sample; everything else runs after landing. A change's landing steps are what
-it owes, mapped through that table. An estimate from each step's measured
-cost keeps them under ten minutes, moving the costliest deferrable ones to
-the full check. `node tooling/landing/check.ts <commit> --dry-run` prints the
-landing steps, the deferred ones and the estimate for the landing candidate.
+**The estimate** adds each step's measured cost. It sets the ceiling a step is
+stopped at, and moves no step. `node tooling/landing/check.ts <commit>
+--dry-run` prints the landing steps, the ones left to the full check and the
+estimate.
 
 **A dry run runs the owed tree checks.** It is optional: the landing runs
 the same steps. The landing steps a change owes
@@ -3539,6 +3453,12 @@ snapshot before running the first, holding about 17 GB of disk at once) is
 the first node task.
 
 ## Decisions
+
+- **One coarse table chooses a landing's steps.** Code runs every Rust test
+  target, a tooling change its folder's and its importers' tests, and an
+  unmapped path everything. Following what each test reads cost more time
+  and code than the runs it saved.
+  [Decision record](records/notebooks/decisions-log.md#one-coarse-table-chooses-a-landings-steps-12-29)
 
 - **The landing is protected only while it runs, and the controller outlasts
   the work it supervises** (12-03). The landing service raises the landing's

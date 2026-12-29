@@ -15,11 +15,10 @@ import {clippyTarget} from "./build-targets.ts";
 // AGENTS.md asks for the gate's commands before a landing: `cargo fmt`, clippy
 // over the workspace, the Rust runtime structure check, the gate's own
 // `tests` step over the Rust test targets
-// the landing's reach selection owes, with one checker per process, and
-// `agree.mjs`. The targets are the landing's own: a crate list of inner's
-// (the touched crates and the backends) missed tooling/cli's harness for a
-// runtime/c change, which the landing's reach runs, and two landings went red
-// in it (#1417).
+// the landing owes (every one, for any code change), with one checker per
+// process, and `agree.mjs`. The landing's own table answers, never a crate
+// list of inner's: one missed tooling/cli's harness for a runtime/c change,
+// and two landings went red in it (#1417).
 // Release settings with one code generation unit and thin LTO made the tests
 // alone take 30 to 45 minutes beside a gate (2026-10-22), which then built
 // them again. Every route now runs the same tests in the `nts-dev` profile
@@ -71,7 +70,6 @@ import {assignOwnedValues} from './environment-values.ts';
 import {testInvocation} from './test-profile.ts';
 import {readStepInstrument,ToolingInstrumentError} from './step-result.ts';
 import {owedRustTargets,rustTargetsValue} from './rust-target-reach.ts';
-import type {InnerSelection} from './inner-selection.ts';
 import {PhaseSequence,type PhaseResult} from './phase-sequence.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {ownUnit} from './scopes/bound-slice.ts';
@@ -80,8 +78,7 @@ import {userManager,userManagerFailure,UserBusUnreachableError,type UserManagerC
 const ROOT = realpathSync(join(fileURLToPath(import.meta.url), "../../.."));
 let launchEnvironment:NodeJS.ProcessEnv=process.env;
 /** How long the selection may run, admission wait included, before the
- * tests run every target instead. The landing's selection took 399 s on a
- * loaded machine (#1417). */
+ * tests run every target instead. */
 export const SELECTION_BOUND_MS = 30 * 60_000;
 
 /** The Rust tests the tests phase runs: the selection's targets, or every
@@ -94,8 +91,8 @@ export type RustTests = { targets: string[] | "all" | null; failure?: string };
  * step owed) comes only from an answer the selection wrote.
  */
 export function readSelection(read: () => string): RustTests {
-  let answer: Partial<InnerSelection>;
-  try { answer = JSON.parse(read()) as Partial<InnerSelection>; }
+  let answer: { targets?: unknown };
+  try { answer = JSON.parse(read()) as { targets?: unknown }; }
   catch (error) { return { targets: "all", failure: `no answer: ${String(error)}` }; }
   const targets = answer?.targets;
   if (targets === null || targets === "all") return { targets };
@@ -105,7 +102,7 @@ export function readSelection(read: () => string): RustTests {
   }
   try { owedRustTargets(targets.join("\n")); }
   catch (error) { return { targets: "all", failure: String(error) }; }
-  return { targets };
+  return { targets: targets as string[] };
 }
 
 /**

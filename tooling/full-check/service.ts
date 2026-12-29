@@ -37,7 +37,6 @@ import { count as countMachine, countLines, countSurvey, gather, stopSlices as s
 import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {isToolingTest} from "../gate/tooling-discovery.ts";
-import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, RevertExecutionError, revertedBy, revertsIn, type RevertSpan } from "./git.ts";
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
@@ -3792,6 +3791,11 @@ export function recordPending(tree: string, pin: string, run: string, part: Part
 export function rangeToolingReach(git: Git, base: string, tip: string, select: typeof selectRange = selectRange): string[] | "all" {
   const reach = selectionReach(select(git.cwd, `${base}..${tip}`));
   return !reach.reached.includes("tooling") ? [] : reach.tooling ?? "all";
+}
+
+/** Every step the rules reach: what they name, or every step when one owes the full gate. */
+function owedReach(rules: readonly { steps: readonly string[]; full?: boolean }[], catalogue: readonly string[]): string[] {
+  return rules.some(rule => rule.full) ? [...catalogue] : [...new Set(rules.flatMap(rule => rule.steps))];
 }
 
 /** Both endpoint policies and their wide reach govern a probe's reuse. */

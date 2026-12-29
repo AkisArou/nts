@@ -12,14 +12,10 @@ import {landingStatus,reportLandingStatus} from "./status.ts";
 import {Pool,POOL_HOME,registeredRunTrees} from "./pool.ts";
 import { ruleSelect } from "./rules.ts";
 import { drain, landingBudget, machineConfig } from "./service.ts";
-import { landingLayout } from "./layout.ts";
 import { registerCommandCloser } from "../differential/command-entry/main.ts";
 import { GateResource } from '../gate/gate-resource.ts';
 import { rerunIn } from './rerun.ts';
 import { foreignArguments, parseCheckArguments } from "./check-arguments.ts";
-
-/** The landing tree's per-target tests record, which estimates a narrowed tests step. */
-const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
 
 /** The budget the selection fits: ten minutes on this machine's slots. */
 const BUDGET = landingBudget();
@@ -111,7 +107,7 @@ async function serve(root: string): Promise<number> {
     console.log(stamped);
     try { appendFileSync(join(logDir, `service-${stamped.slice(0, 10)}.log`), `${stamped}\n`); } catch { /* the journal has it */ }
   };
-  const drained = await drain(machineConfig(root, ruleSelect(root, join(LANDING_HOME, "costs.json"), BUDGET, TEST_COSTS), log));
+  const drained = await drain(machineConfig(root, ruleSelect(root, join(LANDING_HOME, "costs.json"), BUDGET), log));
   if (drained.state === "busy") { log("another service is draining the queue"); return 0; }
   if(drained.state==='held'){log('service held: a required service watch or observation failed; restart nts-landing-check');return 3;}
   // The code that just landed runs from here on: a fresh process loads it.

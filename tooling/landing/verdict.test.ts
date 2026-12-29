@@ -13,13 +13,13 @@ const commit = "a".repeat(40), tree = "b".repeat(40);
 function fixture(t: Parameters<typeof testScratch>[0]) {
   const home = testScratch(t, "landing-verdict"), run = join(home, "run"), contract = fixtureContract();
   mkdirSync(run);
-  const steps = ["build", "tests", "doctests", "interop", "sample"];
+  const steps = ["build", "tests", "doctests", "interop"];
   for (const name of steps) writeFileSync(join(run, name + ".log"), name === "tests" ? "pending: new-case is not recorded in results/examples.tsv yet\n" : "");
   const selection: Selection = {
-    owed: [...steps, "examples"], deferred: [{ step: "examples", why: "over the budget" }],
-    landing: steps.map(step => ({ step, form: step === "sample" ? "sample" : "as-is", seconds: 1, cost: { cpu: 1, measured: true, source: "fixture" } })),
+    deferred: [{ step: "examples", why: "after landing" }],
+    landing: steps.map(step => ({ step, seconds: 1, cost: { cpu: 1, measured: true, source: "fixture" } })),
     budget: { slots: 24, frontends: 24, seconds: 600 }, fits: true,
-    estimate: { seconds: 2, build: 1, work: 1, longest: 1, longestStep: "tests", fixed: 2 },
+    estimate: { seconds: 2, build: 1, work: 1, longest: 1, longestStep: "tests" },
   };
   const ran: Ran = { state: "green", message: "green", run, steps: steps.map(name => ({ name, verdict: "PASS", cpu: 2, wall: 1 })),
     pending: [], refresh: [], wall_s: 2, contract };
@@ -35,9 +35,9 @@ test("receipts preserve actual checked-tip evidence after logs and queue state d
   assert.deepEqual(receipt.steps.find(step => step.outcome.name === "tests")?.notices,
     ["pending: new-case is not recorded in results/examples.tsv yet"]);
   rmSync(f.run, { recursive: true });
-  const result = readLandingVerdict(f.home, commit, tree, f.contract, ["build", "tests", "doctests", "interop", "sample", "examples"]);
+  const result = readLandingVerdict(f.home, commit, tree, f.contract, ["build", "tests", "doctests", "interop", "examples"]);
   assert.deepEqual(result.reused.map(step => step.outcome.name), ["build", "tests"]);
-  assert.deepEqual(result.execute, ["doctests", "interop", "sample", "examples"]);
+  assert.deepEqual(result.execute, ["doctests", "interop", "examples"]);
   assert.equal(result.reason, undefined);
   assert.equal(readLandingVerdict(f.home, f.input.submission, tree, f.contract, ["tests"]).receipt, undefined);
 });

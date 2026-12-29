@@ -22,8 +22,7 @@ export function recordLandingFixture(home: string, commit: string, tree: string,
   files.mkdir(run, { recursive: true });
   for (const name of steps) files.write(join(run, name + ".log"), options.logs?.[name] ?? "");
   const selection = landingSelection({
-    owed: { steps }, paths: [], catalogue: [...steps], table: Object.fromEntries(steps.map(step => [step, { form: "as-is" }])),
-    inCorpus: () => false, rows: new Map(), cost: () => ({ cpu: 10, measured: true, source: "fixture" }),
+    steps, reach: steps, rows: new Map(), cost: () => ({ cpu: 10, measured: true, source: "fixture" }),
     budget: { slots: 24, frontends: 24, seconds: 600 },
   });
   return writeLandingVerdict(home, {

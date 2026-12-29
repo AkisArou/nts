@@ -7,7 +7,6 @@ import { join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { rebuildIndexArguments } from "../gate/worktree-index.ts";
-import { reportAbsent } from "../gate/candidate-workspace.ts";
 import type { ProofMode } from "./dry-run.ts";
 import { runWorkerProof } from "./worker-proof-archive.ts";
 import { parseCheckArguments } from "./check-arguments.ts";
@@ -34,7 +33,7 @@ const sourceRoot = fileURLToPath(new URL("../..", import.meta.url));
 async function acceptedModules(root: string) {
   const load = <T>(source: URL): Promise<T> => import(pathToFileURL(join(root, relative(sourceRoot, fileURLToPath(source)))).href) as Promise<T>;
   const [git, proof, rules, selectionMemory, selection, inventories, service, runner, layout, pool, command,
-    canonical, resources, scopes, rust, runLock, selector, linker, dependencies, branches] = await Promise.all([
+    canonical, resources, scopes, runLock, selector, linker, dependencies, branches] = await Promise.all([
     load<typeof import("./git.ts")>(new URL("./git.ts", import.meta.url)),
     load<typeof import("./dry-run.ts")>(new URL("./dry-run.ts", import.meta.url)),
     load<typeof import("./rules.ts")>(new URL("./rules.ts", import.meta.url)),
@@ -49,7 +48,6 @@ async function acceptedModules(root: string) {
     load<typeof import("../gate/canonical-environment.ts")>(new URL("../gate/canonical-environment.ts", import.meta.url)),
     load<typeof import("../gate/gate-resource.ts")>(new URL("../gate/gate-resource.ts", import.meta.url)),
     load<typeof import("../gate/scopes/bound-slice.ts")>(new URL("../gate/scopes/bound-slice.ts", import.meta.url)),
-    load<typeof import("../gate/rust-selector-decision.ts")>(new URL("../gate/rust-selector-decision.ts", import.meta.url)),
     load<typeof import("../gate/tree-run-lock.ts")>(new URL("../gate/tree-run-lock.ts", import.meta.url)),
     load<typeof import("../gate/owed-range.ts")>(new URL("../gate/owed-range.ts", import.meta.url)),
     load<typeof import("../inputs/linker.ts")>(new URL("../inputs/linker.ts", import.meta.url)),
@@ -57,7 +55,7 @@ async function acceptedModules(root: string) {
     load<typeof import("../tasks/branch.ts")>(new URL("../tasks/branch.ts", import.meta.url)),
   ]);
   return { git, proof, rules, selectionMemory, selection, inventories, service, runner, layout, pool, command,
-    canonical, resources, scopes, rust, runLock, selector, linker, dependencies, branches };
+    canonical, resources, scopes, runLock, selector, linker, dependencies, branches };
 }
 
 type Accepted = Awaited<ReturnType<typeof acceptedModules>>;
@@ -116,7 +114,7 @@ export async function startWorkerProof(entry: string, args: string[], { root, co
 
 async function prove({ root, common, tree, sha, main, mode, args }: Submission, accepted: Accepted): Promise<number> {
   const { git, proof, rules, selectionMemory, selection, inventories, service, runner, layout, pool, command,
-    canonical, resources, scopes, rust, runLock, selector, linker, dependencies, branches } = accepted;
+    canonical, resources, scopes, runLock, selector, linker, dependencies, branches } = accepted;
   if (mode === "--owed-tests") {
     try { canonical.assertLandingEnvironment(); }
     catch (error) { say((error as Error).message); return 2; }
@@ -180,8 +178,7 @@ async function prove({ root, common, tree, sha, main, mode, args }: Submission, 
       () => {
         requireSameMain();
         try {
-          return rules.ruleSelect(root, costs ? resolve(costs) : join(layout.LANDING_HOME, "costs.json"), service.landingBudget(),
-            join(layout.landingLayout().target, "gate-costs", "tests.json"))(base, tip, paths);
+          return rules.ruleSelect(root, costs ? resolve(costs) : join(layout.LANDING_HOME, "costs.json"), service.landingBudget())(base, tip, paths);
         } finally { requireSameMain(); }
       });
     if (selected === 3) return selected;
@@ -189,12 +186,9 @@ async function prove({ root, common, tree, sha, main, mode, args }: Submission, 
     if (typeof selected === "number") return selected;
     const planning = mode === "--dry-run";
     const plan = (runs: ReadonlySet<string>) => {
-      rust.reportRustRecordDecisions(selected.rustRecords, say);
-      reportAbsent(selected.absent, say);
       say(`${note}: ${paths.length} path(s); ${selected.kind === "rust" ? "recompiles Rust" : "recompiles no Rust"}`);
-      console.log(selection.describeSelection(selected.selection, runs));
-      if (selected.rust) say(`tests: ${selected.rust.length} Rust test target(s): ${selected.rust.join(" ")}`);
-      if (paths.some(p => p.startsWith("tooling/landing/") || p === "tooling/gate/owed.mjs" || p === "tooling/gate/step-table.mjs")) {
+      console.log(selection.describeSelection(selected.selection, runs, selected.tooling));
+      if (paths.some(p => p.startsWith("tooling/landing/") || p === "tooling/gate/change-steps.ts" || p === "tooling/gate/step-table.mjs")) {
         console.log("note: this change edits the landing check itself; main's landing check checks it, and its own table applies once it lands");
       }
       if (selected.selection.landing.some(row => row.step === "tooling")) {

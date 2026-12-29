@@ -1,17 +1,14 @@
-// The Rust test targets the inner loop runs: the landing's own reach
-// selection (owed-range.ts's selectRange, read through rust-target-reach.ts's
-// owedRustTestTargets, as tooling/landing/rules.ts reads it), over the range
-// the landing would check for this tree's work.
+// Whether the inner loop runs the Rust tests: the landing's own table
+// (change-steps.ts) over the paths this tree's work touches.
 //
 //   node tooling/gate/inner-selection.ts <base> <answer.json>
 //
-// The range runs from the merge base of <base> and HEAD, as the landing's
-// does from main's, to the work as it stands: HEAD when the tree is clean,
-// else a commit object of the working tree (snapshotWork). Uncommitted work is
-// then selected exactly as the landing selects it once committed. The answer
-// is `{base, tip, targets}`, where targets is null (no `tests` step owed),
-// "all", or the targets' root sources. A failure writes no answer and exits
-// non-zero; inner.ts then runs every target, never fewer.
+// The work runs from the merge base of <base> and HEAD to the tree as it
+// stands: HEAD when the tree is clean, else a commit object of the working
+// tree (snapshotWork). Uncommitted work is then selected exactly as the
+// landing selects it once committed. The answer is `{base, tip, targets}`,
+// where targets is null (no `tests` step owed) or "all". A failure writes no
+// answer and exits non-zero; inner.ts then runs every target.
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -20,15 +17,12 @@ import {fileURLToPath} from 'node:url';
 import {gitArguments} from './git-arguments/main.ts';
 import {durableRecord} from './durable-record.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
-import {selectRange,type RangeSelection} from './owed-range.ts';
-import {owedRustTestTargets} from './rust-target-reach.ts';
-import {reportAbsent,type AbsentFromCandidate} from './candidate-workspace.ts';
+import {changeSteps,readTree} from './change-steps.ts';
 
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 
 /** What the selection answers: the range it read and the targets it owes. */
-/** `absent`: what the base's rules owe that the candidate's Cargo workspace no longer has. */
-export type InnerSelection={base:string;tip:string;targets:string[]|'all'|null;absent?:AbsentFromCandidate};
+export type InnerSelection={base:string;tip:string;targets:'all'|null};
 
 function git(root:string,args:readonly string[],env:NodeJS.ProcessEnv=process.env,input?:string):string{
   const result=spawnSync('git',gitArguments(args),{cwd:root,env,encoding:'utf8',maxBuffer:1<<26,...(input===undefined?{}:{input})});
@@ -59,21 +53,16 @@ export function snapshotWork(root:string,env:NodeJS.ProcessEnv=process.env):stri
   }finally{rmSync(scratch,{recursive:true,force:true});}
 }
 
-/** The landing's Rust test selection for this tree's work against `base`.
- * `select` is the range's rule evaluation; a test supplies its answer. */
-export function innerSelection(root:string,base:string,env:NodeJS.ProcessEnv=process.env,
-  select:(root:string,range:string,env:NodeJS.ProcessEnv)=>RangeSelection=selectRange):InnerSelection{
-  const tip=snapshotWork(root,env);
-  const from=git(root,['merge-base',base,tip],env);
-  const range=select(root,from+'..'+tip,env);
-  return {base:from,tip,targets:owedRustTestTargets(range.checks),...(range.absent?{absent:range.absent}:{})};
+/** Whether this tree's work against `base` owes the Rust tests at its landing. */
+export function innerSelection(root:string,base:string,env:NodeJS.ProcessEnv=process.env):InnerSelection{
+  const tip=snapshotWork(root,env),from=git(root,['merge-base',base,tip],env);
+  const paths=git(root,['diff','--name-only','--no-renames','-z',from,tip],env).split('\0').filter(Boolean);
+  return {base:from,tip,targets:changeSteps(paths,readTree(root,tip)).steps.includes('tests')?'all':null};
 }
 
 runAsCommand(import.meta.url,async()=>{
   const [base,answer]=process.argv.slice(2);
   if(!base||!answer){console.error('usage: node tooling/gate/inner-selection.ts <base> <answer.json>');return 2;}
-  const selection=innerSelection(ROOT,base);
-  reportAbsent(selection.absent,line=>console.log('inner loop: '+line));
-  durableRecord(answer,selection);
+  durableRecord(answer,innerSelection(ROOT,base));
   return 0;
 },{realpath:true});

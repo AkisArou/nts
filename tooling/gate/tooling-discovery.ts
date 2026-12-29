@@ -14,7 +14,7 @@ export type ToolingTestExclusion={path:string;reason:string;step:string};
 // Test entries that consume the gate compiler. The discovery audit below
 // checks ambient reads against this declaration. Fixture-owned NTS_BIN
 // assignments and reads in generated subprocess source do not use that pin.
-const COMPILER_TOOLING_TESTS = new Set([
+export const COMPILER_TOOLING_TESTS: ReadonlySet<string> = new Set([
   "tooling/census/native-output.test.ts",
   "tooling/census/output-checkpoint.test.ts",
   "tooling/census/sampling-cli.test.ts",

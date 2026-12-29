@@ -26,7 +26,7 @@ import { runnerCanary } from "./run-fixture.ts";
 import { missingCall, observedRun, testReservation } from "./run-observations-fixture.ts";
 import { writeLandingVerdict, readLandingVerdict } from "./verdict.ts";
 import { updateLandingCosts } from "./service.ts";
-import { costLookup, landingSelection, readLandingCosts, type Selection } from "./selection.ts";
+import { readLandingCosts, type Selection } from "./selection.ts";
 
 const archivedRustTests = {
   name: "tests", verdict: "PASS", exit: 0, signal: null, slots: 2, scope: { populated: 0 },
@@ -219,8 +219,8 @@ test("a doctests-only landing prepares before its execution, and retains prepara
   assert.ok(f.building[0]!.command.includes("--no-compiler"));
   assert.ok(f.runners.every(call => call.owned.NTS_DOCTEST_CRATES === "nts-core"));
   const selection: Selection = {
-    owed: ["doctests"], deferred: [], landing: [{ step: "doctests", form: "as-is", seconds: 1, cost: { cpu: 1, measured: true, source: "fixture" } }],
-    budget: { slots: 24, frontends: 24, seconds: 600 }, fits: true, estimate: { seconds: 1, build: 0, work: 1, longest: 1, longestStep: "doctests", fixed: 0 },
+    deferred: [], landing: [{ step: "doctests", seconds: 1, cost: { cpu: 1, measured: true, source: "fixture" } }],
+    budget: { slots: 24, frontends: 24, seconds: 600 }, fits: true, estimate: { seconds: 1, build: 0, work: 1, longest: 1, longestStep: "doctests" },
   };
   const store = {
     read: (path: string) => f.files.readFileSync(path, "utf8"),
@@ -246,14 +246,6 @@ test("a doctests-only landing prepares before its execution, and retains prepara
     ["doctest-preparation:other", { cpu: preparation.cpu, wall: preparation.wall }],
     ["doctests:other", { cpu: 8, wall: 2 }],
   ]);
-  const rows = new Map(STEPS.map(row => [row.name as string, row]));
-  const next = landingSelection({
-    owed: { steps: ["doctests"] }, paths: [], catalogue: [...rows.keys()], table: { doctests: { form: "as-is" } },
-    inCorpus: () => false, rows, budget: selection.budget,
-    cost: costLookup(costs, new Map(), "other", rows, selection.budget),
-  });
-  assert.equal(next.estimate.build, 0.125);
-  assert.equal(next.estimate.seconds, 2.125);
 });
 
 test("failed doctest-only preparation reports the selected step and never reports a compiler build", async () => {

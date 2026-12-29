@@ -291,9 +291,9 @@ they read the submitted SHA.
 `inner.ts` (owner, 2026-12-29). Tooling-only means every path is tooling
 TypeScript, a tooling script or docs; Rust under `tooling/` (any Cargo
 package's directory) is not. Its landing runs the tree checks and the tooling
-test files its change reaches (the tests whose declared imports and readers
-include a changed path), less the slow list in `tooling/gate/tooling-slow.json`,
-which only the full check runs. Neither form ever moves to the full check, so
+test files its folders own or its imports reach (every one for gate or landing
+code; [the table](docs/workflow.md#landing-the-landing-check)), less the slow
+list in `tooling/gate/tooling-slow.json`, which only the full check runs. Neither form ever moves to the full check, so
 the landing check is where they run: a worker does not owe
 `node tooling/landing/check.ts <commit> --dry-run` or `--owed-tests` before
 submitting, and a reviewer does not ask for them. Both stay as tools, run in

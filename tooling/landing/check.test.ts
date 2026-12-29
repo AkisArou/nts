@@ -433,7 +433,7 @@ test("a recorded environment gives only host capabilities: another name refuses 
 });
 
 test("a dry run runs exactly the owed landing steps the step table marks treeOnly", () => {
-  const landing = (...steps: string[]) => ({ landing: steps.map(step => ({ step, form: "as-is" as const, seconds: 1, cost: { cpu: 1, measured: false, source: "default" } })) });
+  const landing = (...steps: string[]) => ({ landing: steps.map(step => ({ step, seconds: 1, cost: { cpu: 1, measured: false, source: "default" } })) });
   assert.deepEqual(treeCheckSteps(landing("build", "tests", "tooling", "test-host", "test-timing", "tooling-types", "old-paths", "services-smoke")),
     ["test-host", "test-timing", "tooling-types", "old-paths"], "the build, tests, tooling and the live-state smoke stay estimates");
   assert.deepEqual(treeCheckSteps(landing("build", "tests")), []);
@@ -558,20 +558,14 @@ tooling_tests
 
 test("the owed-test proof passes the landing selector's exact files and slow deferrals to the runner at agent rank", async t => {
   const { s, landing, queue } = cli(t);
-  const input = "tooling/subject.ts", failed = "tooling/subject.test.ts";
-  const compiler = "tooling/gate/artifact-reuse.test.ts", slow = "tooling/slow.test.ts";
+  const input = "tooling/sample/subject.ts", failed = "tooling/sample/subject.test.ts";
+  const compiler = "tooling/gate/artifact-reuse.test.ts", slow = "tooling/sample/slow.test.ts";
   const base = s.commit({
-    "tooling/gate/owed.mjs": `
-      export const allSteps = () => ["tooling", "build"];
-      export const selfTest = () => null;
-      export const owed = () => [{name: "subject", paths: [], arms: [], steps: ["tooling"]}];
-      export const gateSteps = () => ["tooling"];
-      export const toolingOwed = () => ${JSON.stringify([slow, failed, compiler])};
-    `,
+    "tooling/gate/step-table.mjs": `{ name: "build" }, { name: "tooling" }`,
     "tooling/gate/run.mjs": 'process.stdout.write(JSON.stringify({tooling:[]}));\n',
     "tooling/gate/tooling-slow.json": JSON.stringify({ version: 1, files: [{ path: slow, seconds: 100 }] }),
     [input]: "export const subject = 0;\n",
-    [failed]: "", [compiler]: "", [slow]: "",
+    [failed]: "", [compiler]: 'import "../sample/subject.ts";\n', [slow]: "",
   }, "tooling proof base");
   const tip = s.commit({ [input]: "export const subject = 1;\n" }, "change with owed tests");
   const selected = ruleSelect(s.root, join(landing, "costs.json"), machineBudget(32))(base, tip, [input]);
@@ -603,8 +597,8 @@ test("the owed-test proof passes the landing selector's exact files and slow def
   assert.equal(JSON.stringify(request!.tooling), JSON.stringify(selected.tooling));
   assert.match(request!.run, /\/owed-tests-/);
   assert.match(lines.join("\n"), /worker proof only\. The landing runs its own tooling step\./);
-  assert.match(lines.join("\n"), /tooling file .*tooling\/subject\.test\.ts \(failed\)/);
-  assert.match(lines.join("\n"), /tooling file FAIL: tooling\/subject\.test\.ts; process terminated mid-file/);
+  assert.match(lines.join("\n"), /tooling file .*tooling\/sample\/subject\.test\.ts \(failed\)/);
+  assert.match(lines.join("\n"), /tooling file FAIL: tooling\/sample\/subject\.test\.ts; process terminated mid-file/);
   assert.equal(await run(base), 3);
   assert.match(lines.at(-1)!, /HEAD .* is not/);
   assert.equal(await run(tip, { ...selected, selection: { ...selected.selection, landing: [] } }), 0);
@@ -637,8 +631,7 @@ ${midFileToolingFailure(failed)}`);
   f.control("tooling", `exec sh ${JSON.stringify(script)}`);
   const tooling = { files: [failed], deferred: [] };
   const selection = landingSelection({
-    owed: { steps: ["tooling"] }, paths: [failed], catalogue: ["tooling"], table: { tooling: { form: "as-is" } },
-    inCorpus: () => false, rows: new Map(), cost: () => ({ cpu: 1, measured: false, source: "fixture" }), budget: machineBudget(32), tooling,
+    steps: ["tooling"], reach: ["tooling"], rows: new Map(), cost: () => ({ cpu: 1, measured: false, source: "fixture" }), budget: machineBudget(32), tooling,
   });
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => { lines.push(line); });
@@ -839,10 +832,9 @@ export const ruleSelect = () => (base,tip,paths) => {
   console.log("selected fixture candidate");
   advanceProofMain("selection");
   if (paths.length !== 1 || paths[0] !== ${JSON.stringify(subject)}) throw Error("wrong replay range: " + paths.join(","));
-  const landing = ["rust-runtime-structure","format","tooling"], table = {"rust-runtime-structure":{form:"tree"},format:{form:"tree"},tooling:{form:"as-is"}};
+  const landing = ["rust-runtime-structure","format","tooling"];
   const tooling = {files:[${JSON.stringify(subject)}],deferred:[]};
-  return { kind:"other", tooling, selection:landingSelection({owed:{steps:landing},paths,catalogue:landing,table,
-    inCorpus:()=>false,rows:new Map(),cost:()=>({cpu:1,measured:false,source:"fixture"}),budget:machineBudget(32),tooling}) };
+  return { kind:"other", tooling, selection:landingSelection({steps:landing,reach:landing,rows:new Map(),cost:()=>({cpu:1,measured:false,source:"fixture"}),budget:machineBudget(32),tooling}) };
 };\n`,
     "tooling/landing/run.ts": fixture("tooling/landing/run.ts", "export async function runLanding(", "async function runLandingInFixture(", `
 import { spawnSync } from "node:child_process";

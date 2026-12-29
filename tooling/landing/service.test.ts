@@ -25,9 +25,7 @@ import { drain, machineConfig, ownCode, prune, updateLandingCosts, type Config, 
 import { readLandingVerdict, verdictPath, writeLandingVerdict, type LandingVerdict, type VerdictStore } from "./verdict.ts";
 
 function selection(steps: string[]): Selection {
-  return landingSelection({ owed: { steps: [...steps, "integrity"] }, paths: [], catalogue: [...steps, "integrity"],
-    table: Object.fromEntries([...steps.map(step => [step, { form: "as-is" as const }]), ["integrity", { form: "after" as const }]]),
-    inCorpus: () => false, rows: new Map(), cost: () => ({ cpu: 10, measured: true, source: "test" }), budget: { slots: 24, frontends: 24, seconds: 600 } });
+  return landingSelection({ steps, reach: [...steps, "integrity"], rows: new Map(), cost: () => ({ cpu: 10, measured: true, source: "test" }), budget: { slots: 24, frontends: 24, seconds: 600 } });
 }
 
 /** The landing protection the fixture's line log holds. */

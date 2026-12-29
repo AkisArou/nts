@@ -6889,3 +6889,15 @@ reusing a hit bypasses the index. Every structural change invalidates the
 generation token. The tree switch in #1833 owns the absolute probe budget.
 [Hashing](../../foundations/hashing.md#decisions)
 [Native index comparison](../native-table-index.md)
+## One coarse table chooses a landing's steps (12-29)
+
+For #1866 the owner approved replacing the traced selection with one table
+from folders to steps (`tooling/gate/change-steps.ts`). Over the last 60
+landings the traced selection took 66 to 588 s and several GiB, and chose 41
+to 43 of 58 Rust targets for a typical compiler change, whose run is about as
+long as all 58. The table answers in about a second. Over the same 60 it runs
+the Rust tests for the same 43 landings, whole. The cost: a Rust test that
+reads a file outside the table's rows is caught by the full check instead of
+the landing, as is a Rust test reached only through the modules of a tool it
+launches.
+[Workflow](../../workflow.md#decisions)
