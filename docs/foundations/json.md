@@ -41,8 +41,16 @@ runtime pass (`nts_json_indent`): the grammar alone places every line break, so
 the writers know nothing of it.
 
 **Refused by name,** in the program or, where only the value says so, when the
-walk meets it: a replacer, `toJSON` and with it `Date`, a getter, and an object
-whose key order its layout does not hold.
+writer meets it: a replacer, `toJSON` and with it `Date`, a getter, and an
+object whose key order its layout does not hold; and
+
+- an entry of a record that is not of the kind the record's type states: a
+  `Record<string, number>` is a `Record<string, unknown>` too, and any value is
+  written to it through that type;
+- a null reference of a type a generic computes from its type parameters, `T[K]`
+  or a conditional: `null` and `undefined` are one null pointer and are written
+  differently. A type parameter's own is written right, because `string | null`
+  and `string | undefined` get a copy each.
 
 ## Reading: `JSON.parse`
 

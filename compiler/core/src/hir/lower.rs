@@ -180,8 +180,9 @@ use self::representations::{
     named_representation, representation_of_union, representation_within, slot_for,
 };
 pub use self::representations::{erasable, representation, representation_with};
+pub(super) use self::returns::absent_of_result;
+use self::returns::closure_result_absent;
 pub(super) use self::returns::result_crosses;
-use self::returns::{absent_of_result, closure_result_absent};
 use self::signature_entries::{
     UniformArguments, declare_uniform_entries, disagreeing_arrivals, erased_call,
     finish_dispatch_tables, lay_out_held_signatures, needs_closure_slots, passing_undefined,

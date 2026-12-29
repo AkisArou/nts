@@ -1443,13 +1443,59 @@ fn suffix_of(
                         Some(TypeKind::Tuple(positions)) => {
                             format!("{spelled}x{}", positions.elements.len())
                         }
-                        _ => spelled,
+                        _ => match sources.get(parameter) {
+                            Some(source) => spelled + &absences(snapshot, ty, *source),
+                            None => spelled,
+                        },
                     }
                 },
             )
         })
         .collect();
     format!("<{}>", spelled.join(","))
+}
+
+/// Which absence the null references of `ty` are, where `source` is its source
+/// type: `T | null` and `T | undefined` are one representation, and a body
+/// that writes, compares or stores a `T` answers differently for them.
+///
+/// Empty where the representation says it all: a reference that is never
+/// absent, and a value whose tag tells the two apart.
+fn absences(snapshot: &SemanticSnapshot, ty: &super::HirType, source: TypeId) -> String {
+    use super::{Absent, HirType, ManagedType};
+    let HirType::Managed(managed) = ty else {
+        return String::new();
+    };
+    let mut said = match super::lower::absent_of_result(snapshot, source) {
+        Absent::Impossible => String::new(),
+        Absent::Null => "_or_null".to_owned(),
+        Absent::Undefined => "_or_undefined".to_owned(),
+    };
+    if let ManagedType::Array(held) | ManagedType::Promise(held) = managed
+        && let Some(element) = element_of(snapshot, source)
+    {
+        let within = absences(snapshot, held, element);
+        if !within.is_empty() {
+            said.push_str("_of");
+            said.push_str(&within);
+        }
+    }
+    said
+}
+
+/// The element of an array's or a promise's type, through its absences.
+fn element_of(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<TypeId> {
+    let kind = |ty: TypeId| snapshot.types.get(ty.0 as usize).map(|record| &record.kind);
+    let held = match kind(ty)? {
+        TypeKind::Union(members) => *members.iter().find(|member| {
+            super::lower::absent_of_result(snapshot, **member) == super::Absent::Impossible
+        })?,
+        _ => ty,
+    };
+    match kind(held)? {
+        TypeKind::Array(element) => Some(*element),
+        _ => arguments(snapshot, held).first().copied(),
+    }
 }
 
 /// A machine type, spelled the way `nts hir` spells it.

@@ -594,7 +594,7 @@ impl FuncBuilder<'_> {
     /// Gather the meanings that any stored pointer in this array can have.
     /// Tuple positions constrain the whole element domain after a mutation.
     fn spread_slot_absences(&self, ty: TypeId, found: &mut impl FnMut(Absence)) {
-        let ty = self.sources.get(&ty).copied().unwrap_or(ty);
+        let ty = self.stated(ty);
         match self
             .snapshot
             .types
@@ -624,7 +624,7 @@ impl FuncBuilder<'_> {
     }
 
     fn slot_absences(&self, ty: TypeId, found: &mut impl FnMut(Absence)) {
-        let ty = self.sources.get(&ty).copied().unwrap_or(ty);
+        let ty = self.stated(ty);
         if let Some(TypeKind::Union(arms)) = self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind)
         {
             for &arm in arms {
@@ -854,6 +854,16 @@ impl FuncBuilder<'_> {
         self.element_of_a_tuple_union(
             self.after_substitution(*self.snapshot.node_types.get(&name_node)?),
         )
+    }
+
+    /// The type the program gave a type parameter for this copy, and any other
+    /// type as it is.
+    ///
+    /// For what a representation does not say, such as which absence a null
+    /// reference is: a copy is named by it (`generics::absences`), so there is
+    /// one answer. [`Self::after_substitution`] answers the layout.
+    pub(super) fn stated(&self, ty: TypeId) -> TypeId {
+        self.sources.get(&ty).copied().unwrap_or(ty)
     }
 
     /// What a type stands for in this copy, as a type id.

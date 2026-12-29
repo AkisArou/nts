@@ -84,7 +84,7 @@ pub(super) fn closure_result_absent(
 /// means: `null` where its absences are `null` alone, `undefined` where
 /// `undefined` alone, and `Impossible` otherwise. A closure's signature and a
 /// virtual bridge's method (`virtual_returns`) both ask it.
-pub(super) fn absent_of_result(snapshot: &SemanticSnapshot, result: TypeId) -> Absent {
+pub(in crate::hir) fn absent_of_result(snapshot: &SemanticSnapshot, result: TypeId) -> Absent {
     let members = match snapshot
         .types
         .get(result.0 as usize)

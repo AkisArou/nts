@@ -213,10 +213,15 @@ impl FuncBuilder<'_> {
             // `object`, or a function's type: what it holds is whatever was
             // put there.
             ManagedType::Object(object) if !self.json_has_members(*object) => {
+                if held == Held::OrEither {
+                    return Err(Why::refused(
+                        "a value of a type a generic computes, whose members the type does not say",
+                    ));
+                }
                 return planning.any(match held {
                     Held::OrNull => Absent::Null,
                     Held::OrUndefined => Absent::Undefined,
-                    Held::Present | Held::Erased { .. } => Absent::Impossible,
+                    Held::Present | Held::OrEither | Held::Erased { .. } => Absent::Impossible,
                 });
             }
             ManagedType::Object(object) => Value::Object {
@@ -224,7 +229,11 @@ impl FuncBuilder<'_> {
             },
             ManagedType::Array(slot) => {
                 let element_ty = ty.and_then(|ty| self.json_element_type(ty));
-                let element = self.json_value(planning, slot, element_ty)?;
+                let mut element = self.json_value(planning, slot, element_ty)?;
+                // An array writes either absence `null`.
+                if element.held == Held::OrEither {
+                    element.held = Held::OrNull;
+                }
                 let writer = Named {
                     name: format!("Array<{}>#json", element.key()),
                     walks: element.walks(),
@@ -309,7 +318,7 @@ impl FuncBuilder<'_> {
     /// or nothing. A reference that may be both is held erased, so a null
     /// pointer that could be either does not arise; refused where it would.
     fn json_reference(&self, ty: Option<TypeId>) -> Result<Held, Why> {
-        let Some(ty) = ty else {
+        let Some(ty) = ty.map(|ty| self.stated(ty)) else {
             return Ok(Held::OrNull);
         };
         match lower::absent_of_result(self.snapshot, ty) {
@@ -319,8 +328,22 @@ impl FuncBuilder<'_> {
                 "a reference that may be `null` or `undefined`, which one null pointer cannot \
                  tell apart",
             )),
+            Absent::Impossible if self.json_is_deferred(ty) => Ok(Held::OrEither),
             Absent::Impossible => Ok(Held::Present),
         }
+    }
+
+    /// Whether the type arguments of a copy decide what `ty` is, and
+    /// [`Self::stated`] does not say what they make it.
+    fn json_is_deferred(&self, ty: TypeId) -> bool {
+        matches!(
+            self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind),
+            Some(
+                TypeKind::TypeParameter { .. }
+                    | TypeKind::Conditional { .. }
+                    | TypeKind::IndexedAccess { .. }
+            )
+        )
     }
 
     /// An erased value of checker type `ty`. `T`, `T | null`, `T | undefined`
@@ -328,6 +351,7 @@ impl FuncBuilder<'_> {
     /// leaves -- an optional property, or a union of absences with one kind.
     /// Any other is written as whatever its tag says it is.
     fn json_erased(&mut self, planning: &mut Planning, ty: Option<TypeId>) -> Result<Plan, Why> {
+        let ty = ty.map(|ty| self.stated(ty));
         let members = match ty.map(|ty| (ty, self.snapshot.types.get(ty.0 as usize))) {
             None => return planning.any(Absent::Impossible),
             Some((ty, record)) => match record.map(|record| &record.kind) {
@@ -412,6 +436,7 @@ impl FuncBuilder<'_> {
     /// The element type of an array type, or of the array a `T[] | null` holds.
     fn json_element_type(&self, ty: TypeId) -> Option<TypeId> {
         let kind = |ty: TypeId| self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind);
+        let ty = self.stated(ty);
         let array = match kind(ty)? {
             TypeKind::Union(members) => *members.iter().find(|member| {
                 crate::hir::lower::absence_of_member(self.snapshot, **member).is_none()

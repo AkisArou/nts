@@ -123,6 +123,10 @@ enum Held {
     /// A reference whose null pointer is `undefined`: omitted from an object,
     /// `null` in an array.
     OrUndefined,
+    /// A reference of a type a generic computes, `T[K]` or a conditional: which
+    /// absence a null pointer is depends on the type arguments, and this copy's
+    /// are not worked through it. Stops by name where it is null.
+    OrEither,
     /// Erased, as an optional property is: the tag `undefined` is as
     /// [`Held::OrUndefined`]'s null, `null` (where the type admits it) is
     /// written `null`, and any other is the value, unerased to `have`.
@@ -185,6 +189,7 @@ impl Plan {
             Held::Present => name.to_owned(),
             Held::OrNull => format!("{name} | null"),
             Held::OrUndefined => format!("{name} | undefined"),
+            Held::OrEither => format!("{name} | null?"),
             Held::Erased { nullable: true, .. } => format!("{name} | null | undefined?"),
             Held::Erased {
                 nullable: false, ..
@@ -560,6 +565,11 @@ impl FuncBuilder<'_> {
                 self.json_either(out, absent, cx, null_writes, |this, out| {
                     this.json_write(out, value, &plan.value, cx)
                 })
+            }
+            Held::OrEither => {
+                let absent = self.json_is_null(value, cx);
+                self.json_stops_where(absent, "`JSON.stringify` of a value of a type a generic computes, that is `null` or `undefined`, which one null pointer cannot tell apart", cx);
+                self.json_write(out, value, &plan.value, cx)
             }
             Held::Erased { have, nullable } => {
                 let present = |this: &mut Self, out: ValueId| {
