@@ -58,7 +58,7 @@
         "runtime/node/util/bindings.node.mjs": 2,
         "runtime/node/zlib/bindings.node.mjs": 113
       },
-      "source": "sha256:4f5187e5a777d210d116b2555a42b40b4dd9cf750babacef71530e44cdf950ee"
+      "source": "sha256:5c69a7eff4f04c7e09d69d812c04c681246548a05345cf6110f0d8db869af7f5"
     },
     "runtime/web-platform/test/wpt/tsconfig.json": {
       "modules": [
@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:d63cad3112ffe9c1f3f1d4ec7efb31d223a620ec46c9433222b14bf3e413e87c"
+      "source": "sha256:6605f3bf75e942e334c5f8b96879600b7bc721395e5fbff5354cbcd0fdb1e8ca"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -160,7 +160,7 @@
         "tooling/conformance/ecmascript/icu-compiled/src/c.ts"
       ],
       "counts": {},
-      "source": "sha256:3b27565c3e171639d494b2119dbb5fa2168ac0bf9b21c8f05bf001ebab46b99f"
+      "source": "sha256:d99ddf8c71783094345731b39ce0eaaf5f317c6450e1ccebbcff0e94048193da"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.jvm.json": {
       "modules": [
@@ -180,7 +180,7 @@
         "tooling/conformance/ecmascript/icu-compiled/src/jvm.ts"
       ],
       "counts": {},
-      "source": "sha256:3d36c231bb815aacb8e8d4dc9f17e18a88f1531902bab2911970ba229b68c7aa"
+      "source": "sha256:6f627616a4bf82810cbd8a49732209aae0513bcc027d315dd30d2089a277b5b8"
     },
     "tooling/differential/runtime-paths/tsconfig.json": {
       "modules": [
@@ -500,6 +500,7 @@
         "tooling/conformance/jvm-verifier-driver.test.ts",
         "tooling/conformance/jvm-verifier-driver.ts",
         "tooling/conformance/jvm-verifies.ts",
+        "tooling/conformance/jvm-verify-programs.ts",
         "tooling/conformance/native-case-result.ts",
         "tooling/conformance/native-link.ts",
         "tooling/conformance/node-deps.mjs",
@@ -1479,7 +1480,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:f46b1be4e824c40cf364804b6c1e0910160d53c8b9670b32bc5a4de77c99a5b3"
+      "source": "sha256:31daade7589e49e9b2c60a87302b66bc712ab558c886d49dbc0f6bb4fee5dfd4"
     }
   }
 }
