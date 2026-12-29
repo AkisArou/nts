@@ -304,8 +304,7 @@ static void nts_report_unhandled_rejections(void) {
     }
     nts_release((NtsHeader *)promise);
   }
-  nts_env->rejected_at = 0;
-  nts_env->rejected_len = 0;
+  nts_env->rejected_at = nts_env->rejected_len = 0;
 }
 
 /* What a checkpoint does after its drain, whoever drained: this runtime
@@ -319,7 +318,7 @@ static void nts_finish_checkpoint(bool previous) {
      re-enters compiled code and checkpoints inside its own work -- has not
      finished the turn, so a handler still to be attached would be called
      unhandled. */
-  if (!previous) {
+  if (!previous && nts_env->rejected_len != 0) {
     nts_report_unhandled_rejections();
   }
 }

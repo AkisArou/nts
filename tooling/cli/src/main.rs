@@ -4565,9 +4565,14 @@ fn write_standalone(
         // clang's linker reads. Spelled `clang` once, it lost the harness its
         // `-std=c11`, and 38 test262 cases met glibc's `y1` in a program
         // compiled as GNU C.
-        let optimize = nts_codegen_common::compile_flags::OPTIMIZE.join(" ");
+        let flags = [
+            nts_codegen_common::compile_flags::OPTIMIZE,
+            provider_defines(),
+        ]
+        .concat()
+        .join(" ");
         report.out(format_args!(
-            "  cc -std=c11 {optimize} -ffunction-sections -fdata-sections -Wl,--gc-sections \\\n     -I. main.c {program_unit} {} {}{glib_source} -luv -lm{glib_flags} -o program",
+            "  cc -std=c11 {flags} -ffunction-sections -fdata-sections -Wl,--gc-sections \\\n     -I. main.c {program_unit} {} {}{glib_source} -luv -lm{glib_flags} -o program",
             sources.join(" "),
             nts_codegen_c::UV_HOST_SOURCE_NAME
         ));
@@ -5693,17 +5698,9 @@ fn compile_program(
             arguments.extend(lto_flags());
         }
         arguments.extend(with.tools.cpu_compile_flags());
-        // **The runtime's provider has to be the lowering's.** `--rc` made
-        // lowering insert every retain and release, and the runtime was then
-        // compiled without the define. Its `nts_free_block` is a no-op there,
-        // so a `--rc` build counted everything and freed nothing, silently.
-        // Every unit gets the define, because `nts_runtime.h` reads it too.
-        //
-        // `emit-c --rc` still prints the define instead of passing it: there
-        // the caller compiles the C, and the note is that interface.
-        if selected_provider() == hir::Memory::ReferenceCounting {
-            arguments.push("-DNTS_PROVIDER_RC".to_owned());
-        }
+        // `emit-c --rc` prints the same define instead of passing it: there the
+        // caller compiles the C.
+        arguments.extend(provider_defines().iter().map(|&flag| flag.to_owned()));
         arguments.extend(program_includes(out, native, napi, with.cflags));
         let from = out.join(source);
         arguments.extend([
@@ -10372,15 +10369,6 @@ fn foreign_tables(
     Ok(out)
 }
 
-/// The memory provider this invocation selected.
-///
-/// **One answer, because two disagreeing is the failure it prevents.** `emit_c`
-/// read `--rc` itself to decide whether to print the `-DNTS_PROVIDER_RC` note,
-/// and preparation read it to pick the provider. The note exists because
-/// compiling the runtime without that define while the program counts references
-/// balances every count and still grows the heap -- so a version of this where
-/// the two reads drifted would print the wrong advice about the quiet failure it
-/// was written to prevent.
 /// Whether the command line asked for reference counting by name.
 ///
 /// What a host-GC backend refuses (`provider::host_gc`): the JVM
@@ -10391,6 +10379,17 @@ fn rc_requested() -> bool {
     std::env::args().any(|arg| arg == "--rc")
 }
 
+/// The define the runtime's provider needs to be the lowering's: what `nts
+/// build` compiles with, and what the emitters print.
+fn provider_defines() -> &'static [&'static str] {
+    nts_codegen_common::compile_flags::provider(selected_provider())
+}
+
+/// The memory provider this invocation selected.
+///
+/// **One answer, because two disagreeing is the failure it prevents.** A
+/// runtime compiled for another provider than the program was lowered for
+/// balances every count and still grows the heap.
 fn selected_provider() -> hir::Memory {
     // **What ships counts references.** NoGC never frees: a testing provider,
     // never a shipped one (the user, 2026-10-22). So `nts build`, which makes
@@ -10925,7 +10924,8 @@ fn write_native_census(
         serde_json::to_vec(&manifest)?,
     )?;
     report.out(format_args!(
-        "compile the census runtime with -DNTS_PROVIDER_RC -DNTS_MEMORY_CENSUS"
+        "compile the census runtime with {} -DNTS_MEMORY_CENSUS",
+        provider_defines().join(" ")
     ));
     Ok(())
 }
@@ -11163,8 +11163,11 @@ fn write_c_output(
     // runtime without this define while the program counts references balances
     // the counts and still grows the heap, which is the quiet failure worth
     // spending two lines of output to prevent.
-    if selected_provider() == hir::Memory::ReferenceCounting {
-        report.out(format_args!("compile the runtime with -DNTS_PROVIDER_RC"));
+    if !provider_defines().is_empty() {
+        report.out(format_args!(
+            "compile the runtime with {}",
+            provider_defines().join(" ")
+        ));
     }
     Ok(Wrote {
         sources: std::iter::once("program.c".to_owned())

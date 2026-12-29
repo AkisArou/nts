@@ -12,6 +12,8 @@
 //! table reported (`~/.cache/nts-scratch/primitives/numbers-control/`, 2026-10-22).
 //! A benchmark is a claim about what ships, so it reads what ships.
 
+use nts_core::hir::Memory;
+
 /// The optimization flags for nts's own C and LLVM IR and for the runtime it
 /// links, on every native target.
 ///
@@ -28,6 +30,20 @@
 ///
 /// Tuning for one architecture is not here: see [`X86_64_LOOPS`].
 pub const OPTIMIZE: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno"];
+
+/// What tells the runtime which memory provider the program was lowered for,
+/// for every C unit of the program, since `nts_runtime.h` reads it too.
+///
+/// Lowering for counting inserts every retain and release; a runtime compiled
+/// without this define takes them all and frees nothing, silently. So whoever
+/// compiles the runtime, or prints how to, reads the answer here.
+#[must_use]
+pub fn provider(memory: Memory) -> &'static [&'static str] {
+    match memory {
+        Memory::ReferenceCounting => &["-DNTS_PROVIDER_RC"],
+        Memory::NoGc | Memory::HostGc => &[],
+    }
+}
 
 /// Every loop of an x86-64 program starts on a 32-byte boundary, at whatever
 /// CPU level it is built for; [`X86_64_LOOPS_AT_LINK`] says the same where an

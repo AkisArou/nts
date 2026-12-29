@@ -62,6 +62,8 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "9dc72836e4f09b1da704abd8dd18cf8c7be69c26"],
   // #1850 removes the resolved typed-array indexOf refusal from the CLBG diagnostic.
   ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "794cd42dc6c6ff85de8b45315618350651a6185c"],
+  // #1889 shares the provider-flag helper and passes the same defines to the instrument.
+  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "641adaedf805d920c25583d524c0a1757ca0f978"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

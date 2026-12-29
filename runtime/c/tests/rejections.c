@@ -406,6 +406,7 @@ typedef struct Owner {
 } Owner;
 
 static int disposed;
+static bool checkpoint_during_release = true;
 
 static void *keep(void *handle) { return handle; }
 
@@ -416,7 +417,9 @@ static void dispose(void *handle) {
   if (disposed++ == 0) {
     reject_unheard("from a release");
   }
-  nts_checkpoint();
+  if (checkpoint_during_release) {
+    nts_checkpoint();
+  }
 }
 
 static const NtsFamilyOps ops = {.retain = keep, .release = dispose};
@@ -432,13 +435,17 @@ static const NtsDescriptor owner_descriptor = {
     .release_foreign = nts_release_foreign,
 };
 
+static void reject_handled_owner(void *handle) {
+  Owner *owner = (Owner *)nts_object_new(&owner_descriptor);
+  owner->handle = handle;
+  reject_handled((NtsHeader *)owner);
+}
+
 static void a_release_that_rejects(void) {
   static int handle;
   size_t before = nts_live_count();
   for (int turn = 0; turn < 100; turn++) {
-    Owner *owner = (Owner *)nts_object_new(&owner_descriptor);
-    owner->handle = &handle;
-    reject_handled((NtsHeader *)owner);
+    reject_handled_owner(&handle);
   }
   if (!checkpoint_reports("from a release")) {
     _exit(1);
@@ -447,6 +454,28 @@ static void a_release_that_rejects(void) {
     _exit(2);
   }
   if (disposed != 100) {
+    _exit(3);
+  }
+  _exit(nts_live_count() == before ? 0 : 4);
+}
+
+/* Below the compaction threshold, the report itself releases the handled
+   reason. The release rejects again, behind an older rejection. */
+static void a_report_release_appends_a_rejection(void) {
+  static int handle;
+  size_t before = nts_live_count();
+  checkpoint_during_release = false;
+  reject_handled_owner(&handle);
+  reject_unheard("already waiting");
+  if (!checkpoint_reports("already waiting") ||
+      !checkpoint_reports("from a release")) {
+    _exit(1);
+  }
+  if (!checkpoint_reports(NULL) || disposed != 1) {
+    _exit(2);
+  }
+  reject_unheard("next turn");
+  if (!checkpoint_reports("next turn") || !checkpoint_reports(NULL)) {
     _exit(3);
   }
   _exit(nts_live_count() == before ? 0 : 4);
@@ -551,6 +580,11 @@ int main(void) {
   status = status_of(a_release_that_rejects);
   snprintf(saw, sizeof saw, "status %d, wanted 0", status);
   expect("a release that rejects and checkpoints finds the list whole",
+         status == 0, saw);
+
+  status = status_of(a_report_release_appends_a_rejection);
+  snprintf(saw, sizeof saw, "status %d, wanted 0", status);
+  expect("a release while reporting appends behind waiting rejections",
          status == 0, saw);
 
   status = leak_under_host(true);

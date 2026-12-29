@@ -73,6 +73,9 @@ mod node_dependencies;
 #[path = "platform_build_skips.rs"]
 mod platform_build_skips;
 
+#[path = "printed_build_line.rs"]
+mod printed_build_line;
+
 #[path = "product_roots.rs"]
 mod product_roots;
 

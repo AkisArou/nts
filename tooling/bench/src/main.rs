@@ -1299,11 +1299,10 @@ fn run_workload_case(
     // page faults rather than the code -- and the provider is a property of the
     // workload, not of the compiler.
     let provider = provider_for(case);
-    let defines: &[&str] = match provider {
-        hir::Memory::ReferenceCounting => &["-DNTS_PROVIDER_RC"],
-        hir::Memory::NoGc => &[],
-        hir::Memory::HostGc => bail!("NTS2001: native C/LLVM benchmarks decline HostGc"),
-    };
+    if provider == hir::Memory::HostGc {
+        bail!("NTS2001: native C/LLVM benchmarks decline HostGc");
+    }
+    let defines = compile_flags::provider(provider);
     // Every case counts references now, so the row says its name and not
     // `name (rc)`: a suffix every row carried would distinguish nothing.
     let shown = name.to_owned();

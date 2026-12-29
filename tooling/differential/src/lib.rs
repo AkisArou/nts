@@ -2617,7 +2617,9 @@ fn build_native(
         defines.push("-DNTS_POISON=1");
     }
     if counted {
-        defines.push("-DNTS_PROVIDER_RC");
+        defines.extend(nts_codegen_common::compile_flags::provider(
+            hir::Memory::ReferenceCounting,
+        ));
     }
     // See `address_sanitized`. The runtime's objects are cached under their
     // flags, so a sanitized check never links an unsanitized runtime.
