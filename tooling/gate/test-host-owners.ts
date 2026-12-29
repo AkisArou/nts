@@ -20,6 +20,7 @@ export const HOST_READ_OWNERS: Readonly<Record<string,{reason:string;kinds:reado
   'tooling/gate/affinity/main.ts':{reason:'Affinity command forwards the explicitly owned gate tree-lock descriptor across scope entry.',kinds:['environment']},
   'tooling/gate/host-environment.ts':{reason:'Canonical host capability selection and owned child temporary handoffs; no image preparation.',kinds:['environment']},
   'tooling/gate/canonical-environment.ts':{reason:'Canonical environment construction and named production capabilities.',kinds:['environment','clock']},
+  'tooling/gate/lean-process.ts':{reason:'Its own process restarting lean: the launcher environment it was started with, the compile cache added, and its one-start restart marker, removed before any child.',kinds:['environment']},
   'tooling/differential/oracle-seal/main.ts':{reason:'Immutable run-seal authentication and its hit telemetry; no clock value decides a seal verdict.',kinds:['clock']},
   'tooling/gate/test-host-bootstrap.ts':{reason:'Adversarial launcher input goes through the allowlist before grants enter a test worker.',kinds:['environment']},
   'tooling/gate/test-environment.ts':{reason:'Fixture allowlist, private state and named handoffs.',kinds:['environment']},

@@ -79,6 +79,7 @@ import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
 import { ownedProcessGroup } from "./process-group.ts";
 import { describeHolderRows, memoryHolders, type HeldJob, type MemoryHolders } from "./memory-holders.ts";
 import { placeScopedOom, PRIORITIES, priorityOf, rankForOom, rankOfSlice, type Priority } from "./ranks.ts";
+import { leanProcess } from "./lean-process.ts";
 
 const RANKS = PRIORITIES.join("|");
 /** The status's rank column: as wide as the longest rank's name. */
@@ -87,6 +88,8 @@ const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--memory-max <N|8
   + "       node tooling/gate/admit.ts --status [--json]";
 /** How many times the machine's OOM killer may end one command before it ends as infrastructure. */
 export const MACHINE_KILL_RUNS = 2;
+/** admit.ts's heap limit: its own heap holds about 8 MiB while it waits or supervises (lean-process.ts). */
+export const ADMIT_HEAP_FLAGS = ["--max-old-space-size=64"] as const;
 const SIGNAL_CODE: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
 const ENTER_RANK = "--exec-in-rank";
 const ENTRY = fileURLToPath(import.meta.url);
@@ -653,6 +656,8 @@ function status(argv: readonly string[]): void {
 }
 
 runAsCommand(import.meta.url, async () => {
+  // A waiting admit.ts holds the line's place for minutes to hours: it runs lean (lean-process.ts).
+  leanProcess(import.meta.url, ADMIT_HEAP_FLAGS);
   try { return await main(process.argv.slice(2)); }
   catch (error: unknown) {
     say(`${error instanceof MeasurementBusy ? "" : "admit: "}${error instanceof Error ? error.message : String(error)}`);

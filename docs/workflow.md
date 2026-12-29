@@ -3204,6 +3204,14 @@ the tooling strict checker owns the source's type checking.
     A second such kill is recorded and ends with the command's status, as
     does a kill at its own limit. `admit.ts --status` shows the last day's
     retries.
+  - `admit.ts` itself waits and watches for hours, so it runs lean
+    (`lean-process.ts`): started without them, it replaces itself, keeping
+    its pid, with Node's compile cache (the canonical environment's, unless
+    its launcher named one), a 1 MiB young generation, one V8 helper thread
+    and a 64 MiB heap limit. From the cache it never loads the type
+    stripper; a start that had to strip a changed file keeps it in the cache
+    and starts once more. `lean-process.test.ts` bounds what its closure
+    holds.
   - The full check's controller admits each measured run in the line at its
     rank before the run's slice exists (`measure-command.ts`), and its start
     registers the run as one started job under its kind's key
