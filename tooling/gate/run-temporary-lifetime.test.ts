@@ -1,4 +1,4 @@
-import { testUserManager, spawnTestUnit, startTestUnit } from "./test-unit.ts";
+import { accountingHolder, testUserManager, spawnTestUnit, startTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {randomUUID} from 'node:crypto';
@@ -452,7 +452,13 @@ test('a user manager lost after readiness still drains the live outsider and rep
     await assert.rejects(held.completion!,UserBusUnreachableError,'the monitor reports the outage typed through the joined completion');
   }finally{
     if(held.env)for(const [key,value] of Object.entries(saved))if(value===undefined)delete held.env[key];else held.env[key]=value;
-    if(held.unit)testUserManager('systemctl', ['stop',held.unit], { env:held.env });
+    if(held.unit){
+      const show=(property:string)=>testUserManager('systemctl',['show',held.unit!,'-p',property,'--value'],{env:held.env}).stdout.trim();
+      // The lost monitor could not release the slice that keeps its unit loaded.
+      const holder=accountingHolder(show('Description'));
+      for(const unit of [held.unit,holder])testUserManager('systemctl', ['stop',unit], { env:held.env });
+      await waitFor('systemd to forget the unit',()=>show('LoadState')==='not-found');
+    }
   }
 });
 for(const mode of ['green','red','signal','forced','force-copy'] as const)test(`the real unit's ${mode} exit removes tmp and preserves red diagnostics`,async t=>{

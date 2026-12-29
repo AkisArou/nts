@@ -68,6 +68,9 @@ export function testUserManager(command:UserManagerCommand,args:readonly string[
     spawnTest(file,argv,{env,encoding:'utf8'},[file,...argv].join(' ')));
 }
 
+/** The empty slice that keeps a fixture unit loaded for its accounting
+ * (retainAccounting), by the unit's Description. */
+export const accountingHolder=(owner:string):string=>'ntsfixturecpu'+owner.slice(-36).replaceAll('-','')+'.slice';
 type UnitAllowance={seconds:number;reason:string};
 type UnitOptions={cpuAllowance?:UnitAllowance;maxBuffer?:number;niceReason?:string};
 type UnitLaunch={unit:string;owner:string;callingUnit:string;holder:string;waits:boolean;noBlock:boolean;args:readonly string[];cpuSeconds:number};
@@ -88,7 +91,7 @@ function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined,nic
   const callingUnit=requireOwnUnit(),slice=unitSlice(options);
   // A missing slice the unit names would be created implicitly and outlive the test.
   if(slice!==undefined)requirePlacement(slice,'join');
-  const holder='ntsfixturecpu'+owner.slice(-36).replaceAll('-','')+'.slice';
+  const holder=accountingHolder(owner);
   const waits=scope||options.includes('--wait')||options.includes('--pipe');
   // Waiting for the launch client is separate from the unit's lifetime.
   // The manager stops the fixture even if the caller and its client die.
