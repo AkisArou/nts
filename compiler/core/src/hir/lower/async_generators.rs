@@ -42,7 +42,7 @@ use super::suspended_bodies::AsyncResult;
 use super::{
     Absent, BinOp, BlockId, Callee, Copy, Diagnostic, Facts, Func, FuncBuilder, GeneratorKind,
     HirType, Layout, LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NO_FOREIGN, NodeId,
-    OpKind, Origin, Param, ParamShape, Shared, Terminator, TypeId, ValueId,
+    OpKind, Origin, Param, ParamShape, Shared, Terminator, TypeId, TypeKind, ValueId, provided,
 };
 use crate::hir::suspend::{
     FIELD_HEAD, FIELD_KIND, FIELD_SENT, FIELD_STATE, FIELD_STEP_RESULT, FIELD_TAIL, FIELD_YIELDED,
@@ -541,6 +541,15 @@ impl FuncBuilder<'_> {
         };
         let origin = self.origin(id);
         let element = match element {
+            // `x: number | Promise<number>` is held erased, and awaited is one
+            // representation whichever it was.
+            Some((value, operand))
+                if self.values[value.0 as usize].ty == HirType::Erased
+                    && yields != HirType::Erased
+                    && self.awaits_only(operand, &yields) =>
+            {
+                self.push(OpKind::unerase(value), yields.clone(), origin)
+            }
             Some((value, operand)) if self.yields_something() => {
                 self.coerce(value, &yields, operand)?
             }
@@ -549,6 +558,26 @@ impl FuncBuilder<'_> {
             _ => self.push(crate::hir::zero_of(&yields), yields, origin),
         };
         self.answer_with_an_element(id, element, |this, sent| this.throw_erased(id, sent))
+    }
+
+    /// Whether every arm of an operand's union, awaited, is held as `want`.
+    fn awaits_only(&self, operand: NodeId, want: &HirType) -> bool {
+        let Some(TypeKind::Union(arms)) = self
+            .snapshot
+            .node_types
+            .get(&operand)
+            .map(|ty| self.after_substitution(*ty))
+            .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+            .map(|record| &record.kind)
+        else {
+            return false;
+        };
+        arms.iter().all(|arm| {
+            let settled = (provided(self.snapshot, *arm) == Some("Promise"))
+                .then(|| self.snapshot.type_arguments.get(arm)?.first().copied())
+                .flatten();
+            self.represent(settled.unwrap_or(*arm)).as_ref() == Some(want)
+        })
     }
 
     /// Whether the generator's element is one a consumer can read, rather than

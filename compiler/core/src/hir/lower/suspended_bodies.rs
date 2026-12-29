@@ -641,6 +641,24 @@ impl FuncBuilder<'_> {
             .children(id)
             .first()
             .ok_or_else(|| self.unsupported(id, "an `await` of nothing"))?;
+        // `await null` and `await undefined` wait a microtask and answer what
+        // they were given, which no promise need be made to hold.
+        let absence = if self.kind_of(operand) == Some(syntax::NULL_KEYWORD) {
+            Some(OpKind::ConstNull)
+        } else {
+            self.is_the_undefined_literal(operand)
+                .then_some(OpKind::ConstUndefined)
+        };
+        if let Some(absence) = absence {
+            let origin = self.origin(id);
+            self.await_nothing(&origin);
+            let wanted = self
+                .contextual_type(id, 0)
+                .or_else(|| self.expecting.clone())
+                .filter(HirType::is_managed)
+                .unwrap_or(HirType::Erased);
+            return self.absent_at(absence, Some(wanted), id);
+        }
         let promise = self.lower_expression(operand)?;
         // **`await 1` is legal and means `Promise.resolve(1)`**, which is a
         // suspension of one tick rather than none. This used to refuse rather
