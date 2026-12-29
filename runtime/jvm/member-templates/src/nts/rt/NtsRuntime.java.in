@@ -2294,4 +2294,18 @@ public final class NtsRuntime {
         return ref instanceof NtsPresence
             && ((((NtsPresence) ref).@@PRESENCE_MEMBER@@() >>> index) & 1) != 0;
     }
+
+    /**
+     * {@code nts_presence_set} and {@code nts_presence_clear} on a receiver
+     * known only by an interface its class fits. One that carries no bits is
+     * asked about none.
+     */
+    public static void presenceMark(Object ref, int index, boolean present) {
+        if (ref instanceof NtsPresence) {
+            NtsPresence held = (NtsPresence) ref;
+            int bit = 1 << index;
+            int bits = held.@@PRESENCE_MEMBER@@();
+            held.@@PRESENCE_STORE@@(present ? bits | bit : bits & ~bit);
+        }
+    }
 }

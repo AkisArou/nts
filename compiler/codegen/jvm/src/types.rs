@@ -714,6 +714,9 @@ pub const PRESENCE_INTERFACE: &str = "nts/rt/NtsPresence";
 /// one level over.
 pub const PRESENCE_MEMBER: &str = crate::generated_members::PRESENCE_MEMBER;
 
+/// The other half of [`PRESENCE_INTERFACE`], for a write through an interface.
+pub const PRESENCE_STORE: &str = crate::generated_members::PRESENCE_STORE;
+
 /// The shared storage under [`MAP`] and [`SET`]: an insertion-ordered
 /// `SameValueZero` table, and the owner of every helper that does not care which
 /// of the two it was handed.

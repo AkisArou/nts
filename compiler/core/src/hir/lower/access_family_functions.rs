@@ -838,6 +838,13 @@ fn converted(
     // keeps `writableHighWaterMark` as an `NtsValue` and its getter suppliers
     // return `double`, and a `Convert` there was C that does not compile.
     let kind = if *to == HirType::Erased {
+        // A supplier whose own type is `boolean` answers for an optional one,
+        // and has no null for the absence to be.
+        let absent = if crate::hir::tags::payload_is_a_reference(from) {
+            absent
+        } else {
+            Absent::Impossible
+        };
         OpKind::Erase {
             value,
             absent,

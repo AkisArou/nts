@@ -694,6 +694,28 @@ fn declare_presence(
         "()I",
         Some(rendered),
     );
+    let class = types::class_name(package, layout);
+    let mut code = Code::new(vec![VType::Object(class.clone()), VType::Integer], 2);
+    code.load(origin, Kind::Ref, 0);
+    code.load(origin, Kind::Int, 1);
+    code.put_field(origin, pool, &class, types::PRESENCE, "I");
+    code.ret(origin, None);
+    let rendered = code.finish(pool).map_err(|error| {
+        Diagnostic::error(
+            "NTS4008",
+            format!(
+                "the presence writer for `{}` could not be written: {error}",
+                layout.name
+            ),
+            origin.location,
+        )
+    })?;
+    builder.method(
+        access::PUBLIC,
+        types::PRESENCE_STORE,
+        "(I)V",
+        Some(rendered),
+    );
     Ok(())
 }
 

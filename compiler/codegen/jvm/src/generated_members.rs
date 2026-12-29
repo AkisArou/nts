@@ -7,6 +7,7 @@ pub const NAME: &str = "¢nts$name";
 pub const CLASS_NAME: &str = "¢nts$class";
 pub const PRESENCE: &str = "¢nts$presence";
 pub const PRESENCE_MEMBER: &str = "¢nts$presenceGet";
+pub const PRESENCE_STORE: &str = "¢nts$presenceSet";
 pub const ENV_MEMBER: &str = "¢nts$env";
 pub const BIND_LANE: &str = "¢nts$bindLane";
 pub const LANE: &str = "¢nts$lane";
@@ -111,6 +112,7 @@ pub const SPECIMENS: &[&str] = &[
     "¢nts$class",
     "¢nts$presence",
     "¢nts$presenceGet",
+    "¢nts$presenceSet",
     "¢nts$env",
     "¢nts$bindLane",
     "¢nts$lane",
@@ -138,6 +140,7 @@ pub const JAVA_TOKENS: &[(&str, &str)] = &[
     ("@@CLASS_NAME@@", CLASS_NAME),
     ("@@PRESENCE@@", PRESENCE),
     ("@@PRESENCE_MEMBER@@", PRESENCE_MEMBER),
+    ("@@PRESENCE_STORE@@", PRESENCE_STORE),
     ("@@ENV_MEMBER@@", ENV_MEMBER),
     ("@@BIND_LANE@@", BIND_LANE),
     ("@@LANE@@", LANE),

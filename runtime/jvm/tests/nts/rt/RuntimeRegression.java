@@ -2331,6 +2331,14 @@ public final class RuntimeRegression {
         carrier.bits = 0x80000000;
         expect("the top bit is readable", NtsRuntime.presenceHas(carrier, 31), true);
 
+        NtsRuntime.presenceMark(carrier, 2, true);
+        expect("a marked bit is set", NtsRuntime.presenceHas(carrier, 2), true);
+        expect("and its neighbours kept", NtsRuntime.presenceHas(carrier, 31), true);
+        NtsRuntime.presenceMark(carrier, 2, false);
+        expect("a bit taken back is clear", NtsRuntime.presenceHas(carrier, 2), false);
+        NtsRuntime.presenceMark(new Plain(7), 0, true);
+        NtsRuntime.presenceMark(null, 0, true);
+
         expect("null is false", NtsRuntime.presenceHas(null, 0), false);
         expect("a boxed number is false", NtsRuntime.presenceHas(Double.valueOf(1), 0), false);
         expect("a string is false", NtsRuntime.presenceHas("port", 0), false);
@@ -2357,5 +2365,6 @@ public final class RuntimeRegression {
     private static final class Carrier implements NtsPresence {
         int bits;
         @Override public int ¢nts$presenceGet() { return bits; }
+        @Override public void ¢nts$presenceSet(int value) { bits = value; }
     }
 }

@@ -49,4 +49,10 @@ package nts.rt;
 public interface NtsPresence {
     /** This object's presence word, one bit per optional property, base-first. */
     int ¢nts$presenceGet();
+
+    /**
+     * Replace it. What a write through an interface needs: the receiver is any
+     * class that fits the interface, so there is no one owner of the field.
+     */
+    void ¢nts$presenceSet(int bits);
 }

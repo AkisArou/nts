@@ -6,6 +6,7 @@
     "CLASS_NAME": "¢nts$class",
     "PRESENCE": "¢nts$presence",
     "PRESENCE_MEMBER": "¢nts$presenceGet",
+    "PRESENCE_STORE": "¢nts$presenceSet",
     "ENV_MEMBER": "¢nts$env",
     "BIND_LANE": "¢nts$bindLane",
     "LANE": "¢nts$lane",

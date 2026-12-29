@@ -29,6 +29,11 @@
       "key": "none"
     },
     {
+      "rust": "PRESENCE_STORE",
+      "stem": "presenceSet",
+      "key": "none"
+    },
+    {
       "rust": "ENV_MEMBER",
       "stem": "env",
       "key": "none"

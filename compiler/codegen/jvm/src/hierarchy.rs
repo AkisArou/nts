@@ -670,6 +670,8 @@ pub fn holds_presence(package: &str, program: &JvmProgram<'_>, layout: &Layout) 
         return false;
     }
     let wanted = crate::types::class_name(package, layout);
+    let is_wanted =
+        |held: &Layout| crate::types::class_name(package, root(program, held)) == wanted;
     for func in &program.funcs {
         for op in &func.values {
             let nts_core::hir::OpKind::Call { callee, args, .. } = &op.kind else {
@@ -689,16 +691,33 @@ pub fn holds_presence(package: &str, program: &JvmProgram<'_>, layout: &Layout) 
             else {
                 continue;
             };
-            if program
-                .layout(id)
-                .map(|held| crate::types::class_name(package, root(program, held)))
-                == Some(wanted.clone())
+            let Some(asked) = program.layout(id) else {
+                continue;
+            };
+            if is_wanted(asked)
+                || presence_by_interface(program, asked)
+                    && program
+                        .layouts
+                        .iter()
+                        .any(|held| is_wanted(held) && fits(program, asked, held))
             {
                 return true;
             }
         }
     }
     false
+}
+
+/// Whether a value of `layout` is referred to as an interface, so that its
+/// presence bits are reached through `NtsPresence` rather than as a field.
+#[must_use]
+pub fn presence_by_interface(program: &JvmProgram<'_>, layout: &Layout) -> bool {
+    program.is_split(layout) || is_interface(program, layout)
+}
+
+/// Whether a value of `held` can be where `face` is declared.
+fn fits(program: &JvmProgram<'_>, face: &Layout, held: &Layout) -> bool {
+    program.member(face, held) || held.interfaces.iter().any(|id| face.types.contains(id))
 }
 
 /// Is this layout emitted as a JVM *interface* rather than as a class?

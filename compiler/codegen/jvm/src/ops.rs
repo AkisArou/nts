@@ -8757,6 +8757,12 @@ impl Emitter<'_> {
             self.shape.package,
             crate::hierarchy::root(self.program, layout),
         );
+        // A value referred to as an interface is any class that fits it, so no
+        // class owns the field to name. A new object is its own class.
+        let by_interface = crate::hierarchy::presence_by_interface(self.program, layout);
+        if by_interface && !name.starts_with("nts_presence_init") {
+            return self.presence_through_an_interface(code, pool, name, [*object, *index], origin);
+        }
         let field = types::PRESENCE;
         match name {
             "nts_presence_has" | "nts_presence_has_fn" => {
@@ -8770,6 +8776,9 @@ impl Emitter<'_> {
             }
             "nts_presence_init" | "nts_presence_init_fn" => {
                 self.load(code, pool, *object)?;
+                if by_interface {
+                    code.check_cast(origin, pool, &owner);
+                }
                 code.dup(origin);
                 code.get_field(origin, pool, &owner, field, "I");
                 // A mask, not an index: every optional property a class
@@ -8810,6 +8819,33 @@ impl Emitter<'_> {
                 &format!("`{other}`, which is not a presence helper"),
             )),
         }
+    }
+
+    /// [`Self::presence`] of a value that any class fitting an interface can
+    /// be: asked of the value through `NtsPresence`.
+    fn presence_through_an_interface(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        name: &str,
+        [object, index]: [ValueId; 2],
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        self.load(code, pool, object)?;
+        self.load(code, pool, index)?;
+        if name.starts_with("nts_presence_has") {
+            let helper = "presenceHas";
+            code.invoke_static(origin, pool, RUNTIME, helper, "(Ljava/lang/Object;I)Z");
+            return Ok(Placed::OnStack);
+        }
+        code.const_int(
+            origin,
+            pool,
+            i32::from(name.starts_with("nts_presence_set")),
+        );
+        let helper = "presenceMark";
+        code.invoke_static(origin, pool, RUNTIME, helper, "(Ljava/lang/Object;IZ)V");
+        Ok(Placed::Stored)
     }
 
     /// `invokevirtual` on the function type's abstract declaration.
