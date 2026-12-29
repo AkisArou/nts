@@ -9,7 +9,10 @@ test("every JVM launcher shares the no-perfdata policy", () => {
   assert.ok(VM_FLAGS.includes("-XX:-UsePerfData"));
   assert.ok(FLAGS.includes("-XX:-UsePerfData"));
   assert.deepEqual(vmToolFlags("/jdk/bin/java"), ["-XX:-UsePerfData"]);
-  for (const tool of ["javac", "javap", "jar", "jmod"]) {
+  for (const tool of ["javac", "javap"]) {
+    assert.deepEqual(vmToolFlags(`/jdk/bin/${tool}`), ["-J-XX:-UsePerfData", "-J-XX:TieredStopAtLevel=1"]);
+  }
+  for (const tool of ["jar", "jmod"]) {
     assert.deepEqual(vmToolFlags(`/jdk/bin/${tool}`), ["-J-XX:-UsePerfData"]);
   }
   for (const tool of ["d8", "r8", "apksigner"]) {

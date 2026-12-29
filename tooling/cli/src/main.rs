@@ -5777,7 +5777,7 @@ fn compile_java_roots(
     // package contributes is what calls into them -- the emitted classes do
     // not, since nothing in HIR can name a type this compiler did not read.
     classpath.extend(depends.iter().map(ToString::to_string));
-    let mut javac = nts_codegen_jvm::toolchain::command("javac");
+    let mut javac = nts_codegen_jvm::toolchain::project_javac();
     javac
         .arg("--release")
         .arg("8")
@@ -6831,7 +6831,7 @@ fn package_runnable_jar(
     let runtime = out.join(RUNTIME_JAR);
     let built = staged.join("classes");
     std::fs::create_dir_all(&built).with_context(|| format!("creating {built}"))?;
-    let mut javac = nts_codegen_jvm::toolchain::command("javac");
+    let mut javac = nts_codegen_jvm::toolchain::project_javac();
     javac
         .arg("--release")
         .arg("8")
