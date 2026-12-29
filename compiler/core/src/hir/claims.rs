@@ -30,7 +30,8 @@
 //!     primitive's text;
 //!   - every other use needs the narrow representation, and its tag is
 //!     tested just before that use, so a value nothing narrow uses never
-//!     stops.
+//!     stops. A store into a slot is such a use, and stays one where
+//!     `scalarize` made the slot a value ([`Licence::StoredClaim`]).
 //!
 //!   Any other tag stops by name, where it is used.
 //!
@@ -147,7 +148,7 @@ pub(crate) fn claimed_read(func: &Func, value: ValueId) -> Option<ValueId> {
     match func.value(value).kind {
         OpKind::Unerase {
             value: read,
-            licence: Licence::CollectionClaim,
+            licence: Licence::CollectionClaim | Licence::StoredClaim,
             ..
         } => Some(read),
         _ => None,
@@ -160,7 +161,7 @@ pub(crate) const fn is_claim(op: &OpKind) -> bool {
     matches!(
         op,
         OpKind::Unerase {
-            licence: Licence::CollectionClaim,
+            licence: Licence::CollectionClaim | Licence::StoredClaim,
             ..
         }
     )
@@ -459,11 +460,23 @@ fn proved(func: &mut Func, claim: ValueId) -> usize {
 /// A claim no proof licensed: its uses take the read's own payload, and only
 /// those that need the narrow representation test its tag, where they stand.
 fn unproved(func: &mut Func, claim: ValueId) {
-    let OpKind::Unerase { value: read, .. } = func.value(claim).kind else {
+    let OpKind::Unerase {
+        value: read,
+        licence,
+        ..
+    } = func.value(claim).kind
+    else {
         unreachable!("a claim is an unerase")
     };
     let ty = func.value(claim).ty.clone();
     let tag = claimed_tag(&ty).expect("lowering claims only a tagged representation");
+    if licence == Licence::StoredClaim {
+        if let Some(at) = position_of(func, claim) {
+            let (projected, _) = project(func, read, &ty, tag, Use::Other, at);
+            replace_uses(func, claim, projected);
+        }
+        return;
+    }
     // The uses that answer for any tag take the read itself.
     let users: Vec<ValueId> = func
         .blocks
@@ -556,6 +569,14 @@ fn ask_keyed_calls(func: &mut Func, key: ValueId) {
             }
         }
     }
+}
+
+/// The block that holds the operation `id`, and its position there.
+fn position_of(func: &Func, id: ValueId) -> Option<(BlockId, usize)> {
+    func.blocks.iter().enumerate().find_map(|(at, block)| {
+        let position = block.ops.iter().position(|&op| op == id)?;
+        Some((block_id(at), position))
+    })
 }
 
 /// The first remaining use of `claim`: its block, its position there (the

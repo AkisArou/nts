@@ -1168,6 +1168,11 @@ pub enum Licence {
     /// (`docs/language/types.md#decisions`). Raw HIR only; preparation
     /// resolves every claim before a backend sees the program.
     CollectionClaim,
+    /// A [`Self::CollectionClaim`] stored into a field that `scalarize` made a
+    /// value. A slot holds its own type, so an unproved claim is tested where
+    /// it was stored and not where the field is read, whose uses lowering
+    /// typed as the slot's.
+    StoredClaim,
 }
 
 /// A parameter a bridge receives as a boxed record's pointer: its index among

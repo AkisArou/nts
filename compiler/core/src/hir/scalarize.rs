@@ -586,6 +586,7 @@ impl Taking<'_> {
                     field,
                     value,
                 } if object == self.object => {
+                    let value = Self::held(func, &mut kept, value);
                     if let Some(values) = current.as_mut() {
                         values[field as usize] = value;
                     }
@@ -615,6 +616,23 @@ impl Taking<'_> {
         current
     }
 
+    /// `value` as a field of its type holds it: a claim is tested where it is
+    /// stored ([`super::Licence::StoredClaim`]).
+    fn held(func: &mut Func, kept: &mut Vec<ValueId>, value: ValueId) -> ValueId {
+        let mut op = func.values[value.0 as usize].clone();
+        let OpKind::Unerase {
+            licence: licence @ super::Licence::CollectionClaim,
+            ..
+        } = &mut op.kind
+        else {
+            return value;
+        };
+        *licence = super::Licence::StoredClaim;
+        let id = push_value(func, op);
+        kept.push(id);
+        id
+    }
+
     /// The value a constructor's store puts in `field`, as the field holds
     /// it: a call may pass an `i32` where the parameter, and the field it is
     /// stored in, is a `double`.
@@ -628,7 +646,9 @@ impl Taking<'_> {
     ) -> ValueId {
         let ty = self.fields[field as usize].clone();
         let id = match source {
-            Stored::Argument(at) if func.values[args[at].0 as usize].ty == ty => return args[at],
+            Stored::Argument(at) if func.values[args[at].0 as usize].ty == ty => {
+                return Self::held(func, kept, args[at]);
+            }
             Stored::Argument(at) => self.value(func, OpKind::Convert(args[at]), ty),
             Stored::Constant(kind, written) => self.value(func, kind, written),
         };

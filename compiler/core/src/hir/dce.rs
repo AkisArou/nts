@@ -160,6 +160,11 @@ pub(super) fn has_effects(op: &Op) -> bool {
         OpKind::ObjcClass { .. } | OpKind::ObjcSelector { .. } => false,
         // Erasing, reading a tag and unerasing are all pure: they read one
         // value and produce another. Dead ones go, like any other computation.
+        // A stored claim's test may stop the program, whoever reads the value.
+        OpKind::Unerase {
+            licence: super::Licence::StoredClaim,
+            ..
+        } => true,
         OpKind::Erase { .. } | OpKind::TagOf { .. } | OpKind::Unerase { .. } => false,
         // Asking what class a value is reads one word and compares it. A dead
         // `instanceof` is a dead comparison.
