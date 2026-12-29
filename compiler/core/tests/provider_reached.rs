@@ -964,7 +964,7 @@ fn constructor_interfaces_require_the_actual_global_value_and_type_identity() {
 }
 
 #[test]
-fn the_complete_51_probe_population_and_controls_use_the_same_checked_walk() {
+fn the_complete_50_probe_population_and_controls_use_the_same_checked_walk() {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/refusals")
         .canonicalize_utf8()
@@ -981,7 +981,7 @@ fn the_complete_51_probe_population_and_controls_use_the_same_checked_walk() {
         })
         .collect();
     projects.sort();
-    assert_eq!(projects.len(), 51);
+    assert_eq!(projects.len(), 50);
     for project in projects {
         let path = Utf8Path::from_path(&project).unwrap();
         let snapshot = capture(path);

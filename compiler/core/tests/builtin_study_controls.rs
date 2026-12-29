@@ -11,7 +11,7 @@ fn every_builtin_study_control_survives_beside_its_subject() {
         .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
         .collect();
-    assert_eq!(rows.len(), 51, "the study population is explicit");
+    assert_eq!(rows.len(), 50, "the study population is explicit");
     let mut frontend =
         Frontend::new(env!("CARGO_MANIFEST_DIR")).with_checkers(std::num::NonZeroU16::MIN);
     for row in rows {

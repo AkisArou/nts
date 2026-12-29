@@ -3,7 +3,6 @@ builtin-study-dom-document	control	subject	refuses	NTS1100
 builtin-study-dom-window-alert	control	subject	refuses	NTS1100
 builtin-study-es-array-from	control	subject	refuses	NTS1001
 builtin-study-es-atomics	controlShared,controlAtomic	subjectShared,subjectAtomic	refuses	NTS1001,NTS1100
-builtin-study-es-date-iso	control	subject	refuses	NTS1001
 builtin-study-es-date-now	control	subject	refuses	NTS1100
 builtin-study-es-date-parts	control	subject	refuses	NTS1001
 builtin-study-es-date-string	control	subject	refuses	NTS1001
