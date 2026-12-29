@@ -275,6 +275,7 @@ impl FuncBuilder<'_> {
             return self.lower_table_literal(id, ty.clone(), &key);
         }
         let (member_owner, erase_afterwards) = self.literal_object_type(id, ty)?;
+        self.check_the_other_members(id, member_owner)?;
         let type_id = self.as_its_own_record(id, member_owner)?;
         let ty = HirType::Managed(ManagedType::Object(type_id));
         let layout = self.layout_of(id, type_id)?;

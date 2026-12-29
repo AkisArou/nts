@@ -14,24 +14,44 @@
 //! A member that states an index signature and no names is a table, and the
 //! literal is built as one.
 
-use super::{FuncBuilder, HirType, ManagedType, NodeId, TypeId, TypeKind, interfaces, syntax};
+use super::{
+    Diagnostic, FuncBuilder, HirType, Layout, ManagedType, MemberKind, NodeId, PropertyKey, TypeId,
+    TypeKind, interfaces, syntax,
+};
 use crate::hir::instantiate::mentions_a_parameter;
 use nts_semantic_schema::{DeclarationModifiers, LiteralValue, PropertyRecord, SignatureRecord};
 
 /// How far out a literal's destination is looked for.
 const DEPTH: u32 = 16;
 
+/// Whether a value of the type is a primitive, which no object type holds.
+const fn is_primitive(kind: &TypeKind) -> bool {
+    matches!(
+        kind,
+        TypeKind::Void
+            | TypeKind::Undefined
+            | TypeKind::Null
+            | TypeKind::Boolean
+            | TypeKind::Number
+            | TypeKind::BigInt
+            | TypeKind::String
+            | TypeKind::Symbol
+            | TypeKind::UniqueSymbol
+            | TypeKind::Literal(_)
+    )
+}
+
 impl FuncBuilder<'_> {
     /// The object member of the union `id`, an object literal, is written as.
     ///
-    /// The member that declares every key the literal writes, and whose
-    /// literal-typed properties admit what the literal gives them, as
-    /// TypeScript tells a discriminated union's members apart. **Declares, not
-    /// equals**: a literal may omit an optional property.
+    /// The member that declares every key the literal writes, whose required
+    /// keys it writes, and whose properties hold what it gives them, by the
+    /// checker's types: TypeScript tells the members apart the same way.
     ///
-    /// One member or none. Where two fit, the literal is both, and choosing
-    /// one would lay it out as only that one. Two tables held alike are one
-    /// choice.
+    /// A literal several members can be is every one of them, and is read as
+    /// each. It is built as one whose object the others read right
+    /// ([`Self::reads_alike`]). `None` where there is none, which
+    /// [`Self::check_the_other_members`] refuses.
     pub(super) fn contextual_union_member(&self, id: NodeId) -> Option<TypeId> {
         let target = self.destinations(id, 0);
         if target.len() < 2 {
@@ -42,18 +62,124 @@ impl FuncBuilder<'_> {
 
     fn member_written(&self, id: NodeId, target: &[TypeId]) -> Option<TypeId> {
         let fits = self.members_written(id, target);
-        let (&first, rest) = fits.split_first()?;
+        let first = *fits.first()?;
         // A copy of a generic lays its own instance out, never the template
         // every copy shares.
-        if mentions_a_parameter(self.snapshot, first) {
+        if fits
+            .iter()
+            .any(|&member| mentions_a_parameter(self.snapshot, member))
+        {
             return None;
         }
-        (rest.is_empty()
-            || self.held_as_a_table(first).is_some_and(|held| {
-                rest.iter()
-                    .all(|&other| self.held_as_a_table(other).as_ref() == Some(&held))
-            }))
-        .then_some(first)
+        if let Some(held) = self.held_as_a_table(first) {
+            return fits
+                .iter()
+                .all(|&other| self.held_as_a_table(other).as_ref() == Some(&held))
+                .then_some(first);
+        }
+        fits.iter().copied().find(|&member| {
+            fits.iter()
+                .all(|&other| other == member || self.reads_alike(id, member, other))
+        })
+    }
+
+    /// Whether an object the literal `id` builds as `member` can be read as
+    /// `other`, as far as the two types' properties say: what the literal
+    /// writes is where `other` looks for it, and what it does not write reads
+    /// as absent.
+    fn reads_alike(&self, id: NodeId, member: TypeId, other: TypeId) -> bool {
+        let slots = |ty: TypeId| -> Vec<(&PropertyRecord, Option<HirType>)> {
+            self.properties(ty)
+                .iter()
+                .filter(|property| property.kind.is_stored())
+                .map(|property| {
+                    let held = if property.optional {
+                        Some(HirType::Erased)
+                    } else {
+                        self.represent(property.ty)
+                    };
+                    (property, held)
+                })
+                .collect()
+        };
+        let written = self.written_by(id).unwrap_or_default();
+        let writes = |property: &PropertyRecord| {
+            written
+                .iter()
+                .any(|(key, _)| property.name.is_name(key.as_ref()))
+        };
+        let (built, read) = (slots(member), slots(other));
+        built.len() >= read.len()
+            && built
+                .iter()
+                .zip(&read)
+                .all(|((have, held), (want, wanted))| {
+                    if writes(want) {
+                        have.name == want.name && held == wanted
+                    } else {
+                        !writes(have)
+                            && *held == Some(HirType::Erased)
+                            && *wanted == Some(HirType::Erased)
+                    }
+                })
+    }
+
+    /// Refuse the object literal `id`, about to be built as `built`, where
+    /// another member of the union it is written for reads the object
+    /// otherwise than it is: at the layouts themselves, which
+    /// [`Self::reads_alike`] could only expect.
+    pub(super) fn check_the_other_members(
+        &mut self,
+        id: NodeId,
+        built: TypeId,
+    ) -> Result<(), Diagnostic> {
+        let target = self.destinations(id, 0);
+        if target.len() < 2 {
+            return Ok(());
+        }
+        let fits = self.members_written(id, &target);
+        if fits.len() < 2
+            || fits.iter().any(|&member| {
+                self.held_as_a_table(member).is_some()
+                    || mentions_a_parameter(self.snapshot, member)
+                    || !matches!(
+                        self.represent(member),
+                        Some(HirType::Managed(ManagedType::Object(_)))
+                    )
+            })
+        {
+            return Ok(());
+        }
+        let written = self.written_by(id).unwrap_or_default();
+        let layout = self.layout_of(id, built)?;
+        for other in fits {
+            let read = self.layout_of(id, other)?;
+            let bit = |layout: &Layout, key: &PropertyKey| {
+                crate::hir::presence::of(layout, |name| self.keeps_presence(name), key)
+            };
+            let alike = read.fields.iter().enumerate().all(|(at, want)| {
+                let Some(have) = layout.fields.get(at) else {
+                    return false;
+                };
+                let writes =
+                    |name: &PropertyKey| written.iter().any(|(key, _)| name.is_name(key.as_ref()));
+                if writes(&want.name) {
+                    have.name == want.name
+                        && have.ty == want.ty
+                        && bit(&layout, &want.name) == bit(&read, &want.name)
+                } else {
+                    !writes(&have.name) && have.ty == HirType::Erased && want.ty == HirType::Erased
+                }
+            });
+            if !alike {
+                return Err(self.unsupported(
+                    id,
+                    "an object literal that two members of its union can be, which lay out what \
+                     it writes differently, so one object cannot be read as both",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The array the literal `id`, written for a union, is built as: the
@@ -93,51 +219,29 @@ impl FuncBuilder<'_> {
     }
 
     /// Which of `candidates` the object literal `literal` can be: those that
-    /// declare its keys, or, where none does, those that index them.
+    /// declare its keys and hold its values, or, where none does, those that
+    /// index them.
+    ///
+    /// Where the keys fit and no one member holds every value, the literal is
+    /// one of several and which is only known when it runs: `{ kind }`, with
+    /// `kind` an `"a" | "b"`. All of them, then.
     fn members_written(&self, literal: NodeId, candidates: &[TypeId]) -> Vec<TypeId> {
-        let written = self
-            .children(literal)
-            .into_iter()
-            .map(|property| {
-                let parts = self.children(property);
-                let value = match self.kind_of(property) {
-                    // Its keys are its source's.
-                    Some(syntax::SPREAD_ASSIGNMENT) => return None,
-                    Some(syntax::PROPERTY_ASSIGNMENT) => parts.last().copied(),
-                    _ => None,
-                };
-                Some((self.literal_name(*parts.first()?)?, value))
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(written) = written else {
+        let Some(written) = self.written_by(literal) else {
             return Vec::new();
         };
-        let properties = |ty: TypeId| match self
-            .snapshot
-            .types
-            .get(ty.0 as usize)
-            .map(|record| &record.kind)
-        {
-            Some(TypeKind::Object { properties }) => Some(properties),
-            _ => None,
-        };
-        let named: Vec<TypeId> = candidates
+        let mut named: Vec<TypeId> = candidates
             .iter()
             .copied()
-            .filter(|&member| {
-                properties(member).is_some_and(|properties| {
-                    !properties.is_empty()
-                        && written.iter().all(|(key, value)| {
-                            properties
-                                .iter()
-                                .find(|property| property.name.is_name(key.as_ref()))
-                                .is_some_and(|property| {
-                                    value.is_none_or(|value| self.admits_literal(property, value))
-                                })
-                        })
-                })
-            })
+            .filter(|&member| self.declares_what_is_written(member, &written))
             .collect();
+        let holding: Vec<TypeId> = named
+            .iter()
+            .copied()
+            .filter(|&member| self.holds_what_is_written(literal, member, &written, 0))
+            .collect();
+        if !holding.is_empty() {
+            named = holding;
+        }
         if !named.is_empty() || written.is_empty() {
             return named;
         }
@@ -145,7 +249,7 @@ impl FuncBuilder<'_> {
             .iter()
             .copied()
             .filter(|&member| {
-                properties(member).is_some_and(Vec::is_empty)
+                self.properties(member).is_empty()
                     && self.held_as_a_table(member).is_some()
                     && self.indexed(member).is_some_and(|value| {
                         !matches!(
@@ -155,6 +259,203 @@ impl FuncBuilder<'_> {
                     })
             })
             .collect()
+    }
+
+    fn properties(&self, ty: TypeId) -> &[PropertyRecord] {
+        match self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind) {
+            Some(TypeKind::Object { properties }) => properties,
+            _ => &[],
+        }
+    }
+
+    /// The keys the object literal `literal` writes, each with the expression
+    /// that gives its value where one is written beside it. `None` where a key
+    /// is not known here.
+    fn written_by(&self, literal: NodeId) -> Option<Vec<(String, Option<NodeId>)>> {
+        let mut written = Vec::new();
+        for property in self.children(literal) {
+            let parts = self.children(property);
+            let value = match self.kind_of(property) {
+                // Its keys are its source's: the literal's own type has them.
+                Some(syntax::SPREAD_ASSIGNMENT) => return None,
+                Some(syntax::PROPERTY_ASSIGNMENT) => parts.last().copied(),
+                _ => None,
+            };
+            written.push((self.literal_name(*parts.first()?)?, value));
+        }
+        Some(written)
+    }
+
+    /// Whether `member` declares every key of `written`, and `written` has
+    /// every key it requires.
+    fn declares_what_is_written(
+        &self,
+        member: TypeId,
+        written: &[(String, Option<NodeId>)],
+    ) -> bool {
+        let properties = self.properties(member);
+        !properties.is_empty()
+            && written.iter().all(|(key, _)| {
+                properties
+                    .iter()
+                    .any(|property| property.name.is_name(key.as_ref()))
+            })
+            && properties.iter().all(|property| {
+                property.optional
+                    || self.admits_undefined(Some(property.ty))
+                    || written
+                        .iter()
+                        .any(|(key, _)| property.name.is_name(key.as_ref()))
+            })
+    }
+
+    /// Whether each property of `member` can hold what `literal` gives it.
+    fn holds_what_is_written(
+        &self,
+        literal: NodeId,
+        member: TypeId,
+        written: &[(String, Option<NodeId>)],
+        depth: u32,
+    ) -> bool {
+        let own = self
+            .snapshot
+            .node_types
+            .get(&literal)
+            .map_or(&[][..], |&ty| self.properties(ty));
+        written.iter().all(|(key, value)| {
+            let Some(property) = self
+                .properties(member)
+                .iter()
+                .find(|property| property.name.is_name(key.as_ref()))
+            else {
+                return false;
+            };
+            if let Some(value) = value.map(|value| self.through_parentheses(value))
+                && self.kind_of(value) == Some(syntax::OBJECT_LITERAL_EXPRESSION)
+            {
+                return self.literal_can_be(value, property.ty, depth + 1);
+            }
+            // The expression's type is the narrowed one, and the literal's own
+            // property has it where the key is its own value (`{ kind }`).
+            let mut given = value
+                .and_then(|value| self.snapshot.node_types.get(&value).copied())
+                .into_iter()
+                .chain(
+                    own.iter()
+                        .find(|written| written.name.is_name(key.as_ref()))
+                        .map(|written| written.ty),
+                )
+                .peekable();
+            given.peek().is_none() || given.any(|ty| self.can_hold(property.ty, ty, depth + 1))
+        })
+    }
+
+    /// Whether the object literal `literal` can be a `ty`: a nested literal's
+    /// keys count, since one its slot's type does not declare has no storage.
+    fn literal_can_be(&self, literal: NodeId, ty: TypeId, depth: u32) -> bool {
+        let mut members = Vec::new();
+        self.flattened(ty, &mut members);
+        let Some(written) = self.written_by(literal) else {
+            return true;
+        };
+        depth > DEPTH
+            || members.iter().any(|&member| {
+                match self.snapshot.types.get(member.0 as usize).map(|r| &r.kind) {
+                    Some(TypeKind::Object { properties }) if !properties.is_empty() => {
+                        self.declares_what_is_written(member, &written)
+                            && self.holds_what_is_written(literal, member, &written, depth)
+                    }
+                    Some(kind) => !is_primitive(kind),
+                    None => true,
+                }
+            })
+    }
+
+    /// Whether a `to` can hold a `from`, as TypeScript's assignability tells
+    /// members of a union apart. `true` where the kinds do not decide it.
+    fn can_hold(&self, to: TypeId, from: TypeId, depth: u32) -> bool {
+        if to == from || depth > DEPTH {
+            return true;
+        }
+        let kind = |ty: TypeId| self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind);
+        let (Some(wanted), Some(given)) = (kind(to), kind(from)) else {
+            return true;
+        };
+        match (wanted, given) {
+            (TypeKind::Any | TypeKind::Unknown | TypeKind::Evolving, _)
+            | (_, TypeKind::Any | TypeKind::Evolving | TypeKind::Never)
+            | (TypeKind::Undefined | TypeKind::Void, TypeKind::Undefined | TypeKind::Void) => true,
+            (_, TypeKind::Union(members)) => members
+                .iter()
+                .all(|&from| self.can_hold(to, from, depth + 1)),
+            // `boolean` is `true | false`, whichever way it is recorded.
+            (TypeKind::Union(members), TypeKind::Boolean) => {
+                let states = |state: bool| {
+                    members.iter().any(|&member| {
+                        kind(member) == Some(&TypeKind::Literal(LiteralValue::Boolean(state)))
+                    })
+                };
+                states(true) && states(false)
+                    || members.iter().any(|&to| self.can_hold(to, from, depth + 1))
+            }
+            (TypeKind::Union(members), _) => {
+                members.iter().any(|&to| self.can_hold(to, from, depth + 1))
+            }
+            (TypeKind::Literal(wanted), TypeKind::Literal(given)) => wanted == given,
+            (wanted, TypeKind::Literal(given)) if is_primitive(wanted) => {
+                *wanted
+                    == match given {
+                        LiteralValue::Boolean(_) => TypeKind::Boolean,
+                        LiteralValue::Number(_) => TypeKind::Number,
+                        LiteralValue::String(_) => TypeKind::String,
+                        LiteralValue::BigInt(_) => TypeKind::BigInt,
+                    }
+            }
+            (wanted, given) if is_primitive(wanted) && is_primitive(given) => wanted == given,
+            (TypeKind::Object { properties: wanted }, TypeKind::Object { properties: given }) => {
+                wanted.iter().all(
+                    |want| match given.iter().find(|have| have.name == want.name) {
+                        Some(have) => {
+                            (want.optional || !have.optional)
+                                && self.can_hold(want.ty, have.ty, depth + 1)
+                        }
+                        None => want.optional || want.kind != MemberKind::Field,
+                    },
+                )
+            }
+            // `{}` holds every value but the absences.
+            (TypeKind::Object { properties }, given) if is_primitive(given) => {
+                properties.is_empty()
+                    && !matches!(given, TypeKind::Undefined | TypeKind::Void | TypeKind::Null)
+            }
+            (wanted, given) => {
+                !(is_primitive(wanted) || is_primitive(given))
+                    || matches!(
+                        (wanted, given),
+                        (
+                            TypeKind::TemplateLiteral { .. },
+                            TypeKind::String | TypeKind::Literal(_)
+                        ) | (TypeKind::String, TypeKind::TemplateLiteral { .. })
+                            | (TypeKind::Symbol, TypeKind::UniqueSymbol)
+                            | (
+                                TypeKind::TypeParameter { .. }
+                                    | TypeKind::Conditional { .. }
+                                    | TypeKind::IndexedAccess { .. }
+                                    | TypeKind::Intersection(_)
+                                    | TypeKind::Structured,
+                                _
+                            )
+                            | (
+                                _,
+                                TypeKind::TypeParameter { .. }
+                                    | TypeKind::Conditional { .. }
+                                    | TypeKind::IndexedAccess { .. }
+                                    | TypeKind::Intersection(_)
+                                    | TypeKind::Structured
+                            )
+                    )
+            }
+        }
     }
 
     /// `ty`'s representation, where that is a table.
@@ -179,51 +480,6 @@ impl FuncBuilder<'_> {
                 )
             })
             .map(|signature| signature.value)
-    }
-
-    /// Whether `property` can hold what `value` writes: not where its type is
-    /// literals only and `value` is another literal.
-    fn admits_literal(&self, property: &PropertyRecord, value: NodeId) -> bool {
-        let value = self.through_parentheses(value);
-        let is = |literal: &LiteralValue| match (self.kind_of(value), literal) {
-            (
-                Some(syntax::STRING_LITERAL | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL),
-                LiteralValue::String(text),
-            ) => self.node(value).text.as_ref() == Some(text),
-            (Some(syntax::TRUE_KEYWORD), LiteralValue::Boolean(held)) => *held,
-            (Some(syntax::FALSE_KEYWORD), LiteralValue::Boolean(held)) => !*held,
-            (Some(syntax::NUMERIC_LITERAL), LiteralValue::Number(held)) => self
-                .literal_name(value)
-                .and_then(|text| text.parse::<f64>().ok())
-                .is_none_or(|written| written.to_bits() == held.to_bits()),
-            _ => false,
-        };
-        let stated = matches!(
-            self.kind_of(value),
-            Some(
-                syntax::STRING_LITERAL
-                    | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
-                    | syntax::TRUE_KEYWORD
-                    | syntax::FALSE_KEYWORD
-                    | syntax::NUMERIC_LITERAL
-                    | syntax::NULL_KEYWORD
-            )
-        );
-        if !stated {
-            return true;
-        }
-        let kind = |ty: TypeId| self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind);
-        let only = [property.ty];
-        let admitted = match kind(property.ty) {
-            Some(TypeKind::Union(members)) => members.as_slice(),
-            _ => &only,
-        };
-        admitted.iter().any(|&member| match kind(member) {
-            Some(TypeKind::Literal(literal)) => is(literal),
-            Some(TypeKind::Undefined | TypeKind::Void) => false,
-            Some(TypeKind::Null) => self.kind_of(value) == Some(syntax::NULL_KEYWORD),
-            _ => true,
-        })
     }
 
     /// The types the position `id` is written in admits, as the checker states
