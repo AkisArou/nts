@@ -851,7 +851,7 @@ impl FuncBuilder<'_> {
     ///
     /// A union is read at each arm and an intersection at each member. A type
     /// parameter is read **at the copy's argument** inside a copy of its generic
-    /// (`self.sources`), which is the type lowering put there; and outside any copy at
+    /// ([`Self::every_source_of`]), which is the type lowering put there; and outside any copy at
     /// its constraint and at every argument the program's copies bind it to
     /// ([`Hierarchy::parameter_sources`](super::Hierarchy::parameter_sources)). The
     /// polymorphic `this` is read at its class alone ([`Self::class_behind`]'s hop),
@@ -901,8 +901,8 @@ impl FuncBuilder<'_> {
                         pending.extend(*constraint);
                         continue;
                     }
-                    if let Some(source) = self.sources.get(&at) {
-                        pending.push(*source);
+                    if let Some(sources) = self.every_source_of(at) {
+                        pending.extend(sources.into_iter().rev());
                         continue;
                     }
                     if let Some(sources) = self.hierarchy.parameter_sources.get(&at) {

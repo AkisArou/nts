@@ -980,7 +980,7 @@ impl FuncBuilder<'_> {
             .and_then(|signature| self.bound_parameter_types(info.node, signature).ok())
             .unwrap_or_default()
             .into_iter()
-            .map(|(_, ty)| super::absent_of_result(self.snapshot, ty))
+            .map(|(_, ty)| self.parts_of(ty).absent())
             .collect()
     }
 

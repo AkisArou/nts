@@ -2394,6 +2394,7 @@ fn storage(probe: &FuncBuilder<'_>, ty: TypeId) -> Option<HirType> {
         &mut Vec::new(),
         &Representation {
             substitution: &Substitution::default(),
+            sources: &crate::hir::generics::Sources::default(),
             cast_faces: &probe.hierarchy.cast_faces,
         },
     )
@@ -2511,6 +2512,7 @@ fn type_absences_at(probe: &FuncBuilder<'_>, ty: TypeId, depth: u32) -> Option<V
     if depth >= 32 {
         return None;
     }
+    let ty = probe.stated(ty);
     let record = probe.snapshot.types.get(ty.0 as usize)?;
     match &record.kind {
         TypeKind::Any | TypeKind::Unknown | TypeKind::TypeParameter { .. } => None,

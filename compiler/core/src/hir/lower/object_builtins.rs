@@ -290,7 +290,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::String),
             origin,
         );
-        self.pair_of(id, element, [key, read])
+        self.pair_of(id, element, [key, read], None)
     }
 
     /// One pair, `[first, second]`, at the representation its array holds:
@@ -298,13 +298,18 @@ impl FuncBuilder<'_> {
     /// value]`, `Set`'s `[v, v]` or array's `[index, element]`. One builder,
     /// so a pair walked out of a table and a pair written as a literal beside
     /// it are the same object.
+    ///
+    /// `walked` is the table the two were read out of, where they were.
     pub(super) fn pair_of(
         &mut self,
         id: NodeId,
         element: &HirType,
         pair: [ValueId; 2],
+        walked: Option<NodeId>,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
+        let payloads = walked.map_or([None, None], |table| self.table_payloads(table));
+        let pair = pair.into_iter().zip(payloads);
         // **A pair of two like things is an array, not a struct.** `[string,
         // number]` is laid out as an object with two differently typed fields;
         // `[string, string]` is two strings in a row, which is an array of
@@ -322,8 +327,8 @@ impl FuncBuilder<'_> {
                 element.clone(),
                 origin.clone(),
             );
-            for (at, value) in pair.into_iter().enumerate() {
-                let value = self.coerce(value, &slot, id)?;
+            for (at, (value, payload)) in pair.enumerate() {
+                let value = self.out_of_a_table(value, payload.as_ref(), &slot, id)?;
                 #[allow(clippy::cast_precision_loss)]
                 let position = at as f64;
                 let index = self.push(
@@ -353,8 +358,8 @@ impl FuncBuilder<'_> {
         };
         let slots = [first.ty.clone(), second.ty.clone()];
         let built = self.allocate(element.clone(), &origin);
-        for (field, (value, slot)) in (0u32..).zip(pair.into_iter().zip(slots)) {
-            let value = self.coerce(value, &slot, id)?;
+        for (field, ((value, payload), slot)) in (0u32..).zip(pair.zip(slots)) {
+            let value = self.out_of_a_table(value, payload.as_ref(), &slot, id)?;
             self.field_set(built, field, value, &origin);
         }
         Ok(built)

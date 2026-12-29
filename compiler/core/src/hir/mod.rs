@@ -57,6 +57,7 @@ pub mod fold;
 pub mod generics;
 pub mod global_stores;
 pub mod globals;
+mod separate_copies;
 mod widened_arrays;
 use global_stores::{StoreDuty, drop_unread_global_stores};
 pub mod guards;

@@ -1166,7 +1166,7 @@ fn refusing_a_specialized_field_initializer_restores_the_caller_substitution() {
     let [initializer, following] = initializers.as_slice() else {
         panic!("expected both field initializers");
     };
-    std::rc::Rc::make_mut(&mut probe.class_instances).insert(instance.ty, instance.substitution);
+    std::rc::Rc::make_mut(&mut probe.class_instances).insert(instance.ty, instance.clone());
     let caller_type = super::HirType::Managed(super::ManagedType::String);
     probe.substitution.insert(param_ty, caller_type.clone());
 

@@ -117,7 +117,7 @@ pub(super) fn typed_parse(probe: &FuncBuilder<'_>, id: NodeId) -> Option<TypedPa
         _ => return None,
     };
     let text_ty = *probe.snapshot.node_types.get(&text)?;
-    if probe.represent(text_ty) != Some(STRING) || super::admits_absence(probe.snapshot, text_ty) {
+    if probe.represent(text_ty) != Some(STRING) || probe.admits_absence(text_ty) {
         return None;
     }
     let target = *probe.snapshot.node_types.get(&id)?;

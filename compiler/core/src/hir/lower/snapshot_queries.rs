@@ -270,7 +270,7 @@ pub(super) fn named(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<&str> {
 /// looked up in the built-in table and refused ("`Set#size`, which this table
 /// has not"), which is what kept Are We Fast Yet's Havlak, whose `som` library
 /// declares one, from compiling. See [`SemanticSnapshot::provided_name`].
-pub(super) fn provided(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<&str> {
+pub(in crate::hir) fn provided(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<&str> {
     snapshot.provided_name(ty)
 }
 

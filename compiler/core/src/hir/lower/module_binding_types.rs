@@ -3,9 +3,8 @@
 use super::{
     BindingConstant, ClosureInfo, FuncBuilder, HirType, ManagedType, ModuleScope, NodeId, NodeKind,
     VALUELESS_DECLARED_CONST, binding_of, closure_type, compound_operator, declared_literal,
-    declared_once, holds_only_absences, in_a_slot, initialized_before_use, is_scalar,
-    logical_assignment, parse_bigint, parse_handle_constant, reassigned_anywhere,
-    representation_word, syntax,
+    declared_once, in_a_slot, initialized_before_use, is_scalar, logical_assignment, parse_bigint,
+    parse_handle_constant, reassigned_anywhere, representation_word, syntax,
 };
 
 /// Why a module-scope `const` with no initializer -- ambient, since
@@ -521,7 +520,7 @@ pub(super) fn settled_global_type(
                 .snapshot
                 .node_types
                 .get(&name_node)
-                .filter(|ty| holds_only_absences(probe.snapshot, **ty))
+                .filter(|ty| probe.holds_only_absences(**ty))
                 .map(|_| HirType::Erased)
         })
 }

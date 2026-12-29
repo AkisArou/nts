@@ -2,8 +2,8 @@
 
 use super::{
     Absent, BinOp, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeId, OpKind,
-    PropertyKey, SemanticSnapshot, TypeId, TypeKind, ValueId, claimed_reads, describe, named,
-    provided, strict_operator, syntax,
+    PropertyKey, Representation, SemanticSnapshot, TypeId, TypeKind, ValueId, claimed_reads,
+    describe, named, provided, strict_operator, syntax,
 };
 
 /// A short name for a type, for a diagnostic to quote.
@@ -32,25 +32,6 @@ pub(super) enum Absence {
     Undefined,
 }
 
-pub(super) fn holds_only_absences(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
-    let Some(record) = snapshot.types.get(ty.0 as usize) else {
-        return false;
-    };
-    let members = match &record.kind {
-        TypeKind::Union(members) => members.as_slice(),
-        #[expect(
-            clippy::match_same_arms,
-            reason = "keep audited semantic type variants explicit"
-        )]
-        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => std::slice::from_ref(&ty),
-        _ => std::slice::from_ref(&ty),
-    };
-    !members.is_empty()
-        && members
-            .iter()
-            .all(|member| absence_of_member(snapshot, *member).is_some())
-}
-
 pub(super) fn absence_of_member(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<Absence> {
     match snapshot.types.get(ty.0 as usize)?.kind {
         TypeKind::Null => Some(Absence::Null),
@@ -64,15 +45,132 @@ pub(super) fn absence_of_member(snapshot: &SemanticSnapshot, ty: TypeId) -> Opti
     }
 }
 
-/// Whether a value of `ty` may be `null` or `undefined`: an absence itself, or
-/// a union with one among its members.
-pub(super) fn admits_absence(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
-    absence_of_member(snapshot, ty).is_some()
-        || matches!(
-            snapshot.types.get(ty.0 as usize).map(|record| &record.kind),
-            Some(TypeKind::Union(members))
-                if members.iter().any(|member| absence_of_member(snapshot, *member).is_some())
-        )
+/// What a type is made of, seen from one copy of a generic: the types a value
+/// that is there may have, and which absences it may be instead.
+#[derive(Default)]
+pub(super) struct Parts {
+    pub(super) present: Vec<TypeId>,
+    pub(super) null: bool,
+    pub(super) undefined: bool,
+}
+
+impl Parts {
+    pub(super) fn admit_an_absence(&self) -> bool {
+        self.null || self.undefined
+    }
+
+    pub(super) fn are_only_absences(&self) -> bool {
+        self.present.is_empty() && self.admit_an_absence()
+    }
+
+    /// What a null pointer to such a value means, where one absence can be
+    /// meant.
+    pub(super) fn absent(&self) -> Absent {
+        match (self.null, self.undefined) {
+            (true, false) => Absent::Null,
+            (false, true) => Absent::Undefined,
+            _ => Absent::Impossible,
+        }
+    }
+}
+
+/// The parts of `ty`, **the one answer to whether a value may be absent**.
+///
+/// Through a type parameter, what any call sharing this copy gave for it
+/// ([`Sources::every`]; `copy` is `None` outside one): `T` says nothing, and its
+/// representation cannot, since `string` and `string | undefined` are one
+/// pointer, whose copies are told apart by name. A tagged `T` may be absent
+/// either way, whatever it was given: its tag says so where it runs. And through
+/// what a test leaves of a parameter ([`tested_parameter`]): `T & {}` is present,
+/// `T & null` is `null`.
+///
+/// [`Sources::every`]: crate::hir::generics::Sources::every
+pub(super) fn parts_within(
+    snapshot: &SemanticSnapshot,
+    ty: TypeId,
+    copy: Option<&Representation<'_>>,
+) -> Parts {
+    if let Some(copy) = copy
+        && (copy.tags(ty) || copy.pinned(ty).is_some())
+    {
+        let mut parts = Parts::default();
+        for source in copy.sources.every(ty) {
+            if source == ty {
+                parts.present.push(ty);
+                continue;
+            }
+            let given = parts_within(snapshot, source, None);
+            for present in given.present {
+                if !parts.present.contains(&present) {
+                    parts.present.push(present);
+                }
+            }
+            parts.null |= given.null;
+            parts.undefined |= given.undefined;
+        }
+        parts.null |= copy.tags(ty);
+        parts.undefined |= copy.tags(ty);
+        return parts;
+    }
+    let mut parts = Parts::default();
+    match snapshot.types.get(ty.0 as usize).map(|record| &record.kind) {
+        Some(TypeKind::Null) => parts.null = true,
+        Some(TypeKind::Undefined | TypeKind::Void) => parts.undefined = true,
+        Some(TypeKind::Union(members)) => {
+            for member in members {
+                let member = parts_within(snapshot, *member, copy);
+                parts.present.extend(member.present);
+                parts.null |= member.null;
+                parts.undefined |= member.undefined;
+            }
+        }
+        Some(TypeKind::Intersection(members)) => {
+            let parameter = tested_parameter(snapshot, members);
+            let Some(parameter) =
+                parameter.filter(|parameter| copy.is_some_and(|copy| copy.contains_key(parameter)))
+            else {
+                parts.present.push(ty);
+                return parts;
+            };
+            parts = parts_within(snapshot, parameter, copy);
+            for test in members.iter().filter(|member| **member != parameter) {
+                let absence = absence_of_member(snapshot, *test);
+                parts.null &= absence == Some(Absence::Null);
+                parts.undefined &= absence == Some(Absence::Undefined);
+                if absence.is_some() {
+                    parts.present.clear();
+                }
+            }
+        }
+        _ => parts.present.push(ty),
+    }
+    parts
+}
+
+/// The type parameter an intersection is, where everything else in it only says
+/// whether the value is absent: `{}`, `null` or `undefined`.
+///
+/// Nothing in it has a layout, which is what an intersection in general would
+/// have to invent.
+pub(in crate::hir) fn tested_parameter(
+    snapshot: &SemanticSnapshot,
+    members: &[TypeId],
+) -> Option<TypeId> {
+    let kind = |ty: TypeId| snapshot.types.get(ty.0 as usize).map(|record| &record.kind);
+    let parameter = *members
+        .iter()
+        .find(|member| matches!(kind(**member), Some(TypeKind::TypeParameter { .. })))?;
+    let only_tests = members.iter().all(|member| {
+        *member == parameter
+            || absence_of_member(snapshot, *member).is_some()
+            || matches!(kind(*member), Some(TypeKind::Object { properties }) if properties.is_empty())
+    });
+    only_tests.then_some(parameter)
+}
+
+/// [`Parts::present`] of a type no copy is asked about.
+pub(in crate::hir) fn present_parts(snapshot: &SemanticSnapshot, ty: TypeId) -> Vec<TypeId> {
+    parts_within(snapshot, ty, None).present
 }
 
 /// What a built-in method's omitted argument is, where its runtime helper takes
@@ -206,33 +304,17 @@ impl FuncBuilder<'_> {
         // present string, and reading it crashed. (The repair rode in with
         // 86528f0c4 and was dropped with it; it does not depend on that
         // commit's array storage.)
-        match absence_of_member(self.snapshot, ty) {
-            Some(Absence::Null) => return Absent::Null,
-            Some(Absence::Undefined) => return Absent::Undefined,
-            None => {}
+        let mut parts = self.parts_of(ty);
+        // `undefined` alone is its own answer, and not the other arm's.
+        if undefined_is_the_other_arm && (parts.null || !parts.present.is_empty()) {
+            parts.undefined = false;
         }
-        let Some(TypeKind::Union(members)) =
-            self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind)
-        else {
-            return Absent::Impossible;
-        };
-        let mut null = false;
-        let mut undefined = false;
-        for member in members {
-            match self.snapshot.types.get(member.0 as usize).map(|r| &r.kind) {
-                Some(TypeKind::Null) => null = true,
-                Some(TypeKind::Undefined | TypeKind::Void) => undefined = true,
-                _ => {}
-            }
-        }
-        if undefined_is_the_other_arm {
-            undefined = false;
-        }
-        match (null, undefined) {
-            (true, false) => Absent::Null,
-            (false, true) => Absent::Undefined,
-            _ => Absent::Impossible,
-        }
+        parts.absent()
+    }
+
+    /// [`parts_within`] this copy.
+    pub(super) fn parts_of(&self, ty: TypeId) -> Parts {
+        parts_within(self.snapshot, ty, Some(&self.representation()))
     }
 
     /// Whether an argument is written as `null`, `undefined` or `void 0`,
@@ -561,7 +643,7 @@ impl FuncBuilder<'_> {
     /// parameter are positions the narrowing never reaches, and that reduction
     /// is `tests/programs/a-slot-that-can-only-be-null`'s `aNarrowedFieldIsNotThis`.
     pub(super) fn holds_only_absences(&self, ty: TypeId) -> bool {
-        holds_only_absences(self.snapshot, ty)
+        self.parts_of(ty).are_only_absences()
     }
 
     /// The absent values a node's *type* admits, as tags.
@@ -596,43 +678,15 @@ impl FuncBuilder<'_> {
         if self.hierarchy.cast_faces.contains(&ty) {
             return None;
         }
-        let record = self.snapshot.types.get(ty.0 as usize)?;
-        let members: Vec<TypeId> = match &record.kind {
-            TypeKind::Union(members) => members.clone(),
-            #[expect(
-                clippy::match_same_arms,
-                reason = "keep audited semantic type variants explicit"
-            )]
-            TypeKind::NonPrimitive | TypeKind::UniqueSymbol => vec![ty],
-            _ => vec![ty],
-        };
-        let mut carried: Vec<u32> = members
-            .iter()
-            .filter_map(|member| match absence_of_member(self.snapshot, *member)? {
-                Absence::Null => Some(crate::hir::tags::NULL),
-                Absence::Undefined => Some(crate::hir::tags::UNDEFINED),
-            })
-            .collect();
-        // **Which absences, not how many members carry them.** `void` and
-        // `undefined` are the same value -- `absence_of_member` maps both to
-        // `Absence::Undefined` -- so `undefined | void` carries *one* absence,
-        // written twice. The union's representation arm states exactly this rule
-        // about itself and this function did not follow it.
-        //
-        // Undeduplicated the list had length two, which is neither "an absence
-        // and nothing else" (`carried.len() == 1`) nor "never absent", so
-        // `absence_the_type_decides` called it a real test and returned `None`.
-        // The comparison then fell through to the *erased* path and emitted
-        // `v22 = v20 == v21` against an `NtsValue`, where `v20` is a `Void` value
-        // the C backend declares nothing for: `use of undeclared identifier`.
-        //
-        // The shape is `x?.m() === undefined` for a `void` `m`, and the answer is
-        // `true` either way -- a void call returns `undefined`, so an optional
-        // one cannot report whether it ran. node agrees, and the fixture asserts
-        // it.
-        carried.sort_unstable();
-        carried.dedup();
-        Some(carried)
+        self.snapshot.types.get(ty.0 as usize)?;
+        let parts = self.parts_of(ty);
+        // **Which absences, not how many members carry them**: `void` and
+        // `undefined` are one value, so `undefined | void` carries one absence.
+        // Listed twice, `x?.m() === undefined` for a `void` `m` was taken for a
+        // real test of a value that holds nothing.
+        let undefined = parts.undefined.then_some(crate::hir::tags::UNDEFINED);
+        let null = parts.null.then_some(crate::hir::tags::NULL);
+        Some(undefined.into_iter().chain(null).collect())
     }
 
     /// Whether a lowered value is `null` or `undefined`.
@@ -734,15 +788,10 @@ impl FuncBuilder<'_> {
     /// is for. A caller that needs to know whether the checker *narrowed* an
     /// absence away cannot read that off the width.
     pub(super) fn admits_absence(&self, ty: TypeId) -> bool {
-        let Some(record) = self.snapshot.types.get(ty.0 as usize) else {
+        if self.snapshot.types.get(ty.0 as usize).is_none() {
             return true;
-        };
-        match &record.kind {
-            TypeKind::Union(members) => members
-                .iter()
-                .any(|member| absence_of_member(self.snapshot, *member).is_some()),
-            _ => absence_of_member(self.snapshot, ty).is_some(),
         }
+        self.parts_of(ty).admit_an_absence()
     }
 
     /// `null` and `undefined`, which are one value in a compiled program.

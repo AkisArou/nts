@@ -1,10 +1,10 @@
 //! Determine written and emitted return types and their obligations.
 
 use super::{
-    Absence, Absent, CallbackReturn, ClosureInfo, ClosureSource, Diagnostic, FuncBuilder, HirType,
+    Absent, CallbackReturn, ClosureInfo, ClosureSource, Diagnostic, FuncBuilder, HirType,
     ManagedType, NodeId, OpKind, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind,
-    ValueId, absence_of_member, closure_index, describe, erasable, generic_values,
-    representation_word, signature_key, syntax,
+    ValueId, closure_index, describe, erasable, generic_values, parts_within, representation_word,
+    signature_key, syntax,
 };
 
 /// The kinds of value an erased slot's tag tells apart, where reading one
@@ -86,31 +86,7 @@ fn declared_closure_result_absent(
 /// `undefined` alone, and `Impossible` otherwise. A closure's signature and a
 /// virtual bridge's method (`virtual_returns`) both ask it.
 pub(in crate::hir) fn absent_of_result(snapshot: &SemanticSnapshot, result: TypeId) -> Absent {
-    let members = match snapshot
-        .types
-        .get(result.0 as usize)
-        .map(|record| &record.kind)
-    {
-        Some(TypeKind::Union(members)) => members.clone(),
-        #[expect(
-            clippy::match_same_arms,
-            reason = "keep audited semantic type variants explicit"
-        )]
-        Some(TypeKind::NonPrimitive | TypeKind::UniqueSymbol) => vec![result],
-        _ => vec![result],
-    };
-    let absences: Vec<Absence> = members
-        .iter()
-        .filter_map(|member| absence_of_member(snapshot, *member))
-        .collect();
-    match (
-        absences.contains(&Absence::Null),
-        absences.contains(&Absence::Undefined),
-    ) {
-        (true, false) => Absent::Null,
-        (false, true) => Absent::Undefined,
-        _ => Absent::Impossible,
-    }
+    parts_within(snapshot, result, None).absent()
 }
 
 /// Whether a closure's result crosses an erased call as itself: already

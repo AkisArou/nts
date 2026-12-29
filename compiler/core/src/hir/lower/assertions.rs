@@ -136,13 +136,9 @@ pub(super) fn can_throw(probe: &FuncBuilder<'_>, id: NodeId) -> bool {
         // getter that can still answer null.
         Some(Check::Present) => {
             probe.type_of(inner).is_some_and(|ty| ty == HirType::Erased)
-                || probe.read_type(inner).is_some_and(|ty| {
-                    super::holds_only_absences(probe.snapshot, ty)
-                        || probe.snapshot.types.get(ty.0 as usize).is_some_and(|record| {
-                            matches!(&record.kind, super::TypeKind::Union(members)
-                                if members.iter().any(|member| super::absence_of_member(probe.snapshot, *member).is_some()))
-                        })
-                })
+                || probe
+                    .read_type(inner)
+                    .is_some_and(|ty| probe.admits_absence(ty))
         }
         None => false,
     }

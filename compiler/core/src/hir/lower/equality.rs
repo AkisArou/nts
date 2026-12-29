@@ -109,8 +109,8 @@ impl FuncBuilder<'_> {
             // Source substitutions preserve union members. The representation
             // helper `after_substitution` can collapse a nullable reference to
             // its object shape, which would discard the admitted absence.
-            if let Some(source) = self.sources.get(&ty).filter(|source| **source != ty) {
-                pending.push(*source);
+            if let Some(sources) = self.every_source_of(ty) {
+                pending.extend(sources);
                 continue;
             }
             let record = self.snapshot.types.get(ty.0 as usize)?;

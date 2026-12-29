@@ -1,10 +1,10 @@
 //! Select HIR representations for semantic types and substitutions.
 
 use super::{
-    Absence, HirType, LiteralValue, ManagedType, SemanticSnapshot, Substitution, TypeId, TypeKind,
-    absence_of_member, abstract_generator_kind, declares_storage, generator_element_type,
-    holds_only_absences, inherited_typed_array, iterator_result_element, named, property_branded,
-    provided, table_key_within, tuple_representation,
+    HirType, LiteralValue, ManagedType, SemanticSnapshot, Substitution, TypeId, TypeKind,
+    abstract_generator_kind, declares_storage, generator_element_type, inherited_typed_array,
+    iterator_result_element, named, parts_within, property_branded, provided, table_key_within,
+    tested_parameter, tuple_representation,
 };
 
 /// Whether an erased value can be read back as this.
@@ -247,6 +247,7 @@ pub fn representation_with(
         &mut Vec::new(),
         &Representation {
             substitution: subst,
+            sources: &crate::hir::generics::Sources::default(),
             cast_faces: &rustc_hash::FxHashSet::default(),
         },
     )
@@ -256,7 +257,28 @@ pub fn representation_with(
 /// The selector alone forms a transient managed view after testing that tag.
 pub(super) struct Representation<'a> {
     pub(super) substitution: &'a Substitution,
+    /// The type each parameter was bound to, for what its representation does
+    /// not say: `string` and `string | undefined` are one pointer.
+    pub(super) sources: &'a crate::hir::generics::Sources,
     pub(super) cast_faces: &'a rustc_hash::FxHashSet<TypeId>,
+}
+
+impl Representation<'_> {
+    /// The type `parameter` was bound to, where the copy's name says so: a copy
+    /// is shared by every type that spells one name (`generics::suffix_of`),
+    /// and its body may ask of them only what they agree on.
+    ///
+    /// `None` for one held tagged: `number | undefined` and `boolean | null` are
+    /// one copy, and the tag says at each run which it is.
+    pub(super) fn pinned(&self, parameter: TypeId) -> Option<TypeId> {
+        let source = self.sources.get(&parameter).copied()?;
+        (source != parameter && !self.tags(parameter)).then_some(source)
+    }
+
+    /// Whether `ty` is a parameter this copy holds tagged.
+    pub(super) fn tags(&self, ty: TypeId) -> bool {
+        self.substitution.get(&ty) == Some(&HirType::Erased)
+    }
 }
 
 impl std::ops::Deref for Representation<'_> {
@@ -408,7 +430,7 @@ pub(super) fn slot_for(
     path: &mut Vec<TypeId>,
     subst: &Representation<'_>,
 ) -> Option<HirType> {
-    if holds_only_absences(snapshot, element) {
+    if parts_within(snapshot, element, Some(subst)).are_only_absences() {
         return Some(HirType::Erased);
     }
     Some(in_a_slot(representation_within(
@@ -796,6 +818,24 @@ pub(super) fn representation_of_union(
     union_representation(snapshot, members, &mut Vec::new(), subst)
 }
 
+/// What a test for `null` or `undefined` leaves of a type parameter
+/// ([`tested_parameter`]): what the parameter is, and where it is tagged for an
+/// absence the test took away, what is left without it.
+fn what_a_test_left(
+    snapshot: &SemanticSnapshot,
+    ty: TypeId,
+    parameter: TypeId,
+    path: &mut Vec<TypeId>,
+    subst: &Representation<'_>,
+) -> Option<HirType> {
+    let held = representation_within(snapshot, parameter, path, subst)?;
+    let left = parts_within(snapshot, ty, Some(subst)).present;
+    if held != HirType::Erased || left.is_empty() || left.contains(&ty) {
+        return Some(held);
+    }
+    union_representation(snapshot, &left, path, subst)
+}
+
 /// A union whose members all share one representation has that
 /// representation. `0 | 1 | 2` is three literal types and one machine
 /// type, and refusing it would reject the most useful thing TypeScript
@@ -831,16 +871,13 @@ fn union_representation(
     let mut has_undefined = false;
     let mut mixed = false;
     for member in members {
-        match absence_of_member(snapshot, *member) {
-            Some(Absence::Null) => {
-                has_null = true;
-                continue;
-            }
-            Some(Absence::Undefined) => {
-                has_undefined = true;
-                continue;
-            }
-            None => {}
+        // A type parameter may bring an absence of its own: `T | undefined` in
+        // the copy for `string | null` has two.
+        let parts = parts_within(snapshot, *member, Some(subst));
+        has_null |= parts.null;
+        has_undefined |= parts.undefined;
+        if parts.present.is_empty() {
+            continue;
         }
         // Each member still has to have a representation of its own:
         // erasing something is putting it in a payload, and a member
@@ -1192,8 +1229,14 @@ fn representation_of(
             HirType::Bool
         }
 
-        // `TypeKind::Intersection` falls here, and **that is a decision** rather
-        // than an omission.
+        // `T & {}`, `T & undefined`: no layout to invent.
+        TypeKind::Intersection(members) if tested_parameter(snapshot, members).is_some() => {
+            let parameter = tested_parameter(snapshot, members)?;
+            what_a_test_left(snapshot, ty, parameter, path, subst)?
+        }
+
+        // Every other `TypeKind::Intersection` falls here, and **that is a
+        // decision** rather than an omission.
         //
         // It is tempting and it is wrong, measured on 2026-09-12. The rule that
         // suggests itself -- take whichever member has a concrete

@@ -31,7 +31,7 @@ use nts_semantic_schema::{
     NodeId, NodeKind, SemanticSnapshot, SignatureRecord, SymbolId, TupleElementKind, TupleType,
     TypeId, TypeKind, syntax,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::HirType;
 use super::instantiate::{Owner, Sigma, Templates, mentions_a_parameter, sigma_of_instance};
@@ -302,7 +302,64 @@ fn is_parameter(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
 /// Only the types whose representation loses something the copy's identity
 /// needs are read back out of this: a tuple's arity, or which absence a null
 /// reference pointer carries when an argument crosses a uniform entry.
-pub type Sources = FxHashMap<TypeId, TypeId>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sources {
+    types: FxHashMap<TypeId, TypeId>,
+    /// What the other calls this copy answers bound the parameters to: `number |
+    /// undefined` and `boolean | null` are both held tagged, and one copy. What
+    /// its body asks of a type has to hold for each of these.
+    shared: Vec<FxHashMap<TypeId, TypeId>>,
+}
+
+impl std::ops::Deref for Sources {
+    type Target = FxHashMap<TypeId, TypeId>;
+    fn deref(&self) -> &Self::Target {
+        &self.types
+    }
+}
+
+impl std::ops::DerefMut for Sources {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.types
+    }
+}
+
+impl Sources {
+    /// Every type `parameter` was bound to by a call this copy answers, each
+    /// once.
+    #[must_use]
+    pub fn every(&self, parameter: TypeId) -> Vec<TypeId> {
+        let mut every = Vec::new();
+        for types in self.each_call() {
+            if let Some(source) = types.get(&parameter)
+                && !every.contains(source)
+            {
+                every.push(*source);
+            }
+        }
+        every
+    }
+
+    /// What each call this copy answers bound, the one it is named for first.
+    pub(super) fn each_call(&self) -> impl Iterator<Item = &FxHashMap<TypeId, TypeId>> {
+        std::iter::once(&self.types).chain(&self.shared)
+    }
+
+    /// Adds what `other` binds, which is for other parameters or in place of
+    /// these.
+    pub(super) fn absorb(&mut self, other: Self) {
+        self.types.extend(other.types);
+        self.shared.extend(other.shared);
+    }
+
+    fn answer(&mut self, other: Self) {
+        for types in std::iter::once(other.types).chain(other.shared) {
+            if self.types != types && !self.shared.contains(&types) {
+                self.shared.push(types);
+            }
+        }
+    }
+}
 
 /// What each call written inside one copy of a generic function names, by the
 /// copy it is written in: that function's declaration node and the copy's own
@@ -327,6 +384,25 @@ pub struct FunctionInstance {
     pub sources: Sources,
     /// What the copy's name carries, so two copies do not collide.
     pub suffix: String,
+}
+
+/// Adds the copy `suffix` names to `copies`, or, where a call already asked for
+/// it, that it answers `sources` too.
+fn offer(
+    copies: &mut Vec<FunctionInstance>,
+    suffix: &str,
+    sources: Sources,
+    substitution: impl FnOnce(&Sources) -> Substitution,
+) {
+    if let Some(copy) = copies.iter_mut().find(|copy| copy.suffix == suffix) {
+        copy.sources.answer(sources);
+        return;
+    }
+    copies.push(FunctionInstance {
+        substitution: substitution(&sources),
+        sources,
+        suffix: suffix.to_owned(),
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -380,6 +456,9 @@ pub struct GenericFunctions {
     /// code or a refusal is a question about the *whole* program, and this pass
     /// sees one call at a time.
     pub unpinned: FxHashMap<nts_semantic_schema::NodeId, Vec<String>>,
+    /// The type parameters whose tagged copies are named for what they hold
+    /// ([`super::separate_copies`]).
+    apart: FxHashSet<TypeId>,
 }
 
 /// Every instantiation of every generic function, from the calls that make one.
@@ -403,8 +482,11 @@ pub struct GenericFunctions {
 /// AST every copy shares.
 #[must_use]
 pub fn function_instantiations(snapshot: &SemanticSnapshot) -> GenericFunctions {
-    let mut found = GenericFunctions::default();
     let templates = Templates::new(snapshot);
+    let mut found = GenericFunctions {
+        apart: kept_apart(snapshot, &templates),
+        ..GenericFunctions::default()
+    };
     // **Until it stops growing, bounded.** A call written inside a generic
     // function's body makes its callee's copies out of the copies of the
     // function *around* it, so a copy discovered by one pass is what lets the
@@ -618,9 +700,63 @@ pub(super) fn settle_value_contexts(snapshot: &SemanticSnapshot, found: &mut Gen
 /// functions may call one another.
 const PASSES: usize = 8;
 
-/// Every copy made so far, which is what the fixpoint watches.
+/// Every copy made so far and every type each answers, which is what the
+/// fixpoint watches.
 fn copies_made(found: &GenericFunctions) -> usize {
-    found.copies.values().map(Vec::len).sum()
+    let copies = found.copies.values().flatten();
+    copies.map(|copy| copy.sources.each_call().count()).sum()
+}
+
+/// The generic declaration a call names, its signature, and what the call binds
+/// that signature's type parameters to.
+fn pinned_by<'a>(
+    snapshot: &'a SemanticSnapshot,
+    templates: &Templates,
+    target: &nts_semantic_schema::CallTarget,
+) -> Option<(NodeId, &'a SignatureRecord, Pinned)> {
+    // **A method's instances are of the implementation the call runs**, and of
+    // its own type parameters: the checker resolves a call to the overload
+    // signature it selected, whose parameters are the overload's, and a
+    // generic method's body binds its own. A plain implementation behind a
+    // generic overload has one body and nothing to instantiate. See
+    // [`instantiated`] for functions.
+    let (declaration, generic) = instantiated(snapshot, target.callee?)?;
+    let actual = snapshot.signatures.get(target.signature.0 as usize)?;
+    if generic.type_parameters.is_empty() || generic.parameters.len() != actual.parameters.len() {
+        return None;
+    }
+    Some((declaration, generic, pin_down(templates, generic, actual)))
+}
+
+/// The type parameters that keep a function's copies apart: those its own types
+/// do ([`super::separate_copies::parameters`]), and those a call in its body
+/// hands to a callee whose own do, since the one call there names one copy.
+fn kept_apart(snapshot: &SemanticSnapshot, templates: &Templates) -> FxHashSet<TypeId> {
+    let mut apart = super::separate_copies::parameters(templates);
+    if apart.is_empty() {
+        return apart;
+    }
+    let mut handed: Vec<(TypeId, Vec<TypeId>)> = Vec::new();
+    for target in snapshot.call_targets.values() {
+        let pinned = pinned_by(snapshot, templates, target);
+        let deferred = pinned.map(|(_, _, pinned)| pinned.deferred);
+        for (parameter, bound_to) in deferred.iter().flat_map(|deferred| deferred.iter()) {
+            let mut mentioned = Vec::new();
+            super::instantiate::parameters_in(snapshot, *bound_to, &mut mentioned);
+            handed.push((*parameter, mentioned));
+        }
+    }
+    loop {
+        let before = apart.len();
+        for (parameter, mentioned) in &handed {
+            if apart.contains(parameter) {
+                apart.extend(mentioned);
+            }
+        }
+        if apart.len() == before {
+            return apart;
+        }
+    }
 }
 
 /// One sweep over every call, adding the copies it implies to what is already
@@ -628,31 +764,14 @@ fn copies_made(found: &GenericFunctions) -> usize {
 /// pushed only if no copy of that name is there.
 fn one_pass(snapshot: &SemanticSnapshot, templates: &Templates, found: &mut GenericFunctions) {
     for (call, target) in &snapshot.call_targets {
-        // **A method's instances are of the implementation the call runs**, and of
-        // its own type parameters: the checker resolves a call to the overload
-        // signature it selected, whose parameters are the overload's, and a
-        // generic method's body binds its own. A plain implementation behind a
-        // generic overload has one body and nothing to instantiate. See
-        // [`instantiated`] for functions.
-        let Some((declaration, generic)) = target
-            .callee
-            .and_then(|callee| instantiated(snapshot, callee))
-        else {
+        let Some((declaration, generic, pinned)) = pinned_by(snapshot, templates, target) else {
             continue;
         };
-        let Some(actual) = snapshot.signatures.get(target.signature.0 as usize) else {
-            continue;
-        };
-        if generic.type_parameters.is_empty() || generic.parameters.len() != actual.parameters.len()
-        {
-            continue;
-        }
-
         let Pinned {
             substitution,
             sources,
             deferred,
-        } = pin_down(templates, generic, actual);
+        } = pinned;
 
         // **A call inside a generic body is one copy short.** Everything it
         // left deferred is pinned to a parameter of an enclosing class, and
@@ -720,19 +839,14 @@ fn one_pass(snapshot: &SemanticSnapshot, templates: &Templates, found: &mut Gene
             }
             continue;
         }
-        let suffix = suffix_of(snapshot, &generic.type_parameters, &substitution, &sources);
+        let parameters = &generic.type_parameters;
+        let suffix = suffix_of(snapshot, parameters, &substitution, &sources, &found.apart);
         found.at_call.insert(*call, suffix.clone());
         let copies = found.copies.entry(declaration).or_default();
-        if !copies.iter().any(|copy| copy.suffix == suffix) {
+        offer(copies, &suffix, sources, |sources| {
             let sigma: Sigma = sources.iter().map(|(k, v)| (*k, *v)).collect();
-            let substitution =
-                substitution.with_instances(templates, Owner::Function(declaration), &sigma);
-            copies.push(FunctionInstance {
-                substitution,
-                sources,
-                suffix,
-            });
-        }
+            substitution.with_instances(templates, Owner::Function(declaration), &sigma)
+        });
     }
 }
 
@@ -913,8 +1027,8 @@ fn unify_through_a_union(
             && !disagreed
         {
             pinned.substitution.absorb(mine.substitution);
-            pinned.sources.extend(mine.sources);
-            pinned.deferred.extend(mine.deferred);
+            pinned.sources.absorb(mine.sources);
+            pinned.deferred.absorb(mine.deferred);
         }
     }
 }
@@ -1267,20 +1381,31 @@ fn within_a_function(
         return;
     };
     for enclosing in &around {
-        let sigma = enclosing.sources.iter().map(|(k, v)| (*k, *v)).collect();
-        let mut bound = Bindings::new(call);
-        for (parameter, within) in deferred {
-            if !bound.pin(snapshot, *parameter, templates.resolve(*within, &sigma)) {
-                break;
+        // Its one body makes one call, so what each call it answers would bind
+        // has to name one copy.
+        let mut joined: Option<Bindings> = None;
+        for sources in enclosing.sources.each_call() {
+            let sigma = sources.iter().map(|(k, v)| (*k, *v)).collect();
+            let mut bound = Bindings::new(call);
+            for (parameter, within) in deferred {
+                if !bound.pin(snapshot, *parameter, templates.resolve(*within, &sigma)) {
+                    break;
+                }
+            }
+            match &mut joined {
+                Some(joined) => joined.join(snapshot, bound),
+                None => joined = Some(bound),
             }
         }
-        if let Some(suffix) = bound.finish(snapshot, templates, found, call) {
-            found
-                .at_call_in_copy
-                .entry((of, enclosing.suffix.clone()))
-                .or_default()
-                .insert(call.call, suffix);
-        }
+        let suffix = joined.and_then(|bound| bound.finish(snapshot, templates, found, call));
+        let within = (of, enclosing.suffix.clone());
+        let named = found.at_call_in_copy.entry(within).or_default();
+        // An earlier pass may have named a copy before it knew every type this
+        // one answers.
+        match suffix {
+            Some(suffix) => named.insert(call.call, suffix),
+            None => named.remove(&call.call),
+        };
     }
 }
 
@@ -1327,6 +1452,29 @@ impl Bindings {
         true
     }
 
+    /// Makes this answer `other` too. A parameter the two would spell differently
+    /// is held tagged: `T & {}` is a number for one type a shared copy answers
+    /// and a boolean for another.
+    fn join(&mut self, snapshot: &SemanticSnapshot, other: Self) {
+        let spelled = |bound: &Self, parameter| {
+            let none = FxHashSet::default();
+            let Self {
+                substitution,
+                sources,
+                ..
+            } = bound;
+            suffix_of(snapshot, &[parameter], substitution, sources, &none)
+        };
+        let parameters: Vec<TypeId> = other.sources.keys().copied().collect();
+        for parameter in parameters {
+            if spelled(self, parameter) != spelled(&other, parameter) {
+                self.substitution.insert(parameter, super::HirType::Erased);
+            }
+        }
+        self.sources.answer(other.sources);
+        self.bound &= other.bound;
+    }
+
     /// The copy this binding makes, and the suffix naming it -- which the caller
     /// records under whatever identifies the copy the call is *in*.
     fn finish(
@@ -1339,19 +1487,19 @@ impl Bindings {
         if !self.bound {
             return None;
         }
-        let suffix = suffix_of(snapshot, call.parameters, &self.substitution, &self.sources);
-        let sigma: Sigma = self.sources.iter().map(|(k, v)| (*k, *v)).collect();
-        let substitution =
-            self.substitution
-                .with_instances(templates, Owner::Function(call.declaration), &sigma);
+        let suffix = suffix_of(
+            snapshot,
+            call.parameters,
+            &self.substitution,
+            &self.sources,
+            &found.apart,
+        );
         let copies = found.copies.entry(call.declaration).or_default();
-        if !copies.iter().any(|copy| copy.suffix == suffix) {
-            copies.push(FunctionInstance {
-                substitution,
-                sources: self.sources,
-                suffix: suffix.clone(),
-            });
-        }
+        offer(copies, &suffix, self.sources, |sources| {
+            let sigma: Sigma = sources.iter().map(|(k, v)| (*k, *v)).collect();
+            let owner = Owner::Function(call.declaration);
+            self.substitution.with_instances(templates, owner, &sigma)
+        });
         Some(suffix)
     }
 }
@@ -1422,6 +1570,7 @@ fn suffix_of(
     parameters: &[TypeId],
     substitution: &Substitution,
     sources: &Sources,
+    apart: &FxHashSet<TypeId>,
 ) -> String {
     let spelled: Vec<String> = parameters
         .iter()
@@ -1429,7 +1578,10 @@ fn suffix_of(
             substitution.get(parameter).map_or_else(
                 || "?".to_owned(),
                 |ty| {
-                    let spelled = spell(ty);
+                    let mut spelled = spell(ty);
+                    if *ty == super::HirType::Erased && apart.contains(parameter) {
+                        spelled += &super::separate_copies::kinds(snapshot, *parameter, sources);
+                    }
                     // A tuple's arity is part of what the copy is, because the
                     // copy declares one parameter per position. Appended rather
                     // than substituted so every existing copy keeps its name:

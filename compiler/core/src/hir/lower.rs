@@ -7,9 +7,8 @@
 //! lowering that silently emits nothing for a statement it did not understand
 //! produces a program that runs and is wrong.
 
-use self::absence::{
-    Absence, absence_of_member, absent_argument, admits_absence, holds_only_absences,
-};
+use self::absence::{Absence, absence_of_member, absent_argument, parts_within};
+pub(super) use self::absence::{present_parts, tested_parameter};
 use self::arguments::Argument;
 use self::assignments::{compound_operator, logical_assignment};
 use self::body_entries::lower_object_literal_members;
@@ -185,10 +184,11 @@ use self::signature_entries::{
     finish_dispatch_tables, lay_out_held_signatures, needs_closure_slots, passing_undefined,
     relate_closures_to_signatures, signature_key, signature_layout,
 };
+pub(super) use self::snapshot_queries::provided;
 use self::snapshot_queries::{
     children_that_run, contains_kind, declaration_initializer, direct_children,
     is_a_declaration_path, is_declaration_file, kind_at, named, names_only_a_type_parameter,
-    probe_kind, provided, reads_a_name, walk,
+    probe_kind, reads_a_name, walk,
 };
 use self::statement_branches::Branch;
 pub(crate) use self::statement_branches::assigns;
@@ -857,7 +857,7 @@ struct Shared {
     /// function, per copy, per literal member and per closure, and cloning a
     /// map of substitutions -- two hash maps each -- into every one of them
     /// took `stream` from 15 to 66 seconds. Measured, then shared.
-    class_instances: std::rc::Rc<rustc_hash::FxHashMap<TypeId, Substitution>>,
+    class_instances: std::rc::Rc<rustc_hash::FxHashMap<TypeId, super::generics::Instantiation>>,
     /// Which classes are thenables. Shared for the reason `class_instances`
     /// is: it is read by every builder and written by none.
     thenables: std::rc::Rc<Thenables>,
@@ -922,7 +922,7 @@ impl Shared {
             super::generics::instantiations(snapshot)
                 .into_values()
                 .flatten()
-                .map(|instance| (instance.ty, instance.substitution))
+                .map(|instance| (instance.ty, instance))
                 .collect(),
         );
         // **The hierarchy this program's bodies see is the caller's**, which already
@@ -1838,7 +1838,7 @@ struct FuncBuilder<'a> {
     member_retyped: rustc_hash::FxHashSet<u32>,
     /// What each generic class instantiation binds, by the instance's type.
     /// See `Shared::class_instances`.
-    class_instances: std::rc::Rc<rustc_hash::FxHashMap<TypeId, Substitution>>,
+    class_instances: std::rc::Rc<rustc_hash::FxHashMap<TypeId, super::generics::Instantiation>>,
     /// Which classes are thenables, and how a promise is resolved with one.
     /// See [`Thenable`](thenable_jobs::Thenable).
     thenables: std::rc::Rc<Thenables>,
@@ -2393,31 +2393,25 @@ impl<'a> FuncBuilder<'a> {
         Some(representation)
     }
 
+    /// How this copy holds what its type parameters stand for.
+    fn representation(&self) -> Representation<'_> {
+        Representation {
+            substitution: &self.substitution,
+            sources: &self.sources,
+            cast_faces: &self.hierarchy.cast_faces,
+        }
+    }
+
     /// A type's machine representation, with this instantiation's substitution
     /// applied. The one place the two are combined.
     fn represent(&self, ty: TypeId) -> Option<HirType> {
-        representation_within(
-            self.snapshot,
-            ty,
-            &mut Vec::new(),
-            &Representation {
-                substitution: &self.substitution,
-                cast_faces: &self.hierarchy.cast_faces,
-            },
-        )
+        representation_within(self.snapshot, ty, &mut Vec::new(), &self.representation())
     }
 
     /// What a union of `members` represents as, under this instantiation's
     /// substitution: [`representation_of_union`].
     fn represent_union(&self, members: &[TypeId]) -> Option<HirType> {
-        representation_of_union(
-            self.snapshot,
-            members,
-            &Representation {
-                substitution: &self.substitution,
-                cast_faces: &self.hierarchy.cast_faces,
-            },
-        )
+        representation_of_union(self.snapshot, members, &self.representation())
     }
 
     fn push(&mut self, kind: OpKind, ty: HirType, origin: Origin) -> ValueId {

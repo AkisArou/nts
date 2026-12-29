@@ -1644,8 +1644,7 @@ impl FuncBuilder<'_> {
     /// the copy's sources say it stands for: the representation cannot say,
     /// since `JsonValue` and `JsonValue | null` are one pointer.
     pub(super) fn null_only_element(&self, array: TypeId) -> bool {
-        let source = |ty: TypeId| *self.sources.get(&ty).unwrap_or(&ty);
-        let array = source(array);
+        let array = self.stated(array);
         let kind = self
             .snapshot
             .types
@@ -1657,7 +1656,7 @@ impl FuncBuilder<'_> {
         let Some(TypeKind::Array(element)) = kind else {
             return false;
         };
-        let element = source(*element);
+        let element = self.stated(*element);
         let members = match self.snapshot.types.get(element.0 as usize).map(|r| &r.kind) {
             Some(TypeKind::Union(members)) => members.clone(),
             #[expect(

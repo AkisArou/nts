@@ -282,13 +282,14 @@ impl FuncBuilder<'_> {
         class: TypeId,
         lower: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let Some(substitution) = self.class_instances.get(&class).cloned() else {
+        let Some(instance) = self.class_instances.get(&class).cloned() else {
             return lower(self);
         };
-        let outer = self.substitution.clone();
-        self.substitution.absorb(substitution);
+        let outer = (self.substitution.clone(), self.sources.clone());
+        self.substitution.absorb(instance.substitution);
+        self.sources.absorb(instance.sources);
         let result = lower(self);
-        self.substitution = outer;
+        (self.substitution, self.sources) = outer;
         result
     }
 

@@ -886,8 +886,20 @@ impl FuncBuilder<'_> {
     /// For what a representation does not say, such as which absence a null
     /// reference is: a copy is named by it (`generics::absences`), so there is
     /// one answer. [`Self::after_substitution`] answers the layout.
+    ///
+    /// Itself for a parameter the name does not say it for
+    /// ([`Representation::pinned`]).
     pub(super) fn stated(&self, ty: TypeId) -> TypeId {
-        self.sources.get(&ty).copied().unwrap_or(ty)
+        self.representation().pinned(ty).unwrap_or(ty)
+    }
+
+    /// Every type a type parameter may be in this copy: the one it was given, or
+    /// for a tagged one, whose copy is shared, what each call gave it. `None`
+    /// for any other type.
+    pub(super) fn every_source_of(&self, ty: TypeId) -> Option<Vec<TypeId>> {
+        let mut sources = self.sources.every(ty);
+        sources.retain(|source| *source != ty);
+        (!sources.is_empty()).then_some(sources)
     }
 
     /// What a type stands for in this copy, as a type id.

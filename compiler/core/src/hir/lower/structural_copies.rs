@@ -2,7 +2,7 @@
 
 use super::{
     FuncBuilder, Hierarchy, HirType, LoweringSnapshot, ManagedType, NodeId, Settled, TypeId,
-    TypeKind, admits_absence, an_inlined_construction, children_in_the_body_of, children_that_run,
+    TypeKind, an_inlined_construction, children_in_the_body_of, children_that_run,
     declares_a_class, erased_calls, is_generic_function, literal_methods, syntax,
 };
 
@@ -493,7 +493,7 @@ fn union_member_retype(
     ) || crate::hir::instantiate::mentions_a_parameter(probe.snapshot, actual)
         // `string | undefined` represents as the string alone, its absence a
         // null pointer: still a union, so the site keeps the declaration.
-        || admits_absence(probe.snapshot, actual)
+        || probe.admits_absence(actual)
     {
         return None;
     }

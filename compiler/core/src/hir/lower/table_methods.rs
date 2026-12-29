@@ -9,7 +9,7 @@ use super::module_cut_writes::ReferenceUse;
 use super::{
     Absent, BinOp, Binds, CallbackResult, CallbackReturn, Callee, Diagnostic, FuncBuilder, HirType,
     ManagedType, NativeBy, NodeId, OpKind, Origin, Representation, SemanticSnapshot, Step, TypeId,
-    ValueId, Walk, admits_absence, claimed_reads, property_keys, representation_within, syntax,
+    ValueId, Walk, claimed_reads, parts_within, property_keys, representation_within, syntax,
 };
 use crate::hir::array_helpers::ArrayOp;
 
@@ -23,6 +23,10 @@ use crate::hir::array_helpers::ArrayOp;
 /// collection from this type, declined every key that was not a string. Held
 /// erased, a key carries its tag, `tables::key_kind` answers `ERASED` for it, and
 /// every backend's table compares by that tag.
+///
+/// **Asked of what a type parameter stands for**: `Set<T>` in the copy of
+/// `uniq<T>` at `string | undefined` is the caller's `Set<string | undefined>`,
+/// and `T` itself says nothing about an absence.
 pub(super) fn table_key_within(
     snapshot: &SemanticSnapshot,
     ty: TypeId,
@@ -30,8 +34,9 @@ pub(super) fn table_key_within(
     subst: &Representation<'_>,
 ) -> Option<HirType> {
     let held = representation_within(snapshot, ty, path, subst)?;
+    let may_be_absent = || parts_within(snapshot, ty, Some(subst)).admit_an_absence();
     Some(
-        if crate::hir::tags::payload_is_a_reference(&held) && admits_absence(snapshot, ty) {
+        if crate::hir::tags::payload_is_a_reference(&held) && may_be_absent() {
             HirType::Erased
         } else {
             held

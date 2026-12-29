@@ -361,6 +361,16 @@ impl<'a> Templates<'a> {
         one_owner_of(self.snapshot, &self.owners, ty)
     }
 
+    /// The types a generic function writes of its own parameters which each of its
+    /// copies has an instance of: `Bag<T>`, `{ value: T }`, `[string, T]`.
+    pub(super) fn instantiated_by_functions(&self) -> impl Iterator<Item = TypeId> {
+        [&self.by_owner, &self.object_forms, &self.tuple_forms]
+            .into_iter()
+            .flatten()
+            .filter(|(owner, _)| matches!(owner, Owner::Function(_)))
+            .flat_map(|(_, forms)| forms.iter().copied())
+    }
+
     /// Resolve a type under a caller's concrete bindings, by the same lookup
     /// used for its templates. A nested argument such as `S | ((s: S) => S)`
     /// needs the whole substitution, rather than a lookup of `S` alone.
@@ -558,7 +568,8 @@ impl<'a> Templates<'a> {
                 .get(&declaration)
                 .into_iter()
                 .flatten()
-                .map(|copy| copy.sources.iter().map(|(k, v)| (*k, *v)).collect())
+                .flat_map(|copy| copy.sources.each_call())
+                .map(|sources| sources.iter().map(|(k, v)| (*k, *v)).collect())
                 .collect(),
         };
         sigmas.retain(|sigma: &Sigma| {
@@ -1467,7 +1478,7 @@ fn parameter_owners(snapshot: &SemanticSnapshot) -> FxHashMap<TypeId, Owner> {
     owners
 }
 
-fn arguments(snapshot: &SemanticSnapshot, ty: TypeId) -> Vec<TypeId> {
+pub(super) fn arguments(snapshot: &SemanticSnapshot, ty: TypeId) -> Vec<TypeId> {
     snapshot
         .type_arguments
         .get(&ty)
@@ -1558,7 +1569,7 @@ fn one_owner_of(
 /// through a record's property bind this way; a generic function type met
 /// directly keeps its parameters, which is how a generic function's own type
 /// is a form of that function.
-fn parameters_in(snapshot: &SemanticSnapshot, ty: TypeId, into: &mut Vec<TypeId>) {
+pub(super) fn parameters_in(snapshot: &SemanticSnapshot, ty: TypeId, into: &mut Vec<TypeId>) {
     // The type graph is finite, but it need not be shallow or acyclic. Every
     // type enters once per context, so absence means the complete graph has no
     // parameter; it never means that a recursion depth stopped the search

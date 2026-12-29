@@ -552,10 +552,15 @@ impl FuncBuilder<'_> {
             let pair: [ValueId; 2] = read
                 .try_into()
                 .map_err(|_| self.unsupported(sequence, "a pair walk that read other than two"))?;
-            return self.pair_of(sequence, element_ty, pair);
+            return self.pair_of(sequence, element_ty, pair, Some(sequence));
         }
         let element = self.walk_element(walk, sequence_value, at, stepped, origin)?;
-        self.coerce(element, element_ty, sequence)
+        let [key, value] = self.table_payloads(sequence);
+        let payload = match walk {
+            Walk::Table { read, .. } if *read == "nts_map_value_at" => value,
+            _ => key,
+        };
+        self.out_of_a_table(element, payload.as_ref(), element_ty, sequence)
     }
 
     /// The one value a walk hands the body, whichever kind of walk it is.

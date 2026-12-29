@@ -2007,7 +2007,7 @@ impl FuncBuilder<'_> {
         } else {
             let read = self.read_element(&walk, sequence_value, at, &origin)?;
             match (&pair, <[ValueId; 2]>::try_from(read)) {
-                (Some(pair), Ok(halves)) => vec![self.pair_of(id, pair, halves)?],
+                (Some(pair), Ok(halves)) => vec![self.pair_of(id, pair, halves, Some(sequence))?],
                 (_, read) => read.map_or_else(|one| one, Vec::from),
             }
         };

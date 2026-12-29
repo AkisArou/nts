@@ -99,7 +99,7 @@ pub(super) fn template_instances(
         for (template, instance) in substitution.instances() {
             by_template.entry(template).or_default().push(instance);
         }
-        for (parameter, source) in sources {
+        for (parameter, source) in sources.each_call().flatten() {
             by_parameter.entry(*parameter).or_default().push(*source);
         }
     }

@@ -354,7 +354,7 @@ impl FuncBuilder<'_> {
         match lower::absent_of_result(self.snapshot, ty) {
             Absent::Null => Ok(Held::OrNull),
             Absent::Undefined => Ok(Held::OrUndefined),
-            Absent::Impossible if lower::admits_absence(self.snapshot, ty) => Err(Why::refused(
+            Absent::Impossible if self.admits_absence(ty) => Err(Why::refused(
                 "a reference that may be `null` or `undefined`, which one null pointer cannot \
                  tell apart",
             )),

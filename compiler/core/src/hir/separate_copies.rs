@@ -1,0 +1,83 @@
+//! Which type parameters keep the copies of a generic function apart although
+//! each is held tagged.
+//!
+//! `number | undefined` and `boolean | null` are one representation, a value
+//! with its tag beside it, so calls with either share one copy, and its body
+//! asks the tag. That stops where the body needs a fact no tag carries:
+//!
+//! - **What a test left, held inside something.** After `x !== undefined` the
+//!   value is a `T & {}`, and a `(T & {})[]` is an array of numbers for one of
+//!   the two calls and of booleans for the other.
+//! - **A type each copy has an instance of.** `Bag<number | undefined>` and
+//!   `Bag<boolean | null>` are two classes with their own fields and methods,
+//!   and `{ value: T }` is two records, each written as JSON by its own fields'
+//!   types. A body names one of them.
+//!
+//! A copy of a function that writes neither is shared as before. One that writes
+//! either is named for the kinds of value its parameter holds as well
+//! ([`kinds`]), so the two calls get a copy each.
+
+use nts_semantic_schema::{SemanticSnapshot, TypeId, TypeKind};
+use rustc_hash::FxHashSet;
+
+use super::generics::{Sources, spell};
+use super::instantiate::{Owner, Templates, arguments, parameters_in};
+use super::lower::{present_parts, provided, representation, tested_parameter};
+
+/// Every type parameter of a generic function that keeps its copies apart, by
+/// the types its body and its signature mention.
+pub(super) fn parameters(templates: &Templates<'_>) -> FxHashSet<TypeId> {
+    let snapshot = templates.snapshot();
+    let mut apart = Vec::new();
+    for ty in templates.instantiated_by_functions() {
+        // A library type is one layout whatever it is given: a `Map<string, T>`
+        // is a table of `T`.
+        if provided(snapshot, ty).is_none() {
+            parameters_in(snapshot, ty, &mut apart);
+        }
+    }
+    for (at, record) in snapshot.types.iter().enumerate() {
+        let element = match record.kind {
+            TypeKind::Array(element) => Some(element),
+            _ => None,
+        };
+        let ty = TypeId(u32::try_from(at).unwrap_or(u32::MAX));
+        for held in arguments(snapshot, ty).into_iter().chain(element) {
+            tested_in(snapshot, held, &mut apart);
+        }
+    }
+    let of_a_function = |ty: &TypeId| matches!(templates.owner_of(*ty), Some(Owner::Function(_)));
+    apart.into_iter().filter(of_a_function).collect()
+}
+
+/// The type parameters `ty` is what a test left of, itself or as a member of a
+/// union.
+fn tested_in(snapshot: &SemanticSnapshot, ty: TypeId, into: &mut Vec<TypeId>) {
+    match snapshot.types.get(ty.0 as usize).map(|record| &record.kind) {
+        Some(TypeKind::Union(members)) => {
+            for member in members {
+                tested_in(snapshot, *member, into);
+            }
+        }
+        Some(TypeKind::Intersection(members)) => into.extend(tested_parameter(snapshot, members)),
+        _ => {}
+    }
+}
+
+/// What a tagged `parameter` holds when it is present, spelled for a copy's name:
+/// empty where that is anything.
+pub(super) fn kinds(snapshot: &SemanticSnapshot, parameter: TypeId, sources: &Sources) -> String {
+    let mut kinds: Vec<String> = sources
+        .every(parameter)
+        .into_iter()
+        .flat_map(|source| present_parts(snapshot, source))
+        .map(|part| representation(snapshot, part))
+        .map(|held| held.map_or_else(|| "erased".to_owned(), |held| spell(&held)))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    if kinds.iter().any(|kind| kind == "erased") {
+        return String::new();
+    }
+    kinds.iter().map(|kind| format!("_of_{kind}")).collect()
+}

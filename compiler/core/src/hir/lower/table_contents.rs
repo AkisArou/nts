@@ -515,7 +515,7 @@ impl FuncBuilder<'_> {
             .try_into()
             .map_err(|_| self.unsupported(sequence, "a pair walk that read other than two"))?;
         let [member, _] = filling.halves();
-        let built = self.pair_of(sequence, member, pair)?;
+        let built = self.pair_of(sequence, member, pair, Some(sequence))?;
         Ok(vec![self.erased(built, Absent::Impossible, origin)])
     }
 
@@ -575,6 +575,47 @@ impl FuncBuilder<'_> {
         }
         let arguments = self.snapshot.type_arguments.get(ty);
         [0, 1].map(|at| arguments.and_then(|arguments| arguments.get(at)).copied())
+    }
+
+    /// What the program's types say the keys and the values of `table` are.
+    ///
+    /// A key that may be absent is held erased, so that `null` and `undefined`
+    /// stay two keys (`table_key_within`), and this is the representation it
+    /// has everywhere else. A `Set`'s two halves are both its members.
+    pub(super) fn table_payloads(&self, table: NodeId) -> [Option<HirType>; 2] {
+        let of = |at: usize| {
+            let ty = self.stated(*self.snapshot.node_types.get(&table)?);
+            self.represent(*self.snapshot.type_arguments.get(&ty)?.get(at)?)
+        };
+        match self.type_of(table) {
+            Some(HirType::Managed(ManagedType::Set(_))) => [of(0), of(0)],
+            Some(HirType::Managed(ManagedType::Map(..))) => [of(0), of(1)],
+            _ => [None, None],
+        }
+    }
+
+    /// `value`, read out of a table that the program says holds `payload`s, for
+    /// a slot of type `want`.
+    ///
+    /// The tag has done its work once the entry is read: an array of `string |
+    /// undefined` holds a null pointer, and its own type says which absence
+    /// that is.
+    pub(super) fn out_of_a_table(
+        &mut self,
+        value: ValueId,
+        payload: Option<&HirType>,
+        want: &HirType,
+        id: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.values[value.0 as usize].ty == HirType::Erased
+            && payload == Some(want)
+            && crate::hir::tags::payload_is_a_reference(want)
+        {
+            self.materialize(id, want)?;
+            let origin = self.origin(id);
+            return Ok(self.push(OpKind::unerase(value), want.clone(), origin));
+        }
+        self.coerce(value, want, id)
     }
 
     /// `value` erased, with the absence the type it is written at allows.
@@ -671,7 +712,6 @@ impl FuncBuilder<'_> {
     /// an array hands out. `None` where the contents' type says nothing that
     /// specific, which erases as a value with no absence, as before.
     fn written_halves(&self, contents: NodeId, is_a_map: bool) -> [Option<TypeId>; 2] {
-        let source = |ty: TypeId| *self.sources.get(&ty).unwrap_or(&ty);
         let kind = |ty: TypeId| {
             self.snapshot
                 .types
@@ -682,8 +722,8 @@ impl FuncBuilder<'_> {
             self.snapshot
                 .node_types
                 .get(&contents)
-                .and_then(|ty| match kind(source(*ty)) {
-                    Some(TypeKind::Array(element)) => Some(source(*element)),
+                .and_then(|ty| match kind(self.stated(*ty)) {
+                    Some(TypeKind::Array(element)) => Some(self.stated(*element)),
                     _ => None,
                 });
         if !is_a_map {

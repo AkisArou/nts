@@ -407,10 +407,7 @@ impl FuncBuilder<'_> {
             let absences = if spread.1 == super::uniform_inputs::SpreadAbsence::Ambiguous {
                 positions
                     .iter()
-                    .map(|ty| {
-                        let source = self.sources.get(ty).copied().unwrap_or(*ty);
-                        absent_of_result(self.snapshot, source)
-                    })
+                    .map(|ty| absent_of_result(self.snapshot, self.stated(*ty)))
                     .collect()
             } else {
                 Vec::new()
@@ -949,10 +946,11 @@ impl FuncBuilder<'_> {
                 let erased = self.coerce_from(value, &HirType::Erased, id, source_node)?;
                 if crate::hir::tags::payload_is_a_reference(&self.values[value.0 as usize].ty)
                     && let Some((_, Some(ty))) = source
-                    && let OpKind::Erase { absent, .. } = &mut self.values[erased.0 as usize].kind
                 {
-                    let ty = self.sources.get(&ty).copied().unwrap_or(ty);
-                    *absent = absent_of_result(self.snapshot, ty);
+                    let stated = absent_of_result(self.snapshot, self.stated(ty));
+                    if let OpKind::Erase { absent, .. } = &mut self.values[erased.0 as usize].kind {
+                        *absent = stated;
+                    }
                 }
                 Ok(erased)
             }

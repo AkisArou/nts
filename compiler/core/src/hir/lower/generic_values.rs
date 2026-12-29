@@ -209,8 +209,9 @@ fn concrete_receivers(
             .get(&owner)
             .into_iter()
             .flatten()
-            .filter_map(|copy| {
-                let sigma = copy.sources.iter().map(|(k, v)| (*k, *v)).collect();
+            .flat_map(|copy| copy.sources.each_call())
+            .filter_map(|sources| {
+                let sigma = sources.iter().map(|(k, v)| (*k, *v)).collect();
                 let receiving = templates.resolve(ty, &sigma)?;
                 (!mentions_a_parameter(snapshot, receiving)).then_some(receiving)
             })
