@@ -48,31 +48,38 @@ fn the_real_stream_constructor_prepares_with_both_ambient_contracts() {
                 .iter()
                 .all(|source| !source.uri.contains(root.to_str().unwrap()))
         );
-        for (mode, backend, provider) in [
-            ("native NoGC", hir::backend::Backend::C, Memory::NoGc),
-            (
-                "native RC",
-                hir::backend::Backend::C,
-                Memory::ReferenceCounting,
-            ),
-            ("JVM host GC", hir::backend::Backend::Jvm, Memory::HostGc),
-        ] {
-            let prepared = hir::prepare_with(
-                &snapshot,
-                &hir::Options {
-                    provider,
-                    ..hir::Options::new(backend, nts_core::hir::EntryUnwind::Terminal)
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{ambient}/{mode}: {failure:?}"));
-            assert!(
-                prepared
-                    .program
-                    .layouts
-                    .iter()
-                    .any(|layout| layout.name == "Ctor_Error"),
-                "{ambient}/{mode}: the actual Error constructor must survive preparation"
-            );
-        }
+        // Each preparation of the whole stream takes most of a minute of one
+        // CPU, so the three run side by side over the one snapshot.
+        let snapshot = &snapshot;
+        std::thread::scope(|scope| {
+            for (mode, backend, provider) in [
+                ("native NoGC", hir::backend::Backend::C, Memory::NoGc),
+                (
+                    "native RC",
+                    hir::backend::Backend::C,
+                    Memory::ReferenceCounting,
+                ),
+                ("JVM host GC", hir::backend::Backend::Jvm, Memory::HostGc),
+            ] {
+                scope.spawn(move || {
+                    let prepared = hir::prepare_with(
+                        snapshot,
+                        &hir::Options {
+                            provider,
+                            ..hir::Options::new(backend, nts_core::hir::EntryUnwind::Terminal)
+                        },
+                    )
+                    .unwrap_or_else(|failure| panic!("{ambient}/{mode}: {failure:?}"));
+                    assert!(
+                        prepared
+                            .program
+                            .layouts
+                            .iter()
+                            .any(|layout| layout.name == "Ctor_Error"),
+                        "{ambient}/{mode}: the actual Error constructor must survive preparation"
+                    );
+                });
+            }
+        });
     }
 }
