@@ -145,8 +145,9 @@ text does not declare a reader. A staged fixture carries its private grants in
 `fixtureInput`; a discovered module set uses `moduleMembers`, and a compiler's
 explicit config uses `projectConfig`, from the shared reader-input owner.
 
-**After landing, the full check** (`nts-full-check`) runs the core on every
-new `main` and the wide steps on `verified` a few times a day. A red there is
+**After landing, the full check** (`nts-full-check`) runs the core on the
+newest `main` (during the sprint at most every six hours, by the cadence in
+`tooling/full-check/schedule.ts`) and the wide steps on `verified` a few times a day. A red there is
 measured again at the tip and at the last green commit, then bisected to its
 first red commit, which is reverted ahead of other landings; the issue that
 commit names is reopened, with the red steps and their logs. Record, benchmark
@@ -474,7 +475,8 @@ An oracle test's supplied canonical environment is already sealed with
   never in these keys. The controller
   gives a core run the existing `culprit-search` rank only when it would
   advance `verified` and the oldest first-parent change it has not verified
-  has been unverified on main for more than two hours (since its landing).
+  has been unverified on main for longer than the cadence's
+  `staleVerifiedMs` (six hours during the sprint; since its landing).
   Landing results supply that time; a missing landing record is named and
   keeps full-check rank. It chooses anew per run;
   records, wide runs and benchmarks keep the full-check rank. The bound's

@@ -57,7 +57,7 @@ import { filterWithheldRecords, landedWithheldRecords, withheldRecordProof, with
 import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
-import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
+import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
@@ -66,7 +66,6 @@ import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApp
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 const HELD_RETRY_MS = HOUR / 2;
 /** Oldest outstanding main change; measured core-cycle basis in docs/workflow.md. */
-export const STALE_VERIFIED_MS = 2 * HOUR;
 
 export type Effects = {
   layout: Layout;
@@ -395,16 +394,33 @@ function coreRankReason(fx: Effects, commit: string): { rank: Priority; why?: st
     const why = landedAt === undefined ? "no landing record" : `invalid landing time ${JSON.stringify(landedAt)}`;
     return { rank: FULL_CHECK_RANK, why: `${why} for oldest unverified main commit ${oldest}` };
   }
-  const age = fx.now().getTime() - landed;
-  if (age <= STALE_VERIFIED_MS) return { rank: FULL_CHECK_RANK };
-  return { rank: CULPRIT_SEARCH_RANK, why: `verified ${short(verified)} leaves ${short(oldest)} unverified on main for ${Math.floor(age / 1000)} s since landing ${landedAt}, beyond ${STALE_VERIFIED_MS / 1000} s` };
+  const age = fx.now().getTime() - landed, stale = fx.schedule.cadence.staleVerifiedMs;
+  if (age <= stale) return { rank: FULL_CHECK_RANK };
+  return { rank: CULPRIT_SEARCH_RANK, why: `verified ${short(verified)} leaves ${short(oldest)} unverified on main for ${Math.floor(age / 1000)} s since landing ${landedAt}, beyond ${stale / 1000} s` };
 }
 
 /** The core owes a run at main, apart from a pending confirmation. */
 function coreOwed(fx: Effects, state: State, main: string, verified: string | null, now: Date): boolean {
-  const last = state.core.last_run;
-  return main !== last?.commit || recordsRestartOwed(fx.git, state.core, main) || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
-    (last.approval_evidence_retry === true && coreApprovalEvidenceReady(fx, main, verified));
+  const last = state.core.last_run, waits = coreCadenceWait(fx, state, main, now);
+  return (main !== last?.commit && !waits) || (last !== undefined && (recordsRestartOwed(fx.git, state.core, main) || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
+    (last.approval_evidence_retry === true && coreApprovalEvidenceReady(fx, main, verified))));
+}
+
+/**
+ * When a core on a newer main waits for the cadence (schedule.ts), or null.
+ * Only a green core's start delays the next: the core after a red one checks
+ * the revert or the fix forward, and a held one measured nothing. Logged and
+ * saved once per wait, and cleared when it ends.
+ */
+function coreCadenceWait(fx: Effects, state: State, main: string, now: Date): Date | null {
+  const last = state.core.last_run?.verdict === "green" && state.core.last_run.commit !== main ? state.core.last_run : undefined;
+  const until = last ? coreGapWait(fx.schedule, new Date(last.at), now) : null;
+  const note = last && until ? `core on newer main waits for the cadence until ${until.toISOString()} (last core started ${last.at})` : undefined;
+  if ((state.core.waiting ?? undefined) !== note) {
+    if (note) { state.core.waiting = note; fx.log(note); } else delete state.core.waiting;
+    writeState(fx.layout.state, state);
+  }
+  return until;
 }
 
 /** A reserved wide turn has priority when the probe can run beside the benchmark state. */
@@ -4046,7 +4062,7 @@ export type FullCheckStatus = {
   verified: { commit: string | null; pushed: string | null };
   /** The commits on main that verified has not reached, and how long the oldest has waited since it landed; null with nothing verified. */
   behind: { commits: number; oldest_landed_at: string | null; delay_s: number | null } | null;
-  core: PartStatus & { confirmation: CoreConfirmation | null };
+  core: PartStatus & { confirmation: CoreConfirmation | null; waiting?: string };
   wide: PartStatus & { waiting: string | null };
   culprits: Culprit[];
   withheld_records: (WithheldRecord & { age_s: number })[];
@@ -4107,7 +4123,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     verified: { commit: inputs.verified, pushed: state.pushed ?? null },
     behind: inputs.unverified === null ? null
       : { commits: inputs.unverified.length, oldest_landed_at: oldest, delay_s: oldest === null ? null : Math.round((now - Date.parse(oldest)) / 1000) },
-    core: { ...part(state.core), confirmation: state.core.confirmation ?? null },
+    core: { ...part(state.core), confirmation: state.core.confirmation ?? null, ...(state.core.waiting && { waiting: state.core.waiting }) },
     wide: { ...part(state.wide), waiting: yielded ?? state.wide.waiting ?? null },
     culprits: state.culprits,
     withheld_records: (state.withheld_records ?? []).map(row => ({...row, age_s: Math.max(0, Math.floor((now - Date.parse(row.at)) / 1000))})),
@@ -4186,6 +4202,7 @@ export function statusText(s: FullCheckStatus): string {
     ...search(s.core.last_run),
     ...(s.core.last_reverted ? [`      ${revertedCulpritLine(s.core.last_reverted)}`] : []),
     ...(s.core.confirmation ? [`      confirmation pending after ${s.core.confirmation.reason} search at ${s.core.confirmation.commit}`] : []),
+    ...(s.core.waiting ? [`      waiting: ${s.core.waiting}`] : []),
     `wide: last ${run(s.wide.last_run)}`, `      green ${run(s.wide.last_green)}`,
     ...search(s.wide.last_run),
     ...(s.wide.last_reverted ? [`      ${revertedCulpritLine(s.wide.last_reverted)}`] : []),
@@ -4412,7 +4429,7 @@ async function main(argv: readonly string[]): Promise<number> {
   }
   process.send!("ready");
   stamp(`controller code ${selection.commit} from ${selection.commit === selection.main ? "main" : "verified fallback"}`);
-  stamp(`full check: core on main, wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks (due until the next nightly slot, measured on CPU 4 with its sibling idle); tree ${layout.tree}`);
+  stamp(`full check: core on main${options.schedule.cadence.coreMinGapMs > 0 ? ` at least ${options.schedule.cadence.coreMinGapMs / HOUR} h after the last core started` : ""} (stale-verified rank after ${options.schedule.cadence.staleVerifiedMs / HOUR} h), wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks (due until the next nightly slot, measured on CPU 4 with its sibling idle); tree ${layout.tree}`);
   if (options.ignored.length) stamp(`ignored obsolete options ${options.ignored.join(" ")}: wide follows verified when idle; benchmarks stay due until the next nightly slot; the current unit definition omits these options`);
   for (;;) {
     if (fx.restartTarget()) return 0;

@@ -4,9 +4,35 @@
 import type { Priority } from "../gate/ranks.ts";
 import type { RunRecord } from "./state.ts";
 
-export type Schedule = { nightly: string };
+export type Schedule = { nightly: string; cadence: Cadence };
+/** What reads only the nightly slot. */
+export type NightlySlot = Pick<Schedule, "nightly">;
 
-export const DEFAULT_SCHEDULE: Schedule = { nightly: "03:00" };
+/**
+ * How often the core runs on main, and when an unverified main outranks
+ * agents. `coreMinGapMs`: a core on a newer main starts at least this long
+ * after the previous core started, covering every landing since. Culprit
+ * probes, a red's confirmation, the cores after a red (its revert or fix
+ * forward) and the core that serves the nightly benchmark are not delayed.
+ * `staleVerifiedMs`: past this age of the oldest unverified main commit, the
+ * core takes the culprit-search rank ahead of agents.
+ */
+export type Cadence = { coreMinGapMs: number; staleVerifiedMs: number };
+const HOUR_MS = 3_600_000;
+/** A core on every new main, promoted after two hours unverified. */
+export const STEADY_CADENCE: Cadence = { coreMinGapMs: 0, staleVerifiedMs: 2 * HOUR_MS };
+/**
+ * Sprint measure (owner, 2026-12-29; review about 2027-01-05): a core holds
+ * 16-22 GiB for about an hour, and seven to ten a day kept agents' compile
+ * jobs waiting over 100 minutes. About four cores a day, and agents go first
+ * for six hours. Ending the sprint is `CADENCE = STEADY_CADENCE`.
+ */
+export const SPRINT_CADENCE: Cadence = { coreMinGapMs: 6 * HOUR_MS, staleVerifiedMs: 6 * HOUR_MS };
+export const CADENCE: Cadence = SPRINT_CADENCE;
+/** The nightly benchmark's core starts this long before the slot, whatever the gap, so verified can reach the day's main by then. */
+export const NIGHTLY_CORE_LEAD_MS = 2 * HOUR_MS;
+
+export const DEFAULT_SCHEDULE: Schedule = { nightly: "03:00", cadence: CADENCE };
 export const WIDE_MIN_GAP_MS = 4 * 3_600_000;
 export const NIGHTLY_IDLE_WAIT_MS = 2 * 3_600_000;
 
@@ -33,7 +59,7 @@ export function wideMemoryWaiter(waiting: readonly { rank: Priority; what: strin
 
 /** Eligibility does not consume a start: only the actual run changes last. */
 export function wideDecision(options: {
-  schedule: Schedule; last?: Pick<RunRecord, "commit" | "at" | "ended_at"> & Partial<Pick<RunRecord, "verdict">>; verified: string | null;
+  schedule: NightlySlot; last?: Pick<RunRecord, "commit" | "at" | "ended_at"> & Partial<Pick<RunRecord, "verdict">>; verified: string | null;
   since: string; now: Date; busy: string | null; hardBusy?:string|null;
 }): WideDecision {
   const { schedule, last, verified, now, busy } = options;
@@ -58,13 +84,13 @@ export function wideDecision(options: {
 }
 
 /** The latest nightly slot at or before `now`: today's, or yesterday's before it. */
-export function lastNightly(schedule: Schedule, now: Date): Date {
+export function lastNightly(schedule: NightlySlot, now: Date): Date {
   const today = at(now, schedule.nightly);
   return today.getTime() <= now.getTime() ? today : at(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1), schedule.nightly);
 }
 
 /** The nightly slot after `slot`, which replaces a night that has not run by then. */
-export function nextNightly(schedule: Schedule, slot: Date): Date {
+export function nextNightly(schedule: NightlySlot, slot: Date): Date {
   return at(new Date(slot.getFullYear(), slot.getMonth(), slot.getDate() + 1), schedule.nightly);
 }
 
@@ -73,7 +99,25 @@ export function nextNightly(schedule: Schedule, slot: Date): Date {
  * nightly slot came after they last answered one, independently of daytime
  * wide runs.
  */
-export function dueNightly(schedule: Schedule, lastAnswer: Date | undefined, now: Date): Date | null {
+export function dueNightly(schedule: NightlySlot, lastAnswer: Date | undefined, now: Date): Date | null {
   const slot = lastNightly(schedule, now);
   return !lastAnswer || lastAnswer.getTime() < slot.getTime() ? slot : null;
+}
+
+/**
+ * Whether a core on a newer main may start now under `cadence`: once the
+ * minimum gap since the last core's start has passed, or when the last core
+ * started before the window of `NIGHTLY_CORE_LEAD_MS` ahead of the next
+ * nightly slot and `now` is inside it. Null when it may; otherwise when.
+ */
+export function coreGapWait(schedule: Schedule, lastStart: Date | undefined, now: Date): Date | null {
+  const gap = schedule.cadence.coreMinGapMs;
+  if (gap <= 0 || !lastStart || !Number.isFinite(lastStart.getTime())) return null;
+  const free = new Date(lastStart.getTime() + gap);
+  if (now.getTime() >= free.getTime()) return null;
+  const slot = nextNightly(schedule, lastNightly(schedule, now));
+  const window = new Date(slot.getTime() - NIGHTLY_CORE_LEAD_MS);
+  if (now.getTime() >= window.getTime() && lastStart.getTime() < window.getTime()) return null;
+  // The nightly window may open before the gap ends.
+  return window.getTime() > now.getTime() && window.getTime() < free.getTime() ? window : free;
 }

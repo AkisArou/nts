@@ -28,6 +28,7 @@ import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as p
 import {interopLog} from "./culprit-history-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
 import type { ObservedCommand } from "./filesystem-observations-fixture.ts";
+import { CADENCE, STEADY_CADENCE, SPRINT_CADENCE } from "./schedule.ts";
 const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
@@ -130,7 +131,7 @@ function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effect
     issue: (n, comment) => { told.push({ n, comment }); return options.issue?.(n, comment) ?? { ok: true, line: `issue #${n} is open again` }; },
     now: () => options.now ?? new Date(2026, 10, 6, 12, 0),
     log: line => lines.push(line),
-    schedule: options.schedule ?? { nightly: "03:00" },
+    schedule: options.schedule ?? { nightly: "03:00", cadence: STEADY_CADENCE },
     lines,
     told,
   };
@@ -758,7 +759,7 @@ test("a restarted controller consumes a tooling probe with malformed reuse evide
 
 test("the production controller and measurement units use low priority at their rank", () => {
   const controller = unitText({
-    node: "/usr/bin/node", layout: fullCheckLayout("/fixture"), schedule: { nightly: "03:00" }, env: {},
+    node: "/usr/bin/node", layout: fullCheckLayout("/fixture"), schedule: { nightly: "03:00", cadence: STEADY_CADENCE }, env: {},
   }).split("\n");
   assert.ok(controller.includes(UNIT_SLICE));
   assert.deepEqual(controller.filter(property => /^(Nice|CPUWeight|OOMScoreAdjust)=/.test(property)), [
@@ -902,7 +903,7 @@ runAsCommand(import.meta.url, async () => {
     queue: { busy: () => null }, memoryWaiter: () => "fixture agent",
     now: () => new Date("2026-11-29T08:00:00Z"),
     landedTimes: () => new Map([[p.candidate, "2026-11-29T04:00:00Z"]]),
-    restartTarget: () => role === "restart" ? p.candidate : null, schedule: { nightly: "03:00" },
+    restartTarget: () => role === "restart" ? p.candidate : null, schedule: { nightly: "03:00", cadence: ${JSON.stringify(STEADY_CADENCE)} },
     push: () => ({ ok: true, line: "fixture push" }), log: console.log,
     measurement: p.independent ? { unit: p.worker, code: () => p.code, source: () => git.cwd, wait: () => waitForControllerCycle(20), diskReclaim: null } : undefined,
   };
@@ -5636,12 +5637,12 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
 test("the wide steps follow verified when idle, without waiting for a clock slot", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo);
-  const morning = harness(repo, gate, { now: new Date(2026, 10, 6, 9, 0), schedule: { nightly: "03:00" } });
+  const morning = harness(repo, gate, { now: new Date(2026, 10, 6, 9, 0), schedule: { nightly: "03:00", cadence: STEADY_CADENCE } });
   const first = repo.commit({ "a.txt": "1\n" }, "verified one");
   await cycle(morning); // 03:00 was due, nothing verified yet: the core runs
   assert.equal(verified(repo), first);
   repo.commit({ "a.txt": "2\n" }, "on main, not verified yet");
-  const later = harness(repo, gate, { now: new Date(2026, 10, 6, 10, 30), idle: true, schedule: { nightly: "03:00" } });
+  const later = harness(repo, gate, { now: new Date(2026, 10, 6, 10, 30), idle: true, schedule: { nightly: "03:00", cadence: STEADY_CADENCE } });
   assert.equal(await cycle(later), "wide");
   assert.deepEqual(gate.measured.at(-1), { commit: first, steps: ["integrity"], label: "wide", rank: "full-check" });
   assert.equal(readState(repo.layout.state).wide.last_green?.commit, first);
@@ -7826,7 +7827,7 @@ test("the parts' steps come from the measured commit's lists", () => {
 });
 
 test("the command line sets the schedule", () => {
-  assert.deepEqual(parseOptions(["--wide-at=16:00,10:00", "--nightly-at=02:30"]).schedule, { nightly: "02:30" });
+  assert.deepEqual(parseOptions(["--wide-at=16:00,10:00", "--nightly-at=02:30"]).schedule, { nightly: "02:30", cadence: CADENCE });
   assert.deepEqual(parseOptions(["--bench-wait=240"]).ignored, ["--bench-wait=240"], "a unit written before the benchmarks stayed due until the next nightly slot still starts");
   assert.deepEqual(parseOptions([]).ignored, []);
   assert.deepEqual(parseOptions(["--wide-at=16:00,10:00"]).ignored, ["--wide-at=16:00,10:00"], "old installed units start without restoring clock slots");
@@ -8254,7 +8255,7 @@ test("each part records after its own green run: the wide kinds after the wide r
     writeFileSync(join(run, RECORDER_LOG), "recorded\n");
     return recording({ [`results/records/${part}.tsv`]: "row\n" })(tree, pin, run, part, commit);
   };
-  const schedule = { nightly: "03:00" }, queue = stubQueue();
+  const schedule = { nightly: "03:00", cadence: STEADY_CADENCE }, queue = stubQueue();
   const units = stubUnits(), morning = harness(repo, gate, { now: new Date(2026, 10, 6, 9, 0), schedule, recorder, queue, units });
   const first = repo.commit({
     "LOG/typescript-c": "  pending: tests/typescript/a.ts is not recorded in results/typescript/c/cases.tsv yet\n",
@@ -10269,4 +10270,91 @@ test("the controller's gate and benchmark build supervisors each reclaim with th
   // The capability reaches the benchmark build's supervisor too, not only the measurement unit's.
   assert.deepEqual(named(MACHINE_DISK_RECLAIM), [[paths.tree, MACHINE_DISK_RECLAIM], [paths.bench, MACHINE_DISK_RECLAIM]]);
   assert.deepEqual(named(null), [[paths.tree, null], [paths.bench, null]]);
+});
+
+test("under the sprint cadence a newer main waits six hours for its core, a red's confirmation and the core after it do not", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["tests"], wide: [] });
+  const fx = harness(repo, gate, { schedule: { nightly: "03:00", cadence: SPRINT_CADENCE } });
+  let now = new Date(2026, 10, 6, 12, 0);
+  fx.now = () => now;
+  const cores = () => gate.measured.filter(p => p.label === "core").map(p => p.commit);
+  const first = repo.commit({ "src.txt": "good" }, "good");
+  await cycle(fx);
+  assert.deepEqual(cores(), [first]);
+
+  const second = repo.commit({ "src.txt": "second" }, "second main commit");
+  now = new Date(2026, 10, 6, 17, 59);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first], "no core on the second main commit before six hours");
+  const until = new Date(2026, 10, 6, 18, 0).toISOString();
+  const waits = fx.lines.filter(line => line.startsWith("core on newer main waits for the cadence"));
+  assert.equal(waits.length, 1);
+  assert.ok(waits[0]!.includes(until), waits.join("\n"));
+  assert.ok(readState(repo.layout.state).core.waiting?.includes(until));
+  await cycle(fx);
+  assert.equal(fx.lines.filter(line => line.startsWith("core on newer main waits for the cadence")).length, 1, "the wait is logged once");
+
+  now = new Date(2026, 10, 6, 18, 0);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first, second]);
+  assert.equal(readState(repo.layout.state).core.waiting, undefined, "the wait ends with the core");
+
+  // A red core at the next start: its search finds it flaky, so a confirmation is owed at once.
+  const red = repo.commit({ "RED/tests": "broken" }, "tests go red");
+  const run = gate.run.bind(gate);
+  gate.run = (commit, steps, label, ...rest) => {
+    const observed = run(commit, steps, label, ...rest);
+    return commit === red && label === "core-probe" ? { commit, run: observed.run, verdict: "green", steps: { tests: "PASS" }, reasons: {} } : observed;
+  };
+  now = new Date(2026, 10, 7, 0, 0);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first, second, red]);
+  assert.deepEqual(readState(repo.layout.state).core.confirmation, { commit: red, reason: "flaky" });
+  now = new Date(2026, 10, 7, 0, 10);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first, second, red, red], "the confirmation runs ten minutes after the red core started");
+
+  // The core on the fix forward after a red is not delayed either.
+  const fixed = repo.commit({ "RED/tests": null }, "fix tests forward");
+  now = new Date(2026, 10, 7, 0, 20);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first, second, red, red, fixed]);
+});
+
+test("under the sprint cadence the core before the nightly benchmarks starts in their lead window", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["tests"], wide: [] });
+  const fx = harness(repo, gate, { schedule: { nightly: "03:00", cadence: SPRINT_CADENCE } });
+  let now = new Date(2026, 10, 6, 22, 0);
+  fx.now = () => now;
+  const cores = () => gate.measured.filter(p => p.label === "core").map(p => p.commit);
+  const first = repo.commit({ "src.txt": "good" }, "good");
+  await cycle(fx);
+  const second = repo.commit({ "src.txt": "second" }, "second main commit");
+  now = new Date(2026, 10, 7, 0, 59);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first]);
+  assert.ok(readState(repo.layout.state).core.waiting?.includes(new Date(2026, 10, 7, 1, 0).toISOString()));
+  now = new Date(2026, 10, 7, 1, 0);
+  await cycle(fx);
+  assert.deepEqual(cores(), [first, second], "two hours before the slot, three hours after the last core");
+});
+
+test("under the sprint cadence the stale-verified rank comes only beyond six hours", async t => {
+  for (const offset of [-1, 1]) {
+    const repo = repository(t), gate = fakeGate(repo);
+    const first = commitAt(repo, "2026-01-01T00:00:00Z", "old verified");
+    repo.git.run(["update-ref", "refs/heads/verified", first]);
+    const oldest = commitAt(repo, "2026-11-06T10:00:00Z", "oldest unverified");
+    const candidate = commitAt(repo, "2026-11-06T11:00:00Z", "newer candidate");
+    const fx = harness(repo, gate, { now: new Date(Date.parse("2026-11-06T16:00:00Z") + offset), schedule: { nightly: "03:00", cadence: SPRINT_CADENCE },
+      landedTimes: () => new Map([[oldest, "2026-11-06T10:00:00Z"], [candidate, "2026-11-06T11:00:00Z"]]) });
+    assert.equal(await cycle(fx), "core");
+    assert.equal(gate.measured.at(-1)!.rank, offset > 0 ? "culprit-search" : "full-check", `boundary offset ${offset} ms`);
+    if (offset > 0) assert.ok(fx.lines.some(line => /beyond 21600 s/.test(line)));
+  }
+});
+
+test("the shipped schedule uses the sprint cadence", () => {
+  assert.deepEqual(parseOptions([]).schedule.cadence, CADENCE);
+  assert.deepEqual(CADENCE, SPRINT_CADENCE);
 });

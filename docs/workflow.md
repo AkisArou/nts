@@ -812,7 +812,15 @@ format is left untouched. Infrastructure failures remain in the run's logs;
 they cannot poison the reusable baseline for unchanged artifacts.
 
 - **The core** covers all suites on all three backends on the newest `main`,
-  covering everything that landed since its last run. For the exact commit
+  covering everything that landed since its last run. The cadence in
+  `tooling/full-check/schedule.ts` (`CADENCE`) spaces the cores: a core on a
+  newer `main` starts at least `coreMinGapMs` after the last green core
+  started (six hours during the sprint, so about four a day; none in steady
+  operation). Culprit probes, a red's confirmation and the cores after a red
+  (its revert or fix forward) are never delayed, and a core may start in the
+  two hours before the nightly slot whatever the gap, so the benchmarks
+  measure a `verified` that covers the day's `main`. The status names a
+  waiting core and the time it may start. For the exact commit
   checked green by the landing service, it takes that landing's complete
   step verdicts under the same canonical environment contract and executes
   the remaining core steps. A missing or incompatible receipt executes the
@@ -3186,7 +3194,8 @@ the tooling strict checker owns the source's type checking.
   the controller runs each probe at the `culprit-search` rank. The same rank
   applies to a core run when `verified` is a strict ancestor of its candidate
   and the oldest first-parent commit in `verified..candidate` has been
-  unverified on main for more than **two hours** (since its landing), measured
+  unverified on main for longer than the cadence's `staleVerifiedMs` (six
+  hours during the sprint, two in steady operation; since its landing), measured
   from the landing result's `at` to the supplied controller clock immediately
   before launch. `queue.ts`'s `landedTimes()` supplies each commit's arrival
   on main through `Effects`; tests supply their own observations. Equality retains full-check
@@ -4869,8 +4878,8 @@ death; an absent timestamp remains explicit after forced termination.
 
 - **Core work advancing stale verified shares the culprit-search rank.** At
   launch the controller requires a strict ancestor `verified` and an oldest
-  outstanding first-parent commit unverified on main for more than two hours
-  since its recorded landing. Missing or invalid landing evidence is named
+  outstanding first-parent commit unverified on main for longer than the
+  cadence's `staleVerifiedMs` since its recorded landing. Missing or invalid landing evidence is named
   and retains full-check rank; committer time is no substitute.
   The rank ends with the run; fresh core work, wide runs, records and
   benchmarks keep full-check rank. The bound follows the
@@ -4900,6 +4909,16 @@ death; an absent timestamp remains explicit after forced termination.
   shows green cannot refuse the landing. The timing lint is such a step,
   `test-timing`, rather than a whole-tree assertion inside the tooling suite
   ([log](records/notebooks/decisions-log.md#a-dry-run-runs-the-owed-tree-checks-11-29)).
+
+- **Cores run on a six-hour cadence during the sprint** (12-29). A core
+  holds 16-22 GiB for about an hour, and seven to ten a day kept agents'
+  compile jobs waiting over 100 minutes. For the sprint a core on a newer
+  `main` starts at least six hours after the last green core started, and an
+  unverified `main` outranks agents only after six hours. Probes,
+  confirmations, the cores after a red and the core before the nightly
+  benchmarks keep their timing. A sprint measure, to be reviewed about
+  2027-01-05: ending it sets `CADENCE = STEADY_CADENCE`
+  ([log](records/notebooks/decisions-log.md#cores-run-on-a-six-hour-cadence-during-the-sprint-12-29)).
 
 - **The landing check is a tooling change's tree and test proof** (12-29).
   The landing runs every owed tree check and the owed tooling files, which

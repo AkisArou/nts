@@ -28,7 +28,7 @@ import { CPU_WEIGHT, oomScoreProperty, RANK_SLICES, type OomHolder, type Priorit
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
-import { DEFAULT_SCHEDULE, parseTimes, type Schedule } from "./schedule.ts";
+import { DEFAULT_SCHEDULE, parseTimes, type NightlySlot, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, type Layout, type Part } from "./state.ts";
 import { DISK_CENSUS_UNIT } from "./layout.ts";
 export { DISK_CENSUS_UNIT, MEASUREMENT_UNIT } from "./layout.ts";
@@ -196,7 +196,7 @@ export function countTimerText(): string {
   ].join("\n");
 }
 
-export function diskCensusTimerText(schedule:Schedule):string {
+export function diskCensusTimerText(schedule:NightlySlot):string {
   const [hour,minutes]=schedule.nightly.split(':');
   const earlier=String((Number(hour)+23)%24).padStart(2,'0');
   return [

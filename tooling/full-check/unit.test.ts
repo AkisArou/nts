@@ -10,6 +10,7 @@ import { infrastructureProbes } from "../gate/infrastructure-probe.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { CADENCE, STEADY_CADENCE } from "./schedule.ts";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnTest } from "../gate/test-wait.ts";
@@ -22,7 +23,7 @@ test("the unit runs the service from its controller at low priority, off the mea
   const text = unitText({
     node: "/opt/node 24/bin/node",
     layout: layout("/home/u/.cache"),
-    schedule: { nightly: "03:00" },
+    schedule: { nightly: "03:00", cadence: STEADY_CADENCE },
     env: ENV,
   });
   const line = (pattern: RegExp) => assert.match(text, pattern);
@@ -163,7 +164,7 @@ durableRecord(process.argv[2], { revision: ${JSON.stringify(revision)}, cwd: pro
 });
 
 test("unit generation refuses every relative executable, including node beneath flock", () => {
-  const options = { node: "/opt/node/bin/node", flock: "/usr/bin/flock", layout: layout("/home/u/.cache"), schedule: { nightly: "03:00" }, env: ENV };
+  const options = { node: "/opt/node/bin/node", flock: "/usr/bin/flock", layout: layout("/home/u/.cache"), schedule: { nightly: "03:00", cadence: STEADY_CADENCE }, env: ENV };
   for (const path of ["node", "./bin/node", ""]) {
     assert.throws(() => unitText({ ...options, node: path }), /unit executable node must be absolute/);
     assert.throws(() => countServiceText({ ...options, node: path }), /unit executable node must be absolute/);
@@ -219,7 +220,7 @@ test("each part's records unit and the nightly benchmarks' unit have one name, s
 
 test("the unit's options", () => {
   assert.deepEqual(parseUnitOptions(["--install", "--nightly-at=04:00"]),
-    { install: true, schedule: { nightly: "04:00" } });
+    { install: true, schedule: { nightly: "04:00", cadence: CADENCE } });
   assert.throws(() => parseUnitOptions(["--wide-at=12:00"]), /unknown argument/);
   assert.throws(() => parseUnitOptions(["--bench-wait=60"]), /unknown argument/, "the benchmarks stay due until the next nightly slot; no wait bounds them");
   assert.throws(() => parseUnitOptions(["--memory-high=lots"]), /unknown argument/);

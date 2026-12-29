@@ -1,9 +1,9 @@
 // node --test tooling/full-check/schedule.test.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, NIGHTLY_IDLE_WAIT_MS, type Schedule } from "./schedule.ts";
+import { dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, NIGHTLY_IDLE_WAIT_MS, STEADY_CADENCE, SPRINT_CADENCE, coreGapWait, type Schedule } from "./schedule.ts";
 
-const schedule: Schedule = { nightly: "03:00" };
+const schedule: Schedule = { nightly: "03:00", cadence: STEADY_CADENCE };
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute);
 const decision = (last: Parameters<typeof wideDecision>[0]['last'], now: Date, verified = "new", busy: string | null = null) =>
   wideDecision({ schedule, last, now, verified, busy, since: last?.at ?? now.toISOString() });
@@ -118,4 +118,17 @@ test('a hard wide exclusion survives the nightly deadline without consuming a st
   assert.deepEqual(wideDecision(options),{due:'nightly',waiting});
   assert.deepEqual(wideDecision({...options,hardBusy:null}),{due:'nightly',waiting:null});
   assert.equal(options.last.at,'2026-11-05T12:00:00Z');
+});
+
+test("the core cadence spaces core starts and opens the nightly lead window", () => {
+  const sprint: Schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
+  assert.equal(coreGapWait(schedule, at(6, 9), at(6, 10)), null, "the steady cadence never waits");
+  assert.equal(coreGapWait(sprint, undefined, at(6, 10)), null);
+  assert.deepEqual(coreGapWait(sprint, at(6, 9), at(6, 12)), at(6, 15));
+  assert.equal(coreGapWait(sprint, at(6, 9), at(6, 15)), null);
+  // Started before the window two hours before the slot: the window frees it.
+  assert.deepEqual(coreGapWait(sprint, at(6, 22), at(7, 0, 30)), at(7, 1));
+  assert.equal(coreGapWait(sprint, at(6, 22), at(7, 1, 30)), null);
+  // Started inside the window: the window has served, and the gap holds.
+  assert.deepEqual(coreGapWait(sprint, at(7, 1, 30), at(7, 2)), at(7, 7, 30));
 });

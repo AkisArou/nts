@@ -6808,3 +6808,18 @@ record reads. Review then required each removal to check the entry's physical
 ancestry, a cargo target's whole inventory, and the same-directory rule at the
 moment of removal. It also required that an unreadable linked companion keeps
 the folder. [Workflow](../../workflow.md#decisions)
+
+## Cores run on a six-hour cadence during the sprint (12-29)
+
+For #1853 the coordinator, with the owner's approval, spaced the full check's
+cores for the sprint. Measured on 2026-12-29: a core held 16-22 GiB for about
+65 minutes (worst 3.5 hours), seven to ten times a day, and after two hours
+unverified it outranked agents, whose compile jobs waited over 100 minutes.
+A core on a newer `main` now starts at least six hours after the last green
+core started, covering every landing since, and the stale-verified promotion
+moved from two hours to six. Culprit probes, a red's confirmation, the cores
+after a red and the core in the two hours before the nightly benchmarks are
+not delayed. Both values are `CADENCE` in `tooling/full-check/schedule.ts`;
+ending the sprint sets it back to `STEADY_CADENCE`. To be reviewed about
+2027-01-05.
+[Workflow](../../workflow.md#decisions)
