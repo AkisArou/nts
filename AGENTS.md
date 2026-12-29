@@ -114,9 +114,10 @@ node tooling/landing/check.ts <commit>             # queue it; run it in the bac
 node tooling/landing/check.ts rerun <id> --step <name>   # run one step of a refused landing again, in your tree
 ```
 
-One service, `nts-landing-check`, checks one change at a time against the
-newest `main`, in ten minutes or less. A conflict refuses it, naming the
-files. Green fast-forwards and pushes `main`, deletes your branch here and on
+One service, `nts-landing-check`, checks the waiting changes together, up to
+four, against the newest `main`. `check.ts <commit> --alone` lands a change by
+itself, for a large representation change. A conflict with `main` refuses it,
+naming the files. Green fast-forwards and pushes `main`, deletes your branch here and on
 GitHub, and resets your pool tree once nothing runs in it: a process with its
 working directory or an open file there, a shell or editor included, keeps
 the tree on your branch, and the pool's next upkeep resets it once nothing
