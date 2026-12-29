@@ -6823,10 +6823,12 @@ not delayed. Both values are `CADENCE` in `tooling/full-check/schedule.ts`;
 ending the sprint sets it back to `STEADY_CADENCE`. To be reviewed about
 2027-01-05.
 
-Later the same day the sprint's cadence also took `coresOnly` (#1882): after
-every green core the controller went on to a wide run, a wide culprit search or
-the nightly benchmark, an hour or more each beside agents' work. All three stay
-off until the sprint ends; an open wide search keeps its probes.
+Later the same day the sprint's cadence also turned wide work off (#1882):
+after every green core the controller went on to a wide run or a wide culprit
+search, an hour or more each beside agents' work. An open wide search keeps its
+probes. The nightly benchmark stays with the controller, in the night only: it
+starts within three hours of its slot, and a night missed is not made up in the
+daytime.
 [Workflow](../../workflow.md#decisions)
 
 ## A long run's own holding bounds its growth (12-29)

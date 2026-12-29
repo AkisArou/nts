@@ -594,11 +594,9 @@ they cannot poison the reusable baseline for unchanged artifacts.
   (its revert or fix forward) are never delayed, and a core may start in the
   two hours before the nightly slot whatever the gap, so the benchmarks
   measure a `verified` that covers the day's `main`. The status names a
-  waiting core and the time it may start. While the cadence says `coresOnly`,
-  as the sprint's does, the controller starts no wide run, wide culprit
-  search or nightly benchmark, and that two-hour window does not open. An open
-  wide search stays saved and goes on once the field is gone;
-  `service.ts --nightly <commit>` still measures by hand.
+  waiting core and the time it may start. While the cadence says `wideOff`,
+  as the sprint's does, the controller starts no wide run and no wide culprit
+  search; an open wide search stays saved and goes on once the field is gone.
   A core's `tooling` step runs only the test files the changes since the
   last green core reach, by the landing's own table
   (`rangeToolingReach`), the slow list in `tooling/gate/tooling-slow.json`
@@ -1453,7 +1451,10 @@ locked session on CPU 4 and keep the wall-time floor below.
   across one slot and share its attempt with that slot. If the probe still runs
   at the following slot, that slot replaces the carried night and status names
   the night that went unrun. A slot that comes while a night's run measures
-  waits for it. When the previous slot ended without a measured
+  waits for it. A cadence with `nightlyStartMs`, as the sprint's, keeps them in
+  the night: a night that has not started that long after its slot is answered
+  as not run, a run that stopped is not started again, and the next slot
+  measures. When the previous slot ended without a measured
   record, benchmarks on the newest `verified` start before the controller
   starts another core, wide or records run. A running run finishes; culprit
   probes keep their rank. At a wide search's probe boundary, a due
@@ -4104,9 +4105,11 @@ death; an absent timestamp remains explicit after forced termination.
   `main` starts at least six hours after the last green core started, and an
   unverified `main` outranks agents only after six hours. Probes,
   confirmations, the cores after a red and the core before the nightly
-  benchmarks keep their timing. The same cadence says `coresOnly`: wide work
-  and nightly benchmarks are off, because each held the machine for an hour or
-  more after every green core. A sprint measure, to be reviewed about
+  benchmarks keep their timing. The same cadence says `wideOff`, because
+  wide work held the machine for an hour or more after every green core, and
+  starts the nightly benchmark within `nightlyStartMs` (three hours) of its
+  slot or not that night, because it runs four to five hours beside agents'
+  work. A sprint measure, to be reviewed about
   2027-01-05: ending it sets `CADENCE = STEADY_CADENCE`
   ([log](records/notebooks/decisions-log.md#cores-run-on-a-six-hour-cadence-during-the-sprint-12-29)).
 

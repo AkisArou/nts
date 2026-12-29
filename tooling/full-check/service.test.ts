@@ -1643,9 +1643,9 @@ function recordIn(fx: Harness, part: Part = "core"): void {
  * Harnesses that stand for one machine at different times, as controllers
  * that restart find it: one landing queue, one set of units, one nts-bench.
  */
-function machine(repo: Repository, gate: FakeGate, shared: { bench?: Bench; publisher?: Publisher } = {}): (now: Date, options?: { bench?: Bench }) => Harness {
+function machine(repo: Repository, gate: FakeGate, shared: { bench?: Bench; publisher?: Publisher } = {}): (now: Date, options?: { bench?: Bench; schedule?: Effects["schedule"] }) => Harness {
   const units = stubUnits(), queue = stubQueue();
-  return (now, options = {}) => harness(repo, gate, { now, units, queue, idle: true, bench: options.bench ?? shared.bench, publisher: shared.publisher });
+  return (now, options = {}) => harness(repo, gate, { now, units, queue, idle: true, schedule: options.schedule, bench: options.bench ?? shared.bench, publisher: shared.publisher });
 }
 
 /**
@@ -6690,12 +6690,6 @@ test("a controller that restarts while nts-bench measures adopts its unit by nam
   // Stopped by hand part way: gone, with no outcome. Started once more, in its tree set up afresh.
   writeFileSync(join(repo.layout.bench, "half-run.txt"), "x\n");
   after.units.stop(BENCH_UNIT);
-  const steady = after.schedule;
-  after.schedule = { ...steady, cadence: { ...steady.cadence, coresOnly: true } };
-  assert.equal(await cycle(after), "idle");
-  assert.equal(after.units.specs.length, 1, "a cadence of cores only does not start it again");
-  assert.match(readState(repo.layout.state).benchmarks_due!.waiting!, /Retry waits while the cadence runs cores only/);
-  after.schedule = steady;
   assert.equal(await cycle(after), "idle");
   assert.equal(after.units.specs.length, 2, "started once more");
   assert.equal(existsSync(join(repo.layout.bench, "half-run.txt")), false);
@@ -7502,6 +7496,56 @@ test("a nightly slot the controller first reaches hours later still makes the be
   assert.equal(await cycle(late), "benchmarks");
   assert.equal(readState(repo.layout.state).bench?.commit, first);
   assert.equal(bench.calls.length, 1);
+});
+
+test("under the sprint cadence a missed or overdue night is not made up in the daytime, and the next slot measures", async t => {
+  for (const saved of ["missed", "due"]) {
+    const repo = repository(t), gate = fakeGate(repo), bench = stubBench(), at = machine(repo, gate, { bench });
+    const schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
+    const first = repo.commit({ "a.txt": "1\n" }, "verified one");
+    assert.equal(await cycle(at(BEFORE, { schedule })), "core");
+    if (saved === "due") {
+      // A service stopped in the night leaves its night due, and overdue.
+      const state = readState(repo.layout.state);
+      state.nightly = NIGHT.toISOString();
+      state.benchmarks_due = { since: state.nightly, until: NEXT_NIGHT.toISOString() };
+      state.benchmarks_overdue = true;
+      writeState(repo.layout.state, state);
+    }
+    const day = at(new Date(2026, 10, 7, 10, 0), { schedule });
+    for (let i = 0; i < 3; i++) assert.equal(await cycle(day), "idle", saved);
+    assert.equal(day.units.specs.length, 0, "no benchmark in the daytime");
+    const passed = readState(repo.layout.state);
+    assert.equal(passed.benchmarks_due, undefined);
+    assert.equal(day.lines.filter(line => /not made up in the daytime|the hours they may start in/.test(line)).length, 1, "said once");
+    const night = at(NEXT_NIGHT, { schedule });
+    assert.equal(await cycle(night), "benchmarks", saved);
+    assert.equal(night.units.specs.length, 1);
+    assert.equal(readState(repo.layout.state).benchmarks_due?.measuring?.commit, first);
+  }
+});
+
+test("under the sprint cadence a stopped benchmark is started once more in the night, past a saved wide search, and given up in the daytime", async t => {
+  for (const [hour, again] of [[4, true], [10, false]] as const) {
+    const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { bench: stubBench() });
+    const schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
+    repo.commit({ "a.txt": "1\n" }, "verified one");
+    await cycle(at(BEFORE, { schedule }));
+    assert.equal(await cycle(at(NIGHT, { schedule })), "benchmarks");
+    const state = readState(repo.layout.state);
+    state.searching = { part: "wide", commit: "a".repeat(40), run: "/run", probes: {} };
+    writeState(repo.layout.state, state);
+    const later = at(new Date(2026, 10, 7, hour, 0), { schedule });
+    later.units.stop(BENCH_UNIT);
+    await cycle(later);
+    assert.equal(later.units.specs.length, again ? 2 : 1);
+    const after = readState(repo.layout.state);
+    if (again) assert.equal(after.benchmarks_due?.measuring?.job?.starts, 2);
+    else {
+      assert.equal(after.benchmarks_due, undefined);
+      assert.equal(after.bench?.outcome, "interrupted");
+    }
+  }
 });
 
 test("on a quiet day benchmarks wait for the core, then measure the newest verified", async t => {
@@ -9914,8 +9958,8 @@ test("a core culprit search displaces wide and never yields to a stale core", as
   }
 });
 
-test("a cadence of cores only runs the core past a wide search that holds the next turn, keeps the search, and starts no wide run", async t => {
-  for (const coresOnly of [true, false]) {
+test("with wide work off the core runs past a wide search that holds the next turn, the search is kept, and no wide run starts", async t => {
+  for (const wideOff of [true, false]) {
     const f = await yieldFixture(t, STALE_MS + 1);
     const state = readState(f.repo.layout.state);
     const search = state.searching;
@@ -9924,9 +9968,9 @@ test("a cadence of cores only runs the core past a wide search that holds the ne
     writeState(f.repo.layout.state, state);
     f.fx.memoryWaiter = () => null;
     f.fx.queue.busy = () => null;
-    if (coresOnly) f.fx.schedule = { ...f.fx.schedule, cadence: { ...f.fx.schedule.cadence, coresOnly } };
+    if (wideOff) f.fx.schedule = { ...f.fx.schedule, cadence: { ...f.fx.schedule.cadence, wideOff } };
 
-    if (!coresOnly) {
+    if (!wideOff) {
       await cycle(f.fx);
       assert.equal(f.rows()[0]?.label, "wide-probe", "the control: the search takes its turn first");
       continue;
@@ -9935,11 +9979,10 @@ test("a cadence of cores only runs the core past a wide search that holds the ne
     assert.equal(verified(f.repo), f.next);
     f.clock.now = new Date(f.clock.now.getTime() + 48 * HOUR_MS); // past the wide gap and two nightly slots
     for (let i = 0; i < 4; i++) await cycle(f.fx);
-    assert.deepEqual(f.rows().filter(row => row.label !== "core"), []);
+    assert.deepEqual(f.rows().filter(row => row.label.startsWith("wide")), []);
     const after = readState(f.repo.layout.state);
     assert.deepEqual(after.searching, search, "the search is kept with its probes and its turn");
-    assert.equal(after.benchmarks_due?.measuring, undefined);
-    assert.equal(after.wide.waiting, "off while the cadence runs cores only");
+    assert.equal(after.wide.waiting, "off under this cadence");
   }
 });
 
@@ -10269,10 +10312,9 @@ test("a red core measured in parts moves nothing and is not taken again", async 
   assert.equal(repo.git.commit("refs/heads/verified"), fixed);
 });
 
-test("a spaced cadence starts the core before the nightly benchmarks in their lead window", async t => {
+test("under the sprint cadence the core before the nightly benchmarks starts in their lead window", async t => {
   const repo = repository(t), gate = fakeGate(repo, { all: ["tests"], wide: [] });
-  const { coresOnly: _, ...cadence } = SPRINT_CADENCE;
-  const fx = harness(repo, gate, { schedule: { nightly: "03:00", cadence } });
+  const fx = harness(repo, gate, { schedule: { nightly: "03:00", cadence: SPRINT_CADENCE } });
   let now = new Date(2026, 10, 6, 22, 0);
   fx.now = () => now;
   const cores = () => gate.measured.filter(p => p.label === "core").map(p => p.commit);

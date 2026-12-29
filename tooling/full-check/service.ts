@@ -57,7 +57,7 @@ import { filterWithheldRecords, landedWithheldRecords, withheldRecordProof, with
 import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
-import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, WIDE_OFF, type Schedule } from "./schedule.ts";
+import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, nightlyMayStart, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, WIDE_OFF, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type ToolingCoverage, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
@@ -222,9 +222,9 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   housekeeping(fx, state);
   if (await followRecords(fx, state)) return "records";
   if (await followBenchmarks(fx, state)) return "benchmarks";
-  const { coresOnly } = fx.schedule.cadence, search = state.searching;
-  // Under a cadence of cores only an open wide search stays as it is saved.
-  if (search && !(coresOnly && search.part === "wide")) {
+  const { wideOff } = fx.schedule.cadence, search = state.searching;
+  // While wide work is off, an open wide search stays as it is saved.
+  if (search && !(wideOff && search.part === "wide")) {
     const now = fx.now();
     const due = verifiedWorkDue(fx, state, now);
     if (due) {
@@ -282,7 +282,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   const benchmark=benchmarkBusy(fx,state);
   const busy = fx.queue.busy() ?? fx.memoryWaiter();
   const wideLast = state.wide.last_run;
-  const wide = coresOnly ? WIDE_OFF : wideDecision({ schedule: fx.schedule, last: recordsRestartOwed(fx.git, state.wide, verified) ? { ...wideLast!, commit: state.wide.records!.commit } : wideLast,
+  const wide = wideOff ? WIDE_OFF : wideDecision({ schedule: fx.schedule, last: recordsRestartOwed(fx.git, state.wide, verified) ? { ...wideLast!, commit: state.wide.records!.commit } : wideLast,
     verified, now, since: state.wide.since, busy, hardBusy:benchmark });
   if ((state.wide.waiting ?? null) !== wide.waiting) {
     if (wide.waiting) fx.log(`wide steps waiting: ${wide.waiting}`);
@@ -327,7 +327,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   }
   // A search that could not finish is taken up again; what it measured is kept.
   for (const part of ["core", "wide"] as const) {
-    if (part === "wide" && (benchmark || coresOnly)) continue;
+    if (part === "wide" && (benchmark || wideOff)) continue;
     if (await retryCulprit(fx, state, part, now)) return part;
   }
   // One night's run in flight at a time, as one delta of a part's rows is: a
@@ -699,8 +699,8 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     fx.log(`the core at ${short(commit)} will retry when approval evidence validates: ${record.reason}`);
     return;
   }
-  if (part === "wide" && fx.schedule.cadence.coresOnly) {
-    fx.log(`the wide culprit search at ${short(commit)} is saved, and starts once the cadence no longer runs cores only`);
+  if (part === "wide" && fx.schedule.cadence.wideOff) {
+    fx.log(`the wide culprit search at ${short(commit)} is saved, and starts once the cadence lets wide work run`);
     return;
   }
   await findCulprit(fx, state, part, record);
@@ -2928,7 +2928,8 @@ function refreshNightly(fx: Effects, state: State, now = fx.now()): boolean {
   if (!state.nightly) { state.nightly = now.toISOString(); writeState(fx.layout.state, state); }
   const night = dueNightly(fx.schedule, new Date(state.nightly), now);
   const due = state.benchmarks_due;
-  if (fx.schedule.cadence.coresOnly || due?.measuring || (!night && !due)) return false;
+  if (due?.measuring || (!night && !due)) return false;
+  if (!nightlyMayStart(fx.schedule, now)) return passNight(fx, state, now);
   const probe = state.measurement?.request.label === "wide-probe" ? state.searching : undefined;
   const verified = fx.git.commit("refs/heads/verified");
   const carry = due && verified && !benchmarkStartHold(state, now)
@@ -2947,6 +2948,18 @@ function refreshNightly(fx: Effects, state: State, now = fx.now()): boolean {
   if (!night) return false;
   answerNightly(fx, state, night, verified, now, probe && carry ? carry : undefined);
   return true;
+}
+
+/** The hours a benchmark may start in are over: this night is answered as not run, and the next slot measures first thing. */
+function passNight(fx: Effects, state: State, now: Date): false {
+  const due = state.benchmarks_due, slot = lastNightly(fx.schedule, now), next = nextNightly(fx.schedule, slot).toISOString();
+  state.nightly = now.toISOString();
+  if (due) setNightResult(fx, state, { commit: fx.git.commit("refs/heads/verified") ?? "", at: state.nightly, run: "", outcome: "not-run",
+    result: `not run: ${due.waiting ?? "no cycle reached them"}; the hours they may start in after ${slot.toISOString()} are over, and the slot at ${next} measures` });
+  else fx.log(`benchmarks: the night of ${slot.toISOString()} is not made up in the daytime; the slot at ${next} measures`);
+  state.benchmarks_overdue = true;
+  writeState(fx.layout.state, state);
+  return false;
 }
 
 /** Use the outcome time rather than the time the controller collected or published it. */
@@ -3023,7 +3036,7 @@ function benchmarkStartHold(state: State, now: Date): string | undefined {
 /** One night's run in flight at a time, including publication. */
 function startDueBenchmarks(fx: Effects, state: State, verified: string | null, now: Date, priority?: string): "waiting" | "done" | "started" | null {
   const due = state.benchmarks_due;
-  if (fx.schedule.cadence.coresOnly || !due || due.measuring || !verified || state.measurement?.request.label === "wide-probe") return null;
+  if (!due || due.measuring || !verified || state.measurement?.request.label === "wide-probe") return null;
   const waiting = benchmarkStartHold(state, now);
   if (waiting) {
     if (due.waiting !== waiting) { due.waiting = waiting; writeState(fx.layout.state, state); }
@@ -3258,10 +3271,9 @@ async function followBenchmarks(fx: Effects, state: State, publication: "all" | 
     const outcome = ended && !recordlessAdmission && (ended.budget || !readMeasurementUnit(measuring.run)?.budgetExpired)
       ? ended
       : recoverLostBenchmark(fx.layout.bench, measuring.run, ended) ?? ended;
-    if (!outcome && seen.state === "lost" && seen.again) {
-      const { coresOnly } = fx.schedule.cadence;
-      if (coresOnly || state.searching?.part === "wide") {
-        const waiting = `${seen.why}. Retry waits ${coresOnly ? "while the cadence runs cores only" : `for the wide culprit search at ${short(state.searching!.commit)}`}`;
+    if (!outcome && seen.state === "lost" && seen.again && nightlyMayStart(fx.schedule, fx.now())) {
+      if (state.searching?.part === "wide" && !fx.schedule.cadence.wideOff) {
+        const waiting = `${seen.why}. Retry waits for the wide culprit search at ${short(state.searching.commit)}`;
         if (due.waiting !== waiting) {
           due.waiting = waiting;
           fx.log(`benchmarks at ${short(measuring.commit)}: ${waiting}`);
@@ -3309,10 +3321,10 @@ async function followBenchmarkPublication(fx: Effects, state: State, mode: "all"
  * (`--nightly <commit>`): the controller's own steps, each kept in its state,
  * so a controller that starts after this command stops carries on from there.
  * A night left over is answered and published first. False when `commit` kept
- * no record. Asked for by hand, it measures under a cadence of cores only too.
+ * no record. Asked for by hand, it measures at any hour.
  */
 export async function nightlyAt(controller: Effects, commit: string, wait: () => Promise<void>): Promise<boolean> {
-  const { coresOnly: _, ...cadence } = controller.schedule.cadence;
+  const { nightlyStartMs: _, ...cadence } = controller.schedule.cadence;
   const fx: Effects = { ...controller, schedule: { ...controller.schedule, cadence } };
   const settle = async (): Promise<State> => {
     for (;;) {
@@ -4478,8 +4490,7 @@ async function main(argv: readonly string[]): Promise<number> {
   }
   process.send!("ready");
   stamp(`controller code ${selection.commit} from ${selection.commit === selection.main ? "main" : "verified fallback"}`);
-  stamp(`full check: core on main${options.schedule.cadence.coreMinGapMs > 0 ? ` at least ${options.schedule.cadence.coreMinGapMs / HOUR} h after the last core started` : ""} (stale-verified rank after ${options.schedule.cadence.staleVerifiedMs / HOUR} h), ${options.schedule.cadence.coresOnly ? "and nothing else: wide steps and nightly benchmarks are off while the cadence runs cores only"
-    : `wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks (due until the next nightly slot, measured on CPU 4 with its sibling idle)`}; tree ${layout.tree}`);
+  stamp(`full check: core on main${options.schedule.cadence.coreMinGapMs > 0 ? ` at least ${options.schedule.cadence.coreMinGapMs / HOUR} h after the last core started` : ""} (stale-verified rank after ${options.schedule.cadence.staleVerifiedMs / HOUR} h), ${options.schedule.cadence.wideOff ? "wide steps are off" : `wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks`}, benchmarks from ${options.schedule.nightly} (${options.schedule.cadence.nightlyStartMs === undefined ? "due until the next nightly slot" : `started within ${options.schedule.cadence.nightlyStartMs / HOUR} h of it, else at the next slot`}, measured on CPU 4 with its sibling idle); tree ${layout.tree}`);
   if (options.ignored.length) stamp(`ignored obsolete options ${options.ignored.join(" ")}: wide follows verified when idle; benchmarks stay due until the next nightly slot; the current unit definition omits these options`);
   for (;;) {
     if (fx.restartTarget()) return 0;
