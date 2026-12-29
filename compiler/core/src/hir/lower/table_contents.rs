@@ -445,6 +445,9 @@ impl FuncBuilder<'_> {
         filling: Filling<'_>,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
+        if forced.is_none() {
+            self.holds_only_its_own(sequence, source, "a copy")?;
+        }
         let binds = Self::pair_walk(&self.values[source.0 as usize].ty, forced).map_or(1, |_| 2);
         let mut walk = self.walk_of(sequence, source, forced, binds)?;
         if let Walk::Entries { key, .. } = &mut walk

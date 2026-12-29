@@ -82,7 +82,12 @@ impl FuncBuilder<'_> {
             _ => None,
         };
         match (keys(self, receiver), keys(self, other)) {
-            (Some(this), Some(other)) => Ok([this, other]),
+            (Some(this), Some(other)) => {
+                for table in [receiver, other.table] {
+                    self.holds_only_its_own(*argument, table, &format!("`Set#{name}`"))?;
+                }
+                Ok([this, other])
+            }
             _ => Err(self.unsupported(
                 *argument,
                 &format!(
@@ -90,6 +95,53 @@ impl FuncBuilder<'_> {
                 ),
             )),
         }
+    }
+
+    /// Refuse `what`, which copies out of `table`, where this function has put a
+    /// member or a value in it that is not of the type `table` is read at,
+    /// through a wider name for it. A read of one stops the program, and the
+    /// copy would be one more collection to stop at.
+    pub(super) fn holds_only_its_own(
+        &self,
+        id: NodeId,
+        table: ValueId,
+        what: &str,
+    ) -> Result<(), Diagnostic> {
+        let own: Vec<&HirType> = match &self.values[table.0 as usize].ty {
+            HirType::Managed(ManagedType::Set(key)) => vec![&**key],
+            HirType::Managed(ManagedType::Map(key, value)) => vec![&**key, &**value],
+            _ => return Ok(()),
+        };
+        let wider = |name: ValueId| matches!(self.values[name.0 as usize].kind, OpKind::Convert(held) if held == table);
+        let fits = |value: ValueId, own: &HirType| match self.values[value.0 as usize].kind {
+            OpKind::Erase { value, .. } => self.values[value.0 as usize].ty == *own,
+            _ => false,
+        };
+        let foreign = self.values.iter().any(|value| {
+            let OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } = &value.kind
+            else {
+                return false;
+            };
+            matches!(name.as_str(), "nts_set_add" | "nts_map_set")
+                && args.first().is_some_and(|&name| wider(name))
+                && !args[1..]
+                    .iter()
+                    .zip(&own)
+                    .all(|(&given, own)| *own == &HirType::Erased || fits(given, own))
+        });
+        if foreign {
+            return Err(self.unsupported(
+                id,
+                &format!(
+                    "{what} of a collection this function also puts values of another type in"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// This set's members, then the other's that are not among them.
