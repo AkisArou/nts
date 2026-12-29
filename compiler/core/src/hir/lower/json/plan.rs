@@ -348,17 +348,20 @@ impl FuncBuilder<'_> {
     /// or nothing. A reference that may be both is held erased, so a null
     /// pointer that could be either does not arise; refused where it would.
     fn json_reference(&self, ty: Option<TypeId>) -> Result<Held, Why> {
-        let Some(ty) = ty.map(|ty| self.stated(ty)) else {
+        let Some(ty) = ty else {
             return Ok(Held::OrNull);
         };
-        match lower::absent_of_result(self.snapshot, ty) {
+        let parts = self.parts_of(ty);
+        match parts.absent() {
             Absent::Null => Ok(Held::OrNull),
             Absent::Undefined => Ok(Held::OrUndefined),
-            Absent::Impossible if self.admits_absence(ty) => Err(Why::refused(
+            Absent::Impossible if parts.null && parts.undefined => Err(Why::refused(
                 "a reference that may be `null` or `undefined`, which one null pointer cannot \
                  tell apart",
             )),
-            Absent::Impossible if self.json_is_deferred(ty) => Ok(Held::OrEither),
+            Absent::Impossible if parts.present.iter().any(|ty| self.json_is_deferred(*ty)) => {
+                Ok(Held::OrEither)
+            }
             Absent::Impossible => Ok(Held::Present),
         }
     }

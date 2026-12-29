@@ -2,8 +2,8 @@
 //! <https://tc39.es/ecma262/#sec-array-constructor>
 
 use super::{
-    Absence, Callee, TypeId, TypeKind, absence_of_member, an_unchosen_collection,
-    is_an_unsettled_array, settled, uninhabited_array,
+    Absent, Callee, TypeId, TypeKind, an_unchosen_collection, is_an_unsettled_array, settled,
+    uninhabited_array,
 };
 use super::{
     ArrayFill, BinOp, Binds, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin,
@@ -1644,33 +1644,17 @@ impl FuncBuilder<'_> {
     /// the copy's sources say it stands for: the representation cannot say,
     /// since `JsonValue` and `JsonValue | null` are one pointer.
     pub(super) fn null_only_element(&self, array: TypeId) -> bool {
-        let array = self.stated(array);
-        let kind = self
-            .snapshot
-            .types
-            .get(array.0 as usize)
-            .map(|record| &record.kind);
-        if let Some(TypeKind::Union(members)) = kind {
-            return members.iter().any(|member| self.null_only_element(*member));
-        }
-        let Some(TypeKind::Array(element)) = kind else {
-            return false;
-        };
-        let element = self.stated(*element);
-        let members = match self.snapshot.types.get(element.0 as usize).map(|r| &r.kind) {
-            Some(TypeKind::Union(members)) => members.clone(),
-            #[expect(
-                clippy::match_same_arms,
-                reason = "keep audited semantic type variants explicit"
-            )]
-            Some(TypeKind::NonPrimitive | TypeKind::UniqueSymbol) => vec![element],
-            _ => vec![element],
-        };
-        let absences: Vec<Absence> = members
-            .iter()
-            .filter_map(|member| absence_of_member(self.snapshot, *member))
-            .collect();
-        absences.contains(&Absence::Null) && !absences.contains(&Absence::Undefined)
+        self.parts_of(array).present.into_iter().any(|array| {
+            let Some(TypeKind::Array(element)) = self
+                .snapshot
+                .types
+                .get(array.0 as usize)
+                .map(|record| &record.kind)
+            else {
+                return false;
+            };
+            self.parts_of(*element).absent() == Absent::Null
+        })
     }
 
     /// `new Array(n)` where the array's element admits `null` and not

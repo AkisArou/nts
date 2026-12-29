@@ -139,6 +139,27 @@ function recordedToo<T>(x: T): string {
   return JSON.stringify({ value: x }) + JSON.stringify([x]);
 }
 
+function referenceText<T>(x: T): string {
+  return JSON.stringify(x);
+}
+
+function reverseReferenceText<T>(x: T): string {
+  return JSON.stringify(x);
+}
+
+export function referenceAbsence(n: number): string {
+  const a: "a" | null = n > 2 ? "a" : null;
+  const b: "b" | null = n > 2 ? "b" : null;
+  return referenceText<"a" | null>(a) + referenceText<"b" | null>(b)
+    + reverseReferenceText<"b" | null>(b) + reverseReferenceText<"a" | null>(a);
+}
+
+export function controlReferenceAbsence(n: number): string {
+  const a: "a" | null = n > 2 ? "a" : null;
+  const b: "b" | null = n > 2 ? "b" : null;
+  return JSON.stringify(a) + JSON.stringify(b) + JSON.stringify(b) + JSON.stringify(a);
+}
+
 function numberOf(n: number): N {
   return n > 2 ? n : undefined;
 }

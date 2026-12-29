@@ -2,8 +2,8 @@
 
 use super::{
     Callee, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, TypeId,
-    UniformArguments, UniformSite, ValueId, absent_of_result, closure_names, receiving_call_name,
-    signature_key, syntax,
+    UniformArguments, UniformSite, ValueId, closure_names, receiving_call_name, signature_key,
+    syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -407,7 +407,7 @@ impl FuncBuilder<'_> {
             let absences = if spread.1 == super::uniform_inputs::SpreadAbsence::Ambiguous {
                 positions
                     .iter()
-                    .map(|ty| absent_of_result(self.snapshot, self.stated(*ty)))
+                    .map(|ty| self.parts_of(*ty).absent())
                     .collect()
             } else {
                 Vec::new()
@@ -947,7 +947,7 @@ impl FuncBuilder<'_> {
                 if crate::hir::tags::payload_is_a_reference(&self.values[value.0 as usize].ty)
                     && let Some((_, Some(ty))) = source
                 {
-                    let stated = absent_of_result(self.snapshot, self.stated(ty));
+                    let stated = self.parts_of(ty).absent();
                     if let OpKind::Erase { absent, .. } = &mut self.values[erased.0 as usize].kind {
                         *absent = stated;
                     }

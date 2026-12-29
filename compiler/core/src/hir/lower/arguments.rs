@@ -2,7 +2,7 @@
 
 use nts_semantic_schema::TupleElementKind;
 
-use super::absence::{Absence, absence_of_member};
+use super::absence::Absence;
 use super::uniform_inputs::{SpreadAbsence, packed_arguments_type};
 use super::{
     Absent, ArrayFill, Callee, Diagnostic, Facts, FuncBuilder, HirType, ManagedType, NodeId,
@@ -618,44 +618,38 @@ impl FuncBuilder<'_> {
     /// Gather the meanings that any stored pointer in this array can have.
     /// Tuple positions constrain the whole element domain after a mutation.
     fn spread_slot_absences(&self, ty: TypeId, found: &mut impl FnMut(Absence)) {
-        let ty = self.stated(ty);
-        match self
-            .snapshot
-            .types
-            .get(ty.0 as usize)
-            .map(|record| &record.kind)
-        {
-            Some(TypeKind::Array(element)) => self.slot_absences(*element, found),
-            Some(TypeKind::Tuple(tuple)) => {
-                for (&slot, &kind) in tuple.elements.iter().zip(&tuple.element_flags) {
-                    if kind == TupleElementKind::Variadic {
-                        self.spread_slot_absences(slot, found);
-                    } else {
-                        if kind == TupleElementKind::Optional {
-                            found(Absence::Undefined);
+        for ty in self.parts_of(ty).present {
+            match self
+                .snapshot
+                .types
+                .get(ty.0 as usize)
+                .map(|record| &record.kind)
+            {
+                Some(TypeKind::Array(element)) => self.slot_absences(*element, found),
+                Some(TypeKind::Tuple(tuple)) => {
+                    for (&slot, &kind) in tuple.elements.iter().zip(&tuple.element_flags) {
+                        if kind == TupleElementKind::Variadic {
+                            self.spread_slot_absences(slot, found);
+                        } else {
+                            if kind == TupleElementKind::Optional {
+                                found(Absence::Undefined);
+                            }
+                            self.slot_absences(slot, found);
                         }
-                        self.slot_absences(slot, found);
                     }
                 }
+                _ => {}
             }
-            Some(TypeKind::Union(arms)) => {
-                for &arm in arms {
-                    self.spread_slot_absences(arm, found);
-                }
-            }
-            _ => {}
         }
     }
 
     fn slot_absences(&self, ty: TypeId, found: &mut impl FnMut(Absence)) {
-        let ty = self.stated(ty);
-        if let Some(TypeKind::Union(arms)) = self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind)
-        {
-            for &arm in arms {
-                self.slot_absences(arm, found);
-            }
-        } else if let Some(absence) = absence_of_member(self.snapshot, ty) {
-            found(absence);
+        let parts = self.parts_of(ty);
+        if parts.null {
+            found(Absence::Null);
+        }
+        if parts.undefined {
+            found(Absence::Undefined);
         }
     }
 
@@ -880,15 +874,9 @@ impl FuncBuilder<'_> {
         )
     }
 
-    /// The type the program gave a type parameter for this copy, and any other
-    /// type as it is.
-    ///
-    /// For what a representation does not say, such as which absence a null
-    /// reference is: a copy is named by it (`generics::absences`), so there is
-    /// one answer. [`Self::after_substitution`] answers the layout.
-    ///
-    /// Itself for a parameter the name does not say it for
-    /// ([`Representation::pinned`]).
+    /// The concrete type a copy can name where every call supplied the same
+    /// one, or the written type otherwise. [`Self::parts_of`] answers facts
+    /// such as absence across every source, even when their type ids differ.
     pub(super) fn stated(&self, ty: TypeId) -> TypeId {
         self.representation().pinned(ty).unwrap_or(ty)
     }
