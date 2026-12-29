@@ -26,6 +26,14 @@
 // net, process, stream and zlib from building under counting: on 2026-10-13,
 // `emitted-diff --rc --axis` could not measure those ten. Found by the JVM
 // lane while measuring an erased array's `cyclic` flag.
+//
+// **Refused today, which is a gap, not the answer.** `attach` is refused with
+// "`Source#on` ... no class in this program implements it, so its method has no
+// body to declare", identically at a5eedef86188, 38f3011f3c and since, with and
+// without `--rc`. That sentence is wrong: `Emitter` implements `Source`, since a
+// method returning `this` satisfies one returning `unknown`. The record says
+// refused until the call finds its implementer (#1857, beside the `next(value)`
+// routing through an object literal's body).
 
 interface Source {
   on(event: string, listener: (...args: unknown[]) => unknown): unknown;
