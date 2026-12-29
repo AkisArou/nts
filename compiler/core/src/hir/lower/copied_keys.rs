@@ -23,6 +23,9 @@ pub(super) const AN_ERRORS_KEYS: &str =
 pub(super) enum Lister {
     /// An `Object` static or `for...in`.
     Keys,
+    /// An `Object` static of whose array only the `length` is read, which no
+    /// order changes.
+    Count,
     /// `JSON.stringify`.
     Json,
 }
@@ -42,6 +45,25 @@ pub(super) fn copies(probe: &FuncBuilder) -> Vec<NodeId> {
 }
 
 impl FuncBuilder<'_> {
+    /// What the call or the loop `id` lists the keys for.
+    pub(super) fn lister_at(&self, id: NodeId) -> Lister {
+        let mut listed = id;
+        while let Some(around) = self.syntactic_parent(listed) {
+            match self.kind_of(around) {
+                Some(syntax::PARENTHESIZED_EXPRESSION) => listed = around,
+                Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+                    if self.children(around).last().is_some_and(|name| {
+                        *name != listed && self.literal_name(*name).as_deref() == Some("length")
+                    }) =>
+                {
+                    return Lister::Count;
+                }
+                _ => break,
+            }
+        }
+        Lister::Keys
+    }
+
     /// Whether every copy the program makes as `owner`, laid out as `layout`,
     /// has the keys `lister` would read from the layout, in its order; the
     /// reason where one does not.
@@ -68,7 +90,7 @@ impl FuncBuilder<'_> {
         }
         seen.push(owner);
         let layout_keys = self.keys_of_the_layout(owner, layout);
-        let optional = lister == Lister::Keys
+        let optional = lister != Lister::Json
             && layout_keys.iter().any(|name| {
                 self.declares(owner, &PropertyKey::Name(name.clone())) == Declares::Optionally
             });
@@ -164,6 +186,9 @@ impl FuncBuilder<'_> {
                 }
                 written.push(key);
             }
+        }
+        if lister == Lister::Count {
+            return Ok(());
         }
         let places: Vec<usize> = property_order(written.iter().map(String::as_str))
             .into_iter()

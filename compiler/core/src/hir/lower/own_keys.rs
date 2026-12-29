@@ -13,10 +13,7 @@
 use super::{
     Absent, ArrayFill, BinOp, ClassTest, Declares, Diagnostic, Enumerated, FuncBuilder, HirType,
     Layout, ManagedType, NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, Terminator, TypeId,
-    TypeKind, ValueId,
-    copied_keys::{AN_ERRORS_KEYS, Lister},
-    interfaces,
-    object_builtins::property_order,
+    TypeKind, ValueId, copied_keys::AN_ERRORS_KEYS, interfaces, object_builtins::property_order,
     syntax,
 };
 
@@ -257,7 +254,7 @@ impl FuncBuilder<'_> {
         owner: TypeId,
         layout: Layout,
     ) -> Result<OwnKeys, Diagnostic> {
-        self.copies_list_their_keys(id, owner, &layout, Lister::Keys)
+        self.copies_list_their_keys(id, owner, &layout, self.lister_at(id))
             .map_err(|why| {
                 self.unsupported(id, &format!("an `Object` static or `for...in` over {why}"))
             })?;
