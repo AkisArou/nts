@@ -342,8 +342,15 @@ impl FuncBuilder<'_> {
             }
             self.record_cut_native_primitive(id, *operand, value);
             let origin = self.origin(id);
-            let ones = self.push(OpKind::ConstFloat(-1.0), HirType::NUMBER, origin.clone());
-            return self.push_bitwise(id, BinOp::BitXor, value, ones, HirType::NUMBER, &origin);
+            // A bigint has the same complement without the coercion, over
+            // however many bits it holds.
+            let (ones, ty) = if self.values[value.0 as usize].ty == HirType::BigInt {
+                (OpKind::ConstInt(-1), HirType::BigInt)
+            } else {
+                (OpKind::ConstFloat(-1.0), HirType::NUMBER)
+            };
+            let ones = self.push(ones, ty.clone(), origin.clone());
+            return self.push_bitwise(id, BinOp::BitXor, value, ones, ty, &origin);
         }
 
         let op = match small & syntax::prefix_operator::MASK {
@@ -353,6 +360,14 @@ impl FuncBuilder<'_> {
             // `++`/`--` assign, and are handled above.
             _ => return Err(self.unsupported(id, "this unary operator")),
         };
+
+        if op == Some(UnOp::Neg)
+            && let Some(literal) = self.lower_negated_bigint(id, *operand)
+        {
+            let literal = literal?;
+            self.record_cut_native_primitive(id, *operand, literal);
+            return Ok(literal);
+        }
 
         let value = self.lower_expression(*operand)?;
         if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {

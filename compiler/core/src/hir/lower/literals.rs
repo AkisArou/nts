@@ -650,20 +650,44 @@ impl FuncBuilder<'_> {
     /// strictly larger piece of work than either half, and it belongs to the
     /// program that needs `2n ** 200n` rather than to this one.
     pub(super) fn lower_bigint(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        self.lower_signed_bigint(id, id, "")
+    }
+
+    /// `-<literal>`, whose operand is a bigint literal: one signed value.
+    ///
+    /// The sign is part of the number's range. `-(2n ** 127n)` is the least
+    /// value 128 bits hold and `2n ** 127n` alone is one too many, so negating
+    /// a literal lowered first refused a number that fits.
+    pub(super) fn lower_negated_bigint(
+        &mut self,
+        id: NodeId,
+        operand: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let literal = self.through_parentheses(operand);
+        (self.kind_of(literal) == Some(syntax::BIGINT_LITERAL))
+            .then(|| self.lower_signed_bigint(id, literal, "-"))
+    }
+
+    fn lower_signed_bigint(
+        &mut self,
+        id: NodeId,
+        literal: NodeId,
+        sign: &str,
+    ) -> Result<ValueId, Diagnostic> {
         // The literal's own text, for the reason `lower_number` reads it: the
         // spelling is the authority on what the literal is.
         let text = self
-            .node(id)
+            .node(literal)
             .text
             .as_ref()
             .and_then(|text| text.as_utf8())
-            .map(str::to_owned)
+            .map(|text| format!("{sign}{}", text.trim()))
             // No fallback to `snapshot.constants`: it holds a `Number` or a
             // `String`, and a `bigint` is neither -- folding one into a double
             // is exactly the precision this literal exists to avoid.
             .ok_or_else(|| self.unsupported(id, "a `bigint` literal with no digits"))?;
 
-        let digits = text.trim().trim_end_matches('n');
+        let digits = text.trim_end_matches('n');
         let Some(value) = parse_bigint(&text) else {
             return Err(self.unsupported(
                 id,
