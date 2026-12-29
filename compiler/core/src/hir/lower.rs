@@ -2716,6 +2716,7 @@ mod com_class;
 mod construct_expressions;
 mod construction;
 mod copied_keys;
+mod copied_orders;
 mod date_builtins;
 mod destructuring;
 mod diagnostics;

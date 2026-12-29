@@ -61,8 +61,11 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   there is no chain to walk. *Designed, not built:* a single class-id range
   test.
 - **Own keys** (`Object.keys`, `values`, `entries`, `for...in`) are the
-  layout's fields in the order the program's literals write them. An optional
-  property is listed where the object has it, which one bit of the object's
+  layout's fields in the order the program's literals write them. A literal
+  with a spread writes its source's keys, then its own new ones; that is the
+  layout's order where only copies write those keys and no class, implemented
+  interface or optional property has a say (`hir/lower/copied_orders.rs`). An
+  optional property is listed where the object has it, which one bit of the object's
   header records; the bit is kept only for the properties some code asks about.
   Refused by name where one order cannot be every object's: literals that
   disagree, or a key other than the last that the program adds or deletes after

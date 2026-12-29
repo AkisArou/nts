@@ -301,10 +301,13 @@ pub(super) fn written_field_orders(
             }
         }
     }
-    WrittenOrders {
+    let mut written = WrittenOrders {
         agreed: written_order,
         disputed: conflicting,
-    }
+        copied: rustc_hash::FxHashMap::default(),
+    };
+    written.copied = super::copied_orders::copied_orders(snapshot, probe, &written);
+    written
 }
 
 /// The key orders the program's object literals write, by field-name set
@@ -318,6 +321,9 @@ pub(super) struct WrittenOrders {
     /// and a consumer that writes keys in that order -- `JSON.stringify`'s
     /// writer -- refuses rather than answer one literal's order for another's.
     pub(super) disputed: rustc_hash::FxHashSet<Vec<String>>,
+    /// The order of a set only literals with a spread write
+    /// ([`super::copied_orders`]).
+    copied: rustc_hash::FxHashMap<Vec<String>, Vec<String>>,
 }
 
 impl WrittenOrders {
@@ -906,7 +912,12 @@ impl FuncBuilder<'_> {
             .collect();
         signature.sort();
         let merged;
-        let written = if let Some(written) = self.written_order.agreed.get(&signature) {
+        let written = if let Some(written) = self
+            .written_order
+            .agreed
+            .get(&signature)
+            .or_else(|| self.written_order.copied.get(&signature))
+        {
             written
         } else if !omitted.is_empty() && !self.written_order.disputed.contains(&signature) {
             let names: Vec<&str> = fields
