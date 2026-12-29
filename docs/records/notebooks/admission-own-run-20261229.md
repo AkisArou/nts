@@ -251,3 +251,54 @@ shows whether it is real.
 | File | SHA-256 |
 |---|---|
 | settle-sweep.log | a34edde1305fb033cdbba24f2d6efd4d41e2a9c240e42057ae28d52449ab0a87 |
+
+## The trial's clock
+
+The trial runs from the eviction's landing, but its rule changed twice in
+the first two hours, so its comparison is split at each change:
+
+| From (UTC, 12-29) | Main | What a start counts |
+|---|---|---|
+| (12-27 05:13) | before `0e8d8ccf4c` | The forecast rule: the 48-hour baseline. |
+| 05:13 | `0e8d8ccf4c` | Young jobs only, and the eviction watch; a landing's headroom still kept. |
+| 07:00:59.7 | `7b1170115d` | A landing waits by the same rule (Step 4). |
+| 07:34:33.7 | `c5d63503f5` (`09f6b8d415`) | A job's age counts from its start, for every copy loaded from here. |
+
+**The age counted from the wrong time until `09f6b8d415`.** A started
+entry's `since` was stamped when its holder built it, before it waited in the
+line, so a job that had waited more than three minutes started already old
+and counted no growth. At 07:03Z five jobs that had waited up to 91 minutes
+started within 8 seconds, each counting none of the others' 19 GiB of key
+peaks, with 14 GiB available. From 05:13Z until that fix, the trial measured
+the young rule for jobs that started promptly and no rule at all for jobs
+that had waited, so those hours compare neither rule. Each window above is
+compared on its own, and the trial's 48 hours count from the fix's landing.
+The replays above were not affected: they age a job from its start record.
+
+**Old copies.** Every process decides by the copy its own tree held when it
+started. Until each process that started under an earlier row is gone, its
+row's rule runs beside the newer one. Between 05:13Z and 07:24Z, copies that
+kept the landing's headroom while landings checked back to back held the
+line's head for over an hour in all: they were restarted with main's
+`admit.ts`, or their lanes stopped them (trees 31 and 17). The eviction watch
+was held by a copy from 05:22Z (settle 15 s, no landing wait) until it ended
+before 07:24Z. At 07:24Z every waiter and started job but one ran main's
+code from 07:00:59Z or later (the same-rule row) or a tree past
+`0e8d8ccf4c`. The one left is the full check's controller (tree at
+`a5eedef861`, before `0e8d8ccf4c`), which waits at the full-check rank at
+the back of the line. Copies that predate the line's rule version
+(`LINE_RULE_VERSION`) hold no newer waiter behind them once that version
+lands.
+
+**The first landing under the watch** (`09f6b8d415` with #1873, checking
+07:17:04Z to 07:34:33Z, 906 s) ran on main's code from before the fix.
+Its run waited once: its `tests` step, 161 s, held by its own gate run's
+young growth (12.3 GiB available, 19.5 GiB still to come), so the landing
+wait never became an eviction. The watch evicted 9 agent jobs, all for
+memory pressure (full avg10 5.05 to 6.17%), six between 07:18:03Z and
+07:18:41Z and three again between 07:21:21Z and 07:21:33Z: those three
+(1863's proof, 1848's JVM union, 1681's test262 proof) were each evicted
+twice and now wait for a strict start. Available memory was lowest at the
+evictions, 5.79 GiB; no job of the landing was killed, and the kernel's 33
+kills in that window were all at a cgroup's own limit (the landing's OOM
+tests and agents' `--memory-max`), none of the machine's.
