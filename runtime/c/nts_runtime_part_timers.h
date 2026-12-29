@@ -60,7 +60,12 @@ static void nts_callback_run_once(void *state) {
  * is given back once, by `drop`, when it is finally cancelled. Releasing here
  * would free it under the timer that is still holding it. */
 static void nts_callback_run_repeating(void *state) {
-  nts_callback_call((NtsCallback *)state);
+  NtsCallback *entry = (NtsCallback *)state;
+  /* The callback may cancel its own interval, and goes on after: held, so that
+   * the drop does not free the closure whose captures it is still reading. */
+  nts_retain((NtsHeader *)entry);
+  nts_callback_call(entry);
+  nts_release((NtsHeader *)entry);
 }
 
 static void nts_callback_drop(void *state) { nts_release((NtsHeader *)state); }
