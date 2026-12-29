@@ -290,12 +290,9 @@ impl FuncBuilder<'_> {
     /// Deriving "can this be absent" from the type would be that same fact a
     /// second time, and this file has four defects this week from exactly that.
     ///
-    /// Asked of [`Self::presence_of_key`] rather than of
-    /// [`Self::presence_bit_of`], which collapses `Always` and `TooMany` into
-    /// one `None` **and also gates on `presence_keys`**. That gate is right for
-    /// a writer -- a bit nobody tests is a store nobody reads -- and would be
-    /// wrong here twice over: it would refuse an optional property whose
-    /// presence no `in` asks about, which is representable and correct today.
+    /// [`Self::presence_of_key`] answers only for a key some `in` asks about,
+    /// so the declaration is asked first: an optional property nothing tests is
+    /// representable with no bit at all.
     ///
     /// Both sentences name the *property* and its type, because the fix is at
     /// the declaration -- `c?: string` rather than `c: string` -- which is also
@@ -320,8 +317,13 @@ impl FuncBuilder<'_> {
             return Ok(());
         };
         let who = self.type_in_a_message(ty);
+        if self.declares(ty, &key) != Declares::Optionally {
+            return Err(self.unsupported(
+                at,
+                &format!("a `delete` of `{key}` on {who}, which does not declare it optional"),
+            ));
+        }
         match self.presence_of_key(ty, &key) {
-            Some(crate::hir::presence::Presence::Bit(_)) => Ok(()),
             Some(crate::hir::presence::Presence::TooMany { optional }) => Err(self.unsupported(
                 at,
                 &format!(
@@ -330,13 +332,9 @@ impl FuncBuilder<'_> {
                     crate::hir::presence::BITS
                 ),
             )),
-            // `Always` is "not optional", and `None` is "the program does not
-            // carry the layout" -- ruled out above, and it joins the refusal
-            // rather than the permission for the reason the block there gives.
-            _ => Err(self.unsupported(
-                at,
-                &format!("a `delete` of `{key}` on {who}, which does not declare it optional"),
-            )),
+            // `Always` for a key no `in` asks about: the slot holds the
+            // absence, and nothing reads a bit.
+            _ => Ok(()),
         }
     }
 
@@ -1268,7 +1266,7 @@ impl FuncBuilder<'_> {
             .find(|layout| layout.types.contains(&ty))?;
         Some(crate::hir::presence::of(
             layout,
-            |candidate| self.declares(ty, candidate) == Declares::Optionally,
+            |candidate| self.keeps_presence(candidate),
             key,
         ))
     }
@@ -1306,10 +1304,7 @@ impl FuncBuilder<'_> {
     /// cost `callback-field` one counted operation against a floor of zero.
     fn presence_bit_of(&self, object: ValueId, field: u32) -> Option<u32> {
         let (ty, name) = self.property_at(object, field)?;
-        if !name
-            .public_name()
-            .is_some_and(|name| self.presence_keys.contains(name))
-        {
+        if !self.keeps_presence(&name) || self.declares(ty, &name) != Declares::Optionally {
             return None;
         }
         match self.presence_of_key(ty, &name)? {

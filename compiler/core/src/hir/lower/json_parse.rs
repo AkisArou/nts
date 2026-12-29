@@ -1254,6 +1254,7 @@ impl FuncBuilder<'_> {
             object_ty,
             origin.clone(),
         );
+        self.required_presence(object, ty, origin);
         for (member, found) in members.iter().zip(&found) {
             let after = self.new_block();
             if !member.required {

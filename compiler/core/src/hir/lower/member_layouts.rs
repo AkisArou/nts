@@ -320,6 +320,40 @@ pub(super) struct WrittenOrders {
     pub(super) disputed: rustc_hash::FxHashSet<Vec<String>>,
 }
 
+impl WrittenOrders {
+    /// `names` in an order every literal writing a subset of them agrees with,
+    /// and otherwise as they were: the first name no unplaced one precedes, at
+    /// each step. Empty where the literals agree on none.
+    fn merged(&self, names: Vec<&str>) -> Vec<String> {
+        let position = |name: &str| names.iter().position(|held| *held == name);
+        // `(before, after)`, by position in `names`.
+        let mut follows: Vec<(usize, usize)> = Vec::new();
+        for written in self.agreed.values() {
+            let Some(placed) = written
+                .iter()
+                .map(|name| position(name))
+                .collect::<Option<Vec<usize>>>()
+            else {
+                continue;
+            };
+            follows.extend(placed.windows(2).map(|pair| (pair[0], pair[1])));
+        }
+        let mut waiting: Vec<usize> = (0..names.len()).collect();
+        let mut merged = Vec::with_capacity(names.len());
+        while !waiting.is_empty() {
+            let Some(next) = waiting.iter().position(|&at| {
+                !follows
+                    .iter()
+                    .any(|&(before, after)| after == at && waiting.contains(&before))
+            }) else {
+                return Vec::new();
+            };
+            merged.push(names[waiting.remove(next)].to_owned());
+        }
+        merged
+    }
+}
+
 pub(super) fn field_aliases(
     snapshot: &LoweringSnapshot<'_>,
     foreign: &crate::hir::runtime::ForeignTable,
@@ -844,13 +878,32 @@ impl FuncBuilder<'_> {
     ///
     /// A field the order does not mention keeps the position it had — a literal
     /// that omits an optional field says nothing about where that field goes.
-    pub(super) fn as_the_program_writes_them(&self, mut fields: Vec<Field>) -> Vec<Field> {
+    ///
+    /// `omits`: whether a literal of the type may omit a property. Where no
+    /// literal writes them all, each writes some, and the layout takes an order
+    /// all of them agree with ([`WrittenOrders::merged`]).
+    pub(super) fn as_the_program_writes_them(
+        &self,
+        mut fields: Vec<Field>,
+        omits: bool,
+    ) -> Vec<Field> {
         let mut signature: Vec<String> = fields
             .iter()
             .filter_map(|field| field.name.public_name().map(str::to_owned))
             .collect();
         signature.sort();
-        let Some(written) = self.written_order.agreed.get(&signature) else {
+        let merged;
+        let written = if let Some(written) = self.written_order.agreed.get(&signature) {
+            written
+        } else if omits && !self.written_order.disputed.contains(&signature) {
+            merged = self.written_order.merged(
+                fields
+                    .iter()
+                    .filter_map(|field| field.name.public_name())
+                    .collect(),
+            );
+            &merged
+        } else {
             return fields;
         };
         let mut ordered: Vec<Field> = Vec::with_capacity(fields.len());

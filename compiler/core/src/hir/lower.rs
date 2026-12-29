@@ -158,7 +158,9 @@ pub(crate) use self::promise_settlement::REJECT_ERROR;
 use self::promise_settlement::{
     CapabilityBinding, PAIR, Settler, erased_promise, executor_parameters, lower_reject_error,
 };
-use self::property_presence::{AddedKeys, Declares, PRESENCE_INDEX, added_keys, presence_keys};
+use self::property_presence::{
+    AddedKeys, Declares, PRESENCE_INDEX, added_keys, omitted_keys, presence_keys,
+};
 use self::provided_errors::provided_error_identities;
 use self::raising_copies::{
     A_FUNCTION_WRITTEN_AS_A_VALUE, THROUGH_A_FUNCTION_VALUE, a_copy_can_be_made_of,
@@ -680,10 +682,6 @@ struct Naming {
     /// costs a store on a same-named property of an unrelated type, and being
     /// wrong the other way would be a bit that is read and never written.
     ///
-    /// The bit *index* is unaffected: it stays a position among **all** the
-    /// layout's optional fields, so tracking a subset cannot renumber anything
-    /// and a key that starts being asked about needs no other agreement.
-    ///
     /// **`Object.keys`, `Object.hasOwn` and `for...in` will not fit this.**
     /// `in` names its key in the source and they do not: `Object.keys(o)` asks
     /// about *every* optional property of `o`'s type at once. Whoever lands
@@ -692,6 +690,15 @@ struct Naming {
     /// never written, which answers `false` for a property that is there and
     /// says nothing while doing it.
     presence_keys: rustc_hash::FxHashSet<String>,
+
+    /// Those of [`Self::presence_keys`] some type declares optional: the
+    /// fields an object header keeps a bit for.
+    ///
+    /// **A bit is a position among a layout's fields with these names,**
+    /// whichever type asks. Types of one shape share a layout, and `{ a?, b? }`
+    /// and `{ a, b? }` are of one shape: numbered by what each type calls
+    /// optional, they would keep `b` in two places.
+    omitted_keys: rustc_hash::FxHashSet<String>,
 
     /// The token index of each class this program declares.
     ///
@@ -775,6 +782,7 @@ fn naming(
     naming.gate_holder = raising.gate_holder;
     naming.raising_then = throwing.bodily;
     naming.presence_keys = presence_keys(snapshot, &probe);
+    naming.omitted_keys = omitted_keys(snapshot, &naming.presence_keys);
     naming.added_keys = std::rc::Rc::new(added_keys(snapshot, &probe));
     naming.throwing = throwing.any;
     naming.generators = generators;
@@ -1006,6 +1014,7 @@ fn wire_naming<'a>(builder: &mut FuncBuilder<'a>, naming: &'a Naming) {
     builder.raising = &naming.raising;
     builder.withheld = &naming.withheld;
     builder.presence_keys = &naming.presence_keys;
+    builder.omitted_keys = &naming.omitted_keys;
     builder.written_order = &naming.written_order;
     builder.added_keys = naming.added_keys.clone();
     builder.json_observers = naming.json_observers.clone();
@@ -2032,6 +2041,8 @@ struct FuncBuilder<'a> {
     raises: bool,
     /// Which property names an `in` asks about. See [`Naming::presence_keys`].
     presence_keys: &'a rustc_hash::FxHashSet<String>,
+    /// Which of them a header keeps a bit for. See [`Naming::omitted_keys`].
+    omitted_keys: &'a rustc_hash::FxHashSet<String>,
     /// The order the program writes each field-name set; see
     /// [`Naming::written_order`], which computes it once for the whole program.
     written_order: &'a WrittenOrders,
@@ -2168,6 +2179,7 @@ impl<'a> FuncBuilder<'a> {
             printers: std::rc::Rc::default(),
             iterators: std::rc::Rc::default(),
             presence_keys: &context.naming.presence_keys,
+            omitted_keys: &context.naming.omitted_keys,
             class_tokens: &context.naming.class_tokens,
             written_order: &context.naming.written_order,
             added_keys: std::rc::Rc::default(),
@@ -2732,6 +2744,7 @@ mod iterator_close;
 mod json;
 mod json_parse;
 mod layout_collection;
+mod literal_context;
 mod literal_environments;
 mod literal_methods;
 mod literals;
@@ -2764,6 +2777,7 @@ mod object_layouts;
 mod object_literals;
 mod operators;
 mod optional_chains;
+mod own_keys;
 mod parameter_entries;
 mod parameters;
 mod places;

@@ -1,8 +1,8 @@
 //! Select and lower intrinsics and global/static builtin entry routes.
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, NumericBuiltin, OpKind, Terminator,
-    UnOp, ValueId, syntax,
+    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, NumericBuiltin, OpKind,
+    Terminator, UnOp, ValueId, syntax,
 };
 
 /// Which `lib.d.ts` name an `instanceof` names, where it is one this compiler

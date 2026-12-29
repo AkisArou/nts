@@ -210,6 +210,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Object(type_id)),
             origin.clone(),
         );
+        self.required_presence(object, type_id, &origin);
         for (field, read) in fields {
             let Some(index) = layout.index_of(&field) else {
                 return Err(self.unsupported(

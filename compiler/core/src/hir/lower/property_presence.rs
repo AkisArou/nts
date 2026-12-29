@@ -4,7 +4,7 @@ use super::{
     Absent, BinOp, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, MemberKind,
     NodeData, NodeId, OpKind, Origin, PropertyKey, PropertyRecord, SemanticSnapshot, Terminator,
     TypeId, TypeKind, UnOp, ValueId, access, class_symbol, compound_operator, logical_assignment,
-    property_keys, syntax,
+    own_keys::enumerated_optional_keys, property_keys, syntax,
 };
 
 /// The property names a write may add to an object after it was made.
@@ -242,11 +242,13 @@ pub(super) fn presence_keys(
     // And every key `Object.hasOwn(o, "k")` names, which asks the same question
     // in the other spelling and reads the same bit.
     //
-    // `Object.keys` and `for...in` are **not** here and cannot be: they name no
-    // key, so tracking what they need means the receiver's whole optional set
-    // rather than a name. Whoever lands those adds it; a reader added without a
-    // matching producer is a bit that is read and never written, which answers
-    // false for a property that is there and says nothing while doing it.
+    // `Object.keys` and `for...in` name no key, so they ask about every
+    // optional property of what they enumerate ([`enumerated_optional_keys`]).
+    // A reader with no matching producer here is a bit that is read and never
+    // written, which answers false for a property that is there and says
+    // nothing while doing it.
+    enumerated_optional_keys(probe, &mut keys);
+    keys_a_spread_may_leave(probe, &mut keys);
     for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
         let Some(site) = probe.call_site(id) else {
@@ -270,6 +272,70 @@ pub(super) fn presence_keys(
         }
     }
     keys
+}
+
+/// Every optional property a spread copies over one its literal already wrote,
+/// added to `keys`: `{ depth: 2, ...options }` keeps its own `depth` exactly
+/// where `options` has none.
+fn keys_a_spread_may_leave(probe: &FuncBuilder, keys: &mut rustc_hash::FxHashSet<String>) {
+    for at in 0..probe.snapshot.nodes.len() {
+        let id = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
+        if probe.kind_of(id) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            continue;
+        }
+        let mut written = rustc_hash::FxHashSet::default();
+        for property in probe.children(id) {
+            let children = probe.children(property);
+            let Some(&first) = children.first() else {
+                continue;
+            };
+            if probe.kind_of(property) != Some(syntax::SPREAD_ASSIGNMENT) {
+                written.extend(probe.literal_name(first));
+                continue;
+            }
+            let Some(TypeKind::Object { properties }) = probe
+                .snapshot
+                .node_types
+                .get(&first)
+                .map(|&ty| probe.class_behind(ty))
+                .and_then(|ty| probe.snapshot.types.get(ty.0 as usize))
+                .map(|record| &record.kind)
+            else {
+                continue;
+            };
+            for property in properties {
+                let Some(name) = property.name.public_name() else {
+                    continue;
+                };
+                if !written.insert(name.to_owned()) && property.optional {
+                    keys.insert(name.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// The `presence_keys` some type of the program declares optional. See
+/// [`Naming::omitted_keys`](super::Naming::omitted_keys).
+pub(super) fn omitted_keys(
+    snapshot: &SemanticSnapshot,
+    presence_keys: &rustc_hash::FxHashSet<String>,
+) -> rustc_hash::FxHashSet<String> {
+    let mut omitted = rustc_hash::FxHashSet::default();
+    for record in &snapshot.types {
+        let TypeKind::Object { properties } = &record.kind else {
+            continue;
+        };
+        omitted.extend(
+            properties
+                .iter()
+                .filter(|property| property.optional)
+                .filter_map(|property| property.name.public_name())
+                .filter(|name| presence_keys.contains(*name))
+                .map(str::to_owned),
+        );
+    }
+    omitted
 }
 
 /// Whether a type declares a property, and whether the answer is usable.
@@ -597,26 +663,36 @@ impl FuncBuilder<'_> {
         // `Object.hasOwn(o, "someMethod")` is false in JavaScript and a layout's
         // field list is what says so.
         let origin = self.origin(id);
-        let present =
-            if let HirType::Managed(ManagedType::Object(ty)) = self.values[table.0 as usize].ty {
-                let layout = self.layout_of(id, ty)?;
-                // An own **accessor** is a property and has no field, so the layout
-                // alone answers `false` for `Object.hasOwn({ get a() {} }, "a")`.
-                // `"a" in o` was right about the same object the whole time, because
-                // it asks the type.
-                //
-                // Still `fields` rather than `declares` for everything else, and the
-                // comment above says why: a method is declared and is not an own
-                // property. `own` is what separates a literal's accessor from a
-                // class's, which sits on the prototype and is not one either.
-                layout
-                    .fields
-                    .iter()
-                    .any(|field| field.name.is_name(&wanted))
-                    || self.own_accessor(ty, &wanted)
-            } else {
-                self.own_names(id, argument)?.contains(&wanted)
-            };
+        let present = if let HirType::Managed(ManagedType::Object(ty)) =
+            self.values[table.0 as usize].ty
+        {
+            let layout = self.layout_of(id, ty)?;
+            // An own **accessor** is a property and has no field, so the layout
+            // alone answers `false` for `Object.hasOwn({ get a() {} }, "a")`.
+            // `"a" in o` was right about the same object the whole time, because
+            // it asks the type.
+            //
+            // Still `fields` rather than `declares` for everything else, and the
+            // comment above says why: a method is declared and is not an own
+            // property. `own` is what separates a literal's accessor from a
+            // class's, which sits on the prototype and is not one either.
+            layout
+                .fields
+                .iter()
+                .any(|field| field.name.is_name(&wanted))
+                || self.own_accessor(ty, &wanted)
+        } else {
+            let (owner, layout) = self.own_layout(id, argument)?;
+            if self.declares(owner, &PropertyKey::Name(wanted.clone())) == Declares::Optionally {
+                return Err(self.unsupported(
+                    id,
+                    &format!("`Object.hasOwn` naming the optional property `{wanted}` here"),
+                ));
+            }
+            self.enumerable_fields(owner, &layout)
+                .iter()
+                .any(|(_, name)| *name == wanted)
+        };
         Ok(self.push(OpKind::ConstBool(present), HirType::Bool, origin))
     }
 
@@ -797,6 +873,7 @@ impl FuncBuilder<'_> {
         // program does not declare; folding the natives onto it would have made
         // it the *common* case, so what looked like an economy in one backend
         // was a decline in another.
+        self.without_shared_layouts(id, &mut declaring, &optional)?;
         let mut answer = if declaring.is_empty() {
             self.push(OpKind::ConstBool(false), HirType::Bool, origin.clone())
         } else {
@@ -825,6 +902,87 @@ impl FuncBuilder<'_> {
         } else {
             Ok(answer)
         }
+    }
+
+    /// Drop from `always` each type laid out as one of `optional` is: no class
+    /// test tells the two apart, and [`Self::required_presence`] records the
+    /// key on a value of the first, so the bit answers for both.
+    fn without_shared_layouts(
+        &mut self,
+        at: NodeId,
+        always: &mut Vec<TypeId>,
+        optional: &[TypeId],
+    ) -> Result<(), Diagnostic> {
+        if always.is_empty() || optional.is_empty() {
+            return Ok(());
+        }
+        for class in optional {
+            self.candidate_layout(at, *class)?;
+        }
+        for class in always.iter() {
+            // One with no layout has no value either.
+            let _ = self.candidate_layout(at, *class);
+        }
+        let shared = |class: &TypeId| {
+            self.layouts.iter().any(|layout| {
+                layout.types.contains(class) && optional.iter().any(|ty| layout.types.contains(ty))
+            })
+        };
+        always.retain(|class| !shared(class));
+        Ok(())
+    }
+
+    /// Record on a new object the keys its type always has and a type of the
+    /// same shape may lack, which every write of the object fills.
+    ///
+    /// Its own type is not asked for them. A value of it reaching a place typed
+    /// at the other is, and one bit has to answer there for both.
+    pub(super) fn required_presence(&mut self, object: ValueId, ty: TypeId, origin: &Origin) {
+        let Some(layout) = self
+            .layouts
+            .iter()
+            .find(|layout| layout.types.contains(&ty))
+        else {
+            return;
+        };
+        let mut mask = 0u32;
+        for field in &layout.fields {
+            if self.keeps_presence(&field.name)
+                && self.declares(ty, &field.name) == Declares::Always
+                && let crate::hir::presence::Presence::Bit(bit) = crate::hir::presence::of(
+                    layout,
+                    |candidate| self.keeps_presence(candidate),
+                    &field.name,
+                )
+            {
+                mask |= 1u32 << bit;
+            }
+        }
+        self.presence_mask(object, mask, origin);
+    }
+
+    /// Set the bits of `mask` on an object just allocated: nothing for none.
+    pub(super) fn presence_mask(&mut self, object: ValueId, mask: u32, origin: &Origin) {
+        if mask == 0 {
+            return;
+        }
+        let mask = self.push(
+            OpKind::ConstInt(i128::from(mask)),
+            PRESENCE_INDEX,
+            origin.clone(),
+        );
+        self.call_runtime(
+            "nts_presence_init",
+            vec![object, mask],
+            HirType::Void,
+            origin,
+        );
+    }
+
+    /// Whether an object header keeps a bit for a field of this name.
+    pub(super) fn keeps_presence(&self, key: &PropertyKey) -> bool {
+        key.public_name()
+            .is_some_and(|name| self.omitted_keys.contains(name))
     }
 
     /// Add the presence-bit test for each optional structural member.

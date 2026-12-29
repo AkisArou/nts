@@ -146,7 +146,13 @@ fn checked_family_payload(
             "a claimed read whose representation has no single runtime tag",
         )
     })?;
-    stop_unless_carried(builder, at, read, (&[wanted_tag], Some(schema), &want), what);
+    stop_unless_carried(
+        builder,
+        at,
+        read,
+        (&[wanted_tag], Some(schema), &want),
+        what,
+    );
     builder.materialize(at, &want)?;
     Ok(builder.push(OpKind::unerase(read), want, builder.origin(at)))
 }
@@ -169,10 +175,12 @@ fn stop_unless_carried(
         match schema.map(|ty| &builder.snapshot.types[ty.0 as usize].kind) {
             Some(super::TypeKind::Union(members)) => {
                 allowed.extend(members.iter().filter_map(|&member| {
-                    super::absence_of_member(builder.snapshot, member).map(|absence| match absence {
-                        super::Absence::Null => tags::NULL,
-                        super::Absence::Undefined => tags::UNDEFINED,
-                    })
+                    super::absence_of_member(builder.snapshot, member).map(
+                        |absence| match absence {
+                            super::Absence::Null => tags::NULL,
+                            super::Absence::Undefined => tags::UNDEFINED,
+                        },
+                    )
                 }));
             }
             Some(_) => {}

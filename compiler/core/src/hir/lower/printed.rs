@@ -867,7 +867,7 @@ fn may_hold_erased(ty: &HirType) -> bool {
 /// Whether a type is a class: what a value of it can be is the class and what
 /// extends it, which a base chain answers. A provided error is one; an
 /// interface or an object literal's type is not, being any object of its shape.
-fn is_a_class(snapshot: &SemanticSnapshot, hierarchy: &Hierarchy, ty: TypeId) -> bool {
+pub(super) fn is_a_class(snapshot: &SemanticSnapshot, hierarchy: &Hierarchy, ty: TypeId) -> bool {
     if hierarchy.provided_errors.contains_key(&ty) {
         return true;
     }

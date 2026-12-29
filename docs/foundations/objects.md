@@ -60,6 +60,18 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   hierarchy, which is closed: a compiled program gains no subclasses, so
   there is no chain to walk. *Designed, not built:* a single class-id range
   test.
+- **Own keys** (`Object.keys`, `values`, `entries`, `for...in`) are the
+  layout's fields in the order the program's literals write them. An optional
+  property is listed where the object has it, which one bit of the object's
+  header records; the bit is kept only for the properties some code asks about.
+  Refused by name where one order cannot be every object's: literals that
+  disagree, or a key other than the last that the program adds or deletes after
+  construction (`hir/lower/own_keys.rs`).
+- **Presence** (`"k" in o`, `Object.hasOwn`, a key's place in the list above,
+  and `{ k: 1, ...o }`, which keeps its own `k` where `o` has none) reads the
+  same bit. Its position is a fact about the layout, so every type of one shape
+  agrees on it, and an object whose own type requires `k` records it too where
+  a type of the same shape may lack it (`hir/presence.rs`).
 - **Not represented:** prototypes as values, property descriptors, properties
   added at run time ([language/boundaries.md](../language/boundaries.md)).
   `Object.freeze`, `seal` and `preventExtensions`, `Proxy` with `Reflect`, and
@@ -555,6 +567,7 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - `erasure-typed`
 - `erasure-unknown`
 - `in-narrowing`
+- `object-keys`
 - `optional-chain`
 - `printer-erased`
 - `upcast`

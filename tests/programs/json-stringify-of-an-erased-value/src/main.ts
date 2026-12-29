@@ -143,5 +143,5 @@ export function cycles(n: number): string {
 export function throwsForBigInt(n: number): string {
   const big: unknown = n > 3 ? 10n : "small";
   const list: unknown[] = [n, big];
-  return attempt(() => JSON.stringify(big)) + attempt(() => JSON.stringify({ list, after: n }));
+  return attempt(() => JSON.stringify(big)) + attempt(() => JSON.stringify({ list: list, after: n }));
 }

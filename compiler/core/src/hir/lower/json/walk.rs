@@ -602,7 +602,9 @@ impl FuncBuilder<'_> {
     }
 
     /// Each arm's layout tested in turn, the first that matches written by its
-    /// own writer; the builder is left where none matches.
+    /// own writer; the builder is left where none matches. A class is tested
+    /// before the class it extends: the JVM's test of a class is its
+    /// `instanceof`, which a subclass's object passes.
     pub(super) fn json_layout_tests(
         &mut self,
         out: ValueId,
@@ -611,7 +613,15 @@ impl FuncBuilder<'_> {
         end: crate::hir::BlockId,
         cx: &Cx,
     ) {
-        for (owner, writer) in arms {
+        let mut ordered: Vec<&Arm> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let at = ordered
+                .iter()
+                .position(|(earlier, _)| self.hierarchy.descends(arm.0, *earlier))
+                .unwrap_or(ordered.len());
+            ordered.insert(at, arm);
+        }
+        for (owner, writer) in ordered {
             let is = self.push(
                 OpKind::InstanceOf {
                     value: erased,
@@ -754,12 +764,7 @@ impl FuncBuilder<'_> {
         self.json_branch(more, (body, Vec::new()), (enters, Vec::new()));
         self.switch_to(body);
         let one = self.json_slot(state, at, cx);
-        let same = self.runtime_call(
-            "nts_value_strict_eq",
-            vec![one, container],
-            HirType::Bool,
-            cx.origin.clone(),
-        );
+        let same = self.json_binary(BinOp::Eq, one, container, cx);
         let next = self.json_add(at, LEVEL, cx);
         self.json_branch(same, (cycle, Vec::new()), (head, vec![next]));
 

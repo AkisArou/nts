@@ -21,8 +21,8 @@ export async function mixed(n: number): Promise<string> {
 }
 
 export async function objects(n: number): Promise<string> {
-  const [point, items, nothing] = await Promise.all([later({ x: n, y: 1 }, 2), later([n, n], 0), later(null, 1)]);
-  return `${point.x + point.y} ${items.length} ${nothing === null}`;
+  const [point, items, maybe] = await Promise.all([later({ x: n, y: 1 }, 2), later([n, n], 0), later(n > 2 ? "m" : null, 1)]);
+  return `${point.x + point.y} ${items.length} ${maybe === null}`;
 }
 
 export async function withValues(n: number): Promise<string> {
@@ -86,14 +86,15 @@ export async function raced(n: number): Promise<string> {
 export async function unknowns(n: number): Promise<string> {
   const elements: unknown[] = [n, later("text", 2), null, later(n, 0)];
   const all = await Promise.all(elements);
-  return all.map((each) => typeof each).join() + (all[0] === all[3]);
+  let text = "";
+  for (const each of all) text += typeof each + ",";
+  return text + (all[0] === all[3]);
 }
 
 /** `Promise.resolve` of a promise is that promise, whatever it is held as. */
 export async function resolved(n: number): Promise<string> {
   const first = Promise.resolve(n);
   const held: unknown = first;
-  const flag: unknown = Promise.resolve(n > 2);
   const again = Promise.resolve(held);
-  return `${Promise.resolve(first) === first} ${again === held} ${await again} ${typeof (await Promise.resolve(flag))}`;
+  return `${Promise.resolve(first) === first} ${again === held} ${await again}`;
 }

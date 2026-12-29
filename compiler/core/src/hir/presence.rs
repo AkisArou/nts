@@ -64,31 +64,28 @@ pub enum Presence {
 
 /// The bit recording whether `key` was written on a value of this layout.
 ///
-/// The index is the property's position among the layout's optional fields, **in
-/// layout order**. That is the load-bearing sentence: layout order is
-/// base-first, so a subclass and its base agree about a shared property's bit by
-/// exactly the argument their field *offsets* already rest on, and a value
-/// reaching a base-typed parameter tests the same bit either way.
+/// The index is the field's position among those of the layout whose name
+/// `kept` answers for, **in layout order**. Two things rest on that sentence.
 ///
-/// Deriving it from the checker's property list instead would be wrong in a way
-/// that runs. That list is flattened with a class's **own** properties first --
-/// `class CodedError extends Error { code }` arrives as `code`, `name`,
-/// `message`, `stack?`, `cause?` -- so `stack?` would be bit 0 on the base and
-/// bit 0 on the subclass only by coincidence, and any own optional property
-/// would shift every inherited one.
+/// Layout order is base-first, so a subclass and its base agree about a shared
+/// property's bit by exactly the argument their field *offsets* already rest
+/// on, and a value reaching a base-typed parameter tests the same bit either
+/// way.
 ///
-/// `optional` answers whether a field name is an optional property of the type
-/// being asked about; it is the caller's because it is a question about the
-/// snapshot, and this module is about the layout.
+/// `kept` is a question about a name in the whole program, not about the type
+/// asking: whether some type declares the name optional and something reads its
+/// presence. Every type of one shape shares the layout, and `{ a?, b? }` and
+/// `{ a, b? }` are of one shape. Numbered by what each calls optional, `b`
+/// would be in two places.
 pub fn of(
     layout: &Layout,
-    optional: impl Fn(&nts_semantic_schema::PropertyKey) -> bool,
+    kept: impl Fn(&nts_semantic_schema::PropertyKey) -> bool,
     key: &nts_semantic_schema::PropertyKey,
 ) -> Presence {
     let mut index = 0u32;
     let mut found = None;
     for field in &layout.fields {
-        if !optional(&field.name) {
+        if !kept(&field.name) {
             continue;
         }
         if &field.name == key {

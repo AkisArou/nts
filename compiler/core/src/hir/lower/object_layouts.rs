@@ -1178,7 +1178,10 @@ impl FuncBuilder<'_> {
             // half of it that costs nothing to identity.
             fields = self.after_the_base(id, parent, fields)?;
         } else {
-            fields = self.as_the_program_writes_them(fields);
+            let omits = properties
+                .iter()
+                .any(|property| property.optional && !self.declared_in_a_class(property));
+            fields = self.as_the_program_writes_them(fields, omits);
         }
         fields.extend(self.hierarchy.literal_environments.fields(ty));
 

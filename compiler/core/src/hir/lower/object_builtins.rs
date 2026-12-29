@@ -1,9 +1,9 @@
 //! Lower Object operations and enumerate own keys, values, and entries in their declared order.
 
 use super::{
-    ArrayFill, BinOp, Branch, Callee, Diagnostic, Enumerated, FuncBuilder, HirType, Layout,
-    ManagedType, MemberKind, MethodAccessor, NodeId, OpKind, Origin, PropertyKey, PropertyRecord,
-    Terminator, TypeId, TypeKind, ValueId, Written, syntax,
+    ArrayFill, BinOp, Branch, Callee, Declares, Diagnostic, Enumerated, FuncBuilder, HirType,
+    Layout, ManagedType, MemberKind, MethodAccessor, NodeId, OpKind, Origin, PropertyKey,
+    PropertyRecord, Terminator, TypeId, TypeKind, ValueId, Written, syntax,
 };
 
 /// Own property names in the order the language enumerates them, with the slot
@@ -142,8 +142,7 @@ impl FuncBuilder<'_> {
         // Lowered for its effects before anything else, exactly as
         // `Object.keys` does: `Object.values(f())` calls `f`.
         let object = self.lower_expression(argument)?;
-        let (owner, layout) = self.own_layout(id, argument)?;
-        let enumerable = self.enumerable_fields(owner, &layout);
+        let (owner, layout, keys) = self.own_keys(id, argument)?;
         let what = if pairs {
             "`Object.entries`"
         } else {
@@ -157,41 +156,16 @@ impl FuncBuilder<'_> {
         };
         let element = (*element).clone();
         let origin = self.origin(id);
-        #[allow(clippy::cast_precision_loss)]
-        let count = enumerable.len() as f64;
-        let length = self.push(OpKind::ConstFloat(count), HirType::NUMBER, origin.clone());
-        let array = self.push(
-            OpKind::ArrayNew {
-                length,
-                fill: ArrayFill::Holes,
-                region: None,
-            },
-            ty,
-            origin.clone(),
-        );
-        // **The output position and the field index are two different
-        // numbers**, and they were one. `property_order` puts array indices
-        // first, so `{ 2: 3, 1: 4 }` enumerates field 1 before field 0 -- the
-        // slot a value is read from stays the layout's and only the position it
-        // lands at changes.
-        let ordered = property_order(enumerable.iter().map(|(_, name)| name.as_str()));
-        for (position, (at, _)) in ordered.into_iter().enumerate() {
-            let (source, name) = enumerable[at].clone();
-            #[allow(clippy::cast_precision_loss)]
-            let position = position as f64;
-            let index = self.push(
-                OpKind::ConstFloat(position),
-                HirType::NUMBER,
-                origin.clone(),
-            );
-            let read = match source {
+        let made = origin.clone();
+        self.array_of_own_keys(object, keys, ty, &origin, move |lower, from, name| {
+            let read = match from {
                 // Its value is a function object. `bound_method` builds one and
                 // wants a property-access node to read the member off, which
                 // this does not have --- so the name enumerates and the value
                 // is refused, rather than the array quietly coming back one
                 // element short, which is what it did before.
                 Enumerated::Method => {
-                    return Err(self.unsupported(
+                    return Err(lower.unsupported(
                         id,
                         &format!(
                             "`{name}`, a method of an object literal, in {what} -- it enumerates and its value is a function object"
@@ -199,68 +173,71 @@ impl FuncBuilder<'_> {
                     ));
                 }
                 Enumerated::Slot(slot) => {
+                    // TypeScript types the values without the `undefined` an
+                    // optional property may be written with.
+                    if lower.declares(owner, &PropertyKey::Name(name.clone()))
+                        == Declares::Optionally
+                        && !lower.holds_undefined(&element)
+                    {
+                        return Err(lower.unsupported(
+                            id,
+                            &format!(
+                                "the optional property `{name}` in {what} -- it may be there and `undefined`, which an array of the others' type cannot hold"
+                            ),
+                        ));
+                    }
                     let field = layout.fields[slot].clone();
-                    self.push(
+                    lower.push(
                         OpKind::FieldGet {
                             object,
                             field: u32::try_from(slot).unwrap_or(u32::MAX),
                         },
                         field.ty.clone(),
-                        origin.clone(),
+                        made.clone(),
                     )
                 }
                 // The same call a property read makes, which is what a getter
                 // *is*. `Object.values` runs them, in the order it reports them.
                 Enumerated::Getter => {
-                    let Some(callee) = self.accessor_callee(
-                        argument,
-                        owner,
-                        &PropertyKey::Name(name.clone()),
-                        MethodAccessor::Get,
-                    )?
-                    else {
-                        // Set-only. The name is enumerable and its value is
-                        // `undefined`, which this array's element has no width
-                        // for -- so it is refused by name rather than answered
-                        // with a zero, which is the thing this whole change is
-                        // about.
-                        return Err(self.unsupported(
-                            id,
-                            &format!(
-                                "`{name}`, a set-only property, in {what} -- it enumerates and its value is `undefined`"
-                            ),
-                        ));
-                    };
-                    let returns = self
-                        .declared_type_of(owner, &PropertyKey::Name(name.clone()))
-                        .and_then(|declared| self.represent(declared))
-                        .unwrap_or_else(|| element.clone());
-                    self.push_an_accessor_call(
-                        argument,
-                        callee,
-                        vec![object],
-                        returns,
-                        origin.clone(),
-                    )
+                    lower.enumerated_getter(id, argument, object, (owner, &name), (what, &element))?
                 }
             };
-            let value = if pairs {
-                self.object_entry(id, &element, &name, read)?
+            if pairs {
+                lower.object_entry(id, &element, &name, read)
             } else {
-                self.coerce(read, &element, id)?
-            };
-            self.push(
-                OpKind::ArraySet {
-                    array,
-                    index,
-                    value,
-                    checked: false,
-                },
-                HirType::Void,
-                origin.clone(),
-            );
-        }
-        Ok(array)
+                lower.coerce(read, &element, id)
+            }
+        })
+    }
+
+    /// The value of the own accessor `name`, which reading it runs.
+    fn enumerated_getter(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+        object: ValueId,
+        (owner, name): (TypeId, &str),
+        (what, element): (&str, &HirType),
+    ) -> Result<ValueId, Diagnostic> {
+        let key = PropertyKey::Name(name.to_owned());
+        let Some(callee) = self.accessor_callee(argument, owner, &key, MethodAccessor::Get)? else {
+            // Set-only. The name is enumerable and its value is `undefined`,
+            // which this array's element has no width for -- so it is refused by
+            // name rather than answered with a zero, which is the thing this
+            // whole change is about.
+            return Err(self.unsupported(
+                id,
+                &format!(
+                    "`{name}`, a set-only property, in {what} -- it enumerates and its value is `undefined`"
+                ),
+            ));
+        };
+        let returns = self
+            .declared_type_of(owner, &key)
+            .and_then(|declared| self.represent(declared))
+            .unwrap_or_else(|| element.clone());
+        let origin = self.origin(id);
+        Ok(self.push_an_accessor_call(argument, callee, vec![object], returns, origin))
     }
 
     /// One `[name, value]` of `Object.entries`: the name a constant, the pair
@@ -355,10 +332,17 @@ impl FuncBuilder<'_> {
         Ok(built)
     }
 
-    fn own_layout(&mut self, id: NodeId, argument: NodeId) -> Result<(TypeId, Layout), Diagnostic> {
+    pub(super) fn own_layout(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+    ) -> Result<(TypeId, Layout), Diagnostic> {
         let own = self
             .node(argument)
             .symbol
+            // A cell is this function's own allocation too, and holds the
+            // object rather than being it.
+            .filter(|symbol| self.cell_of(symbol.0).is_none())
             .and_then(|symbol| self.bindings.get(&symbol.0).copied())
             .and_then(|value| self.known_allocation(value));
         let type_id = if let Some(owner) = own {
@@ -393,33 +377,6 @@ impl FuncBuilder<'_> {
                  own-property reflection",
             ));
         }
-        // An **optional** property is not a name the layout can answer for.
-        //
-        // `Object.keys` and `Object.hasOwn` report what an object *has*, and an
-        // optional property's slot exists whether or not it was written -- so
-        // the declaration says `maybe` is there and the value may disagree.
-        // `{ keep: 1 }` against `interface Bag { keep: number; maybe?: number }`
-        // gave `["keep", "maybe"]` where node gives `["keep"]`, which the
-        // differential reported on 29 of 29 cases once a fixture asked.
-        //
-        // Refused rather than answered from the tag, and the reason is the same
-        // one `in` gives for the same property: an optional slot holds
-        // `T | undefined` and a fresh allocation is zeroed, which is already the
-        // `undefined` tag -- so `{}` and `{ maybe: undefined }` are one object
-        // here and JavaScript says their key lists differ.
-        //
-        // A run-time answer is possible and is a different feature: a loop over
-        // the layout testing each optional tag, producing an array whose length
-        // is not known until it runs. Nothing in the profile asks for it.
-        if let Some(optional) = self.optional_property_of(type_id) {
-            return Err(self.unsupported(
-                id,
-                &format!(
-                    "an `Object` static over a type with the optional property `{optional}`, \
-                     whose presence is a fact about the value rather than the type"
-                ),
-            ));
-        }
         let layout = self.layout_of(id, type_id)?;
         // **A function object's own properties are not its layout's fields.**
         //
@@ -449,23 +406,6 @@ impl FuncBuilder<'_> {
         Ok((type_id, layout))
     }
 
-    /// The own property names an `Object` static answers about.
-    pub(super) fn own_names(
-        &mut self,
-        id: NodeId,
-        argument: NodeId,
-    ) -> Result<Vec<String>, Diagnostic> {
-        let (ty, layout) = self.own_layout(id, argument)?;
-        let enumerable = self.enumerable_fields(ty, &layout);
-        let enumerable = self.as_that_literal_writes_them(argument, enumerable);
-        Ok(
-            property_order(enumerable.iter().map(|(_, name)| name.as_str()))
-                .into_iter()
-                .map(|(at, _)| enumerable[at].1.clone())
-                .collect(),
-        )
-    }
-
     /// Order the names by the literal **this value** was written as, where the
     /// lowering can see one.
     ///
@@ -491,7 +431,7 @@ impl FuncBuilder<'_> {
     /// hoisted and sorted ascending afterwards. JavaScript's rule is that
     /// integer indices come first whatever order they were written in, and this
     /// is about the string keys that come after them.
-    fn as_that_literal_writes_them(
+    pub(super) fn as_that_literal_writes_them(
         &self,
         argument: NodeId,
         mut fields: Vec<(Enumerated, String)>,
@@ -775,18 +715,6 @@ impl FuncBuilder<'_> {
         None
     }
 
-    /// The first optional property a type declares, where it has one.
-    fn optional_property_of(&self, ty: TypeId) -> Option<String> {
-        let record = self.snapshot.types.get(ty.0 as usize)?;
-        let TypeKind::Object { properties } = &record.kind else {
-            return None;
-        };
-        properties
-            .iter()
-            .find(|property| property.optional)
-            .map(|property| property.name.to_string())
-    }
-
     /// `Object.is(a, b)` — `SameValue`, which is `===` with two corrections.
     ///
     /// `===` says `NaN !== NaN` and `0 === -0`; `SameValue` says the opposite of
@@ -1039,47 +967,18 @@ impl FuncBuilder<'_> {
                 origin,
             ));
         }
-        let names = self.own_names(id, argument)?;
+        let (_, _, keys) = self.own_keys(id, argument)?;
         let origin = self.origin(id);
         let element = HirType::Managed(ManagedType::String);
         let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
-        #[allow(clippy::cast_precision_loss)]
-        let count = names.len() as f64;
-        let length = self.push(OpKind::ConstFloat(count), HirType::NUMBER, origin.clone());
-        let array = self.push(
-            OpKind::ArrayNew {
-                length,
-                fill: ArrayFill::Holes,
-                region: None,
-            },
-            ty.clone(),
-            origin.clone(),
-        );
-        for (at, name) in names.into_iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let position = at as f64;
-            let index = self.push(
-                OpKind::ConstFloat(position),
-                HirType::NUMBER,
-                origin.clone(),
-            );
-            let value = self.push(
+        let made = origin.clone();
+        self.array_of_own_keys(table, keys, ty, &origin, move |lower, _, name| {
+            Ok(lower.push(
                 OpKind::ConstString(name.into()),
                 element.clone(),
-                origin.clone(),
-            );
-            self.push(
-                OpKind::ArraySet {
-                    array,
-                    index,
-                    value,
-                    checked: false,
-                },
-                HirType::Void,
-                origin.clone(),
-            );
-        }
-        Ok(array)
+                made.clone(),
+            ))
+        })
     }
 
     /// `Object.assign(target, ...sources)`, where all of them are dictionaries.

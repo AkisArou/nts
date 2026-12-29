@@ -1,81 +1,14 @@
 //! Lower object literal storage, contextual record choice, and spread writes.
 
+use crate::hir::presence::Presence;
+
 use super::{
-    Absent, Diagnostic, FuncBuilder, HirType, Layout, ManagedType, MethodAccessor, NodeId, OpKind,
-    Origin, TypeId, TypeKind, ValueId, class_symbol, syntax,
+    Absent, BlockId, Declares, Diagnostic, FuncBuilder, HirType, Layout, ManagedType,
+    MethodAccessor, NodeId, OpKind, Origin, PropertyKey, Terminator, TypeId, TypeKind, ValueId,
+    class_symbol, syntax,
 };
 
 impl FuncBuilder<'_> {
-    /// The object type a literal is contextually assigned to, through a union.
-    ///
-    /// A union of object types erases, so `contextual_type` answers `Erased` for
-    /// `options: Optional | Listener | undefined` and the literal falls back to
-    /// its *own* checker type. That is where the shapes diverge:
-    /// `Optional.limit` is optional, so its field is `Erased` -- the absence is
-    /// a tag -- while `{ limit: 19 }` has a plain `f64`. Assignable in
-    /// TypeScript and two different structs here, so the object went into the
-    /// erased slot as one shape and `unerase` read it back as the other. Record
-    /// 0244 has the reduction; node answers 19 and this answered -2.
-    ///
-    /// TypeScript picks the member a literal matches when the contextual type is
-    /// a union, and this recovers that choice: the object member whose declared
-    /// property names cover every key the literal writes. **Covers, not equals**
-    /// -- a literal may omit an optional property, which is the whole point of
-    /// `{}` matching `Optional`.
-    ///
-    /// One member or none. Two members that both cover the keys is a choice this
-    /// cannot make on names alone, and guessing would put the wrong layout in an
-    /// erased slot -- which is the defect, not the fix.
-    fn contextual_union_member(&self, id: NodeId) -> Option<TypeId> {
-        let keys: Vec<String> = self
-            .children(id)
-            .into_iter()
-            .filter_map(|property| self.literal_name(*self.children(property).first()?))
-            .collect();
-        if keys.len() != self.children(id).len() {
-            return None;
-        }
-        let parent = self.operand_parent(id)?;
-        let target = match self.kind_of(parent) {
-            _ if self.invocation(parent).is_some() => {
-                let argument = self.invocation(parent)?.contextual_argument(self, id)?;
-                let signature = self.snapshot.call_targets.get(&parent)?.signature;
-                let signature = self.snapshot.signatures.get(signature.0 as usize)?;
-                signature.parameters.get(argument)?.ty
-            }
-            Some(syntax::BINARY_EXPRESSION) => {
-                let parts = self.children(parent);
-                let [left, operator, right] = parts.as_slice() else {
-                    return None;
-                };
-                if self.kind_of(*operator) != Some(syntax::EQUALS_TOKEN) || *right != id {
-                    return None;
-                }
-                *self.snapshot.node_types.get(left)?
-            }
-            _ => return None,
-        };
-        let TypeKind::Union(members) = &self.snapshot.types.get(target.0 as usize)?.kind else {
-            return None;
-        };
-        let mut fits = members.iter().copied().filter(|member| {
-            match self.snapshot.types.get(member.0 as usize).map(|r| &r.kind) {
-                Some(TypeKind::Object { properties }) => {
-                    !properties.is_empty()
-                        && keys
-                            .iter()
-                            .all(|key| properties.iter().any(|p| p.name.is_name(key.as_ref())))
-                }
-                _ => false,
-            }
-        });
-        let only = fits.next()?;
-        if fits.next().is_some() {
-            return None;
-        }
-        Some(only)
-    }
-
     /// The literal's own type, where the literal is `{}` and nothing else says
     /// what it is.
     ///
@@ -188,6 +121,8 @@ impl FuncBuilder<'_> {
         }
         let (ty, erase_afterwards) = match ty {
             HirType::Erased => match self.contextual_union_member(id) {
+                // Reached for a member that is an object: a table is built by
+                // `lower_table_literal`.
                 Some(member) => (HirType::Managed(ManagedType::Object(member)), true),
                 // `{}` with nothing to say about it. Built as the object it is
                 // and erased after, which is the same two steps the union arm
@@ -227,8 +162,11 @@ impl FuncBuilder<'_> {
                 )
             })
             .or_else(|| {
-                self.contextual_union_member(id)
-                    .map(|member| HirType::Managed(ManagedType::Object(member)))
+                // An object, or a table where the member is an index signature.
+                self.contextual_union_member(id).map(|member| {
+                    self.held_as_a_table(member)
+                        .unwrap_or(HirType::Managed(ManagedType::Object(member)))
+                })
             })
             .or_else(|| {
                 self.expecting.clone().filter(|ty| {
@@ -347,6 +285,7 @@ impl FuncBuilder<'_> {
             ty,
             origin.clone(),
         );
+        self.required_presence(object, type_id, &origin);
 
         // Source order, since an initializer may have effects and they happen
         // where the author wrote them. The *field index* is what puts them in
@@ -494,6 +433,63 @@ impl FuncBuilder<'_> {
         Ok(object)
     }
 
+    /// A property a spread's source has, as the literal's `field` holds it.
+    ///
+    /// `{ depth: 2, ...options }` types `depth` as a number: the default's type
+    /// and the option's without its `undefined`. An `undefined` written there is
+    /// a key too and replaces the default, so it stops by name instead of being
+    /// read as a number.
+    fn copied_where_held(
+        &mut self,
+        at: NodeId,
+        object: ValueId,
+        (name, want): (&PropertyKey, &HirType),
+        read: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.values[read.0 as usize].ty != HirType::Erased
+            || crate::hir::claims::claimed_tag(want).is_none()
+        {
+            return self.coerce(read, want, at);
+        }
+        let schema = match self.values[object.0 as usize].ty {
+            HirType::Managed(ManagedType::Object(ty)) => self.declared_type_of(ty, name),
+            _ => None,
+        };
+        super::claimed_reads::stop_a_lie(self, at, read, schema, want);
+        self.materialize(at, want)?;
+        let origin = self.origin(at);
+        Ok(self.push(OpKind::unerase(read), want.clone(), origin))
+    }
+
+    /// Continue where `source` has the optional property `name`: the block to
+    /// join after, or `None` for one it always has or whose absence nothing in
+    /// the program can tell from `undefined`.
+    fn where_the_source_has(
+        &mut self,
+        source: ValueId,
+        ty: TypeId,
+        name: &PropertyKey,
+        origin: &Origin,
+    ) -> Option<BlockId> {
+        if self.declares(ty, name) != Declares::Optionally {
+            return None;
+        }
+        let Some(Presence::Bit(bit)) = self.presence_of_key(ty, name) else {
+            return None;
+        };
+        let held = self.has_bit(source, bit, origin);
+        let (copy, after) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: held,
+            then_target: copy,
+            then_args: Vec::new(),
+            else_target: after,
+            else_args: Vec::new(),
+        });
+        self.switch_to(copy);
+        Some(after)
+    }
+
     /// `...base` inside an object literal, as one store per field.
     ///
     /// The source's layout is what says which fields there are, and a field the
@@ -544,6 +540,9 @@ impl FuncBuilder<'_> {
                 continue;
             };
             let Ok(at) = u32::try_from(at) else { continue };
+            // A property the source does not have is not copied: what the
+            // literal wrote before the spread stays, and the key with it.
+            let after = self.where_the_source_has(value, from_type, &field.name, &origin);
             let read = self.push(
                 OpKind::FieldGet {
                     object: value,
@@ -553,8 +552,19 @@ impl FuncBuilder<'_> {
                 origin.clone(),
             );
             let want = into.fields[target as usize].ty.clone();
-            let read = self.coerce(read, &want, property)?;
+            let read = if after.is_some() {
+                self.copied_where_held(property, object, (&field.name, &want), read)?
+            } else {
+                self.coerce(read, &want, property)?
+            };
             self.field_set(object, target, read, origin);
+            if let Some(after) = after {
+                self.terminate(Terminator::Jump {
+                    target: after,
+                    args: Vec::new(),
+                });
+                self.switch_to(after);
+            }
             copied.push(target);
         }
 

@@ -2,9 +2,8 @@
 
 use super::{
     Callee, DeclarationModifiers, Diagnostic, FuncBuilder, HirType, Layout, ManagedType, MemberKey,
-    NodeId, OpKind, PRESENCE_INDEX, Place, TypeId, TypeKind, ValueId, binds_its_own_this,
-    class_symbol, declares_a_class, instance_type_of, is_static_member, nominal_or_stand_in,
-    provided, syntax,
+    NodeId, OpKind, Place, TypeId, TypeKind, ValueId, binds_its_own_this, class_symbol,
+    declares_a_class, instance_type_of, is_static_member, nominal_or_stand_in, provided, syntax,
 };
 
 /// The member key a constructor is known by.
@@ -233,40 +232,20 @@ impl FuncBuilder<'_> {
             if !property.own
                 || !property.optional
                 || !self.defined_at_construction(property)
-                || !property
-                    .name
-                    .public_name()
-                    .is_some_and(|name| self.presence_keys.contains(name))
+                || !self.keeps_presence(&property.name)
             {
                 continue;
             }
             if let crate::hir::presence::Presence::Bit(bit) = crate::hir::presence::of(
                 layout,
-                |candidate| {
-                    properties
-                        .iter()
-                        .any(|other| other.name == *candidate && other.optional)
-                },
+                |candidate| self.keeps_presence(candidate),
                 &property.name,
             ) {
                 mask |= 1u32 << bit;
             }
         }
-        if mask == 0 {
-            return;
-        }
         let origin = self.origin(at);
-        let value = self.push(
-            OpKind::ConstInt(i128::from(mask)),
-            PRESENCE_INDEX,
-            origin.clone(),
-        );
-        self.call_runtime(
-            "nts_presence_init",
-            vec![object, value],
-            HirType::Void,
-            &origin,
-        );
+        self.presence_mask(object, mask, &origin);
     }
 
     /// Run the field initialisers `classes` declare, against an object of

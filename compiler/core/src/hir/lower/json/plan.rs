@@ -14,7 +14,7 @@ use super::{
     Writer, quoted, same_members, walk,
 };
 use crate::hir::lower::{self, FuncBuilder};
-use nts_semantic_schema::{MemberKind, NodeId, TupleElementKind, TypeId, TypeKind, syntax};
+use nts_semantic_schema::{MemberKind, NodeId, TupleElementKind, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Why a value has no plan.
@@ -245,6 +245,8 @@ impl FuncBuilder<'_> {
                 if writer.walks {
                     planning.request_walk();
                 }
+                // Its keys are strings, whatever its values are.
+                planning.request(super::QUOTE, Shape::Quote);
                 planning.request(&writer.name, Shape::Table { element });
                 Value::Table { writer }
             }
@@ -328,6 +330,13 @@ impl FuncBuilder<'_> {
             .into_iter()
             .filter(|member| lower::absence_of_member(self.snapshot, *member).is_none())
             .collect();
+        // A type the program states is refused here; one only a value has stops
+        // where the walk meets it.
+        for &member in &present {
+            for object in self.object_types_a_value_may_be(member) {
+                self.json_converts(object)?;
+            }
+        }
         let Some((&first, rest)) = present.split_first() else {
             return planning.any(Absent::Impossible);
         };
@@ -349,6 +358,43 @@ impl FuncBuilder<'_> {
             value: inner.value,
             held: Held::Erased { have, nullable },
         })
+    }
+
+    /// Refuse a type that states a `toJSON`, whose answer is what is written.
+    fn json_converts(&self, ty: TypeId) -> Result<(), Why> {
+        let converts = lower::interfaces::property(
+            self.snapshot,
+            ty,
+            &nts_semantic_schema::PropertyKey::Name("toJSON".to_owned()),
+        );
+        match converts {
+            Some(_) => Err(Why::refused(
+                "an object with a `toJSON` member, which `JSON.stringify` calls",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `ty` states a value JSON has no text for: `undefined`, a
+    /// function or a symbol, itself or among a union's members.
+    pub(super) fn json_states_no_text(&self, ty: TypeId) -> bool {
+        let kind = |ty: TypeId| self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind);
+        let alone = |ty: TypeId| {
+            matches!(
+                kind(ty),
+                Some(
+                    TypeKind::Undefined
+                        | TypeKind::Void
+                        | TypeKind::Function(_)
+                        | TypeKind::Symbol
+                        | TypeKind::UniqueSymbol
+                )
+            )
+        };
+        match kind(ty) {
+            Some(TypeKind::Union(members)) => members.iter().any(|&member| alone(member)),
+            _ => alone(ty),
+        }
     }
 
     /// The element type of an array type, or of the array a `T[] | null` holds.
@@ -539,10 +585,9 @@ impl FuncBuilder<'_> {
         if tuple {
             return "Array".to_owned();
         }
-        self.hierarchy
-            .name
-            .get(&owner)
-            .and_then(|name| self.name_of_type(owner).or(Some(name.as_str())))
+        // An interface names no constructor: its objects are literals.
+        self.name_of_type(owner)
+            .filter(|_| lower::printed::is_a_class(self.snapshot, self.hierarchy, owner))
             .unwrap_or("Object")
             .to_owned()
     }
@@ -592,17 +637,7 @@ impl FuncBuilder<'_> {
         object: TypeId,
         layout: &Layout,
     ) -> Result<Vec<Member>, Why> {
-        if lower::interfaces::property(
-            self.snapshot,
-            object,
-            &nts_semantic_schema::PropertyKey::Name("toJSON".to_owned()),
-        )
-        .is_some()
-        {
-            return Err(Why::refused(
-                "an object with a `toJSON` member, which `JSON.stringify` calls",
-            ));
-        }
+        self.json_converts(object)?;
         let mut names: Vec<String> = layout
             .fields
             .iter()
@@ -617,10 +652,10 @@ impl FuncBuilder<'_> {
             )));
         }
         let enumerable = self.enumerable_fields(object, layout);
-        // Literals agreeing on the whole set is enough for a type whose every
-        // property is always there. One with an optional property is also
-        // built by literals that omit it, each a subset in its own order.
-        let mut literal_order_checked = false;
+        let enumerable = self
+            .without_an_errors_own(object, enumerable)
+            .map_err(Why::Refused)?;
+        self.keys_in_layout_order(object, layout, &enumerable)?;
         let mut members = Vec::new();
         for (index, _) in lower::property_order(enumerable.iter().map(|(_, name)| name.as_str())) {
             let (enumerated, name) = &enumerable[index];
@@ -648,34 +683,6 @@ impl FuncBuilder<'_> {
                     "the member `{name}`, which is not a field"
                 )));
             }
-            if self.added_keys.deleted.contains(name) {
-                return Err(Why::Refused(format!(
-                    "the property `{name}`, which the program deletes, and a write after that \
-                     puts last"
-                )));
-            }
-            let constructed = self.defined_at_construction(property)
-                || property.declaration.is_some_and(|declaration| {
-                    self.kind_of(declaration) == Some(syntax::PARAMETER)
-                });
-            if property.optional && !constructed {
-                if self.added_keys.unknown {
-                    return Err(Why::Refused(format!(
-                        "the optional property `{name}`, where the program adds properties it does \
-                         not name (`Object.defineProperty`, `Reflect.set`)"
-                    )));
-                }
-                if self.added_keys.assigned.contains(name) {
-                    return Err(Why::Refused(format!(
-                        "the optional property `{name}`, which the program assigns where it may \
-                         be absent, and JavaScript then puts it last"
-                    )));
-                }
-                if !literal_order_checked {
-                    self.json_literal_orders(layout)?;
-                    literal_order_checked = true;
-                }
-            }
             let property_ty = property.ty;
             let is_function = matches!(
                 self.snapshot
@@ -701,50 +708,5 @@ impl FuncBuilder<'_> {
             });
         }
         Ok(members)
-    }
-
-    /// Every literal writing a subset of the layout's keys writes them in the
-    /// layout's order, so an object a literal made without its optional
-    /// properties holds the rest as the writer writes them. By name, over
-    /// every literal in the program: a literal of another type with the same
-    /// names counts too, which refuses more than it must and never less.
-    fn json_literal_orders(&self, layout: &Layout) -> Result<(), String> {
-        let position = |name: &str| {
-            layout
-                .fields
-                .iter()
-                .position(|field| field.name.is_name(name))
-        };
-        let within = |names: &[String]| names.iter().all(|name| position(name).is_some());
-        if let Some(disputed) = self
-            .written_order
-            .disputed
-            .iter()
-            .find(|names| within(names))
-        {
-            return Err(format!(
-                "an object whose literals write its keys `{}` in more than one order",
-                disputed.join("`, `")
-            ));
-        }
-        for (names, written) in &self.written_order.agreed {
-            if !within(names) {
-                continue;
-            }
-            // Array-index keys come first whatever the order, so only the
-            // others have one to keep.
-            let order: Vec<usize> = lower::property_order(written.iter().map(String::as_str))
-                .into_iter()
-                .filter(|(_, name)| name.parse::<u32>().map_or(true, |i| i.to_string() != *name))
-                .filter_map(|(_, name)| position(&name))
-                .collect();
-            if order.windows(2).any(|pair| pair[0] > pair[1]) {
-                return Err(format!(
-                    "an object some literal writes as `{}`, in an order other than its layout's",
-                    written.join("`, `")
-                ));
-            }
-        }
-        Ok(())
     }
 }

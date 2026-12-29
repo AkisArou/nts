@@ -35,7 +35,8 @@
 //!   (`WrittenOrders::disputed`): an object's keys are in insertion order, and
 //!   the layout holds one order;
 //! - an optional property that may be added later, or a property the program
-//!   deletes: a later addition can change its position among the keys;
+//!   deletes, unless it is the last key: a key added goes last
+//!   ([`FuncBuilder::keys_in_layout_order`]);
 //! - a reference whose one null pointer would stand for both `null` and
 //!   `undefined`;
 //! - `toJSON` and a getter, which are calls, and with them a `Date`; a
@@ -456,13 +457,14 @@ impl FuncBuilder<'_> {
         let cx = Cx { origin, walk };
         let value = self.json_settled(value, &plan, &cx);
         if plan.omittable() {
+            let what = "`JSON.stringify` of a value that is `undefined`, a function or a symbol, \
+                        whose answer is `undefined` where its type says a string";
+            let stated = self.snapshot.node_types.get(argument);
+            if stated.is_some_and(|&ty| self.json_states_no_text(ty)) {
+                return Err(self.unsupported(id, what));
+            }
             let missing = self.json_is_omitted(value, &plan, &cx);
-            self.json_stops_where(
-                missing,
-                "`JSON.stringify` of a value that is `undefined`, a function or a symbol, whose \
-                 answer is `undefined` where its type says a string",
-                &cx,
-            );
+            self.json_stops_where(missing, what, &cx);
         }
         let empty = self.push(OpKind::ConstString("".into()), STRING, cx.origin.clone());
         let written = self.json_write_held(empty, value, &plan, Undefined::Tested, &cx);
