@@ -3025,7 +3025,9 @@ the tooling strict checker owns the source's type checking.
     eviction watch, which never stops a landing's job, the landing slice's
     `memory.low` (below), so the kernel reclaims from lower ranks first, and
     the OOM order. The watch (`eviction.ts`) stops the newest admit.ts job
-    (the one that started last) of the full check's rank, else of an agent's, when available memory stays
+    (the one that started last) of the full check's rank, else of an agent's,
+    by killing its job slice whole (its scope and every unit its command
+    started beside it, such as a gate run's steps), when available memory stays
     below its 3 GiB mark for 3 s, when memory PSI `full` avg10 reaches its
     5% bound while available memory is below the start floor, or when a
     landing's step first in line has waited 30 s for room by the line's own

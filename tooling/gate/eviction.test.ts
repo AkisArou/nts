@@ -147,12 +147,31 @@ test("one eviction marks and kills the chosen job's scope under the line's lock,
   assert.equal(existsSync(join(dir, EVICTED_DIR, "newer.json")), false, "and leaves no marker");
 });
 
+test("an eviction kills the job's slice, with every unit its command started beside its scope; an older copy's entry, its scope", t => {
+  // 12-29: jobs nts-1850-jD and jD2 ran gate steps in units of the job's slice beside its scope; only the
+  // scope was killed, the slice never emptied, and admit.ts did not run them again.
+  const dir = testScratch(t, "eviction-slice"), killed: string[] = [];
+  const reading = { now: 0, availableBytes: 2 * GiB, memoryFullAvg10: 0 }, kill = (unit: string) => { killed.push(unit); return null; };
+  const sliced: StartedJob = { ...job("sliced", "agent", 2), evictable: { scope: "nts-job-sliced.scope", slice: "nts-ragentjob-rsliced0.slice", evictions: 0 } };
+  writeStarted(dir, sliced);
+  assert.equal((evictOne({ dir, why: "test low", reading, kill, report: () => {}, wallNow: () => 5_000 }) as StartedJob).id, "sliced");
+  assert.deepEqual(killed, ["nts-ragentjob-rsliced0.slice"], "the slice, whole");
+  const logged = readdirSync(join(dir, LOG_DIR)).flatMap(day => readFileSync(join(dir, LOG_DIR, day), "utf8").trim().split("\n").map(row => JSON.parse(row)));
+  assert.deepEqual(logged.filter(row => row.kind === "evicted").map(row => [row.scope, row.slice]), [["nts-job-sliced.scope", "nts-ragentjob-rsliced0.slice"]]);
+  // Control: an entry an older admit.ts wrote names no slice, and is killed by its scope as before.
+  writeStarted(dir, job("older", "agent", 3));
+  evictOne({ dir, why: "test low", reading, kill, report: () => {}, wallNow: () => 5_000 });
+  assert.deepEqual(killed, ["nts-ragentjob-rsliced0.slice", "nts-job-older.scope"]);
+  assert.match(startedProblem({ ...sliced, evictable: { ...sliced.evictable!, slice: "user@1000.service" } })!, /^evictable/, "a slice that is no nts slice is refused");
+});
+
 test("a job evicted EVICTIONS_MAX times starts by the same rule as every job, holds nobody behind it, and is never named evictable again", () => {
-  assert.deepEqual(evictableEntry("agent", false, 0, "nts-job-a.scope"), { evictable: { scope: "nts-job-a.scope", evictions: 0 } });
-  assert.deepEqual(evictableEntry("agent", false, EVICTIONS_MAX - 1, "nts-job-a.scope"), { evictable: { scope: "nts-job-a.scope", evictions: EVICTIONS_MAX - 1 } });
-  assert.deepEqual(evictableEntry("agent", false, EVICTIONS_MAX, "nts-job-a.scope"), {}, "evicted twice: not evicted again until it ends");
-  assert.deepEqual(evictableEntry("full-check", true, 0, "nts-job-a.scope"), {}, "a measurement under the CPU lock is never evictable");
-  for (const rank of ["landing", "culprit-search"] as const) assert.deepEqual(evictableEntry(rank, false, 0, "nts-job-a.scope"), {}, rank);
+  const slice = "nts-ragentjob-ra.slice";
+  assert.deepEqual(evictableEntry("agent", false, 0, "nts-job-a.scope", slice), { evictable: { scope: "nts-job-a.scope", slice, evictions: 0 } });
+  assert.deepEqual(evictableEntry("agent", false, EVICTIONS_MAX - 1, "nts-job-a.scope", slice), { evictable: { scope: "nts-job-a.scope", slice, evictions: EVICTIONS_MAX - 1 } });
+  assert.deepEqual(evictableEntry("agent", false, EVICTIONS_MAX, "nts-job-a.scope", slice), {}, "evicted twice: not evicted again until it ends");
+  assert.deepEqual(evictableEntry("full-check", true, 0, "nts-job-a.scope", slice), {}, "a measurement under the CPU lock is never evictable");
+  for (const rank of ["landing", "culprit-search"] as const) assert.deepEqual(evictableEntry(rank, false, 0, "nts-job-a.scope", slice), {}, rank);
   // 12-29 08:14Z: a twice-evicted job with a 19.5 GiB forecast at the head, 10.8 GiB free, 13 jobs behind it.
   const waiter = (id: string, arrived: number): Waiter => ({ id, rank: "agent", arrived, ...me, what: id, rule: LINE_RULE_VERSION });
   const twice = waiter("1850 jB, evicted twice, forecast 19 GiB", 1), next = waiter("next", 2), line = [twice, next];

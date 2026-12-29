@@ -494,11 +494,13 @@ export type StartedJob = {
   borrowed?: Readonly<Record<string, readonly string[]>>;
   /**
    * An admit.ts job the eviction watch may stop (eviction.ts): the systemd
-   * scope its command's run is in, which the watch kills by name, and how
-   * many times this job was evicted before. Only admit.ts writes it
-   * (`evictableEntry`).
+   * scope its command's run is in, the job's slice that holds that scope and
+   * every unit its command starts beside it (a gate run's steps), which the
+   * watch kills by name, and how many times this job was evicted before.
+   * Only admit.ts writes it (`evictableEntry`); an entry from before the
+   * slice was named is killed by its scope.
    */
-  evictable?: { scope: string; evictions: number };
+  evictable?: { scope: string; slice?: string; evictions: number };
 };
 
 /** A started entry before its start: what its commit completes with the `LineStart`. */
@@ -534,7 +536,7 @@ export function startedProblem(value: unknown): string | null {
   if (job.decided !== undefined && !(NESTED_DECISIONS as readonly unknown[]).includes(job.decided)) return `decided: ${JSON.stringify(job.decided)} is none of ${NESTED_DECISIONS.join(", ")}`;
   if (job.decided !== undefined && (job.decided === "key") !== (job.toCome === null)) return `decided: ${job.decided} with toCome ${JSON.stringify(job.toCome)}`;
   if (job.evictable !== undefined && !(typeof job.evictable === "object" && job.evictable !== null && /^nts-job-[\w-]+\.scope$/.test(job.evictable.scope)
-    && Number.isSafeInteger(job.evictable.evictions) && job.evictable.evictions >= 0 && "cgroup" in job.measure)) return `evictable: ${JSON.stringify(job.evictable)} names no job scope and eviction count`;
+    && (job.evictable.slice === undefined || /^nts-[a-z0-9-]+\.slice$/.test(job.evictable.slice)) && Number.isSafeInteger(job.evictable.evictions) && job.evictable.evictions >= 0 && "cgroup" in job.measure)) return `evictable: ${JSON.stringify(job.evictable)} names no job scope and eviction count`;
   return sources ? null : "borrowed names no histories";
 }
 

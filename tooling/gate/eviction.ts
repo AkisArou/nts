@@ -5,7 +5,8 @@
 //
 // **Who may be evicted.** Only a job admit.ts started at the full check's or
 // an agent's rank, and only while it carries admit.ts's retry contract: its
-// started entry names the scope its command runs in (`StartedJob.evictable`).
+// started entry names the scope its command runs in and the job's slice
+// (`StartedJob.evictable`).
 // A landing's work, a measurement under the CPU lock, a nested job (which
 // runs inside its parent's measure and is never an entry of its own), a gate
 // or full-check run (no retry contract) and a job already evicted
@@ -34,8 +35,12 @@
 // **Whom.** Under the line's lock, the newest started evictable job of the
 // lowest rank (the full check's before agents', the kernel's order;
 // `chooseVictim`). The watcher writes `<line>/evicted/<id>.json` and then
-// kills that job's scope by its unit name (`systemctl --user kill`), never a
-// process by its pid. One victim at a time: the next eviction waits until
+// kills that job's slice by its unit name (`systemctl --user kill`), never a
+// process by its pid: the slice holds the command's scope and every unit the
+// command started beside it, such as a gate run's step scopes and worker
+// slices, which killing the scope alone left running. On 12-29 two evicted
+// jobs whose gate steps survived never emptied their slice, so they were not
+// run again, and a rustc killed later left a broken build behind. One victim at a time: the next eviction waits until
 // EVICT_SETTLE_MS have passed, so the machine shows what the first freed, and
 // then follows at once if the machine is still short.
 //
@@ -193,20 +198,20 @@ export function takeEviction(dir: string, id: string, signal: NodeJS.Signals | n
   return marked && signal === "SIGKILL";
 }
 
-/** Stops a scope by its unit name; the production kill. */
-export function killScope(scope: string): string | null {
+/** SIGKILLs every process of a unit (a job's slice, or an older entry's scope) by its name; the production kill. */
+export function killUnit(unit: string): string | null {
   try {
-    const result = userManager("systemctl", ["kill", "--signal=SIGKILL", "--kill-whom=all", scope], { phase: "tooling-cleanup", timeoutMs: 30_000 });
+    const result = userManager("systemctl", ["kill", "--signal=SIGKILL", "--kill-whom=all", unit], { phase: "tooling-cleanup", timeoutMs: 30_000 });
     return result.status === 0 ? null : userManagerFailure(result);
   } catch (error) { return String(error); }
 }
 
 /** The `evictable` field admit.ts writes into a job's started entry, or nothing: only an evictable rank's job outside the measurement lock, evicted fewer than EVICTIONS_MAX times. */
-export function evictableEntry(rank: Priority, measured: boolean, evictions: number, scope: string): Pick<StartedJob, "evictable"> {
-  return EVICTABLE_RANKS.includes(rank) && !measured && evictions < EVICTIONS_MAX ? { evictable: { scope, evictions } } : {};
+export function evictableEntry(rank: Priority, measured: boolean, evictions: number, scope: string, slice: string): Pick<StartedJob, "evictable"> {
+  return EVICTABLE_RANKS.includes(rank) && !measured && evictions < EVICTIONS_MAX ? { evictable: { scope, slice, evictions } } : {};
 }
 
-export type EvictOptions = { dir: string; why: string; reading: EvictionReading; kill?: (scope: string) => string | null; report?: (line: string) => void; wallNow: () => number };
+export type EvictOptions = { dir: string; why: string; reading: EvictionReading; kill?: (unit: string) => string | null; report?: (line: string) => void; wallNow: () => number };
 
 /**
  * Evicts one job under the line's lock: chooses it, marks it and kills its
@@ -214,7 +219,7 @@ export type EvictOptions = { dir: string; why: string; reading: EvictionReading;
  * when the lock was busy or the kill failed.
  */
 export function evictOne(options: EvictOptions): StartedJob | "none" | null {
-  const { dir, why, reading } = options, report = options.report ?? console.error, kill = options.kill ?? killScope;
+  const { dir, why, reading } = options, report = options.report ?? console.error, kill = options.kill ?? killUnit;
   const lock = lockLine(dir);
   if (lock === null) return null;
   try {
@@ -223,10 +228,11 @@ export function evictOne(options: EvictOptions): StartedJob | "none" | null {
     if (victim === null) return "none";
     mkdirSync(join(dir, EVICTED_DIR), { recursive: true });
     durableRecord(markerFile(dir, victim.id), { id: victim.id, at: new Date(options.wallNow()).toISOString(), why });
-    const failed = kill(victim.evictable!.scope);
+    // The job's slice, with everything its command started; an older copy's entry names only its scope.
+    const failed = kill(victim.evictable!.slice ?? victim.evictable!.scope);
     const ranS = Math.max(0, (options.wallNow() - Date.parse(victim.since)) / 1000);
     appendLog(dir, { kind: "evicted", id: victim.id, key: victim.key, what: victim.what, rank: victim.rank, scope: victim.evictable!.scope,
-      evictions: victim.evictable!.evictions, ran_s: ranS, why, available_bytes: reading.availableBytes, memory_full_avg10: reading.memoryFullAvg10,
+      ...(victim.evictable!.slice ? { slice: victim.evictable!.slice } : {}), evictions: victim.evictable!.evictions, ran_s: ranS, why, available_bytes: reading.availableBytes, memory_full_avg10: reading.memoryFullAvg10,
       ...(failed === null ? {} : { kill_failed: failed }) }, report);
     if (failed !== null) { rmSync(markerFile(dir, victim.id), { force: true }); report(`memory: could not evict ${victim.what}: ${failed}`); return null; }
     report(`memory: evicted ${victim.what} (${victim.rank}) after ${Math.round(ranS)} s: ${why}; it waits its turn again`);
@@ -240,7 +246,7 @@ export function evictOne(options: EvictOptions): StartedJob | "none" | null {
  * until stopped. The timers never keep the process alive.
  */
 export function watchEvictions(dir: string, host: HostObservations,
-  report: (line: string) => void = console.error, kill?: (scope: string) => string | null, rule = LINE_RULE_VERSION): { stop(): void } {
+  report: (line: string) => void = console.error, kill?: (unit: string) => string | null, rule = LINE_RULE_VERSION): { stop(): void } {
   let held: FileLock | null = null, watch = watchStart(), timer: NodeJS.Timeout | undefined, stopped = false, unread: string | undefined, skipped = false;
   let yielded: number | null = null, self: string | null = null;
   const owner = processIdentity(process.pid);

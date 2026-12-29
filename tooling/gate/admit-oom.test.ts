@@ -478,6 +478,45 @@ if(readFileSync(${JSON.stringify(runs)},'utf8').trim().split('\\n').length===1)w
   assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER), { waiting: [], started: [] });
 });
 
+// The same with a unit the command started beside its scope, in the job's
+// slice, as a gate run's steps and workers are: the eviction kills the slice
+// whole, the slice empties, and the command runs again. On 12-29 two jobs
+// whose gate steps survived the kill of their scope were not run again.
+test("an evicted command's slice is killed whole, a unit beside its scope with it, and the command runs again", async t => {
+  const root = testScratch(t, "admit-evicted-slice"), memoryDir = join(root, "memory"), runs = join(root, "runs");
+  const script = join(root, "evicted.mjs"), holder = join(root, "holder.mjs");
+  const resident = { kind: "fixed" as const, defaultBytes: 0, defaultFiles: { ...quiet } };
+  const memory = ownMemory(memoryDir, { availableKiB: 20 * 2 ** 20, resident });
+  const env = withoutHanded(fixtureEnvironment(t, memory)), id = randomUUID().slice(0, 8), unit = `nts-1864-admit-evict-slice-${id}`;
+  writeFileSync(script, generatedJavaScript(`import {appendFileSync,readFileSync,watch} from 'node:fs';
+appendFileSync(${JSON.stringify(runs)},'run\\n');
+if(readFileSync(${JSON.stringify(runs)},'utf8').trim().split('\\n').length===1)watch(${JSON.stringify(root)},()=>{});
+`));
+  // A step's unit: it holds until it is killed, with no timer.
+  writeFileSync(holder, generatedJavaScript(`import {watch} from 'node:fs';
+watch(${JSON.stringify(root)},()=>{});
+`));
+  const ranTimes = () => existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0;
+  const session = startTestUnit(unitArgs(unit, env, [process.execPath, ADMIT, "--key", "evict-probe", "--what", "an eviction probe", "--", process.execPath, script]), { env });
+  t.after(async () => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); await session.ended.catch(() => {}); });
+  await waitFor("the first run", () => ranTimes() === 1, { stopped: session.stopped });
+  const slice = lineView(memory.NTS_MEMORY_LEDGER).started[0]?.evictable?.slice;
+  assert.match(slice ?? "", /^nts-[a-z0-9-]+\.slice$/, "the job's entry names its slice");
+  const step = startTestUnit([`--slice=${slice}`, `--unit=nts-1864-admit-evict-step-${id}`, "--collect", "--quiet", process.execPath, holder], { env });
+  t.after(async () => { testUserManager("systemctl", ["stop", `nts-1864-admit-evict-step-${id}.service`], { env }); await step.ended.catch(() => {}); });
+  ownMemory(memoryDir, { availableKiB: 2 ** 20, resident });
+  await waitFor("its eviction", () => lineRecords(memory.NTS_MEMORY_LEDGER).some(row => row.kind === "evicted"), { stopped: session.stopped });
+  ownMemory(memoryDir, { availableKiB: 20 * 2 ** 20, resident });
+  const done = await session.ended;
+  const output = done.stdout + done.stderr, records = lineRecords(memory.NTS_MEMORY_LEDGER);
+  assert.equal(done.status, 0, output);
+  assert.doesNotMatch(output, /did not empty/);
+  assert.equal(ranTimes(), 2, "evicted once, its slice emptied, run again, and the second run completed");
+  assert.deepEqual(records.filter(row => row.kind === "evicted").map(row => row.slice), [slice], "the slice was killed by its name");
+  await step.ended.catch(() => {});
+  assert.equal(testUserManager("systemctl", ["is-active", `nts-1864-admit-evict-step-${id}.service`], { env }).stdout.trim() === "active", false, "the unit beside the scope went with the slice");
+});
+
 // After EVICTIONS_MAX evictions the command is not evicted again until it
 // ends: a third short spell finds nothing evictable, logs that once, and the
 // third run completes.

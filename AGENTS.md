@@ -478,8 +478,9 @@ An oracle test's supplied canonical environment is already sealed with
   eviction watch
   (`tooling/gate/eviction.ts`, run by whichever admit.ts holds its lock)
   kills the newest admit.ts job of the full check's rank, else of an
-  agent's, by its scope's unit name, one at a time, and the next 5 s later
-  if the machine is still short. Its admit.ts records it
+  agent's, by its job slice's unit name (its scope and every unit its
+  command started beside it), one at a time, and the next 5 s later if the
+  machine is still short. Its admit.ts records it
   as `evicted`, not a failure, and runs it again in its first place, by the
   same rule as every job; after two evictions it is not evicted again until
   it ends. A landing's work, a measurement under the CPU

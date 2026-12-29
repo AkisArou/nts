@@ -391,7 +391,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       const attempt = newJobId(dir), scope = `nts-job-${randomUUID()}.scope`;
       id = attempt;
       const entry = { ...startedEntry(attempt, { key: options.key, what: options.what }, options.priority, { cgroup: group }, forecast), drain: true as const,
-        ...evictableEntry(options.priority, Boolean(options.measurement), evictions, scope) };
+        ...evictableEntry(options.priority, Boolean(options.measurement), evictions, scope, name) };
       const childEnv = { ...env, [JOB_ENV]: attempt, NTS_TOOLING_SLICE: name };
       let start;
       try {
