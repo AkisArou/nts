@@ -4,7 +4,8 @@
 /// A JavaScript file with `checkJs` unset is *plain JS*: TypeScript checks it fully and
 /// keeps only the errors TypeScript is sure JavaScript has. test262 requires more
 /// of them -- `f() = 1` is a `SyntaxError` -- and the checker computes them and
-/// drops them.
+/// drops them. A code here is reported as an error whatever category TypeScript
+/// files it under (`capture/diagnostics.rs`).
 ///
 /// **A code joins on two grounds, both required.**
 ///
@@ -13,7 +14,9 @@
 ///   file of all five directories, laid out as the census lays them out with
 ///   `checkJs: true`, in script and module code alike, with the tsrs
 ///   `diagnostics` instrument (2026-12-29: 42,909 positive and 4,595 negative
-///   files, `~/.cache/nts-scratch/1849/codes/codes.json`).
+///   files, `~/.cache/nts-scratch/1849/codes/codes.json`). TS1450 is a
+///   `Message`, which that census does not count, so its positives were counted
+///   over every file calling `import(` (`~/.cache/nts-scratch/1849/early/`).
 /// - *Defined:* its definition is always an early error of the ECMAScript
 ///   grammar, never a type, name or module-resolution fact. A strict-mode rule
 ///   counts: TypeScript applies it where the code is strict, as nts compiles it.
@@ -37,8 +40,8 @@ pub(crate) const EARLY_ERRORS: &[(&str, &[i32])] = &[
         &[2652, 2323, 2661],
     ),
     (
-        "`import defer` with a default or named import",
-        &[18058, 18059],
+        "`import()` with more than a specifier and options, `import defer` with a default or named import",
+        &[1450, 18058, 18059],
     ),
     (
         "strict mode: a reserved word, `use strict` with non-simple parameters, `yield` outside a generator",

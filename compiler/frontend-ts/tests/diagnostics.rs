@@ -165,12 +165,51 @@ fn a_plain_javascript_early_error_is_reported() {
     );
 }
 
+/// An early error is an error whatever category TypeScript gives it: TS1450, an
+/// `import()` with a third argument, is a `Message` in TypeScript's table, and a
+/// plain-JS program node refuses compiled while it reached the snapshot as a note.
+#[test]
+fn a_plain_javascript_early_error_filed_as_a_message_is_an_error() {
+    let dir = scratch::ScratchDir::in_target("plain-js-early-error-message");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "allowJs": true, "module": "esnext", "target": "esnext", "noEmit": true }, "files": ["main.js", "other.js"] }"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("other.js"), "export const one = 1;\n").unwrap();
+    std::fs::write(
+        dir.join("main.js"),
+        "export const loaded = import(\"./other.js\", {}, 1);\n",
+    )
+    .unwrap();
+    let snapshot = frontend()
+        .snapshot(&dir.join("tsconfig.json"))
+        .expect("a snapshot is produced even for a broken program");
+    let severities: Vec<_> = snapshot
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "TS1450")
+        .map(|d| d.severity)
+        .collect();
+    assert_eq!(
+        severities,
+        [Severity::Error],
+        "TS1450 must be reported once, as an error. Got: {:?}",
+        snapshot
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.severity))
+            .collect::<Vec<_>>()
+    );
+}
+
 /// Valid plain JS one step from an early error on the list draws no error: each
 /// regular expression sits beside a rule from TS1499 to TS1535, and the class
 /// deletes a public field, never a private one (TS18011). These forms are here
 /// rather than in a compiled control because lowering does not take them yet
 /// (the `m` flag, a `\c` escape, `delete` of a field not declared optional) and
-/// the JVM declines every RegExp literal (#1541); the controls in
+/// the JVM declines every `RegExp` literal (#1541); the controls in
 /// `tests/programs/valid-*-beside-*` hold the rest.
 #[test]
 fn valid_plain_javascript_beside_an_early_error_draws_none() {
@@ -183,7 +222,7 @@ fn valid_plain_javascript_beside_an_early_error_draws_none() {
     .unwrap();
     std::fs::write(
         dir.join("main.js"),
-        r#"export const flags = [/AB/gimsuy, /(?:ab){1,2}/d, /^(ab){2,3}$/, /b{0}/v];
+        r"export const flags = [/AB/gimsuy, /(?:ab){1,2}/d, /^(ab){2,3}$/, /b{0}/v];
 export const escapes = [/\cA/, /(?<x>x)\k<x>/, /\u{10FFFF}/u, /[\-]/u];
 export const classes = [/[a-z\d]/u, /\p{Script=Greek}/u, /\P{L}/u, /[\p{L}--[a-z]]/v];
 export class Spare {
@@ -195,7 +234,7 @@ export class Spare {
     return delete this.spare;
   }
 }
-"#,
+",
     )
     .unwrap();
     let snapshot = frontend().snapshot(&dir.join("tsconfig.json")).unwrap();

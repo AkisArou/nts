@@ -14,14 +14,25 @@ pub(crate) fn append(
 ) -> Result<(), SnapshotError> {
     // Ordinary diagnostics retain TypeScript's checkJs/directive filtering.
     // Only the separate plain-JS facts are narrowed by nts's measured policy.
-    for diagnostic in project.plain_js_unfiltered() {
-        if crate::early_errors::is_early_error(diagnostic.code)
-            && !reported.iter().any(|seen| {
-                seen.code == diagnostic.code
-                    && seen.path == diagnostic.path
-                    && seen.span == diagnostic.span
-            })
-        {
+    //
+    // **An early error is an error whatever category TypeScript files it
+    // under.** TS1450 (an `import()` with more than a specifier and options)
+    // is a `Message` in TypeScript's table, so it reached the snapshot as a
+    // note and a program that node refuses compiled. A plain-JS fact on the
+    // list is an `Error`, and so is the reported diagnostic it repeats.
+    for mut diagnostic in project.plain_js_unfiltered() {
+        if !crate::early_errors::is_early_error(diagnostic.code) {
+            continue;
+        }
+        let repeated = reported.iter_mut().find(|seen| {
+            seen.code == diagnostic.code
+                && seen.path == diagnostic.path
+                && seen.span == diagnostic.span
+        });
+        if let Some(seen) = repeated {
+            seen.category = native::DiagnosticCategory::Error;
+        } else {
+            diagnostic.category = native::DiagnosticCategory::Error;
             reported.push(diagnostic);
         }
     }
