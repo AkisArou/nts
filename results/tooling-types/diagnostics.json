@@ -263,6 +263,8 @@
         "tooling/bench/peak-rss-cell.ts",
         "tooling/bench/record-migrations.ts",
         "tooling/bench/run-cells.ts",
+        "tooling/bench/run-evidence.test.ts",
+        "tooling/bench/run-evidence.ts",
         "tooling/bench/run-journal.ts",
         "tooling/bench/run-outcomes.test.ts",
         "tooling/bench/run-outcomes.ts",
@@ -278,6 +280,7 @@
         "tooling/bench/source-identity.test.ts",
         "tooling/bench/source-identity.ts",
         "tooling/bench/typed-timer.ts",
+        "tooling/bench/whole-run-fixture.ts",
         "tooling/bench/workload-identity.ts",
         "tooling/bootstrap/awfy.test.ts",
         "tooling/bootstrap/awfy.ts",
@@ -1307,7 +1310,7 @@
         "tooling/bench/run-producers.test.ts": 18,
         "tooling/bench/run-producers.ts": 1,
         "tooling/bench/run-record.test.ts": 31,
-        "tooling/bench/run-record.ts": 11,
+        "tooling/bench/run-record.ts": 9,
         "tooling/bench/run-session.ts": 5,
         "tooling/bench/typed-timer.ts": 2,
         "tooling/bootstrap/node.test.ts": 6,
@@ -1475,7 +1478,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:00d93f4cc6974b4feeb37ca58d79d7b42bcf6759bff3463af273b991513e04b8"
+      "source": "sha256:80cdb8f2bea53835fe1ba427d58abbeac1ba9d0c94063182cc8e2625edcccaa1"
     }
   }
 }
