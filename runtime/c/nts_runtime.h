@@ -3998,8 +3998,8 @@ void nts_array_holes_filled(NtsArray *array);
  * `_at_value` asks whether an index at or after 0 has no element: a hole, or
  * past the end. `nts_array_present_from_value` answers the first index from one
  * on, by a step of 1 or -1, that has an element, or the length where none does
- * (a `reduce` with no seed). `_checked_value` and `_dense_value` stop by name where a
- * missing element has no answer in the compiled operation. */
+ * (a `reduce` with no seed). `_checked_value` and `_dense_value` stop by name
+ * where a missing element has no answer in the compiled operation. */
 NTS_READS_ONLY bool nts_array_hole_at_value(const NtsArray *array,
                                             double index);
 NTS_READS_ONLY double nts_array_present_from_value(const NtsArray *array,
