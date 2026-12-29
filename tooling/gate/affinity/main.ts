@@ -1,7 +1,7 @@
 // The shell command is independent of the library imported by runner scopes.
 import {spawnSync} from 'node:child_process';
 import {runAsCommand} from '../../differential/command-entry/main.ts';
-import {cpuList,defaultCpus,gateCpus,gateScope,inheritedCpus,scopeArgs,verifyCeiling,type Placement} from '../affinity.ts';
+import {countingCpus,cpuList,gateCpus,gateScope,inheritedCpus,scopeArgs,verifyCeiling,type Placement} from '../affinity.ts';
 import {priorityOf} from '../ranks.ts';
 import {requireOwnUnit} from '../scopes/bound-slice.ts';
 // pinned.sh changes its own mask before starting any build, so every child
@@ -17,9 +17,8 @@ runAsCommand(import.meta.url,()=>{
   };
   if (process.argv[2] === "--gate-cpus") {
     if (process.platform === "linux") console.log(gateCpus(inheritedCpus(Number(argument(3)))));
-  } else if (process.argv[2] === "--default-cpus") {
-    const preferred = argument(3);
-    console.log(process.platform === "linux" ? defaultCpus(preferred, inheritedCpus(Number(argument(4)))) : preferred);
+  } else if (process.argv[2] === "--counting-cpus") {
+    console.log(countingCpus(inheritedCpus(Number(argument(3)))));
   } else if (process.argv[2] === "--scope-mechanism") {
     const scope = gateScope(argument(3), placement, Number(argument(4)));
     console.log(`${scope.kind}:${scope.reason}`);
@@ -40,6 +39,6 @@ runAsCommand(import.meta.url,()=>{
     if (child.error) console.error(`gate: scope launch failed: ${child.error.message}`);
     process.exitCode = child.status ?? 1;
   } else {
-    throw new Error("usage: affinity/main.ts --gate-cpus <pid> | --default-cpus <preferred> <pid> | --scope-mechanism <cpus> <pid> | --verify-ceiling <cpus> <pid> | --launch-scope <cpus> <command...>");
+    throw new Error("usage: affinity/main.ts --gate-cpus <pid> | --counting-cpus <pid> | --scope-mechanism <cpus> <pid> | --verify-ceiling <cpus> <pid> | --launch-scope <cpus> <command...>");
   }
 });

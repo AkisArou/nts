@@ -49,6 +49,22 @@ export function defaultCpus(preferred: string, inherited: string): string {
   return formatCpus(cpus);
 }
 
+/** The performance cores the kernel names on a hybrid part. A machine whose
+ * cores are all the same has no such file: undefined. */
+export function performanceCpus(): string | undefined {
+  try { return readFileSync("/sys/devices/cpu_core/cpus", "utf8").trim(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** Where a count runs by default: the performance cores its caller may use,
+ * or any such core where all are the same, and never the reserved pair. */
+export function countingCpus(inherited: string, performance = performanceCpus()): string {
+  return defaultCpus(performance ?? inherited, gateCpus(inherited));
+}
+
 export function inheritedCpus(pid: number = process.pid): string {
   const status = readFileSync(`/proc/${pid}/status`, "utf8");
   const list = /^Cpus_allowed_list:\s*(.+)$/m.exec(status)?.[1];

@@ -14,7 +14,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { cpuList, cpuSubset, defaultCpus, formatCpus, gateCommand, gateCpus, inheritedCpus, scopeArgs, selectScope, verifyCeiling } from "./affinity.ts";
+import { countingCpus, cpuList, cpuSubset, defaultCpus, formatCpus, gateCommand, gateCpus, inheritedCpus, performanceCpus, scopeArgs, selectScope, verifyCeiling } from "./affinity.ts";
 import { coreIsQuiet, coreTicks, waitForQuiet } from "./measurement.ts";
 const PINNED = new URL("./pinned.sh", import.meta.url).pathname;
 const stat = (at: number, busy: number[] = []) => [0, 4, 5, 16].map((cpu) => {
@@ -32,6 +32,15 @@ test("gate CPU sets are intersections, and an empty intersection is refused", ()
   assert.equal(defaultCpus("0-15", "0-3,6-31"), "0-3,6-15");
   assert.equal(defaultCpus("8-15", "8"), "8");
   assert.throws(() => defaultCpus("8-15", "16-31"), /no intersection/);
+});
+
+test("a count defaults to its caller's performance cores without the reserved pair, on any layout", () => {
+  assert.equal(countingCpus("0-31", "0-15"), "0-3,6-15");
+  assert.equal(countingCpus("0-7", "0-3"), "0-3");
+  assert.equal(countingCpus("0-11", "4-11"), "6-11");
+  assert.equal(countingCpus("8,20", "0-15"), "8");
+  assert.throws(() => countingCpus("16-31", "0-15"), /no intersection/);
+  assert.throws(() => countingCpus("4-5", "0-15"), /no CPUs/);
 });
 
 test("counted.sh's default perf child inherits the restriction, with an explicit override kept", { skip: process.platform !== "linux" }, () => {
@@ -52,21 +61,29 @@ echo "100,,cpu_core/$4/" >&2
     const log = join(dir, "masks");
     const env = { ...testEnvironment(), PATH: `${dir}/bin:${process.env.PATH}`, TEST_MASK_LOG: log, NTS_COUNTED_N: "1", NTS_COUNTED_EVENTS: "instructions" };
     delete env.NTS_CORES;
-    for (const inherited of ["0-3,6-31", "8"]) {
+    // The kernel's own layout, so the masks exist on the machine that runs this.
+    const usable = cpuList(gateCpus(readFileSync("/sys/devices/system/cpu/online", "utf8")));
+    const performance = cpuList(performanceCpus() ?? formatCpus(usable));
+    const preferred = usable.filter((cpu) => performance.includes(cpu)), others = usable.filter((cpu) => !performance.includes(cpu));
+    const single = String(preferred.at(-1)), outside = others.length ? formatCpus(others) : undefined;
+    for (const [inherited, expected] of [[formatCpus(usable), formatCpus(preferred)], [single, single]] as const) {
       writeFileSync(log, "");
       const result = spawnSync("taskset", ["-c", inherited, "sh", counted, "probe", "1"], { env, encoding: "utf8" });
       assert.equal(result.status, 0, result.stderr);
       const masks = readFileSync(log, "utf8").trim().split("\n");
-      assert.deepEqual(masks, Array(2).fill(defaultCpus("8-15", inherited)));
+      assert.deepEqual(masks, Array(2).fill(expected));
     }
     writeFileSync(log, "");
-    const empty = spawnSync("taskset", ["-c", "16-31", "sh", counted, "probe", "1"], { env, encoding: "utf8" });
-    assert.notEqual(empty.status, 0);
-    assert.match(empty.stderr, /no intersection/);
-    assert.equal(readFileSync(log, "utf8"), "", "an empty intersection must never start perf");
-    const explicit = spawnSync("taskset", ["-c", "16-31", "sh", counted, "probe", "1"], { env: { ...env, NTS_CORES: "8" }, encoding: "utf8" });
+    // Only a hybrid machine has cores outside the preferred ones.
+    if (outside !== undefined) {
+      const empty = spawnSync("taskset", ["-c", outside, "sh", counted, "probe", "1"], { env, encoding: "utf8" });
+      assert.notEqual(empty.status, 0);
+      assert.match(empty.stderr, /no intersection/);
+      assert.equal(readFileSync(log, "utf8"), "", "an empty intersection must never start perf");
+    }
+    const explicit = spawnSync("taskset", ["-c", outside ?? formatCpus(usable), "sh", counted, "probe", "1"], { env: { ...env, NTS_CORES: single }, encoding: "utf8" });
     assert.equal(explicit.status, 0, explicit.stderr);
-    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["8", "8"]);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [single, single]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -185,9 +202,9 @@ test("pinned.sh restricts its own entry before invoking git or a build", { skip:
     writeFileSync(git, `#!/bin/sh\nawk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status >> ${quote(log)}\nprintf '%s\\n' "$NTS_HOST_OBSERVATIONS" >> ${quote(observed)}\nexit 23\n`);
     chmodSync(git, 0o755);
     const inherited = inheritedCpus();
-    const eCore = cpuList(inherited).find((cpu) => cpu >= 16)!;
-    assert.ok(eCore !== undefined);
-    for (const mask of [inherited, String(eCore)]) {
+    // A caller confined to one CPU stays on it: the gate never broadens a mask.
+    const single = String(cpuList(gateCpus(inherited)).at(-1));
+    for (const mask of [inherited, single]) {
       writeFileSync(log, "");writeFileSync(observed, "");
       const run = join(dir, "run-" + mask);
       // The run's units and processes are this case's own observations, so
@@ -213,9 +230,12 @@ test("pinned.sh restricts its own entry before invoking git or a build", { skip:
 test('the affinity command retains CPU selection, scope reporting and ceiling exit codes', {skip:process.platform!=='linux'},t=>{
   const entry=new URL('./affinity/main.ts',import.meta.url).pathname,pid=process.pid,cpus=gateCpus(inheritedCpus(pid));
   const run=(args:string[])=>spawnSync(process.execPath,[entry,...args],{env:fixtureEnvironment(t),encoding:'utf8'});
-  const missing=run(['--default-cpus']);assert.equal(missing.status,1,missing.stderr);assert.equal(missing.stdout,'');assert.match(missing.stderr,/Error: affinity: missing argument 1[\s\S]*at /);
+  const missing=run(['--counting-cpus']);assert.equal(missing.status,1,missing.stderr);assert.equal(missing.stdout,'');assert.match(missing.stderr,/Error: affinity: missing argument 1[\s\S]*at /);
   const selected=run(['--gate-cpus',String(pid)]);assert.equal(selected.status,0,selected.stderr);assert.equal(selected.stdout,cpus+'\n');
-  const preferred=run(['--default-cpus',cpus,String(pid)]);assert.equal(preferred.status,0,preferred.stderr);assert.equal(preferred.stdout,defaultCpus(cpus,inheritedCpus(pid))+'\n');
+  // A caller with no performance core of its own is refused, as counted.sh is.
+  const counting=run(['--counting-cpus',String(pid)]),performance=cpuList(performanceCpus()??cpus);
+  if(cpuList(cpus).some(cpu=>performance.includes(cpu))){assert.equal(counting.status,0,counting.stderr);assert.equal(counting.stdout,countingCpus(cpus)+'\n');}
+  else{assert.equal(counting.status,1);assert.match(counting.stderr,/no intersection/);}
   const scope=run(['--scope-mechanism',cpus,String(pid)]);assert.equal(scope.status,0,scope.stderr);assert.match(scope.stdout,/^(scope|inherited-cpuset|best-effort):.+\n$/);
   const verified=run(['--verify-ceiling',cpus,String(pid)]);assert.equal(verified.status,verifyCeiling(cpus,pid)?0:75,verified.stderr);
   if(verified.status===75)assert.match(verified.stderr,/requested cpuset ceiling is absent/);else assert.equal(verified.stderr,'');

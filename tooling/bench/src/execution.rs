@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -134,31 +135,20 @@ impl Column {
 /// names). Instruction counts need no quiet core, so counted runs never
 /// take the measurement lock.
 pub(super) fn count_cpu() -> Result<u32> {
-    let status = std::fs::read_to_string("/proc/self/status")
-        .context("reading inherited affinity for counted runs")?;
-    let allowed = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-        .context("/proc/self/status names no inherited CPU set")?;
-    let mut cpus = Vec::new();
-    for part in allowed.trim().split(',') {
-        match part.split_once('-') {
-            Some((lo, hi)) => {
-                let lo: u32 = lo.trim().parse().context("CPU list")?;
-                let hi: u32 = hi.trim().parse().context("CPU list")?;
-                cpus.extend(lo..=hi);
-            }
-            None => cpus.push(part.trim().parse::<u32>().context("CPU list")?),
-        }
-    }
-    let free: Vec<u32> = cpus
-        .into_iter()
-        .filter(|cpu| ![4, 5].contains(cpu))
-        .collect();
-    free.iter()
-        .copied()
-        .find(|cpu| *cpu < 16)
-        .or_else(|| free.first().copied())
+    let allowed = crate::cpu_list(&crate::inherited_cpus()?)?;
+    let performance = crate::performance_cpus()
+        .map(|cpus| crate::cpu_list(&cpus))
+        .transpose()?;
+    counted_cpu(&allowed, performance.as_ref())
+}
+
+/// [`count_cpu`]'s choice among `allowed`, given the kernel's performance
+/// cores. A machine that is not hybrid names none, and any core serves.
+fn counted_cpu(allowed: &BTreeSet<u32>, performance: Option<&BTreeSet<u32>>) -> Result<u32> {
+    let free = || allowed.iter().copied().filter(|cpu| ![4, 5].contains(cpu));
+    free()
+        .find(|cpu| performance.is_some_and(|cores| cores.contains(cpu)))
+        .or_else(|| free().next())
         .context("no CPU outside the measurement pair 4-5 is allowed")
 }
 
@@ -241,6 +231,23 @@ mod tests {
     #[test]
     fn the_count_cpu_is_never_a_measurement_cpu() -> Result<()> {
         assert!(![4, 5].contains(&count_cpu()?));
+        Ok(())
+    }
+
+    #[test]
+    fn the_count_cpu_is_a_performance_core_of_the_machines_own_layout() -> Result<()> {
+        let choose = |allowed: &str, performance: Option<&str>| {
+            let performance = performance.map(crate::cpu_list).transpose()?;
+            counted_cpu(&crate::cpu_list(allowed)?, performance.as_ref())
+        };
+        assert_eq!(choose("4-31", Some("0-15"))?, 6);
+        // Four performance cores, then four efficiency cores.
+        assert_eq!(choose("0-7", Some("0-3"))?, 0);
+        assert_eq!(choose("5-7", Some("0-3"))?, 6);
+        // Performance cores numbered last are still preferred.
+        assert_eq!(choose("0-7", Some("6-7"))?, 6);
+        assert_eq!(choose("4-7", None)?, 6);
+        assert!(choose("4-5", Some("0-15")).is_err());
         Ok(())
     }
 }

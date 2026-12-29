@@ -48,11 +48,11 @@ nts_jdk_flags=$(sed 's/^/-J/' "$nts_jvm_flags_file")
 case=${1:?usage: counted.sh <case> [reps]}
 reps=${2:-3}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-# A default is a preference inside the inherited mask, never permission to
-# escape it. NTS_CORES is an explicit override for an intentional measurement.
+# The default is the kernel's performance cores inside the inherited mask, less
+# the pair reserved for measurement. NTS_CORES is an explicit override for an intentional measurement.
 counted_cpus=${NTS_CORES:-}
 if [ -z "$counted_cpus" ]; then
-  counted_cpus=$(node "$root/tooling/gate/affinity/main.ts" --default-cpus 8-15 "$$")
+  counted_cpus=$(node "$root/tooling/gate/affinity/main.ts" --counting-cpus "$$")
 fi
 work=${TMPDIR:-/tmp}/nts-counted.$$
 trap 'rm -rf "$work"' EXIT
@@ -111,9 +111,10 @@ if [ -f "$root/benchmarks/cases/$case/ref.java" ]; then
   fi
 fi
 
+# A hybrid part lists the event once a core kind; only the pinned core's has a count.
 count() { # classpath, event, n
   taskset -c "$counted_cpus" perf stat -x, -e "$2" java $nts_jvm_flags -cp "$1" Count "$3" 2>&1 >/dev/null |
-    awk -F, -v e="$2" '$0 ~ ("cpu_core/" e) {print $1}'
+    awk -F, -v e="$2" '$1 ~ /^[0-9]+$/ && index($3, e) {print $1}'
 }
 
 median() { tr ' ' '\n' | grep -v '^$' | sort -n | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}'; }

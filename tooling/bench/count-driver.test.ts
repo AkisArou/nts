@@ -1139,7 +1139,7 @@ socket.on('data',text=>{if(released||!text.includes('release'))return;released=t
 socket.on('close',()=>{if(!released)process.exit(3);});
 socket.on('error',()=>process.exit(4));
 `);
-  const event=mode==='refuse'?'nts-no-such-event/u':cpu<16?'cpu_core/instructions/u':'instructions/u';
+  const event=mode==='refuse'?'nts-no-such-event/u':'instructions:u';
   writeFileSync(entry,`import {guardedRun} from ${JSON.stringify(fileURLToPath(new URL('./count-driver.ts',import.meta.url)))};
 import {runAsCommand} from ${JSON.stringify(fileURLToPath(new URL('../differential/command-entry/main.ts',import.meta.url)))};
 runAsCommand(import.meta.url,async()=>{
@@ -1246,7 +1246,7 @@ test('an interrupted count leaves no counted process behind: the group drains be
   assert.deepEqual(JSON.parse(control.stdout.trim().split('\n').at(-1)!).status,0);
   assert.deepEqual(control.alive,[]);
   assert.match(control.written,/^tick 21$/m);assert.match(control.written,/^tick 40\ndone \d+$/m);
-  assert.match(control.csv,/^\d+,,(cpu_core\/)?instructions/m,'perf counted the released workload');
+  assert.match(control.csv,/^\d+,,(cpu_(core|atom)\/)?instructions/m,'perf counted the released workload');
 });
 
 test('a counted launch perf refuses before its workload starts returns perf\'s status and leaves no handle behind',async t=>{

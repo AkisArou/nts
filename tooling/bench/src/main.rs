@@ -3597,38 +3597,54 @@ fn timed_cpus() -> Result<Option<String>> {
         Ok(value) if !value.is_empty() => return Ok(Some(value)),
         _ => {}
     }
-    // The kernel names the performance cores on a hybrid part. A machine that
-    // is not hybrid has no such file and needs no pinning: every core is the
-    // same core, which is the assumption the rest of this harness was written
-    // under.
-    let Ok(cpus) = std::fs::read_to_string("/sys/devices/cpu_core/cpus") else {
-        return Ok(None);
-    };
-    let status = std::fs::read_to_string("/proc/self/status")
-        .context("reading inherited affinity for the benchmark's default CPUs")?;
-    let allowed = status
+    // A machine that is not hybrid needs no pinning: every core is the same
+    // core, which is the assumption the rest of this harness was written under.
+    performance_cpus()
+        .map(|cpus| inherited_timed_cpus(&cpus))
+        .transpose()
+}
+
+/// The performance cores as the kernel names them on a hybrid part. A machine
+/// that is not hybrid has no such file.
+fn performance_cpus() -> Option<String> {
+    let cpus = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok()?;
+    Some(cpus.trim().to_owned())
+}
+
+/// The CPUs this process inherited, as the kernel lists them.
+fn inherited_cpus() -> Result<String> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").context("reading the inherited CPU set")?;
+    status
         .lines()
         .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-        .context("/proc/self/status names no inherited CPU set")?;
-    Ok(Some(default_timed_cpus(cpus.trim(), allowed.trim())?))
+        .map(|allowed| allowed.trim().to_owned())
+        .context("/proc/self/status names no inherited CPU set")
+}
+
+/// A kernel CPU list (`0-3,6`) as its CPUs.
+fn cpu_list(value: &str) -> Result<std::collections::BTreeSet<u32>> {
+    let mut cpus = std::collections::BTreeSet::new();
+    for part in value.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let first: u32 = first.parse().context("invalid CPU list")?;
+        let last: u32 = last.parse().context("invalid CPU list")?;
+        if last < first || last > 1_048_575 {
+            bail!("invalid CPU range: {part}");
+        }
+        cpus.extend(first..=last);
+    }
+    Ok(cpus)
+}
+
+/// The preferred CPUs this process may use, by the mask it inherited.
+fn inherited_timed_cpus(preferred: &str) -> Result<String> {
+    default_timed_cpus(preferred, &inherited_cpus()?)
 }
 
 fn default_timed_cpus(preferred: &str, inherited: &str) -> Result<String> {
-    fn list(value: &str) -> Result<std::collections::BTreeSet<u32>> {
-        let mut cpus = std::collections::BTreeSet::new();
-        for part in value.split(',') {
-            let (first, last) = part.split_once('-').unwrap_or((part, part));
-            let first: u32 = first.parse().context("invalid CPU list")?;
-            let last: u32 = last.parse().context("invalid CPU list")?;
-            if last < first || last > 1_048_575 {
-                bail!("invalid CPU range: {part}");
-            }
-            cpus.extend(first..=last);
-        }
-        Ok(cpus)
-    }
-    let preferred_set = list(preferred)?;
-    let inherited_set = list(inherited)?;
+    let preferred_set = cpu_list(preferred)?;
+    let inherited_set = cpu_list(inherited)?;
     let cpus: Vec<_> = preferred_set
         .intersection(&inherited_set)
         .map(u32::to_string)
@@ -5000,21 +5016,39 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_default_timed_child_keeps_the_gate_cpu_reservation() -> anyhow::Result<()> {
-        if !std::path::Path::new("/sys/devices/cpu_core/cpus").exists() {
-            return Ok(());
-        }
+        // The caller's mask, less the pair the gate reserves for measurement.
+        const CALLER: &str = "0-3,6-31";
         if std::env::var_os("NTS_BENCH_AFFINITY_CHILD").is_some() {
-            let cpus = super::timed_cpus()?.context("a hybrid host has preferred CPUs")?;
-            let mut command = std::process::Command::new("sh");
-            command.args([
-                "-c",
-                "awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status",
-            ]);
-            let child = super::confine(&command, &cpus).output()?;
-            assert!(child.status.success());
-            let actual = String::from_utf8(child.stdout)?;
-            let expected = super::default_timed_cpus("0-15", "0-3,6-31")?;
-            assert_eq!(super::default_timed_cpus("0-31", actual.trim())?, expected);
+            // A layout of this test's own puts CPUs 4 and 5 among the preferred
+            // cores, so the reservation decides the result whatever the host's
+            // layout is. The kernel's layout, where it names one, goes the
+            // whole way through the production default.
+            let mut layouts = vec![("0-15".to_owned(), super::inherited_timed_cpus("0-15")?)];
+            if let Some(cpus) = super::timed_cpus()? {
+                let kernel = super::performance_cpus().context("no performance cores")?;
+                layouts.push((kernel, cpus));
+            }
+            let online = std::fs::read_to_string("/sys/devices/system/cpu/online")?;
+            for (preferred, cpus) in layouts {
+                let mut command = std::process::Command::new("sh");
+                command.args([
+                    "-c",
+                    "awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status",
+                ]);
+                let child = super::confine(&command, &cpus).output()?;
+                assert!(child.status.success());
+                let actual = String::from_utf8(child.stdout)?;
+                let present = super::default_timed_cpus(&preferred, online.trim())?;
+                let expected = super::default_timed_cpus(&present, CALLER)?;
+                assert_eq!(
+                    super::default_timed_cpus(online.trim(), actual.trim())?,
+                    expected
+                );
+                assert!(
+                    super::default_timed_cpus("4-5", actual.trim()).is_err(),
+                    "a default child may run on the reserved pair: {actual}"
+                );
+            }
             // An explicit measurement request remains distinct from a default.
             // Check its spelling without occupying the reserved core in a test.
             crate::self_test::run("tests::an_explicit_measurement_cpu_is_kept", |command| {
@@ -5027,7 +5061,7 @@ mod tests {
             |test| {
                 let mut command = std::process::Command::new("taskset");
                 command
-                    .args(["-c", "0-3,6-31"])
+                    .args(["-c", CALLER])
                     .arg(test.get_program())
                     .args(test.get_args())
                     .env_remove("NTS_BENCH_CPUS")
