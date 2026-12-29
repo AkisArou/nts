@@ -79,5 +79,10 @@ pub(super) fn kinds(snapshot: &SemanticSnapshot, parameter: TypeId, sources: &So
     if kinds.iter().any(|kind| kind == "erased") {
         return String::new();
     }
-    kinds.iter().map(|kind| format!("_of_{kind}")).collect()
+    let mut suffix = String::new();
+    for kind in kinds {
+        suffix.push_str("_of_");
+        suffix.push_str(&kind);
+    }
+    suffix
 }

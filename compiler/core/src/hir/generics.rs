@@ -348,7 +348,7 @@ impl Sources {
     /// Apply one concrete binding (for example a class whose fields are being
     /// initialized) inside every call this copy answers.
     pub(super) fn absorb_concrete(&mut self, other: Self) {
-        debug_assert!(other.shared.is_empty());
+        debug_assert_eq!(other.shared.as_slice(), &[]);
         for types in &mut self.shared {
             types.extend(
                 other

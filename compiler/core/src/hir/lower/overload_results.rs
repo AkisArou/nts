@@ -461,7 +461,7 @@ mod tests {
         }
         let copy = FunctionInstance {
             substitution: Substitution::default(),
-            sources: FxHashMap::default(),
+            sources: crate::hir::generics::Sources::default(),
             suffix: "<str>".into(),
         };
         let fallback = FunctionInstance {
