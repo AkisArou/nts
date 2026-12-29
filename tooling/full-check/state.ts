@@ -358,14 +358,32 @@ type SearchProgress = { commit: string; run: string; probes: Record<string, Prob
  */
 export type SearchTip = { commit: string; at: string; fixed: { step: string; commit: string; run: string }[]; measuring?: string[] };
 
-/** A wide search gets one measurement before it may yield again. */
-type WideSearch = SearchProgress & { part: "wide"; probeNext?: true; displaced?: never };
+/** A wide search gets one measurement before it may yield again. A requested search runs as one, under its request's key. */
+type WideSearch = SearchProgress & { part: "wide"; probeNext?: true; displaced?: never; request?: string };
+
+/**
+ * A culprit search bisect.ts asked for: the first commit after `green` on
+ * main's first parents that turns `steps` red, through `red`. bisect.ts adds
+ * and withdraws it; the controller answers it with `result` (a culprit, not
+ * reproduced, or could not measure) and, with `revert`, reverts a proved
+ * culprit that is still on main.
+ */
+export type BisectRequest = { key: string; steps: string[]; green: string; red: string; revert?: true; asked: string; result?: string; at?: string };
+
+/**
+ * A step a wide run, or the core's count step, found red, while it stays
+ * red: the newest red run, the last green commit to search from, its first
+ * failing names (a count red's rows with their change), and the command
+ * that searches it. `news` moves only when a name appears that the previous
+ * red run did not show: a watcher wakes on it alone.
+ */
+export type Red = { step: string; at: string; run: string; green: string | null; failing: string[]; count: number; rows?: string[]; news: string; command: string };
 
 /**
  * A core search can suspend a wide search and restore it with its receipts on completion.
  * Older controllers ignore displaced state. Their next red wide run starts a new search.
  */
-export type Searching = WideSearch | (SearchProgress & { part: "core"; displaced?: WideSearch });
+export type Searching = WideSearch | (SearchProgress & { part: "core"; displaced?: WideSearch; request?: never });
 
 export type WidePassEvidence = GreenBoundary & { full_interop?: true };
 
@@ -393,6 +411,8 @@ export type State = {
   };
   culprits: Culprit[];
   withheld_records?: WithheldRecord[];
+  bisects?: BisectRequest[];
+  reds?: Red[];
   probes: ProbeRecord[];
   measurement?: ActiveMeasurement;
   /** An interrupted search can replay its exact probes, including fresh proof runs. */
@@ -516,7 +536,8 @@ export function retainTaskHistory(state: State, now: Date): void {
   state.tasks = state.tasks.filter(task => !task.answer || task.answer.at >= state.task_history_since!);
 }
 
-export function writeState(file: string, state: State): void {
+/** `ask`: bisect.ts's write, which adds and withdraws requests; the controller's only answers them. */
+export function writeState(file: string, state: State, requests: "ask" | "answer" = "answer"): void {
   withStateWrite(file,STATE_VERSION,() => {
     assertStateVersion(state,STATE_VERSION,file);
     if (state.version !== STATE_VERSION) throw Error(`${file}: refusing controller publication with state version ${state.version}`);
@@ -549,7 +570,35 @@ export function writeState(file: string, state: State): void {
     state.task_sequence = Math.max(state.task_sequence,current.task_sequence);
     if (current.task_history_since && (!state.task_history_since || current.task_history_since > state.task_history_since)) state.task_history_since = current.task_history_since;
     if (state.task_history_since) state.tasks = state.tasks.filter(task => !task.answer || task.answer.at >= state.task_history_since!);
+    if (requests === "answer") {
+      const answered = new Map(state.bisects?.map(request => [request.key, request]));
+      state.bisects = current.bisects?.map(request => answered.get(request.key) ?? request);
+    }
     durableRecord(file,state);
+  });
+}
+
+/** bisect.ts's request: asking again for the same steps, green and red returns the one already asked. */
+export function askBisect(file: string, ask: Pick<BisectRequest, "steps" | "green" | "red" | "revert">, now: Date): BisectRequest {
+  const steps = [...new Set(ask.steps)].sort();
+  const key = createHash("sha256").update(JSON.stringify([steps, ask.green, ask.red])).digest("hex").slice(0, 12);
+  return withStateWrite(file, STATE_VERSION, () => {
+    const state = readState(file, true), known = state.bisects?.find(request => request.key === key);
+    if (known) return known;
+    const request: BisectRequest = { ...ask, key, steps, asked: now.toISOString() };
+    (state.bisects ??= []).push(request);
+    writeState(file, state, "ask");
+    return request;
+  });
+}
+
+export function withdrawBisect(file: string, key: string): boolean {
+  return withStateWrite(file, STATE_VERSION, () => {
+    const state = readState(file, true), left = state.bisects?.filter(request => request.key !== key) ?? [];
+    if (left.length === (state.bisects?.length ?? 0)) return false;
+    state.bisects = left;
+    writeState(file, state, "ask");
+    return true;
   });
 }
 

@@ -34,7 +34,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, nightlyAt, parseOptions, partSteps, RECORDER_LOG, recordJob, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, fixForward, noteReds, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, nightlyAt, parseOptions, partSteps, RECORDER_LOG, recordJob, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {UPKEEP_OWNERS, upkeepOwner, type UpkeepEffects} from "./upkeep.ts";
 import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync,type Reach} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
@@ -49,7 +49,7 @@ import {createRecorder, RECORDING_SUPERSEDED} from "../records/recorder-core.ts"
 import {RECORD_FAMILIES, recordsCheckpoint} from "../records/record-pending.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, scopedRevertPaths, type Gh} from "./revert.ts";
-import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part, type State} from "./state.ts";
+import {askBisect, emptyState, probeKey, readCount, readState, withdrawBisect, writeState, newTask, type CountRecord, type Part, type RunRecord, type State} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName, UNIT_SLICE, unitText} from "./unit.ts";
 import {rebaseOnto} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
@@ -2064,6 +2064,112 @@ test("bisect, called on its own with the same line and probes, measures what the
   assert.equal(result.kind, "culprit");
   assert.equal(result.kind === "culprit" && result.commit, b);
   assert.deepEqual(probed(before), controller);
+});
+
+/** A wide step's culprit on a verified line, which no core run sees: only a request searches it. */
+async function wideRedLine(t: TestContext) {
+  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate);
+  const good = repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const a = repo.commit({ "a.txt": "a\n" }, "a: harmless");
+  const b = repo.commit({ "RED/integrity": "", "b.txt": "b\n" }, "b: breaks integrity");
+  const c = repo.commit({ "c.txt": "c\n" }, "c: harmless");
+  const d = repo.commit({ "d.txt": "d\n" }, "d: harmless");
+  await cycle(fx);
+  assert.equal(verified(repo), d, "the core does not run the wide step");
+  const ask = (revert?: true) => askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: d, ...(revert ? { revert } : {}) }, new Date());
+  const wideProbes = () => gate.measured.filter(m => m.label === "wide-probe").map(m => m.commit);
+  return { repo, gate, fx, good, a, b, c, d, ask, wideProbes };
+}
+
+test("a requested search is one request however often it is asked, names its culprit, and reverts it when asked to", async t => {
+  const { repo, fx, b, d, ask } = await wideRedLine(t);
+  const request = ask(true);
+  assert.equal(ask().key, request.key, "asking again returns the request already asked");
+  assert.equal(readState(repo.layout.state).bisects?.length, 1);
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.equal(state.bisects?.[0]?.result, `culprit ${b}`);
+  assert.equal(state.searching, undefined, "an answered request leaves no open search");
+  assert.deepEqual(state.culprits.map(c => c.commit), [b]);
+  const revert = state.culprits[0]!.revertCommit!;
+  assert.equal(repo.git.run(["rev-parse", `${revert}^`]), d, "the revert is made on main");
+  assert.deepEqual(fx.submitted, [{ commit: revert, first: true }]);
+  assert.match(ask().result ?? "", new RegExp(`^culprit ${b}`), "asking again prints the answer");
+});
+
+test("a requested search ends with a named result when the red commit passes or the green one fails", async t => {
+  const { repo, fx, good, a } = await wideRedLine(t);
+  const result = (key: string) => readState(repo.layout.state).bisects?.find(request => request.key === key)?.result;
+  const passes = askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: a }, new Date());
+  await cycle(fx);
+  assert.equal(result(passes.key), `not reproduced: ${a.slice(0, 12)} passes`);
+  const e = repo.commit({ "RED/integrity.e": "" }, "e: breaks integrity again");
+  const fails = askBisect(repo.layout.state, { steps: ["integrity"], green: e, red: repo.commit({ "f.txt": "f\n" }, "f") }, new Date());
+  for (let turn = 0; turn < 3 && !result(fails.key); turn++) await cycle(fx);
+  assert.equal(result(fails.key), `not reproduced: ${e.slice(0, 12)} fails`);
+});
+
+test("a requested search lets a due core run between two probes, resumes from its receipts, and is withdrawn by command", async t => {
+  const { repo, gate, fx, a, b, d, ask, wideProbes } = await wideRedLine(t);
+  const run = gate.run.bind(gate);
+  let landed = "";
+  gate.run = (commit, steps, label, ...rest) => {
+    const result = run(commit, steps, label, ...rest);
+    if (label === "wide-probe" && wideProbes().length === 2 && !landed) landed = repo.commit({ "e.txt": "e\n" }, "e: lands mid-search");
+    return result;
+  };
+  const request = ask();
+  assert.equal(await cycle(fx), "wide");
+  let state = readState(repo.layout.state);
+  assert.equal(state.searching?.request, request.key, "the search yields with its receipts kept");
+  assert.equal(Object.keys(state.searching!.probes).filter(slot => !slot.startsWith("run:")).length, 2);
+  assert.equal(await cycle(fx), "core", "the core at the new main goes first");
+  assert.equal(verified(repo), landed);
+  await cycle(fx);
+  state = readState(repo.layout.state);
+  assert.equal(state.bisects?.[0]?.result, `culprit ${b}`);
+  // The same probes as a search never interrupted: the start at d and the
+  // first bisection step at b are not measured again; b and its parent a are
+  // measured afresh only as the proof.
+  assert.deepEqual(wideProbes(), [d, b, a, b, a]);
+  // Withdrawn mid-search: the next probe boundary ends it, and nothing is answered.
+  const again = askBisect(repo.layout.state, { steps: ["integrity"], green: b, red: landed }, new Date());
+  gate.run = (commit, steps, label, ...rest) => {
+    const result = run(commit, steps, label, ...rest);
+    if (label === "wide-probe") withdrawBisect(repo.layout.state, again.key);
+    return result;
+  };
+  await cycle(fx);
+  await cycle(fx);
+  state = readState(repo.layout.state);
+  assert.equal(state.bisects?.some(r => r.key === again.key), false);
+  assert.equal(state.searching, undefined);
+});
+
+test("a red wide step is noted with the search that finds it, kept in place while it stays red, and new only when a name is", t => {
+  const repo = repository(t), state = emptyState();
+  let clock = 0, runs = 0;
+  const fx = { layout: repo.layout, now: () => new Date(Date.UTC(2026, 11, 29, 0, clock++)) };
+  state.wide.last_green = { commit: "0".repeat(40), run: "", verdict: "green", at: "", failed: [] };
+  const run = (commit: string, ...names: string[]): RunRecord => {
+    const dir = join(repo.layout.runs, `wide-${++runs}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "integrity.log"), names.map(name => `  COMPLETED FAILURE: listing "${name}": broken\n`).join(""));
+    return { commit, run: dir, verdict: names.length ? "red" : "green", at: "", failed: names.length ? ["integrity"] : [] };
+  };
+  const note = (commit: string, ...names: string[]) => (noteReds(fx, state, "wide", run(commit, ...names), ["integrity", "interop"]), state.reds);
+  const [first] = note("a".repeat(40), "x", "y")!;
+  assert.deepEqual(first, { step: "integrity", at: "a".repeat(40), run: join(repo.layout.runs, "wide-1"), green: "0".repeat(40),
+    failing: [JSON.stringify(["listing", "x"]), JSON.stringify(["listing", "y"])], count: 2, news: "2026-12-29T00:00:00.000Z",
+    command: `node tooling/full-check/bisect.ts --step integrity --green ${"0".repeat(40)} --red ${"a".repeat(40)}` });
+  const news = first!.news, fewer = note("b".repeat(40), "x")!;
+  assert.equal(fewer.length, 1, "updated in place");
+  assert.equal(fewer[0]!.news, news, "a name gone wakes nobody");
+  assert.equal(fewer[0]!.at, "b".repeat(40));
+  assert.match(fewer[0]!.command, new RegExp(`--green ${"0".repeat(40)} `), "the search still starts from the last green commit");
+  assert.notEqual(note("c".repeat(40), "x", "z")![0]!.news, news, "a new name wakes the watcher");
+  assert.deepEqual(note("d".repeat(40)), [], "a green run of the step clears it");
 });
 
 test("a fix landed during the red run is recorded before any search or issue reopening", async t => {

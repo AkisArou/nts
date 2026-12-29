@@ -3,8 +3,21 @@
 // runs it for a core red (service.ts); the rules are culprit.ts's `search`.
 // This module supplies the line itself: its candidates, the reverts already
 // in it, and newest main for the fix-forward probe.
+//
+// As a command it asks the controller for a search, which it runs between
+// its other work (service.ts `runBisect`) and answers in its state:
+//
+//   node tooling/full-check/bisect.ts --step <step>... --green <commit> --red <commit> [--revert]
+//   node tooling/full-check/bisect.ts --withdraw <key>
+//
+// Asking again prints the request and, once the search ends, its result.
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { runAsCommand } from "../differential/command-entry/main.ts";
+import { askBisect, layout, withdrawBisect } from "./state.ts";
 import { searchAsync, type Main, type Probe, type ProbeRequest, type SearchInput, type SearchResult } from "./culprit.ts";
-import { firstParents, revertsIn, type Git } from "./git.ts";
+import { firstParents, Git, onFirstParent, revertsIn } from "./git.ts";
 
 /** What a search asks of the line beyond its commits: what each commit reaches, by the landing's table. */
 export type BisectLine = Pick<Main, "reaches" | "reach"> & {
@@ -43,3 +56,20 @@ export async function bisect({ red, ...input }: BisectInput, measure: (...reques
     reach: line.reach,
   });
 }
+
+runAsCommand(import.meta.url, async () => {
+  const { values: { step: steps = [], green, red, revert, withdraw } } = parseArgs({ options: {
+    step: { type: "string", multiple: true }, green: { type: "string" }, red: { type: "string" }, revert: { type: "boolean" }, withdraw: { type: "string" } } });
+  const file = layout().state;
+  if (withdraw) {
+    console.log(withdrawBisect(file, withdraw) ? `withdrew ${withdraw}` : `no request ${withdraw}`);
+    return 0;
+  }
+  const git = new Git(resolve(dirname(fileURLToPath(import.meta.url)), "../..")), main = git.commit("refs/heads/main");
+  const [good, bad] = [green && git.commit(green), red && git.commit(red)];
+  if (!steps.length || !good || !bad || !main) throw Error("usage: bisect.ts --step <step>... --green <commit> --red <commit> [--revert] | --withdraw <key>");
+  if (!git.isAncestor(good, bad) || !onFirstParent(git, bad, main)) throw Error(`${red} is not on main's first parents after ${green}`);
+  const request = askBisect(file, { steps, green: good, red: bad, ...(revert ? { revert } : {}) }, new Date());
+  console.log(`${request.key}: ${request.steps.join(", ")} from ${good.slice(0, 12)} to ${bad.slice(0, 12)}${request.revert ? ", reverting a culprit" : ""}: ${request.result ?? "waiting for the full check"}`);
+  return 0;
+});
