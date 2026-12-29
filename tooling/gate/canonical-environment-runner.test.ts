@@ -3,7 +3,7 @@ import { startTestUnit, testUserManager, spawnTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import {test,type TestContext} from 'node:test';
-import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readdirSync,readFileSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {gateEnvironment} from './canonical-environment.ts';
 import {ACCEPTED_BASE} from './accepted-revision-data.ts';
@@ -17,7 +17,7 @@ import {spawnTest,waitFor} from './test-wait.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {LEGACY_NATIVE_COUNTS_SKIP,STANDING_GATE_POLICY} from './verdict-policy.ts';
-import {admitLive,alive,JOB_ENV,processIdentity,readLine,readStarted,STARTED_VERSION,writeStarted} from './live-admission.ts';
+import {admitLive,alive,JOB_ENV,processIdentity,readLine,readStarted,STARTED_DIR,STARTED_VERSION,writeStarted} from './live-admission.ts';
 import {hostObservations} from './host-observations.ts';
 import {ownMemory} from './test-memory.ts';
 import {writeCostHistory,historyFile,readCostHistory} from './step-scheduling.ts';
@@ -162,12 +162,10 @@ await waitFor('nested step release',()=>existsSync(directory+'/nested-finish'));
     await waitFor('nested step starts or queues',()=>existsSync(ready)||nestedWaiter()!==undefined,{stopped:running.stopped});
     assert.equal(nestedWaiter(),undefined,`nested step queued behind its parent\n${describeStatus(lineStatus(memory))}`);
     assert.equal(readFileSync(ready,'utf8'),parent.id);
-    const [visible]=lineStatus(memory).started;
+    assert.equal(readdirSync(join(dir,STARTED_DIR,`${parent.id}.children`)).length,1,'the step is attached to its parent');
     assert.deepEqual(readStarted(dir).map(entry=>entry.id),[parent.id]);
     assert.deepEqual(readStarted(machine),machineBefore);
     assert.deepEqual(readLine(machine,alive),[]);
-    assert.ok(visible&&visible.nested_excess_bytes>0,describeStatus(lineStatus(memory)));
-    assert.match(describeStatus(lineStatus(memory)),/nested excess/);
     // An outside caller presenting the real capability must still enter the line.
     const forged=startTestUnit([...args.slice(0,args.indexOf('taskset')).filter(arg=>!arg.startsWith('--unit=')),
       '--unit='+`nts-1101-forged-${run.split('/').pop()!}.service`, `--setenv=${JOB_ENV}=${parent.id}`,

@@ -6839,6 +6839,20 @@ most moments out of memory, so it waits for eviction. Each start's log now
 records the counted jobs' charges.
 [Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
 
+## A nested claim adds nothing to its parent's growth (12-29)
+
+The coordinator asked for the forecast code that can go before the young
+rule's trial ends. A nested claim no longer adds to its parent's growth: the
+parent's key peak was measured with its children inside its measure, and
+the claims are kept only to refuse a second concurrent job of the parent's
+key. Its `nested-forecast-miss` record, the Rust test `forecast-miss`
+record, their `--status` lines and the one-time repair that read the nested
+misses (`forget-forecasts.ts`, applied on 12-26) went with it. Borrowing a
+key's peak from another tree's history stays: replayed without it, agents'
+waiting fell a further 5% but one moment was left with 0.4 GiB available,
+where the young rule alone kept 3.0 GiB.
+[Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
+
 ## Only young jobs count, and a short machine evicts an agent's job (12-29)
 
 The owner approved replacing the line's growth forecasts with measured
@@ -6848,7 +6862,8 @@ watch held by whichever admit.ts holds the line's watch lock evicts the
 newest admit.ts job of the full check's rank, else of an agent's, when
 available memory stays below 3 GiB for 3 s or pressure reaches the line's
 bound, and admit.ts runs it again in its first place. After two evictions a
-job starts only when its own forecast fits and is not evicted again. In the
+job starts when its own forecast fits, or at the start floor when no other
+agent or full-check job runs, and is not evicted again. In the
 replay of 12-26 to 12-29 agents' waiting fell 21% with no moment out of
 memory; pressure alone cut 37% but left five moments no eviction could
 catch, so it was rejected. The 48-hour trial passes when agents' waiting is

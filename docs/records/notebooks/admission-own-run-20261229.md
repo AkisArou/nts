@@ -153,3 +153,33 @@ stay: a young job and a strict start still read a key's peak.
 | guard-multi-3.log | cc677e95685fa5ee54f46480d1fed4ebf561e9107c01a82486e5f31cc83bdc2b |
 | guard-multi-3b.log (1 and 2 minutes) | d1d4d935e0470d12e1a889e180303a29bdadff202a736a35664dd743ddb494e0 |
 | pressure-3.log | 7cd7a445a2f6e7f0c49602b07968fa5e3b8b703c9b6c9c9bbcb966d39f73d137 |
+
+## Step 3: what goes before the trial ends
+
+Two of the deletions proposed beside the trial change what a start counts,
+so each was replayed first over the same log (12-26 to 12-29, the young rule
+at three minutes, the 3 GiB eviction mark), in minutes of waiting:
+
+| Rule | Agents' wait | Full check's wait | Evictions | Thrown away (min) | Least available left |
+|---|---|---|---|---|---|
+| Young 3 min (landed) | 12,048 | 3,354 | 146 | 453 | 3.0 GiB |
+| No children's growth | 12,037 | 3,354 | 147 | 472 | 3.0 GiB |
+| No borrowed peaks | 11,418 | 3,324 | 181 | 496 | 0.43 GiB |
+
+Without the children's growth, a keyed parent counts its own figure less
+the largest excess its `nested-forecast-miss` records had shown by then; a
+gate run, which publishes its own figure, is unchanged. Without borrowed
+peaks, a start whose forecast came from another tree counts as unmeasured
+(a quarter of its charge, nothing at its start), and a gate run's borrowed
+step counts nothing; the job still holds its forecast peak for the
+out-of-memory check. The least-available moment (12-28 17:20Z) is a
+`hir-compare` of `runtime/node/child_process` whose 6.9 GiB peak was
+borrowed from tree 18, started ten minutes early beside four other jobs.
+The children's growth went; the borrowing stays. Raw output, in
+`~/.cache/nts-scratch/1864/`:
+
+| File | SHA-256 |
+|---|---|
+| replay-borrow.ts | 31a41dbdaca43e6e87bf190046e4209664fd1a4fcf05b8aa886c78045a0c2ea0 |
+| replay-borrow.log | 5e4df179a5dc4f826e76c9d4b0542ac09f7b8056b6fc03fdec80b58351dadad6 |
+| replay-borrow.json | 73e1f4ce881b70513d4d9f1f97abaa04f609f43fb40a095ab2e465e2590b4df1 |

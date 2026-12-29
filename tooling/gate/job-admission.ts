@@ -15,7 +15,7 @@
 // own (admit.ts's job slice) names it instead.
 import { Worker } from "node:worker_threads";
 import { CgroupDeparted, hostObservations, hostObservationEnvironment, HostObservationError, type HostObservations } from "./host-observations.ts";
-import { admitLive, claimNestedGrowth, gib, JOB_ENV, jobCharge, leaveStarted, lineDir, newJobId, ParentClaimError, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
+import { admitLive, attachNested, gib, JOB_ENV, jobCharge, leaveStarted, lineDir, newJobId, ParentClaimError, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
 import { historyFile, KEY, machinePeaks, possibleJobPeak, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
 import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
@@ -135,7 +135,7 @@ export async function admitJob(request: JobRequest,
   const measure = options.measure ?? { tree: process.pid };
   if (inside !== undefined) {
     try {
-      const claim = await claimNestedGrowth(dir, inside, host, { what: request.what, key: request.key, measure, peakBytes: forecast.peakBytes }, options.signal);
+      const claim = await attachNested(dir, inside, { what: request.what, key: request.key, measure, peakBytes: forecast.peakBytes }, options.signal);
       if (!claim) return { id: inside, inherited: true, env: {}, release: () => {}, closed: Promise.resolve() };
       let finish!: () => void;
       const closed = new Promise<void>(resolve => { finish = resolve; });

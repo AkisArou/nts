@@ -15,8 +15,8 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, OWN_RUN_AGE_MS, OWN_RUN_MARGIN, jobAge, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
-  claimNestedGrowth, effectiveJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
+  countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
+  attachNested, countedJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
   diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
 } from "./live-admission.ts";
 import { readProcessStat } from "../differential/process-stat/main.ts";
@@ -747,17 +747,6 @@ test("a short history's reading names the estimate that supplied it, not the p90
   assert.match(describeLandingForecast(led), /\(the log's p90 of 20 legacy peaks, above the largest of 4 whole-landing peaks at 12\.5 GiB; 24 peaks in all make it eligible\)/);
 });
 
-test("the machine line counts Rust forecast misses over the last day", t => {
-  const dir = testScratch(t, "rust-forecast-miss");
-  const row = { kind: "rust-test-forecast-miss" as const, width: 1, targets: ["compiler/tests/integration.rs"],
-    forecast_bytes: GiB, actual_bytes: 2 * GiB };
-  appendLog(dir, { ...row, at: "2026-12-01T22:44:59Z" });
-  appendLog(dir, { ...row, at: "2026-12-01T22:45:00Z" });
-  appendLog(dir, { ...row, at: "2026-12-02T22:44:59Z" });
-  appendLog(dir, { kind: "oom-retry", at: "2026-12-02T22:45:00Z" });
-  assert.equal(recentRustTestForecastMisses(dir, Date.parse("2026-12-01T22:45:00Z")), 2);
-});
-
 test("a drained landing step clears even subthreshold growth at once and admits the next step at the floor", t => {
   const dir = testScratch(t, "drained-landing-growth");
   const MiB = 2 ** 20;
@@ -879,7 +868,7 @@ async function waitsOrStarts(l: ReturnType<typeof line>, job: Job) {
 
 const logRecords = (dir: string) => readdirSync(join(dir, LOG_DIR)).flatMap(day => readFileSync(join(dir, LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
 
-test("nested growth shares the parent's admission and serializes sibling changes", async t => {
+test("nested work attaches to its parent and adds nothing to the growth a start counts for it", async t => {
   const root = testScratch(t, "nested-growth"), memory = join(root, "memory");
   const group = hostObservations({}).ownCgroup();
   const env = ownMemory(memory, { ...reading(8 * GiB), resident: { kind: "fixed", defaultBytes: GiB } });
@@ -887,23 +876,15 @@ test("nested growth shares the parent's admission and serializes sibling changes
   const parent: StartedJob = { version: STARTED_VERSION, id, rank: "agent", what: "parent", key: "test-parent",
     owner: me, measure: { cgroup: group }, peakBytes: 6 * GiB, toCome: null, since: new Date().toISOString() };
   writeStarted(dir, parent);
-  const view = () => {
-    assert.deepEqual(readStarted(dir).map(entry => entry.id), [id]);
-    assert.deepEqual(readLine(dir, alive), []);
-    const { bytes, excess } = effectiveJobGrowth(dir, parent, host, GiB);
-    return [bytes / GiB, excess / GiB];
-  };
-  for (const order of [[0, 1], [1, 0]]) {
-    const [first, second] = await Promise.all([6, 3].map(need =>
-      claimNestedGrowth(dir, id, host, { what: "child " + need, toCome: need * GiB })));
-    assert.ok(first && second);
-    assert.deepEqual(view(), [9, 4]);
-    const claims = [first, second];
-    await claims[order[0]!]!.release();
-    assert.deepEqual(view(), order[0] === 0 ? [5, 0] : [6, 1]);
-    await claims[order[1]!]!.release();
-    assert.deepEqual(view(), [5, 0]);
-  }
+  const children = () => readdirSync(join(dir, STARTED_DIR, `${id}.children`)).length;
+  const counted = () => countedJobGrowth(parent, host, GiB) / GiB;
+  const [first, second] = await Promise.all([6, 3].map(need => attachNested(dir, id, { what: "child " + need, toCome: need * GiB })));
+  assert.ok(first && second);
+  assert.deepEqual([children(), counted()], [2, 5], "its key's peak less its charge, whatever its children published");
+  assert.deepEqual(readStarted(dir).map(entry => entry.id), [id]);
+  assert.deepEqual(readLine(dir, alive), []);
+  await first.release(); await second.release();
+  assert.deepEqual([children(), counted()], [0, 5]);
   leaveStarted(dir, id);
 });
 
@@ -926,14 +907,11 @@ test("a parent's recorded peak is what it measured, never its nested children's 
   const children = idleChildren(t, 4);
   const outer = await admitJob({ key: "probe-corpus", what: "probe corpus" }, { env, report: () => {} });
   const nested = await Promise.all(children.map((pid, at) => admitJob({ key: "probe-case", what: `probe case ${at}` }, { env, measure: { tree: pid }, report: () => {} })));
-  const misses = logRecords(lineDir(env)).filter(record => record.kind === "nested-forecast-miss" && record.id === outer.id);
   for (const job of nested) { job.release(); await job.closed; }
   outer.release(); await outer.closed;
-  const demand = Math.max(...misses.map(record => record.peak_bytes as number));
-  assert.ok(demand >= 4 * 7 * GiB, `the four children's forecasts exceed the parent's: ${gib(demand)}, logged as a forecast miss`);
   const recorded = readCostHistory(historyFile(env)).jobs.get("probe-corpus")?.observations.map(row => row.peak);
   assert.equal(recorded?.length, 1);
-  assert.ok(recorded![0]! < 8 * GiB, `the parent records what its sampler measured (${gib(recorded![0]!)}), not the ${gib(demand)} its children forecast`);
+  assert.ok(recorded![0]! < 8 * GiB, `the parent records what its sampler measured (${gib(recorded![0]!)}), not its four children's forecasts`);
   assert.ok((keyForecast("probe-corpus", env, hostObservations(env)).peakBytes ?? Infinity) < 8 * GiB, "so its next run forecasts what it held");
 });
 
@@ -954,14 +932,11 @@ test("one job of its parent's key inside it is the parent's own work, however de
   const family = await idleFamily(t);
   const [sibling] = idleChildren(t, 1);
   const outer = await admitJob({ key: "hir-compare", what: "corpus wrapper" }, { env, report: () => {} });
-  const dir = lineDir(env), host = hostObservations(env);
-  const growth = () => effectiveJobGrowth(dir, readStarted(dir).find(job => job.id === outer.id)!, host, 0);
   try {
     // An entry executing itself again, and that run's own re-entry: one job going deeper, claiming nothing.
     const reentry = await admitJob({ key: "hir-compare", what: "hir-compare runtime/node/fs" }, { env, measure: { tree: family.child }, report: () => {} });
     const deeper = await admitJob({ key: "hir-compare", what: "its own re-entry" }, { env, measure: { tree: family.grandchild }, report: () => {} });
     assert.deepEqual([reentry.inherited, deeper.inherited], [true, true]);
-    assert.equal(growth().excess, 0, "the parent's forecast covers its own work");
     await assert.rejects(admitJob({ key: "hir-compare", what: "hir-compare runtime/node/os" }, { env, measure: { tree: sibling! }, report: () => {} }),
       (error: Error) => error instanceof SameKeyNesting
         && error.message === `hir-compare runtime/node/os: --key hir-compare would be a second concurrent job of key hir-compare inside started job ${outer.id} (corpus wrapper), `
@@ -980,7 +955,6 @@ test("one job of its parent's key inside it is the parent's own work, however de
     assert.equal(next.inherited, true);
     next.release(); await next.closed;
   } finally { outer.release(); await outer.closed; }
-  assert.deepEqual(logRecords(dir).filter(record => record.kind === "nested-forecast-miss" && record.id === outer.id), [], "its own work is no forecast miss");
   const peaks = readCostHistory(historyFile(env)).jobs.get("hir-compare")!.observations.map(row => row.peak);
   assert.equal(peaks.length, 2);
   // Its tree held this process, the family's two, the sibling and the refused admit.ts, at 1 GiB each.
@@ -1023,63 +997,6 @@ test("parent claims name a missing, foreign, stale, dead, or non-ancestor start"
   assert.match(reason(dir, id)!, /dead parent/);
 });
 
-test("overlapping gate, oracle and census measures fold at each level", async t => {
-  const root = testScratch(t, "nested-meter-tree"), memory = ownMemory(join(root, "memory"), reading(8 * GiB));
-  const dir = memory.NTS_MEMORY_LEDGER, host = hostObservations(memory), id = newJobId(dir);
-  const { slice, group } = fixtureToolingSlice(t);
-  const unit = "nts-1101-meters-" + randomUUID(), ready = join(root, "ready"), finish = join(root, "finish");
-  const env = fixtureEnvironment(t, memory);
-  const payload = generatedJavaScript(`
-import {existsSync} from "node:fs";
-import {spawn} from "node:child_process";
-import {once} from "node:events";
-import {durableRecord} from ${JSON.stringify(new URL("./durable-record.ts", import.meta.url).href)};
-import {waitFor} from ${JSON.stringify(new URL("./test-wait.ts", import.meta.url).href)};
-const workers = [0,1].map(() => spawn(process.execPath, ["-e", "process.stdin.resume()"], {stdio:["pipe","ignore","ignore"]}));
-const exits = workers.map(worker => once(worker,"exit"));
-durableRecord(${JSON.stringify(ready)}, {oracle:process.pid, workers:workers.map(worker=>worker.pid)});
-await waitFor("meter tree release",()=>existsSync(${JSON.stringify(finish)}));
-for(const worker of workers)worker.stdin.end();
-await Promise.all(exits);
-`);
-  const child = startTestUnit(["--unit=" + unit, "--collect", "--wait", "--pipe", "--quiet", ...toolingSliceArgs({ NTS_TOOLING_SLICE: slice }, "agent"),
-    process.execPath, "--input-type=module", "-e", payload], { env });
-  const parent: StartedJob = { version: STARTED_VERSION, id, rank: "agent", what: "parent", key: "meter-root",
-    owner: me, measure: { cgroup: "/" }, peakBytes: 2 * GiB, toCome: null, since: new Date().toISOString() };
-  writeStarted(dir, parent);
-  const claims: NonNullable<Awaited<ReturnType<typeof claimNestedGrowth>>>[] = [];
-  const claim = async (what: string, measure: NonNullable<Parameters<typeof claimNestedGrowth>[3]["measure"]>, need: number) => {
-    const active = await claimNestedGrowth(dir, id, host, { what, measure, toCome: need * GiB });
-    assert.ok(active);
-    claims.push(active);
-    return active;
-  };
-  const remaining = () => effectiveJobGrowth(dir, parent, host, 0).bytes / GiB;
-  try {
-    await waitFor("oracle and workers in the gate step's scope", () => existsSync(ready), { stopped: child.stopped });
-    const { oracle, workers: [first, second] } = JSON.parse(readFileSync(ready, "utf8"));
-    await claim("gate step", { cgroup: group }, 4);
-    await claim("oracle entry", { tree: oracle }, 6);
-    assert.equal(remaining(), 6);
-    await claim("census worker", { tree: first }, 9);
-    assert.equal(remaining(), 9);
-    await claim("same census meter", { tree: first }, 3);
-    assert.equal(remaining(), 9);
-    const sibling = await claim("disjoint worker", { tree: second }, 5);
-    assert.equal(remaining(), 14);
-    await sibling.release();
-    assert.equal(remaining(), 9);
-    writeFileSync(finish, "");
-    const result = await child.ended;
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-  } finally {
-    await Promise.all(claims.map(active => active.release()));
-    leaveStarted(dir, id);
-    testUserManager("systemctl", ["stop", unit], { env });
-    await child.ended;
-  }
-});
-
 test("a departed owner leaves its populated slice charged until it drains", async t => {
   const root = testScratch(t, "nested-orphan"), memory = ownMemory(join(root, "memory"), {
     ...reading(8 * GiB), resident: { kind: "fixed", defaultBytes: GiB },
@@ -1090,13 +1007,11 @@ test("a departed owner leaves its populated slice charged until it drains", asyn
   const ready = join(root, "ready"), finish = join(root, "finish");
   const admission = new URL("./live-admission.ts", import.meta.url).href;
   const publish = generatedJavaScript(`
-import {processIdentity,STARTED_VERSION,writeStarted,claimNestedGrowth} from ${JSON.stringify(admission)};
-import {hostObservations} from ${JSON.stringify(new URL("./host-observations.ts", import.meta.url).href)};
+import {processIdentity,STARTED_VERSION,writeStarted} from ${JSON.stringify(admission)};
 const dir=${JSON.stringify(dir)},id=${JSON.stringify(id)};
 writeStarted(dir,{version:STARTED_VERSION,id,rank:"agent",what:"orphaned job",key:"orphan-probe",
   owner:processIdentity(process.pid),measure:{cgroup:${JSON.stringify(group)}},drain:true,
   peakBytes:6*2**30,toCome:null,since:new Date().toISOString()});
-await claimNestedGrowth(dir,id,hostObservations(),{what:"interrupted nested claim",toCome:8*2**30});
 `);
   const payload = generatedJavaScript(`
 import assert from "node:assert/strict";
@@ -1114,7 +1029,7 @@ await waitFor("orphaned work's release",()=>existsSync(${JSON.stringify(finish)}
   try {
     await waitFor("owner exits while its scope still runs", () => existsSync(ready), { stopped: child.stopped });
     assert.match(parentClaim(dir, id).reason!, /dead parent/);
-    assert.deepEqual(startedGrowth(dir, host).map(({ id, bytes }) => [id, bytes]), [[id, 8 * GiB]]);
+    assert.deepEqual(startedGrowth(dir, host).map(({ id }) => id), [id], "its entry stays, and counts, until its slice drains");
     writeFileSync(finish, "");
     const result = await child.ended;
     assert.equal(result.status, 0, result.stdout + result.stderr);

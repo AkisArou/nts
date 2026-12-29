@@ -103,7 +103,7 @@ import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInst
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
-import {admitLive,claimNestedGrowth,gateRunEntry,gateRunWaiting,appendLog,gib,JOB_ENV,leaveStarted,lineDir,newJobId,parentClaim,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
+import {admitLive,attachNested,gateRunEntry,gateRunWaiting,gib,JOB_ENV,leaveStarted,lineDir,newJobId,parentClaim,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
 import {stepsGrowth, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
@@ -1485,11 +1485,11 @@ async function start(step, slots, rider = false, signal) {
   if (!step.favoured && FAVOURED_PLANNED()) cmd = ["nice", "-n", "5", ...cmd];
   const launch = scope.command(cmd[0], cmd.slice(1));
   const { peak: chargeForecast, borrowed } = admissionForecast(step, slots);
-  /** @type {Awaited<ReturnType<typeof claimNestedGrowth>>} */
+  /** @type {Awaited<ReturnType<typeof attachNested>>} */
   let claim = null;
   let child;
   try {
-    if (launcherJob !== undefined) claim = await claimNestedGrowth(lineDir(env), launcherJob, host,
+    if (launcherJob !== undefined) claim = await attachNested(lineDir(env), launcherJob,
       { what: step.name, measure: { cgroup: scope.group }, peakBytes: chargeForecast ?? null }, signal);
     signal.throwIfAborted();
     const fd = openSync(log, "w");
@@ -2051,8 +2051,6 @@ function recordRunHistory() {
     if (train || miss) rustTestCharge = { run: RUN_DIR, targets: rustTests, width: test.forecast.width, peak: charge, forecast, train };
     if (miss) {
       process.stderr.write(`memory: Rust test forecast miss: width ${test.forecast.width}, forecast ${forecast} B, actual ${charge} B, targets ${rustTests.join(" ")}\n`);
-      appendLog(lineDir(env), { kind: "rust-test-forecast-miss", rank: PRIORITY, what: RUN_DIR, width: test.forecast.width,
-        targets: rustTests, forecast_bytes: forecast, actual_bytes: charge, at: new Date(host.wallNow()).toISOString() });
     }
   }
   if (normalized.report.canonical) {

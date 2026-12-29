@@ -178,7 +178,7 @@ test('a real failed producer drains and leaves no disk wait',async()=>{
   assert.equal(f.io.exists(join(directory,'ready.json')),false);
 });
 
-test('a thrown dependency capture returns its nested growth before the caller exits',t=>{
+test('a thrown dependency capture releases its nested claim before the caller exits',t=>{
   const root=testScratch(t,'failed-capture-growth'), script=join(root,'throw.mjs');
   const memory=new URL('../census/worker-memory.ts',import.meta.url).href;
   writeFileSync(script,generatedJavaScript(`
@@ -186,28 +186,28 @@ import assert from "node:assert/strict";
 import {mock} from "node:test";
 import {admitJob,recordJobPeak} from ${JSON.stringify(new URL('../gate/job-admission.ts',import.meta.url).href)};
 import {hostObservations} from ${JSON.stringify(new URL('../gate/host-observations.ts',import.meta.url).href)};
-import {lineStatus} from ${JSON.stringify(new URL('../gate/admit.ts',import.meta.url).href)};
+import {readdirSync} from "node:fs";
+import {join} from "node:path";
+import {lineDir,readStarted,STARTED_DIR} from ${JSON.stringify(new URL('../gate/live-admission.ts',import.meta.url).href)};
 const GiB=2**30,env=${testEnvironmentHandoff()};
 assert.equal(recordJobPeak("capture-parent",2*GiB,env,hostObservations(env)),undefined);
 assert.equal(recordJobPeak("oracle-dependency-capture",6*GiB,env,hostObservations(env)),undefined);
 const parent=await admitJob({key:"capture-parent",what:"capture parent"},{env});
+const claims=()=>readdirSync(join(lineDir(env),STARTED_DIR,parent.id+".children")).length;
 const failure=Error("fixture capture initialization failed");
 const real=await import(${JSON.stringify(memory)});
 mock.module(${JSON.stringify(memory)},{namedExports:{...real,MemoryRun:class{
   constructor(){
-    const [row]=lineStatus(env).started;
-    assert.equal(row.id,parent.id);
-    assert.equal(row.to_come_bytes,6*GiB);
+    assert.deepEqual(readStarted(lineDir(env)).map(job=>job.id),[parent.id]);
+    assert.equal(claims(),1,"the capture is attached to its parent");
     throw failure;
   }
 }}});
 try{
   const {runDependencyBuild}=await import(${JSON.stringify(new URL('./oracle-dependencies.ts',import.meta.url).href)});
   await assert.rejects(runDependencyBuild(${JSON.stringify(fixture().cap('throws'))},"",env,undefined,()=>{}),error=>error===failure);
-  const [row]=lineStatus(env).started;
-  assert.equal(row.id,parent.id);
-  assert.equal(row.to_come_bytes,2*GiB);
-  assert.equal(row.nested_excess_bytes,0);
+  assert.deepEqual(readStarted(lineDir(env)).map(job=>job.id),[parent.id]);
+  assert.equal(claims(),0,"and released before the caller sees the failure");
 }finally{
   parent.release();
   await parent.closed;

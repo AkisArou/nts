@@ -62,9 +62,9 @@ import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { HostObservationError, hostObservations, scopeMayHold, type HostObservations } from "./host-observations.ts";
-import { admitLive, alive, appendLog, claimNestedGrowth, describeLandingForecast, effectiveJobGrowth, gib, growthDetail, JOB_ENV, jobCharge, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
+import { admitLive, alive, appendLog, attachNested, countedJobGrowth, describeLandingForecast, gib, growthDetail, JOB_ENV, jobCharge, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
   newJobId, parentClaim, ParentClaimError, SameKeyNesting, type StartedJob,
-  parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
+  parseBytes, readLine, readStarted, recentOomRetries, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
   enteredAt, readDiskPauses, type GrowthPart, type LandingForecast, type NestedDecision } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
 import { impossiblePeaks, sharedHistories } from "./step-scheduling.ts";
@@ -257,7 +257,7 @@ async function takeJoint(dir: string, joint: JointAdmission, signal: AbortSignal
 /** Inside another job: take the CPUs if asked, then become the command.
  * The existing unit carries the handoff unless rankedScopeArgs binds and
  * registers a new scope for a cap or a move to the rank hierarchy. */
-async function insideJob(options: Options, file: string, parent: StartedJob, host: HostObservations,
+async function insideJob(options: Options, file: string, parent: StartedJob,
   forecast: ReturnType<typeof keyForecast>, joint: (JointAdmission & { close(): void }) | undefined): Promise<void> {
   const placement = (() => {
     try { return rankedScopeArgs(options.priority, process.env, options.memoryMax === undefined ? {} : { memoryMax: String(options.memoryMax) }); }
@@ -286,7 +286,7 @@ async function insideJob(options: Options, file: string, parent: StartedJob, hos
   const program = invocation(file, options.args);
   let claim;
   try {
-    claim = await claimNestedGrowth(lineDir(), parent.id, host, { what: options.what, key: options.key, measure: { tree: process.pid }, peakBytes: forecast.peakBytes });
+    claim = await attachNested(lineDir(), parent.id, { what: options.what, key: options.key, measure: { tree: process.pid }, peakBytes: forecast.peakBytes });
   } catch (error) {
     joint?.close();
     throw error;
@@ -317,7 +317,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     try {
       const inherited = parentClaim(dir, parent);
       if (!inherited.job) throw new ParentClaimError(inherited.reason);
-      await insideJob(options, file, inherited.job, host, forecast, measurement());
+      await insideJob(options, file, inherited.job, forecast, measurement());
       return undefined;
     }
     catch (error) {
@@ -472,7 +472,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 12;
+const LINE_STATUS_VERSION = 13;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -486,7 +486,8 @@ export type LineStatus = {
   line: { id: string; what: string; rank: Priority; pid: number; arrived: string; waited_s: number; resumes: string | null }[];
   measurement_waiting: { id: string; what: string; rank: Priority; pid: number; waited_s: number | null }[];
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
-    sampled_peak_bytes: number | null; to_come_bytes: number; nested_excess_bytes: number;
+    /** The growth still to come a start counts for it now (live-admission.ts's `countedJobGrowth`). Version 13 removed `nested_excess_bytes`. */
+    sampled_peak_bytes: number | null; to_come_bytes: number;
     /** The keys whose peak came from another tree's history, by the histories it came from; null when every peak is its own. */
     borrowed: Readonly<Record<string, readonly string[]>> | null;
     /**
@@ -501,8 +502,8 @@ export type LineStatus = {
      * which `to_come_bytes` then is too; null otherwise. Version 11 added it.
      */
     disk_pause: { what: string; since: string; held_bytes: number } | null }[];
+  /** Version 13 removed `rust_test_forecast_misses`. */
   oom_retries: Record<string, unknown>[];
-  rust_test_forecast_misses: number;
   /**
    * The job peaks kept in a history the line names that are above the
    * machine's memory (step-scheduling.ts's `impossiblePeaks`): forecasts
@@ -600,14 +601,13 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
       id: ticket.id, what: ticket.what ?? "measurement", rank: ticket.priority, pid: ticket.owner.pid,
       waited_s: ticket.arrived === undefined ? null : Math.max(0, (now - ticket.arrived) / 1000) })),
     started: started.map(({ job, charge }) => {
-      const { bytes, excess } = effectiveJobGrowth(dir, job, host, charge ?? 0), pause = readDiskPauses(dir, job.id)[0];
+      const bytes = countedJobGrowth(job, host, charge ?? 0), pause = readDiskPauses(dir, job.id)[0];
       return { id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
-        charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: bytes, nested_excess_bytes: excess,
+        charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: bytes,
         borrowed: job.borrowed ?? null, largest_part: largestPart(job.parts) ?? null, decided: job.decided ?? null,
         disk_pause: pause ? { what: pause.what, since: pause.since, held_bytes: bytes } : null };
     }),
     oom_retries: recentOomRetries(dir, lastDay),
-    rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
     impossible_peaks: impossiblePeaks(sharedHistories(dir), machine.totalBytes).map(({ history, key, peak }) => ({ history, key, peak_bytes: peak })),
     landing_protection: landingProtectionStatus(host, landingHome, env, userManagerShow),
     landing_forecast: landingForecastStatus(host, dir),
@@ -648,11 +648,10 @@ export function describeStatus(status: LineStatus): string {
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
     ...status.started.flatMap(job => [`    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
       + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `
-      + `${job.disk_pause ? `waits for disk: ${job.disk_pause.what} since ${clock(job.disk_pause.since)}; its ${gib(job.disk_pause.held_bytes)} held back` : `${gib(job.to_come_bytes)} to come`}${job.nested_excess_bytes > 0 ? `, nested excess ${gib(job.nested_excess_bytes)}` : ""}${growthDetail({ ...(job.largest_part ? { part: job.largest_part } : {}), ...(job.decided ? { decided: job.decided } : {}) })}  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
+      + `${job.disk_pause ? `waits for disk: ${job.disk_pause.what} since ${clock(job.disk_pause.since)}; its ${gib(job.disk_pause.held_bytes)} held back` : `${gib(job.to_come_bytes)} to come`}${growthDetail({ ...(job.largest_part ? { part: job.largest_part } : {}), ...(job.decided ? { decided: job.decided } : {}) })}  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`,
       ...Object.entries(job.borrowed ?? {}).map(([key, files]) => `      ${key}: peak from ${files.join(", ")}`)]),
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
-    `  Rust test forecast misses in the last day: ${status.rust_test_forecast_misses}`,
     `  impossible peaks ignored (above the machine's ${gib(status.machine.total_bytes)}) (${status.impossible_peaks.length})${status.impossible_peaks.length ? ":" : ": none"}`,
     ...status.impossible_peaks.map(row => `    ${row.key} ${gib(row.peak_bytes)} in ${row.history}`),
     describeProtection(status.landing_protection),

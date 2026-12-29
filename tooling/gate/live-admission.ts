@@ -78,9 +78,10 @@
 // rank, what it is, its owner process, what measures it (its cgroup, or its
 // owner's process tree), its measured peak and, for a gate run, the growth it
 // publishes. A bound slice remains visible until it drains. A live handoff
-// (JOB_ENV) lets nested work attach its growth to that entry without a
-// waiter. Readers count the larger of the job's remaining growth and the
-// sum of its children's remaining growth.
+// (JOB_ENV) lets nested work attach to that entry without a waiter. A
+// child adds nothing to its parent's growth: the parent's key peak was
+// measured with its children in its measure. The children are read only to
+// refuse a second concurrent job of the parent's key (`SameKeyNesting`).
 //
 // **A disk wait pauses its job.** Disk is admitted inside a started job
 // (disk-capacity.ts), so a job can start and then wait for disk, not memory.
@@ -904,8 +905,11 @@ const nestedDirectory = (dir: string, parent: string) => join(dir, STARTED_DIR, 
 /**
  * A nested claim: a run's published growth (`toCome`), or a measure and its
  * forecast peak: a job's, with its key, or a gate step's, whose peak is a
- * step's and names no job key. A job of its parent's key is the parent's own
- * work (`sameJob`): its record keeps its key and measure and claims nothing.
+ * step's and names no job key. No reader sums these figures any more; they
+ * stay in the record because admit.ts from before the young rule, still run
+ * by trees that have not taken it, reads a child without them as invalid.
+ * A job of its parent's key is the parent's own work (`sameJob`): its record
+ * keeps its key and measure and claims nothing.
  */
 type NestedNeed = { what: string; key?: string; toCome: number; measure?: JobMeasure } | { what: string; key?: string; measure: JobMeasure; peakBytes: number | null };
 type NestedChild = NestedNeed & { version: 1; owner: ProcessIdentity };
@@ -937,67 +941,6 @@ function measuredCharge(measure: JobMeasure, host: Pick<HostObservations, "cgrou
 function containsMeasure(outer: JobMeasure, inner: JobMeasure): boolean {
   if ("tree" in inner) return measuresProcess(outer, inner.tree);
   return "cgroup" in outer && beneath(inner.cgroup, outer.cgroup);
-}
-
-/** Identical meters describe the same work. Disjoint meters add their
- * remaining growth at the closest containing meter, or at the root. */
-function nestedRemaining(children: readonly NestedChild[], host: Pick<HostObservations, "cgroupCharge" | "processCharge">): number {
-  type Meter = { measure: JobMeasure; charge?: number; own: number; children: Meter[] };
-  const meters = new Map<string, Meter>();
-  let separate = 0;
-  for (const child of children) {
-    const measure = child.measure;
-    if (!measure) {
-      if ("toCome" in child) separate += child.toCome;
-      continue;
-    }
-    const key = "cgroup" in measure ? measure.cgroup : String(measure.tree);
-    let meter = meters.get(key);
-    if (!meter) {
-      meter = { measure, own: 0, children: [] };
-      meters.set(key, meter);
-    }
-    const remaining = "toCome" in child ? child.toCome :
-      jobGrowth({ peakBytes: child.peakBytes, toCome: null }, meter.charge ??= measuredCharge(measure, host));
-    meter.own = Math.max(meter.own, remaining);
-  }
-  const roots: Meter[] = [];
-  for (const meter of meters.values()) {
-    let parent: Meter | undefined;
-    for (const candidate of meters.values()) {
-      if (candidate === meter || !containsMeasure(candidate.measure, meter.measure)) continue;
-      if (parent === undefined || containsMeasure(parent.measure, candidate.measure)) parent = candidate;
-    }
-    (parent?.children ?? roots).push(meter);
-  }
-  const total = (siblings: readonly Meter[]): number =>
-    siblings.reduce((sum, meter) => sum + Math.max(meter.own, total(meter.children)), 0);
-  return separate + total(roots);
-}
-
-/** Children spend a single pool of unused growth. Only the excess is new growth. */
-export function effectiveJobGrowth(dir: string, job: StartedJob, host: Pick<HostObservations, "cgroupCharge" | "processCharge" | "wallNow">,
-  charge: number): { bytes: number; excess: number } {
-  const own = jobGrowth(job, charge, jobAge(job, host.wallNow()));
-  const children = nestedRemaining(nestedChildren(dir, job), host);
-  return { bytes: Math.max(own, children), excess: Math.max(0, children - own) };
-}
-
-const nestedMissFile = "forecast.peak";
-/**
- * Highest demand the nested claims exposed beyond this start's forecast: the
- * high-water mark of its `nested-forecast-miss` log records, so each new high
- * is logged once. It is a forecast, never a measured peak: only what a job's
- * sampler measured joins its key's history.
- */
-function nestedForecastPeak(dir: string, id: string): number {
-  try {
-    const bytes = Number(readFileSync(join(nestedDirectory(dir, id), nestedMissFile), "utf8"));
-    return nestedBytes(bytes) ? bytes : 0;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return 0;
-  }
 }
 
 export class ParentClaimError extends Error {}
@@ -1037,7 +980,7 @@ function sameJob(job: StartedJob, children: readonly NestedChild[], need: { what
     throw new SameKeyNesting(need.what, need.key, job, child.what);
   }
 }
-type NestedGrowthClaim = {
+type NestedClaim = {
   release(): Promise<void>;
 };
 
@@ -1053,13 +996,12 @@ async function changeNested<T>(dir: string, change: () => T, signal?: AbortSigna
 }
 
 /**
- * Attach growth to a live parent, without a waiter or a second started job.
- * The line lock covers both a child's publication and the sum used to
- * remember a forecast miss. A standalone gate already publishes its step
- * forecasts on its own started entry.
+ * Attach nested work to a live parent, without a waiter or a second started
+ * job. The line lock orders a child's publication against its siblings'
+ * (`sameJob`). A standalone gate already publishes its step forecasts on its
+ * own started entry.
  */
-export async function claimNestedGrowth(dir: string, parent: string, host: HostObservations,
-  need: NestedNeed, signal?: AbortSignal): Promise<NestedGrowthClaim | null> {
+export async function attachNested(dir: string, parent: string, need: NestedNeed, signal?: AbortSignal): Promise<NestedClaim | null> {
   const owner = processIdentity(process.pid);
   if (!owner) throw new Error("this process has no identity in /proc");
   let child: NestedChild = { ...need, owner, version: 1 };
@@ -1068,17 +1010,6 @@ export async function claimNestedGrowth(dir: string, parent: string, host: HostO
     const claim = parentClaim(dir, parent);
     if (!claim.job) throw new ParentClaimError(claim.reason);
     return claim.job;
-  };
-  const publish = (job: StartedJob) => {
-    writeWhole(folder, name, child);
-    if (job.key === null) return;
-    const charge = measuredCharge(job.measure, host);
-    const { bytes, excess } = effectiveJobGrowth(dir, job, host, charge);
-    const needed = charge + bytes;
-    if (excess > 0 && needed > Math.max(job.peakBytes ?? 0, nestedForecastPeak(dir, parent))) {
-      writeWhole(folder, nestedMissFile, needed);
-      appendLog(dir, { kind: "nested-forecast-miss", id: parent, key: job.key, what: job.what, excess_bytes: excess, peak_bytes: needed });
-    }
   };
   const attached = await changeNested(dir, () => {
     const job = readParent();
@@ -1090,7 +1021,7 @@ export async function claimNestedGrowth(dir: string, parent: string, host: HostO
       sameJob(job, children, { what: need.what, key: need.key, measure: need.measure });
       child = { what: need.what, key: need.key, measure: need.measure, toCome: 0, owner, version: 1 };
     }
-    publish(job);
+    writeWhole(folder, name, child);
     return true;
   }, signal);
   if (!attached) return null;
@@ -1172,19 +1103,26 @@ export function nestedRunForecaster(peakBytes: number | null): (inner: Parameter
 }
 
 /**
- * Every live started job's growth still to come in `dir`. A job whose charge
- * cannot be read counts its whole peak; a job its disk pause holds back
- * counts none (`pauseForDisk`); under the young rule (ADMISSION_RULE), a job
- * other than a landing's that has run YOUNG_MS counts none.
+ * What a start counts of a started job's growth still to come (`jobGrowth`):
+ * under the young rule (ADMISSION_RULE), none once a job other than a
+ * landing's has run YOUNG_MS.
+ */
+export function countedJobGrowth(job: StartedJob, host: Pick<HostObservations, "wallNow">, charge: number): number {
+  const age = jobAge(job, host.wallNow());
+  return ADMISSION_RULE === "forecast" || job.rank === "landing" || age < YOUNG_MS ? jobGrowth(job, charge, age) : 0;
+}
+
+/**
+ * Every live started job's growth still to come in `dir` (`countedJobGrowth`).
+ * A job whose charge cannot be read counts its whole peak; a job its disk
+ * pause holds back counts none (`pauseForDisk`).
  */
 export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupCharge" | "processCharge" | "wallNow">,
   isAlive: (owner: ProcessIdentity) => boolean = alive): AdmittedGrowth[] {
   return readStarted(dir, isAlive).map(job => {
     const charge = measuredCharge(job.measure, host);
     const part = largestPart(job.parts);
-    // The young rule: a job past YOUNG_MS counts nothing more; a landing's keeps its envelope's figure.
-    const counts = ADMISSION_RULE === "forecast" || job.rank === "landing" || jobAge(job, host.wallNow()) < YOUNG_MS;
-    const bytes = counts ? effectiveJobGrowth(dir, job, host, charge).bytes : 0, pause = readDiskPauses(dir, job.id, isAlive)[0];
+    const bytes = countedJobGrowth(job, host, charge), pause = readDiskPauses(dir, job.id, isAlive)[0];
     return { id: job.id, what: job.what, rank: job.rank, bytes: pause ? 0 : bytes, chargeBytes: charge, mostBytes: Math.max(charge, job.sampledPeak ?? 0), ...(job.borrowed ? { borrowed: job.borrowed } : {}),
       ...(part ? { part } : {}), ...(job.decided ? { decided: job.decided } : {}),
       ...(pause ? { diskPause: { what: pause.what, since: pause.since, heldBytes: bytes } } : {}) };
@@ -1215,7 +1153,7 @@ export function lockLine(dir: string): FileLock | null {
 // The log.
 // ---------------------------------------------------------------------------
 
-export type LogRecord = { version: typeof LOG_VERSION; kind: "start" | "run-peak" | "landing-pressure" | "oom-retry" | "evicted" | "evict-skipped" | "job-run" | "rust-test-forecast-miss" | "nested-forecast-miss"; at: string } & Record<string, unknown>;
+export type LogRecord = { version: typeof LOG_VERSION; kind: "start" | "run-peak" | "landing-pressure" | "oom-retry" | "evicted" | "evict-skipped" | "job-run"; at: string } & Record<string, unknown>;
 
 const unwritable = new Set<string>();
 
@@ -1288,10 +1226,6 @@ export function landingEnvelope(dir: string): { bytes: number; peaks: LandingPea
 /** The OOM retries in `dir`'s log since `sinceMs` (wall clock), newest first: `admit.ts --status` shows them. */
 export function recentOomRetries(dir: string, sinceMs: number): LogRecord[] {
   return recentRecords(dir, "oom-retry", sinceMs);
-}
-
-export function recentRustTestForecastMisses(dir: string, sinceMs: number): number {
-  return recentRecords(dir, "rust-test-forecast-miss", sinceMs).length;
 }
 
 function recentRecords(dir: string, kind: LogRecord["kind"], sinceMs: number): LogRecord[] {

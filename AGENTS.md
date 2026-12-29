@@ -474,8 +474,8 @@ An oracle test's supplied canonical environment is already sealed with
   line's log gives every admit.ts run's time (`job-run`). A job started
   inside another (`NTS_MACHINE_JOB` set: a gate step's tools, an admit.ts
   command) starts at once, with no ticket, after the line verifies the live
-  parent measures it. The parent's growth is the larger of its own remaining
-  growth and the sum of its children's remaining growth. A gate step is bounded only
+  parent measures it, and adds nothing to the parent's growth: the parent's
+  key peak was measured with its children inside it. A gate step is bounded only
   against runaways: at twice its measured peak, or half the machine when never
   measured. If the machine itself runs out, the kernel kills the full check's
   ordinary work first, then agents' (admit.ts ranks yours), then a culprit

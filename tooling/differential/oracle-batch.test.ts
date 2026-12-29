@@ -84,7 +84,6 @@ if(mode==='pressure'){
     });
     const [remaining]=lineStatus(env).started;
     assert.equal(remaining.id,outer.id);
-    assert.equal(remaining.nested_excess_bytes,0);
   }finally{outer.release();await outer.closed;}
   const verdict=JSON.parse(readFileSync(process.env.NTS_GATE_STEP_RESULT));
   assert.equal(verdict.kind,'memory-pressure');assert.equal(verdict.verdict,'INSTRUMENT');

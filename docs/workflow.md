@@ -3189,13 +3189,14 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. A parent's row shows any nested excess over its own remaining growth.
+  it. A started row's growth still to come is what a start counts for it
+  now (`countedJobGrowth`).
   Live CPU tickets waiting outside the memory line appear under `waiting for
   measurement CPUs`. A ticket that is also waiting for memory appears in the
   memory line alone. A dead ticket owner drops out of status, and CPU tickets
   carry no forecast. It names each job peak a history keeps above the
   machine's memory, which forecasts ignore. `--json` prints the same in a
-  `kind: "memory"` envelope at version 12 (`impossible_peaks`), with the CPU waiters in `measurement_waiting`. A line row
+  `kind: "memory"` envelope at version 13, with the CPU waiters in `measurement_waiting`. A line row
   carries its `arrived` time (its place's, which a resume keeps), the time
   it has waited since it entered the line itself (`waited_s`), and the
   started job it `resumes` after a disk wait (or null); a started row carries its `disk_pause` (what waits, since
@@ -3205,8 +3206,7 @@ the tooling strict checker owns the source's type checking.
   serialized field requires a version bump. Charges and the one-level listing
   come through `HostObservations` (`cgroupCharge`, `cgroupChildren`); a missing
   observation is printed by name in place of the census. A gate run is
-  measured as its run slice. The status shows the last day's Rust test
-  forecast miss count beside the OOM retries.
+  measured as its run slice.
 - **Heavy work starts through the machine's one line**
   (`tooling/gate/live-admission.ts`, in `~/.cache/nts-gate/admission-trial`).
   Nothing is reserved or held for a job; the line decides when it starts.
@@ -3276,14 +3276,10 @@ the tooling strict checker owns the source's type checking.
     landing's build starts) starts at once with no ticket if the same line
     still has a live start whose measure contains it. A rejected identity is
     named and the job goes through ordinary admission in its own line.
-    Sibling claims publish and release under the line lock. The line counts
-    the larger of the parent's own remaining growth and the sum of the
-    children's remaining growth as one started job. It applies the same
-    calculation at each measured scope, taking the maximum for claims on
-    the same meter and adding growth from disjoint child scopes. When the sum exceeds
-    the parent's forecast, the demand is logged as a `nested-forecast-miss`;
-    it never joins the parent's key history, which records only what the
-    parent's sampler measured (its children run inside its measure). A key's
+    Sibling claims publish and release under the line lock. A claim adds
+    nothing to the parent's growth: the parent's key peak was measured with
+    its children inside its measure, and its key history records only what
+    its sampler measured. The claims are read only for the rule below. A key's
     peak describes one job of it. One keyed job inside a started job of its
     own key is that job's own work (an oracle entry executing itself again,
     or its re-entry inside that, however deep): it claims no growth. A second
@@ -4857,6 +4853,16 @@ death; an absent timestamp remains explicit after forced termination.
   largest growth whole and the others' at a share waits for eviction
   ([log](records/notebooks/decisions-log.md#a-long-runs-own-holding-bounds-its-growth-12-29)).
 
+- **A nested claim adds nothing to its parent's growth; a key's peak is
+  still borrowed from another tree** (12-29). The parent's key peak was
+  measured with its children inside it, and in the replay of 12-26 to 12-29
+  the children's sum changed agents' waiting by under 0.1%; the claims stay
+  only to refuse a second job of the parent's key. Counting a key its tree
+  never measured as unmeasured, in place of the machine's largest peak, cut
+  agents' waiting a further 5% but left a moment with 0.4 GiB available, so
+  the borrowing stays
+  ([log](records/notebooks/decisions-log.md#a-nested-claim-adds-nothing-to-its-parents-growth-12-29)).
+
 - **Only young jobs count, and a short machine evicts an agent's job**
   (12-29). A start counts the growth of jobs younger than three minutes; the
   eviction watch stops the newest admit.ts job of the full check's rank,
@@ -4887,8 +4893,7 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#a-step-is-forecast-by-its-whole-peak-at-full-width-12-18)).
 
 - **A key's history holds only measured peaks of one job of the key**
-  (12-25). A nested demand above its parent's forecast is logged, never
-  recorded; one keyed job inside a started job of its own key is that job's
+  (12-25). A nested demand is never recorded as its parent's peak; one keyed job inside a started job of its own key is that job's
   own work and claims nothing, and a second concurrent one is refused; a
   peak above the machine's memory is refused at record and ignored when read.
   A tree that has not rebased onto this still records forecasts until it does

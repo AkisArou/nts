@@ -835,38 +835,6 @@ export function writeCostHistory(file: string, observed: {
   }
 }
 
-/**
- * Removes from the history in `file`, under its lock, each job observation
- * `drop` names (by key, its place among the key's kept peaks, and its bytes),
- * keeps every other row, and publishes the result atomically; a key left with
- * no observation leaves the history. Only this revision's history is written:
- * an older version's file is refused by name. Returns the observations
- * removed, or why nothing was.
- */
-export function forgetJobPeaks(file: string, drop: (key: string, index: number, peak: number) => boolean):
-  { removed: { key: string; index: number; peak: number }[] } | { refused: string } {
-  if (basename(file) !== COST_HISTORY_NAME) return { refused: `${file} is not a ${COST_HISTORY_NAME} history` };
-  const unlock = lockHistory(file);
-  if (unlock === null) return { refused: `${file} stayed locked for ${LOCK_WAIT_SECONDS} s` };
-  try {
-    if (!existsSync(file)) return { refused: `${file} is gone` };
-    const current = readCostHistory(file, () => {});
-    if (current.unsupportedVersion) return { refused: current.unsupportedVersion.message };
-    if (current.invalidHistory) return { refused: current.invalidHistory };
-    const removed: { key: string; index: number; peak: number }[] = [], jobs = new Map<string, JobPeaks>();
-    for (const [key, row] of current.jobs) {
-      const kept = row.observations.filter(({ peak }, index) => {
-        if (!drop(key, index, peak)) return true;
-        removed.push({ key, index, peak });
-        return false;
-      });
-      if (kept.length) jobs.set(key, { basis: row.basis, observations: kept });
-    }
-    if (removed.length) publishCostHistory(file, { ...current, jobs });
-    return { removed };
-  } finally { unlock(); }
-}
-
 /** Called only while the history's existing flock is held. */
 function publishCostHistory(file:string,history:Pick<CostHistory,"steps"|"jobs"|"rustTests"|"rustTestCharges"|"rustTestArchiveSeeded">):void{
   assertWritableState(file,COST_HISTORY_VERSION);

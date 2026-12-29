@@ -31,7 +31,7 @@ import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {ownMemory, type OwnMemory} from "./test-memory.ts";
 import {oomRank,OOM_SCORE} from "./ranks.ts";
-import {LINE_DIR, lineDir, lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
+import {LINE_DIR, lineDir, lineView, LOG_DIR, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
 const fixtureBaseline=(text:string)=>text.split('\n').map(line=>line&&!line.startsWith('#')&&line.split('\t').length===4?line+'\t'+STEP_CPU_MEASURE:line).join('\n');
@@ -370,7 +370,6 @@ fi
   const admissions = [...actual.stderr.matchAll(/^-- ([a-z-]+) started /gm)].map(match => match[1]);
   assert.deepEqual(admissions, ["typescript-oracles", "tests", "typescript-c"], "measured CPU work takes precedence over the committed baseline");
   assert.match(actual.stderr, /Rust test forecast miss: width 1, forecast 134217728 B, actual 268435456 B, targets compiler\/core\/src\/lib\.rs/);
-  assert.equal(recentRustTestForecastMisses(memory.NTS_MEMORY_LEDGER, 0), 1);
   assert.equal(readFileSync(join(gate, "times.tsv"), "utf8"), baseline, "scheduling must never rewrite timing-verdict baselines");
   // Only a canonical run writes the history (run.mjs); this test's run is
   // canonical alone and not inside a gate, whose variables make it an experiment.
