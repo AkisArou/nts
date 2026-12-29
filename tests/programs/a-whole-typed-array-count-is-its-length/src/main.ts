@@ -4,6 +4,8 @@
 // expect-ir: all: no call.extern(nts_to_index) in ofAnArgumentsLength
 // expect-ir: all: no call.extern(nts_to_index) in ofASum
 // expect-ir: all: no call.extern(nts_to_index) in overABuffer
+// expect-ir: all: no array.get.checked in ofAParameter#whole
+// expect-ir: all: no array.get.checked in ofAnArgumentsLength
 // expect-ir: all: no array.get.checked in ofAConstant
 // expect-ir: all: no array.get.checked in ofALength
 // expect-ir: all: no array.set.checked in ofALength

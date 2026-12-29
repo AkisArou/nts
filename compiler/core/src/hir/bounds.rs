@@ -543,7 +543,9 @@ fn provably_in_bounds(
     guards_hold
         && analysis.guarded_by(at, index, |candidate| {
             names_the_length_of(func, reads, readers, growable, array, candidate)
-                && stale.holds(func, at, widened_from(func, candidate), array)
+                // Of the first read of it, which came before the array was made
+                // where the length is the count it was made with.
+                && stale.holds(func, at, reads.read(widened_from(func, candidate)), array)
         })
 }
 
@@ -574,7 +576,8 @@ pub(super) fn slot_index(analysis: &Analysis, at: BlockId, index: ValueId) -> Op
 /// runtime helper that changes one ([`super::changes_array_length`]), and any
 /// call that can run code -- the program's own, a closure's, a method's, the
 /// host's, or a runtime helper not known to run none. A helper that stores
-/// nothing ([`super::runtime::stores_nothing`]), and an array helper that runs
+/// nothing ([`super::runtime::stores_nothing`]) or only makes a buffer or a view
+/// ([`super::runtime::makes_a_view_or_buffer`]), and an array helper that runs
 /// no other code ([`super::keeps_field_borrows`]) and changes no length, leave
 /// it. For an array this matters only where some array in the program can
 /// change length at all ([`super::arrays_can_grow`]); where none can, a length
@@ -596,7 +599,9 @@ pub(super) fn may_move_a_length(kind: &OpKind) -> bool {
             ..
         } => {
             super::changes_array_length(name, args)
-                || !(super::runtime::stores_nothing(name) || super::keeps_field_borrows(name))
+                || !(super::runtime::stores_nothing(name)
+                    || super::runtime::makes_a_view_or_buffer(name)
+                    || super::keeps_field_borrows(name))
         }
         OpKind::Call { .. }
         | OpKind::Await { .. }
@@ -708,8 +713,8 @@ impl Reads {
 /// Whether a value *is* this array's length, however it is spelled.
 ///
 /// `Length(a)` is the obvious spelling. The other one is the value `a` was
-/// allocated with, which is the same number and is the one actually compared
-/// against in the shape `xs.map(f)` lowers to:
+/// allocated with, or a later read of the same number, which is the one actually
+/// compared against in the shape `xs.map(f)` lowers to:
 ///
 /// ```text
 /// n = Length(xs); ys = ArrayNew(n); for (i = 0; i < n; i++) { ys[i] = ... }
@@ -752,14 +757,13 @@ fn names_the_length_of(
     }
     // The count a view was made with is its length, as an array's is. What
     // moves its buffer after the count was read is [`StaleLengths`]'s to find.
-    if super::views::made_length(func, array)
-        .is_some_and(|length| widened_from(func, length) == candidate)
-    {
+    let is_candidate = |length| reads.read(widened_from(func, length)) == reads.read(candidate);
+    if super::views::made_length(func, array).is_some_and(is_candidate) {
         return true;
     }
     matches!(
         func.values[array.0 as usize].kind,
-        OpKind::ArrayNew { length, .. } if length == candidate
+        OpKind::ArrayNew { length, .. } if is_candidate(length)
     ) && super::allocated_length_is_exact(func, readers, array, growable)
 }
 

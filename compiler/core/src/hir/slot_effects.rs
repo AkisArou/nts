@@ -128,7 +128,9 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
                     |inside: fn(&HirType) -> bool| args.iter().any(|arg| inside(type_of(arg)));
                 if around.exit.terminates(kind) {
                     Effect::Nothing
-                } else if super::runtime::leaves_slots_untouched(name, around.foreign_counts) {
+                } else if super::runtime::leaves_slots_untouched(name, around.foreign_counts)
+                    || super::runtime::makes_a_view_or_buffer(name)
+                {
                     if handed(can_look_into) {
                         Effect::LoadsThrough
                     } else {
@@ -1009,7 +1011,10 @@ mod tests {
         );
         let untouched: Vec<&str> = super::super::runtime::helper_names()
             .filter(|name| reaching.contains(name))
-            .filter(|name| super::super::runtime::leaves_slots_untouched(name, false))
+            .filter(|name| {
+                super::super::runtime::leaves_slots_untouched(name, false)
+                    || super::super::runtime::makes_a_view_or_buffer(name)
+            })
             .collect();
         assert!(
             untouched.is_empty(),

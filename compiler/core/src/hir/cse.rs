@@ -683,22 +683,24 @@ fn apply(func: &mut Func, plans: Vec<Plan>) -> usize {
     rename(func, &replaced)
 }
 
-/// Which reads of a module binding or a field load what an earlier one did.
+/// Which reads of a module binding, a field or an array's length load what an
+/// earlier one did.
 ///
 /// **Two reads of one slot are two values.** `for (let k = 0; k <
 /// out.length; k++) h += out.charCodeAt(k)` over a module-scope `out` reads
 /// the binding for the bound and again for the unit, and a bound proved of
 /// the first says nothing about the second unless something says the two are
 /// one string. A field read twice off one object is the same question
-/// (`this.bodies.length`, then `this.bodies[i]`). [`super::bounds`] asks it,
-/// and this answers.
+/// (`this.bodies.length`, then `this.bodies[i]`), and so is a length:
+/// `new Float64Array(xs.length)` walked while `i < xs.length` reads it for the
+/// count and on every round. [`super::bounds`] asks it, and this answers.
 ///
 /// A read is answered by an identical one made before it on every path, with
 /// nothing between that may store the slot ([`SlotEffects`]):
 ///
 /// - a store to that binding, or to a field whose storage the read's may
 ///   share (a store through a base layout lands in every layout sharing its
-///   prefix);
+///   prefix), or, for a length, anything that may resize an array;
 /// - a call into the program, or a dispatch, whose callee's closure may store
 ///   that binding or that field's storage;
 /// - a closure call, a native function, or a runtime helper that may store,
@@ -730,11 +732,13 @@ pub(super) fn same_slot_reads(func: &Func, effects: &SlotEffects) -> FxHashMap<V
 }
 
 /// A slot a read loads: a module binding, or a field of one object, with the
-/// type the read answers in.
+/// type the read answers in; or the length of one array, which is one number in
+/// whatever type it is read.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Slot {
     Global(u32, HirType),
     Field(ValueId, u32, HirType),
+    Length(ValueId),
 }
 
 fn slot_of(func: &Func, op: ValueId) -> Option<Slot> {
@@ -742,6 +746,7 @@ fn slot_of(func: &Func, op: ValueId) -> Option<Slot> {
     match value.kind {
         OpKind::GlobalGet(global) => Some(Slot::Global(global, value.ty.clone())),
         OpKind::FieldGet { object, field } => Some(Slot::Field(object, field, value.ty.clone())),
+        OpKind::Length(array) => Some(Slot::Length(array)),
         _ => None,
     }
 }
@@ -783,6 +788,7 @@ impl Slots {
         slots.sort_by_key(|slot| match slot {
             Slot::Global(global, _) => (0, *global, 0),
             Slot::Field(object, field, _) => (1, object.0, *field),
+            Slot::Length(array) => (2, array.0, 0),
         });
         let index = slots
             .iter()
@@ -804,6 +810,7 @@ impl Slots {
             .map(|slot| match slot {
                 Slot::Global(global, _) => slot_effects::Key::Global(*global),
                 Slot::Field(object, field, _) => effects.field(func, *object, *field),
+                Slot::Length(_) => slot_effects::Key::Extent,
             })
             .collect();
         let blocks = func.blocks.len();

@@ -4891,6 +4891,17 @@ pub(super) fn leaves_slots_untouched(name: &str, foreign_counts: bool) -> bool {
             && memory_effect(name).is_some_and(MemoryEffect::may_call_host_key_methods))
 }
 
+/// Helpers that allocate a buffer, or a view over the buffer they are handed,
+/// and write nothing else: no slot of the program, no release, and none of its
+/// code. Not [`stores_nothing`], because the view keeps the buffer it was
+/// handed.
+pub(super) fn makes_a_view_or_buffer(name: &str) -> bool {
+    matches!(
+        name,
+        "nts_buffer_new" | "nts_buffer_new_resizable" | "nts_view_new"
+    )
+}
+
 /// The native stack checks. Each reads the stack pointer and its thread's
 /// limit, which it measures on its first call; the one for an uncaught
 /// overflow prints and ends the process past it, as `nts_refused` does.
