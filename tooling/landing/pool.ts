@@ -53,8 +53,7 @@ import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 // once nothing uses it and nothing is left in it.
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { deleteBranch, revParse, sharedCheckout, worktrees, type BranchOutcome, type Git, type GitResult, type Worktree } from "./git.ts";
 import { linkTree } from "../inputs/linker.ts";
@@ -66,6 +65,8 @@ import type {HostObservations} from '../gate/host-observations.ts';
 import {describeReclamation,type TrashEntry,type ReclaimReport} from '../gate/disk-reclamation.ts';
 import {workerPresence,writeWorkerPresence,assertWorkerPresenceWritable,removeWorkerPresence,migrateWorkerPresence,migrationPending,type WorkerPresence} from './pool-presence.ts';
 import {GateResource} from '../gate/gate-resource.ts';
+import {ADDED_FROM,poolAt,poolFolders,treeName,treePath,POOL_HOME,type PoolFolders} from '../gate/pool-folders.ts';
+export {POOL_HOME,isPoolTree} from '../gate/pool-folders.ts';
 
 const GB = 2 ** 30, HOUR = 3_600_000, DAY = 24 * HOUR;
 /** Where a branch is marked for checkout and local ref cleanup at the landed commit. */
@@ -221,15 +222,15 @@ export function duTarget(tree: string): number | null {
   return bytes;
 }
 
-/** The pool trees Git registers (numbered direct children of `dir`): the
- * trees whose gate-run receipts may attribute an unreadable process. */
-export function registeredRunTrees(dir:string,registered:readonly {path:string}[]):string[]{
-  const root=resolve(dir);
-  return registered.map(row=>resolve(row.path)).filter(path=>path.startsWith(root+'/')&&/^[1-9][0-9]*$/.test(path.slice(root.length+1)));
+/** The pool's trees that Git registers: those whose gate-run receipts may
+ * attribute an unreadable process. */
+export function registeredRunTrees(pool:PoolFolders,registered:readonly {path:string}[]):string[]{
+  return registered.map(row=>resolve(row.path)).filter(path=>treeName(pool,path)!==null);
 }
 
 /** A pool operation observes repository and ownership state through these ports. */
 export type PoolEffects = {
+  folders: typeof poolAt;
   run: typeof run;
   runStatusGit: typeof runStatusGit;
   worktrees: typeof worktrees;
@@ -252,7 +253,7 @@ export type PoolEffects = {
 };
 
 const livePoolEffects: PoolEffects = {
-  run, runStatusGit, worktrees, revParse, deleteBranch, list:readdirSync, exists:existsSync, mtime:path=>statSync(path).mtimeMs,
+  folders:poolAt, run, runStatusGit, worktrees, revParse, deleteBranch, list:readdirSync, exists:existsSync, mtime:path=>statSync(path).mtimeMs,
   clock:Date.now, capacity: options=>new DiskCapacity(options),
   pin: (path,create)=>TreePin.open(path,create), treeResource:path=>GateResource.tryAcquire(path),
   completedBuild, presence:workerPresence, assertPresenceWritable:assertWorkerPresenceWritable, writePresence:writeWorkerPresence,
@@ -260,16 +261,16 @@ const livePoolEffects: PoolEffects = {
 };
 
 export class Pool {
-  readonly dir: string; readonly git: Git; readonly inputs: Inputs; readonly remote: string | null;
+  readonly dir: string; readonly folders: PoolFolders; readonly git: Git; readonly inputs: Inputs; readonly remote: string | null;
   private readonly effects: PoolEffects;
   readonly capacity:DiskCapacity;private readonly users:(tree:string,ownPin?:TreePin,runTrees?:readonly string[])=>TreeUser[];private readonly target: (tree: string) => number | null;
   constructor(dir: string, git: Git, inputs: Inputs = () => {}, options: PoolOptions = {}) {
-    this.dir = resolve(dir); this.git = git; this.inputs = inputs; this.remote = options.remote === undefined ? "origin" : options.remote;
     this.effects=options.effects??livePoolEffects;
-    this.capacity=this.effects.capacity({env:git.env,host:options.host,pool:{dir:this.dir,git},reclamation:options.reclamation});
+    this.folders = this.effects.folders(dir); this.dir = this.folders.dir; this.git = git; this.inputs = inputs; this.remote = options.remote === undefined ? "origin" : options.remote;
+    this.capacity=this.effects.capacity({env:git.env,host:options.host,pool:{...this.folders,git},reclamation:options.reclamation});
     this.target = options.targetBytes ?? duTarget;
     const users=options.users??((tree:string,ownPin?:TreePin,runTrees?:readonly string[])=>treeUsers(tree,{
-      ...options.processes,self:undefined,ownPin,runTrees:runTrees??registeredRunTrees(this.dir,this.effects.worktrees(this.git)),
+      ...options.processes,self:undefined,ownPin,runTrees:runTrees??registeredRunTrees(this.folders,this.effects.worktrees(this.git)),
     }));
     this.users=(tree,ownPin,runTrees)=>{
       try{const pins=TreePin.users(tree,ownPin);return pins.length?pins:users(tree,ownPin,runTrees);}
@@ -282,8 +283,10 @@ export class Pool {
   }
 
   private names(): string[] {
-    try { return this.effects.list(this.dir).filter(name => /^[1-9][0-9]*$/.test(name)).sort((a, b) => Number(a) - Number(b)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    return poolFolders(this.folders).flatMap(folder => {
+      try { return this.effects.list(folder).filter(name => treeName(this.folders,join(folder,name)) !== null); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    }).sort((a, b) => Number(a) - Number(b));
   }
   /** When the tree's HEAD last moved: its reflog's newest entry, else its HEAD file's change. */
   private movedAt(path: string): number | null {
@@ -311,7 +314,7 @@ export class Pool {
   private checkouts(names:string[],worktrees=this.effects.worktrees(this.git)) {
     const registered = new Map(worktrees.map(t => [resolve(t.path), t]));
     return names.map(name=>{
-      const path=join(this.dir,name),tree=registered.get(path);
+      const path=treePath(this.folders,name),tree=registered.get(path);
       const checkout=tree&&this.effects.exists(join(path,'.git'))?tree:undefined;
       return {name,path,checkout,branch:checkout?.branch??null,presence:this.effects.presence(path,tree?.branch??null)};
     });
@@ -352,7 +355,7 @@ export class Pool {
     const main = this.effects.revParse(this.git, "refs/heads/main"), landed = this.landed();
     const registered = this.effects.worktrees(this.git);
     const rows = this.checkouts(this.names(),registered);
-    const runTrees = registeredRunTrees(this.dir,registered);
+    const runTrees = registeredRunTrees(this.folders,registered);
     const observe = async (row:Checkout):Promise<PoolTree<string[]|null>> => {
       const {path,checkout:tree,presence} = row;
       if (!tree) return { ...missingCheckout(row), changes: null };
@@ -388,12 +391,18 @@ export class Pool {
   /** Each tree, with its target measured. */
   measured<T extends PoolTree>(trees: readonly T[]): MeasuredTree<T>[] { return trees.map(t => ({ ...t, targetBytes: this.target(t.path) })); }
 
-  /** Whether the disk can host one more tree (`Room`): statfs only. */
-  room(): Room { return roomOf(this.capacity.reading(this.dir)); }
+  /** The folder the next new tree goes in: the added one while its disk is above its floor, else the home. */
+  private newFolder(): string {
+    const {dir,added}=this.folders;
+    return added!==undefined&&this.capacity.reading(added).admitted?added:dir;
+  }
+  /** Whether a disk can host one more tree (`Room`): statfs only. */
+  room(): Room { return roomOf(this.capacity.reading(this.newFolder())); }
   /** A take's disk admission: below the floor, reclamation runs once to the
    * high watermark; still below it, `PoolFull` refuses before anything changed. */
-  private admit(previous?:ReclaimReport|null):void{
-    const {reading,reclamation}=previous===undefined?this.capacity.paced(this.dir).read():{reading:this.capacity.reading(this.dir),reclamation:previous};
+  private admit(tree:string,previous?:ReclaimReport|null):void{
+    const folder=dirname(tree);
+    const {reading,reclamation}=previous===undefined?this.capacity.paced(folder).read():{reading:this.capacity.reading(folder),reclamation:previous};
     if(!reading.admitted){const room=roomOf(reading);throw new PoolFull({...room,why:room.why+describeReclamation(reclamation)});}
   }
 
@@ -418,18 +427,18 @@ export class Pool {
 
   /** A new tree, detached at main, with its inputs, when the disk can host it. */
   private grow(name: string,ownPin?:TreePin): void {
-    const path=join(this.dir,name);
+    const path=treePath(this.folders,name);
     if(!ownPin)return this.pinned(path,true,pin=>this.grow(name,pin));
-    const room=this.room();
+    const room=roomOf(this.capacity.reading(dirname(path)));
     if (!room.ok) throw new PoolFull(room);
     this.checked(["worktree", "add", "-q", "--detach", path, "refs/heads/main"], this.git.root);
     this.inputs(path);
   }
-  /** The lowest number with no folder and no registered tree. */
-  private nextName(): string {
+  /** The lowest number of `folder` with no folder and no registered tree. */
+  private nextName(folder: string): string {
     const registered = new Set(this.effects.worktrees(this.git).map(t => resolve(t.path)));
-    for (let n = 1; ; n++) {
-      const path=join(this.dir,String(n));
+    for (let n = folder === this.folders.added ? ADDED_FROM : 1; ; n++) {
+      const path=treePath(this.folders,String(n));
       if (!this.effects.exists(path) && !registered.has(path) && !this.effects.presence(path,null)) return String(n);
     }
   }
@@ -445,8 +454,10 @@ export class Pool {
   }
 
   /**
-   * A tree on `branch`: the task's own if it holds one; else a free tree,
-   * warm first; else a new one, when the disk can host it (`PoolFull` when it
+   * A tree on `branch`: the task's own if it holds one; else a free tree in
+   * the folder new trees go in, warm first; else a new one there. So trees in
+   * the home are taken again only while the added folder's disk is full, and
+   * otherwise go idle and are removed by the upkeep. A new one is made when the disk can host it (`PoolFull` when it
    * cannot). The task's branch is checked out if it exists, else made at the
    * newest main. While a gate run or reclamation holds the chosen tree's
    * resource lock, `TreeInUse` refuses before anything changes. A task whose
@@ -473,14 +484,15 @@ export class Pool {
         }
         const elsewhere=this.effects.worktrees(this.git).find(tree=>tree.branch===branch);
         if(elsewhere)throw new Error(`${branch} is checked out in ${elsewhere.path}, outside the pool`);
-        const candidate=trees.filter(tree=>tree.state==='free'&&!unavailable.has(tree.name))
+        const folder=this.newFolder();
+        const candidate=trees.filter(tree=>tree.state==='free'&&!unavailable.has(tree.name)&&dirname(tree.path)===folder)
           .sort((a,b)=>compatible(b,this.effects.completedBuild)-compatible(a,this.effects.completedBuild)||Number(a.name)-Number(b.name))
           .find(tree=>this.observeUsers(tree).state==='free');
-        const name=candidate?.name??this.nextName();
-        const path=join(this.dir,name),lock=this.treeLock(path);
+        const name=candidate?.name??this.nextName(folder);
+        const path=treePath(this.folders,name),lock=this.treeLock(path);
         try{
           const result=this.pinned(path,true,pin=>{
-            this.admit(previous);
+            this.admit(path,previous);
             const exists=this.effects.run(this.git,['rev-parse','--verify','--quiet',`refs/heads/${branch}`],this.git.root).status===0;
             const observed=this.inventory([name])[0]!;
             if(candidate){
@@ -523,8 +535,9 @@ export class Pool {
    * floor; the task's own tree is protected. */
   private prepareAdmission(branch:string):ReclaimReport|null{
     const tree=this.taskTree(this.inventory(),branch);
-    if(this.capacity.reading(this.dir).admitted)return null;
-    return this.capacity.reclaim(this.dir,tree?[{root:tree.path,target:join(tree.path,'target')}]:[]);
+    const folder=tree?dirname(tree.path):this.newFolder();
+    if(this.capacity.reading(folder).admitted)return null;
+    return this.capacity.reclaim(folder,tree?[{root:tree.path,target:join(tree.path,'target')}]:[]);
   }
   /** Trash retains disk bytes until reclamation drains it. Status never deletes. */
   trash():TrashEntry[]{return this.capacity.trash();}
@@ -576,7 +589,7 @@ export class Pool {
     // A detached or landed hold resumes only once no gate run or reclamation
     // holds its resource: either may be using or removing its output.
     const lock=this.treeLock(tree.path);
-    try{this.admit(previous);publish();}finally{lock.close();}
+    try{this.admit(tree.path,previous);publish();}finally{lock.close();}
     if(tree.state==='landed')this.forget(branch);
   }
   private publishPresence(path:string,branch:string,state:WorkerPresence['state']):void{
@@ -824,8 +837,6 @@ export class Pool {
 export function linkInputs(root: string): Inputs {
   return tree => linkTree(tree, "work", root);
 }
-
-export const POOL_HOME = join(homedir(), ".cache/nts-pool");
 
 const gb = (bytes: number) => `${(bytes / GB).toFixed(1)} GB`;
 /** "pid 123 zsh (its working directory) uses it", "... use it". */

@@ -2369,8 +2369,15 @@ the tooling strict checker owns the source's type checking.
   branch, on the machine and on GitHub, and resets the task's worktree to the
   newest `main` for the next task. An agent rewrites its one branch; it does
   not keep rounds of it (`-r2`, `-before`, `-fold`).
-- **Where things live:** the pool is `~/.cache/nts-pool/<n>`
-  (`node tooling/landing/pool.ts status`); the landing check keeps
+- **Where things live:** the pool's home is `~/.cache/nts-pool`
+  (`node tooling/landing/pool.ts status`), with its records and trees 1 to
+  100. On a machine with a second disk, the home's `new-trees` file names a
+  folder there (`/mnt/nts-data/nts-pool` on this one). New trees go in it,
+  numbered from 101, and `take` hands out a free tree there first. It uses
+  the home again only while that disk is below its floor, so free trees in
+  the home go idle and the upkeep removes them. A held tree never moves,
+  because its task finds it by its path
+  (`tooling/gate/pool-folders.ts`). The landing check keeps
   `~/.cache/nts-landing/{tree,target,runs}`; the full check keeps
   `~/.cache/nts-full-check/` for the installed supervisor, the controller
   child and measurement source trees, the gate's tree and target, the

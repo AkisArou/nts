@@ -163,7 +163,7 @@ async function prove({ root, common, tree, sha, main, mode, args }: Submission, 
   const note = replayed ? `replay of ${short(sha)} onto main ${short(main)} as ${short(tip)}`
     : onMain ? `${short(sha)}, on main already (its own change)` : `${short(sha)} on current base ${short(main)}`;
   const paths = git.changedPaths(repo, base, tip);
-  if (!pool.registeredRunTrees(pool.POOL_HOME, [{ path: tree }]).length) return notRun(mode, `they run in a task's pool tree; ${tree} is not one`);
+  if (!pool.isPoolTree(tree)) return notRun(mode, `they run in a task's pool tree; ${tree} is not one`);
   const resource = resources.GateResource.tryAcquire(`${tree}.lock`);
   if (!resource) return notRun(mode, `cannot acquire the tree resource lock for ${tree}`);
   const abort = new AbortController();

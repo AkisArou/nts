@@ -29,6 +29,7 @@ import {describeReclamation,diskTrash,poolReclaimTargets,reclaimDisk,observedRec
 import {declaredTargets,readKeep} from '../full-check/keep.ts';
 import {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 import {diskPauseHook} from './live-admission.ts';
+import {poolAt,treeName,POOL_HOME,type PoolFolders} from './pool-folders.ts';
 
 export const DISK_CAPACITY='NTS_DISK_CAPACITY';
 const GiB=2**30;
@@ -54,7 +55,7 @@ type TemporaryDiskWaits={version:1;waits:TemporaryDiskWait[]};
 export type DiskWaitRecord={readonly id:string;update(reading:DiskReading):void;end():void};
 /** An admitted temporary: its owner and request. It holds no bytes. */
 export type TemporaryDiskLease=Readonly<{id:string;pid:number;identity:string;path:string;bytes:number}>&{release():void};
-export type PoolCapacitySource={dir:string;git:Git};
+export type PoolCapacitySource=PoolFolders&{git:Git};
 export type DiskUpkeep=Pick<ReclaimReport,'removed'|'kept'>;
 type DiskMaintenance={before:number;keep:number};
 type ProtectedDiskRoot={root:string;target:string};
@@ -78,10 +79,10 @@ function poolSource(env:NodeJS.ProcessEnv):PoolCapacitySource|null {
     const row=JSON.parse(readFileSync(packet,'utf8')) as {version:number;pool: {dir:string;root:string}|null};
     assertStateVersion(row,1,packet);
     if(row.version!==1||!('pool' in row))throw Error('invalid disk capacity capability: '+packet);
-    return row.pool===null?null:{dir:resolve(row.pool.dir),git:{root:row.pool.root,env}};
+    return row.pool===null?null:{...poolAt(row.pool.dir),git:{root:row.pool.root,env}};
   }
   if(env[FIXTURE_ENVIRONMENT]!==undefined)throw Error('fixture has no '+DISK_CAPACITY+' capability');
-  return {dir:join(homedir(),'.cache/nts-pool'),git:{root:fileURLToPath(new URL('../..',import.meta.url)),env}};
+  return {...poolAt(POOL_HOME),git:{root:fileURLToPath(new URL('../..',import.meta.url)),env}};
 }
 
 /** How often a waiting admission reclaims again: what reclamation may take
@@ -104,10 +105,10 @@ export class DiskCapacity {
     if(env[FIXTURE_ENVIRONMENT]!==undefined&&env[DISK_CAPACITY]===undefined)throw Error('fixture has no '+DISK_CAPACITY+' capability');
     this.host=options.host??hostObservations(env);this.env=env;
     this.pool=options.pool===undefined?poolSource(env):options.pool;
-    const home=this.pool?this.pool.dir:env[DISK_CAPACITY]?dirname(env[DISK_CAPACITY]):join(homedir(),'.cache/nts-pool');
+    const home=this.pool?this.pool.dir:env[DISK_CAPACITY]?dirname(env[DISK_CAPACITY]):POOL_HOME;
     this.waitStateFile=this.pool?join(this.pool.dir,'.disk-waits.json'):env[DISK_CAPACITY]?env[DISK_CAPACITY]+'.waits.json':join(home,'.disk-waits.json');
     // A private/fixture pool cannot discover the account's service trees.
-    const services=this.pool?.dir===join(homedir(),'.cache/nts-pool')&&env[FIXTURE_ENVIRONMENT]===undefined
+    const services=this.pool?.dir===POOL_HOME&&env[FIXTURE_ENVIRONMENT]===undefined
       ? declaredTargets(join(homedir(),'.cache'),Object.fromEntries(Object.entries(readKeep()).filter(([,rule])=>rule.kind!=='pool')))
         .map(row=>({...row,service:true})):[];
     // Ownership is read from this capacity's host: a supplied host's unit view
@@ -129,7 +130,7 @@ export class DiskCapacity {
     return disk;
   }
   trash():TrashEntry[]{
-    return this.pool?diskTrash(this.pool.dir,this.host.wallNow(),[...poolReclaimTargets(this.pool),...this.reclamation.services]):[];
+    return this.pool?diskTrash(this.pool,this.host.wallNow(),[...poolReclaimTargets(this.pool),...this.reclamation.services]):[];
   }
   /** One owner's paced readings of the filesystem holding `path`: each read
    * is statfs alone, except that a reading below the floor reclaims (then
@@ -200,7 +201,7 @@ export class DiskCapacity {
   poolTarget<T>(tree:string,body:()=>T):T{
     if(!this.poolOperationActive)throw Error('pool target has no operation owner');
     tree=resolve(tree);
-    if(!this.pool||dirname(tree)!==resolve(this.pool.dir)||!/^[1-9][0-9]*$/.test(tree.slice(resolve(this.pool.dir).length+1)))throw Error('pool operation target is not a selected slot: '+tree);
+    if(!this.pool||treeName(this.pool,tree)===null)throw Error('pool operation target is not a selected slot: '+tree);
     if(this.poolIntents.has(tree))return body();
     const intent=this.state.begin(tree,'pool-operation',this.lockWaitMs);
     this.poolIntents.set(tree,intent);

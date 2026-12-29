@@ -354,14 +354,14 @@ assert.deepEqual(interrupted.removed.map(row=>row.root),[poolDebug],JSON.stringi
 assert.ok(existsSync(join(rootDebug,'built')),'data pressure preserves root service output');
 assert.ok(interrupted.kept.some(row=>row.root===join(blockedTarget,'debug')&&row.reason.includes('nested mount')),JSON.stringify(interrupted));
 assert.ok(existsSync(join(blockedTarget,'debug','built')));
-assert.equal(diskTrash(poolPath,0).length,0);
-const [entry]=diskTrash(poolPath,0,services);
+assert.equal(diskTrash({dir:poolPath},0).length,0);
+const [entry]=diskTrash({dir:poolPath},0,services);
 assert.ok(entry.path.startsWith(join(dataTarget,'.disk-trash')+'/'));
 assert.ok(existsSync(join(entry.path,'payload','built')));
 assert.equal(existsSync(join(dataTarget,'debug')),false);
 const resumed=reclaimDisk({...options,disk:disk(dataTarget),freeBytes:()=>100});
 assert.deepEqual(resumed.removed.map(row=>row.root),[join(dataTarget,'debug')],JSON.stringify(resumed));
-assert.deepEqual(diskTrash(poolPath,0,services),[]);
+assert.deepEqual(diskTrash({dir:poolPath},0,services),[]);
 assert.ok(existsSync(rootDebug),'data recovery leaves the root candidate alone too');
 
 const freshPoolDebug=obsolete(poolTarget),freshDataDebug=obsolete(dataTarget);
@@ -385,6 +385,43 @@ assert.ok(existsSync(freshDataDebug),'roomy data device keeps its recent service
   ].join('\n');
   const result=spawnTest('unshare',['--user','--map-root-user','--mount','--propagation','private','sh','-eu','-c',shell,
     'bind-test',f.dir,volume,rootTarget,dataTarget,process.execPath,source],{env:{...f.s.env,...f.env},encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+});
+
+test('trees in a folder on a second disk are reclaimed there, output and checkout, through that folder\'s own trash', {skip:process.platform!=='linux'},t=>{
+  const f=fixture(t),volume=join(f.s.dir,'volume');mkdirSync(volume);
+  const source=generatedJavaScript(`
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {existsSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {hostObservations} from ${JSON.stringify(new URL('./host-observations.ts',import.meta.url).href)};
+import {reclaimDisk} from ${JSON.stringify(new URL('./disk-reclamation.ts',import.meta.url).href)};
+import {NEW_TREES,poolAt} from ${JSON.stringify(new URL('./pool-folders.ts',import.meta.url).href)};
+const [home,volume]=process.argv.slice(1),added=join(volume,'pool');
+mkdirSync(added);writeFileSync(join(home,NEW_TREES),added);
+const git=${JSON.stringify(f.options.pool.git)},pool={...poolAt(home),git};
+const host={...hostObservations(),disk:hostObservations({}).disk},disk=host.disk;
+const trees=[join(home,'1'),join(added,'101')];
+const build=tree=>{const debug=join(tree,'target','debug');mkdirSync(debug,{recursive:true});writeFileSync(join(debug,'built'),'output');return debug;};
+for(const tree of trees)execFileSync('git',['--no-optional-locks','worktree','add','-q','--detach',tree,'main'],{cwd:git.root,env:git.env});
+const [atHome,there]=trees.map(build);
+assert.notEqual(disk(home).mountIdentity.id,disk(added).mountIdentity.id);
+const trash=[];
+const reclaim=path=>reclaimDisk({pool,services:[],host,disk:disk(path),watermarks:{lowBytes:52,highBytes:64},freeBytes:()=>1,protectedRoots:()=>[],ownership:()=>{},
+  removePayload:(payload,_kind,remove)=>{trash.push(payload);remove();}});
+const output=reclaim(added);
+assert.deepEqual(output.removed.map(row=>row.root),[there],JSON.stringify(output));
+rmSync(join(trees[1],'target'),{recursive:true});
+const checkout=reclaim(added);
+assert.deepEqual(checkout.removed.map(row=>[row.root,row.kind]),[[trees[1],'unbuilt-checkout']],JSON.stringify(checkout));
+assert.ok(trash.length===2&&trash.every(path=>path.startsWith(join(added,'.disk-trash')+'/')),trash.join());
+assert.ok(existsSync(atHome),'the home is another disk');
+assert.deepEqual(reclaim(home).removed.map(row=>row.root),[atHome]);
+`);
+  const result=spawnTest('unshare',['--user','--map-root-user','--mount','--propagation','private','sh','-eu','-c',
+    'mount -t tmpfs tmpfs "$2"; exec "$3" --input-type=module -e "$4" "$1" "$2"','added-folder-test',f.dir,volume,process.execPath,source],
+    {env:{...f.s.env,...f.env},encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
 });
 
@@ -560,10 +597,10 @@ const host=hostObservations();
 reclaimDisk({pool:${JSON.stringify(f.options.pool)},host,watermarks:{lowBytes:47*2**30,highBytes:54*2**30},freeBytes:()=>44*2**30,protectedRoots:()=>[],services:[],ownership:()=>{}});`);
   const child=spawnTest(process.execPath,['--input-type=module','-e',script],{env:{...f.s.env,...f.env},encoding:'utf8'});
   assert.equal(child.status,79,child.stderr);assert.equal(existsSync(tree),false);
-  const [entry]=diskTrash(f.dir,f.host.wallNow());assert.ok(entry);assert.ok(existsSync(join(entry.path,'payload','Cargo.toml')));
+  const [entry]=diskTrash({dir:f.dir},f.host.wallNow());assert.ok(entry);assert.ok(existsSync(join(entry.path,'payload','Cargo.toml')));
   const report=reclaimDisk(f.options);
   assert.deepEqual(report.removed.map(row=>[row.root,row.kind]),[[tree,'unbuilt-checkout']],JSON.stringify(report));
-  assert.deepEqual(diskTrash(f.dir,f.host.wallNow()),[]);
+  assert.deepEqual(diskTrash({dir:f.dir},f.host.wallNow()),[]);
   assert.equal(f.s.git(['worktree','list','--porcelain']).includes(entry.path),false,'Git retired the repaired payload registration');
 });
 
@@ -1382,7 +1419,7 @@ for(const bytes of [GiB,16*GiB])test('slow deletion releases the pool lock befor
     try{
       assert.equal(f.host.disk(f.dir).freeBytes,44*GiB,'rename credits no bytes');
       assert.ok(existsSync(payload));
-      const row=diskTrash(f.dir,f.host.wallNow())[0]!;
+      const row=diskTrash({dir:f.dir},f.host.wallNow())[0]!;
       assert.equal(row.allocatedBytes,bytes);assert.equal(row.kind,kind);
     }finally{lock.release();}
     const nested=reclaimDisk(f.options);assert.deepEqual(nested.removed,[],'a live drainer keeps its payload');
@@ -1391,7 +1428,7 @@ for(const bytes of [GiB,16*GiB])test('slow deletion releases the pool lock befor
   assert.equal(report.lockHeldMs,0,'supplied slow-delete minutes are excluded from measured lock hold');
   t.diagnostic(JSON.stringify({bytes,deleteMs:now,lockHeldMs:report.lockHeldMs}));
   assert.equal(entered,1);assert.equal(report.removed.length,1);assert.equal(report.after,44*GiB+bytes);
-  assert.deepEqual(diskTrash(f.dir,f.host.wallNow()),[]);
+  assert.deepEqual(diskTrash({dir:f.dir},f.host.wallNow()),[]);
 });
 
 test('interrupted partial deletion is resumed and accounted once, even after pressure ends',t=>{
@@ -1401,12 +1438,12 @@ test('interrupted partial deletion is resumed and accounted once, even after pre
   }});
   assert.equal(interrupted.removed.length,0);assert.match(interrupted.kept.map(row=>row.reason).join('\n'),/interrupted drain/);
   assert.equal(f.host.disk(f.dir).freeBytes,44*GiB,'partial trash still occupies its supplied bytes');
-  const entry=diskTrash(f.dir,f.host.wallNow())[0]!;
+  const entry=diskTrash({dir:f.dir},f.host.wallNow())[0]!;
   const file=join(entry.path,'manifest.json'),row=JSON.parse(readFileSync(file,'utf8'));row.at=f.host.wallNow()-3_600_001;writeFileSync(file,JSON.stringify(row));
   f.setFree(60*GiB);const resumed=reclaimDisk(f.options);
   assert.equal(resumed.triggered,false);assert.equal(resumed.removed.length,1);
   assert.ok(resumed.kept.some(row=>row.root===entry.path&&row.reason.includes('stuck')));
-  assert.deepEqual(diskTrash(f.dir,f.host.wallNow()),[]);
+  assert.deepEqual(diskTrash({dir:f.dir},f.host.wallNow()),[]);
   const log=readFileSync(join(f.dir,'.disk-reclaim.log'),'utf8').trim().split('\n');assert.equal(log.length,1);
   assert.deepEqual(reclaimDisk(f.options).removed,[]);
 });
@@ -1414,7 +1451,7 @@ test('interrupted partial deletion is resumed and accounted once, even after pre
 test('unknown manifest kinds never gain a trash deletion grant',t=>{
   const f=fixture(t),tree=f.tree('1');f.output(tree,'debug',16*GiB);mkdirSync(join(tree,'target/evidence'));
   reclaimDisk({...f.options,removePayload:()=>{throw Error('leave payload');}});
-  const entry=diskTrash(f.dir,f.host.wallNow())[0]!,file=join(entry.path,'manifest.json'),row=JSON.parse(readFileSync(file,'utf8'));
+  const entry=diskTrash({dir:f.dir},f.host.wallNow())[0]!,file=join(entry.path,'manifest.json'),row=JSON.parse(readFileSync(file,'utf8'));
   row.removal.kind='user-data';writeFileSync(file,JSON.stringify(row));
   const report=reclaimDisk(f.options);
   assert.ok(existsSync(join(entry.path,'payload')));assert.deepEqual(report.removed,[]);
@@ -1424,7 +1461,7 @@ test('unknown manifest kinds never gain a trash deletion grant',t=>{
 test('a child that exits holding the kernel drainer lock leaves recoverable trash',t=>{
   const f=fixture(t),tree=f.tree('1');f.output(tree,'debug',16*GiB);mkdirSync(join(tree,'target/evidence'));
   reclaimDisk({...f.options,removePayload:()=>{throw Error('crash boundary');}});
-  const entry=diskTrash(f.dir,f.host.wallNow())[0]!;
+  const entry=diskTrash({dir:f.dir},f.host.wallNow())[0]!;
   const source=generatedJavaScript(`
 import {GateResource} from ${JSON.stringify(new URL('./gate-resource.ts',import.meta.url).href)};
 const owner=GateResource.tryAcquire(${JSON.stringify(join(entry.path,'.drain.lock'))});
@@ -1434,7 +1471,7 @@ console.log('kernel drainer lock held');throw Error('deliberate drainer crash');
   assert.equal(crashed.status,1,crashed.stderr);assert.match(crashed.stdout,/kernel drainer lock held/);assert.match(crashed.stderr,/deliberate drainer crash/);
   assert.equal(f.host.disk(f.dir).freeBytes,44*GiB);
   assert.equal(reclaimDisk(f.options).removed.length,1);
-  assert.deepEqual(diskTrash(f.dir,f.host.wallNow()),[]);
+  assert.deepEqual(diskTrash({dir:f.dir},f.host.wallNow()),[]);
 });
 
 test('a failed Git trash removal stays registered and never falls back to recursive removal',t=>{
@@ -1443,7 +1480,7 @@ test('a failed Git trash removal stays registered and never falls back to recurs
     writeFileSync(join(payload,'unexpected.txt'),'retain this new data');remove();
   }});
   assert.equal(report.removed.length,0);assert.equal(existsSync(tree),false);
-  const entry=diskTrash(f.dir,f.host.wallNow())[0]!,payload=join(entry.path,'payload');
+  const entry=diskTrash({dir:f.dir},f.host.wallNow())[0]!,payload=join(entry.path,'payload');
   assert.equal(readFileSync(join(payload,'unexpected.txt'),'utf8'),'retain this new data');
   assert.ok(f.s.git(['worktree','list','--porcelain']).includes(payload));
   const resumed=reclaimDisk(f.options);assert.equal(resumed.removed.length,0);
@@ -1453,11 +1490,11 @@ test('a failed Git trash removal stays registered and never falls back to recurs
 test('recovery retires Git registration after a crash between payload removal and registry cleanup',t=>{
   const f=fixture(t);f.tree('1');
   reclaimDisk({...f.options,removePayload:(payload)=>{rmSync(payload,{recursive:true});throw Error('removed bytes before registry');}});
-  const entry=diskTrash(f.dir,f.host.wallNow())[0]!,payload=join(entry.path,'payload');
+  const entry=diskTrash({dir:f.dir},f.host.wallNow())[0]!,payload=join(entry.path,'payload');
   assert.equal(existsSync(payload),false);assert.ok(f.s.git(['worktree','list','--porcelain']).includes(payload));
   const report=reclaimDisk(f.options);assert.equal(report.removed.length,1,JSON.stringify(report));
   assert.equal(f.s.git(['worktree','list','--porcelain']).includes(payload),false);
-  assert.deepEqual(diskTrash(f.dir,f.host.wallNow()),[]);
+  assert.deepEqual(diskTrash({dir:f.dir},f.host.wallNow()),[]);
 });
 
 test('only empty UUID envelopes with unheld empty lock metadata are recovered without a manifest',t=>{
@@ -1483,7 +1520,7 @@ for(const published of [false,true])test('a listed trash envelope retired before
   if(published){
     const tree=f.tree('1');f.output(tree,'debug',16*GiB);mkdirSync(join(tree,'target/evidence'));
     reclaimDisk({...f.options,removePayload:()=>{throw Error('leave published envelope');}});
-    entry=diskTrash(f.dir,f.host.wallNow())[0]!.path;
+    entry=diskTrash({dir:f.dir},f.host.wallNow())[0]!.path;
   }else{
     entry=join(f.dir,DISK_TRASH,'00000000-0000-0000-0000-000000000001');mkdirSync(entry,{recursive:true});
   }
@@ -1502,7 +1539,7 @@ for(const published of [false,true])test('a listed trash envelope retired before
 test('a listed staging envelope gains its manifest and payload before locking without a stale diagnostic',t=>{
   const f=fixture(t),tree=f.tree('1');f.output(tree,'debug',16*GiB);mkdirSync(join(tree,'target/evidence'));
   reclaimDisk({...f.options,removePayload:()=>{throw Error('leave envelope for staging control');}});
-  const entry=diskTrash(f.dir,f.host.wallNow())[0]!.path,file=join(entry,'manifest.json'),payload=join(entry,'payload');
+  const entry=diskTrash({dir:f.dir},f.host.wallNow())[0]!.path,file=join(entry,'manifest.json'),payload=join(entry,'payload');
   const manifest=readFileSync(file),saved=join(f.s.dir,'staging-payload');renameSync(payload,saved);rmSync(file);
   const owner=GateResource.tryAcquire(join(entry,'.drain.lock'));assert.ok(owner);
   f.setFree(60*GiB);

@@ -27,7 +27,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 //     docs/plan.md names (#N, or a range "#A to #B"): undone work stays
 //     visible, and deleting a base would close the pull request. `main` and
 //     `verified` are exempt; refs/cited/* are not branches;
-//   - a worktree is in the pool at ~/.cache/nts-pool/<n>, or is the shared
+//   - a worktree is one of the pool's (tooling/gate/pool-folders.ts), or is the shared
 //     checkout, the landing check's tree (~/.cache/nts-landing/), the full
 //     check's own (~/.cache/nts-full-check/), pin.ts's build tree or
 //     pinned.sh's (~/.cache/nts-gate/tree), or docs/plan.md names its path in
@@ -43,6 +43,7 @@ import { OWNER_MARK } from "../conformance/node-environment.ts";
 import { issueOfBranch } from "../tasks/branch.ts";
 import {acceptedRevisionData,acceptedRevision} from "../gate/accepted-revision-data.ts";
 import {workerPresence} from '../landing/pool-presence.ts';
+import {poolAt,poolFolders,treeName} from '../gate/pool-folders.ts';
 import {landingLayout} from '../landing/layout.ts';
 import {MEASUREMENT_UNIT,layout as fullCheckLayout} from './layout.ts';
 import {INCREMENTAL_BOUNDS,incrementalUsage,readRetentionState,retainedProfiles,type RetainedProfile,type RetentionOutcome} from '../gate/incremental-retention.ts';
@@ -160,9 +161,10 @@ const real = (path: string) => { try { return realpathSync(path); } catch { retu
 
 export function poolWorktree(path: string, cache: string): string | null {
   const p = real(path), c = real(cache);
-  if (inside(p, join(c, "nts-pool"))) {
-    const path=relative(join(c,'nts-pool'),p);
-    if(/^\d+$/.test(path))return 'the pool';
+  const pool = poolAt(join(c, "nts-pool")), folder = poolFolders(pool).find(folder => inside(p, folder));
+  if (folder !== undefined) {
+    if(treeName(pool,p)!==null)return 'the pool';
+    const path=relative(folder,p);
     const [trash,id,payload,...rest]=path.split('/');
     if(trash===DISK_TRASH&&id&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)&&payload==='payload'&&!rest.length&&existsSync(join(p,'..','manifest.json')))return 'disk reclamation trash (pool.ts status)';
     return null;
@@ -194,7 +196,7 @@ function worktreeLines(input: CountInput, red: string[], notices: string[]): voi
       if(presence.diagnostic)red.push(`worktree ${tree.path} (${what}): kept as attached; ${presence.diagnostic}`);
     }
     if (real(tree.path) === shared || poolWorktree(tree.path, input.cache) || named.has(real(tree.path))) continue;
-    red.push(`worktree ${tree.path} (${what}): outside the pool (~/.cache/nts-pool/<n>), and docs/plan.md does not name it`);
+    red.push(`worktree ${tree.path} (${what}): outside the pool (pool.ts status), and docs/plan.md does not name it`);
   }
 }
 
@@ -249,9 +251,9 @@ function unnamedFolders(input: CountInput, keep: Record<string, Keep>): string[]
 
 /** Pool folders that are no slot, and what each slot's target retains beside its profiles. */
 function poolLines(input: CountInput, keep: Record<string, Keep>, context: Context, red: string[], notes: string[], notices: string[]): void {
-  for (const [name, rule] of Object.entries(keep)) if (rule.kind === "pool") for (const child of folders(join(input.cache, name), input.folderStat)) {
+  for (const [name, rule] of Object.entries(keep)) if (rule.kind === "pool") for (const child of poolFolders(poolAt(join(input.cache, name))).flatMap(folder => folders(folder, input.folderStat))) {
     if(child.name===DISK_TRASH){notices.push(`${display(child.path,context)}: disk reclamation trash; pool.ts status reports bytes, age and stuck drains`);continue;}
-    if (!/^\d+$/.test(child.name)) red.push(`${display(child.path, context)}: not a pool slot (~/.cache/nts-pool/<n>)`);
+    if (!/^\d+$/.test(child.name)) red.push(`${display(child.path, context)}: not a pool tree (tooling/gate/pool-folders.ts)`);
     else try{
       for(const row of targetLeftovers(child.path))notices.push(`${display(row.root,context)}: retained target sibling; writer: ${row.writer}`);
     }catch(error){notes.push(`${display(child.path,context)}: target sibling inventory unavailable: ${error instanceof Error?error.message:String(error)}`);}

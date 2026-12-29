@@ -17,6 +17,7 @@ import {assertNoObservedProcessUsers,assertNoProcessUsers} from '../landing/tree
 import {GateResource} from './gate-resource.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
+import {poolFolders,treeName,type PoolFolders} from './pool-folders.ts';
 import {buildGeneration,buildGenerationFromInputs,type BuildOutputName} from './build-completion.ts';
 import {assertStateVersion} from './state-version.ts';
 import {workerPresence,assertWorkerPresenceWritable,removeWorkerPresence} from '../landing/pool-presence.ts';
@@ -29,7 +30,7 @@ export type ReclaimReport={triggered:boolean;lockHeldMs:number;maxLockHeldMs:num
   removed:ReclaimRemoval[];kept:{root:string;reason:string;routine:boolean}[]};
 export type ReclaimOwnership=(tree:string,target:string,ownPin?:TreePin)=>readonly string[]|void;
 export type ReclaimOptions={
-  pool:{dir:string;git:Git};host:HostObservations;state?:DiskState;
+  pool:PoolFolders&{git:Git};host:HostObservations;state?:DiskState;
   disk?:DiskSpace;
   /** The filesystem's watermarks: reclamation is triggered below `lowBytes`
    * free and stops once free reaches `highBytes` (disk-capacity.ts). */
@@ -74,7 +75,7 @@ function removableDisk(host:HostObservations,path:string,disk=host.disk(path)):D
 }
 
 function registeredPoolTrees(pool:ReclaimOptions['pool']){
-  return worktrees(pool.git).filter(tree=>dirname(resolve(tree.path))===resolve(pool.dir)&&/^[1-9][0-9]*$/.test(basename(tree.path)));
+  return worktrees(pool.git).filter(tree=>treeName(pool,tree.path)!==null);
 }
 export function poolReclaimTargets(pool:ReclaimOptions['pool']):ReclaimTarget[]{
   return registeredPoolTrees(pool).map(({path})=>({tree:resolve(path),target:join(path,'target'),service:false}));
@@ -424,8 +425,8 @@ type TrashManifest={version:1;id:string;at:number;state:'prepared'|'detached';id
 export type TrashEntry={path:string;allocatedBytes:number|null;ageMs:number;kind:ReclaimKind|null;diagnostic?:string};
 type TrashLocation={parent:string;target?:ReclaimTarget};
 function trashRoot(parent:string):string{return join(parent,DISK_TRASH);}
-function trashLocations(pool:string,targets:readonly ReclaimTarget[]):TrashLocation[]{
-  const locations=new Map<string,TrashLocation>([[pool,{parent:pool}]]);
+function trashLocations(pool:PoolFolders,targets:readonly ReclaimTarget[]):TrashLocation[]{
+  const locations=new Map<string,TrashLocation>(poolFolders(pool).map(parent=>[parent,{parent}]));
   for(const target of targets)if(!locations.has(target.target))locations.set(target.target,{parent:target.target,target});
   return [...locations.values()];
 }
@@ -454,7 +455,7 @@ function observeTrash(path:string,now:number):TrashEntry|undefined{
   }
 }
 /** Read-only visibility. Unknown entries stay named and gain no deletion grant. */
-export function diskTrash(pool:string,now:number,targets:readonly ReclaimTarget[]=[]):TrashEntry[]{
+export function diskTrash(pool:PoolFolders,now:number,targets:readonly ReclaimTarget[]=[]):TrashEntry[]{
   return trashLocations(pool,targets).flatMap(location=>listTrash(location,now));
 }
 function listTrash(location:TrashLocation,now:number):TrashEntry[]{
@@ -578,7 +579,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   },operation,root);
   const poolTargets=poolReclaimTargets(pool);
   const recovered:ReclaimRemoval[]=[],trashKept:ReclaimReport['kept']=[];
-  for(const location of trashLocations(pool.dir,[...poolTargets,...options.services])){
+  for(const location of trashLocations(pool,[...poolTargets,...options.services])){
     const trash=trashRoot(location.parent);
     if(!existsSync(trash))continue;
     try{if(!inRequestedFilesystem(removableDisk(host,trash)))continue;}
@@ -621,7 +622,8 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   const report:ReclaimReport={get lockHeldMs(){return (options.locked&&!options.state?lockHeldMs:0)+state.transactions.totalLockHeldMs-previousHeldMs;},get maxLockHeldMs(){return Math.max(maxLockHeldMs,state.transactions.maximumLockHeldMs);},triggered:first<trigger,before:first,after:first,
     triggerBytes:trigger,goalBytes:watermarks.highBytes,removed:recovered,kept:trashKept};
   if(!report.triggered&&!options.maintenance)return report;
-  const poolDisk=host.disk(pool.dir);
+  /** The pool folder on `disk`'s mount: what goes from there is renamed into its trash. */
+  const folderOn=(disk:DiskSpace)=>poolFolders(pool).find(folder=>sameMount(disk,host.disk(folder)));
   const keep=(root:string,error:unknown,routine=error instanceof TaskBranch)=>report.kept.push({root,reason:errorText(error),routine});
   const revision=gitRead(pool.git,['rev-parse','refs/heads/main']);
   const policyFile=(path:string,required:boolean):string=>{
@@ -675,7 +677,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       if(basename(row.root)===DISK_TRASH||kind==='free-build-output'&&scratchKind(scratch,basename(row.root)))continue;
       keep(row.root,'unrecognized target content; writer: '+row.writer,true);
     }
-    const whole=sameMount(disk,poolDisk)&&
+    const whole=folderOn(disk)!==undefined&&
       sameMount(disk,host.disk(dirname(target.target)))&&!disk.mountIdentity?.descendants.length;
     const proven:string[]=[];
     for(const name of cargoProfiles){
@@ -777,7 +779,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           if(!cargoTargetLayout(root,cache,proven))throw Error('target contents lack Cargo provenance: '+root);
         }else if(basename(root)!=='debug'&&marker(root,basename(root) as BuildOutputName,candidate.service?tree:undefined)!=='obsolete')throw Error('profile is no longer obsolete');
       };
-      const location:TrashLocation=sameMount(disk,host.disk(pool.dir))?{parent:pool.dir}:
+      const folder=folderOn(disk),location:TrashLocation=folder!==undefined?{parent:folder}:
         {parent:candidate.target,target:candidate};
       if(root===location.parent||!sameMount(disk,host.disk(location.parent)))throw Error('no disk trash root on the candidate mount: '+root);
       const trash=trashRoot(location.parent);mkdirSync(trash,{recursive:true});physical(trash);

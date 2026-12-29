@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { assertStateVersion } from "../gate/state-version.ts";
 import { DISK_TRASH } from "../gate/disk-reclamation.ts";
 import { advanceMain } from "./git.ts";
-import { describePool, IDLE_LIMIT_MS, type Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM, type PoolOptions } from "./pool.ts";
+import { describePool, IDLE_LIMIT_MS, type Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM } from "./pool.ts";
 import { observedPool, observedProcess, GB, DAY, FLOOR, NOW, type ObservedPool } from "./pool-observations-fixture.ts";
 import { workerPresence as readPresence, workerPresenceFile } from "./pool-presence.ts";
 import { TreePin } from "./tree-pin.ts";
@@ -16,7 +16,7 @@ import { issueOfBranch } from "../tasks/branch.ts";
 // Every case owns the same observation for the pool and the test's setup/assertions.
 const caseScope = new AsyncLocalStorage<{pool?:ObservedPool}>();
 const test = (title:string,body:(t:TestContext)=>void|Promise<void>) => nodeTest(title,t=>caseScope.run({},()=>body(t)));
-const pool = (_t:TestContext,size=2,options:PoolOptions={}) => {
+const pool = (_t:TestContext,size=2,options:Parameters<typeof observedPool>[1]={}) => {
   const result=observedPool(size,options);
   caseScope.getStore()!.pool=result;
   return result;
@@ -141,6 +141,23 @@ test("a free tree with a warm target is taken before a cold one", t => {
   for(const name of ['nts-dev','clippy'] as const){const output=join(p.dir,'3','target',name);mkdirSync(output,{recursive:true});completeBuild(join(p.dir,'3'),name,output);}
   assert.equal(p.take("fix/a").name, "3");
   assert.equal(p.take("fix/b").name, "1");
+});
+
+test("with a folder on a second disk, a task's tree is there, and in the home only while that disk is full", t => {
+  const added = { folder: "/data/pool", freeBytes: 1000 * GB }, { p } = pool(t, 2, { added });
+  const paths = () => p.trees().map(tree => tree.path);
+  assert.deepEqual(paths(), ["/observed-pool/pool/1", "/observed-pool/pool/2"], "free, in the home");
+  assert.equal(p.take("fix/a").path, "/data/pool/101", "a new tree, before a free one in the home");
+  assert.equal(p.take("fix/a").path, "/data/pool/101", "its task finds it again");
+  p.give("fix/a");
+  assert.equal(p.take("fix/b").path, "/data/pool/101", "a free tree there before a new one");
+  assert.equal(p.take("fix/c").path, "/data/pool/102");
+  added.freeBytes = FLOOR - 1;
+  assert.deepEqual([p.room().ok, p.room().mount], [true, "/"]);
+  assert.equal(p.take("fix/d").path, "/observed-pool/pool/1", "that disk is full");
+  assert.equal(p.take("fix/b").path, "/data/pool/101", "a held tree stays its task's");
+  assert.equal(p.release("fix/c", p.trees().find(tree => tree.branch === "fix/c")!.head).state, "reset");
+  assert.deepEqual(names(p), ["1 held fix/d", "2 free", "101 held fix/b", "102 free"]);
 });
 
 test('take --issue leaves an attached task with a detached HEAD in its own tree',async t=>{
@@ -951,7 +968,7 @@ test('status names trash bytes and age in text and JSON without deleting it',t=>
 // unreadable nts process through a supplied process observation, never a stub.
 for(const known of [true,false])test('unreadable nts process '+(known?'owned by a registered tree':'without an owner')+' never hard-fails a take or the upkeep',t=>{
   let options:TreeProcessOptions;
-  const owner=pool(t,2,{users:tree=>options ? treeUsers(tree,{...options,runTrees:registeredRunTrees(owner.p.dir,owner.s.checkouts.values().toArray())}) : []});
+  const owner=pool(t,2,{users:tree=>options ? treeUsers(tree,{...options,runTrees:registeredRunTrees(owner.p.folders,owner.s.checkouts.values().toArray())}) : []});
   const {s,p}=owner,f=observedProcess(owner),cgroups=join(f.root,'cgroups');
   options={...f.options,cgroups};
   const a=p.take('fix/owner'),tip=s.git(['rev-parse','HEAD'],a.path);
@@ -989,8 +1006,10 @@ for(const known of [true,false])test('unreadable nts process '+(known?'owned by 
 });
 
 test('registered run trees are the pool\'s own numbered trees Git lists',()=>{
-  assert.deepEqual(registeredRunTrees('/p/pool/',[{path:'/p/main'},{path:'/p/pool/1'},{path:'/p/pool/12/'},{path:'/p/pool/x'},{path:'/p/pool/0'},{path:'/p/pool/2/sub'},{path:'/p/pool-other/3'},{path:'/p/pool'}]),
+  assert.deepEqual(registeredRunTrees({dir:'/p/pool'},[{path:'/p/main'},{path:'/p/pool/1'},{path:'/p/pool/12/'},{path:'/p/pool/x'},{path:'/p/pool/0'},{path:'/p/pool/2/sub'},{path:'/p/pool-other/3'},{path:'/p/pool'}]),
     ['/p/pool/1','/p/pool/12']);
+  assert.deepEqual(registeredRunTrees({dir:'/p/pool',added:'/data/pool'},['/p/pool/100','/p/pool/101','/data/pool/100','/data/pool/101','/data/101'].map(path=>({path}))),
+    ['/p/pool/100','/data/pool/101'],'a number belongs to one folder');
 });
 
 test('one tree whose use cannot be observed, or that a process uses, is kept with why while the upkeep resets the rest',t=>{

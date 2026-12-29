@@ -16,13 +16,16 @@ export const GB = 2 ** 30, DAY = 86_400_000, FLOOR = 40 * GB;
 export const NOW = Date.parse("2026-11-06T12:00:00Z");
 const boot = "11111111-1111-1111-1111-111111111111";
 
-export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observed-pool") {
+/** `added` is the pool's folder on a second disk, with its own free bytes. */
+export function observedPool(size = 2, options: PoolOptions & { added?: { folder: string; freeBytes: number } } = {}, dir = "/observed-pool") {
+  const { added } = options;
   let now = NOW, freeBytes = 1000 * GB, freeInodes = 1000;
   let allocated: Record<string, number> = {};
   const files = observedFiles(() => now);
   const s = { ...observedGit(dir, files, () => now), dir };
   s.commit({ "Cargo.toml": "[workspace]\n[profile.nts-dev]\ndebug=0\n" }, "ignore targets");
   const poolDir = join(dir, "pool"), linked: string[] = [];
+  if (added) files.mkdirSync(added.folder, { recursive: true });
   const resources = new Set<string>(), fds = new Map<number, string>();
   const held = (path: string) => {
     if (resources.has(path)) return null;
@@ -43,7 +46,7 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
     mkdir: files.mkdirSync, list: files.readdirSync, rmdir: path => files.rmSync(path),
   };
   const host = new Proxy<Partial<HostObservations>>({
-    disk: () => ({ freeBytes, freeInodes, mount: "/" }),
+    disk: path => added && path.startsWith(added.folder) ? { freeBytes: added.freeBytes, freeInodes, mount: "/mnt/nts-data" } : { freeBytes, freeInodes, mount: "/" },
     now: () => now, wallNow: () => now,
     allocatedBytes: path => allocated[path] ?? 0,
   }, { get: (target, property, receiver) => {
@@ -67,6 +70,7 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
   };
 
   const effects: PoolEffects = {
+    folders: dir => ({ dir, ...(added ? { added: added.folder } : {}) }),
     run: (_git, args, cwd) => { const reply = s.command(args, cwd); return { ...reply, stdout: reply.stdout.trim(), stderr: reply.stderr.trim() }; },
     runStatusGit: async (git, args, cwd) => effects.run(git, args, cwd),
     worktrees, revParse, deleteBranch,
@@ -119,7 +123,7 @@ export function observedPool(size = 2, options: PoolOptions = {}, dir = "/observ
           triggerBytes: before.lowBytes, goalBytes: before.highBytes, removed: [], kept: [],
         };
         if (!triggered && !maintenance) return report;
-        const trees = [...s.checkouts.values()].filter(tree => dirname(tree.path) === poolDir);
+        const trees = [...s.checkouts.values()].filter(tree => [poolDir, added?.folder].includes(dirname(tree.path)) && capacity.reading(tree.path).mount === before.mount);
         const inventory = trees.map(tree => ({ tree: tree.path, target: join(tree.path, "target"), service: false }));
         const candidates: { tree: string; root: string; kind: ReclaimKind; target: string; movedAt: number; branch?: string }[] = [];
         const keep = (root: string, reason: string, routine: boolean) => {

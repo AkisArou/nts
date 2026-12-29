@@ -202,7 +202,7 @@ test("the count names every branch, worktree and cache folder outside its rules,
   has(/^branch 513-a-closed-task \(on the machine\): named by no open issue and not in docs\/plan\.md$/); // its issue is not open
 
   // Worktrees.
-  has(/^worktree \/home\/u\/Projects\/nts-lanes\/node \(node\/oracle-e039\): outside the pool \(~\/\.cache\/nts-pool\/<n>\), and docs\/plan\.md does not name it$/);
+  has(/^worktree \/home\/u\/Projects\/nts-lanes\/node \(node\/oracle-e039\): outside the pool \(pool\.ts status\), and docs\/plan\.md does not name it$/);
   lacks(/^worktree \S*nts-lanes\/chromium /); // named by the plan, kept with its paused task
   has(/^worktree .*nts-scratch\/review \(detached at cccccccccccc\): outside the pool/);
   has(/^worktree .*nts-pool\/1\/nested .*outside the pool/);
@@ -212,7 +212,7 @@ test("the count names every branch, worktree and cache folder outside its rules,
   // Cache folders.
   has(/^~\/\.cache\/nts-tsrs2-review-r1: an nts folder no row of keep\.json names$/);
   has(/^~\/\.cache\/nts\/snapshots: an nts folder no row of keep\.json names$/);
-  has(/^~\/\.cache\/nts-pool\/scratch: not a pool slot/);
+  has(/^~\/\.cache\/nts-pool\/scratch: not a pool tree/);
   lacks(new RegExp(DISK_TRASH.replaceAll('.','\\.')));
   lacks(/not-nts-at-all|ntsc-is-not-nts|nts-land\.lock|nts-1048-scratch/);
   lacks(/^~\/\.cache\/(?:nts-(?:gate|messages|landing|full-check|pins|chromium-checkpoint1)|nts\/(?:apple|node-deps))/);

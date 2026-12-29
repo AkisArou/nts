@@ -3,6 +3,7 @@
 import {readFileSync,readdirSync,lstatSync} from 'node:fs';
 import {join,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {poolAt,poolFolders} from '../gate/pool-folders.ts';
 export type FolderStat = (path:string)=>{isDirectory():boolean;isSymbolicLink():boolean;mtimeMs:number};
 export type TargetLock={path:string;owner:string};
 export type TargetDeclaration=string|{tree:string;lock:TargetLock};
@@ -67,7 +68,7 @@ export type DeclaredTarget = { target: string; tree: string; lock?:TargetLock };
 /** Every cargo target keep.json declares under `cache`, pool slots' included, whether or not it exists. */
 export function declaredTargets(cache: string, keep: Record<string, Keep>, stat?: FolderStat): DeclaredTarget[] {
   return Object.entries(keep).flatMap(([name, rule]) => rule.kind === "pool"
-    ? targetSlots(join(cache, name), stat).filter(slot => /^\d+$/.test(slot.name)).map(slot => ({ target: join(slot.path, "target"), tree: slot.path }))
+    ? poolFolders(poolAt(join(cache, name))).flatMap(folder => targetSlots(folder, stat)).filter(slot => /^\d+$/.test(slot.name)).map(slot => ({ target: join(slot.path, "target"), tree: slot.path }))
     : Object.entries(rule.targets ?? {}).map(([target, declaration]) => {
       const tree=typeof declaration==='string'?declaration:declaration.tree;
       return {target:join(cache,name,target),tree:join(cache,name,tree),...(typeof declaration==='string'?{}:{lock:{owner:declaration.lock.owner,path:join(cache,name,declaration.lock.path)}})};

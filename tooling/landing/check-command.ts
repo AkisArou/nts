@@ -9,7 +9,7 @@ import { gateEnvironmentError } from "../gate/environment.ts";
 import { revParse, sharedCheckout } from "./git.ts";
 import { LANDING_HOME, Queue, submit, withdrawChange, type Result } from "./queue.ts";
 import {landingStatus,reportLandingStatus} from "./status.ts";
-import {Pool,POOL_HOME,registeredRunTrees} from "./pool.ts";
+import {Pool,POOL_HOME,isPoolTree} from "./pool.ts";
 import { ruleSelect } from "./rules.ts";
 import { drain, landingBudget, machineConfig } from "./service.ts";
 import { registerCommandCloser } from "../differential/command-entry/main.ts";
@@ -69,7 +69,7 @@ async function rankRerun(): Promise<number | undefined> {
  */
 async function rerun(root: string, id: string, step: string, traceRustInputs: boolean): Promise<number> {
   const tree = toplevel();
-  if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) { say(`rerun runs in a task's pool tree; ${tree || process.cwd()} is not one`); return 2; }
+  if (!tree || !isPoolTree(tree)) { say(`rerun runs in a task's pool tree; ${tree || process.cwd()} is not one`); return 2; }
   const ranked = await rankRerun();
   if (ranked !== undefined) return ranked;
   return inOwnTree(tree, "rerun", signal => rerunIn(root, tree, id, step, traceRustInputs, signal));
