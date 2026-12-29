@@ -1,7 +1,8 @@
 //! Select and lower intrinsics and global/static builtin entry routes.
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, NodeId, NumericBuiltin, OpKind, UnOp, ValueId, syntax,
+    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, NumericBuiltin, OpKind, Terminator,
+    UnOp, ValueId, syntax,
 };
 
 /// Which `lib.d.ts` name an `instanceof` names, where it is one this compiler
@@ -641,8 +642,7 @@ impl FuncBuilder<'_> {
         // C cast already is. On a *number* it is a conversion with a
         // precondition: the specification throws a `RangeError` when the value
         // is not an integer, so `BigInt(1.5)` is not `1n` and a cast would be a
-        // wrong answer rather than a lossy one. `nts_bigint_from_number` checks
-        // and refuses, the way an index past the end of an array does.
+        // wrong answer rather than a lossy one (`bigint_of_a_number`).
         //
         // On a string it is a parse, which `parseInt` would need too and
         // neither has; on anything else it is `valueOf` off a prototype chain.
@@ -657,7 +657,8 @@ impl FuncBuilder<'_> {
             return Some(match self.values[value.0 as usize].ty {
                 HirType::BigInt => Ok(value),
                 HirType::Bool => Ok(self.push(OpKind::Convert(value), HirType::BigInt, origin)),
-                HirType::Float { .. } | HirType::Int { .. } => Ok(self.runtime_call(
+                HirType::Float { .. } => self.bigint_of_a_number(id, value),
+                HirType::Int { .. } => Ok(self.runtime_call(
                     "nts_bigint_from_number",
                     vec![value],
                     HirType::BigInt,
@@ -667,6 +668,88 @@ impl FuncBuilder<'_> {
             });
         }
         None
+    }
+
+    /// `BigInt(value)` of a number: the `RangeError` node throws where it is not
+    /// an integer, then the conversion.
+    fn bigint_of_a_number(&mut self, id: NodeId, value: ValueId) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let truncated = self.push(
+            OpKind::Unary {
+                op: UnOp::Trunc,
+                operand: value,
+            },
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let whole = self.push(
+            OpKind::Binary {
+                op: BinOp::Eq,
+                lhs: value,
+                rhs: truncated,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        // An infinity is its own truncation.
+        let (bounded, throwing, converts) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: whole,
+            then_target: bounded,
+            then_args: Vec::new(),
+            else_target: throwing,
+            else_args: Vec::new(),
+        });
+        self.switch_to(bounded);
+        let finite = self.runtime_call("nts_is_finite", vec![value], HirType::Bool, origin.clone());
+        self.terminate(Terminator::Branch {
+            cond: finite,
+            then_target: converts,
+            then_args: Vec::new(),
+            else_target: throwing,
+            else_args: Vec::new(),
+        });
+        self.switch_to(throwing);
+        let text = HirType::Managed(ManagedType::String);
+        let mut said = |this: &mut Self, words: &str| {
+            this.push(
+                OpKind::ConstString(words.into()),
+                text.clone(),
+                origin.clone(),
+            )
+        };
+        let before = said(self, "The number ");
+        let after = said(
+            self,
+            " cannot be converted to a BigInt because it is not an integer",
+        );
+        let printed = self.runtime_call(
+            "nts_number_to_string",
+            vec![value],
+            text.clone(),
+            origin.clone(),
+        );
+        let message = self.runtime_call(
+            "nts_concat",
+            vec![before, printed],
+            text.clone(),
+            origin.clone(),
+        );
+        let message = self.runtime_call("nts_concat", vec![message, after], text, origin.clone());
+        self.throw_provided_error_text(id, "RangeError", message)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: converts,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(converts);
+        Ok(self.runtime_call(
+            "nts_bigint_from_number",
+            vec![value],
+            HirType::BigInt,
+            origin,
+        ))
     }
 
     fn lower_intrinsic(
