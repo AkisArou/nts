@@ -667,24 +667,21 @@ impl FuncBuilder<'_> {
         member: NodeId,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        if let Some(declared) = self
-            .snapshot
-            .node_types
-            .get(&receiver_node)
-            .copied()
-            .map(|ty| self.class_behind(ty))
-            && let Some(key) = self.property_key(member)
-            && self
-                .hierarchy
-                .declaring(declared, &MemberKey::method(key))
-                .is_some()
-        {
+        if let Some(declared) = self.view_member_owner(receiver_node, member) {
             return self.lower_object_method(id, receiver, declared, member, arguments);
         }
         let name = self
             .literal_name(member)
             .unwrap_or_else(|| "a computed name".to_owned());
         self.lower_view_builtin(id, receiver, &name, arguments)
+    }
+
+    pub(super) fn view_member_owner(&self, receiver: NodeId, member: NodeId) -> Option<TypeId> {
+        let declared = self.class_behind(*self.snapshot.node_types.get(&receiver)?);
+        let key = self.property_key(member)?;
+        self.hierarchy
+            .declaring(declared, &MemberKey::method(key))
+            .map(|_| declared)
     }
 
     /// One number an argument to a view method supplies, with its default.

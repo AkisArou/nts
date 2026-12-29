@@ -4,7 +4,7 @@ use super::method_calls::MethodRaisingDispatch;
 use super::raising_reachability::CalleeOrigin;
 use super::{
     A_FUNCTION_WRITTEN_AS_A_VALUE, BinOp, BlockId, Callee, Diagnostic, Edge, Exit, Func,
-    FuncBuilder, HirType, ManagedType, MemberKey, NodeId, OpKind, Origin, RAISING_SUFFIX,
+    FuncBuilder, HirType, MemberKey, NodeId, OpKind, Origin, RAISING_SUFFIX,
     THROUGH_A_FUNCTION_VALUE, Terminator, TypeId, TypeKind, ValueId, a_callee_with_a_body,
     a_copy_can_be_made_of, a_method_under_a_computed_key, a_value_held_call, a_value_held_callee,
     access_families, an_inlined_construction, calls_in_the_body_of, children_in_the_body_of,
@@ -381,14 +381,7 @@ impl FuncBuilder<'_> {
                     Some(TypeKind::Array(_) | TypeKind::Tuple(_))
                 )
             });
-        named
-            && (on_an_array
-                || children.first().is_some_and(|&receiver| {
-                    matches!(
-                        self.type_of(receiver),
-                        Some(HirType::Managed(ManagedType::View(_)))
-                    )
-                }))
+        named && (on_an_array || self.view_method_can_raise(node))
     }
 
     /// Why this call has no raising copy, in the words that name the repair.

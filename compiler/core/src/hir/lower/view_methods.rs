@@ -29,10 +29,10 @@ pub(super) fn has_written_species(probe: &FuncBuilder<'_>, class: NodeId) -> boo
 
 impl FuncBuilder<'_> {
     pub(super) fn view_method_can_raise(&self, id: NodeId) -> bool {
-        let Some(site) = self.call_site(id) else {
+        let Some(member) = self.call_site(id).and_then(|site| site.method_member(self)) else {
             return false;
         };
-        let Some(PropertyKey::Name(name)) = self.access_key(site.callee, "") else {
+        let Some(PropertyKey::Name(name)) = self.access_key(member.access, "") else {
             return false;
         };
         (iteration_method(&name).is_some()
@@ -47,12 +47,13 @@ impl FuncBuilder<'_> {
                     | "lastIndexOf"
                     | "includes"
             ))
-            && self.children(site.callee).first().is_some_and(|receiver| {
-                matches!(
-                    self.type_of(*receiver),
-                    Some(HirType::Managed(ManagedType::View(_)))
-                )
-            })
+            && matches!(
+                self.type_of(member.receiver),
+                Some(HirType::Managed(ManagedType::View(_)))
+            )
+            && self
+                .view_member_owner(member.receiver, member.key)
+                .is_none()
     }
 
     pub(super) fn validate_view(
