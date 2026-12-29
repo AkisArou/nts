@@ -6,16 +6,17 @@ import {dirname, join, relative} from "node:path";
 import {test} from "node:test";
 import {nodeCompileCacheRoot} from '../gate/host-environment.ts';
 import {acquire} from "../landing/lock.ts";
+import {UPKEEP_BOUNDS_S} from "./upkeep.ts";
 import * as retention from "./node-cache-retention.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2030, 0, 20);
 type Result = { state: string; removed: number; removedBytes: number; kept: number; keptBytes: number; changed: number; skipped: number; errors: string[] };
-type Options = { home?: string; now?: number; maxBytes?: number; onAttempt?: (path: string) => void };
+type Options = Parameters<typeof retention.pruneNodeCompileCache>[0];
 function prune(options: Options): Result {
   const api = retention as typeof retention & { pruneNodeCompileCache?: (options?: Options) => Result };
   assert.equal(typeof api.pruneNodeCompileCache, "function", "shared Node cache must have its hourly retention owner");
-  return api.pruneNodeCompileCache!(options);
+  return api.pruneNodeCompileCache!({ elapsed: () => 0, ...options });
 }
 function fixture(t: { after(fn: () => void): void }) {
   const dir=testScratch(t,"node-cache-retention"),home=join(dir,"home");
@@ -87,4 +88,18 @@ test("a fresh empty temporary survives even when a concurrent read prevents reac
   } });
   assert.equal(result.state, "warning"); assert.equal(result.changed, 1); assert.ok(existsSync(temporary));
   assert.equal(result.removed, 0); assert.equal(result.keptBytes, 4);
+});
+
+test("a pass says what each portion removed, ends by itself when its time is up, and the next goes on with the oldest", t => {
+  const f = fixture(t), paths = [6, 5, 4, 3, 2].map(days => f.file(`node26/${days}`, "four", days)), log: string[] = [];
+  let attempts = 0;
+  const options = { home: f.home, now: NOW, maxBytes: 0, portion: 2, log: (line: string) => log.push(line), onAttempt: () => { attempts++; },
+    elapsed: () => attempts < 4 ? 1_000 : retention.NODE_CACHE_PASS_MS };
+  const first = prune(options);
+  assert.deepEqual([first.state, first.removed, first.keptBytes, first.errors], ["partial", 4, 4, []]);
+  assert.deepEqual(paths.map(existsSync), [false, false, false, false, true]);
+  assert.deepEqual(log, ["found 5 entries / 20 bytes after 1 s", "removed 2 entries / 8 bytes, oldest first, after 1 s",
+    "removed 4 entries / 16 bytes, oldest first, after 480 s"]);
+  assert.deepEqual([prune({ ...options, elapsed: () => 0 }).state, existsSync(paths[4]!)], ["complete", false]);
+  assert.ok(retention.NODE_CACHE_PASS_MS < UPKEEP_BOUNDS_S["node-cache"] * 1000, "it ends before its unit is stopped");
 });

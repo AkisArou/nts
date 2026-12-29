@@ -3899,7 +3899,7 @@ function upkeepEffects(): UpkeepEffects {
           return () => stamp(`pool: ${name} took ${((host.now() - started) / 1000).toFixed(1)} s`); },
       }));
     },
-    pruneNodeCache: () => pruneNodeCompileCache(),
+    pruneNodeCache: log => pruneNodeCompileCache({ log }),
     cleanup: () => runCleanup(ROOT, false, hostObservations().wallNow()),
     log: stamp,
   };

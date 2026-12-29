@@ -31,7 +31,7 @@ export type UpkeepEffects = {
   /** The pool's upkeep (pool.ts's prune), and the lines that say what it removed. */
   prunePool: () => string[];
   /** Recomputable cache upkeep, report-only. */
-  pruneNodeCache: () => NodeCacheRetention;
+  pruneNodeCache: (log: (line: string) => void) => NodeCacheRetention;
   /** Removes the folders that have aged out (cleanup.ts). */
   cleanup: () => Cleanup;
 };
@@ -48,8 +48,8 @@ export function upkeepOwner(owner: UpkeepOwner, fx: UpkeepEffects): boolean {
       return complete;
     }
     else {
-      const cache = fx.pruneNodeCache();
-      fx.log(`Node compile cache: ${cache.state}, removed ${cache.removed} entries / ${cache.removedBytes} bytes, kept ${cache.keptBytes} bytes`);
+      const cache = fx.pruneNodeCache(line => fx.log(`Node compile cache: ${line}`));
+      fx.log(`Node compile cache: ${cache.state}, removed ${cache.removed} entries / ${cache.removedBytes} bytes, kept ${cache.keptBytes} bytes${cache.state === "partial" ? "; its time was up, and the next pass goes on with the oldest" : ""}`);
       for (const error of cache.errors) fx.log(`Node compile cache warning: ${error}`);
       return cache.state !== "warning";
     }

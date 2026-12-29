@@ -717,8 +717,9 @@ they cannot poison the reusable baseline for unchanged artifacts.
   What frees disk never waits for memory: each survey starts one upkeep pass
   in the unit `nts-full-check-upkeep`, outside the machine line, at the lowest
   CPU and disk priority, and leaves it running. The pass trims Node's compile
-  cache to its bound (`tooling/full-check/node-cache-retention.ts`), removes
-  aged folders and keeps the worktree pool, one after the other. A survey that
+  cache to its bound (`tooling/full-check/node-cache-retention.ts`; oldest
+  first, saying what each portion removed, and leaving the rest to the next
+  pass when its time is up), removes aged folders and keeps the worktree pool, one after the other. A survey that
   finds the last pass still running starts none. The next survey journals a
   pass's lines, and is red when it failed or ended without an outcome.
   The timer also requests `nts-full-check-count-maintenance.service`, which

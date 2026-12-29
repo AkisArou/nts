@@ -4,21 +4,33 @@ import { lstatSync, readdirSync, realpathSync, unlinkSync, type Stats } from "no
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {nodeCompileCacheRoot} from '../gate/host-environment.ts';
+import { hostObservations } from "../gate/host-observations.ts";
 import { acquire, type Lock } from "../landing/lock.ts";
 
 export const NODE_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const NODE_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+/** How long one pass removes entries, in milliseconds: under its unit's bound
+ * (upkeep.ts), so it ends by itself and the next pass goes on with the oldest. */
+export const NODE_CACHE_PASS_MS = 480_000;
+/** Entries between two checks of the folders and the time, each with a line in the log. */
+const PORTION = 20_000;
 export type NodeCacheRetention = {
-  root: string; state: "complete" | "missing" | "busy" | "warning";
+  root: string; state: "complete" | "partial" | "missing" | "busy" | "warning";
   removed: number; removedBytes: number; kept: number; keptBytes: number;
   changed: number; skipped: number; errors: string[];
 };
-type Options = { home?: string; now?: number; maxBytes?: number; onAttempt?: (path: string) => void };
+type Options = { home?: string; now?: number; maxBytes?: number; onAttempt?: (path: string) => void;
+  /** Told what each portion removed, so a pass that is stopped has said it. */
+  log?: (line: string) => void;
+  /** Milliseconds since the pass started; its end is `NODE_CACHE_PASS_MS`. */
+  elapsed?: () => number; portion?: number };
 type Entry = { path: string; stat: Stats; touched: number };
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
 const touch = (stat: Stats): number => Math.max(stat.atimeMs, stat.mtimeMs);
 const same = (a: Stats, b: Stats): boolean => a.dev === b.dev && a.ino === b.ino && a.size === b.size
   && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.atimeMs === b.atimeMs;
+
+const sinceNow = () => { const host = hostObservations(), started = host.now(); return () => host.now() - started; };
 
 export function pruneNodeCompileCache(options: Options = {}): NodeCacheRetention {
   const authority = nodeCompileCacheRoot();
@@ -29,6 +41,7 @@ export function pruneNodeCompileCache(options: Options = {}): NodeCacheRetention
   const result: NodeCacheRetention = { root, state: "complete", removed: 0, removedBytes: 0,
     kept: 0, keptBytes: 0, changed: 0, skipped: 0, errors: [] };
   const now = options.now ?? Date.now(), maxBytes = options.maxBytes ?? NODE_CACHE_MAX_BYTES;
+  const log = options.log ?? (() => {}), portion = options.portion ?? PORTION, elapsed = options.elapsed ?? sinceNow();
   let lock: Lock | null = null;
   const warning = (error: unknown) => { result.state = "warning"; result.errors.push(String(error)); };
   try {
@@ -66,15 +79,29 @@ export function pruneNodeCompileCache(options: Options = {}): NodeCacheRetention
     }
     files.sort((a, b) => a.touched - b.touched || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     result.kept = files.length; result.keptBytes = files.reduce((sum, file) => sum + file.stat.size, 0);
+    log(`found ${result.kept} entries / ${result.keptBytes} bytes after ${(elapsed() / 1000).toFixed(0)} s`);
+    let attempts = 0, checked = new Set<string>();
     for (const file of files) {
       // Fresh empty siblings may be in Node's atomic publish path. Removing
       // one cannot improve the byte bound, even when another entry changed.
       if (now - file.touched <= NODE_CACHE_MAX_AGE_MS && (file.stat.size === 0 || result.keptBytes <= maxBytes)) continue;
+      if (attempts > 0 && attempts % portion === 0) {
+        log(`removed ${result.removed} entries / ${result.removedBytes} bytes, oldest first, after ${(elapsed() / 1000).toFixed(0)} s`);
+        if (elapsed() >= NODE_CACHE_PASS_MS) { result.state = "partial"; break; }
+        checked = new Set();
+      }
+      attempts++;
       try {
         options.onAttempt?.(file.path);
-        const currentRoot = ownedDirectory(root);
-        if (identity.dev !== currentRoot.dev || identity.ino !== currentRoot.ino) throw new Error("Node cache root changed during collection");
-        ownedDirectory(dirname(file.path));
+        // The folders are checked once a portion: with their paths resolved
+        // for every entry, that was most of a pass's work.
+        const directory = dirname(file.path);
+        if (!checked.has(directory)) {
+          const currentRoot = ownedDirectory(root);
+          if (identity.dev !== currentRoot.dev || identity.ino !== currentRoot.ino) throw new Error("Node cache root changed during collection");
+          ownedDirectory(directory);
+          checked.add(directory);
+        }
         const current = lstatSync(file.path);
         if (!current.isFile() || current.isSymbolicLink() || !same(file.stat, current)) {
           result.changed++; result.keptBytes += current.size - file.stat.size; continue;
@@ -86,7 +113,7 @@ export function pruneNodeCompileCache(options: Options = {}): NodeCacheRetention
         else warning(error);
       }
     }
-    if (result.keptBytes > maxBytes) warning(`Node cache remains above ${maxBytes} bytes after changed or inaccessible entries were retained`);
+    if (result.state !== "partial" && result.keptBytes > maxBytes) warning(`Node cache remains above ${maxBytes} bytes after changed or inaccessible entries were retained`);
   } catch (error) { warning(error); }
   finally { if (lock) { try { lock.release(); } catch (error) { warning(error); } } }
   return result;
