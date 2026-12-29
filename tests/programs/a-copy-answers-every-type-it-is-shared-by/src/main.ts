@@ -217,6 +217,35 @@ export function records(n: number): string {
   return [recorded<N>(number), recorded<B>(boolean), recordedToo<B>(boolean), recordedToo<N>(number)].join("|");
 }
 
+function numericRecord<T>(x: T): string {
+  return JSON.stringify({ numeric: x });
+}
+
+function reverseNumericRecord<T>(x: T): string {
+  return JSON.stringify({ numeric: x });
+}
+
+export function recordsWithSharedAbsences(n: number): string {
+  const optional: (number | undefined)[] = [undefined, n];
+  const nullable: (number | null)[] = [null, n];
+  const index = n > 2 ? 1 : 0;
+  return [
+    numericRecord(optional[index]),
+    numericRecord(nullable[index]),
+    reverseNumericRecord(nullable[index]),
+    reverseNumericRecord(optional[index]),
+  ].join("|");
+}
+
+export function controlSharedAbsences(n: number): string {
+  const optional: (number | undefined)[] = [undefined, n];
+  const nullable: (number | null)[] = [null, n];
+  const index = n > 2 ? 1 : 0;
+  const one = JSON.stringify({ numeric: optional[index] });
+  const other = JSON.stringify({ numeric: nullable[index] });
+  return [one, other, other, one].join("|");
+}
+
 /** Control: the same questions with each type written out. */
 export function controlNarrows(n: number): string {
   const number = numberOf(n);

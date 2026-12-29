@@ -58,6 +58,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 
+use super::generics::Sources;
+
 /// How deep into a type's structure substitution follows before giving up on
 /// a template: the nesting of `Node<Node<Node<T>>>`, not the size of the
 /// program.
@@ -73,6 +75,12 @@ pub type Sigma = BTreeMap<TypeId, TypeId>;
 
 /// What a substitution walk has already answered: a type under a sigma.
 type Memo = FxHashMap<(TypeId, Vec<(TypeId, TypeId)>), Option<TypeId>>;
+
+#[derive(Default)]
+struct Plan {
+    individual: Vec<(TypeId, Sigma)>,
+    shared: Vec<(TypeId, Sources)>,
+}
 
 /// The generic that declares a type parameter.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -94,17 +102,23 @@ pub fn materialise(snapshot: &SemanticSnapshot) -> Option<SemanticSnapshot> {
         let templates = Templates::new(current);
         let plan = templates.plan();
         let bases = templates.bases_to_settle();
-        if plan.is_empty() && bases.is_empty() {
+        if plan.individual.is_empty() && plan.shared.is_empty() && bases.is_empty() {
             break;
         }
         let mut next = current.clone();
         let (created, settled) = {
             let mut writer = Writer::new(&mut next, templates.index, templates.declarations);
-            for (template, sigma) in plan {
+            for (template, sigma) in plan.individual {
                 if writer.created >= BUDGET {
                     break;
                 }
                 let _ = substitute(&mut writer, template, &sigma, 0);
+            }
+            for (template, sources) in plan.shared {
+                if writer.created >= BUDGET {
+                    break;
+                }
+                let _ = substitute_shared(&mut writer, template, &sources);
             }
             let settled = writer.settle_bases(&bases);
             (writer.created, settled)
@@ -166,12 +180,10 @@ pub struct Templates<'a> {
     /// through the empty table of a closure whose `#call` this refusal had
     /// dropped.
     ///
-    /// These are **not** added to `plan()`, so `materialise` is never asked to
-    /// invent one: the instantiated form already exists, because the checker made
-    /// it when the call wrote its type arguments. Where it genuinely does not,
-    /// `substitute` answers `None`, nothing is recorded, and the behaviour is
-    /// what it was. A tuple that spreads a parameter (`[...T, U]`) is here for the
-    /// same reason: it has no symbol, and the checker makes the instance.
+    /// An individual call uses the form the checker made for its type
+    /// arguments. A shared copy also materializes the form of its joined
+    /// arguments. A tuple that spreads a parameter (`[...T, U]`) is here for
+    /// the same reason: it has no symbol, and the checker makes the instance.
     function_forms: FxHashMap<Owner, Vec<TypeId>>,
     /// Anonymous records mentioning exactly one owner's type parameters, by
     /// owner: `{ value: T }`, the type of `{ value }` written in `hold<T>`.
@@ -432,43 +444,56 @@ impl<'a> Templates<'a> {
     /// already made every record this can name.
     #[must_use]
     pub fn instances(&self, owner: Owner, sigma: &Sigma) -> FxHashMap<TypeId, TypeId> {
-        let mut found = FxHashMap::default();
         let mut lookup = Lookup::new(self);
-        // The forms as well as the templates. `substitute` already handles a
-        // `TypeKind::Function` -- it substitutes the signature and interns the
-        // result -- so this needs no new walk, and `representation_of`'s existing
-        // `subst.instance_of(ty)` is what reads the answer.
-        for template in self
-            .by_owner
+        self.forms(owner)
+            .filter_map(|template| {
+                let instance = substitute(&mut lookup, template, sigma, 0)?;
+                (instance != template).then_some((template, instance))
+            })
+            .collect()
+    }
+
+    /// A shared copy's layout types are materialized from every source bound
+    /// to their parameters. Individual callers still keep their own types.
+    pub(super) fn shared_instances(
+        &self,
+        owner: Owner,
+        sources: &Sources,
+    ) -> FxHashMap<TypeId, TypeId> {
+        let mut lookup = Lookup::new(self);
+        self.forms(owner)
+            .filter_map(|template| {
+                let instance = substitute_shared(&mut lookup, template, sources)?;
+                (instance != template).then_some((template, instance))
+            })
+            .collect()
+    }
+
+    fn forms(&self, owner: Owner) -> impl Iterator<Item = TypeId> + '_ {
+        self.by_owner
             .get(&owner)
             .into_iter()
             .flatten()
             .chain(self.function_forms.get(&owner).into_iter().flatten())
             .chain(self.object_forms.get(&owner).into_iter().flatten())
             .chain(self.tuple_forms.get(&owner).into_iter().flatten())
-        {
-            if let Some(instance) = substitute(&mut lookup, *template, sigma, 0)
-                && instance != *template
-            {
-                found.insert(*template, instance);
-            }
-        }
-        found
+            .copied()
     }
 
     /// What to materialise this round: each template, under each sigma of
     /// its owner's instantiations, where the result does not exist yet.
-    fn plan(&self) -> Vec<(TypeId, Sigma)> {
+    fn plan(&self) -> Plan {
         let functions = super::generics::function_instantiations(self.snapshot);
         // Lowering's lookup-only Templates never pays for this collection.
         let required = self
             .required_call_forms
             .get_or_init(|| required_call_forms(self.snapshot, &self.owners));
-        let mut plan = Vec::new();
+        let mut plan = Plan::default();
         let mut owners: Vec<Owner> = self
             .by_owner
             .keys()
             .chain(required.keys())
+            .chain(self.function_forms.keys())
             .chain(self.object_forms.keys())
             .chain(self.tuple_forms.keys())
             .copied()
@@ -493,12 +518,34 @@ impl<'a> Templates<'a> {
                     .chain(self.tuple_forms.get(&owner).into_iter().flatten())
                 {
                     if substitute(&mut lookup, *template, &sigma, 0).is_none() {
-                        plan.push((*template, sigma.clone()));
+                        plan.individual.push((*template, sigma.clone()));
+                    }
+                }
+            }
+            self.plan_shared(owner, &functions, &mut lookup, &mut plan);
+        }
+        plan
+    }
+
+    fn plan_shared(
+        &self,
+        owner: Owner,
+        functions: &super::generics::GenericFunctions,
+        lookup: &mut Lookup<'_, '_>,
+        plan: &mut Plan,
+    ) {
+        let Owner::Function(declaration) = owner else {
+            return;
+        };
+        for copy in functions.copies.get(&declaration).into_iter().flatten() {
+            if copy.sources.is_shared() {
+                for template in self.forms(owner) {
+                    if substitute_shared(lookup, template, &copy.sources).is_none() {
+                        plan.shared.push((template, copy.sources.clone()));
                     }
                 }
             }
         }
-        plan
     }
 
     /// The instantiations whose base is still written as the form's -- the
@@ -647,6 +694,10 @@ trait Site {
     /// The id of a composite -- an array, a union, a substituted literal --
     /// with this shape.
     fn composite(&mut self, wanted: TypeKind, symbol: Option<SymbolId>) -> Option<TypeId>;
+    /// The canonical union used as a parameter's shared binding.
+    fn joined_union(&mut self, members: Vec<TypeId>, _key: &[UnionMember]) -> Option<TypeId> {
+        self.composite(TypeKind::Union(members), None)
+    }
     /// The id of the instantiation `D<args>`, where `D` is `declaration`.
     ///
     /// `outer` binds what `declaration`'s members mention beside its own
@@ -738,6 +789,61 @@ fn spread_positions(
         fixed_length: u32::try_from(fixed).ok()?,
         readonly: tuple.readonly,
     })
+}
+
+/// A template's instance under the joined source types of a shared copy.
+fn substitute_shared(site: &mut impl Site, ty: TypeId, sources: &Sources) -> Option<TypeId> {
+    let mut parameters = Vec::new();
+    parameters_in(site.snapshot(), ty, &mut parameters);
+    parameters.sort_unstable();
+    parameters.dedup();
+    let mut sigma = Sigma::new();
+    for parameter in parameters {
+        let types = sources.every(parameter);
+        let bound = match types.as_slice() {
+            [] => continue,
+            [only] => *only,
+            _ => joined_type(site, types)?,
+        };
+        sigma.insert(parameter, bound);
+    }
+    substitute(site, ty, &sigma, 0)
+}
+
+/// Flatten a shared binding before it becomes part of a field's checker type.
+/// Readers of the materialized field see every tag the shared copy can store.
+fn joined_type(site: &mut impl Site, types: Vec<TypeId>) -> Option<TypeId> {
+    let mut remaining = types.clone();
+    let mut members = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut unknown = None;
+    while let Some(ty) = remaining.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match &site.snapshot().types.get(ty.0 as usize)?.kind {
+            TypeKind::Union(parts) => remaining.extend(parts),
+            TypeKind::Any => return Some(ty),
+            TypeKind::Unknown => unknown = Some(ty),
+            _ => members.push(ty),
+        }
+    }
+    if unknown.is_some() {
+        return unknown;
+    }
+    members.sort_unstable();
+    match members.as_slice() {
+        [] => None,
+        [only] => Some(*only),
+        _ => {
+            let joined = union_members(site.snapshot(), &members)?;
+            types
+                .into_iter()
+                .filter(|&ty| union_members(site.snapshot(), &[ty]).as_ref() == Some(&joined))
+                .min()
+                .or_else(|| site.joined_union(members, &joined))
+        }
+    }
 }
 
 /// The id `ty` has under `sigma`, or `None` where this site cannot name one.
@@ -1268,6 +1374,23 @@ impl Site for Writer<'_> {
         self.push(TypeRecord {
             kind: wanted,
             symbol,
+        })
+    }
+
+    fn joined_union(&mut self, members: Vec<TypeId>, key: &[UnionMember]) -> Option<TypeId> {
+        // Lookup indexes semantic members. A differently ordered or nested
+        // union may already own this key before the shared form is made.
+        let existing = self.snapshot.types.iter().position(|record| {
+            record.symbol.is_none()
+                && matches!(&record.kind, TypeKind::Union(parts)
+                    if union_members(self.snapshot, parts).as_deref() == Some(key))
+        });
+        if let Some(at) = existing {
+            return u32::try_from(at).ok().map(TypeId);
+        }
+        self.push(TypeRecord {
+            kind: TypeKind::Union(members),
+            symbol: None,
         })
     }
 

@@ -325,6 +325,10 @@ impl std::ops::DerefMut for Sources {
 }
 
 impl Sources {
+    pub(super) fn is_shared(&self) -> bool {
+        !self.shared.is_empty()
+    }
+
     /// Every type `parameter` was bound to by a call this copy answers, each
     /// once.
     #[must_use]
@@ -516,10 +520,7 @@ pub fn function_instantiations(snapshot: &SemanticSnapshot) -> GenericFunctions 
             break;
         }
     }
-    // Sorted, so one compiler on one input emits its copies in one order.
-    for copies in found.copies.values_mut() {
-        copies.sort_by(|a, b| a.suffix.cmp(&b.suffix));
-    }
+    settle_copies(&templates, &mut found);
     found
 }
 
@@ -588,7 +589,20 @@ pub(super) fn add_value_fallbacks(
             break;
         }
     }
-    for copies in found.copies.values_mut() {
+    settle_copies(&templates, found);
+}
+
+/// A shared body names the template types for all its calls together. Its
+/// individual bindings still name the nested copies each call needs.
+fn settle_copies(templates: &Templates<'_>, found: &mut GenericFunctions) {
+    for (&declaration, copies) in &mut found.copies {
+        for copy in &mut *copies {
+            if copy.sources.is_shared() {
+                copy.substitution.instances =
+                    templates.shared_instances(Owner::Function(declaration), &copy.sources);
+            }
+        }
+        // Sorted, so one compiler on one input emits its copies in one order.
         copies.sort_by(|a, b| a.suffix.cmp(&b.suffix));
     }
 }

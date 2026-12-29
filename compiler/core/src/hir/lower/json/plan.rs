@@ -384,29 +384,18 @@ impl FuncBuilder<'_> {
     /// leaves -- an optional property, or a union of absences with one kind.
     /// Any other is written as whatever its tag says it is.
     fn json_erased(&mut self, planning: &mut Planning, ty: Option<TypeId>) -> Result<Plan, Why> {
-        let ty = ty.map(|ty| self.stated(ty));
-        let members = match ty.map(|ty| (ty, self.snapshot.types.get(ty.0 as usize))) {
-            None => return planning.any(Absent::Impossible),
-            Some((ty, record)) => match record.map(|record| &record.kind) {
-                Some(TypeKind::Union(members)) => members.clone(),
-                _ => vec![ty],
-            },
+        let Some(ty) = ty else {
+            return planning.any(Absent::Impossible);
         };
-        let nullable = members.iter().any(|member| {
-            lower::absence_of_member(self.snapshot, *member) == Some(lower::Absence::Null)
-        });
-        let present: Vec<TypeId> = members
-            .into_iter()
-            .filter(|member| lower::absence_of_member(self.snapshot, *member).is_none())
-            .collect();
+        let parts = self.parts_of(ty);
         // A type the program states is refused here; one only a value has stops
         // where the walk meets it.
-        for &member in &present {
+        for &member in &parts.present {
             for object in self.object_types_a_value_may_be(member) {
                 self.json_converts(object)?;
             }
         }
-        let Some((&first, rest)) = present.split_first() else {
+        let Some((&first, rest)) = parts.present.split_first() else {
             return planning.any(Absent::Impossible);
         };
         let one = self
@@ -425,7 +414,10 @@ impl FuncBuilder<'_> {
         }
         Ok(Plan {
             value: inner.value,
-            held: Held::Erased { have, nullable },
+            held: Held::Erased {
+                have,
+                nullable: parts.null,
+            },
         })
     }
 
