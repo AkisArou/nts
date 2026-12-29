@@ -1029,8 +1029,17 @@ impl FuncBuilder<'_> {
             // reason.
             Settled::Names(declaration) => Some(declaration),
             Settled::Unsettled => None,
+            // **Only a callee that names it.** A callee the checker bound to no
+            // symbol computes its function: `f.bind(o)` has `f`'s signature
+            // and declaration, and is another function, with its own `this`
+            // and leading arguments; `(g(), f)` runs `g` first. Calling the
+            // declaration directly dropped both.
             Settled::NotAVariable => resolved.filter(|declaration| {
                 self.kind_of(*declaration) == Some(syntax::FUNCTION_DECLARATION)
+                    && self
+                        .node(self.through_assertions(callee_node))
+                        .symbol
+                        .is_some()
             }),
         }
     }
