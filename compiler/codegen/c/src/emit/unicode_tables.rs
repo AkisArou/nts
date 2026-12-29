@@ -48,14 +48,14 @@ pub(super) fn header(needs: UnicodeNeeds) -> &'static str {
     if !needs.case() {
         return "";
     }
-    let shape = usize::from(needs.lower)
-        | usize::from(needs.upper) << 1
-        | usize::from(needs.locale_case) << 2;
+    let shape = usize::from(needs.lowers())
+        | usize::from(needs.uppers()) << 1
+        | usize::from(needs.locale_case()) << 2;
     SHAPES[shape].get_or_init(|| generate(needs))
 }
 
 fn generate(needs: UnicodeNeeds) -> String {
-    if needs.lower {
+    if needs.lowers() {
         sigma_count_contract();
     }
     let (major, minor, patch) = nts_unicode::UNICODE_VERSION;
@@ -114,10 +114,10 @@ fn generate(needs: UnicodeNeeds) -> String {
         "#define __nts_CASE_EXCEPTION_SENTINEL {:#06x}u",
         nts_unicode::EXCEPTION_SENTINEL
     );
-    if needs.lower {
+    if needs.lowers() {
         direction(&mut out, "lower", Direction::Lower);
     }
-    if needs.lower || needs.locale_case {
+    if needs.lowers() || needs.locale_case() {
         // What Final_Sigma reads, and Greek uppercase's standalone eta.
         property_ranges(
             &mut out,
@@ -130,11 +130,11 @@ fn generate(needs: UnicodeNeeds) -> String {
             nts_unicode::CASE_IGNORABLE_RANGES,
         );
     }
-    if needs.upper {
+    if needs.uppers() {
         direction(&mut out, "upper", Direction::Upper);
     }
-    if needs.locale_case {
-        locale_tables(&mut out, needs.upper);
+    if needs.locale_case() {
+        locale_tables(&mut out, needs.uppers());
     }
     let _ = writeln!(out, "#endif");
     out
@@ -467,7 +467,7 @@ fn property_ranges(out: &mut String, name: &str, ranges: &[(u32, u32)]) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::UnicodeNeeds;
+    use super::super::{Casing, UnicodeNeeds};
 
     #[test]
     fn the_header_names_its_version_and_both_directions() {
@@ -482,16 +482,14 @@ mod tests {
     #[test]
     fn an_uncalled_direction_is_not_generated() {
         let lower = super::header(UnicodeNeeds {
-            lower: true,
-            upper: false,
+            lower: Casing::Root,
             ..UnicodeNeeds::NONE
         });
         assert!(lower.contains("__nts_case_lower_tables"));
         assert!(!lower.contains("__nts_case_upper"));
         assert!(lower.contains("__nts_case_cased_ranges"));
         let upper = super::header(UnicodeNeeds {
-            lower: false,
-            upper: true,
+            upper: Casing::Root,
             ..UnicodeNeeds::NONE
         });
         assert!(upper.contains("__nts_case_upper_tables"));
@@ -503,14 +501,13 @@ mod tests {
     #[test]
     fn the_locale_rules_carry_their_tables_and_no_other_program_does() {
         let plain = super::header(UnicodeNeeds {
-            upper: true,
+            upper: Casing::Root,
             ..UnicodeNeeds::NONE
         });
         assert!(!plain.contains("__nts_UNICODE_LOCALE"));
         assert!(!plain.contains("__nts_case_greek"));
         let upper = super::header(UnicodeNeeds {
-            upper: true,
-            locale_case: true,
+            upper: Casing::Locale,
             ..UnicodeNeeds::NONE
         });
         assert!(upper.contains("__nts_UNICODE_LOCALE"));
@@ -518,14 +515,14 @@ mod tests {
         assert!(upper.contains("__nts_case_cased_ranges"));
         assert!(!upper.contains("__nts_case_lower_tables"));
         let lower = super::header(UnicodeNeeds {
-            lower: true,
-            locale_case: true,
+            lower: Casing::Locale,
             ..UnicodeNeeds::NONE
         });
         assert!(lower.contains("__nts_case_above_ranges"));
         assert!(!lower.contains("__nts_case_greek"));
         assert!(!lower.contains("__nts_case_soft_dotted_ranges"));
     }
+
     #[test]
     fn identity_runs_match_every_real_page_and_exclude_cold_domains() {
         for direction in [nts_unicode::Direction::Lower, nts_unicode::Direction::Upper] {

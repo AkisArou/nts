@@ -343,16 +343,24 @@ pub fn support_files(needs: UnicodeNeeds) -> Vec<Support<'static>> {
 /// through the same support list, the bench) answers from the one recording.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct UnicodeNeeds {
-    pub lower: bool,
-    pub upper: bool,
-    /// The `az`/`tr`, `lt` and `el` rules a locale-sensitive conversion
-    /// applies, over the direction it converts in.
-    pub locale_case: bool,
+    pub lower: Casing,
+    pub upper: Casing,
     pub normalization: Normalization,
     /// `RegExp` sets generated from the UCD (`\p{…}`), printed into the
     /// program's own matcher tables: they link no runtime file, and owe only
     /// the Unicode data notice.
     pub regexp_sets: bool,
+}
+
+/// What a program converts in one direction, each level including the one
+/// below it: the language's mappings, and over them the `az`/`tr`, `lt` and
+/// `el` rules a locale-sensitive conversion applies.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Casing {
+    #[default]
+    None,
+    Root,
+    Locale,
 }
 
 /// The normalization tables a program reads, each level including the one
@@ -369,16 +377,14 @@ pub enum Normalization {
 
 impl UnicodeNeeds {
     pub const NONE: Self = Self {
-        lower: false,
-        upper: false,
-        locale_case: false,
+        lower: Casing::None,
+        upper: Casing::None,
         normalization: Normalization::None,
         regexp_sets: false,
     };
     pub const ALL: Self = Self {
-        lower: true,
-        upper: true,
-        locale_case: true,
+        lower: Casing::Locale,
+        upper: Casing::Locale,
         normalization: Normalization::Compatibility,
         regexp_sets: true,
     };
@@ -399,7 +405,25 @@ impl UnicodeNeeds {
     /// Whether case conversion (`nts_unicode.c`) is linked.
     #[must_use]
     pub const fn case(self) -> bool {
-        self.lower || self.upper
+        self.lowers() || self.uppers()
+    }
+
+    /// Whether anything is lowercased.
+    #[must_use]
+    pub const fn lowers(self) -> bool {
+        !matches!(self.lower, Casing::None)
+    }
+
+    /// Whether anything is uppercased.
+    #[must_use]
+    pub const fn uppers(self) -> bool {
+        !matches!(self.upper, Casing::None)
+    }
+
+    /// Whether the locales' rules are applied in either direction.
+    #[must_use]
+    pub const fn locale_case(self) -> bool {
+        matches!(self.lower, Casing::Locale) || matches!(self.upper, Casing::Locale)
     }
 
     /// Whether normalization (`nts_normalize.c`) is linked.
@@ -410,9 +434,8 @@ impl UnicodeNeeds {
 
     pub(super) fn union(self, other: Self) -> Self {
         Self {
-            lower: self.lower || other.lower,
-            upper: self.upper || other.upper,
-            locale_case: self.locale_case || other.locale_case,
+            lower: self.lower.max(other.lower),
+            upper: self.upper.max(other.upper),
             normalization: self.normalization.max(other.normalization),
             regexp_sets: self.regexp_sets || other.regexp_sets,
         }
@@ -421,11 +444,11 @@ impl UnicodeNeeds {
     /// Every helper that reaches the tables, with what it needs of them.
     const HELPERS: [(&'static str, Self); 12] = {
         let lower = Self {
-            lower: true,
+            lower: Casing::Root,
             ..Self::NONE
         };
         let upper = Self {
-            upper: true,
+            upper: Casing::Root,
             ..Self::NONE
         };
         let canonical = Self {
@@ -444,15 +467,15 @@ impl UnicodeNeeds {
             (
                 "nts_str_to_locale_lower_case",
                 Self {
-                    locale_case: true,
-                    ..lower
+                    lower: Casing::Locale,
+                    ..Self::NONE
                 },
             ),
             (
                 "nts_str_to_locale_upper_case",
                 Self {
-                    locale_case: true,
-                    ..upper
+                    upper: Casing::Locale,
+                    ..Self::NONE
                 },
             ),
             ("nts_str_normalize_nfc", canonical),

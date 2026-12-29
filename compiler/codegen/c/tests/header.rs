@@ -671,8 +671,7 @@ fn emitted_programs_ship_only_the_notices_for_their_linked_components() {
             "notices-unicode",
             "export function value(s: string): string { return s.toLowerCase(); }",
             nts_codegen_c::UnicodeNeeds {
-                lower: true,
-                upper: false,
+                lower: nts_codegen_c::Casing::Root,
                 ..nts_codegen_c::UnicodeNeeds::NONE
             },
         ),
@@ -687,8 +686,7 @@ fn emitted_programs_ship_only_the_notices_for_their_linked_components() {
             "notices-unicode-upper",
             "export function value(s: string): string { return s.toUpperCase(); }",
             nts_codegen_c::UnicodeNeeds {
-                lower: false,
-                upper: true,
+                upper: nts_codegen_c::Casing::Root,
                 ..nts_codegen_c::UnicodeNeeds::NONE
             },
         ),

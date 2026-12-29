@@ -886,8 +886,7 @@ fn a_dropped_bodys_case_calls_select_no_tables() {
     assert_eq!(
         emitted.unicode_needs(),
         UnicodeNeeds {
-            lower: true,
-            upper: false,
+            lower: crate::Casing::Root,
             ..UnicodeNeeds::NONE
         }
     );
