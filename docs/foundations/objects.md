@@ -305,11 +305,18 @@ the tag and stops by name. A module's `number` or `boolean` that stores a claim
 is erased too, so what it stored reads back the same.
 
 Refused at the place one name becomes the other: an array whose slots the
-program does not choose (an exported function's parameter, one a C function
-reads); one sorted by a comparator through its narrow name; one whose element
-a `??`, a `?.` or a default takes as never absent; and any pair but numbers
-or booleans with tagged values, since a reference's slot does not say which
-absence it holds.
+program does not choose; one sorted by a comparator through its narrow name;
+one whose element a `??`, a `?.` or a default takes as never absent; and any
+pair but numbers or booleans with tagged values, since a reference's slot does
+not say which absence it holds.
+
+A host chooses the slots of every array it makes or reads. That is an exported
+function's parameters and result, an exported binding or class, and what a
+function outside the program and its runtime takes or answers, together with
+every array inside them: the rows of a `number[][]`, a field, what a promise
+settles with, `number[] | undefined`, and what a method takes and answers. A
+runtime helper moves what a container holds as references, so it chooses only
+for an array it takes or answers itself.
 
 ### Typed arrays
 

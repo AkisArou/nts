@@ -214,7 +214,8 @@ enum Edges<'a> {
 ///   direct by
 ///   ([`fields::called_closure_classes`](super::fields::called_closure_classes)),
 ///   and any other every implementation its slot holds; [`Edges::Lowered`]
-///   reads that as every closure's body ([`Receivers`]).
+///   reads that as every closure's body ([`Receivers`]), and every closure
+///   call so in a program that may yet lose a body to a view.
 /// - **a virtual call** every implementation the class tables hold for its
 ///   slot ([`Program::slot_targets`], the complete list): an overridden
 ///   method, and `next` on an `Iterator` a `for-of` drives. [`Edges::Lowered`]
@@ -353,9 +354,18 @@ impl Cycles {
         .collect::<FxHashSet<_>>()
         .into_iter()
         .collect();
+        // A body cut over a view it cannot have (`widened_arrays`) may be the one
+        // that stored the closure a field was seen to hold, and a call through the
+        // field then enters whatever its slot has. Lowering asks before that cut,
+        // so it reads no field where one may come.
+        let called = if receivers.is_some() && super::widened_arrays::has_views(program) {
+            FxHashMap::default()
+        } else {
+            super::fields::called_closure_classes(program)
+        };
         let mut cycles = Self {
             names,
-            called: super::fields::called_closure_classes(program),
+            called,
             bodies,
             component: Vec::new(),
             slots,

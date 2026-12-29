@@ -33,12 +33,17 @@
 //!
 //! A class whose storage is not this program's to choose -- a host fills an
 //! exported function's parameter, a C function reads the block -- cannot hold
-//! values. Each function that views an array of one is refused at the view, as
-//! it was when no view compiled.
+//! values. Neither can one of the arrays inside what the host holds: the rows of
+//! a `number[][]`, a field, what a promise settles with ([`host`]). Each function
+//! that views an array of such a class is refused at the view, as it was when no
+//! view compiled.
 
 use nts_diagnostics::Location;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod host;
+
+use self::host::Host;
 use super::array_helpers::{self, ArrayOp, Slots};
 use super::{
     Absent, ArrayFill, BinOp, Callee, Func, HirType, ManagedType, Op, OpKind, Program, Terminator,
@@ -255,7 +260,9 @@ fn in_range(func: &mut Func, id: ValueId, array: ValueId, index: ValueId) {
     }
 }
 
-fn has_views(program: &Program) -> bool {
+/// Whether lowering marked an array as seen under two element types, so that
+/// [`settle`] may yet cut the body that sees it so.
+pub(super) fn has_views(program: &Program) -> bool {
     program
         .funcs
         .iter()
@@ -317,6 +324,11 @@ struct Class {
     fixed: Option<String>,
 }
 
+/// The runtime helpers that put an array in a promise and take it out again,
+/// by its pointer: what they pass keeps its slots, and may be any array held at
+/// its element type.
+const PASSES: [&str; 2] = ["nts_promise_fulfill_tagged", "nts_promise_reference"];
+
 /// The places, joined.
 #[derive(Default)]
 struct Classes {
@@ -336,17 +348,19 @@ impl Classes {
             .map(|(index, func)| (func.name.as_str(), index))
             .collect();
         let tabled = tabled(program);
+        let mut host = Host::of(program, &functions);
+        classes.published(program, &functions, &mut host);
         for (index, func) in program.funcs.iter().enumerate() {
-            classes.signature(index, func, tabled.contains(func.name.as_str()));
+            classes.signature(index, func, tabled.contains(func.name.as_str()), &mut host);
             classes.edges(index, func);
             for (at, op) in func.values.iter().enumerate() {
                 if matches!(op.kind, OpKind::Param(_)) {
                     let id = ValueId(u32::try_from(at).expect("a function's values fit a u32"));
-                    classes.operation(program, &functions, (index, func), id, op);
+                    classes.operation(program, &mut host, (index, func), id, op);
                 }
             }
             for (id, op) in live(func) {
-                classes.operation(program, &functions, (index, func), id, op);
+                classes.operation(program, &mut host, (index, func), id, op);
             }
         }
         classes
@@ -421,26 +435,92 @@ impl Classes {
         }
     }
 
+    /// Something this pass does not compile holds a value of `ty` at `node`: the
+    /// array there keeps the slots its type names, and so does each array inside
+    /// the value, which is a held one.
+    fn host_holds(
+        &mut self,
+        host: &mut Host,
+        node: Option<usize>,
+        ty: &HirType,
+        why: impl Fn() -> String,
+    ) {
+        self.fix(node, ty, &why);
+        for element in host.inside(ty) {
+            let array = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
+            let held = self.node(Place::Held(element), &array);
+            self.fix(held, &array, &why);
+        }
+    }
+
+    /// The external function `name` takes or answers the value of `ty` at
+    /// `node`. It may keep an array it takes, and answer one it kept, so each is
+    /// a held one.
+    fn helper_holds(
+        &mut self,
+        host: &mut Host,
+        name: &str,
+        node: Option<usize>,
+        ty: &HirType,
+        why: impl Fn() -> String,
+    ) {
+        if let Some(element) = element(ty) {
+            let held = self.node(Place::Held(element.clone()), ty);
+            self.join(node, held);
+        }
+        if PASSES.contains(&name) {
+            return;
+        }
+        if host.has(name) {
+            self.host_holds(host, node, ty, why);
+        } else {
+            self.fix(node, ty, why);
+        }
+    }
+
+    /// The module bindings a host reads, and the methods a foreign runtime calls.
+    fn published(
+        &mut self,
+        program: &Program,
+        functions: &FxHashMap<&str, usize>,
+        host: &mut Host,
+    ) {
+        let mut globals: Vec<u32> = program.external_globals().into_iter().collect();
+        globals.sort_unstable();
+        for at in globals {
+            let global = &program.globals[at as usize];
+            let node = self.node(Place::Global(at), &global.ty);
+            self.host_holds(host, node, &global.ty, || {
+                format!("`{}` is exported, and its importer reads it", global.name)
+            });
+        }
+        let called = program
+            .foreign_classes
+            .iter()
+            .flat_map(|class| &class.methods)
+            .filter_map(|method| functions.get(method.function.as_str()));
+        for &index in called {
+            let func = &program.funcs[index];
+            for (place, ty) in signature_places(index, func) {
+                let node = self.node(place, ty);
+                self.host_holds(host, node, ty, || {
+                    format!("a foreign runtime calls `{}`", func.name)
+                });
+            }
+        }
+    }
+
     /// A function's parameters and its result: places of their own where every
     /// call names the function, and otherwise held ones.
-    fn signature(&mut self, index: usize, func: &Func, tabled: bool) {
-        let places = func
-            .params
-            .iter()
-            .enumerate()
-            .map(|(at, param)| (Place::Parameter(index, at), &param.ty))
-            .chain([(Place::Result(index), &func.return_type)]);
-        for (place, ty) in places {
-            let Some(element) = element(ty) else {
-                continue;
-            };
+    fn signature(&mut self, index: usize, func: &Func, tabled: bool, host: &mut Host) {
+        for (place, ty) in signature_places(index, func) {
             let node = self.node(place, ty);
-            if tabled {
+            if let (true, Some(element)) = (tabled, element(ty)) {
                 let held = self.node(Place::Held(element.clone()), ty);
                 self.join(node, held);
             }
             if func.exported {
-                self.fix(node, ty, || {
+                self.host_holds(host, node, ty, || {
                     format!("`{}` is exported, and its caller chooses", func.name)
                 });
             }
@@ -484,11 +564,12 @@ impl Classes {
     fn operation(
         &mut self,
         program: &Program,
-        functions: &FxHashMap<&str, usize>,
+        host: &mut Host,
         (index, func): (usize, &Func),
         id: ValueId,
         op: &Op,
     ) {
+        let functions = host.functions;
         match &op.kind {
             // An array made here, or asked something no slot answers.
             OpKind::ArrayNew { .. }
@@ -541,7 +622,7 @@ impl Classes {
                 callee: Callee::External(name),
                 args,
                 ..
-            } => self.helper((index, func), id, name, args),
+            } => self.helper(host, (index, func), id, name, args),
             OpKind::Call {
                 callee: Callee::Native(_),
                 args,
@@ -549,10 +630,16 @@ impl Classes {
             } => {
                 for &array in args.iter().chain([&id]) {
                     let node = self.value(index, func, array);
-                    self.fix(node, &func.value(array).ty, || {
+                    self.host_holds(host, node, &func.value(array).ty, || {
                         "a C function reads it".to_owned()
                     });
                 }
+            }
+            // C calls the closure's body itself.
+            OpKind::NativeBridge { closure, .. } => {
+                self.host_holds(host, None, &func.value(*closure).ty, || {
+                    "C calls a function that takes it".to_owned()
+                });
             }
             kind => {
                 for array in verify::reads(kind).to_vec() {
@@ -564,7 +651,14 @@ impl Classes {
     }
 
     /// A runtime helper's arrays.
-    fn helper(&mut self, (index, func): (usize, &Func), id: ValueId, name: &str, args: &[ValueId]) {
+    fn helper(
+        &mut self,
+        host: &mut Host,
+        (index, func): (usize, &Func),
+        id: ValueId,
+        name: &str,
+        args: &[ValueId],
+    ) {
         let answer = self.value(index, func, id);
         let Some((op, _)) = array_helpers::operation(name) else {
             // Each of these reads any kind of slot.
@@ -577,17 +671,20 @@ impl Classes {
                 if name == VIEW {
                     self.join(answer, node);
                 } else if !any {
-                    self.fix(node, &func.value(array).ty, || match name {
+                    let why = || match name {
                         ORDERS => "a `sort` compares its elements".to_owned(),
                         PRESENT => {
                             "a `??` or a `?.` takes an element of it as never absent".to_owned()
                         }
                         _ => format!("`{name}` reads it"),
-                    });
+                    };
+                    self.helper_holds(host, name, node, &func.value(array).ty, why);
                 }
             }
             if !any {
-                self.fix(answer, &func.value(id).ty, || format!("`{name}` makes it"));
+                self.helper_holds(host, name, answer, &func.value(id).ty, || {
+                    format!("`{name}` makes it")
+                });
             }
             return;
         };
@@ -654,6 +751,15 @@ impl Classes {
     }
 }
 
+/// The places of a function's parameters and its result, with their types.
+fn signature_places(index: usize, func: &Func) -> impl Iterator<Item = (Place, &HirType)> {
+    func.params
+        .iter()
+        .enumerate()
+        .map(move |(at, param)| (Place::Parameter(index, at), &param.ty))
+        .chain([(Place::Result(index), &func.return_type)])
+}
+
 /// The functions something other than a direct call reaches, whose signature
 /// is a contract with every other one in the same slot.
 fn tabled(program: &Program) -> FxHashSet<&str> {
@@ -710,6 +816,12 @@ fn widen(program: &mut Program, classes: &mut Classes) {
             retype_held(&mut field.ty, &held);
         }
     }
+    for face in program.signature_faces.values_mut() {
+        let params = face.params.iter_mut().filter_map(|part| part.ty.as_mut());
+        for ty in params.chain(face.returns.as_mut()) {
+            retype_held(ty, &held);
+        }
+    }
     for (index, global) in program.globals.iter_mut().enumerate() {
         let place = Place::Global(u32::try_from(index).expect("a program's globals fit a u32"));
         retype(&mut global.ty, classes, &place, &held);
@@ -719,6 +831,9 @@ fn widen(program: &mut Program, classes: &mut Classes) {
             retype(&mut param.ty, classes, &Place::Parameter(index, at), &held);
         }
         retype(&mut func.return_type, classes, &Place::Result(index), &held);
+        if let Some(frame) = &mut func.frame {
+            retype_held(&mut frame.yields, &held);
+        }
         let narrow: Vec<Option<HirType>> = func
             .values
             .iter()

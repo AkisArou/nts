@@ -368,14 +368,24 @@ async function buildAndRun(emit, out, options) {
   return { category: "completed", nts: `exit ${ran.status}${uncaught ? `; ${uncaught}` : ""}` };
 }
 
-/** NTS and TS roots with their message as printed -- verbatim, because a hand-back needs the expect line. */
+/**
+ * NTS and TS roots with their message as printed -- verbatim, because a hand-back needs the expect line.
+ *
+ * A call to an interface no class implements is refused as a cascade with no
+ * root before it: the missing body is the reason. It is the root of a program
+ * that has no other, or the refusal would read as a program that ran.
+ */
 function rawRoots(said) {
   const raw = [];
+  const bodiless = [];
   for (const line of said.split("\n")) {
     const m = /^.*?:\d+:\d+:\s+(NTS\d{4})\s+(.*)$/.exec(line.trim()) ?? /^(?:\S+ )?(TS\d{4,5})\s+(.*)$/.exec(line.trim());
-    if (m && !CASCADE.has(m[1])) raw.push({ code: m[1], raw: m[2].replace(/ is not supported by this lowering yet$/, "") });
+    if (!m) continue;
+    const root = { code: m[1], raw: m[2].replace(/ is not supported by this lowering yet$/, "") };
+    if (!CASCADE.has(m[1])) raw.push(root);
+    else if (root.raw.includes("no class in this program implements it")) bodiless.push(root);
   }
-  return raw;
+  return raw.length > 0 ? raw : bodiless;
 }
 
 /**
