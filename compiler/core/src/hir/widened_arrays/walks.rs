@@ -23,7 +23,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::super::holes::values::{AT, CHECKED, KEPT, PUT, makes_holes};
+use super::super::holes::values::{AT, CHECKED, KEPT, PUT, forget, makes_holes};
 use super::super::{
     BinOp, BlockId, Callee, Func, HirType, Op, OpKind, Program, Terminator, ValueId, resized_array,
     shortens_array, verify,
@@ -135,6 +135,7 @@ fn answer_kept(func: &mut Func, id: ValueId) -> bool {
     } else if holds_values(func, receiver) {
         (CHECKED, receiver)
     } else {
+        forget(func, id);
         return false;
     };
     func.values[id.0 as usize].kind = OpKind::Call {

@@ -141,6 +141,13 @@ fn marks(func: &Func) -> impl Iterator<Item = (&str, &[ValueId])> {
         .filter_map(|&id| super::holey::external(func.value(id)))
 }
 
+/// Leave a mark that was taken out naming no array: a later pass asks every
+/// value, placed or not, which arrays it hands on, and an array handed on
+/// loses what is known of its length.
+pub(in crate::hir) fn forget(func: &mut Func, mark: ValueId) {
+    func.values[mark.0 as usize].kind = OpKind::ConstUndefined;
+}
+
 fn fold_marks(func: &mut Func) {
     let mut started: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for block in 0..func.blocks.len() {
@@ -163,9 +170,13 @@ fn fold_marks(func: &mut Func) {
                 }
                 Some((FROM, args)) => {
                     started.insert(id, args[1]);
+                    forget(func, id);
                     continue;
                 }
-                Some((PUT | DENSE | FILLED, _)) => continue,
+                Some((PUT | DENSE | FILLED, _)) => {
+                    forget(func, id);
+                    continue;
+                }
                 _ => {}
             }
             placed.push(id);
