@@ -57,6 +57,8 @@ const under=(root:string,path:string)=>path===root||path.startsWith(root+sep);
 /** Read-only provenance; no signalling or membership authority. */
 export function processCgroup(pid:number,proc=PROC,files=liveTreeProcessFiles):string{return procText(join(proc,String(pid),'cgroup'),files);}
 
+/** A process, unit or pin that uses the tree: it stays, and what else is asked of the pool goes on. */
+export class TreeOwned extends Error { override name='TreeOwned'; }
 /** A missing process observation protects the tree, but is retryable by the pool. */
 export class TreeOwnershipUnavailable extends AggregateError {
   constructor(errors:readonly Error[]){super(errors,'tree ownership keeps root: '+errors.map(error=>error.message).join('; '));}
@@ -353,7 +355,7 @@ export function assertNoProcessUsers(roots:readonly string[],options:TreeProcess
 }
 /** The same guard consumes a run's supplied process observation. */
 export function assertNoObservedProcessUsers(reading:TreeProcessObservation):string[]{
-  const owner=reading.users[0];if(owner)throw Error('process '+owner.pid+' owns '+owner.link+' in '+owner.path);
+  const owner=reading.users[0];if(owner)throw new TreeOwned('process '+owner.pid+' owns '+owner.link+' in '+owner.path);
   complete(reading);return reading.ignored.map(row=>'ignored non-dumpable outside nts: pid '+row.pid+' '+row.command+'; birth '+row.birth+'; cgroup '+row.group);
 }
 export function describeUsers(users:readonly TreeUser[],most=3):string{

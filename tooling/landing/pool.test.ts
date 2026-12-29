@@ -10,7 +10,7 @@ import { describePool, IDLE_LIMIT_MS, Pool, type PoolTree, PoolFull, PoolRetry, 
 import { observedPool, observedProcess, GB, DAY, FLOOR, NOW, type ObservedPool } from "./pool-observations-fixture.ts";
 import { workerPresence as readPresence, workerPresenceFile } from "./pool-presence.ts";
 import { TreePin } from "./tree-pin.ts";
-import { treeUsers, describeUsers, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
+import { treeUsers, describeUsers, TreeOwned, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
 import { missingCall } from "./run-observations-fixture.ts";
 import { scratchRepo } from "./scratch-repo.ts";
 import { issueOfBranch } from "../tasks/branch.ts";
@@ -795,6 +795,26 @@ test('read-only pool status names a failed ownership observation while reset sti
   assert.equal(landed!.state,'landed');
   assert.deepEqual([landed!.users,landed!.ownership_error],[null,undefined],'the fast report looks at no process');
   assert.equal(s.git(['rev-parse','HEAD'],a.path),tip,'read-only reporting never resets the tree');
+});
+
+test("a landed tree a unit names, or whose units cannot be read, waits by name and the pass goes on", t => {
+  let blocked = true;
+  const f = pool(t, 0), p = f.openPool(() => {}, { host: f.p.capacity.host, users: () => [], reclamation: { services: [], ownership: tree => {
+    if (blocked && tree.endsWith("/1")) throw new TreeOwned("unit left.service owns ExecStart argument " + tree + "/entry.ts");
+    if (blocked && tree.endsWith("/2")) throw new TreeOwnershipUnavailable([Error("EACCES reading process 42")]);
+  } } });
+  for (const task of ["fix/a", "fix/b", "fix/c"]) {
+    const tree = p.take(task), landed = p.release(task, tree.head);
+    assert.equal(landed.state, task === "fix/c" ? "reset" : "kept");
+    if (task === "fix/a") assert.match(landed.reason!, /unit left\.service owns ExecStart argument .*the next upkeep resets it/);
+  }
+  const pass = p.prune({ now: NOW });
+  assert.deepEqual(pass.waiting.map(row => row.tree.name), ["1", "2"]);
+  assert.match(pass.waiting[0]!.why, /^unit left\.service owns ExecStart argument/);
+  assert.match(pass.waiting[1]!.why, /EACCES reading process 42.*complete observation/);
+  assert.ok(pass.reclamation, "the disk reclamation after the resets still runs");
+  blocked = false;
+  assert.deepEqual(p.prune({ now: NOW }).released.map(row => row.branch), ["fix/a", "fix/b"]);
 });
 
 test("a landed branch that moves on is its task's again: its mark goes and its tree stays held", t => {

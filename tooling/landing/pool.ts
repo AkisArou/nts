@@ -62,7 +62,7 @@ import { runAsCommand } from "../differential/command-entry/main.ts";
 import { deleteBranch, revParse, sharedCheckout, worktrees, type BranchOutcome, type Git, type GitResult, type Worktree } from "./git.ts";
 import { linkTree } from "../inputs/linker.ts";
 import { issueBranch } from "../tasks/branch.ts";
-import { describeUsers, treeUsers, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
+import { describeUsers, treeUsers, TreeOwned, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
 import {DiskCapacity,type DiskReading,type DiskUpkeep} from '../gate/disk-capacity.ts';
 import {completedBuild} from '../gate/build-completion.ts';
 import type {HostObservations} from '../gate/host-observations.ts';
@@ -163,6 +163,12 @@ export class PoolOwnershipUnavailable extends PoolRetry {
   constructor(cause:TreeOwnershipUnavailable){super(cause.message,{cause});}
 }
 
+/** An ownership reading for a pool operation: one that could not complete is asked again later. */
+function observed<T>(read:()=>T):T{
+  try{return read();}
+  catch(error){if(error instanceof TreeOwnershipUnavailable)throw new PoolOwnershipUnavailable(error);throw error;}
+}
+
 function run(git: Git, args: readonly string[], cwd: string) {
   const r = spawnSync("git", gitArguments(args), { cwd, env: git.env ?? process.env, encoding: "utf8", maxBuffer: 64 << 20 });
   return { status: r.status ?? 1, stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim() };
@@ -259,10 +265,10 @@ export class Pool {
     const users=options.users??((tree:string,ownPin?:TreePin)=>treeUsers(tree,{
       ...options.processes,self:undefined,ownPin,runTrees:registeredRunTrees(this.folders,this.effects.worktrees(this.git)),
     }));
-    this.users=(tree,ownPin)=>{
-      try{const pins=TreePin.users(tree,ownPin);return pins.length?pins:users(tree,ownPin);}
-      catch(error){if(error instanceof TreeOwnershipUnavailable)throw new PoolOwnershipUnavailable(error);throw error;}
-    };
+    this.users=(tree,ownPin)=>observed(()=>{
+      const pins=TreePin.users(tree,ownPin);
+      return pins.length?pins:users(tree,ownPin);
+    });
   }
 
   private checked(args: readonly string[], cwd: string): string {
@@ -655,6 +661,7 @@ export class Pool {
       try { reset = this.resetTree(tree, false); }
       catch (error) {
         if (error instanceof TreeCheckoutChanged) return kept(error.message);
+        if (error instanceof TreeOwned) return kept(`pool tree ${tree.name} stays on its branch: ${error.message}; the next upkeep resets it once nothing uses it`);
         if (!(error instanceof PoolOwnershipUnavailable)&&!(error instanceof TreeInUse)) throw error;
         return kept(`pool tree ${tree.name} stays on its branch: ${error.message}; the next upkeep resets it once a complete observation finds nothing uses it`);
       }
@@ -717,7 +724,7 @@ export class Pool {
     let reset: { users: TreeUser[] };
     try { reset = this.resetTree(tree, false); }
     catch (error) {
-      if (error instanceof TreeCheckoutChanged) return {why:error.message};
+      if (error instanceof TreeCheckoutChanged || error instanceof TreeOwned) return {why:error.message};
       if (error instanceof PoolOwnershipUnavailable||error instanceof TreeInUse) return { why: `${error.message}; kept until a complete observation finds nothing uses it` };
       throw error;
     }
@@ -740,7 +747,7 @@ export class Pool {
     return this.pinned(path,false,pin=>{
     const users=this.users(path,pin);
     if(users.length)return {users};
-    this.capacity.assertWorkerAbsent(path,pin);
+    observed(()=>this.capacity.assertWorkerAbsent(path,pin));
     this.effects.assertPresenceWritable(path);
     const current=this.inventory([name])[0]!;
     if(current.presence?.diagnostic)throw new TreeCheckoutChanged(current.presence.diagnostic);

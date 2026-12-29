@@ -16,7 +16,7 @@ import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as pause} from 'node:timers/promises';
 import {type Git} from '../landing/git.ts';
-import {processCgroup} from '../landing/tree-users.ts';
+import {TreeOwned,processCgroup} from '../landing/tree-users.ts';
 import {processIdentity,LockWaitError} from '../landing/lock.ts';
 import {TreePin} from '../landing/tree-pin.ts';
 import {GateResource} from './gate-resource.ts';
@@ -213,7 +213,7 @@ export class DiskCapacity {
   /** Caller holds a pool-operation intent. No live pin, unit or process
    * (ledger owners and waiters included) may use a tree reclaimed or reset. */
   assertWorkerAbsent(tree:string,ownPin?:TreePin):void{
-    const pins=TreePin.users(tree,ownPin);if(pins.length)throw Error('live tree pin '+pins[0]!.where+' owns '+tree);
+    const pins=TreePin.users(tree,ownPin);if(pins.length)throw new TreeOwned('live tree pin '+pins[0]!.where+' owns '+tree);
     this.reclamation.ownership(tree,join(tree,'target'),ownPin);
   }
   /** The live waiting requests. The file is published whole, so a reader

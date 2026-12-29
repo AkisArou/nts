@@ -17,7 +17,7 @@ import {COST_HISTORY_NAME,writeCostHistory} from './step-scheduling.ts';
 import {reclaimDisk,orderReclamation,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,observedReclaimOwnership,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';
 import {GateResource} from './gate-resource.ts';
 import {acquire,processIdentity,withLock} from '../landing/lock.ts';
-import {assertNoProcessUsers,observeTreeProcesses,processCgroup} from '../landing/tree-users.ts';
+import {TreeOwned,assertNoProcessUsers,observeTreeProcesses,processCgroup} from '../landing/tree-users.ts';
 import {spawnTest,TEST_HANG_MS,waitFor} from './test-wait.ts';
 import {buildNonDumpable} from './non-dumpable-fixture.ts';
 import {assignTestValues} from './test-environment.ts';
@@ -1222,6 +1222,22 @@ async function drainStartPre(primary:unknown,...cleanup:readonly (()=>unknown)[]
   }
 }
 
+test('a failed unit systemd still remembers owns nothing; the same unit running does',async t=>{
+  const {tree,outside,env,ctl}=startPreFixture(t),unit='nts-agent-1139-unit-rest-'+randomUUID()+'.service',release=join(outside,'release');
+  const script=join(tree,'hold.cjs');
+  writeFileSync(script,generatedJavaScript(`const {existsSync,watch}=require('node:fs'),release=process.argv[2];
+const end=()=>{if(existsSync(release))process.exit(7);};watch(${JSON.stringify(outside)},end);end();`));
+  // Without --collect the ended unit stays loaded, as failed.
+  const run=startTestUnit(['--quiet','--wait','--unit='+unit,'--working-directory='+outside,'-p','LimitCORE=0','-p','CollectMode=inactive','--',process.execPath,script,release],{env});
+  try{
+    await waitFor('the unit to run',()=>/^ActiveState=active$/m.test(ctl('show',unit,'-p','ActiveState')),{stopped:run.stopped});
+    assert.throws(()=>assertNoUnitUsers([tree],[unit]),error=>error instanceof TreeOwned&&error.message==='unit '+unit+' owns ExecStart argument '+script);
+    writeFileSync(release,'');await run.ended;
+    assert.match(ctl('show',unit,'-p','ActiveState,LoadState'),/ActiveState=failed/);
+    assert.doesNotThrow(()=>assertNoUnitUsers([tree],[unit]));
+  }finally{writeFileSync(release,'');await run.ended;testUserManager('systemctl',['reset-failed',unit],{env});}
+});
+
 test('an activating start-pre unit owns its future executable before PID zero starts',async t=>{
   const {tree,outside,entry,ready,ctl,launch,holdStart}=startPreFixture(t);
   const alias=join(outside,'entry-alias');symlinkSync(entry,alias);
@@ -1705,6 +1721,6 @@ test("reclamation's ownership guard reads the supplied host's unit view and proc
   assert.deepEqual(view([])(tree,target),[]);
   assert.deepEqual(view([{unit:'elsewhere.service',workingDirectory:s.dir,rootDirectory:'',commands:[]}])(tree,target),[]);
   assert.throws(()=>view([{unit:'build.service',workingDirectory:join(tree,'target'),rootDirectory:'',commands:[]}])(tree,target),
-    /^Error: unit build\.service owns WorkingDirectory /);
-  assert.throws(()=>view([],[{pid:41,command:'cargo',where:'its working directory',link:'cwd',path:target}])(tree,target),/^Error: process 41 owns cwd in /);
+    /^TreeOwned: unit build\.service owns WorkingDirectory /);
+  assert.throws(()=>view([],[{pid:41,command:'cargo',where:'its working directory',link:'cwd',path:target}])(tree,target),/^TreeOwned: process 41 owns cwd in /);
 });

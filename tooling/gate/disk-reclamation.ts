@@ -13,7 +13,7 @@ import {ToolingInstrumentError} from '../differential/command-entry/instrument.t
 import {basename,dirname,join,resolve,sep} from 'node:path';
 import {userInfo} from 'node:os';
 import {worktrees,type Git} from '../landing/git.ts';
-import {assertNoObservedProcessUsers,assertNoProcessUsers} from '../landing/tree-users.ts';
+import {TreeOwned,assertNoObservedProcessUsers,assertNoProcessUsers} from '../landing/tree-users.ts';
 import {GateResource} from './gate-resource.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
@@ -180,12 +180,12 @@ export function assertUnitTreeUnused(roots:readonly string[],reading:UnitTreeOwn
   };
   const physicalRoots=roots.map(root=>physicalPath(root,'candidate root'));
   const check=(path:string,field:string)=>{
-    if(roots.some(root=>under(resolve(root),path)||under(resolve(root),resolve(path))))throw Error('unit '+reading.unit+' owns '+field+' '+path);
+    if(roots.some(root=>under(resolve(root),path)||under(resolve(root),resolve(path))))throw new TreeOwned('unit '+reading.unit+' owns '+field+' '+path);
     // Preserve component order for the kernel's symlink/.. resolution. A
     // future path retains its nearest existing physical ancestor. This is a
     // conservative ownership guard, never a claim that the endpoint exists.
     const physical=physicalPath(path,field);
-    if(physicalRoots.some(root=>under(root,physical)))throw Error('unit '+reading.unit+' owns '+field+' '+path+' -> '+physical);
+    if(physicalRoots.some(root=>under(root,physical)))throw new TreeOwned('unit '+reading.unit+' owns '+field+' '+path+' -> '+physical);
     return physical;
   };
   // D-Bus encodes missing-ok with ! (the unit-file spelling is -), and
@@ -197,7 +197,7 @@ export function assertUnitTreeUnused(roots:readonly string[],reading:UnitTreeOwn
     if(!path)continue;
     if(!path.startsWith('/'))throw Error('unresolved unit '+field+': '+reading.unit);
     const physical=check(path,field);
-    if(field==='RootDirectory'&&physicalRoots.some(root=>under(physical,root)))throw Error('unit '+reading.unit+' owns RootDirectory '+path+' -> '+physical);
+    if(field==='RootDirectory'&&physicalRoots.some(root=>under(physical,root)))throw new TreeOwned('unit '+reading.unit+' owns RootDirectory '+path+' -> '+physical);
   }
   for(const command of reading.commands){
     check(command.path,command.property+' path');
@@ -210,6 +210,9 @@ export function assertUnitTreeUnused(roots:readonly string[],reading:UnitTreeOwn
     }
   }
 }
+/** systemd runs nothing of a unit in these states; what a stopped unit left
+ * behind is a process, and the process scan finds it. */
+const AT_REST:readonly string[]=['inactive','failed'];
 /** A queued/starting service owns its execution inputs before /proc exposes
  * the future child. Query precisely these five properties as typed values. */
 export function assertNoUnitUsers(roots:readonly string[],ownedUnits?:readonly string[]):void{
@@ -219,9 +222,9 @@ export function assertNoUnitUsers(roots:readonly string[],ownedUnits?:readonly s
   const inactive=(unit:string):boolean=>{
     const current=infrastructureProbe({purpose:'recheck departed disk unit '+unit,command:'systemctl',
       args:['--user','show',unit,'--property=LoadState,ActiveState'],exits:'classify'});
-    return /^(?:ActiveState=inactive)$/m.test(current.stdout)&&/^(?:LoadState=(?:not-found|loaded))$/m.test(current.stdout);
+    return /^ActiveState=(?:inactive|failed)$/m.test(current.stdout)&&/^(?:LoadState=(?:not-found|loaded))$/m.test(current.stdout);
   };
-  for(const {unit} of units.filter(row=>row.active!=='inactive'&&(!ownedUnits||ownedUnits.includes(row.unit)))){
+  for(const {unit} of units.filter(row=>!AT_REST.includes(row.active)&&(!ownedUnits||ownedUnits.includes(row.unit)))){
     const object=infrastructureProbe({purpose:'bind disk unit '+unit,command:'busctl',args:['--user','--json=short','call',
       'org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager','GetUnit','s',unit],exits:'classify'});
     if(object.status!==0){if(inactive(unit))continue;throw Error('unreadable disk unit identity: '+unit);}
