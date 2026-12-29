@@ -446,7 +446,9 @@ pub(super) fn collect_module_scope(
         };
         let disposition = match probe.kind_of(name) {
             Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN) => {
-                if initializer.is_some() {
+                // A `for...of` or `for...in` head's pattern has no initializer
+                // and stores each element: its names need their globals.
+                if initializer.is_some() || in_a_loop_head(&probe, id) {
                     declare_a_destructured_module_binding(&mut scope, &mut probe, name)
                 } else {
                     EvaluationDisposition::Static
@@ -826,6 +828,19 @@ fn add_initialized_flags(probe: &FuncBuilder, scope: &mut ModuleScope) {
         scope.types.push(HirType::Bool);
         scope.initialized.insert(symbol, flag);
     }
+}
+
+/// Whether `declaration` is the one a `for...of` or `for...in` head declares.
+fn in_a_loop_head(probe: &FuncBuilder, declaration: NodeId) -> bool {
+    probe
+        .ancestor(declaration, syntax::VARIABLE_DECLARATION_LIST)
+        .and_then(|list| probe.node(list).parent)
+        .is_some_and(|owner| {
+            matches!(
+                probe.kind_of(owner),
+                Some(syntax::FOR_OF_STATEMENT | syntax::FOR_IN_STATEMENT)
+            )
+        })
 }
 
 /// The property, binding and optional default of one binding element. The

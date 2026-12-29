@@ -1512,11 +1512,11 @@ impl FuncBuilder<'_> {
         values: Vec<ValueId>,
     ) -> Result<(), Diagnostic> {
         match head {
-            Head::InOrder(_) => {
-                for (symbol, value) in symbols.iter().zip(values) {
+            Head::InOrder(names) => {
+                for ((name, symbol), value) in names.iter().zip(symbols).zip(values) {
                     // A hole consumed its position above and binds nothing.
-                    if let Some(symbol) = symbol {
-                        self.bindings.insert(*symbol, value);
+                    if let (Some(name), Some(symbol)) = (name, symbol) {
+                        self.bind_head_name(*name, *symbol, value)?;
                     }
                 }
                 Ok(())
@@ -1528,9 +1528,10 @@ impl FuncBuilder<'_> {
                         let symbol = self.node(half).symbol.ok_or_else(|| {
                             self.unsupported(half, "a `for...of` name with no symbol")
                         })?;
-                        self.bindings.insert(symbol.0, value);
+                        self.bind_head_name(half, symbol.0, value)?;
                     } else {
-                        self.bind_pattern(half, value, PatternScope::Local)?;
+                        let scope = self.head_pattern_scope(half);
+                        self.bind_pattern(half, value, scope)?;
                     }
                 }
                 Ok(())
@@ -1540,7 +1541,8 @@ impl FuncBuilder<'_> {
                     return Err(self.unsupported(id, "a `for...of` pattern over a walk of pairs"));
                 };
                 let (pattern, element) = (*pattern, *element);
-                self.bind_pattern(pattern, element, PatternScope::Local)
+                let scope = self.head_pattern_scope(pattern);
+                self.bind_pattern(pattern, element, scope)
             }
             // The same write an assignment statement makes, once per iteration
             // -- including when the target is a **destructuring pattern**.
@@ -1565,6 +1567,41 @@ impl FuncBuilder<'_> {
                 self.write_place(target, &place, element)?;
                 Ok(())
             }
+        }
+    }
+
+    /// Give one name a `for...of` or `for...in` head declares its value. A
+    /// `var` at module scope is the module's global, which every function
+    /// reads: the head stores it there, as a `var` statement does, rather than
+    /// binding a local of the module's evaluation that nothing else sees.
+    fn bind_head_name(
+        &mut self,
+        name: NodeId,
+        symbol: u32,
+        value: ValueId,
+    ) -> Result<(), Diagnostic> {
+        if let Some(declaration) = self.ancestor(name, syntax::VARIABLE_DECLARATION) {
+            let kind = self.declaration_kind(declaration);
+            if let Some(place) = self.binding_a_var_writes(kind, declaration, name)? {
+                return self.write_place(name, &place, value);
+            }
+        }
+        self.bindings.insert(symbol, value);
+        Ok(())
+    }
+
+    /// Where a pattern in a loop's head stores what it takes apart: the
+    /// module's globals for a `var` at module scope, as [`Self::bind_head_name`]
+    /// does for a name.
+    fn head_pattern_scope(&self, pattern: NodeId) -> PatternScope {
+        match self.ancestor(pattern, syntax::VARIABLE_DECLARATION) {
+            Some(declaration)
+                if self.declaration_kind(declaration) == nts_semantic_schema::VariableKind::Var
+                    && self.is_module_scope(declaration) =>
+            {
+                PatternScope::Module
+            }
+            _ => PatternScope::Local,
         }
     }
 

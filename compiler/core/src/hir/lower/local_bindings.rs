@@ -302,7 +302,7 @@ impl FuncBuilder<'_> {
     /// written to it. The checker gives the declaration the outer symbol, so
     /// without this the initializer wrote the module global (annexB
     /// `catch-redeclared-var-statement-captured.js`).
-    fn binding_a_var_writes(
+    pub(super) fn binding_a_var_writes(
         &mut self,
         kind: nts_semantic_schema::VariableKind,
         declaration: NodeId,
