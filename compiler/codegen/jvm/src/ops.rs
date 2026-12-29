@@ -397,6 +397,13 @@ pub fn table_fill_external(
 #[must_use]
 pub fn json_external(name: &str, grows: bool) -> Option<(&'static str, &'static str, String)> {
     const STRING: &str = "Ljava/lang/String;";
+    if name == "nts_str_append_json_quoted" {
+        return Some((
+            crate::program_runtime::JSON_QUOTE,
+            "concatWithin",
+            STRING_STRING_LIMIT_TO_STRING.to_owned(),
+        ));
+    }
     let tape = if grows { "Lnts/rt/NtsArrayD;" } else { "[D" };
     let (member, signature) = match name {
         "nts_json_tape" if grows => ("tapeArray", format!("({STRING}){tape}")),
@@ -8629,6 +8636,11 @@ impl Emitter<'_> {
         array: Option<(ValueId, ArrayGrowth)>,
     ) -> Result<Placed, Diagnostic> {
         let origin = &self.func.value(value).origin.clone();
+        if name == "nts_str_append_json_quoted"
+            && let [out, input] = *args
+        {
+            return self.append_json_quoted(code, pool, out, input, origin);
+        }
         // `a.concat(b)` refuses past the limit as `a + b` does, with the null
         // the program tests for (`hir::string_limit`).
         if name == "nts_concat"
@@ -8703,6 +8715,34 @@ impl Emitter<'_> {
             },
             &mut array.into_iter().collect(),
         )
+    }
+
+    fn append_json_quoted(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        out: ValueId,
+        input: ValueId,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        let (form, descriptor) = if self.accumulated.contains(&out) {
+            self.load_held(code, pool, out)?;
+            (
+                "appendWithin",
+                "(Ljava/lang/StringBuilder;Ljava/lang/String;I)Ljava/lang/StringBuilder;",
+            )
+        } else {
+            self.load(code, pool, out)?;
+            ("concatWithin", STRING_STRING_LIMIT_TO_STRING)
+        };
+        self.load(code, pool, input)?;
+        self.within_on(
+            code,
+            pool,
+            origin,
+            (crate::program_runtime::JSON_QUOTE, form, descriptor),
+        );
+        Ok(Placed::OnStack)
     }
 
     fn invoke_runtime(

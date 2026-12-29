@@ -104,26 +104,32 @@ fn locations<const LIMITED: bool>(
 
     // `out = out + piece` is one location written twice.
     for (at, op) in func.values.iter().enumerate() {
-        if let OpKind::Binary {
-            op: BinOp::Concat,
-            lhs,
-            ..
-        } = &op.kind
-        {
-            classes.union(u32::try_from(at).unwrap_or(0), lhs.0, control)?;
-        }
-        if let OpKind::Call {
-            callee: Callee::Direct(name),
-            args,
-            ..
-        } = &op.kind
-            && let Some(slot) = calls(name)
-            && let Some(argument) = args.get(slot as usize)
-        {
+        if let Some(argument) = append_input(&op.kind, calls) {
             classes.union(u32::try_from(at).unwrap_or(0), argument.0, control)?;
         }
     }
     Some(classes)
+}
+
+fn append_input(kind: &OpKind, calls: &impl Fn(&str) -> Option<u32>) -> Option<ValueId> {
+    match kind {
+        OpKind::Binary {
+            op: BinOp::Concat,
+            lhs,
+            ..
+        } => Some(*lhs),
+        OpKind::Call {
+            callee: Callee::Direct(name),
+            args,
+            ..
+        } => args.get(calls(name)? as usize).copied(),
+        OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            ..
+        } if name == "nts_str_append_json_quoted" => args.first().copied(),
+        _ => None,
+    }
 }
 
 /// String values this backend can hold as a `StringBuilder`.
@@ -263,30 +269,17 @@ fn definitions<const LIMITED: bool>(
             }
             continue;
         }
+        if append_input(&op.kind, calls).is_some() {
+            appended.insert(root);
+            continue;
+        }
         match &op.kind {
-            OpKind::Binary {
-                op: BinOp::Concat,
-                lhs,
-                ..
-            } if classes.find(lhs.0, control)? == root => {
-                appended.insert(root);
-            }
             // A block parameter arrives on an edge and its arguments carry
             // the obligation; a literal is the seed the accumulation starts
             // from, and `string_operation` constructs the builder there.
             // Neither is a definition this has to refuse.
             OpKind::BlockParam(_) | OpKind::ConstString(_) => {}
             OpKind::Param(slot) if Some(*slot) == incoming => {}
-            OpKind::Call {
-                callee: Callee::Direct(name),
-                args,
-                ..
-            } if calls(name)
-                .and_then(|slot| args.get(slot as usize))
-                .is_some() =>
-            {
-                appended.insert(root);
-            }
             _ => {
                 refused.insert(root);
             }
@@ -433,36 +426,21 @@ fn uses<const LIMITED: bool>(
             if super::string_limit::refused(func, func.value(*op)).is_some() {
                 continue;
             }
-            match &func.values[op.0 as usize].kind {
-                OpKind::Binary {
-                    op: BinOp::Concat,
-                    lhs,
-                    rhs,
-                } => {
-                    note(*lhs, at, Use::Consumes, Vec::new())?;
-                    note(*rhs, at, Use::Materialises, Vec::new())?;
-                }
+            let kind = &func.values[op.0 as usize].kind;
+            match kind {
                 OpKind::Length(of) | OpKind::StringUnitAt { string: of, .. } => {
                     note(*of, at, Use::Measures, Vec::new())?;
                 }
-                OpKind::Call {
-                    callee: Callee::Direct(name),
-                    args,
-                    ..
-                } if calls(name).is_some() => {
-                    let slot = calls(name);
-                    for (index, argument) in args.iter().enumerate() {
-                        let does = if u32::try_from(index).ok() == slot {
+                other => {
+                    let mut consumed = append_input(kind, calls);
+                    for operand in operands_of(other) {
+                        let does = if consumed == Some(operand) {
+                            consumed = None;
                             Use::Consumes
                         } else {
                             Use::Materialises
                         };
-                        note(*argument, at, does, Vec::new())?;
-                    }
-                }
-                other => {
-                    for operand in operands_of(other) {
-                        note(operand, at, Use::Materialises, Vec::new())?;
+                        note(operand, at, does, Vec::new())?;
                     }
                 }
             }

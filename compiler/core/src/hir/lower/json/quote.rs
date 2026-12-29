@@ -1,7 +1,7 @@
 //! `QuoteJSONString`: the writer that quotes a string.
 
 use super::{Cx, STRING, ascii_escapes};
-use crate::hir::lower::{BinOp, FuncBuilder, HirType, OpKind, ValueId};
+use crate::hir::lower::{BinOp, BlockId, FuncBuilder, HirType, OpKind, ValueId};
 
 impl FuncBuilder<'_> {
     /// `QuoteJSONString`: the runtime's kernel where the backend provides
@@ -10,34 +10,13 @@ impl FuncBuilder<'_> {
     /// `\u00XX` for another control, `\uXXXX` for a surrogate with no
     /// partner. The test is `Provided`, which each backend's preparation
     /// answers, so the arm a backend cannot run is pruned before it emits.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn json_quote_body(&mut self, out: ValueId, string: ValueId, cx: &Cx) -> ValueId {
-        // Every block but the first, named by what it does with the unit
-        // `u` at `i - 1` (`j` is the index after it).
         let kernel = self.new_block();
         let fallback = self.new_block();
         let end = self.new_block();
         let ended = self.push_block_param(end, STRING, cx.origin.clone());
 
-        let provided = self.push(
-            OpKind::Provided("nts_json_quote".to_owned()),
-            STRING,
-            cx.origin.clone(),
-        );
-        let function = self.push(
-            OpKind::ConstString("function".into()),
-            STRING,
-            cx.origin.clone(),
-        );
-        let has = self.push(
-            OpKind::Binary {
-                op: BinOp::Eq,
-                lhs: provided,
-                rhs: function,
-            },
-            HirType::Bool,
-            cx.origin.clone(),
-        );
+        let has = self.json_has_kernel("nts_json_quote", cx);
         self.json_branch(has, (kernel, Vec::new()), (fallback, Vec::new()));
 
         self.switch_to(kernel);
@@ -45,10 +24,48 @@ impl FuncBuilder<'_> {
         let quoted = self.json_concat(out, text, cx);
         self.json_jump(end, vec![quoted]);
 
+        self.switch_to(fallback);
+        self.json_quote_append(out, string, end, cx);
+        self.switch_to(end);
+        ended
+    }
+
+    fn json_has_kernel(&mut self, name: &str, cx: &Cx) -> ValueId {
+        let provided = self.push(OpKind::Provided(name.to_owned()), STRING, cx.origin.clone());
+        let function = self.push(
+            OpKind::ConstString("function".into()),
+            STRING,
+            cx.origin.clone(),
+        );
+        self.push(
+            OpKind::Binary {
+                op: BinOp::Eq,
+                lhs: provided,
+                rhs: function,
+            },
+            HirType::Bool,
+            cx.origin.clone(),
+        )
+    }
+
+    fn json_quote_append(&mut self, out: ValueId, string: ValueId, end: BlockId, cx: &Cx) {
+        let kernel = self.new_block();
+        let fallback = self.new_block();
+        let name = "nts_str_append_json_quoted";
+        let has = self.json_has_kernel(name, cx);
+        self.json_branch(has, (kernel, Vec::new()), (fallback, Vec::new()));
+        self.switch_to(kernel);
+        let quoted = self.runtime_call(name, vec![out, string], STRING, cx.origin.clone());
+        self.json_jump(end, vec![quoted]);
+        self.switch_to(fallback);
+        self.json_quote_loop(out, string, end, cx);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn json_quote_loop(&mut self, out: ValueId, string: ValueId, end: BlockId, cx: &Cx) {
         // The fallback's blocks, each with its parameters: the output so far
         // `o`, the index after the unit `j`, the unit `u`, and in `pair` the
         // unit after it `v`; `head` and `ascii` also start the walk.
-        self.switch_to(fallback);
         let opened = self.json_text(out, "\"", cx);
         let length = self.push(OpKind::Length(string), HirType::NUMBER, cx.origin.clone());
         let zero = self.json_number(0.0, cx);
@@ -238,8 +255,5 @@ impl FuncBuilder<'_> {
         self.switch_to(closed);
         let written = self.json_text(closed_p[0], "\"", cx);
         self.json_jump(end, vec![written]);
-
-        self.switch_to(end);
-        ended
     }
 }

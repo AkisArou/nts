@@ -16,7 +16,8 @@ unchanged (`compiler/core/src/hir/lower/json.rs`):
   type's writer, and an array loops over its element's;
 - a number writes its shortest digits, and `null` where it is not finite;
 - a string is quoted by the runtime's escape kernel where the backend has one
-  (`nts_json_quote` on C and LLVM, SIMD), and by a generated loop elsewhere;
+  (SIMD on C and LLVM, bulk span appends on the JVM), and by a generated loop
+  elsewhere;
 - a reference that may be `null` writes `null`; absent or `undefined` members
   are omitted, and an `undefined` array element writes `null`.
 
@@ -161,4 +162,5 @@ generated parsers.
 - `json-stringify-fused`
 - `json-stringify-indent`
 - `json-stringify-inline`
+- `json-stringify-long-string`
 - `json-stringify-typed`

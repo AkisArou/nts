@@ -1,8 +1,10 @@
 // `JSON.stringify(x)` where the program states `x`'s type: the writer the
 // compiler generates for that type (`hir/lower/json.rs`), on every backend --
-// the C runtime's escape kernel on C and LLVM, the generated loop over code
-// units on the JVM and Wasm. Each export writes one family of values and
+// the runtime's escape kernel on C, LLVM and the JVM, and the generated loop
+// over code units on Wasm. Each export writes one family of values and
 // answers a hash of the text; the module prints a few whole.
+// expect-ir: jvm: count call.extern(nts_str_append_json_quoted) in String#json == 1
+// expect-ir: jvm: no call.extern(nts_string_from_char_code) in String#json
 //
 // Lone surrogates are made, not written: a literal holding one does not reach
 // the compiler as written (tests/refusals/a-lone-surrogate-in-a-string-literal).

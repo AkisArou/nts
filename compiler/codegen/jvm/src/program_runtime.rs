@@ -31,6 +31,7 @@ use crate::Emitted;
 pub const NORMALIZE: &str = "nts/rt/NtsNormalize";
 /// NFKC, NFKD and a form chosen at run time, over both tables.
 pub const NORMALIZE_COMPAT: &str = "nts/rt/NtsNormalizeCompat";
+pub(crate) const JSON_QUOTE: &str = "nts/rt/NtsJsonQuote";
 
 /// The classes of each group, by binary name; a nested class (`Outer$Inner`)
 /// belongs with its outer class.
@@ -99,6 +100,7 @@ struct RuntimeFeatures {
     normalization: Normalization,
     regexp_set: bool,
     regexp_scratch: bool,
+    json_quote: bool,
 }
 
 impl RuntimeFeatures {
@@ -107,6 +109,7 @@ impl RuntimeFeatures {
             normalization: Normalization::None,
             regexp_set: false,
             regexp_scratch: false,
+            json_quote: false,
         };
         for class in &emitted.classes {
             let references = nts_jvm_emitter::read::class_references(&class.bytes)
@@ -124,6 +127,7 @@ impl RuntimeFeatures {
             NORMALIZE => self.normalization = self.normalization.max(Normalization::Canonical),
             crate::regexp::SET => self.regexp_set = true,
             crate::regexp::SCRATCH => self.regexp_scratch = true,
+            JSON_QUOTE => self.json_quote = true,
             _ => {}
         }
     }
@@ -135,6 +139,7 @@ impl RuntimeFeatures {
         match entry.strip_suffix(".class") {
             Some(crate::regexp::SET) => self.regexp_set,
             Some(crate::regexp::SCRATCH) => self.regexp_scratch,
+            Some(JSON_QUOTE) => self.json_quote,
             _ => entry_group(entry) <= self.normalization,
         }
     }
