@@ -445,29 +445,48 @@ mod tests {
         );
     }
 
+    // One test per backend and provider, so the harness runs them side by side:
+    // each replays its stopped cases in some 120 node processes, one after another.
     #[test]
-    fn native_stops_preserve_output_prefixes_on_every_backend() {
-        const NAME: &str = "output::tests::native_stops_preserve_output_prefixes_on_every_backend";
+    fn native_stops_preserve_output_prefixes_on_c() {
+        native_stops_preserve_output_prefixes("c", "c", false);
+    }
+
+    #[test]
+    fn native_stops_preserve_output_prefixes_on_c_with_reference_counting() {
+        native_stops_preserve_output_prefixes("c_with_reference_counting", "c", true);
+    }
+
+    #[test]
+    fn native_stops_preserve_output_prefixes_on_llvm() {
+        native_stops_preserve_output_prefixes("llvm", "llvm", false);
+    }
+
+    #[test]
+    fn native_stops_preserve_output_prefixes_on_llvm_with_reference_counting() {
+        native_stops_preserve_output_prefixes("llvm_with_reference_counting", "llvm", true);
+    }
+
+    #[test]
+    fn native_stops_preserve_output_prefixes_on_jvm() {
+        native_stops_preserve_output_prefixes("jvm", "jvm", false);
+    }
+
+    /// The runner reads its backend and provider from the environment, so each
+    /// test asks them of a process of its own, which runs that test alone.
+    fn native_stops_preserve_output_prefixes(on: &str, backend: &str, rc: bool) {
         if std::env::var_os("NTS_OUTPUT_PREFIX_ARM").is_none() {
-            for (backend, rc) in [
-                ("c", false),
-                ("llvm", false),
-                ("jvm", false),
-                ("c", true),
-                ("llvm", true),
-            ] {
-                eprintln!("native prefix arm starts: {backend}, RC={rc}");
-                crate::self_test::run(NAME, |command| {
-                    command
-                        .env("NTS_OUTPUT_PREFIX_ARM", backend)
-                        .env("NTS_BACKEND", backend);
-                    if rc {
-                        command.env("NTS_RC", "1");
-                    } else {
-                        command.env_remove("NTS_RC");
-                    }
-                });
-            }
+            let name = format!("output::tests::native_stops_preserve_output_prefixes_on_{on}");
+            crate::self_test::run(&name, |command| {
+                command
+                    .env("NTS_OUTPUT_PREFIX_ARM", backend)
+                    .env("NTS_BACKEND", backend);
+                if rc {
+                    command.env("NTS_RC", "1");
+                } else {
+                    command.env_remove("NTS_RC");
+                }
+            });
             return;
         }
         let path = crate::scratch::ScratchDir::path_in_target("nts-output-prefix");
