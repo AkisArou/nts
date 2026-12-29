@@ -1,6 +1,8 @@
 // expect: emit-c --napi -> calls exports.inner === undefined
 // control: typeof exports.top === "function"
 //
+// Reproduces: a re-exported namespace whose members are all declined is never set on `exports`.
+//
 // A re-exported module namespace whose every member is declined is created
 // in the addon (`napi_create_object(env, &nts_ns_inner)`) and counted in
 // the addon.c summary ("1 namespace(s)"), but it is never set on `exports`,

@@ -1,5 +1,7 @@
 // expect: emit-c --napi -> emits-addon double result = walk(a0);
 //
+// Reproduces: a declared literal numeric parameter is trusted by the body and not checked at the wrapper's entry.
+//
 // The expectation is the *absence* of a check, stated as the presence of the
 // unchecked call. `rounds: 64` emits the wrapper `rounds: number` would --
 // `napi_get_value_double` into an unconstrained `double`, then straight into

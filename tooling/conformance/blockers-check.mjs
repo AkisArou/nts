@@ -672,35 +672,19 @@ for (const name of worker ? [worker.name] : []) {
     ? isClean
     : output.includes(wanted);
 
-  // A fixture is a *guard* if it says so, not if its expectation happens to be
-  // phrased as a clean one. `emits-c` and `emits-addon` are used both ways --
-  // `undefined-required-field` asserts that bad C is still emitted, and
-  // `modscope-refusing-call` asserts that a good export still is -- so the
-  // expectation form cannot tell them apart. Deciding the label from
-  // `expectsClean` printed "reproduces" for a passing guard, which read as a
-  // still-open blocker on a binary where the thing had been fixed. The verdict
-  // was right and the word was wrong, which is the worse of the two failures.
-  // The three forms above are guard forms by construction: each asserts correct
-  // behaviour, so "holds" means the fix is still in place and not-holding is a
-  // regression. Deciding this from the form rather than from the prose means a
-  // guard cannot be mislabelled by someone forgetting to write FIXED.
-  // A fixture that says so in its own header is a guard, whatever form its
-  // expectation takes.
-  //
-  // The forms cannot tell on their own: `emits-c`, `emits-addon` and `calls`
-  // are each used both ways -- to assert a defect while it stands, and to
-  // assert the fixed state afterwards -- and the file's comment already says
-  // that about the first two. So a converted fixture printed `reproduces` for
-  // a defect its own header calls FIXED, which is the reassuring word for the
-  // wrong outcome, the same way `FIXED` once printed for a regressed guard.
-  //
-  // `kept as a guard` rather than `FIXED` alone: 34 of the 56 fixtures
-  // mentioning the word use that phrase, and a fixture can mention a fix in
-  // prose without being one.
-  const declaresGuard = /kept as a guard/i.test(source);
-  const isGuard = declaresGuard || expectsClean || compiles || onceC !== null || lowersOnly ||
-    lacksAddon !== null || addonCompiles ||
-    /^\/\/\s+FIXED\b/m.test(source);
+  // A guard is a fixture whose expectation states correct behaviour, so not
+  // holding is REGRESSED; a blocker states a defect, so not holding is FIXED.
+  // `emits-c`, `emits-addon` and `calls` serve both, and default to guard: a
+  // defect asserted through one of them says so with a header line
+  // `// Reproduces: <what is still wrong>`, the word this check prints for
+  // it. Defaulting the other way let 56 guards read `FIXED` when they broke.
+  // The other forms decide by their shape, or by `FIXED` / `kept as a guard`
+  // in the header.
+  const reproduces = /^\/\/\s+Reproduces:/m.test(source);
+  const isGuard = (emitsC !== null || emitsAddon !== null || calls !== null)
+    ? !reproduces
+    : /kept as a guard/i.test(source) || expectsClean || compiles || onceC !== null ||
+      lowersOnly || lacksAddon !== null || addonCompiles || /^\/\/\s+FIXED\b/m.test(source);
   // A `hir` expectation is a substring of the whole run, and a fixture's
   // tsconfig can pull in more than its own `src`. If the only lines carrying the
   // expected text come from *another* file, the fixture is holding on somebody

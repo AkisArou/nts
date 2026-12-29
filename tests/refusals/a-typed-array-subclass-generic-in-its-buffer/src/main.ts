@@ -1,44 +1,37 @@
-// expect: emit-c --napi -> calls typeof exports.aliasBacking === "undefined"
-// control: exports.directBacking(17) === 21
+// expect: emit-c --napi -> calls typeof exports.genericBacking === "undefined"
+// control: exports.plainBacking(17) === 21
 //
-// The honest Node26 Buffer split names its generic backing view through a
-// type alias. The two factory results below are exactly the same TypeScript
-// type, and both bodies construct the same view. Changing only the result
-// annotation from its generic alias to the class name makes the call compile.
-// The lost local/slowbuffer-length-static.js pass stays attributed here.
-// The migration keeps the honest source; its Buffer floor may be acknowledged
-// by this fixture's name until the compiler fix restores the pass.
+// Reproduces: a `Uint8Array` subclass generic in its buffer type
+// (`Bytes<T extends ArrayBufferLike> extends Uint8Array<T>`) is refused at its
+// base -- "a base `Uint8Array` of unrepresentable type" -- so `genericBacking`
+// is not published.
+//
+// The control differs in one thing: its subclass fixes the buffer type,
+// `extends Uint8Array<ArrayBuffer>`, and is published (21 on input 17).
+//
+// This replaced a-generic-alias-result-on-a-typed-array-subclass, which named
+// the Node26 Buffer split's backing view through a generic alias. Its subject
+// and its control both stopped at this base, so the addon had nothing to link
+// and it measured nothing (DID NOT LINK) on every main pin since 2026-11-26.
+// The alias result is measured again once this base compiles. The lost
+// local/slowbuffer-length-static.js pass stays attributed here.
 
 class Bytes<T extends ArrayBufferLike = ArrayBufferLike> extends Uint8Array<T> {
   constructor(buffer: T) { super(buffer); }
 }
 
-// An alpha-renamed copy isolates the control's specialization: putting both
-// factories through Bytes lets the aliased path poison the direct control too.
-// In independent projects, changing only ByteView<ArrayBuffer> below to
-// Bytes<ArrayBuffer> restores the same compiled call (21 on input 17).
-class DirectBytes<T extends ArrayBufferLike = ArrayBufferLike> extends Uint8Array<T> {
-  constructor(buffer: T) { super(buffer); }
+class PlainBytes extends Uint8Array<ArrayBuffer> {
+  constructor(buffer: ArrayBuffer) { super(buffer); }
 }
 
-type ByteView<T extends ArrayBufferLike = ArrayBufferLike> = Bytes<T>;
-
-function createThroughAlias(size: number): ByteView<ArrayBuffer> {
-  return new Bytes(new ArrayBuffer(size));
-}
-
-function createThroughClass(size: number): DirectBytes<ArrayBuffer> {
-  return new DirectBytes(new ArrayBuffer(size));
-}
-
-export function aliasBacking(value: number): number {
-  const bytes = createThroughAlias(4);
+export function genericBacking(value: number): number {
+  const bytes = new Bytes(new ArrayBuffer(4));
   bytes[1] = value;
   return bytes[1]! + bytes.length;
 }
 
-export function directBacking(value: number): number {
-  const bytes = createThroughClass(4);
+export function plainBacking(value: number): number {
+  const bytes = new PlainBytes(new ArrayBuffer(4));
   bytes[1] = value;
   return bytes[1]! + bytes.length;
 }

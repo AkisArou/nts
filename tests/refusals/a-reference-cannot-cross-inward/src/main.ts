@@ -1,6 +1,8 @@
 // expect: emit-c --napi -> calls (() => { try { exports.classifyInbound(new Map()); return false; } catch (e) { return /no representation in the compiled runtime/.test(String(e.message)); } })()
 // control: exports.classifyInternal() === true && exports.classifyScalar("x") === true && exports.classifyScalar(1) === false
 //
+// Reproduces: no object-shaped argument crosses the wrapper inward; each one throws.
+//
 // Nothing object-shaped crosses the wrapper inward.
 //
 // `classifyInbound` publishes. It answers for every scalar and throws

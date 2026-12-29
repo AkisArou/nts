@@ -1,6 +1,8 @@
 // expect: emit-c --napi -> calls (() => { try { exports.unknownReference(); return false; } catch (e) { return /no JavaScript representation/.test(String(e.message)); } })()
 // control: exports.unknownScalar() === 7 && exports.unknownString() === "s" && exports.shapedReference().a === 7
 //
+// Reproduces: an erased value carrying a reference throws at the wrapper instead of crossing outward.
+//
 // An erased value carrying a reference cannot cross outward, and the
 // declaration makes no difference.
 //

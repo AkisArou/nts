@@ -1,5 +1,7 @@
 // expect: emits-c __nts_v1 = 5;
 //
+// Reproduces: a method decorator is compiled away, so the undecorated body runs.
+//
 // The assertion is the **body of the undecorated method**, because that is the
 // defect: `Thing__value` computes 5 where the decorator makes it 10. Pinned to
 // the emission rather than to a refusal, since there is no refusal — which is

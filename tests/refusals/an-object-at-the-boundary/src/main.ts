@@ -1,5 +1,7 @@
 // expect: emit-c --napi -> calls (typeof exports.takesAUnion === "undefined" && typeof exports.takesANumber === "function")
 //
+// Reproduces: a function taking a union with an object member is not published.
+//
 // **The expectation is about the published surface, not the emitted C**, and
 // the first draft got that wrong in a way worth keeping. `lacks-c takesAUnion`
 // failed, because the function *does* compile -- the symbol is in `program.c`.

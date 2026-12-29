@@ -1,6 +1,8 @@
 // expect: emit-c --napi -> calls typeof exports.Holder.make === "undefined" && exports.Holder.LIMIT === undefined
 // control: typeof exports.Holder === "function" && new exports.Holder(7).get() === 7
 //
+// Reproduces: an exported class crosses without its statics.
+//
 // A class crosses with its constructor and its prototype methods, and with
 // nothing else -- not its instance fields, and not its statics.
 //

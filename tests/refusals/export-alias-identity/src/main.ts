@@ -1,5 +1,7 @@
 // expect: emit-c --napi -> emits-addon napi_create_function(env, "decode", NAPI_AUTO_LENGTH, nts_napi_parse
 //
+// Reproduces: two exported names of one function publish two JavaScript function objects.
+//
 // Two exports of the *same* function become two different JavaScript function
 // objects. Both names publish, every call through either works, and
 // `decode === parse` is false.

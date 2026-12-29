@@ -2319,10 +2319,15 @@ blockers() {
   # gate looking for it. Checked before the loud ones, because a run that could
   # not evaluate some fixtures is not a run whose other verdicts should be read
   # first.
-  silent=$(grep -c '^  NO OUTPUT ' "$fixtures_log" || true)
+  # The other unmeasured outcomes are the same finding at a later stage -- a
+  # `calls` fixture whose addon did not link, load or answer its control --
+  # and went green the same way: a-generic-alias-result-on-a-typed-array-subclass
+  # printed DID NOT LINK while no main pin since 2026-11-26 compiled its control.
+  unmeasured='^  (NO OUTPUT|NOT ITS OWN|NOTHING EMITTED|DID NOT LINK|DID NOT LOAD|PROBE FAILED|CONTROL FAILED) '
+  silent=$(grep -cE "$unmeasured" "$fixtures_log" || true)
   [ "$silent" = "0" ] || {
-    grep '^  NO OUTPUT ' -A 1 "$fixtures_log"
-    echo "  ^ emit-c wrote no program.c: these were not measured either way"
+    grep -E "$unmeasured" -A 1 "$fixtures_log"
+    echo "  ^ these were not measured either way"
     return 1
   }
   changed=$(grep -cE '^  (CHANGED|REGRESSED) ' "$fixtures_log" || true)
