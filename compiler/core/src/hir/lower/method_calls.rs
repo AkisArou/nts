@@ -1333,6 +1333,38 @@ impl FuncBuilder<'_> {
         })
     }
 
+    /// The class whose `member` an access at `at` reaches on a receiver of
+    /// type `receiver`.
+    ///
+    /// A public member is the nearest declaration above the receiver. A private
+    /// one is the declaration its name denotes: the innermost class around
+    /// `at` that declares it, which is how the specification resolves a
+    /// private name. Inside `Base`, `derived.#m()` is `Base`'s `#m` even where
+    /// `Derived` declares a `#m` of its own. Where that class is not found on
+    /// the receiver's chain, the nearest declaration stands.
+    pub(super) fn declaring_at(
+        &self,
+        at: NodeId,
+        receiver: TypeId,
+        member: &MemberKey,
+    ) -> Option<TypeId> {
+        let nearest = self.hierarchy.declaring(receiver, member)?;
+        if member.can_be_overridden() {
+            return Some(nearest);
+        }
+        let mut class = self.enclosing_class(at);
+        while let Some(node) = class {
+            if let Some(ty) = self.declared_instance_type(node)
+                && self.hierarchy.declares_itself(ty, member)
+            {
+                let on_the_chain = self.hierarchy.ancestors(receiver).any(|here| here == ty);
+                return Some(if on_the_chain { ty } else { nearest });
+            }
+            class = self.enclosing_class(node);
+        }
+        Some(nearest)
+    }
+
     /// [`Self::callee_for`], told whether to name the raising copy rather than
     /// asking the call node: a method value's wrapper calls the method with no
     /// node of its own to ask ([`Self::wrapped_call`]).
@@ -1379,7 +1411,7 @@ impl FuncBuilder<'_> {
                 return Ok(Some(Callee::External(bound.key.clone())));
             }
         }
-        let Some(declaring) = self.hierarchy.declaring(type_id, member) else {
+        let Some(declaring) = self.declaring_at(id, type_id, member) else {
             return Ok(None);
         };
         if let Some(supplier) = unfilled_interface_method(self, type_id, member) {

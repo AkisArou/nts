@@ -700,6 +700,9 @@ impl Hierarchy {
         #[cfg(test)]
         self.override_scan_work
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !member.can_be_overridden() {
+            return false;
+        }
         if let Some(root) = self.root_declaring(ty, member)
             && self.access_families.projects_method(root, member)
         {
@@ -802,6 +805,9 @@ pub(super) struct OverriddenFamilies {
 
 impl OverriddenFamilies {
     fn insert(&mut self, receiver: TypeId, member: &MemberKey) {
+        if !member.can_be_overridden() {
+            return;
+        }
         self.by_receiver
             .entry(receiver)
             .or_default()

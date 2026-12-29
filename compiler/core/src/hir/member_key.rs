@@ -38,6 +38,14 @@ impl MemberKey {
         }
     }
 
+    /// **A private name is never overridden.** `#m` is scoped to the class
+    /// body that declares it, so a subclass's `#m` is a second name that
+    /// happens to share the spelling, never an override: a private member is
+    /// reached directly, at the class its access denotes, and takes no slot.
+    pub(super) const fn can_be_overridden(&self) -> bool {
+        !matches!(self.key, PropertyKey::Private(_))
+    }
+
     /// An emitted function name, never read back as a member identity. Ordinary
     /// public methods retain their spelling; reserved namespaces are escaped on
     /// public keys as well, so every semantic key has a distinct code symbol.

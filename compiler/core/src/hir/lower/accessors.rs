@@ -861,7 +861,7 @@ impl FuncBuilder<'_> {
             key: member.clone(),
             accessor,
         };
-        let Some(declaring) = self.hierarchy.declaring(ty, &key) else {
+        let Some(declaring) = self.declaring_at(id, ty, &key) else {
             return Ok(None);
         };
         // **The layout's name where the hierarchy has none**, which is what
