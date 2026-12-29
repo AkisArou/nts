@@ -147,8 +147,8 @@ use self::object_layouts::{
 use self::object_layouts::{collect_layouts, is_foreign_name, unshared_layout_name_for};
 use self::operators::{bitwise_operator_of, strict_operator};
 use self::parameters::{
-    Omitted, ParameterNames, a_parameter_pattern_can_throw, a_pattern_that_requires_coercion,
-    in_javascript, known_values, parameters_of,
+    Omitted, ParameterNames, RunBody, a_parameter_pattern_can_throw,
+    a_pattern_that_requires_coercion, in_javascript, known_values, parameters_of,
 };
 use self::places::Place;
 use self::primitive_conversion::NumberHint;
@@ -1743,9 +1743,9 @@ struct FuncBuilder<'a> {
     /// signature. A bare `Option<TypeId>` would have been inherited by every
     /// nested call in the argument list.
     callee_signature: Option<(NodeId, TypeId)>,
-    /// An implicit call's concrete implementation, keyed by its source site.
-    /// Its syntax supplies arity and defaults when there is no call target.
-    argument_declaration: Option<(NodeId, NodeId)>,
+    /// The body a call runs where the checker's resolution names another or
+    /// none. Its parameters are the ones the arguments answer to.
+    argument_declaration: Option<RunBody>,
     /// A delegated call's own signature (`delegated_method`): one overload of
     /// a bound member, which no type in the snapshot carries -- a function
     /// type records its first signature only -- so it is built from the

@@ -11,7 +11,7 @@ use nts_semantic_schema::{HeritageKind, Library, TypeId};
 
 use super::{
     CONSTRUCTOR_KEY, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, ObjcConstruct,
-    Terminator, ValueId, binds_its_own_this, construction::CheckedGlobalReference,
+    RunBody, Terminator, ValueId, binds_its_own_this, construction::CheckedGlobalReference,
     declares_a_class, instance_type_of, syntax, the_constructor_declared_by,
 };
 
@@ -456,7 +456,7 @@ impl FuncBuilder<'_> {
             .map(|callee| self.implementation_of(callee));
         let saved = self.argument_declaration;
         if resolved != Some(constructor) {
-            self.argument_declaration = Some((site, constructor));
+            self.argument_declaration = Some(RunBody::declared(site, constructor));
         }
         let result = (|| {
             let (args, lent) = self.lower_call_arguments(site, &callee, &arguments, None)?;

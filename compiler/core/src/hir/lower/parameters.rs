@@ -6,6 +6,28 @@ use super::{
     absence_of_member, elision_patterns, in_a_slot, parameter_entries, syntax,
 };
 
+/// The body one call runs, whose parameters its arguments answer to.
+#[derive(Clone, Copy)]
+pub(super) struct RunBody {
+    /// The call. An argument can contain a call of its own, which asks with
+    /// its own node and so never answers to this body.
+    call: NodeId,
+    pub(super) declaration: NodeId,
+    /// The function type the receiver's instance gives a method: where its
+    /// class is generic, the declaration alone writes `T`.
+    instance: Option<TypeId>,
+}
+
+impl RunBody {
+    pub(super) const fn declared(call: NodeId, declaration: NodeId) -> Self {
+        Self {
+            call,
+            declaration,
+            instance: None,
+        }
+    }
+}
+
 /// A declaration's parameters, in order.
 pub(super) fn parameters_of(probe: &FuncBuilder, declaration: NodeId) -> Vec<NodeId> {
     probe
@@ -556,10 +578,8 @@ impl FuncBuilder<'_> {
 
     /// The parameters as the callee declares them, before any expansion.
     pub(super) fn declared_parameters(&self, call: NodeId) -> Vec<(Option<TypeId>, bool, bool)> {
-        if let Some((site, declaration)) = self.argument_declaration
-            && site == call
-        {
-            return self.parameters_declared_by(declaration);
+        if let Some(body) = self.argument_declaration.filter(|body| body.call == call) {
+            return self.parameters_of_body(body);
         }
         if let Some(signature) = self.overriding_signature(call) {
             return signature
@@ -597,6 +617,55 @@ impl FuncBuilder<'_> {
             .unwrap_or_default()
     }
 
+    /// What a body's parameters are: its instance's where the receiver gives
+    /// one, and otherwise the ones its declaration writes.
+    fn parameters_of_body(&self, body: RunBody) -> Vec<(Option<TypeId>, bool, bool)> {
+        let instance =
+            body.instance
+                .and_then(|ty| match self.snapshot.types.get(ty.0 as usize)?.kind {
+                    TypeKind::Function(signature) => {
+                        self.snapshot.signatures.get(signature.0 as usize)
+                    }
+                    _ => None,
+                });
+        instance.map_or_else(
+            || self.parameters_declared_by(body.declaration),
+            |signature| {
+                signature
+                    .parameters
+                    .iter()
+                    .map(|parameter| (Some(parameter.ty), parameter.optional, parameter.rest))
+                    .collect()
+            },
+        )
+    }
+
+    /// The method a call on a receiver of type `ty` runs, as its class
+    /// declares it. `None` for an interface's signature, which runs nothing.
+    pub(super) fn called_method_body(
+        &self,
+        call: NodeId,
+        ty: TypeId,
+        member_name: &str,
+    ) -> Option<RunBody> {
+        let key = self.access_key(call, member_name)?;
+        let property = self.member_property(ty, &key)?;
+        let written = property.declaration?;
+        let declaration = self.implementation_of(written);
+        (self.kind_of(declaration) == Some(syntax::METHOD_DECLARATION)).then_some(RunBody {
+            call,
+            declaration,
+            // An overloaded method's type is its signatures, never the body's.
+            instance: (declaration == written).then_some(property.ty),
+        })
+    }
+
+    /// The most arguments a body takes, or `None` for one with a rest.
+    pub(super) fn arity_of_body(&self, body: RunBody) -> Option<usize> {
+        let parameters = self.parameters_of_body(body);
+        (!parameters.iter().any(|(_, _, rest)| *rest)).then_some(parameters.len())
+    }
+
     pub(super) fn parameters_declared_by(
         &self,
         declaration: NodeId,
@@ -624,8 +693,8 @@ impl FuncBuilder<'_> {
 
     fn argument_callee(&self, call: NodeId) -> Option<NodeId> {
         self.argument_declaration
-            .filter(|(site, _)| *site == call)
-            .map(|(_, declaration)| declaration)
+            .filter(|body| body.call == call)
+            .map(|body| body.declaration)
             .or_else(|| self.snapshot.call_targets.get(&call)?.callee)
     }
 
@@ -654,7 +723,7 @@ impl FuncBuilder<'_> {
             && !self.snapshot.call_targets.contains_key(&call)
             && self
                 .argument_declaration
-                .is_none_or(|(site, _)| site != call)
+                .is_none_or(|body| body.call != call)
         {
             return None;
         }

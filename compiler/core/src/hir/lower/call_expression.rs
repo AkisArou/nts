@@ -2,7 +2,7 @@
 
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, Lent, ManagedType, MemberKey, NodeId, OpKind,
-    PropertyKey, Settled, TypeId, TypeKind, ValueId,
+    PropertyKey, RunBody, Settled, TypeId, TypeKind, ValueId,
     call_site::{CallSite, MemberReference},
     is_a_dynamic_import, members_of, signature_key, spelling_of, syntax,
 };
@@ -1058,6 +1058,28 @@ impl FuncBuilder<'_> {
             .and_then(|declaration| self.snapshot.node_types.get(&declaration).copied())
     }
 
+    /// **A receiver a copy re-typed to a subclass or an implementor.** The
+    /// checker resolved the call at the type the source wrote, and the copy
+    /// calls the override the concrete class declares. That override may take
+    /// fewer parameters, more, or other defaults, and it is the one called, so
+    /// the arguments are its: a surplus one is evaluated and dropped, and an
+    /// omitted one takes the override's own default. A constructor reached
+    /// through a cast is the same question (`lower_implicit_construction`).
+    fn retyped_method_body(
+        &self,
+        id: NodeId,
+        type_id: TypeId,
+        member_name: &str,
+    ) -> Option<RunBody> {
+        let resolved = self.snapshot.call_targets.get(&id)?.callee?;
+        let at = self.location(resolved);
+        if self.foreign.contains_key(&(at.file.0, at.span.end)) {
+            return None;
+        }
+        self.called_method_body(id, type_id, member_name)
+            .filter(|body| body.declaration != self.implementation_of(resolved))
+    }
+
     /// A method call's arguments, answering to [`Self::signature_behind_any`]
     /// where it applies, and the result type that signature declares.
     pub(super) fn method_arguments(
@@ -1073,7 +1095,12 @@ impl FuncBuilder<'_> {
         let returns = self
             .overriding_signature(id)
             .map(|signature| signature.return_type);
+        let saved = self.argument_declaration;
+        if let Some(body) = self.retyped_method_body(id, type_id, member_name) {
+            self.argument_declaration = Some(body);
+        }
         let lowered = self.lower_arguments_on(id, arguments, receiver);
+        self.argument_declaration = saved;
         if let Some(outer) = outer {
             self.callee_signature = outer;
         }
@@ -1091,14 +1118,22 @@ impl FuncBuilder<'_> {
         type_id: TypeId,
         member_name: &PropertyKey,
     ) -> Option<NodeId> {
+        self.member_property(type_id, member_name)?.declaration
+    }
+
+    /// The checker's record of a type's member, inherited ones included.
+    pub(super) fn member_property(
+        &self,
+        type_id: TypeId,
+        member_name: &PropertyKey,
+    ) -> Option<&nts_semantic_schema::PropertyRecord> {
         let TypeKind::Object { properties } = &self.snapshot.types.get(type_id.0 as usize)?.kind
         else {
             return None;
         };
         properties
             .iter()
-            .find(|property| &property.name == member_name)?
-            .declaration
+            .find(|property| &property.name == member_name)
     }
 
     /// The callee a method name resolves to on a receiver's type.

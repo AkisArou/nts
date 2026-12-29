@@ -11,6 +11,7 @@
 # only by a blocker or a crate test belongs to that fixture, not here).
 # shape<TAB>verdict<TAB>why -- shapes are normalised (ClosureN, $N$, FnN, TypeN).
 PerformanceNodeTiming.toJSON ()Lnts/gen/PerformanceNodeTimingJSON; over ()Lnts/gen/PerformanceEntryJSON$Face;	jvm-only	a covariant record repeating the base's fields in its order: a-covariant-record-that-repeats-the-base (reordered would be live: a-covariant-record-with-the-base-fields-reordered)
+Leaf.sized (DD)D over (D)D	live-on-c	tests/outcomes/a-devirtualized-override-with-more-parameters: the override declares a defaulted parameter its base lacks, so its descriptor differs and the JVM declines it (NTS4009). C and LLVM agree with node on the fixture's direct calls; a dispatched call through the base passes 0 in emitted C where the default belongs
 
 # Shared assignment checks now count storage refusals too. Each row's native
 # behaviour was settled from the layouts (2026-10-11, on the JVM): a store is

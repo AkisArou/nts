@@ -4,7 +4,7 @@
 use super::iterator_calls::Method;
 use super::{
     BinOp, ClassTest, ClosureEntry, Diagnostic, Exit, FuncBuilder, Handler, HirType, ManagedType,
-    OpKind, Terminator, ValueId, for_each_parts, syntax,
+    OpKind, RunBody, Terminator, ValueId, for_each_parts, syntax,
 };
 use crate::hir::tags;
 use nts_semantic_schema::{Accessor, MemberKind, NodeId, TypeId, TypeKind};
@@ -650,7 +650,9 @@ impl FuncBuilder<'_> {
                 ),
             ));
         }
-        let before = self.argument_declaration.replace((action.at, declaration));
+        let before = self
+            .argument_declaration
+            .replace(RunBody::declared(action.at, declaration));
         let handled = self.raising_calls.insert(action.at);
         let args = self.lower_arguments_on(action.at, &[], action.iterator);
         if handled {

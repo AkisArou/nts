@@ -19,6 +19,14 @@ pub(super) enum MethodRaisingDispatch {
     RefusedByOrdinaryDispatch,
 }
 
+/// One class of a union receiver, and how [`FuncBuilder::open_call`] calls it.
+struct UnionArm {
+    class: TypeId,
+    callee: Callee,
+    /// The most arguments its method takes, where it declares no rest.
+    arity: Option<usize>,
+}
+
 impl FuncBuilder<'_> {
     /// A call to a statically resolved target.
     ///
@@ -800,7 +808,7 @@ impl FuncBuilder<'_> {
         if members.len() < 2 {
             return None;
         }
-        let mut arms: Vec<(TypeId, Callee)> = Vec::with_capacity(members.len());
+        let mut arms = Vec::with_capacity(members.len());
         for arm in &members {
             let class = self.class_behind(*arm);
             self.hierarchy.declaring(
@@ -811,7 +819,13 @@ impl FuncBuilder<'_> {
             // before anything is emitted, because a chain with one arm missing is
             // worse than a refusal naming the receiver.
             self.layout_of(id, class).ok()?;
-            arms.push((class, self.callee_for(id, class, &member_name).ok()?));
+            arms.push(UnionArm {
+                class,
+                callee: self.callee_for(id, class, &member_name).ok()?,
+                arity: self
+                    .called_method_body(id, class, &member_name)
+                    .and_then(|body| self.arity_of_body(body)),
+            });
         }
         Some(self.chain_of_calls(id, receiver, &member_name, arms, arguments))
     }
@@ -822,7 +836,7 @@ impl FuncBuilder<'_> {
         id: NodeId,
         receiver: ValueId,
         member_name: &str,
-        arms: Vec<(TypeId, Callee)>,
+        arms: Vec<UnionArm>,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
@@ -837,7 +851,12 @@ impl FuncBuilder<'_> {
         let carries = !matches!(ty, HirType::Void);
         let merge = self.new_block();
         let merged = carries.then(|| self.push_block_param(merge, ty.clone(), origin.clone()));
-        for (class, callee) in arms {
+        for UnionArm {
+            class,
+            callee,
+            arity,
+        } in arms
+        {
             let classes = self.classes_under(class);
             let is = self.push(
                 OpKind::InstanceOf {
@@ -864,7 +883,9 @@ impl FuncBuilder<'_> {
                 origin.clone(),
             );
             let mut call_args = vec![object];
-            call_args.extend(args.iter().copied());
+            // The union's signature takes what its widest member does; this
+            // arm's method may declare fewer, and never sees the rest.
+            call_args.extend(args.iter().copied().take(arity.unwrap_or(usize::MAX)));
             let answer = self.push(
                 OpKind::Call {
                     callee,

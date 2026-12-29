@@ -8,7 +8,7 @@ use rustc_hash::FxHashSet;
 
 use super::module_cut_writes::CutEffect;
 use super::{
-    Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, TypeKind, ValueId,
+    Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, RunBody, TypeKind, ValueId,
     call_site::CallSite, class_symbol, const_alias_of, declaration_initializer, declares_a_class,
     instance_type_of, is_a_generic_declaration, names_a_class_element, syntax,
     the_constructor_declared_by,
@@ -1057,7 +1057,7 @@ impl FuncBuilder<'_> {
         if let Some(constructor) = constructor
             && resolved != Some(constructor)
         {
-            self.argument_declaration = Some((id, constructor));
+            self.argument_declaration = Some(RunBody::declared(id, constructor));
         }
         let result = self.lower_new_object(id, ty, type_id, callee, name);
         self.argument_declaration = saved;
@@ -1180,7 +1180,7 @@ impl FuncBuilder<'_> {
         let saved_signature = self.callee_signature;
         let saved_declaration = self.argument_declaration;
         self.callee_signature = Some((id, ty));
-        self.argument_declaration = Some((id, declaration));
+        self.argument_declaration = Some(RunBody::declared(id, declaration));
         let result = (|| {
             let name_node = self.name_node(declaration).unwrap_or(declaration);
             let arguments = self.arguments_of(id);
