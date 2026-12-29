@@ -30,7 +30,7 @@ typedef struct NtsUvTimer {
   /* Which slot holds it, so firing a one-shot can release the slot without
    * searching for it. */
   uint32_t slot;
-  bool repeating;
+  uint64_t interval; /* repeating period in milliseconds, or 0 */
 } NtsUvTimer;
 
 /* A slot table rather than a list, so `clearTimeout` is a lookup rather than a
@@ -270,10 +270,19 @@ static void nts_uv_timer_retire(NtsUvTimer *timer) {
 
 static void nts_uv_timer_fired(uv_timer_t *handle) {
   NtsUvTimer *timer = (NtsUvTimer *)handle;
-  if (timer->repeating) {
+  if (timer->interval) {
     /* The task is run again and again, so it keeps its reference and the
-     * handle stays live until it is cancelled. */
+     * handle stays live until it is cancelled -- which the task itself may do.
+     *
+     * Started again after the task, as node does, rather than by libuv's own
+     * repeat, which starts it before: a timeout the task sets for the same
+     * delay is then due first. */
+    NtsTimerId id = nts_uv_slot_id(timer->slot);
     nts_task_run(timer->task);
+    if (nts_uv_slot_find(id) == timer &&
+        uv_timer_start(handle, nts_uv_timer_fired, timer->interval, 0) != 0) {
+      nts_uv_fail("could not start a timer again");
+    }
     return;
   }
   NtsTask task = timer->task;
@@ -293,14 +302,13 @@ static NtsTimerId nts_uv_post_delayed(void *state, NtsTask task,
     nts_uv_fail("could not initialise a timer");
   }
   timer->task = task;
-  timer->repeating = repeating;
   timer->slot = nts_uv_slot_claim(timer);
 
   /* Already whole, non-negative and bounded: `nts_delay` is the one place
    * that decides, so a host cannot decide differently. */
   uint64_t ms = (uint64_t)delay_ms;
-  if (uv_timer_start(&timer->handle, nts_uv_timer_fired, ms,
-                     repeating ? ms : 0) != 0) {
+  timer->interval = repeating ? ms : 0;
+  if (uv_timer_start(&timer->handle, nts_uv_timer_fired, ms, 0) != 0) {
     nts_uv_fail("could not start a timer");
   }
   if (nts_uv_scheduled) {

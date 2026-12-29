@@ -501,6 +501,13 @@ public final class NtsEnv {
             removeHeap(0);
         }
         timer.callback.call();
+        // Its place among equal deadlines is the end of its callback, as in
+        // node: a timeout the callback set for the same delay is due first.
+        int bucket = timer.repeating ? findId(timer.id) : -1;
+        if (bucket >= 0 && byId[bucket] == timer) {
+            timer.seq = sequence++;
+            siftDown(timer.heapIndex, timer);
+        }
     }
 
     /** Milliseconds until the earliest timer, or -1 when there is none. */

@@ -13,6 +13,7 @@ typedef struct {
   NtsTask task;
   double due;      /* virtual milliseconds; 0 for an immediate */
   double interval; /* repeating period, or 0 */
+  uint64_t armed;  /* when it was last armed, which orders equal deadlines */
   NtsTimerId id;   /* 0 for an immediate */
   bool live;
   bool referenced;
@@ -22,6 +23,7 @@ static NtsTestSlot nts_test_slots[NTS_TEST_CAPACITY];
 static uint32_t nts_test_len;
 static double nts_test_clock;
 static NtsTimerId nts_test_next_id;
+static uint64_t nts_test_armed;
 static uint32_t nts_test_dropped;
 
 static void nts_test_push(NtsTestSlot slot) {
@@ -34,7 +36,7 @@ static void nts_test_push(NtsTestSlot slot) {
 
 static void nts_test_post(void *state, NtsTask task) {
   (void)state;
-  NtsTestSlot slot = {task, 0.0, 0.0, 0, true, true};
+  NtsTestSlot slot = {task, 0.0, 0.0, 0, 0, true, true};
   nts_test_push(slot);
 }
 
@@ -45,8 +47,13 @@ static NtsTimerId nts_test_post_delayed(void *state, NtsTask task,
    * that decides, so a host cannot decide differently. */
   double delay = delay_ms;
   NtsTimerId id = ++nts_test_next_id;
-  NtsTestSlot slot = {
-      task, nts_test_clock + delay, repeating ? delay : 0.0, id, true, true};
+  NtsTestSlot slot = {task,
+                      nts_test_clock + delay,
+                      repeating ? delay : 0.0,
+                      ++nts_test_armed,
+                      id,
+                      true,
+                      true};
   nts_test_push(slot);
   return id;
 }
@@ -155,7 +162,9 @@ static int nts_test_next(void) {
       continue;
     }
     has_reference |= nts_test_slots[i].referenced;
-    if (chosen < 0 || nts_test_slots[i].due < nts_test_slots[chosen].due) {
+    if (chosen < 0 || nts_test_slots[i].due < nts_test_slots[chosen].due ||
+        (nts_test_slots[i].due == nts_test_slots[chosen].due &&
+         nts_test_slots[i].armed < nts_test_slots[chosen].armed)) {
       chosen = (int)i;
     }
   }
@@ -184,6 +193,13 @@ bool nts_test_host_step(void) {
     nts_test_slots[at].live = false;
   }
   nts_task_run(slot.task);
+  /* A repeating timer is armed again after its task, as node does it: a
+   * timeout the task set for the same delay is due first. Its slot is still
+   * this one, live or cancelled -- a drain is what empties the table. */
+  if (slot.interval > 0.0 && (uint32_t)at < nts_test_len &&
+      nts_test_slots[at].id == slot.id) {
+    nts_test_slots[at].armed = ++nts_test_armed;
+  }
   return true;
 }
 

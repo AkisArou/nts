@@ -421,7 +421,7 @@ void nts_array_set_length_value(NtsArray *a, double n) {
   }
   nts_array_set_length_at(a, n, sizeof(NtsValue));
   for (uint32_t at = a->header.length; at < length; at++) {
-    nts_value_release(nts_value_load(&NTS_ITEMS(a, NtsValue)[at]));
+    nts_uncount_value(nts_value_load(&NTS_ITEMS(a, NtsValue)[at]));
   }
 }
 

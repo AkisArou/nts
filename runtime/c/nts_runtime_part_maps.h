@@ -1512,6 +1512,20 @@ NtsArray *nts_map_keys_str(const NtsMap *map) {
   return out;
 }
 
+/* An entry of a kind the array's elements are not, which a wider alias of the
+ * table stored: the copy stops by name, as a walk's read of it does
+ * (`hir::claims::declined`). */
+__attribute__((noreturn, cold)) static void nts_map_misread(const char *what) {
+  nts_assertion_failed(nts_string_from_utf8(what, strlen(what)));
+}
+
+static inline double nts_map_entry_number(NtsValue value) {
+  if (nts_value_tag(value) != NTS_TAG_NUMBER) {
+    nts_map_misread("an erased value read as a number, which it is not");
+  }
+  return nts_value_number(value);
+}
+
 /* The live entries of `source` -- a table's keys or values, `used` written,
  * holes where `keys` says so -- into `out` at its own element kind. The table
  * holds every entry as an `NtsValue`; the destination is whatever the compiler
@@ -1537,6 +1551,10 @@ static void nts_map_fill(const NtsMap *map, const NtsValue *source,
     for (uint32_t at = 0; at < used; at++) {
       if (!nts_map_is_hole(keys[at])) {
         NtsValue value = nts_value_load(&source[at]);
+        if (nts_value_tag(value) == NTS_TAG_NUMBER ||
+            nts_value_tag(value) == NTS_TAG_BOOLEAN) {
+          nts_map_misread("an erased value read as an object, which it is not");
+        }
         NtsHeader *reference = NTS_TAG_IS_MANAGED(nts_value_tag(value))
                                    ? nts_value_reference(value)
                                    : NULL;
@@ -1550,13 +1568,13 @@ static void nts_map_fill(const NtsMap *map, const NtsValue *source,
       for (uint32_t at = 0; at < used; at++) {
         if (!nts_map_is_hole(keys[at])) {
           NTS_ITEMS(out, float)
-          [written++] = (float)nts_value_number(source[at]);
+          [written++] = (float)nts_map_entry_number(source[at]);
         }
       }
     } else {
       for (uint32_t at = 0; at < used; at++) {
         if (!nts_map_is_hole(keys[at])) {
-          NTS_ITEMS(out, double)[written++] = nts_value_number(source[at]);
+          NTS_ITEMS(out, double)[written++] = nts_map_entry_number(source[at]);
         }
       }
     }
@@ -1564,6 +1582,9 @@ static void nts_map_fill(const NtsMap *map, const NtsValue *source,
   case NTS_ARRAY_BOOL:
     for (uint32_t at = 0; at < used; at++) {
       if (!nts_map_is_hole(keys[at])) {
+        if (nts_value_tag(source[at]) != NTS_TAG_BOOLEAN) {
+          nts_map_misread("an erased value read as a boolean, which it is not");
+        }
         NTS_ITEMS(out, bool)[written++] = nts_value_boolean(source[at]);
       }
     }
@@ -1572,6 +1593,9 @@ static void nts_map_fill(const NtsMap *map, const NtsValue *source,
     for (uint32_t at = 0; at < used; at++) {
       if (!nts_map_is_hole(keys[at])) {
         NtsValue value = nts_value_load(&source[at]);
+        if (nts_value_tag(value) != NTS_TAG_BIGINT) {
+          nts_map_misread("an erased value read as a bigint, which it is not");
+        }
         NTS_ITEMS(out, __int128)
         [written++] =
             nts_bigint_unbox((const NtsBigIntBox *)nts_value_reference(value));

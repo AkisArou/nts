@@ -596,8 +596,22 @@ static inline void *nts_count_managed(void *element) {
   nts_retain((NtsHeader *)element);
   return element;
 }
+/* Compiled code counts what it stores in an array only where the program
+ * counts at all. Without the counting provider an element was never counted,
+ * and giving one up would destroy an object the program still holds. */
 static inline void nts_uncount_managed(void *element) {
+#ifdef NTS_PROVIDER_RC
   nts_release((NtsHeader *)element);
+#else
+  (void)element;
+#endif
+}
+static inline void nts_uncount_value(NtsValue element) {
+#ifdef NTS_PROVIDER_RC
+  nts_value_release(element);
+#else
+  (void)element;
+#endif
 }
 static inline const NtsFamilyOps *nts_array_family(const NtsArray *a) {
   return a->header.descriptor->foreign_slots[0].ops;

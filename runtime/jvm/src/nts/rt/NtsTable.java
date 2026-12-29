@@ -661,7 +661,8 @@ public abstract class NtsTable {
      * itself for an erased element. A copy that finds an entry of another tag
      * refuses rather than reading the field anyway -- `.num` on a string is
      * zero, and a table of zeroes is a wrong answer `typeof` agrees with all
-     * the way down -- so a broken proof is loud, at one compare per element.
+     * the way down -- so an entry a wider alias stored is loud, at one compare
+     * per element.
      *
      * <p>A hole is a deleted key's slot, for the value as well. A number
      * column with none between `head` and `used` -- a table nothing was
@@ -712,21 +713,21 @@ public abstract class NtsTable {
         for (int slot = map.head; slot < map.used && at < out.length; slot++) {
             if (map.hole(slot)) { continue; }
             NtsValue part = boxes[slot];
-            if (part.tag != NtsValue.NUMBER) { throw misread("numeric", part.tag); }
+            if (part.tag != NtsValue.NUMBER) { throw misread("a number"); }
             out[at++] = part.num;
         }
     }
 
     private static void booleansInto(NtsTable map, double[] numbers, NtsValue[] boxes, boolean[] out) {
         if (numbers != null) {
-            if (map.count > 0) { throw misread("boolean", NtsValue.NUMBER); }
+            if (map.count > 0) { throw misread("a boolean"); }
             return;
         }
         int at = 0;
         for (int slot = map.head; slot < map.used && at < out.length; slot++) {
             if (map.hole(slot)) { continue; }
             NtsValue part = boxes[slot];
-            if (part.tag != NtsValue.BOOLEAN) { throw misread("boolean", part.tag); }
+            if (part.tag != NtsValue.BOOLEAN) { throw misread("a boolean"); }
             out[at++] = part.num != 0.0;
         }
     }
@@ -737,14 +738,14 @@ public abstract class NtsTable {
      */
     private static void referencesInto(NtsTable map, double[] numbers, NtsValue[] boxes, Object[] out) {
         if (numbers != null) {
-            if (map.count > 0) { throw misread("reference", NtsValue.NUMBER); }
+            if (map.count > 0) { throw misread("an object"); }
             return;
         }
         int at = 0;
         for (int slot = map.head; slot < map.used && at < out.length; slot++) {
             if (map.hole(slot)) { continue; }
             NtsValue part = boxes[slot];
-            if (part.tag == NtsValue.NUMBER || part.tag == NtsValue.BOOLEAN) { throw misread("reference", part.tag); }
+            if (part.tag == NtsValue.NUMBER || part.tag == NtsValue.BOOLEAN) { throw misread("an object"); }
             out[at++] = part.ref;
         }
     }
@@ -757,8 +758,9 @@ public abstract class NtsTable {
         }
     }
 
-    private static NtsRefusal misread(String width, int tag) {
-        return new NtsRefusal("a bulk " + width + " read over a collection holding an entry of tag " + tag);
+    /** An entry a wider alias stored: the copy stops by name, as a walk's read of it does. */
+    private static NtsRefusal misread(String kind) {
+        return NtsRefusal.decline("an erased value read as " + kind + ", which it is not", 1);
     }
 
     /**
