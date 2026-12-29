@@ -127,11 +127,15 @@ export function evictionDue(watch: EvictionWatch, reading: EvictionReading): { w
  */
 export const afterEviction = (watch: EvictionWatch, now: number): EvictionWatch => ({ ...watch, settledAt: now + EVICT_SETTLE_MS });
 
-/** The job an eviction stops among `jobs`: the newest evictable one of the lowest evictable rank; null when none is. */
+/**
+ * The job an eviction stops among `jobs`: the newest evictable one of the
+ * lowest evictable rank, the one that started last (`StartedJob.since`),
+ * however long it waited before; null when none is.
+ */
 export function chooseVictim(jobs: readonly StartedJob[]): StartedJob | null {
   const order = (rank: Priority) => EVICTABLE_RANKS.indexOf(rank);
   const candidates = jobs.filter(job => job.evictable !== undefined && order(job.rank) >= 0);
-  candidates.sort((a, b) => order(a.rank) - order(b.rank) || b.since.localeCompare(a.since) || (a.id < b.id ? 1 : -1));
+  candidates.sort((a, b) => order(a.rank) - order(b.rank) || Date.parse(b.since) - Date.parse(a.since) || (a.id < b.id ? 1 : -1));
   return candidates[0] ?? null;
 }
 

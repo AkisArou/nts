@@ -186,6 +186,13 @@ export type Waiter = { id: string; rank: Priority; arrived: number; pid: number;
 /** A start's place in its line: its arrival, then the pid and id that order equal arrivals (`waiterOrder`). */
 export type LinePlace = { arrived: number; pid: number; id: string };
 
+/**
+ * A start as its commit is told it: its place in line (`StartedJob.place`),
+ * which keeps the arrival for ordering, and the moment it started under the
+ * line's lock (`StartedJob.since`), from which its age counts.
+ */
+export type LineStart = { place: LinePlace; since: string };
+
 /** The place `waiter` holds in its line: its own, or the one it keeps. */
 export const placeOf = (waiter: Waiter): LinePlace => ({ arrived: waiter.arrived, pid: waiter.placed?.pid ?? waiter.pid, id: waiter.id });
 
@@ -442,13 +449,20 @@ export type StartedJob = {
   parts?: Readonly<Record<string, number>>;
   /** A nested run's (a full-check run's controller entry): which figure decided its `toCome` (`nestedRunForecast`). */
   decided?: NestedDecision;
+  /**
+   * When it started: the time its start's commit registered it under the
+   * line's lock (`LineStart`), never when it joined the line, which `place`
+   * keeps. Its age (`jobAge`), and so whether its growth still counts, runs
+   * from here, and the eviction watch's newest job is the one that started
+   * last. A gate run, which registers without waiting, stamps its
+   * registration.
+   */
   since: string;
   /**
    * Its start's place in the line (`LinePlace`), as its commit says it
-   * (`admitLive`); absent from a holder that predates it or registers without
-   * waiting, whose `since`, stamped before it joins, and its owner and id
-   * stand for it. A resume after a disk wait keeps this place
-   * (`resumeAfterDisk`).
+   * (`admitLive`); absent from a holder that registers without waiting,
+   * whose `since`, its owner and its id stand for it. A resume after a disk
+   * wait keeps this place (`resumeAfterDisk`).
    */
   place?: LinePlace;
   /**
@@ -473,6 +487,9 @@ export type StartedJob = {
   evictable?: { scope: string; evictions: number };
 };
 
+/** A started entry before its start: what its commit completes with the `LineStart`. */
+export type PendingStart = Omit<StartedJob, "since" | "place">;
+
 const startedFile = (id: string) => `${id}.json`;
 const START_ID = /^[\w-]+(?:\.[a-f0-9]{24})?$/;
 /** Beside a started entry, the most its sampler has seen: written by the sampler's thread, which its holder may be blocked behind. */
@@ -484,7 +501,7 @@ export function startedProblem(value: unknown): string | null {
   if (typeof job !== "object" || job === null) return "not an object";
   if (job.version !== STARTED_VERSION) return `version ${JSON.stringify(job.version)} is not ${STARTED_VERSION}`;
   if (typeof job.id !== "string" || !START_ID.test(job.id) || typeof job.what !== "string") return "invalid id or missing what";
-  if (!(PRIORITIES as readonly string[]).includes(job.rank) || typeof job.since !== "string") return "no rank or since";
+  if (!(PRIORITIES as readonly string[]).includes(job.rank) || typeof job.since !== "string" || Number.isNaN(Date.parse(job.since))) return "no rank or since";
   if (job.key !== null && typeof job.key !== "string") return "a key that is neither null nor a string";
   const owner = job.owner, measure = job.measure as Record<string, unknown>;
   if (typeof owner !== "object" || owner === null || !Number.isSafeInteger(owner.pid) || typeof owner.boot !== "string" || typeof owner.start !== "string") return "no owner";
@@ -563,7 +580,7 @@ export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => bo
     jobs.push(sampled === undefined ? value : { ...value, sampledPeak: sampled });
   }
   sweepSampledPeaks(dir);
-  return jobs.sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
+  return jobs.sort((a, b) => Date.parse(a.since) - Date.parse(b.since) || a.id.localeCompare(b.id));
 }
 
 const beneath = (group: string, ancestor: string) => group === ancestor || group.startsWith(ancestor === "/" ? "/" : `${ancestor}/`);
@@ -737,7 +754,7 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
   return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
 }
 
-/** How long a started job has run at `now` (wall milliseconds), from its registration. */
+/** How long a started job has run at `now` (wall milliseconds), from its start (`StartedJob.since`), not from when it joined the line. */
 export const jobAge = (job: Pick<StartedJob, "since">, now: number) => Math.max(0, now - Date.parse(job.since));
 
 const nestedDirectory = (dir: string, parent: string) => join(dir, STARTED_DIR, `${parent}.children`);
@@ -1192,9 +1209,10 @@ export type LiveAdmissionOptions = {
    * Run under the line's lock once the start is decided again there, before
    * its waiter leaves the line: what makes the start count for the next one
    * (a new job's registration, a gate run's new growth figure). It is told
-   * the start's place, which a registration keeps (`StartedJob.place`).
+   * the start (`LineStart`): a registration keeps its place and stamps its
+   * time as `StartedJob.since`.
    */
-  commit?: (place: LinePlace) => void;
+  commit?: (start: LineStart) => void;
   /** The started job this start resumes after its disk wait (`resumeAfterDisk`), which the line shows, and the place of that job's start, which it keeps. */
   resumes?: { id: string; place: LinePlace };
   /** The start's id: the started entry its commit writes. A fresh one when absent. */
@@ -1317,7 +1335,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
           file ??= enterLine(dir, waiter);
           attempt = decide();
           if (typeof attempt !== "string" && attempt.decision.start && (!joint || joint.acquire())) {
-            options.commit?.(placeOf(waiter));
+            options.commit?.({ place: placeOf(waiter), since: new Date(host.wallNow()).toISOString() });
             started = attempt;
             leaveLine(file);
             file = undefined;

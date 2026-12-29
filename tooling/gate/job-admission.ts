@@ -15,7 +15,7 @@
 // own (admit.ts's job slice) names it instead.
 import { Worker } from "node:worker_threads";
 import { CgroupDeparted, hostObservations, hostObservationEnvironment, HostObservationError, type HostObservations } from "./host-observations.ts";
-import { admitLive, attachNested, gib, JOB_ENV, jobCharge, leaveStarted, lineDir, newJobId, ParentClaimError, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob, type StartForecast } from "./live-admission.ts";
+import { admitLive, attachNested, gib, JOB_ENV, jobCharge, leaveStarted, lineDir, newJobId, ParentClaimError, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type PendingStart, type StartForecast } from "./live-admission.ts";
 import { historyFile, KEY, machinePeaks, possibleJobPeak, readCostHistory, shareHistory, writeCostHistory } from "./step-scheduling.ts";
 import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
@@ -110,12 +110,16 @@ export function recordJobPeak(key: string, peak: number, env: NodeJS.ProcessEnv,
   return writeCostHistory(file, { jobs: [{ key, peak }] }) ?? shareHistory(lineDir(env), file);
 }
 
-/** The entry a job registers once its start is decided, with its forecast (`keyForecast`). */
-export function startedEntry(id: string, request: JobRequest, rank: Priority, measure: JobMeasure, forecast: StartForecast): StartedJob {
+/**
+ * The entry a job registers once its start is decided, with its forecast
+ * (`keyForecast`), less what only the start knows: its commit adds the
+ * `LineStart`, its place and the time it started.
+ */
+export function startedEntry(id: string, request: JobRequest, rank: Priority, measure: JobMeasure, forecast: StartForecast): PendingStart {
   const owner = processIdentity(process.pid);
   if (owner === null) throw new Error("this process has no identity in /proc");
   return { version: STARTED_VERSION, id, rank, what: request.what, key: request.key, owner, measure, peakBytes: forecast.peakBytes, toCome: null,
-    since: new Date().toISOString(), ...(forecast.borrowed.length ? { borrowed: { [request.key]: forecast.borrowed } } : {}) };
+    ...(forecast.borrowed.length ? { borrowed: { [request.key]: forecast.borrowed } } : {}) };
 }
 
 /**
@@ -156,7 +160,7 @@ export async function admitJob(request: JobRequest,
   }
   rankForOom(rank, report);
   const id = newJobId(dir), entry = startedEntry(id, request, rank, measure, forecast);
-  await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, forecast, commit: place => writeStarted(dir, { ...entry, place }),
+  await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, forecast, commit: start => writeStarted(dir, { ...entry, ...start }),
     ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
   let sampler: ReturnType<typeof samplePeak>;
   try { sampler = samplePeak(measure, request.key, env, report, { dir, id }); }

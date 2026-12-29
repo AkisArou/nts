@@ -2990,8 +2990,8 @@ the tooling strict checker owns the source's type checking.
     waiting. What protects a landing is its first place in the line, the
     eviction watch, which never stops a landing's job, the landing slice's
     `memory.low` (below), so the kernel reclaims from lower ranks first, and
-    the OOM order. The watch (`eviction.ts`) stops the newest admit.ts job of
-    the full check's rank, else of an agent's, when available memory stays
+    the OOM order. The watch (`eviction.ts`) stops the newest admit.ts job
+    (the one that started last) of the full check's rank, else of an agent's, when available memory stays
     below its 3 GiB mark for 3 s, when pressure reaches the line's bound, or
     when a landing's step first in line has waited 30 s for room by the
     line's own decision while available memory is below the start floor
@@ -3008,8 +3008,11 @@ the tooling strict checker owns the source's type checking.
     waits for them outside the line, keeping its arrival, so a CPU wait holds
     nobody behind it.
   - A started job counts its growth still to come only while it is younger
-    than `YOUNG_MS` (three minutes), whatever its rank: what a job takes
-    shows in MemAvailable within minutes of its start, and after that the
+    than `YOUNG_MS` (three minutes), whatever its rank. Its age runs from its
+    start, the time its entry's commit stamps under the line's lock
+    (`since`), not from when it joined the line, whose arrival its `place`
+    keeps for ordering: what a job takes shows in MemAvailable within
+    minutes of its start, and after that the
     eviction watch answers a machine that runs short. That growth is its
     key's measured peak (the
     largest of its last few, `jobPeak` in `step-scheduling.ts`) less what it

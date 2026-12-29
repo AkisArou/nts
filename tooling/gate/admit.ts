@@ -394,7 +394,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       try {
         joint = measurement();
         start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id: attempt, report: say, signal: waiting.signal, forecast,
-          commit: place => writeStarted(dir, { ...entry, place }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }),
+          commit: start => writeStarted(dir, { ...entry, ...start }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }),
           ...(evictions >= EVICTIONS_MAX ? { strict: { peakBytes: forecast.peakBytes } } : {}) });
       } catch (error) {
         if (waiting.signal.aborted) return undefined;

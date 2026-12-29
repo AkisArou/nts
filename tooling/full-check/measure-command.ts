@@ -76,7 +76,7 @@ import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { admitLive, alive, decideStart, enteredAt, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, liveObservation, nestedRunForecaster, processIdentity, readLine, readStarted, removeLineParent, writeLineParent, writeStarted, type AdmissionObservation, type LineWait, type NestedForecast, type ProcessIdentity } from "../gate/live-admission.ts";
+import { admitLive, alive, decideStart, enteredAt, gib, jobCharge, jobGrowth, leaveStarted, LINE_DIR, LINE_ENV, lineWait, liveObservation, nestedRunForecaster, processIdentity, readLine, readStarted, removeLineParent, writeLineParent, writeStarted, type AdmissionObservation, type LineWait, type NestedForecast, type ProcessIdentity, type StartedJob } from "../gate/live-admission.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
 import { historyFile, KEY, shareHistory } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
@@ -340,7 +340,8 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   const what = `full check run ${run}`, id = randomUUID();
   const forecast = keyForecast(key, historyEnv, host);
   // Every rewrite keeps the place its start committed: a disk wait's resume rejoins the line there (live-admission.ts's `resumeAfterDisk`).
-  let entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, forecast);
+  const pending = startedEntry(id, { key, what }, rank, { tree: process.pid }, forecast);
+  let entry: StartedJob | undefined;
   let registered = false, parented = false, sampler: ReturnType<typeof samplePeak> | undefined;
   const unregister = () => {
     let peak = 0;
@@ -474,9 +475,9 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   // line counts (see the header): republished when it moves by 64 MiB, or
   // when the figure that decides it changes.
   let nested: NestedForecast | undefined;
-  const forecastNested = nestedRunForecaster(entry.peakBytes);
+  const forecastNested = nestedRunForecaster(pending.peakBytes);
   const publishNested = () => {
-    if (!registered || own === line) return;
+    if (entry === undefined || own === line) return;
     let next: NestedForecast;
     try {
       const inner = readStarted(own).filter(job => job.id !== id).map(job => {
@@ -563,13 +564,14 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     // Its start counts what the line's started jobs are still expected to
     // take, and registers the run, under the line's lock, as one of them.
     await admitLive({ rank, what, dir: line, host, key, id, self: writer, alive, signal: cancelled.signal, report: message => console.error(message), forecast,
-      commit: place => { entry = { ...entry, place }; writeStarted(line, entry); registered = true; } });
+      commit: start => { entry = { ...pending, ...start }; writeStarted(line, entry); registered = true; } });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).
     stage = `starting its slice ${slice}`;
     group = startBoundSlice(slice,owner,{rank});acquired=true;
     // From now on the run is its slice: its entry names it, and its sampler measures it.
     stage = "measuring its slice";
+    if (entry === undefined) throw new Error(`the line started ${what} without registering it`);
     entry = { ...entry, measure: { cgroup: group } };
     writeStarted(line, entry);
     // The run's own line runs inside this entry: a disk wait of the run's own

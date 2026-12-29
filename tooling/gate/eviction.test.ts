@@ -106,6 +106,16 @@ test("the victim is the newest evictable job of the full check, then of agents; 
   assert.equal(chooseVictim([job("landing", "landing", 9), job("culprit", "culprit-search", 9), job("bench", "full-check", 2, false)]), null);
 });
 
+test("the newest job is the one that started last, not the one that joined the line last", () => {
+  const minute = 60_000;
+  // The first to arrive waited 90 minutes and started a moment ago; the later arrival started at once, an hour ago.
+  const waited = { ...job("waited", "agent", 90 * minute), place: { arrived: 0, pid: me.pid, id: "waited" } };
+  const prompt = { ...job("prompt", "agent", 30 * minute), place: { arrived: 30 * minute, pid: me.pid, id: "prompt" } };
+  assert.equal(chooseVictim([prompt, waited])?.id, "waited");
+  // A stamp without milliseconds, from an older writer, orders by its time, not its text.
+  assert.equal(chooseVictim([{ ...prompt, since: "1970-01-01T01:00:00Z" }, { ...waited, since: "1970-01-01T01:00:00.500Z" }])?.id, "waited");
+});
+
 test("an evictable entry names its job scope and eviction count, under a cgroup measure", () => {
   assert.equal(startedProblem(job("a", "agent", 1)), null);
   assert.match(startedProblem({ ...job("a", "agent", 1), evictable: { scope: "user@1000.service", evictions: 0 } })!, /^evictable/);

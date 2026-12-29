@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingP90, landingPeaks, landingProtection, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, jobAge, YOUNG_MS, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  countedGrowth, gib, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
+  countedGrowth, gib, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type PendingStart, type StartedJob, type Waiter,
   attachNested, countedJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
   diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
 } from "./live-admission.ts";
@@ -614,6 +614,34 @@ test("a start counts a started job's growth while it is younger than YOUNG_MS, w
   assert.equal(jobAge({ since: new Date(YOUNG_MS).toISOString() }, 0), 0, "a clock behind the stamp is no age");
 });
 
+// 12-29 09:03: five jobs that had waited up to 91 minutes started within
+// about 8 seconds, each counting 0 bytes of the others' growth, because a
+// start's age ran from when it joined the line.
+test("a job that waited 10 minutes and has just started counts its key's peak, so a second start on that reading waits; 3 minutes after its start it counts nothing", async t => {
+  const root = testScratch(t, "young-from-start"), memory = join(root, "memory");
+  const arrived = Date.parse("2027-06-29T06:32:31Z"), started = arrived + 10 * 60_000;
+  const machineAt = (availableBytes: number, now: number) => ownMemory(memory, { availableKiB: availableBytes / 1024, wallClock: { kind: "fixed", now } });
+  const env: NodeJS.ProcessEnv = { ...machineAt(2 * GiB, arrived) };
+  const dir = env.NTS_MEMORY_LEDGER!, host = hostObservations(env);
+  assert.equal(recordJobPeak("waited-build", 11 * GiB, env, host), undefined);
+  const lines: string[] = [];
+  const admission = admitJob({ key: "waited-build", what: "the waited build" }, { env, report: line => lines.push(line) });
+  await waitFor("the build to wait for room", () => lines.some(line => line.includes("the waited build waits")));
+  machineAt(14 * GiB, started);
+  const job = await admission;
+  try {
+    const [entry] = readStarted(dir);
+    assert.deepEqual([entry?.since, entry?.place?.arrived], [new Date(started).toISOString(), arrived], "it started at its start, and keeps its arrival for its place");
+    const second = waiter("second", "agent", started + 1);
+    const now = decideStart(second, [second], liveObservation(host, dir));
+    assert.deepEqual([now.growthBytes, now.start], [11 * GiB, false], "its whole peak is still to come: 3 GiB of room is below the floor");
+    // Control: the same job YOUNG_MS after its start counts nothing.
+    machineAt(14 * GiB, started + YOUNG_MS);
+    const later = decideStart(second, [second], liveObservation(host, dir));
+    assert.deepEqual([later.growthBytes, later.start], [0, true]);
+  } finally { job.release(); await job.closed; }
+});
+
 test("a started job's growth is its measured peak less its charge; never measured, a quarter of its charge; published, its holder's figure", () => {
   assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null }, 3 * GiB), 7 * GiB);
   assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null }, 11 * GiB), 11 * GiB / 4, "past its peak, it has refuted it: never measured");
@@ -651,10 +679,13 @@ function line(memory: string, used: Map<string, number>, initial: Parameters<typ
   const start = async (job: Job, options: { report?: (line: string) => void; signal?: AbortSignal; joint?: JointAdmission } = {}) => {
     used.set(job.what, job.used);
     const id = randomUUID();
-    const entry: StartedJob = { version: STARTED_VERSION, id, rank: job.rank, what: job.what, key: null, owner: me, measure: { cgroup: groupOf(job.what) },
-      peakBytes: job.peak, toCome: job.toCome ?? null, since: new Date().toISOString() };
-    await admitLive({ rank: job.rank, what: job.what, dir, host, id, everyMs: 5, report: options.report ?? (() => {}), commit: () => writeStarted(dir, entry),
+    const pending: PendingStart = { version: STARTED_VERSION, id, rank: job.rank, what: job.what, key: null, owner: me, measure: { cgroup: groupOf(job.what) },
+      peakBytes: job.peak, toCome: job.toCome ?? null };
+    let entry: StartedJob | undefined;
+    await admitLive({ rank: job.rank, what: job.what, dir, host, id, everyMs: 5, report: options.report ?? (() => {}),
+      commit: start => { entry = { ...pending, ...start }; writeStarted(dir, entry); },
       observe: () => liveObservation(host, dir, growth), ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
+    if (entry === undefined) throw new Error(`${job.what} started without its commit`);
     return { id, entry, release: () => leaveStarted(dir, id) };
   };
   return { env, dir, host, growth, start, read: (fields: Parameters<typeof ownMemory>[1]) => ownMemory(memory, fields) };
