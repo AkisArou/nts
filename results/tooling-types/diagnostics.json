@@ -711,7 +711,6 @@
         "tooling/full-check/measurement-drain.test.ts",
         "tooling/full-check/node-cache-retention.test.ts",
         "tooling/full-check/node-cache-retention.ts",
-        "tooling/full-check/node-cache-retention/typecheck.test.ts",
         "tooling/full-check/queue.test.ts",
         "tooling/full-check/queue.ts",
         "tooling/full-check/records.test.ts",
@@ -1033,7 +1032,6 @@
         "tooling/gate/scopes/step-scope.test.ts",
         "tooling/gate/scopes/step-scope.ts",
         "tooling/gate/scopes/stop.test.ts",
-        "tooling/gate/scopes/typecheck.test.ts",
         "tooling/gate/service-environment.test.ts",
         "tooling/gate/service-environment.ts",
         "tooling/gate/shell-commands.test.ts",
@@ -1481,7 +1479,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:da48d7278dd1eb7c629f5cf1c9f873406f9e955b683d21daaae08e10bdcf1217"
+      "source": "sha256:ef5a2e185ed10f769d7ba10ee8138008424320324e20e784a34ccf350800eb6d"
     }
   }
 }
