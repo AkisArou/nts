@@ -1148,7 +1148,10 @@ impl FuncBuilder<'_> {
                 self.check_initialized_place(id, global)?;
                 let ty = self.module.types[global as usize].clone();
                 let read = self.push(OpKind::GlobalGet(global), ty, origin);
-                self.narrowed(id, read)?
+                match self.unassigned_read(self.through_parentheses(id)) {
+                    Some(unassigned) => self.unassigned_value(id, unassigned, read)?,
+                    None => self.narrowed(id, read)?,
+                }
             }
             Place::Binding { symbol, .. } => {
                 let bound = self
@@ -1472,6 +1475,7 @@ impl FuncBuilder<'_> {
             }
             Place::Global(global) => {
                 self.push(OpKind::GlobalSet { global, value }, HirType::Void, origin);
+                self.mark_assigned(id, global);
             }
             Place::Binding { at, symbol, .. } => {
                 let shared = self.cell_of(symbol).and_then(|_| self.type_of(at));

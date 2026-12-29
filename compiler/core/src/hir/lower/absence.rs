@@ -567,6 +567,22 @@ impl FuncBuilder<'_> {
     /// | undefined` are both one pointer. The type has not, and it is what says
     /// whether `v === undefined` can ever be true.
     pub(super) fn absences_of(&self, node: NodeId) -> Option<Vec<u32>> {
+        let mut carried = self.declared_absences_of(node)?;
+        // A read of a module binding that can still hold the null pointer it
+        // starts as, or an optional chain on one: the checker's type leaves
+        // out the `undefined` that pointer is.
+        if !carried.contains(&crate::hir::tags::UNDEFINED)
+            && (self.reads_an_unassigned_reference(node)
+                || self.reads_through_an_unassigned_link(node))
+        {
+            carried.push(crate::hir::tags::UNDEFINED);
+        }
+        Some(carried)
+    }
+
+    /// [`Self::absences_of`], as the checker's type and a field's storage
+    /// state them.
+    fn declared_absences_of(&self, node: NodeId) -> Option<Vec<u32>> {
         if let Some(read) = self.actual_field_read(node) {
             return read.absences(self);
         }

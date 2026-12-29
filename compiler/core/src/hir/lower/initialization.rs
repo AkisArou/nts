@@ -29,6 +29,18 @@ struct Binding {
     declaration: NodeId,
     name: NodeId,
     lexical: bool,
+    /// Whether the declaration stores a value: an initializer, or a class.
+    /// A `var` or a `let` without one holds `undefined` until a store.
+    stores: bool,
+}
+
+impl Binding {
+    /// Whether a read can find this binding holding `undefined` before
+    /// anything stored it: a `var`, which exists before its declaration runs,
+    /// or a `let` declared without a value.
+    fn starts_undefined(&self) -> bool {
+        !self.lexical || !self.stores
+    }
 }
 
 impl FuncBuilder<'_> {
@@ -126,8 +138,16 @@ impl FuncBuilder<'_> {
                 field: 1,
             },
             HirType::Bool,
-            origin.clone(),
+            origin,
         );
+        self.stop_unless_var_ready(at, symbol, ready);
+    }
+
+    /// A `var`, or a `let` declared without a value, read where nothing may
+    /// have stored it yet, by a use that cannot take the `undefined` it holds
+    /// then: a stop that names it, never a value.
+    pub(super) fn stop_unless_var_ready(&mut self, at: NodeId, symbol: u32, ready: ValueId) {
+        let origin = self.origin(at);
         let (carry_on, refused) = (self.new_block(), self.new_block());
         self.terminate(Terminator::Branch {
             cond: ready,
@@ -142,8 +162,16 @@ impl FuncBuilder<'_> {
             .type_of(at)
             .and_then(|ty| self.spelling_for(&ty))
             .map_or_else(|| self.describe_node(at), str::to_owned);
+        let binding = match self.snapshot.symbols[symbol as usize]
+            .declarations
+            .first()
+            .map(|declaration| self.declaration_kind(*declaration))
+        {
+            Some(VariableKind::Let) => "let",
+            _ => "var",
+        };
         let reason = format!(
-            "`{name}` (var) was read before its assignment; JS gives undefined here, \
+            "`{name}` ({binding}) was read before its assignment; JS gives undefined here, \
              which this compiler cannot carry where `{name}`'s type is {declared}"
         );
         let what = self.push(
@@ -164,6 +192,15 @@ pub(super) struct Analysis {
     bindings: FxHashMap<u32, Binding>,
     early: FxHashSet<u32>,
     guarded: FxHashSet<(NodeId, u32)>,
+    /// Accesses of a module `var`, or of a `let` declared without a value,
+    /// that module evaluation can make before anything stores the binding.
+    /// Not a `ReferenceError`: such a read is `undefined`.
+    unassigned_reads: FxHashSet<(NodeId, u32)>,
+    /// The bindings of [`Self::unassigned_reads`].
+    read_unassigned: FxHashSet<u32>,
+    /// Such bindings module evaluation never stores: any read of one, from a
+    /// function called later included, can find it `undefined`.
+    never_stored: FxHashSet<u32>,
     /// Ancestors within the same executable body. Folding one of these would
     /// discard a TDZ or checked assertion exception, even for a known constant.
     guarded_expressions: FxHashSet<NodeId>,
@@ -294,6 +331,30 @@ impl Analysis {
             let binding = self.bindings.get(symbol)?;
             binding.lexical.then_some((*symbol, binding.name))
         })
+    }
+
+    /// The module bindings some read can find holding `undefined`, before
+    /// anything stored them, with the name each declares.
+    pub(super) fn unassigned_bindings(&self) -> impl Iterator<Item = (u32, NodeId)> + '_ {
+        self.read_unassigned
+            .iter()
+            .chain(self.never_stored.difference(&self.read_unassigned))
+            .filter_map(|symbol| Some((*symbol, self.bindings.get(symbol)?.name)))
+    }
+
+    /// Whether this access can find a module binding holding `undefined`
+    /// before anything stored it, as far as module evaluation's order says:
+    /// one it makes before the first store, or any access of a binding it
+    /// never stores. A store earlier in the reading body can still prove the
+    /// read later ([`FuncBuilder::stored_before`]).
+    pub(super) fn may_read_unassigned(&self, at: NodeId, symbol: u32) -> bool {
+        self.never_stored.contains(&symbol) || self.unassigned_reads.contains(&(at, symbol))
+    }
+
+    /// An early access can read a var or write it. In either case its
+    /// initializer has to run at the declaration.
+    pub(super) fn accessed_before_declaration(&self, symbol: u32) -> bool {
+        self.early.contains(&symbol)
     }
 
     pub(super) fn guards_declaration(&self, declaration: NodeId) -> bool {
@@ -661,7 +722,12 @@ fn cells_proven_ready(
 #[derive(Debug, Clone)]
 enum Event {
     Access(NodeId, u32),
-    Initialize(u32),
+    Initialize {
+        symbol: u32,
+        stores: bool,
+    },
+    /// A store that ends a binding's `undefined`, wherever its declaration is.
+    Store(u32),
     /// A variable's initializer can name a closure before the variable has
     /// run. Such a mention is a usable value only after that binding is ready.
     Value {
@@ -671,8 +737,16 @@ enum Event {
     Call {
         bodies: Vec<NodeId>,
         unknown: bool,
+        /// Whether the call is made whenever the body holding it runs, so a
+        /// store its callee always makes has been made once it returns.
+        certain: bool,
     },
-    EndCall(bool),
+    /// The end of a call's events: the walk's state from before it, whether
+    /// a call may run any value and whether the call may not have been made.
+    EndCall {
+        unknown: bool,
+        conditional: bool,
+    },
 }
 
 struct Summaries<'a, 'b> {
@@ -680,6 +754,9 @@ struct Summaries<'a, 'b> {
     bindings: &'a FxHashMap<u32, Binding>,
     bodies: FxHashMap<NodeId, Rc<Vec<Event>>>,
     unknown: FxHashMap<NodeId, bool>,
+    /// Per statement list, its first statement that can return or suspend
+    /// ([`leaves_or_suspends`]), if any.
+    leaving: std::cell::RefCell<FxHashMap<NodeId, Option<NodeId>>>,
 }
 
 impl Summaries<'_, '_> {
@@ -780,6 +857,7 @@ impl Summaries<'_, '_> {
                 events.push(Event::Call {
                     bodies: self.declared_bodies(SymbolId(base)),
                     unknown: false,
+                    certain: true,
                 });
             }
         } else {
@@ -815,7 +893,10 @@ impl Summaries<'_, '_> {
                 continue;
             }
             for event in self.body(body).iter() {
-                if let Event::Call { bodies, unknown } = event {
+                if let Event::Call {
+                    bodies, unknown, ..
+                } = event
+                {
                     if *unknown {
                         self.unknown.insert(root, true);
                         return true;
@@ -846,27 +927,153 @@ impl Summaries<'_, '_> {
             .collect()
     }
 
-    fn initializer(&self, declaration: NodeId, into: &mut Vec<Event>) {
+    /// The events of a declaration's initializer, and whether it has one.
+    fn initializer(&self, declaration: NodeId, into: &mut Vec<Event>) -> bool {
         let children = self.probe.children(declaration);
         if let Some(name) = children.first().copied()
             && let Some(initializer) =
                 declaration_initializer(&children, name, |at| self.probe.kind_of(at))
         {
             self.tree(initializer, into);
+            return true;
+        }
+        false
+    }
+
+    /// The module binding a statement stores whenever the body holding it
+    /// runs: `x = value;` in the module's own list, or at the top of a
+    /// function's body ([`runs_whenever_its_body_does`]).
+    fn unconditional_store(&self, statement: NodeId) -> Option<u32> {
+        let symbol = binding_stored_by(self.probe, statement)?;
+        (self
+            .bindings
+            .get(&symbol)
+            .is_some_and(Binding::starts_undefined)
+            && self.runs_whenever_its_body_does(statement))
+        .then_some(symbol)
+    }
+
+    /// Whether `at` runs whenever the body holding it runs, or the module's own
+    /// list does: not in a branch, a loop, a `try`, a default, the right of a
+    /// short-circuiting operator or past an optional link, and in a statement of
+    /// that list with no `return`, `await` or `yield` in it or before it. A
+    /// generator's body runs nothing when it is called.
+    fn runs_whenever_its_body_does(&self, at: NodeId) -> bool {
+        let probe = self.probe;
+        let mut child = at;
+        loop {
+            let Some(parent) = probe.syntactic_parent(child) else {
+                return false;
+            };
+            let kind = probe.kind_of(parent);
+            let first = probe.children(parent).first() == Some(&child);
+            match kind {
+                Some(syntax::SOURCE_FILE) => return self.runs_with_its_list(parent, child),
+                Some(syntax::BLOCK) => {
+                    let Some(body) = probe.syntactic_parent(parent) else {
+                        return false;
+                    };
+                    let body_kind = probe.kind_of(body);
+                    return (names_a_body(body_kind) || body_kind == Some(syntax::CONSTRUCTOR))
+                        && !probe
+                            .children(body)
+                            .iter()
+                            .any(|part| probe.kind_of(*part) == Some(syntax::ASTERISK_TOKEN))
+                        && self.runs_with_its_list(parent, child);
+                }
+                // An arrow's expression body runs whenever the arrow does.
+                Some(syntax::ARROW_FUNCTION) => {
+                    return probe.children(parent).last() == Some(&child)
+                        && !leaves_or_suspends(probe, child);
+                }
+                Some(
+                    syntax::IF_STATEMENT
+                    | syntax::DO_STATEMENT
+                    | syntax::WHILE_STATEMENT
+                    | syntax::FOR_STATEMENT
+                    | syntax::FOR_IN_STATEMENT
+                    | syntax::FOR_OF_STATEMENT
+                    | syntax::TRY_STATEMENT
+                    | syntax::SWITCH_STATEMENT
+                    | syntax::CASE_BLOCK
+                    | syntax::CASE_CLAUSE
+                    | syntax::DEFAULT_CLAUSE
+                    | syntax::LABELED_STATEMENT
+                    | syntax::CATCH_CLAUSE
+                    | syntax::PARAMETER
+                    | syntax::BINDING_ELEMENT
+                    | syntax::CLASS_STATIC_BLOCK
+                    | syntax::PROPERTY_DECLARATION
+                    | syntax::CONSTRUCTOR,
+                ) => return false,
+                Some(kind) if names_a_body(Some(kind)) || declares_a_class(kind) => return false,
+                Some(syntax::CONDITIONAL_EXPRESSION) if !first => return false,
+                Some(syntax::BINARY_EXPRESSION)
+                    if !first
+                        && probe.children(parent).get(1).is_some_and(|operator| {
+                            matches!(
+                                probe.kind_of(*operator),
+                                Some(
+                                    syntax::AMPERSAND_AMPERSAND_TOKEN
+                                        | syntax::BAR_BAR_TOKEN
+                                        | syntax::QUESTION_QUESTION_TOKEN
+                                        | syntax::AMPERSAND_AMPERSAND_EQUALS_TOKEN
+                                        | syntax::BAR_BAR_EQUALS_TOKEN
+                                        | syntax::QUESTION_QUESTION_EQUALS_TOKEN
+                                )
+                            )
+                        }) =>
+                {
+                    return false;
+                }
+                Some(
+                    syntax::PROPERTY_ACCESS_EXPRESSION
+                    | syntax::ELEMENT_ACCESS_EXPRESSION
+                    | syntax::CALL_EXPRESSION,
+                ) if !first
+                    && probe
+                        .children(parent)
+                        .iter()
+                        .any(|part| probe.kind_of(*part) == Some(syntax::QUESTION_DOT_TOKEN)) =>
+                {
+                    return false;
+                }
+                _ => child = parent,
+            }
         }
     }
 
-    fn initialize_name(&self, name: NodeId, into: &mut Vec<Event>) {
+    /// Whether `statement` of `list` runs whenever the list does: nothing in it
+    /// or before it can return or suspend.
+    fn runs_with_its_list(&self, list: NodeId, statement: NodeId) -> bool {
+        let leaving = *self.leaving.borrow_mut().entry(list).or_insert_with(|| {
+            self.probe
+                .children(list)
+                .into_iter()
+                .find(|at| leaves_or_suspends(self.probe, *at))
+        });
+        leaving.is_none_or(|leaving| {
+            let start = |at: NodeId| self.probe.node(at).origin.location.span.start;
+            start(statement) < start(leaving)
+        })
+    }
+
+    fn initialize_name(&self, name: NodeId, writer: Option<NodeId>, into: &mut Vec<Event>) {
         if let Some(symbol) = self.probe.node(name).symbol
-            && self.bindings.contains_key(&symbol.0)
+            && let Some(binding) = self.bindings.get(&symbol.0)
         {
-            into.push(Event::Initialize(symbol.0));
+            let stores = binding.starts_undefined()
+                && writer.is_some_and(|at| self.runs_whenever_its_body_does(at));
+            into.push(Event::Initialize {
+                symbol: symbol.0,
+                stores,
+            });
         }
     }
 
-    fn pattern(&self, pattern: NodeId, into: &mut Vec<Event>) {
+    fn pattern(&self, pattern: NodeId, writer: Option<NodeId>, into: &mut Vec<Event>) {
         if self.probe.kind_of(pattern) == Some(syntax::IDENTIFIER) {
-            self.initialize_name(pattern, into);
+            self.initialize_name(pattern, writer, into);
             return;
         }
         for element in self.probe.children(pattern) {
@@ -881,7 +1088,7 @@ impl Summaries<'_, '_> {
             if let Some(default) = default {
                 self.tree(default, into);
             }
-            self.pattern(binding, into);
+            self.pattern(binding, writer, into);
         }
     }
 
@@ -916,7 +1123,7 @@ impl Summaries<'_, '_> {
             .into_iter()
             .find(|at| self.probe.kind_of(*at) == Some(syntax::IDENTIFIER))
         {
-            self.initialize_name(name, into);
+            self.initialize_name(name, None, into);
         }
     }
 
@@ -1046,7 +1253,18 @@ impl Summaries<'_, '_> {
                 self.probe.has_a_body(*body)
                     || self.probe.kind_of(*body).is_some_and(declares_a_class)
             });
-            into.push(Event::Call { bodies, unknown });
+            let certain = matches!(bodies.as_slice(), [body]
+            if self.probe.kind_of(*body) == Some(syntax::FUNCTION_DECLARATION)
+                && !self.probe.children(*body).iter().any(|part| {
+                    self.probe.kind_of(*part) == Some(syntax::ASYNC_KEYWORD)
+                }))
+                && !self.probe.optional_chain_link(at).1
+                && self.runs_whenever_its_body_does(at);
+            into.push(Event::Call {
+                bodies,
+                unknown,
+                certain,
+            });
         }
     }
 
@@ -1087,8 +1305,19 @@ impl Summaries<'_, '_> {
                 let Some(name) = children.first().copied() else {
                     return;
                 };
-                self.initializer(at, into);
-                self.pattern(name, into);
+                // `var x;` assigns nothing: the name holds `undefined` until a
+                // store, after its declaration as before it. A `let` or `const`
+                // is ready at its declaration whatever it holds.
+                let declares_a_var = self
+                    .probe
+                    .node(name)
+                    .symbol
+                    .and_then(|symbol| self.bindings.get(&symbol.0))
+                    .is_some_and(|binding| !binding.lexical);
+                let stores = self.initializer(at, into);
+                if stores || !declares_a_var {
+                    self.pattern(name, stores.then_some(at), into);
+                }
                 return;
             }
             Some(syntax::PARAMETER) => {
@@ -1135,6 +1364,9 @@ impl Summaries<'_, '_> {
             self.function_values(at, self.probe.denoted_symbol(symbol), into);
         }
         self.call(at, kind, into);
+        if let Some(symbol) = self.unconditional_store(at) {
+            into.push(Event::Store(symbol));
+        }
     }
 }
 
@@ -1166,6 +1398,11 @@ fn module_bindings(probe: &FuncBuilder) -> FxHashMap<u32, Binding> {
                         } else {
                             probe.pattern_names(pattern, &mut names);
                         }
+                        let stores =
+                            declaration_initializer(&probe.children(declaration), pattern, |at| {
+                                probe.kind_of(at)
+                            })
+                            .is_some();
                         for name in names {
                             if let Some(symbol) = probe.node(name).symbol {
                                 bindings.entry(symbol.0).or_insert(Binding {
@@ -1176,6 +1413,7 @@ fn module_bindings(probe: &FuncBuilder) -> FxHashMap<u32, Binding> {
                                         kind,
                                         VariableKind::Let | VariableKind::Const
                                     ),
+                                    stores,
                                 });
                             }
                         }
@@ -1195,12 +1433,34 @@ fn module_bindings(probe: &FuncBuilder) -> FxHashMap<u32, Binding> {
                         declaration: statement,
                         name,
                         lexical: true,
+                        stores: true,
                     },
                 );
             }
         }
     }
     bindings
+}
+
+/// Whether `at` can leave the body it is in, or suspend it, so that a
+/// statement after it may not run when a call of the body returns. A nested
+/// body's own `return`, `await` and `yield` are its own.
+fn leaves_or_suspends(probe: &FuncBuilder, at: NodeId) -> bool {
+    let kind = probe.kind_of(at);
+    if matches!(
+        kind,
+        Some(syntax::RETURN_STATEMENT | syntax::AWAIT_EXPRESSION | syntax::YIELD_EXPRESSION)
+    ) {
+        return true;
+    }
+    if names_a_body(kind) || kind == Some(syntax::CONSTRUCTOR) || kind.is_some_and(declares_a_class)
+    {
+        return false;
+    }
+    probe
+        .children(at)
+        .into_iter()
+        .any(|child| leaves_or_suspends(probe, child))
 }
 
 /// One traversal per module frontier, with cached bodies and bounded worklists.
@@ -1228,67 +1488,180 @@ pub(super) fn analyze(
         bindings: &bindings,
         bodies: FxHashMap::default(),
         unknown: FxHashMap::default(),
+        leaving: std::cell::RefCell::default(),
     };
+    // The bindings module evaluation has stored, each by its own module's.
+    let mut stored = FxHashSet::default();
     for (module, record) in snapshot.modules.iter().enumerate() {
-        let mut ready = FxHashSet::default();
-        let mut values = FxHashSet::default();
-        let mut visited = FxHashSet::default();
-        let mut unknown = false;
-        for statement in probe.children(record.root) {
-            let mut events = Vec::new();
-            summaries.tree(statement, &mut events);
-            let mut pending: Vec<Event> = events.into_iter().rev().collect();
-            while let Some(event) = pending.pop() {
-                match event {
-                    Event::Access(at, symbol) => {
-                        let binding = bindings[&symbol];
-                        if binding.module == module && !ready.contains(&symbol) {
-                            analysis.early.insert(symbol);
-                            if binding.lexical {
-                                analysis.guard(probe, at, symbol);
-                            }
-                        }
+        evaluate_module(
+            &mut analysis,
+            &mut summaries,
+            module,
+            record.root,
+            &mut stored,
+        );
+    }
+    analysis.never_stored = bindings
+        .iter()
+        .filter_map(|(symbol, binding)| {
+            (binding.starts_undefined() && !stored.contains(symbol)).then_some(*symbol)
+        })
+        .collect();
+    preserve_synthesized_throws(snapshot, probe, &mut analysis);
+    analysis
+}
+
+fn evaluate_module(
+    analysis: &mut Analysis,
+    summaries: &mut Summaries<'_, '_>,
+    module: usize,
+    root: NodeId,
+    stored: &mut FxHashSet<u32>,
+) {
+    let probe = summaries.probe;
+    let bindings = summaries.bindings;
+    let mut ready = FxHashSet::default();
+    let mut values = FxHashSet::default();
+    let mut visited = FxHashSet::default();
+    let mut unknown = false;
+    // Whether the events walked now may not run: a call in a branch, or
+    // a body reached through a value. Its stores do not count.
+    let mut conditional = false;
+    for statement in probe.children(root) {
+        let mut events = Vec::new();
+        summaries.tree(statement, &mut events);
+        let mut pending: Vec<Event> = events.into_iter().rev().collect();
+        while let Some(event) = pending.pop() {
+            match event {
+                Event::Access(at, symbol) => {
+                    if bindings[&symbol].module == module {
+                        observe_module_access(analysis, probe, at, symbol, &ready, stored);
                     }
-                    Event::Initialize(symbol) => {
-                        if bindings[&symbol].module == module {
-                            ready.insert(symbol);
-                            visited.clear();
-                            unknown = false;
-                        }
+                }
+                Event::Store(symbol) => {
+                    if !conditional && bindings[&symbol].module == module {
+                        stored.insert(symbol);
                     }
-                    Event::Value { body, binding } => {
-                        let exists = binding.is_none_or(|symbol| {
-                            bindings[&symbol].module != module || ready.contains(&symbol)
+                }
+                Event::Initialize {
+                    symbol,
+                    stores: writes,
+                } => {
+                    let binding = bindings[&symbol];
+                    if binding.module == module {
+                        if writes && !conditional {
+                            stored.insert(symbol);
+                        }
+                        ready.insert(symbol);
+                        visited.clear();
+                        unknown = false;
+                    }
+                }
+                Event::Value { body, binding } => {
+                    let exists = binding.is_none_or(|symbol| {
+                        bindings[&symbol].module != module || ready.contains(&symbol)
+                    });
+                    if exists && values.insert(body) && unknown && visited.insert((body, true)) {
+                        pending.push(Event::EndCall {
+                            unknown,
+                            conditional,
                         });
-                        if exists && values.insert(body) && unknown && visited.insert(body) {
+                        conditional = true;
+                        pending.extend(summaries.body(body).iter().rev().cloned());
+                    }
+                }
+                Event::Call {
+                    bodies,
+                    unknown: through_value,
+                    certain,
+                } => {
+                    let mut targets = bodies;
+                    let may_call_values = through_value
+                        || targets.iter().any(|body| summaries.has_unknown_call(*body));
+                    pending.push(Event::EndCall {
+                        unknown,
+                        conditional,
+                    });
+                    conditional |= !certain || may_call_values;
+                    if may_call_values {
+                        unknown = true;
+                        targets.extend(values.iter().copied());
+                    }
+                    for body in targets {
+                        if visited.insert((body, conditional)) {
                             pending.extend(summaries.body(body).iter().rev().cloned());
                         }
                     }
-                    Event::Call {
-                        bodies,
-                        unknown: through_value,
-                    } => {
-                        let mut targets = bodies;
-                        let may_call_values = through_value
-                            || targets.iter().any(|body| summaries.has_unknown_call(*body));
-                        pending.push(Event::EndCall(unknown));
-                        if may_call_values {
-                            unknown = true;
-                            targets.extend(values.iter().copied());
-                        }
-                        for body in targets {
-                            if visited.insert(body) {
-                                pending.extend(summaries.body(body).iter().rev().cloned());
-                            }
-                        }
-                    }
-                    Event::EndCall(previous) => unknown = previous,
+                }
+                Event::EndCall {
+                    unknown: was_unknown,
+                    conditional: was_conditional,
+                } => {
+                    unknown = was_unknown;
+                    conditional = was_conditional;
                 }
             }
         }
     }
-    preserve_synthesized_throws(snapshot, probe, &mut analysis);
-    analysis
+}
+
+fn observe_module_access(
+    analysis: &mut Analysis,
+    probe: &FuncBuilder,
+    at: NodeId,
+    symbol: u32,
+    ready: &FxHashSet<u32>,
+    stored: &FxHashSet<u32>,
+) {
+    let binding = analysis.bindings[&symbol];
+    if !ready.contains(&symbol) {
+        analysis.early.insert(symbol);
+        if binding.lexical {
+            analysis.guard(probe, at, symbol);
+        }
+    }
+    if binding.starts_undefined() && !stored.contains(&symbol) && probe.assigned_value(at).is_none()
+    {
+        analysis.unassigned_reads.insert((at, symbol));
+        analysis.read_unassigned.insert(symbol);
+    }
+}
+
+/// The binding a plain assignment statement writes after its RHS completes.
+pub(super) fn binding_stored_by(probe: &FuncBuilder, statement: NodeId) -> Option<u32> {
+    if probe.kind_of(statement) != Some(syntax::EXPRESSION_STATEMENT) {
+        return None;
+    }
+    let expression = probe.through_parentheses(*probe.children(statement).first()?);
+    let (symbol, source) = plain_binding_assignment(probe, expression)?;
+    (identifier_binding(probe, source) != Some(symbol)).then_some(symbol)
+}
+
+/// The read that an assignment to the same binding leaves in the slot.
+pub(super) fn self_assignment_source(probe: &FuncBuilder, expression: NodeId) -> Option<NodeId> {
+    let (symbol, source) = plain_binding_assignment(probe, expression)?;
+    (identifier_binding(probe, source) == Some(symbol)).then_some(source)
+}
+
+fn plain_binding_assignment(probe: &FuncBuilder, expression: NodeId) -> Option<(u32, NodeId)> {
+    if probe.kind_of(expression) != Some(syntax::BINARY_EXPRESSION) {
+        return None;
+    }
+    let [target, operator, source] = probe.children(expression)[..] else {
+        return None;
+    };
+    if probe.kind_of(operator) != Some(syntax::EQUALS_TOKEN) {
+        return None;
+    }
+    let symbol = identifier_binding(probe, probe.through_parentheses(target))?;
+    Some((symbol, probe.through_parentheses(source)))
+}
+
+fn identifier_binding(probe: &FuncBuilder, at: NodeId) -> Option<u32> {
+    if probe.kind_of(at) != Some(syntax::IDENTIFIER) {
+        return None;
+    }
+    Some(probe.denoted_symbol(probe.node(at).symbol?).0)
 }
 
 /// Source assertions synthesize throws without a `THROW_STATEMENT`, and so do a

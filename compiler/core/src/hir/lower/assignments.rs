@@ -119,6 +119,12 @@ impl FuncBuilder<'_> {
             return Ok(value);
         }
         let place = self.place_of(target)?;
+        if let super::Place::Global(global) = place
+            && let Some(state) = self.unassigned_read(id)
+            && state.0 == global
+        {
+            return self.lower_unassigned_self_assignment(id, source, state);
+        }
         let value = match self.slot_type(id, &place)? {
             Some(want) => self.lower_expecting(source, &want)?,
             None => self.lower_expression(source)?,
@@ -394,6 +400,14 @@ impl FuncBuilder<'_> {
         // here would unerase a payload that is not there.
         let keep = match logical {
             Logical::Or | Logical::Nullish => Branch::Present(current),
+            Logical::And
+                if self
+                    .unassigned_read(self.through_parentheses(lhs_node))
+                    .is_some()
+                    && self.type_of(id) == Some(HirType::Erased) =>
+            {
+                Branch::Value(self.coerce(current, &HirType::Erased, lhs_node)?)
+            }
             Logical::And => Branch::Value(current),
         };
         let (then_branch, else_branch) = match logical {

@@ -1224,6 +1224,9 @@ impl FuncBuilder<'_> {
             // checker had established about it.
             let ty = self.module.types[*global as usize].clone();
             let read = self.push(OpKind::GlobalGet(*global), ty, origin);
+            if let Some(unassigned) = self.unassigned_read(id) {
+                return self.unassigned_value(id, unassigned, read);
+            }
             return self.narrowed(id, read);
         }
         // A named function used as a value. One static instance per

@@ -1263,6 +1263,15 @@ impl FuncBuilder<'_> {
         // `&&` keeps its first operand where it is *falsy*, and `undefined` is
         // falsy -- so that arm is `Value` and not `Present`.
         let (then_branch, else_branch) = if and {
+            let first = if self
+                .unassigned_read(self.through_parentheses(left))
+                .is_some()
+                && self.type_of(id) == Some(HirType::Erased)
+            {
+                self.coerce(first, &HirType::Erased, left)?
+            } else {
+                first
+            };
             (Branch::Expression(right), Branch::Value(first))
         } else {
             (Branch::Present(first), Branch::Expression(right))
@@ -1281,6 +1290,12 @@ impl FuncBuilder<'_> {
     /// expression -- a call, a `new`, a literal -- is not a narrowing of
     /// anything, and its own type is the answer.
     fn never_falsy(&self, node: NodeId) -> bool {
+        if self
+            .unassigned_read(self.through_parentheses(node))
+            .is_some()
+        {
+            return false;
+        }
         let declared = match self.kind_of(node) {
             Some(syntax::PARENTHESIZED_EXPRESSION) => {
                 return self

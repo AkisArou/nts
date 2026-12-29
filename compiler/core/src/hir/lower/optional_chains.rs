@@ -124,7 +124,7 @@ impl FuncBuilder<'_> {
         links
     }
 
-    fn optional_chain_link(&self, id: NodeId) -> (Option<NodeId>, bool) {
+    pub(super) fn optional_chain_link(&self, id: NodeId) -> (Option<NodeId>, bool) {
         if let Some(site) = self.call_site(id) {
             return (Some(site.callee), site.optional);
         }
@@ -143,19 +143,20 @@ impl FuncBuilder<'_> {
     /// Check every pending link, since a plain access can end a chain.
     pub(super) fn chain_may_short_circuit(&self, id: NodeId) -> bool {
         self.chain_links(id).into_iter().any(|link| {
-            self.optional_chain_link(link)
-                .0
-                .and_then(|receiver| self.read_type(receiver))
-                .is_none_or(|ty| {
-                    self.admits_absence(ty)
-                        || self
-                            .snapshot
-                            .types
-                            .get(ty.0 as usize)
-                            .is_some_and(|record| {
-                                matches!(record.kind, TypeKind::Any | TypeKind::Unknown)
-                            })
-                })
+            let receiver = self.optional_chain_link(link).0;
+            receiver.is_some_and(|at| self.unassigned_read(self.through_parentheses(at)).is_some())
+                || receiver
+                    .and_then(|receiver| self.read_type(receiver))
+                    .is_none_or(|ty| {
+                        self.admits_absence(ty)
+                            || self
+                                .snapshot
+                                .types
+                                .get(ty.0 as usize)
+                                .is_some_and(|record| {
+                                    matches!(record.kind, TypeKind::Any | TypeKind::Unknown)
+                                })
+                    })
         })
     }
 
@@ -615,6 +616,9 @@ impl FuncBuilder<'_> {
     pub(super) fn present_of(&self, object: NodeId, receiver: ValueId) -> Option<HirType> {
         if self.values[receiver.0 as usize].ty != HirType::Erased {
             return None;
+        }
+        if let Some((global, _)) = self.unassigned_read(self.through_parentheses(object)) {
+            return Some(self.module.types[global as usize].clone());
         }
         let ty = *self.snapshot.node_types.get(&object)?;
         let TypeKind::Union(members) = &self.snapshot.types.get(ty.0 as usize)?.kind else {

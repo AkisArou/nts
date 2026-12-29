@@ -494,7 +494,14 @@ impl FuncBuilder<'_> {
         // the tag answers (`claimed_reads`).
         let answer = self
             .typeof_from_the_checkers_type(operand)
-            .filter(|_| !claimed_reads::stays_erased(self, operand))
+            .filter(|_| {
+                !claimed_reads::stays_erased(self, operand)
+                    && !self.reads_an_unassigned_reference(operand)
+                    && !self.reads_through_an_unassigned_link(operand)
+                    && !self
+                        .checked_type_of(operand)
+                        .is_some_and(|ty| self.erases_an_unassigned_result(operand, &ty))
+            })
             .ok_or_else(|| {
                 self.unsupported(
                     id,

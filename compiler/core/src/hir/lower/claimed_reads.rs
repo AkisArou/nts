@@ -14,10 +14,11 @@
 //! One question decides every such read: what its consumer does with it
 //! ([`use_of`]).
 //!
-//! * It asks whether the value is there -- `??`, `||`, `??=`, `||=`, `!`, an
-//!   `if` or `while` condition, a conditional's test, `typeof`, a comparison
-//!   with `null` or `undefined`. The read stays erased and the consumer answers
-//!   from the tag, absence included. `(counts[w] || 0) + 1` is the idiom.
+//! * It asks whether the value is there -- `??`, `||`, `??=`, `||=`, `&&=`,
+//!   `!`, an `if` or `while` condition, a conditional's test, `&&` where its
+//!   own consumer asks, `typeof`, a comparison with `null` or `undefined`.
+//!   The read stays erased and the consumer answers from the tag, absence
+//!   included. `(counts[w] || 0) + 1` is the idiom.
 //! * It applies `ToNumber` -- arithmetic, bitwise and relational operators,
 //!   unary `-`, `+` and `~`, `++` and `--`, `+` with a number, a typed array's
 //!   element store. `ToNumber`'s own answer is exact there: a number is read,
@@ -248,7 +249,7 @@ pub(super) fn stays_erased(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
         };
         read = inner;
     }
-    claimed(builder, read) && use_of(builder, read) == Use::Asks
+    (claimed(builder, read) && asks(builder, read)) || builder.asks_an_unassigned_binding(read)
 }
 
 /// Whether `read`, which has a form answering NaN where it is absent, is the
@@ -274,12 +275,22 @@ pub(super) fn read_as_number(builder: &FuncBuilder<'_>, read: NodeId) -> bool {
 
 /// Whether `read` is one of the two claimed reads, at a scalar type.
 fn claimed(builder: &FuncBuilder<'_>, read: NodeId) -> bool {
-    if scalar(builder, read).is_none() {
+    let kind = builder.kind_of(read);
+    if !matches!(
+        kind,
+        Some(
+            syntax::NON_NULL_EXPRESSION
+                | syntax::ELEMENT_ACCESS_EXPRESSION
+                | syntax::PROPERTY_ACCESS_EXPRESSION
+                | syntax::IDENTIFIER
+        )
+    ) || scalar(builder, read).is_none()
+    {
         return false;
     }
     let parts = builder.children(read);
     let base = parts.first().and_then(|first| builder.type_of(*first));
-    match builder.kind_of(read) {
+    match kind {
         Some(syntax::NON_NULL_EXPRESSION) => base == Some(HirType::Erased),
         Some(syntax::ELEMENT_ACCESS_EXPRESSION | syntax::PROPERTY_ACCESS_EXPRESSION) => {
             matches!(base, Some(HirType::Managed(ManagedType::Table(..))))
@@ -340,7 +351,7 @@ pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> b
             .all(|&at| super::closed_calls::enclosing_function(builder, at) == owner)
         && mentions
             .iter()
-            .any(|&at| at != name && at != declaration && use_of(builder, at) == Use::Asks)
+            .any(|&at| at != name && at != declaration && asks(builder, at))
 }
 
 /// The tag a read at `at` must carry and the stop's words, where its type is
@@ -355,7 +366,25 @@ fn scalar(builder: &FuncBuilder<'_>, at: NodeId) -> Option<(u32, &'static str)> 
 
 /// What the consumer of the expression at `node`, through any parentheses,
 /// does with it.
-fn use_of(builder: &FuncBuilder<'_>, node: NodeId) -> Use {
+pub(super) fn use_of(builder: &FuncBuilder<'_>, node: NodeId) -> Use {
+    classify_use(builder, node, true)
+}
+
+/// Whether the consumer asks a question that an absence can answer. Type
+/// selection itself asks this, so the question must not need another type.
+pub(super) fn asks(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
+    classify_use(builder, node, false) == Use::Asks
+}
+
+/// Whether keeping the left operand of `&&` or `&&=` may yield undefined.
+pub(super) fn and_accepts_absence(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
+    builder.expecting_at == Some(builder.through_parentheses(node))
+        && builder.expecting == Some(HirType::Erased)
+        || builder.discards_result(node)
+        || asks(builder, node)
+}
+
+fn classify_use(builder: &FuncBuilder<'_>, node: NodeId, numeric_types: bool) -> Use {
     let mut at = node;
     let Some(mut parent) = builder.syntactic_parent(at) else {
         return Use::Other;
@@ -370,10 +399,27 @@ fn use_of(builder: &FuncBuilder<'_>, node: NodeId) -> Use {
     let parts = builder.children(parent);
     match builder.kind_of(parent) {
         Some(syntax::BINARY_EXPRESSION) => match parts[..] {
-            [left, operator, right] => binary_use(builder, (left, operator, right), at),
+            // `v && w` is `v` where `v` is falsy, so it asks only where its own
+            // consumer does: the condition `v && w ? a : b`.
+            [left, operator, _]
+                if left == at
+                    && matches!(
+                        builder.kind_of(operator),
+                        Some(
+                            syntax::AMPERSAND_AMPERSAND_TOKEN
+                                | syntax::AMPERSAND_AMPERSAND_EQUALS_TOKEN
+                        )
+                    )
+                    && and_accepts_absence(builder, parent) =>
+            {
+                Use::Asks
+            }
+            [left, operator, right] => {
+                binary_use(builder, (left, operator, right), at, numeric_types)
+            }
             _ => Use::Other,
         },
-        Some(syntax::TYPE_OF_EXPRESSION) => Use::Asks,
+        Some(syntax::TYPE_OF_EXPRESSION | syntax::VOID_EXPRESSION) => Use::Asks,
         Some(syntax::PREFIX_UNARY_EXPRESSION) => match builder.node(parent).data {
             nts_semantic_schema::NodeData::Children { small, .. }
                 if small & syntax::prefix_operator::MASK
@@ -384,6 +430,11 @@ fn use_of(builder: &FuncBuilder<'_>, node: NodeId) -> Use {
             _ => Use::Numeric,
         },
         Some(syntax::POSTFIX_UNARY_EXPRESSION) => Use::Numeric,
+        Some(
+            syntax::PROPERTY_ACCESS_EXPRESSION
+            | syntax::ELEMENT_ACCESS_EXPRESSION
+            | syntax::CALL_EXPRESSION,
+        ) if builder.optional_chain_link(parent) == (Some(at), true) => Use::Asks,
         // Held as it came, for the name's own uses to take.
         Some(syntax::VARIABLE_DECLARATION) if holds_a_claim(builder, parent) => Use::Asks,
         // The condition, which is tested for truthiness and nothing else.
@@ -401,12 +452,16 @@ fn binary_use(
     builder: &FuncBuilder<'_>,
     (left, operator, right): (NodeId, NodeId, NodeId),
     at: NodeId,
+    numeric_types: bool,
 ) -> Use {
     let other = if left == at { right } else { left };
-    let number = matches!(
-        builder.type_of(other),
-        Some(HirType::Float { .. } | HirType::Int { .. })
-    );
+    let number = || {
+        numeric_types
+            && matches!(
+                builder.type_of(other),
+                Some(HirType::Float { .. } | HirType::Int { .. })
+            )
+    };
     match builder.kind_of(operator) {
         Some(
             syntax::QUESTION_QUESTION_TOKEN
@@ -422,13 +477,17 @@ fn binary_use(
         ) => {
             if absent_literal(builder, other) {
                 Use::Asks
-            } else if number {
+            } else if number()
+                && builder
+                    .unassigned_read(builder.through_parentheses(other))
+                    .is_none()
+            {
                 Use::Equal
             } else {
                 Use::Other
             }
         }
-        Some(syntax::PLUS_TOKEN | syntax::PLUS_EQUALS_TOKEN) if number => Use::Numeric,
+        Some(syntax::PLUS_TOKEN | syntax::PLUS_EQUALS_TOKEN) if number() => Use::Numeric,
         Some(
             syntax::MINUS_TOKEN
             | syntax::ASTERISK_TOKEN

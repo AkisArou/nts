@@ -36,6 +36,20 @@ pub(super) enum InitializerTarget {
 
 pub(super) type InitializerDisposition = EvaluationDisposition<InitializerTarget>;
 
+/// A module binding some read can find before anything stored it: a `var`,
+/// or a `let` declared without a value.
+///
+/// It holds `undefined` until a store. A slot whose type admits `undefined`
+/// holds that itself and is not one of these. A reference whose type admits
+/// no `null` holds it as its null pointer, so `flag` is `None`: the pointer
+/// is its readiness. Any other slot has an assigned flag beside it, which
+/// every store sets, the declaration's initializer included.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Unassigned {
+    pub(super) symbol: u32,
+    pub(super) flag: Option<u32>,
+}
+
 /// What a module declares outside any function.
 ///
 /// Two maps rather than one, because the two are not the same thing. A `const`
@@ -48,6 +62,9 @@ pub(super) struct ModuleScope {
     pub(super) templates: bool,
     /// Symbol to readiness flag, only where an executable access can be early.
     pub(super) initialized: rustc_hash::FxHashMap<u32, u32>,
+    /// A module binding some read can find before anything stored it, by its
+    /// global: how such a read tells the `undefined` it holds apart.
+    pub(super) unassigned: rustc_hash::FxHashMap<u32, Unassigned>,
     /// Symbol to value, for a `const` this could evaluate.
     pub(super) constants: rustc_hash::FxHashMap<u32, f64>,
     /// Symbol to text, for a declared `const` whose type is a string literal
@@ -562,8 +579,14 @@ fn plan_module_binding(
         return scope.refuse_binding(symbol, no_initializer_for_an_erased_slot());
     }
 
+    // An early read must see the slot before the initializer, and an early
+    // write must be replaced by the initializer at its declaration.
+    let accessed_early = kind == nts_semantic_schema::VariableKind::Var
+        && probe.initialization.accessed_before_declaration(symbol.0);
     let constant = match initializer {
-        Some(initializer) if !erased => probe.constant_value(initializer, &scope.constants),
+        Some(initializer) if !erased && !accessed_early => {
+            probe.constant_value(initializer, &scope.constants)
+        }
         _ => None,
     };
     // **A declared constant's type *is* its value.** `declare const MAX:
@@ -809,25 +832,95 @@ fn add_initialized_flags(probe: &FuncBuilder, scope: &mut ModuleScope) {
     let mut flagged: Vec<_> = probe.initialization.flagged().collect();
     flagged.sort_unstable_by_key(|(symbol, _)| *symbol);
     for (symbol, name) in flagged {
-        let flag = u32::try_from(scope.globals.len()).unwrap_or(u32::MAX);
-        let spelling = probe
-            .snapshot
-            .symbols
-            .get(symbol as usize)
-            .map(|record| format!("{}#initialized", record.name));
-        scope.globals.push(crate::hir::Global {
-            name: unshared_name(&scope.globals, spelling, flag),
-            ty: HirType::Bool,
-            initial: 0.0,
-            exported: false,
-            deferred: false,
-            origin: probe.origin(name),
-            written: None,
-            constant: false,
-        });
-        scope.types.push(HirType::Bool);
+        let flag = add_flag(probe, scope, symbol, name, "initialized");
         scope.initialized.insert(symbol, flag);
     }
+    add_assigned_flags(probe, scope);
+}
+
+/// The module bindings a read can find holding `undefined` before anything
+/// stored them ([`Unassigned`]), each with an assigned flag where its slot
+/// cannot tell that `undefined` apart.
+fn add_assigned_flags(probe: &FuncBuilder, scope: &mut ModuleScope) {
+    let mut unassigned: Vec<_> = probe
+        .initialization
+        .unassigned_bindings()
+        .filter_map(|(symbol, name)| {
+            let global = *scope.variables.get(&symbol)?;
+            let ty = &scope.types[global as usize];
+            let pointer = matches!(ty, HirType::Managed(_) | HirType::NativePointer(_));
+            // A slot of a type with room for `undefined` holds it already.
+            if matches!(ty, HirType::Erased | HirType::PossiblyUndefined(_))
+                || pointer
+                    && probe
+                        .absences_of(name)
+                        .is_some_and(|absent| absent.contains(&crate::hir::tags::UNDEFINED))
+                || !probe.read_unassigned_anywhere(symbol)
+            {
+                return None;
+            }
+            Some((symbol, name, global, !pointer || may_hold_null(probe, name)))
+        })
+        .collect();
+    unassigned.sort_unstable_by_key(|(symbol, ..)| *symbol);
+    for (symbol, name, global, flagged) in unassigned {
+        let flag = flagged.then(|| add_flag(probe, scope, symbol, name, "assigned"));
+        scope.unassigned.insert(global, Unassigned { symbol, flag });
+    }
+}
+
+/// A boolean global beside the binding `symbol`, `false` until set.
+fn add_flag(
+    probe: &FuncBuilder,
+    scope: &mut ModuleScope,
+    symbol: u32,
+    name: NodeId,
+    what: &str,
+) -> u32 {
+    let flag = u32::try_from(scope.globals.len()).unwrap_or(u32::MAX);
+    let spelling = probe
+        .snapshot
+        .symbols
+        .get(symbol as usize)
+        .map(|record| format!("{}#{what}", record.name));
+    scope.globals.push(crate::hir::Global {
+        name: unshared_name(&scope.globals, spelling, flag),
+        ty: HirType::Bool,
+        initial: 0.0,
+        exported: false,
+        deferred: false,
+        origin: probe.origin(name),
+        written: None,
+        constant: false,
+    });
+    scope.types.push(HirType::Bool);
+    flag
+}
+
+/// Whether the variable `name` declares may hold `null`, so that a null
+/// pointer in its slot cannot also stand for the `undefined` it starts as. A
+/// type that says nothing about it is answered yes.
+fn may_hold_null(probe: &FuncBuilder, name: NodeId) -> bool {
+    let Some(&ty) = probe.snapshot.node_types.get(&name) else {
+        return true;
+    };
+    let kind = |ty: nts_semantic_schema::TypeId| {
+        probe
+            .snapshot
+            .types
+            .get(ty.0 as usize)
+            .map(|record| &record.kind)
+    };
+    let members = match kind(ty) {
+        Some(TypeKind::Union(members)) => members.as_slice(),
+        _ => std::slice::from_ref(&ty),
+    };
+    members.iter().any(|member| {
+        matches!(
+            kind(*member),
+            None | Some(TypeKind::Null | TypeKind::Any | TypeKind::Unknown | TypeKind::Evolving)
+        )
+    })
 }
 
 /// Whether `declaration` is the one a `for...of` or `for...in` head declares.

@@ -621,6 +621,13 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// Whether all written destination types of this expression carry undefined.
+    pub(super) fn destination_admits_undefined(&self, id: NodeId) -> bool {
+        self.destination_types(id, 0).is_some_and(|types| {
+            !types.is_empty() && types.iter().all(|ty| self.admits_undefined(Some(*ty)))
+        })
+    }
+
     fn destination_types(&self, id: NodeId, depth: u32) -> Option<Vec<TypeId>> {
         if depth > DEPTH {
             return None;

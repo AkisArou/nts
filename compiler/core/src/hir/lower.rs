@@ -1967,6 +1967,10 @@ struct FuncBuilder<'a> {
     /// the parameter type is the element type this compiler decided rather
     /// than one any node carries.
     expecting: Option<HirType>,
+    /// The expression [`Self::expecting`] is the type of, where
+    /// [`Self::lower_expecting`] set it: a sub-expression of it is lowered at
+    /// its own type, so only this node may answer at that one.
+    expecting_at: Option<NodeId>,
     /// How many names this lowering has invented.
     ///
     /// A `for...of` needs an index the source does not name, and the loop
@@ -2174,6 +2178,7 @@ impl<'a> FuncBuilder<'a> {
             initialization: context.naming.initialization.clone(),
             closures: SharedClosures::default(),
             expecting: None,
+            expecting_at: None,
             synthetic: 0,
             breakables: Vec::new(),
             callback_returns: Vec::new(),
@@ -2296,6 +2301,16 @@ impl<'a> FuncBuilder<'a> {
     }
 
     fn type_of(&self, id: NodeId) -> Option<HirType> {
+        let ty = self.checked_type_of(id)?;
+        if ty != HirType::Erased && self.erases_an_unassigned_result(id, &ty) {
+            return Some(HirType::Erased);
+        }
+        Some(ty)
+    }
+
+    /// [`Self::type_of`], as the checker's type and a field's storage state
+    /// it.
+    fn checked_type_of(&self, id: NodeId) -> Option<HirType> {
         if self.template_argument_site(id).is_some() {
             return Some(HirType::Managed(ManagedType::Template));
         }
@@ -2492,8 +2507,10 @@ impl<'a> FuncBuilder<'a> {
     /// Lower an expression knowing what type a bare `null` in it should take.
     fn lower_expecting(&mut self, id: NodeId, ty: &HirType) -> Result<ValueId, Diagnostic> {
         let saved = self.expecting.replace(ty.clone());
+        let saved_at = self.expecting_at.replace(self.through_parentheses(id));
         let value = self.lower_expression(id);
         self.expecting = saved;
+        self.expecting_at = saved_at;
         value
     }
 
@@ -2837,6 +2854,7 @@ mod type_tests;
 mod typed_arrays;
 mod typed_signatures;
 mod typeof_expression;
+mod unassigned_bindings;
 mod uniform_inputs;
 mod virtual_returns;
 
