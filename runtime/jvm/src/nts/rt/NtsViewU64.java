@@ -101,6 +101,12 @@ public class NtsViewU64 extends NtsView {
         return view.like(view.buffer, view.offset + (from << 3), Math.max(0, to - from));
     }
 
+    /** {@code count} elements of zero, in a buffer of their own and of
+     * {@code view}'s class: what `map` and `filter` fill. */
+    public static NtsViewU64 blank(NtsViewU64 view, double count) {
+        return view.like(NtsBuffer.allocate(count * 8), 0, (int) count);
+    }
+
     /** A copy, in a buffer of its own. */
     public static NtsViewU64 slice(NtsViewU64 view, double begin, double end) {
         int n = count(view);
@@ -129,6 +135,15 @@ public class NtsViewU64 extends NtsView {
      */
     @Override double readAt(int index) {
         throw new NtsRefusal("a TypeError: cannot mix BigInt and other types");
+    }
+
+    /** Java's `long` is signed, so the sign bit is flipped around the sort. */
+    @Override void sortElements(int count) {
+        byte[] b = buffer.bytes;
+        long[] elements = new long[count];
+        for (int i = 0, a = offset; i < count; i++, a += 8) { elements[i] = read64(b, a) ^ Long.MIN_VALUE; }
+        java.util.Arrays.sort(elements);
+        for (int i = 0, a = offset; i < count; i++, a += 8) { write64(b, a, elements[i] ^ Long.MIN_VALUE); }
     }
 
     @Override void writeAt(int index, double value) {

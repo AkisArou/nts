@@ -284,6 +284,17 @@ impl FuncBuilder<'_> {
         if let HirType::Managed(ManagedType::Array(_)) = self.values[count.0 as usize].ty.clone() {
             return self.view_copied_from_array(id, count, &shape, made_as);
         }
+        // From another typed array it copies too, each element converted to the
+        // kind being made.
+        if shape.ty != HirType::Managed(ManagedType::View(Box::new(HirType::BigInt)))
+            && self.view_element(count).is_some()
+        {
+            let length = self.push(OpKind::Length(count), HirType::NUMBER, origin.clone());
+            let view = self.view_of_count(id, length, &shape, made_as)?;
+            let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+            self.copy_view(view, count, zero, &origin);
+            return Ok(view);
+        }
         if !matches!(
             self.values[count.0 as usize].ty,
             HirType::Int { .. } | HirType::Float { .. }
@@ -300,21 +311,7 @@ impl FuncBuilder<'_> {
         // because the bounds analysis reads it as the view's length: 3.5 would
         // put an index of 3 in range.
         let count = self.guarded_index(count, &origin);
-        let width_value = self.push(
-            OpKind::ConstFloat(shape.width),
-            HirType::NUMBER,
-            origin.clone(),
-        );
-        let bytes = self.push(
-            OpKind::Binary {
-                op: BinOp::Mul,
-                lhs: count,
-                rhs: width_value,
-            },
-            HirType::NUMBER,
-            origin,
-        );
-        self.view_over_fresh_buffer(id, bytes, count, &shape, made_as)
+        self.view_of_count(id, count, &shape, made_as)
     }
 
     /// `new Uint8Array(buffer)`, `(buffer, offset)` and `(buffer, offset, length)`.
@@ -539,7 +536,31 @@ impl FuncBuilder<'_> {
         made_as: Option<TypeId>,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
-        let length = self.push(OpKind::Length(source), HirType::NUMBER, origin.clone());
+        let length = self.push(OpKind::Length(source), HirType::NUMBER, origin);
+        let view = self.view_of_count(id, length, shape, made_as)?;
+        self.copy_into_view(id, source, length, (view, None))?;
+        Ok(view)
+    }
+
+    /// A new typed array of `count` elements of `element`, all zero.
+    pub(super) fn fresh_view(
+        &mut self,
+        id: NodeId,
+        element: &HirType,
+        count: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let shape = self.typed_array_shape(id, "typed array", element.clone())?;
+        self.view_of_count(id, count, &shape, None)
+    }
+
+    fn view_of_count(
+        &mut self,
+        id: NodeId,
+        count: ValueId,
+        shape: &ViewShape,
+        made_as: Option<TypeId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
         let stride = self.push(
             OpKind::ConstFloat(shape.width),
             HirType::NUMBER,
@@ -548,16 +569,13 @@ impl FuncBuilder<'_> {
         let bytes = self.push(
             OpKind::Binary {
                 op: BinOp::Mul,
-                lhs: length,
+                lhs: count,
                 rhs: stride,
             },
             HirType::NUMBER,
-            origin.clone(),
+            origin,
         );
-        let view = self.view_over_fresh_buffer(id, bytes, length, shape, made_as)?;
-
-        self.copy_into_view(id, source, length, (view, None))?;
-        Ok(view)
+        self.view_over_fresh_buffer(id, bytes, count, shape, made_as)
     }
 
     fn view_over_fresh_buffer(
@@ -681,7 +699,7 @@ impl FuncBuilder<'_> {
     /// Decided in the runtime rather than by a branch here, because a merge
     /// needs a type and `lower_branching_value` takes it from the *node*, which
     /// at this point is the call and not the endpoint.
-    fn view_number(
+    pub(super) fn view_number(
         &mut self,
         id: NodeId,
         argument: Option<&NodeId>,
@@ -723,6 +741,9 @@ impl FuncBuilder<'_> {
         name: &str,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
+        if let Some(answer) = self.lower_view_elements(id, receiver, name, arguments)? {
+            return Ok(answer);
+        }
         let name = name.to_owned();
         let origin = self.origin(id);
         let ty = self.values[receiver.0 as usize].ty.clone();
@@ -945,6 +966,16 @@ impl FuncBuilder<'_> {
         member_name: &str,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
+        if member_name == "BYTES_PER_ELEMENT"
+            && let HirType::Managed(ManagedType::View(element)) = &self.values[value.0 as usize].ty
+            && let Some(width) = crate::hir::builtin::element_width(element)
+        {
+            return Ok(self.push(
+                OpKind::ConstFloat(f64::from(width)),
+                HirType::NUMBER,
+                origin,
+            ));
+        }
         let (helper, ty) = match member_name {
             "length" => ("nts_view_length", HirType::NUMBER),
             "byteLength" => ("nts_view_byte_length", HirType::NUMBER),

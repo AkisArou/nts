@@ -2388,6 +2388,14 @@ NTS_ALLOCATES_OR_NULL NtsView *nts_view_subarray(const NtsView *view,
 NTS_ALLOCATES_OR_NULL NtsView *nts_view_slice(const NtsView *view, double from,
                                               double to);
 
+/* `count` elements of zero in a new buffer, as a view of `view`'s kind and
+ * class: what `map` and `filter` fill, JavaScript's species. */
+NTS_ALLOCATES_OR_NULL NtsView *nts_view_like(const NtsView *view, double count);
+
+/* `sort()` with no comparator, in place: by the elements' values, `-0` before
+ * `+0` and every NaN last. It runs no code of the program's. */
+void nts_view_sort(NtsView *view);
+
 /* `bytesFrom(bytes, length)` in `c:memory`: `length` BYTES at `bytes` -- a
  * count of bytes, not of elements, since the view is a `Uint8Array` and the
  * two are one number only there -- copied into a new buffer and a

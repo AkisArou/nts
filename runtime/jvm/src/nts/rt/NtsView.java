@@ -77,6 +77,34 @@ public abstract class NtsView extends NtsAnyView {
 
     abstract void writeAt(int index, double value);
 
+    /** Sort the {@code count} elements in ascending order of value. */
+    abstract void sortElements(int count);
+
+    /**
+     * `sort()` with no comparator: by value, `-0` before `+0` and every NaN
+     * last, which is the order {@link java.util.Arrays#sort(double[])} has.
+     *
+     * <p>Virtual once per sort. Each view reads its elements into a Java array
+     * of their own type, since the buffer is bytes.
+     */
+    public static void sort(NtsView view) {
+        int count = count(view);
+        if (count > 1) { view.sortElements(count); }
+    }
+
+    /** One byte has 256 values, so counting them is the whole sort. {@code flip}
+     * is the sign bit for the signed view and 0 for the others. */
+    final void sortBytes(int count, int flip) {
+        byte[] b = buffer.bytes;
+        int[] counts = new int[256];
+        for (int i = offset; i < offset + count; i++) { counts[(b[i] & 0xFF) ^ flip]++; }
+        int at = offset;
+        for (int key = 0; key < 256; key++) {
+            java.util.Arrays.fill(b, at, at + counts[key], (byte) (key ^ flip));
+            at += counts[key];
+        }
+    }
+
     /**
      * `copyWithin`, which is a **move** and not a copy.
      *

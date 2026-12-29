@@ -867,16 +867,7 @@ impl FuncBuilder<'_> {
         // [`Self::lower_iteration`].
         if let Some(walked) = iteration_method(&name) {
             let (callback, seed) = self.iteration_arguments(id, &name, walked, arguments)?;
-            if self.kind_of(callback) != Some(syntax::ARROW_FUNCTION) {
-                // `xs.map(f)` where `f` is a name is a genuine dispatch: which
-                // body runs is not written at the call. Monomorphization is the
-                // answer to that one, and it is a different lowering rather
-                // than a harder version of this one -- so it says which.
-                return Err(self.unsupported(
-                    id,
-                    &format!("a `{name}` whose callback is not an arrow written at the call"),
-                ));
-            }
+            self.require_written_callback(id, &name, callback)?;
             let seed = match seed {
                 Some(seed) => Some(self.lower_seed(id, seed)?),
                 None => None,
@@ -1711,7 +1702,7 @@ impl FuncBuilder<'_> {
     /// The accumulator is a place of the call's type. Its loop parameter
     /// takes the type of what enters it, and every value the callback
     /// delivers converts to that ([`Self::deliver`]).
-    fn lower_seed(&mut self, id: NodeId, seed: NodeId) -> Result<ValueId, Diagnostic> {
+    pub(super) fn lower_seed(&mut self, id: NodeId, seed: NodeId) -> Result<ValueId, Diagnostic> {
         let value = self.lower_expression(seed)?;
         match self.type_of(id) {
             Some(accumulator) => self.coerce(value, &accumulator, seed),

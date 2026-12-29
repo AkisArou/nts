@@ -55,6 +55,8 @@ const ELEMENTWISE: &[&str] = &[
     "nts_view_join",
     "nts_view_slice",
     "nts_view_subarray",
+    "nts_view_like",
+    "nts_view_sort",
 ];
 
 /// Helpers that take an `ArrayBuffer` and read only what it is, never its bytes.
@@ -66,7 +68,35 @@ const BUFFER_QUERIES: &[&str] = &[
 ];
 
 /// Helpers that return a view over a buffer nothing else holds.
-const PRIVATE_VIEWS: &[&str] = &["nts_view_slice", "nts_view_subarray"];
+const PRIVATE_VIEWS: &[&str] = &["nts_view_slice", "nts_view_subarray", "nts_view_like"];
+
+/// The count a typed array was made with, which is its length until its buffer
+/// moves: `new Uint8Array(4096)`, `new Uint8Array(buffer, 0, n)`, and what
+/// `map` fills. The lowering has already refused every construction whose
+/// offset and length do not fit the buffer. `None` for one that follows its
+/// buffer's length, and for any other value.
+pub(super) fn made_length(func: &Func, view: ValueId) -> Option<ValueId> {
+    let OpKind::Call {
+        callee: Callee::External(name),
+        args,
+        ..
+    } = &func.values[view.0 as usize].kind
+    else {
+        return None;
+    };
+    match (name.as_str(), &args[..]) {
+        ("nts_view_new", &[_, _, length, _, tracking])
+            if matches!(
+                func.values[tracking.0 as usize].kind,
+                OpKind::ConstBool(false)
+            ) =>
+        {
+            Some(length)
+        }
+        ("nts_view_like", &[_, length]) => Some(length),
+        _ => None,
+    }
+}
 
 /// The element kinds whose every view owns its buffer: no other kind, no
 /// `.buffer`, no erasure and no host can reach its bytes.

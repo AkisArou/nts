@@ -40,17 +40,65 @@ impl FuncBuilder<'_> {
         }
         let needle = self.coerce(args[1], element, *value)?;
         let from = self.coerce(args[2], &HirType::NUMBER, id)?;
+        Ok(self.search_range(id, op, (receiver, element), (needle, Some(from))))
+    }
+
+    /// `view.indexOf(value, from)`, `lastIndexOf` and `includes`, whose
+    /// elements and value are compared as numbers.
+    pub(super) fn lower_view_search(
+        &mut self,
+        id: NodeId,
+        op: ArrayOp,
+        view: ValueId,
+        (name, arguments): (&str, &[NodeId]),
+    ) -> Result<ValueId, Diagnostic> {
+        let (value, from) = match arguments {
+            [value] => (value, None),
+            [value, from] => (value, Some(from)),
+            _ => {
+                return Err(self.unsupported(id, &format!("a `{name}` with this many arguments")));
+            }
+        };
+        let needle = self.lower_expression(*value)?;
+        let needle = self.coerce(needle, &HirType::NUMBER, *value)?;
+        let from = match from {
+            Some(node) => {
+                let from = self.lower_expression(*node)?;
+                Some(self.coerce(from, &HirType::NUMBER, *node)?)
+            }
+            None => None,
+        };
+        Ok(self.search_range(id, op, (view, &HirType::NUMBER), (needle, from)))
+    }
+
+    /// The search's loop, from `from` or from the end it starts at.
+    fn search_range(
+        &mut self,
+        id: NodeId,
+        op: ArrayOp,
+        (receiver, element): (ValueId, &HirType),
+        (needle, from): (ValueId, Option<ValueId>),
+    ) -> ValueId {
+        let includes = op == ArrayOp::Includes;
         let origin = self.origin(id);
         let length = self.push(OpKind::Length(receiver), HirType::NUMBER, origin.clone());
         let backwards = op == ArrayOp::LastIndexOf;
         let (start, bound, step) = if backwards {
             let one = self.range_number(1.0, &origin);
             let last = self.range_arithmetic(BinOp::Sub, length, one, &origin);
-            let start = self.relative_index(from, length, -1.0, &origin);
-            let start = self.range_arithmetic(BinOp::Min, start, last, &origin);
+            let start = match from {
+                Some(from) => {
+                    let start = self.relative_index(from, length, -1.0, &origin);
+                    self.range_arithmetic(BinOp::Min, start, last, &origin)
+                }
+                None => last,
+            };
             (start, self.range_number(0.0, &origin), -1.0)
         } else {
-            let start = self.relative_index(from, length, 0.0, &origin);
+            let start = match from {
+                Some(from) => self.relative_index(from, length, 0.0, &origin),
+                None => self.range_number(0.0, &origin),
+            };
             (start, length, 1.0)
         };
 
@@ -72,7 +120,7 @@ impl FuncBuilder<'_> {
             (done, vec![absent]),
             &origin,
         );
-        if crate::hir::widened_arrays::may_hold_values(element) {
+        if self.may_miss_values(receiver, element) {
             // `indexOf` does not visit a hole.
             let hole = self.runtime_call(
                 crate::hir::holes::values::AT,
@@ -84,21 +132,13 @@ impl FuncBuilder<'_> {
             self.range_branch(hole, (next, Vec::new()), (present, Vec::new()));
             self.switch_to(present);
         }
-        let read = self.push(
-            OpKind::ArrayGet {
-                array: receiver,
-                index: at,
-                checked: true,
-            },
-            element.clone(),
-            origin.clone(),
-        );
+        let read = self.walked_element(receiver, at, element, &origin);
         let found = self.search_matches(read, needle, includes, &origin);
         let answer = if includes { found } else { at };
         self.range_branch(found, (done, vec![answer]), (next, Vec::new()));
         self.leave_range(next, (header, at), step, &origin);
         self.switch_to(done);
-        Ok(result)
+        result
     }
 
     /// `===`, and for `includes` over numbers `SameValueZero`, which also finds
@@ -176,7 +216,7 @@ impl FuncBuilder<'_> {
 
     /// The loop's header and body: `at` from `start` while `at op bound`, and
     /// `exit` where it is not. Leaves the builder in the body.
-    fn enter_range(
+    pub(super) fn enter_range(
         &mut self,
         start: ValueId,
         (op, bound): (BinOp, ValueId),
@@ -197,7 +237,7 @@ impl FuncBuilder<'_> {
     }
 
     /// The loop's latch: `at` moved by `step`, back to the header.
-    fn leave_range(
+    pub(super) fn leave_range(
         &mut self,
         next: BlockId,
         (header, at): (BlockId, ValueId),
@@ -214,7 +254,7 @@ impl FuncBuilder<'_> {
     }
 
     /// An index as the specification reads one: an integer, NaN being 0.
-    fn whole_index(&mut self, index: ValueId, origin: &Origin) -> ValueId {
+    pub(super) fn whole_index(&mut self, index: ValueId, origin: &Origin) -> ValueId {
         let whole = self.push(
             OpKind::Unary {
                 op: UnOp::Trunc,
@@ -366,7 +406,13 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    fn range_test(&mut self, op: BinOp, lhs: ValueId, rhs: ValueId, origin: &Origin) -> ValueId {
+    pub(super) fn range_test(
+        &mut self,
+        op: BinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
         self.push(
             OpKind::Binary { op, lhs, rhs },
             HirType::Bool,
@@ -374,7 +420,7 @@ impl FuncBuilder<'_> {
         )
     }
 
-    fn range_branch(
+    pub(super) fn range_branch(
         &mut self,
         cond: ValueId,
         (then_target, then_args): (BlockId, Vec<ValueId>),
@@ -389,11 +435,11 @@ impl FuncBuilder<'_> {
         });
     }
 
-    fn range_number(&mut self, value: f64, origin: &Origin) -> ValueId {
+    pub(super) fn range_number(&mut self, value: f64, origin: &Origin) -> ValueId {
         self.push(OpKind::ConstFloat(value), HirType::NUMBER, origin.clone())
     }
 
-    fn range_arithmetic(
+    pub(super) fn range_arithmetic(
         &mut self,
         op: BinOp,
         lhs: ValueId,

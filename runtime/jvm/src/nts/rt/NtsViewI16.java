@@ -137,6 +137,12 @@ public class NtsViewI16 extends NtsView {
         return view.like(view.buffer, view.offset + from * 2, Math.max(0, to - from));
     }
 
+    /** {@code count} elements of zero, in a buffer of their own and of
+     * {@code view}'s class: what `map` and `filter` fill. */
+    public static NtsViewI16 blank(NtsViewI16 view, double count) {
+        return view.like(NtsBuffer.allocate(count * 2), 0, (int) count);
+    }
+
     /** A copy, in a buffer of its own. */
     public static NtsViewI16 slice(NtsViewI16 view, double begin, double end) {
         int n = count(view);
@@ -157,6 +163,14 @@ public class NtsViewI16 extends NtsView {
     }
 
     @Override double readAt(int index) { return getAt(this, index); }
+
+    @Override void sortElements(int count) {
+        byte[] b = buffer.bytes;
+        short[] elements = new short[count];
+        for (int i = 0, a = offset; i < count; i++, a += 2) { elements[i] = (short) load(b, a); }
+        java.util.Arrays.sort(elements);
+        for (int i = 0, a = offset; i < count; i++, a += 2) { store(b, a, elements[i]); }
+    }
 
     @Override void writeAt(int index, double value) { setAt(this, index, value); }
 

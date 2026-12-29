@@ -134,6 +134,12 @@ public class NtsViewU8C extends NtsView {
         return view.like(view.buffer, view.offset + from * 1, Math.max(0, to - from));
     }
 
+    /** {@code count} elements of zero, in a buffer of their own and of
+     * {@code view}'s class: what `map` and `filter` fill. */
+    public static NtsViewU8C blank(NtsViewU8C view, double count) {
+        return view.like(NtsBuffer.allocate(count * 1), 0, (int) count);
+    }
+
     /** A copy, in a buffer of its own. */
     public static NtsViewU8C slice(NtsViewU8C view, double begin, double end) {
         int n = count(view);
@@ -154,6 +160,8 @@ public class NtsViewU8C extends NtsView {
     }
 
     @Override double readAt(int index) { return getAt(this, index); }
+
+    @Override void sortElements(int count) { sortBytes(count, 0); }
 
     @Override void writeAt(int index, double value) { setAt(this, index, value); }
 }

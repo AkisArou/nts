@@ -375,7 +375,69 @@ static void elements_are_copied_at_their_kind_s_width(void) {
   nts_release((NtsHeader *)copied);
 }
 
+/* JavaScript's default order, said the long way: NaN last, `-0` before `+0`. */
+static bool in_order(double before, double after) {
+  if (isnan(after)) {
+    return true;
+  }
+  if (isnan(before) || before > after) {
+    return false;
+  }
+  return before < after || signbit(before) || !signbit(after);
+}
+
+/* Each kind on both sides of the length where its sort stops being insertion.
+ * The view starts inside its buffer, so a sort of the wrong bytes writes over
+ * the elements on either side. */
+static void sort_orders_every_kind_by_value(void) {
+  static const size_t lengths[] = {2, 32, 33, 64, 65, 128, 129, 1000};
+  static const double special[] = {-0.0, 0.0,      NAN, -1.5,      1e300,
+                                   3.0,  INFINITY, 0.0, -INFINITY, 65535.0};
+  for (uint8_t kind = 0; kind <= NTS_ELEMENT_F64; kind++) {
+    for (size_t which = 0; which < sizeof(lengths) / sizeof(lengths[0]);
+         which++) {
+      size_t count = lengths[which];
+      NtsBuffer *buffer = nts_buffer_new((double)((count + 2) * 8));
+      NtsView *whole =
+          nts_view_new(buffer, 0, (double)(count + 2), kind, false);
+      NtsView *view = nts_view_subarray(whole, 1, (double)(count + 1));
+      nts_view_put(whole, 0, 101);
+      nts_view_put(whole, (double)(count + 1), 102);
+      uint32_t state = 1;
+      double sum = 0;
+      unsigned nans = 0;
+      for (size_t at = 0; at < count; at++) {
+        state = state * 1103515245u + 12345u;
+        double value = at % 7 == 3 ? special[(at / 7) % 10]
+                                   : (double)(int32_t)state / 1024.0;
+        nts_view_put(view, (double)at, value);
+        double stored = nts_view_get(view, (double)at);
+        nans += isnan(stored) ? 1u : 0u;
+        sum += isfinite(stored) && fabs(stored) < 1e10 ? stored : 0;
+      }
+      nts_view_sort(view);
+      bool ordered = true;
+      for (size_t at = 0; at < count; at++) {
+        double value = nts_view_get(view, (double)at);
+        ordered &=
+            at == 0 || in_order(nts_view_get(view, (double)at - 1), value);
+        nans -= isnan(value) ? 1u : 0u;
+        sum -= isfinite(value) && fabs(value) < 1e10 ? value : 0;
+      }
+      check(ordered, "a default sort is ascending, with -0 first and NaN last");
+      check(nans == 0 && fabs(sum) < 1e-3, "and keeps the elements it had");
+      check(nts_view_get(whole, 0) == 101 &&
+                nts_view_get(whole, (double)(count + 1)) == 102,
+            "and touches nothing outside the view");
+      nts_release((NtsHeader *)view);
+      nts_release((NtsHeader *)whole);
+      nts_release((NtsHeader *)buffer);
+    }
+  }
+}
+
 int main(void) {
+  sort_orders_every_kind_by_value();
   elements_are_copied_at_their_kind_s_width();
   every_kind_narrows_the_way_node_does();
   copy_within_reads_what_it_has_written();

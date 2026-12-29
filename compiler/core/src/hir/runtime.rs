@@ -3750,11 +3750,13 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    ("nts_view_like", None, None, Raising::NoRaise),
     ("nts_view_make_instance", None, None, Raising::NoRaise),
     ("nts_view_new", None, None, Raising::NoRaise),
     ("nts_view_put", None, None, Raising::NoRaise),
     ("nts_view_set", None, None, Raising::NoRaise),
     ("nts_view_slice", None, None, Raising::NoRaise),
+    ("nts_view_sort", None, None, Raising::NoRaise),
     ("nts_view_subarray", None, None, Raising::NoRaise),
     ("nts_view_to_string", None, None, Raising::NoRaise),
     ("nts_view_unlend", Some(&[None]), None, Raising::NoRaise),
@@ -4154,6 +4156,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_view_new"
         | "nts_view_subarray"
         | "nts_view_slice"
+        | "nts_view_like"
         | "nts_view_from_bytes"
         | "nts_view_from_elements"
         | "nts_winrt_received" => Cyclic,

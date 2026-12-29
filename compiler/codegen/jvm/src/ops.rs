@@ -1683,6 +1683,16 @@ pub fn view_external(name: &str, class: &str) -> Option<(&'static str, &'static 
             "slice",
             format!("(L{class};DD)L{class};"),
         ),
+        "nts_view_like" => (
+            leak(class.to_owned()),
+            "blank",
+            format!("(L{class};D)L{class};"),
+        ),
+        "nts_view_sort" => (
+            types::VIEW_BASE,
+            "sort",
+            format!("(L{};)V", types::VIEW_BASE),
+        ),
         // `set` and `copyWithin` are declared on the base and take a base-typed
         // receiver, so they need no per-element entry -- and both are correct
         // only when the ranges intersect, which is why the runtime's `set`

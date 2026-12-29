@@ -2,7 +2,7 @@
 
 use super::{
     ArrayFill, BinOp, Diagnostic, FuncBuilder, HirType, Loop, ManagedType, NodeId, OpKind, Origin,
-    Step, Terminator, ValueId, absent_argument, syntax,
+    Place, Step, Terminator, ValueId, absent_argument, syntax,
 };
 use crate::hir::array_helpers::{self, ArrayOp, Slots};
 
@@ -178,6 +178,16 @@ pub(super) enum CallbackResult {
         element: ValueId,
         push: &'static str,
     },
+    /// A typed array's `filter`: the element is written at `count`, which
+    /// carries how many have been kept, when the value is true.
+    KeepInView {
+        view: ValueId,
+        element: ValueId,
+        count: u32,
+    },
+    /// A typed array's `find`: the element the callback was given. It is not
+    /// read again after the loop, since the callback may have written there.
+    Take { symbol: u32, element: ValueId },
 }
 
 /// Where a `return` inside an inlined callback body goes.
@@ -280,6 +290,55 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// `xs.map(f)` where `f` is a name is a genuine dispatch: which body runs
+    /// is not written at the call. Monomorphization is the answer to that one,
+    /// and it is a different lowering rather than a harder version of this
+    /// one -- so it says which.
+    pub(super) fn require_written_callback(
+        &self,
+        id: NodeId,
+        name: &str,
+        callback: NodeId,
+    ) -> Result<(), Diagnostic> {
+        if self.kind_of(callback) == Some(syntax::ARROW_FUNCTION) {
+            return Ok(());
+        }
+        Err(self.unsupported(
+            id,
+            &format!("a `{name}` whose callback is not an arrow written at the call"),
+        ))
+    }
+
+    /// Whether a walk of `receiver` asks each slot if it holds an element. Only
+    /// an array's may not (`hir::widened_arrays`): a typed array has no holes.
+    pub(super) fn may_miss_values(&self, receiver: ValueId, element: &HirType) -> bool {
+        self.view_element(receiver).is_none()
+            && crate::hir::widened_arrays::may_hold_values(element)
+    }
+
+    /// The element a walk or a search reads at `at`: an array's in its own
+    /// representation, a typed array's as the number it is.
+    pub(super) fn walked_element(
+        &mut self,
+        receiver: ValueId,
+        at: ValueId,
+        element: &HirType,
+        origin: &Origin,
+    ) -> ValueId {
+        if self.view_element(receiver).is_some() {
+            return self.view_read(receiver, at, origin);
+        }
+        self.push(
+            OpKind::ArrayGet {
+                array: receiver,
+                index: at,
+                checked: true,
+            },
+            element.clone(),
+            origin.clone(),
+        )
+    }
+
     /// An array method whose callback is an arrow written at the call site.
     ///
     /// # Why a desugaring rather than a call
@@ -350,15 +409,7 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> ValueId {
         let at = self.bindings[&names.index];
-        let value = self.push(
-            OpKind::ArrayGet {
-                array: receiver,
-                index: at,
-                checked: true,
-            },
-            element_ty.clone(),
-            origin.clone(),
-        );
+        let value = self.walked_element(receiver, at, element_ty, origin);
         self.bindings.insert(names.element, value);
         if let Some(position) = names.position {
             self.bindings.insert(position, at);
@@ -449,20 +500,12 @@ impl FuncBuilder<'_> {
             HirType::NUMBER,
             origin.clone(),
         );
-        let edge = if crate::hir::widened_arrays::may_hold_values(element_ty) {
+        let edge = if self.may_miss_values(receiver, element_ty) {
             self.first_element(id, receiver, (edge, step), &origin)?
         } else {
             edge
         };
-        let first = self.push(
-            OpKind::ArrayGet {
-                array: receiver,
-                index: edge,
-                checked: true,
-            },
-            element_ty.clone(),
-            origin.clone(),
-        );
+        let first = self.walked_element(receiver, edge, element_ty, &origin);
         // One step in from the element that became the accumulator.
         let next = self.push(
             OpKind::Binary {
@@ -566,12 +609,19 @@ impl FuncBuilder<'_> {
         //
         // The accumulator is a loop-carried name like any other, which is what
         // keeps `reduce` free of an allocation: nothing about it escapes.
-        let accumulator = self.iteration_answer(id, kind, seed, length, &origin)?;
+        let view_answer = match self.view_element(receiver) {
+            Some(_) => self.view_walk_answer(kind, &origin),
+            None => None,
+        };
+        let accumulator = match view_answer {
+            Some(symbol) => Some(symbol),
+            None => self.iteration_answer(id, kind, seed, length, &origin)?,
+        };
         let mut synthetic = vec![index];
         synthetic.extend(accumulator);
         let carried = self.carried_across(body, &synthetic, names);
 
-        let produced = self.iteration_result_array(id, kind, length, &origin)?;
+        let produced = self.iteration_result_array(id, receiver, kind, length, &origin)?;
 
         // `steps: true`, so the index moves in a latch block of its own. A
         // `return` inside the callback jumps there, the way `continue` does,
@@ -595,7 +645,7 @@ impl FuncBuilder<'_> {
         };
         // The slot's own question comes before the read, which answers a hole
         // as `undefined`.
-        if crate::hir::widened_arrays::may_hold_values(element_ty) {
+        if self.may_miss_values(receiver, element_ty) {
             self.pass_over_a_value_hole(kind, (receiver, at), produced, &record);
         }
         let value = self.bind_step(receiver, element_ty, step_names, &origin);
@@ -613,12 +663,13 @@ impl FuncBuilder<'_> {
             self.pass_over_a_reference_hole(&record, value, element_ty, &origin);
         }
 
-        // `filter` appends to its result, whose elements a type predicate may
-        // make narrower than the receiver's.
-        let kept = produced.and_then(|array| self.held_by(array));
-        let kept = kept.as_ref().unwrap_or(element_ty);
-        let push = self.array_helper(id, ArrayOp::Push, kept, "a walk of")?;
-        let result = Self::iteration_delivery(kind, produced, accumulator, index, value, push);
+        let result = self.walk_delivery(
+            id,
+            (receiver, element_ty),
+            kind,
+            (produced, accumulator),
+            (index, value),
+        )?;
         self.lower_callback_body(id, body, result, record.depth, method)?;
         self.end_loop(
             &record,
@@ -764,6 +815,15 @@ impl FuncBuilder<'_> {
             (Iteration::ForEach, _, _) => {
                 Ok(self.push(OpKind::ConstFloat(0.0), HirType::Void, origin))
             }
+            (Iteration::Filter, Some(kept), Some(count))
+                if self.view_element(receiver).is_some() =>
+            {
+                let count = self.bindings[&count];
+                self.view_first(id, kept, count)
+            }
+            (Iteration::Find, _, Some(symbol)) if self.view_element(receiver).is_some() => {
+                Ok(self.bindings[&symbol])
+            }
             // `map` filled every slot it allocated; `filter` appended to one
             // allocated empty. Either way the array is the answer.
             (Iteration::Map | Iteration::Filter, Some(array), _) => Ok(array),
@@ -817,12 +877,18 @@ impl FuncBuilder<'_> {
     fn iteration_result_array(
         &mut self,
         id: NodeId,
+        receiver: ValueId,
         kind: Iteration,
         length: ValueId,
         origin: &Origin,
     ) -> Result<Option<ValueId>, Diagnostic> {
         if !matches!(kind, Iteration::Map | Iteration::Filter) {
             return Ok(None);
+        }
+        // A typed array's `map` answers one of the same class, and its
+        // `filter` as well: room for every element, cut to what was kept.
+        if self.view_element(receiver).is_some() {
+            return self.view_like(id, receiver, length).map(Some);
         }
         let ty = self
             .type_of(id)
@@ -896,12 +962,7 @@ impl FuncBuilder<'_> {
         match result {
             CallbackResult::Discard => Ok(()),
             CallbackResult::Accumulate(symbol) => {
-                let value = value.ok_or_else(|| {
-                    self.unsupported(
-                        id,
-                        "a bare `return` in a callback that must produce a value",
-                    )
-                })?;
+                let value = self.produced_value(id, value)?;
                 self.bindings.insert(*symbol, value);
                 Ok(())
             }
@@ -910,31 +971,39 @@ impl FuncBuilder<'_> {
             // uses -- carrying what the loop carries, so the answer merges with
             // the one the header would have reached on its own.
             CallbackResult::Decide { symbol, exits_on } => {
-                let value = value.ok_or_else(|| {
-                    self.unsupported(
-                        id,
-                        "a bare `return` in a callback that must produce a value",
-                    )
-                })?;
+                let value = self.produced_value(id, value)?;
                 let origin = self.origin(id);
                 let cond = self.truthy(id, value);
                 let answer = self.push(OpKind::ConstBool(*exits_on), HirType::Bool, origin);
-                self.stop_early(*symbol, answer, depth, cond, *exits_on);
+                self.stop_early(*symbol, |_| answer, depth, cond, *exits_on);
                 Ok(())
             }
             // `findIndex`: the same early exit `some` takes, carrying the
             // index it stopped at instead of the answer that stopped it.
             CallbackResult::Locate { symbol, index } => {
-                let value = value.ok_or_else(|| {
-                    self.unsupported(
-                        id,
-                        "a bare `return` in a callback that must produce a value",
-                    )
-                })?;
+                let value = self.produced_value(id, value)?;
                 let cond = self.truthy(id, value);
                 let at = self.bindings[index];
-                self.stop_early(*symbol, at, depth, cond, true);
+                self.stop_early(*symbol, |_| at, depth, cond, true);
                 Ok(())
+            }
+            CallbackResult::Take { symbol, element } => {
+                let value = self.produced_value(id, value)?;
+                let origin = self.origin(id);
+                let cond = self.truthy(id, value);
+                let element = *element;
+                let erased = |this: &mut Self| this.erase_number(element, &origin);
+                self.stop_early(*symbol, erased, depth, cond, true);
+                Ok(())
+            }
+            CallbackResult::KeepInView {
+                view,
+                element,
+                count,
+            } => {
+                let value = self.produced_value(id, value)?;
+                let cond = self.truthy(id, value);
+                self.keep_in_view(id, (*view, *count), *element, cond)
             }
             // `filter`: a store and a step, or neither.
             //
@@ -947,12 +1016,7 @@ impl FuncBuilder<'_> {
                 element,
                 push,
             } => {
-                let value = value.ok_or_else(|| {
-                    self.unsupported(
-                        id,
-                        "a bare `return` in a callback that must produce a value",
-                    )
-                })?;
+                let value = self.produced_value(id, value)?;
                 let cond = self.truthy(id, value);
                 self.keep_element(id, (*array, *element), push, cond)
             }
@@ -960,14 +1024,16 @@ impl FuncBuilder<'_> {
                 self.append_callback_value(id, *array, *index, value)
             }
             CallbackResult::Store { array, index } => {
-                let value = value.ok_or_else(|| {
-                    self.unsupported(
-                        id,
-                        "a bare `return` in a callback that must produce a value",
-                    )
-                })?;
+                let value = self.produced_value(id, value)?;
                 let origin = self.origin(id);
                 let at = self.bindings[index];
+                if self.view_element(*array).is_some() {
+                    let place = Place::Element {
+                        array: *array,
+                        index: at,
+                    };
+                    return self.write_place(id, &place, value);
+                }
                 self.push(
                     OpKind::ArraySet {
                         array: *array,
@@ -983,6 +1049,15 @@ impl FuncBuilder<'_> {
         }
     }
 
+    fn produced_value(&self, id: NodeId, value: Option<ValueId>) -> Result<ValueId, Diagnostic> {
+        value.ok_or_else(|| {
+            self.unsupported(
+                id,
+                "a bare `return` in a callback that must produce a value",
+            )
+        })
+    }
+
     /// The output array is private, so its pre-callback length is still the
     /// append position. The common policy chooses the new-slot helper for a
     /// counted value, and a checked growing store for a scalar value.
@@ -993,12 +1068,7 @@ impl FuncBuilder<'_> {
         index: ValueId,
         value: Option<ValueId>,
     ) -> Result<(), Diagnostic> {
-        let value = value.ok_or_else(|| {
-            self.unsupported(
-                id,
-                "a bare `return` in a callback that must produce a value",
-            )
-        })?;
+        let value = self.produced_value(id, value)?;
         let HirType::Managed(ManagedType::Array(element)) =
             self.values[array.0 as usize].ty.clone()
         else {
@@ -1019,8 +1089,8 @@ impl FuncBuilder<'_> {
 
     /// The type of the place a delivery stores into, where it stores one.
     ///
-    /// `Discard`, `Decide`, `Locate` and `Keep` store nothing of the value:
-    /// they drop it or ask whether it is truthy.
+    /// The others store nothing of the value: they drop it or ask whether it is
+    /// truthy.
     fn delivery_place(&self, result: &CallbackResult) -> Option<HirType> {
         match result {
             CallbackResult::Store { array, .. } | CallbackResult::Append { array, .. } => {
@@ -1033,8 +1103,50 @@ impl FuncBuilder<'_> {
             CallbackResult::Discard
             | CallbackResult::Decide { .. }
             | CallbackResult::Locate { .. }
-            | CallbackResult::Keep { .. } => None,
+            | CallbackResult::Keep { .. }
+            | CallbackResult::KeepInView { .. }
+            | CallbackResult::Take { .. } => None,
         }
+    }
+
+    /// What the body's value does in a walk of `receiver`. A typed array's
+    /// `filter` and `find` answer elements of its own width, and differ.
+    fn walk_delivery(
+        &mut self,
+        id: NodeId,
+        (receiver, element_ty): (ValueId, &HirType),
+        kind: Iteration,
+        (produced, accumulator): (Option<ValueId>, Option<u32>),
+        (index, value): (u32, ValueId),
+    ) -> Result<CallbackResult, Diagnostic> {
+        if self.view_element(receiver).is_none() {
+            // `filter` appends to its result, whose elements a type predicate
+            // may make narrower than the receiver's.
+            let kept = produced.and_then(|array| self.held_by(array));
+            let kept = kept.as_ref().unwrap_or(element_ty);
+            let push = self.array_helper(id, ArrayOp::Push, kept, "a walk of")?;
+            return Ok(Self::iteration_delivery(
+                kind,
+                produced,
+                accumulator,
+                index,
+                value,
+                push,
+            ));
+        }
+        Ok(match (kind, produced, accumulator) {
+            (Iteration::Filter, Some(view), Some(count)) => CallbackResult::KeepInView {
+                view,
+                element: value,
+                count,
+            },
+            (Iteration::Find, _, Some(symbol)) => CallbackResult::Take {
+                symbol,
+                element: value,
+            },
+            // Only an array's `filter` appends, so there is no helper to name.
+            _ => Self::iteration_delivery(kind, produced, accumulator, index, value, ""),
+        })
     }
 
     /// What the body's value does, which is the whole difference between the
@@ -1206,7 +1318,7 @@ impl FuncBuilder<'_> {
     fn stop_early(
         &mut self,
         symbol: u32,
-        answer: ValueId,
+        answer: impl FnOnce(&mut Self) -> ValueId,
         depth: usize,
         cond: ValueId,
         exits_on: bool,
@@ -1227,6 +1339,7 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(leaving);
+        let answer = answer(self);
         self.bindings.insert(symbol, answer);
         let carried = self.breakables[depth].carried.clone();
         let args = self.carried_now(&carried);

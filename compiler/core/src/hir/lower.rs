@@ -2859,6 +2859,7 @@ mod typed_signatures;
 mod typeof_expression;
 mod unassigned_bindings;
 mod uniform_inputs;
+mod view_methods;
 mod virtual_returns;
 
 #[cfg(test)]

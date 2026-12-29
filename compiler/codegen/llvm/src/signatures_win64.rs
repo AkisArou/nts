@@ -4151,6 +4151,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_view_like",
+        returns: "noalias ptr",
+        params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_view_make_instance",
         returns: "void",
         params: &["ptr", "ptr"],
@@ -4178,6 +4184,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_view_slice",
         returns: "noalias ptr",
         params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_view_sort",
+        returns: "void",
+        params: &["ptr"],
         attributes: &[],
     },
     Signature {

@@ -561,16 +561,8 @@ fn analysis_query_inputs(
                         }
                     }
                 }
-                OpKind::Call {
-                    callee: Callee::External(name),
-                    args,
-                    ..
-                } if name == "nts_view_new" => {
-                    if let [_, _, length, _, tracking] = args[..]
-                        && matches!(
-                            func.values[tracking.0 as usize].kind,
-                            OpKind::ConstBool(false)
-                        )
+                OpKind::Call { .. } => {
+                    if let Some(length) = super::views::made_length(func, array)
                         && queried[index].insert(length)
                     {
                         #[cfg(any(test, flow_measure))]

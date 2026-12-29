@@ -419,29 +419,214 @@ NtsView *nts_view_subarray(const NtsView *view, double from, double to) {
   return out;
 }
 
-NtsView *nts_view_slice(const NtsView *view, double from, double to) {
-  uint32_t length = (uint32_t)nts_view_length(view);
-  uint32_t start = nts_str_clamp(from, length, 1);
-  uint32_t end = nts_str_clamp(to, length, 1);
-  uint32_t count = end > start ? end - start : 0u;
-  size_t bytes = (size_t)count * view->width;
-  NtsBuffer *copy = nts_buffer_new((double)bytes);
-  if (!copy) {
+NtsView *nts_view_like(const NtsView *view, double count) {
+  NtsBuffer *buffer = nts_buffer_new(count * (double)view->width);
+  if (!buffer) {
     return 0;
   }
-  const unsigned char *source = nts_view_bytes(view);
-  if (source && bytes) {
-    memcpy(copy->bytes, source + (size_t)start * view->width, bytes);
-  }
-  NtsView *out =
-      nts_view_new(copy, 0.0, (double)count, (double)view->kind, false);
+  NtsView *out = nts_view_new(buffer, 0.0, count, (double)view->kind, false);
   /* `nts_view_new` retained it, and this function is the only other owner. */
-  nts_release((NtsHeader *)copy);
+  nts_release((NtsHeader *)buffer);
   /* Of the receiver's class, as `nts_view_subarray`'s result is. */
   if (out) {
     out->header.descriptor = view->header.descriptor;
   }
   return out;
+}
+
+NtsView *nts_view_slice(const NtsView *view, double from, double to) {
+  uint32_t length = (uint32_t)nts_view_length(view);
+  uint32_t start = nts_str_clamp(from, length, 1);
+  uint32_t end = nts_str_clamp(to, length, 1);
+  uint32_t count = end > start ? end - start : 0u;
+  NtsView *out = nts_view_like(view, (double)count);
+  const unsigned char *source = nts_view_bytes(view);
+  if (out && source && count) {
+    memcpy(out->buffer->bytes, source + (size_t)start * view->width,
+           (size_t)count * view->width);
+  }
+  return out;
+}
+
+/* # Sorting by value
+ *
+ * Each element becomes an unsigned key whose order is the element's, the keys
+ * are sorted, and each becomes its element again. A signed integer's key is its
+ * bits with the sign flipped. A float's is that too for a positive one, and all
+ * its bits flipped for a negative one, so a larger magnitude sorts lower: this
+ * puts `-0` before `+0`. A NaN has one key, above infinity's, whatever its sign
+ * and payload.
+ *
+ * The keys are sorted a byte at a time from the lowest, each pass stable, in
+ * time proportional to the count. A byte every key agrees on is no pass. Each
+ * byte of a key has 256 counters to sum whatever the count is, so the wider the
+ * key, the longer the run that is cheaper to sort by insertion, which allocates
+ * nothing. */
+#define NTS_SORT_SHORT(type) (16u * sizeof(type))
+
+typedef enum NtsSortOrder {
+  NTS_SORT_UNSIGNED,
+  NTS_SORT_SIGNED,
+  NTS_SORT_FLOATING
+} NtsSortOrder;
+
+#define NTS_DEFINE_KEY_SORT(suffix, type, infinity)                            \
+  static inline type nts_sort_key_##suffix(type bits, NtsSortOrder order) {    \
+    const type sign = (type)((type)1 << (sizeof(type) * 8u - 1u));             \
+    if (order == NTS_SORT_UNSIGNED) {                                          \
+      return bits;                                                             \
+    }                                                                          \
+    if (order == NTS_SORT_SIGNED) {                                            \
+      return (type)(bits ^ sign);                                              \
+    }                                                                          \
+    if ((type)(bits & (type)~sign) > (type)(infinity)) {                       \
+      return (type) ~(type)0;                                                  \
+    }                                                                          \
+    return (bits & sign) ? (type)~bits : (type)(bits ^ sign);                  \
+  }                                                                            \
+  static inline type nts_sort_element_##suffix(type key, NtsSortOrder order) { \
+    const type sign = (type)((type)1 << (sizeof(type) * 8u - 1u));             \
+    if (order == NTS_SORT_UNSIGNED) {                                          \
+      return key;                                                              \
+    }                                                                          \
+    if (order == NTS_SORT_SIGNED || (key & sign)) {                            \
+      return (type)(key ^ sign);                                               \
+    }                                                                          \
+    return (type)~key;                                                         \
+  }                                                                            \
+  static void nts_sort_insertion_##suffix(type *keys, size_t count) {          \
+    for (size_t at = 1; at < count; at++) {                                    \
+      type key = keys[at];                                                     \
+      size_t hole = at;                                                        \
+      while (hole > 0 && keys[hole - 1] > key) {                               \
+        keys[hole] = keys[hole - 1];                                           \
+        hole--;                                                                \
+      }                                                                        \
+      keys[hole] = key;                                                        \
+    }                                                                          \
+  }                                                                            \
+  /* The sorted keys: in `keys` or in `spare`, whichever the last pass wrote.  \
+   */                                                                          \
+  static type *nts_sort_radix_##suffix(type *keys, type *spare,                \
+                                       size_t count) {                         \
+    uint32_t starts[sizeof(type)][256];                                        \
+    memset(starts, 0, sizeof(starts));                                         \
+    for (size_t at = 0; at < count; at++) {                                    \
+      for (size_t byte = 0; byte < sizeof(type); byte++) {                     \
+        starts[byte][(keys[at] >> (byte * 8u)) & 255u]++;                      \
+      }                                                                        \
+    }                                                                          \
+    for (size_t byte = 0; byte < sizeof(type); byte++) {                       \
+      uint32_t *start = starts[byte];                                          \
+      if (start[(keys[0] >> (byte * 8u)) & 255u] == count) {                   \
+        continue;                                                              \
+      }                                                                        \
+      uint32_t before = 0;                                                     \
+      for (size_t digit = 0; digit < 256u; digit++) {                          \
+        uint32_t here = start[digit];                                          \
+        start[digit] = before;                                                 \
+        before += here;                                                        \
+      }                                                                        \
+      for (size_t at = 0; at < count; at++) {                                  \
+        spare[start[(keys[at] >> (byte * 8u)) & 255u]++] = keys[at];           \
+      }                                                                        \
+      type *sorted = spare;                                                    \
+      spare = keys;                                                            \
+      keys = sorted;                                                           \
+    }                                                                          \
+    return keys;                                                               \
+  }                                                                            \
+  /* False where the scratch could not be had, with the elements untouched. */ \
+  static bool nts_sort_elements_##suffix(unsigned char *bytes, size_t count,   \
+                                         NtsSortOrder order) {                 \
+    type small[NTS_SORT_SHORT(type)];                                          \
+    type *block = 0;                                                           \
+    type *keys = small;                                                        \
+    if (count > NTS_SORT_SHORT(type)) {                                        \
+      block = (type *)nts_storage_alloc(count * 2u * sizeof(type));            \
+      if (!block) {                                                            \
+        return false;                                                          \
+      }                                                                        \
+      keys = block;                                                            \
+    }                                                                          \
+    for (size_t at = 0; at < count; at++) {                                    \
+      type bits;                                                               \
+      memcpy(&bits, bytes + at * sizeof(type), sizeof(type));                  \
+      keys[at] = nts_sort_key_##suffix(bits, order);                           \
+    }                                                                          \
+    if (block) {                                                               \
+      keys = nts_sort_radix_##suffix(block, block + count, count);             \
+    } else {                                                                   \
+      nts_sort_insertion_##suffix(keys, count);                                \
+    }                                                                          \
+    for (size_t at = 0; at < count; at++) {                                    \
+      type bits = nts_sort_element_##suffix(keys[at], order);                  \
+      memcpy(bytes + at * sizeof(type), &bits, sizeof(type));                  \
+    }                                                                          \
+    if (block) {                                                               \
+      nts_storage_free(block);                                                 \
+    }                                                                          \
+    return true;                                                               \
+  }
+
+NTS_DEFINE_KEY_SORT(u16, uint16_t, UINT16_MAX)
+NTS_DEFINE_KEY_SORT(u32, uint32_t, UINT32_C(0x7f800000))
+NTS_DEFINE_KEY_SORT(u64, uint64_t, UINT64_C(0x7ff0000000000000))
+
+/* One byte has 256 values, so counting them is the whole sort. `flip` is the
+ * sign bit for the signed kind and nothing for the others. */
+static void nts_sort_bytes(unsigned char *bytes, size_t count,
+                           unsigned char flip) {
+  size_t counts[256] = {0};
+  for (size_t at = 0; at < count; at++) {
+    counts[bytes[at] ^ flip]++;
+  }
+  for (size_t key = 0; key < 256u; key++) {
+    memset(bytes, (int)(key ^ flip), counts[key]);
+    bytes += counts[key];
+  }
+}
+
+void nts_view_sort(NtsView *view) {
+  size_t count = (size_t)nts_view_length(view);
+  if (count < 2u) {
+    return;
+  }
+  unsigned char *bytes = nts_view_bytes(view);
+  bool sorted = true;
+  switch (view->kind) {
+  case NTS_ELEMENT_I8:
+    nts_sort_bytes(bytes, count, 0x80u);
+    break;
+  case NTS_ELEMENT_U8:
+  case NTS_ELEMENT_U8_CLAMPED:
+    nts_sort_bytes(bytes, count, 0u);
+    break;
+  case NTS_ELEMENT_I16:
+    sorted = nts_sort_elements_u16(bytes, count, NTS_SORT_SIGNED);
+    break;
+  case NTS_ELEMENT_U16:
+    sorted = nts_sort_elements_u16(bytes, count, NTS_SORT_UNSIGNED);
+    break;
+  case NTS_ELEMENT_I32:
+    sorted = nts_sort_elements_u32(bytes, count, NTS_SORT_SIGNED);
+    break;
+  case NTS_ELEMENT_U32:
+    sorted = nts_sort_elements_u32(bytes, count, NTS_SORT_UNSIGNED);
+    break;
+  case NTS_ELEMENT_F32:
+    sorted = nts_sort_elements_u32(bytes, count, NTS_SORT_FLOATING);
+    break;
+  default:
+    sorted = nts_sort_elements_u64(bytes, count, NTS_SORT_FLOATING);
+    break;
+  }
+  if (!sorted) {
+    /* `sort` has no failure to answer with, and elements left in the order
+       they were in would be a wrong answer. */
+    fprintf(stderr, "nts: out of memory sorting a typed array\n");
+    abort();
+  }
 }
 
 NtsView *nts_view_from_bytes(const void *bytes, double length) {

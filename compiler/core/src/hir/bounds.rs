@@ -750,6 +750,13 @@ fn names_the_length_of(
     {
         return true;
     }
+    // The count a view was made with is its length, as an array's is. What
+    // moves its buffer after the count was read is [`StaleLengths`]'s to find.
+    if super::views::made_length(func, array)
+        .is_some_and(|length| widened_from(func, length) == candidate)
+    {
+        return true;
+    }
     matches!(
         func.values[array.0 as usize].kind,
         OpKind::ArrayNew { length, .. } if length == candidate
@@ -851,32 +858,16 @@ fn length_facts(
         // The array a *parameter* points at, whose length the callers say. The
         // only way to know it inside a function handed a buffer to work on.
         OpKind::Param(slot) => analysis.param_length(*slot),
-        // A typed array made with a length of its own -- `new Uint8Array(4096)`,
-        // `new Uint8Array(buffer, 0, n)` -- has it for its whole life where no
-        // function can detach or resize a buffer ([`ProgramLengths::views_hold`]).
-        // The lowering has already refused every construction whose offset and
-        // length do not fit the buffer, so the count is the view's. A tracking
-        // view follows its buffer's length instead, and is not this.
+        // A typed array made with a length of its own ([`super::views::made_length`])
+        // has it for its whole life where no function can detach or resize a
+        // buffer ([`ProgramLengths::views_hold`]).
         //
         // Without it a view built in the function that scans it kept a test of
         // its length on every element: `benchmarks/cases/bytes` reads 4096
         // bytes 64 times an op under `i < 4096`, and the Wasm lane priced the
         // tests at 10.5% of the row.
-        OpKind::Call {
-            callee: Callee::External(name),
-            args,
-            ..
-        } if lengths.views_hold && name == "nts_view_new" => match args[..] {
-            [_, _, length, _, tracking]
-                if matches!(
-                    func.values[tracking.0 as usize].kind,
-                    OpKind::ConstBool(false)
-                ) =>
-            {
-                analysis.get_at(at, length)
-            }
-            _ => Facts::BOTTOM,
-        },
+        OpKind::Call { .. } if lengths.views_hold => super::views::made_length(func, array)
+            .map_or(Facts::BOTTOM, |length| analysis.get_at(at, length)),
         OpKind::ConstString(text) => {
             let units = text.encode_utf16().count();
             Facts::constant(f64::from(u32::try_from(units).unwrap_or(u32::MAX)))

@@ -69,6 +69,43 @@ use Use::{Call, Construct, Value};
 
 // Sorted by global, because the hot refusal classifier binary-searches this
 // slice. Error order stays in builtin::ERRORS: it is a runtime identity.
+const TYPED_ARRAY_MEMBERS: &[&str] = &[
+    "BYTES_PER_ELEMENT",
+    "at",
+    "buffer",
+    "byteLength",
+    "byteOffset",
+    "copyWithin",
+    "entries",
+    "every",
+    "fill",
+    "filter",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "forEach",
+    "includes",
+    "indexOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "length",
+    "map",
+    "reduce",
+    "reduceRight",
+    "reverse",
+    "set",
+    "slice",
+    "some",
+    "sort",
+    "subarray",
+    "toReversed",
+    "toSorted",
+    "values",
+    "with",
+];
+
 const ROOTS: &[Root] = &[
     Root {
         global: "Array",
@@ -621,9 +658,8 @@ pub fn compiler_providers() -> Vec<CompilerProvider> {
         providers.push(CompilerProvider {
             feature: format!("es:{name}"), global: name, kind: ProviderKind::Compiler,
             uses: vec![Construct],
-            members: ["buffer", "byteLength", "byteOffset", "copyWithin", "fill", "join", "length", "set", "slice", "subarray"]
-                .map(|member| format!("prototype.{member}")).to_vec(),
-            limits: "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. No clamped or bigint element arrays, general callback methods, or static from/of.",
+            members: TYPED_ARRAY_MEMBERS.iter().map(|member| format!("prototype.{member}")).collect(),
+            limits: "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
         });
     }
     providers.sort_by(|left, right| left.feature.cmp(&right.feature));
