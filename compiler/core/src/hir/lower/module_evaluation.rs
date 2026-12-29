@@ -61,33 +61,43 @@ pub(super) fn runs_a_static_initializer(probe: &FuncBuilder, id: NodeId) -> bool
         || probe.member_named_at_run_time(id).is_some()
 }
 
-/// Whether a node at module scope is a statement rather than a declaration.
-///
-/// An allow-list, and deliberately not the complement of one. A kind that is
-/// neither is *refused* below rather than skipped, because skipping silently
-/// is the defect this exists to fix: a `total = bump(41)` at module scope was
-/// dropped, and the program compiled, ran, and answered as though the line
-/// were not there.
-///
-/// `return`, `break` and `continue` are absent because they are illegal at
-/// module scope, and `VariableStatement` because a module-scope declaration is
-/// a global with a static initializer, which needs no code to run.
-///
-/// **The three at the bottom were absent for no reason anyone wrote down.**
-/// `lower_statement` has always handled them -- `lower_try`, `lower_for_of` with
-/// `Over::Keys`, `lower_labeled` -- so a `try` in a function body compiled while
-/// the same `try` at module scope was refused as "a statement this lowering
-/// does not run at module scope". An allow-list is right, and an allow-list
-/// three entries short of its own lowering is just a gap.
-///
-/// (This doc comment was itself attached to `runs_a_static_initializer`, which
-/// someone inserted between the comment and the function it describes. Rustdoc
-/// put a paragraph about module statements at the top of a predicate about
-/// static fields, and neither function had a reader who noticed.)
-pub(super) fn is_module_statement(kind: u16) -> bool {
-    matches!(
-        kind,
-        syntax::BLOCK
+/// Every source-file child belongs to a lowering path. The syntax schema
+/// carries numeric kinds, so an unfamiliar kind becomes an explicit cut.
+enum ModuleRoot {
+    Linked,
+    Statement,
+    Binding,
+    Class,
+    DefaultExport(NodeId),
+    Namespace,
+    Unclaimed,
+}
+
+fn module_root(probe: &FuncBuilder, id: NodeId) -> ModuleRoot {
+    if probe.node(id).flags & syntax::NODE_FLAGS_AMBIENT != 0 {
+        return ModuleRoot::Linked;
+    }
+    match probe.kind_of(id) {
+        Some(syntax::IMPORT_DECLARATION) if probe.is_source_import(id) => ModuleRoot::Statement,
+        Some(
+            syntax::FUNCTION_DECLARATION
+            | syntax::INTERFACE_DECLARATION
+            | syntax::TYPE_ALIAS_DECLARATION
+            | syntax::ENUM_DECLARATION
+            | syntax::IMPORT_DECLARATION
+            | syntax::EXPORT_DECLARATION
+            | syntax::END_OF_FILE_TOKEN,
+        ) => ModuleRoot::Linked,
+        Some(syntax::VARIABLE_STATEMENT) => ModuleRoot::Binding,
+        Some(syntax::CLASS_DECLARATION) => ModuleRoot::Class,
+        Some(syntax::EXPORT_ASSIGNMENT) => match probe.child_slots::<3>(id) {
+            Some([_, _, Some(value)]) if static_default_export(probe, value) => ModuleRoot::Linked,
+            Some([_, _, Some(value)]) => ModuleRoot::DefaultExport(value),
+            _ => ModuleRoot::Unclaimed,
+        },
+        Some(syntax::MODULE_DECLARATION) => ModuleRoot::Namespace,
+        Some(
+            syntax::BLOCK
             | syntax::IF_STATEMENT
             | syntax::WHILE_STATEMENT
             | syntax::DO_STATEMENT
@@ -97,95 +107,53 @@ pub(super) fn is_module_statement(kind: u16) -> bool {
             | syntax::EMPTY_STATEMENT
             | syntax::THROW_STATEMENT
             | syntax::EXPRESSION_STATEMENT
-            // A declaration whose initializer is code runs at evaluation time,
-            // and its position among the other statements is observable.
-            | syntax::VARIABLE_STATEMENT
             | syntax::TRY_STATEMENT
             | syntax::FOR_IN_STATEMENT
-            | syntax::LABELED_STATEMENT
-    )
-}
-
-/// Whether a node is a declaration the rest of the lowering already walks.
-///
-/// Its body is its own business, which is why [`carries_code`] stops at one: a
-/// function inside a namespace is lowered by the loop in [`lower`](super::lower), and the
-/// namespace has nothing to run because of it.
-fn is_module_declaration(kind: u16) -> bool {
-    matches!(
-        kind,
-        syntax::FUNCTION_DECLARATION
-            | syntax::CLASS_DECLARATION
-            | syntax::INTERFACE_DECLARATION
-            | syntax::ENUM_DECLARATION
-            | syntax::END_OF_FILE_TOKEN
-    )
-}
-
-/// Whether a module-scope node has anything for module evaluation to run.
-///
-/// The alternative was a list of kinds to skip -- type alias, import, export
-/// clause, ambient namespace -- read off real output and extended whenever a
-/// program used something new. This asks the question directly instead, so a
-/// construct nobody has seen yet is classified correctly the first time: it
-/// carries a statement or it does not.
-/// Whether a `VARIABLE_STATEMENT` has an initializer to run.
-///
-/// **An ambient one does not, and that is the whole difference.**
-/// [`is_module_statement`] counts a variable statement as code because "a
-/// declaration whose initializer is code runs at evaluation time, and its
-/// position among the other statements is observable" -- which is exactly
-/// right, and says nothing about a declaration that has no initializer.
-///
-/// A generated binding is full of them. An interface's `static final String
-/// KIND` cannot be `static readonly` in TypeScript -- that is class syntax --
-/// so it renders as `const KIND: "task";` inside a namespace, and one of those
-/// anywhere made [`carries_code`] answer yes for the whole `declare module`.
-/// `tests/interop/android-shape` was refused entire, at line 1 column 1, for
-/// a constant that runs nothing.
-///
-/// The initializer is found the way `initializer_function` and
-/// `collect_module_scope` find it: the last child that is neither the name nor
-/// a type annotation, by what it *is* rather than by what it is not.
-fn runs_an_initializer(probe: &FuncBuilder, statement: NodeId) -> bool {
-    fn declarations(probe: &FuncBuilder, id: NodeId, into: &mut Vec<NodeId>) {
-        for child in probe.children(id) {
-            if probe.kind_of(child) == Some(syntax::VARIABLE_DECLARATION) {
-                into.push(child);
-            } else {
-                declarations(probe, child, into);
-            }
-        }
+            | syntax::LABELED_STATEMENT,
+        ) => ModuleRoot::Statement,
+        _ => ModuleRoot::Unclaimed,
     }
-    let mut found = Vec::new();
-    declarations(probe, statement, &mut found);
-    found.iter().any(|declaration| {
-        let children = probe.children(*declaration);
-        let name = children.first().copied();
-        children.iter().rev().any(|child| {
-            Some(*child) != name && !syntax::is_type_node(probe.kind_of(*child).unwrap_or_default())
-        })
-    })
 }
 
-fn carries_code(probe: &FuncBuilder, id: NodeId) -> bool {
-    probe.children(id).iter().any(|child| {
-        let Some(kind) = probe.kind_of(*child) else {
-            return false;
-        };
-        // A variable statement with nothing to run is a declaration, however
-        // it is spelled; see `runs_an_initializer`.
-        if kind == syntax::VARIABLE_STATEMENT && !runs_an_initializer(probe, *child) {
-            return false;
-        }
-        if is_module_statement(kind) {
-            return true;
-        }
-        if is_module_declaration(kind) {
-            return false;
-        }
-        carries_code(probe, *child)
-    })
+/// A name or an aggregate of shorthand names needs no expression lowering
+/// beyond the linker's existing default-export handling.
+fn static_default_export(probe: &FuncBuilder, value: NodeId) -> bool {
+    let value = probe.through_assertions(value);
+    probe.cannot_have_effects(value)
+        || (probe.kind_of(value) == Some(syntax::OBJECT_LITERAL_EXPRESSION)
+            && probe.children(value).into_iter().all(|member| {
+                probe.kind_of(member) == Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+                    && matches!(probe.children(member).as_slice(), [_])
+            }))
+}
+
+pub(super) fn module_root_runs(probe: &FuncBuilder, id: NodeId) -> bool {
+    match module_root(probe, id) {
+        ModuleRoot::Statement | ModuleRoot::Binding | ModuleRoot::DefaultExport(_) => true,
+        ModuleRoot::Class => runs_a_static_initializer(probe, id),
+        ModuleRoot::Linked | ModuleRoot::Namespace | ModuleRoot::Unclaimed => false,
+    }
+}
+
+fn namespace_has_unclaimed_code(probe: &FuncBuilder, namespace: NodeId) -> bool {
+    let Some([_, _, Some(body)]) = probe.child_slots::<3>(namespace) else {
+        return false;
+    };
+    if probe.kind_of(body) == Some(syntax::MODULE_DECLARATION) {
+        return namespace_has_unclaimed_code(probe, body);
+    }
+    probe
+        .children(body)
+        .into_iter()
+        .any(|child| match module_root(probe, child) {
+            ModuleRoot::Linked | ModuleRoot::Class => false,
+            ModuleRoot::Binding => probe
+                .variable_declarations(child)
+                .into_iter()
+                .any(|decl| matches!(probe.child_slots::<4>(decl), Some([_, _, _, Some(_)]))),
+            ModuleRoot::Namespace => namespace_has_unclaimed_code(probe, child),
+            ModuleRoot::Statement | ModuleRoot::DefaultExport(_) | ModuleRoot::Unclaimed => true,
+        })
 }
 
 /// Namespace bodies are evaluated in declaration order. Their flattened
@@ -259,32 +227,31 @@ pub(super) fn module_statements(
             continue;
         }
         for child in probe.children(module.root) {
-            let Some(kind) = probe.kind_of(child) else {
-                continue;
-            };
-            if probe.is_source_import(child)
-                || is_module_statement(kind)
-                || runs_a_static_initializer(&probe, child)
-                || (kind == syntax::CLASS_DECLARATION
-                    && (initialization.guards_declaration(child)
-                        || probe.ambient_heritage_operand(child).is_some()))
-            {
-                per_module[at].push(child);
-            } else if !is_module_declaration(kind) && carries_code(&probe, child) {
-                // Something with code in it that module evaluation does not
-                // run -- a `namespace` with a statement in its body is the
-                // shape. Refused rather than dropped, which is the whole point
-                // of this pass.
-                refusals.push(probe.unsupported(
-                    child,
-                    &format!(
-                        "{}, which has code in it",
-                        spell(kind, "a module-scope construct")
-                    ),
-                ));
-            }
-            if kind == syntax::MODULE_DECLARATION && !snapshot.ambient_values.is_empty() {
-                ambient_heritage_in_namespace(&probe, child, &mut per_module[at]);
+            let statements = &mut per_module[at];
+            match module_root(&probe, child) {
+                ModuleRoot::Linked => {}
+                ModuleRoot::Statement
+                | ModuleRoot::Binding
+                | ModuleRoot::DefaultExport(_)
+                | ModuleRoot::Unclaimed => statements.push(child),
+                ModuleRoot::Class => {
+                    if runs_a_static_initializer(&probe, child)
+                        || initialization.guards_declaration(child)
+                        || probe.ambient_heritage_operand(child).is_some()
+                    {
+                        statements.push(child);
+                    }
+                }
+                ModuleRoot::Namespace => {
+                    if namespace_has_unclaimed_code(&probe, child) {
+                        refusals.push(
+                            probe.unsupported(child, "a module declaration, which has code in it"),
+                        );
+                    }
+                    if !snapshot.ambient_values.is_empty() {
+                        ambient_heritage_in_namespace(&probe, child, statements);
+                    }
+                }
             }
         }
     }
@@ -1298,24 +1265,33 @@ impl FuncBuilder<'_> {
         statement: NodeId,
         refused: &rustc_hash::FxHashSet<u32>,
     ) -> Result<(), Diagnostic> {
-        if self.kind_of(statement) == Some(syntax::VARIABLE_STATEMENT) {
-            return self.lower_module_binding(statement, refused);
-        }
-        // The class definition checks heritage before running its static
-        // elements. Mark the outer binding ready only after that succeeds.
-        if self.kind_of(statement) == Some(syntax::CLASS_DECLARATION) {
-            self.lower_static_fields(statement)?;
-            if let Some(symbol) = self
-                .children(statement)
-                .into_iter()
-                .find(|at| self.kind_of(*at) == Some(syntax::IDENTIFIER))
-                .and_then(|name| self.node(name).symbol)
-            {
-                self.mark_initialized(statement, symbol.0);
+        match module_root(self, statement) {
+            ModuleRoot::Binding => self.lower_module_binding(statement, refused),
+            ModuleRoot::DefaultExport(value) => self.lower_for_its_effects(value),
+            ModuleRoot::Class => {
+                self.lower_static_fields(statement)?;
+                if let Some(symbol) = self
+                    .children(statement)
+                    .into_iter()
+                    .find(|at| self.kind_of(*at) == Some(syntax::IDENTIFIER))
+                    .and_then(|name| self.node(name).symbol)
+                {
+                    self.mark_initialized(statement, symbol.0);
+                }
+                Ok(())
             }
-            return Ok(());
+            ModuleRoot::Statement => self.lower_statement(statement),
+            ModuleRoot::Unclaimed => {
+                let name = self.kind_of(statement).map_or_else(
+                    || "a module-scope construct".to_owned(),
+                    |kind| spell(kind, "a module-scope construct"),
+                );
+                Err(self.unsupported(statement, &format!("{name} at module scope")))
+            }
+            ModuleRoot::Linked | ModuleRoot::Namespace => {
+                unreachable!("only scheduled source statements are lowered here")
+            }
         }
-        self.lower_statement(statement)
     }
 
     /// A lazy module's evaluation: `module{at}#evaluate`, answering whether it

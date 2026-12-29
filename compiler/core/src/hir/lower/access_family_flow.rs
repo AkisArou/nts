@@ -143,10 +143,7 @@ fn reachable_sites(probe: &FuncBuilder<'_>) -> nts_semantic_schema::reachability
     let statements = modules
         .iter()
         .flat_map(|module| probe.children(module.root))
-        .filter(|at| {
-            probe.kind_of(*at).is_some_and(super::is_module_statement)
-                || super::runs_a_static_initializer(probe, *at)
-        });
+        .filter(|at| super::module_root_runs(probe, *at));
     nts_semantic_schema::reachability::from_roots(probe.snapshot, roots, statements)
 }
 

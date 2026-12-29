@@ -2605,15 +2605,6 @@ test/language/module-code/top-level-await/syntax/export-class-decl-await-expr-ob
 test/language/module-code/top-level-await/syntax/export-class-decl-await-expr-regexp.js	pass	
 test/language/module-code/top-level-await/syntax/export-class-decl-await-expr-template-literal.js	pass	
 test/language/module-code/top-level-await/syntax/export-class-decl-await-expr-this.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-array-literal.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-identifier.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-literal-number.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-literal-string.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-nested.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-null.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-regexp.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-template-literal.js	pass	
-test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-this.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-array-literal.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-func-expression.js	pass	
 test/language/module-code/top-level-await/syntax/export-dft-class-decl-await-expr-identifier.js	pass	

@@ -111,8 +111,7 @@ pub(crate) use self::module_evaluation::module_roles;
 use self::module_evaluation::module_statements;
 use self::module_evaluation::{
     LazyModule, ModuleRoles, add_lazy_modules, evaluation_order, initializer_function,
-    is_module_statement, lower_module_initializer, mark_refused_initializers, module_evaluate_name,
-    runs_a_static_initializer,
+    lower_module_initializer, mark_refused_initializers, module_evaluate_name, module_root_runs,
 };
 use self::module_exports::{
     binding_of, declaration_is_exported, declared_literal, declared_string_literal, literal_text,
