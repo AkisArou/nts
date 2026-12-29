@@ -1178,10 +1178,12 @@ impl FuncBuilder<'_> {
             // half of it that costs nothing to identity.
             fields = self.after_the_base(id, parent, fields)?;
         } else {
-            let omits = properties
+            let omitted: Vec<&str> = properties
                 .iter()
-                .any(|property| property.optional && !self.declared_in_a_class(property));
-            fields = self.as_the_program_writes_them(fields, omits);
+                .filter(|property| property.optional && !self.declared_in_a_class(property))
+                .filter_map(|property| property.name.public_name())
+                .collect();
+            fields = self.as_the_program_writes_them(fields, &omitted);
         }
         fields.extend(self.hierarchy.literal_environments.fields(ty));
 

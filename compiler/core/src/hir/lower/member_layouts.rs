@@ -321,11 +321,17 @@ pub(super) struct WrittenOrders {
 }
 
 impl WrittenOrders {
-    /// `names` in an order every literal writing a subset of them agrees with,
-    /// and otherwise as they were: the first name no unplaced one precedes, at
-    /// each step. Empty where the literals agree on none.
-    fn merged(&self, names: &[&str]) -> Vec<String> {
+    /// `names` in an order every literal writing them, but for some `omitted`,
+    /// agrees with, and otherwise as they were: the first name no unplaced one
+    /// precedes, at each step. Empty where the literals agree on none.
+    ///
+    /// A literal without a name the type requires is of another type. Asked of
+    /// every literal, one writing `name` before `message` reordered an
+    /// interface extending `Error`, and its classes, which are laid out as
+    /// `Error` is, could no longer be read through it.
+    fn merged(&self, names: &[&str], omitted: &[&str]) -> Vec<String> {
         let position = |name: &str| names.iter().position(|held| *held == name);
+        let required = names.iter().filter(|name| !omitted.contains(name)).count();
         // `(before, after)`, by position in `names`.
         let mut follows: Vec<(usize, usize)> = Vec::new();
         for written in self.agreed.values() {
@@ -336,6 +342,13 @@ impl WrittenOrders {
             else {
                 continue;
             };
+            let writes = placed
+                .iter()
+                .filter(|&&at| !omitted.contains(&names[at]))
+                .count();
+            if writes < required {
+                continue;
+            }
             follows.extend(placed.windows(2).map(|pair| (pair[0], pair[1])));
         }
         let mut waiting: Vec<usize> = (0..names.len()).collect();
@@ -879,13 +892,13 @@ impl FuncBuilder<'_> {
     /// A field the order does not mention keeps the position it had — a literal
     /// that omits an optional field says nothing about where that field goes.
     ///
-    /// `omits`: whether a literal of the type may omit a property. Where no
+    /// `omitted`: the properties a literal of the type may omit. Where no
     /// literal writes them all, each writes some, and the layout takes an order
     /// all of them agree with ([`WrittenOrders::merged`]).
     pub(super) fn as_the_program_writes_them(
         &self,
         mut fields: Vec<Field>,
-        omits: bool,
+        omitted: &[&str],
     ) -> Vec<Field> {
         let mut signature: Vec<String> = fields
             .iter()
@@ -895,12 +908,12 @@ impl FuncBuilder<'_> {
         let merged;
         let written = if let Some(written) = self.written_order.agreed.get(&signature) {
             written
-        } else if omits && !self.written_order.disputed.contains(&signature) {
+        } else if !omitted.is_empty() && !self.written_order.disputed.contains(&signature) {
             let names: Vec<&str> = fields
                 .iter()
                 .filter_map(|field| field.name.public_name())
                 .collect();
-            merged = self.written_order.merged(&names);
+            merged = self.written_order.merged(&names, omitted);
             &merged
         } else {
             return fields;
