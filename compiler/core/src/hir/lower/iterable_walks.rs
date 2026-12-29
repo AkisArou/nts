@@ -1787,36 +1787,7 @@ impl FuncBuilder<'_> {
         let wanted = if pair.is_some() { 2 } else { wanted };
         let walk = self.walk_of(sequence, sequence_value, forced, wanted)?;
         let walk = self.element_as_declared(walk, &head);
-        // **`for await` over a synchronous iterable awaits each element**, and
-        // that is observable rather than academic. Walking one as an ordinary
-        // `for...of` computes the same elements in the same order and takes no
-        // ticks doing it, so anything else queued runs at a different time.
-        //
-        // Measured, because a fixture reading the loop's *value* cannot tell:
-        // summing `[1, 2]` gives 3 either way. A fixture recording the **order**
-        // against a second async function gave `129` here and `912` in node --
-        // node's loop suspends before the first element, so the other work runs
-        // first, and ours ran the whole loop first. Both controls in the same
-        // file agreed: a plain `for...of`, and `for await` over an async
-        // generator.
-        //
-        // Refused rather than approximated. The elements would be right and the
-        // interleaving wrong, which is the shape of defect this compiler is
-        // least able to find later.
-        if awaiting
-            && !matches!(
-                walk,
-                Walk::Generator {
-                    asynchronous: true,
-                    ..
-                }
-            )
-        {
-            return Err(self.unsupported(
-                id,
-                "a `for await` over a synchronous sequence, which awaits every element",
-            ));
-        }
+        self.refuse_an_awaited_synchronous_walk(id, awaiting, &walk)?;
 
         let origin = self.origin(id);
         // The cursor. A double, like the counter a hand-written `for` produces,
@@ -1895,6 +1866,47 @@ impl FuncBuilder<'_> {
         };
         self.end_loop(&record, step)?;
         self.unlend_walked(lent, &origin);
+        Ok(())
+    }
+
+    /// Refuses a `for await` whose walk is not an asynchronous generator.
+    ///
+    /// **`for await` over a synchronous iterable awaits each element**, and
+    /// that is observable rather than academic. Walking one as an ordinary
+    /// `for...of` computes the same elements in the same order and takes no
+    /// ticks doing it, so anything else queued runs at a different time.
+    ///
+    /// Measured, because a fixture reading the loop's *value* cannot tell:
+    /// summing `[1, 2]` gives 3 either way. A fixture recording the **order**
+    /// against a second async function gave `129` here and `912` in node --
+    /// node's loop suspends before the first element, so the other work runs
+    /// first, and ours ran the whole loop first. Both controls in the same
+    /// file agreed: a plain `for...of`, and `for await` over an async
+    /// generator.
+    ///
+    /// Refused rather than approximated. The elements would be right and the
+    /// interleaving wrong, which is the shape of defect this compiler is
+    /// least able to find later.
+    fn refuse_an_awaited_synchronous_walk(
+        &self,
+        id: NodeId,
+        awaiting: bool,
+        walk: &Walk,
+    ) -> Result<(), Diagnostic> {
+        if awaiting
+            && !matches!(
+                walk,
+                Walk::Generator {
+                    asynchronous: true,
+                    ..
+                }
+            )
+        {
+            return Err(self.unsupported(
+                id,
+                "a `for await` over a synchronous sequence, which awaits every element",
+            ));
+        }
         Ok(())
     }
 }
