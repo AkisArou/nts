@@ -19,7 +19,8 @@ export type TypeScriptOracleHandoff={file:string;sha256:string};
 
 function invalid(reason:string):never{throw new ToolingInstrumentError('tooling-setup','TypeScript oracle reference '+reason);}
 const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
-function measured(row:TypeScriptOracleResult){
+/** A complete row, or the reason it can be neither published nor kept. */
+export function measuredAnswer(row:TypeScriptOracleResult):void{
   if(row?.version!==1||typeof row.path!=='string'||!row.path||!digest(row.sourceSha256)||
     typeof row.printed?.stdout!=='string'||typeof row.printed.stderr!=='string'||!Array.isArray(row.observations)||
     row.dependencyObservations!==undefined&&!Array.isArray(row.dependencyObservations))invalid('has an invalid case record');
@@ -38,7 +39,7 @@ export function createTypeScriptOracleResults(directory:string,identity:string){
   return {
     add(row:TypeScriptOracleResult,node:NodeResolutionSession){
       if(published)invalid('was already published');
-      measured(row);if(cases.has(row.path))invalid('has a duplicate case: '+row.path);
+      measuredAnswer(row);if(cases.has(row.path))invalid('has a duplicate case: '+row.path);
       checkNodeResolutionSession(node,node.options);
       if(session&&JSON.stringify(session)!==JSON.stringify(node))invalid('Node identity changed between cases');
       session=node;
@@ -100,7 +101,7 @@ export function openTypeScriptOracleResults(handoff:TypeScriptOracleHandoff,iden
       if(!observation||'fact\0'+oracleResultHash(JSON.stringify(observation))!==key)invalid('input proof changed: '+path);
       return observation;
     });
-    measured({...row,observations});
+    measuredAnswer({...row,observations});
     if(row.path!==path||row.sourceSha256!==sourceSha256)invalid('source changed: '+path);
     // Include failed lookups and listings. A result is immutable; live facts
     // never come from a previous consumer's validation.

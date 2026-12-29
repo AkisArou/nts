@@ -58,6 +58,7 @@
   "nts/swift-kept": { "kind": "kept", "writer": "tooling/cli/src/swift.rs", "why": "what is kept per Swift toolchain" },
   "nts/swiftpm-manifests": { "kind": "kept", "writer": "build/src/dependencies/swiftpm.rs", "why": "SwiftPM manifests, by what they read" },
   "nts/tests": { "kind": "aged", "days": 14, "writer": "tooling/gate/test-scratch.ts", "why": "what stopped runs left" },
+  "nts/typescript-answers": { "kind": "aged", "days": 14, "writer": "tooling/census/kept-answers.ts", "why": "node's answers to the TypeScript cases, one folder per set of conditions" },
   "nts/types": { "kind": "kept", "writer": "tooling/surfaces/src/lib.rs", "why": "the platform type surfaces nts generates" },
   "nts/windows": { "kind": "kept", "writer": "tooling/cli/src/main.rs", "why": "the Windows SDK metadata" },
   "nts/worker-memory": { "kind": "aged", "days": 14, "writer": "tooling/census/worker-memory.ts", "why": "what stopped runs left" },

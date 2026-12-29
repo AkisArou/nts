@@ -11,6 +11,7 @@ import {cacheLocation} from '../gate/cache-capabilities.ts';
 //        [--record <tsv>] [--check <tsv>] [--recorded <tsv>] [--resume]
 //        [--backend c|llvm|jvm] [--paths-from <tsv> ...] [--fresh]
 //        [--suite test262|typescript] [--record-pending <tsv>] [--case <path> ...] [--repeats N]
+//        [--kept-answers]
 //
 // `--resume` continues a `--rows` file instead of truncating it. Long node runs
 // die on this box -- a full run was killed twice at ~4,800 of 8,005, detached
@@ -42,6 +43,12 @@ import {cacheLocation} from '../gate/cache-capabilities.ts';
 // checked against the complete source inventory: a case with no row yet is
 // pending, listed and not run, and a row whose case is gone fails. An
 // improvement passes and is listed. Rankings remain a display projection.
+//
+// `--kept-answers` is for checking a change by hand, on the TypeScript suite:
+// node answers each case once per machine rather than once per backend and run.
+// An answer is taken again only while its source, node, harness and input facts
+// are unchanged (kept-answers.ts). The gate's steps and every record writer
+// measure node themselves, so both refuse it.
 //
 // `--record-pending <tsv>` is the full check's writer, after landing
 // (tooling/records/record-pending.ts), from a clean pin. On the TypeScript
@@ -156,6 +163,8 @@ import {censusReconciliation,comparisonFailures,comparisonLines,comparisonProble
 import { mergeTest262Record, parseTest262Record, serializeTest262Record } from "./test262-record.ts";
 import { CENSUS_OUTCOMES, CENSUS_REPORT_VERSION, writeCensusReport } from "./census-report.ts";
 import { selectTypescript, typescriptOracleIdentity } from "./suites/typescript.ts";
+import { measureTypeScriptAnswers } from "./typescript-oracles.ts";
+import { typeScriptOracleHandoff } from "./typescript-oracle-results.ts";
 import { ownCensusScratch } from "./census-scratch.ts";
 import { provenanceOf } from "../conformance/pin.ts";
 import {ToolingInstrumentError} from "../gate/step-result.ts";
@@ -227,6 +236,7 @@ const pathsFromFile = pathsFrom.length === 0 ? null : pathsFrom.join(" + ");
 const casesNamed = flagAll("--case");
 // How many times test262's writer measures them: it writes a row only where every repeat agrees.
 const repeats = Number(flag("--repeats", "1"));
+const KEPT_ANSWERS = argv.includes("--kept-answers");
 
 function cannotMeasure(why: string | ToolingInstrumentError): never {
   throw typeof why === "string" ? new ToolingInstrumentError("tooling-setup",why) : why;
@@ -259,6 +269,9 @@ if (recordPendingFile && (sample > 0 || pathsFrom.length > 0 || recordFile || re
 // count a part as the whole.
 if (reportFile && (TYPESCRIPT || sample > 0 || recordedFile || recordPendingFile || pathsFrom.length > 0 || casesNamed.length > 0)) {
   cannotMeasure("--report counts a whole test262 directory: no --suite typescript, --sample, --recorded, --record-pending, --paths-from or --case");
+}
+if (KEPT_ANSWERS && (!TYPESCRIPT || recordFile || recordPendingFile || process.env.NTS_GATE_STEP)) {
+  cannotMeasure("--kept-answers checks a change on the TypeScript suite: a gate step and a record writer measure node themselves");
 }
 if (casesNamed.length > 0 && !(recordPendingFile && !TYPESCRIPT)) cannotMeasure("--case names the cases test262's --record-pending measures, and nothing else");
 if (!Number.isInteger(repeats) || repeats < 1 || (repeats > 1 && !(recordPendingFile && !TYPESCRIPT))) {
@@ -551,6 +564,11 @@ async function runAll(all: string[]) {
     report(`census start: ${under}; ${paths.length} case(s); ${workers} worker(s)`);
     try {
       await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{CC:'text',NTS_BIN:'text',NTS_CHECKERS:'positive',NTS_CENSUS_MEMORY_CAP_KB:'nonnegative',NTS_TEST262_PROTOCOL:'text',NTS_CENSUS_DIR:'text'})});
+      if (KEPT_ANSWERS) {
+        const answers = await measureTypeScriptAnswers({ paths, jobs: workers, scratch: join(SCRATCH, "answers"), kept: true });
+        process.env.NTS_TYPESCRIPT_ORACLE = JSON.stringify(typeScriptOracleHandoff(answers.directory));
+        report(`node's answers: ${answers.count - answers.measured} kept, ${answers.measured} measured`);
+      }
       await runMemoryWorkers({
         paths, jobs: workers, memory: memoryRun(), workerBytes: MEMORY_CAP_KB * 1024, key: `conformance262-${BACKEND}`, what: `conformance262 --backend ${BACKEND}: ${paths.length} case(s)`,
         // One gate token per in-flight case: an elastic step's share follows its work.

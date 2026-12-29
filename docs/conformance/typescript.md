@@ -81,6 +81,15 @@ observations, including failed lookups and directory listings. A missing or
 changed reference holds by name. Samples select the named population first;
 omitted records are not missing, and selected unrecorded cases stay pending.
 
+Outside the gate, `conformance262.ts --suite typescript --kept-answers` lets a
+machine that checks one change after another ask Node once per case instead of
+once per backend and run. It keeps the answers in
+`~/.cache/nts/typescript-answers` and takes one again only when the case's
+source, Node's identity, the harness and oracle, and every recorded input
+observation are the ones the run has; any other case, or a damaged file, is
+measured again. A gate step and a record writer refuse the option, so the gate
+and the full check always measure Node themselves.
+
 Project graphs also use standalone `transpileModule` emission. Module format
 comes from the source extension and the captured package's `type`, without a
 checker. Projects requiring type-directed emission use the Program producer;
