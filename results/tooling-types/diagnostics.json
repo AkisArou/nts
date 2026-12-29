@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:5941569f00c0ed7c65dec5fad5b32aaf5b6086684e1e82c6b1d375cf7d23418c"
+      "source": "sha256:2b362983e0e3b8a4fff9b2e9f2705eb34690f7115b0ee89e95c9b4e45fe8c0f7"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -669,18 +669,16 @@
         "tooling/differential/record-oracles.test.ts",
         "tooling/differential/record-oracles.ts",
         "tooling/differential/runtime-paths/main.ts",
-        "tooling/full-check/agent-pins.ts",
         "tooling/full-check/background.test.ts",
         "tooling/full-check/background.ts",
         "tooling/full-check/bench-session.ts",
         "tooling/full-check/bench.test.ts",
         "tooling/full-check/bench.ts",
-        "tooling/full-check/build-output.ts",
         "tooling/full-check/census-log-fixture.ts",
+        "tooling/full-check/cleanup.test.ts",
+        "tooling/full-check/cleanup.ts",
         "tooling/full-check/controller.test.ts",
         "tooling/full-check/controller.ts",
-        "tooling/full-check/cost-retention.test.ts",
-        "tooling/full-check/cost-retention.ts",
         "tooling/full-check/count.test.ts",
         "tooling/full-check/count.ts",
         "tooling/full-check/counts.test.ts",
@@ -688,15 +686,13 @@
         "tooling/full-check/culprit-history-fixture.ts",
         "tooling/full-check/culprit.test.ts",
         "tooling/full-check/culprit.ts",
-        "tooling/full-check/disk-census.ts",
+        "tooling/full-check/disk-wait.ts",
         "tooling/full-check/filesystem-observations-fixture.ts",
         "tooling/full-check/git.test.ts",
         "tooling/full-check/git.ts",
         "tooling/full-check/historical-disk-admission.test.ts",
         "tooling/full-check/hourly-count.test.ts",
         "tooling/full-check/hourly-count.ts",
-        "tooling/full-check/issue-scratch.test.ts",
-        "tooling/full-check/issue-scratch.ts",
         "tooling/full-check/keep.ts",
         "tooling/full-check/landing-verdict.test.ts",
         "tooling/full-check/landing-verdict.ts",
@@ -706,12 +702,9 @@
         "tooling/full-check/measure.test.ts",
         "tooling/full-check/measure.ts",
         "tooling/full-check/measurement-drain.test.ts",
-        "tooling/full-check/move-data.test.ts",
-        "tooling/full-check/move-data.ts",
         "tooling/full-check/node-cache-retention.test.ts",
         "tooling/full-check/node-cache-retention.ts",
         "tooling/full-check/node-cache-retention/typecheck.test.ts",
-        "tooling/full-check/open-issues.ts",
         "tooling/full-check/queue.test.ts",
         "tooling/full-check/queue.ts",
         "tooling/full-check/records.test.ts",
@@ -721,15 +714,10 @@
         "tooling/full-check/revert.test.ts",
         "tooling/full-check/revert.ts",
         "tooling/full-check/run-environment-fixture.ts",
-        "tooling/full-check/run-retention.test.ts",
-        "tooling/full-check/run-retention.ts",
         "tooling/full-check/schedule.test.ts",
         "tooling/full-check/schedule.ts",
-        "tooling/full-check/scratch-prune.test.ts",
-        "tooling/full-check/scratch-prune.ts",
         "tooling/full-check/service.test.ts",
         "tooling/full-check/service.ts",
-        "tooling/full-check/settled.ts",
         "tooling/full-check/state.test.ts",
         "tooling/full-check/state.ts",
         "tooling/full-check/summary-facts.test.ts",
@@ -1611,7 +1599,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:f93b3f38056500387d305b8af53a1c48aef7d70ae10bdb6e174c674823580263"
+      "source": "sha256:3255c6c7f915d6b87a1f578638a45392c59875470e5cf35ccf231976945ded8d"
     }
   }
 }
