@@ -99,6 +99,85 @@ const CASES: &[(&str, Option<Rule>)] = &[
     ("function f(a) { var a; }", None),
     ("if (true) { function f() {} }", None),
     ("switch (0) { case 1: { let a; } case 2: let a; }", None),
+    (
+        "class C { x = arguments; }",
+        Some(Rule::InitializerContents),
+    ),
+    (
+        "class C { x = () => arguments; }",
+        Some(Rule::InitializerContents),
+    ),
+    ("class C { x = function () { return arguments; }; }", None),
+    ("class C { x = { m() { return arguments; } }; }", None),
+    ("class C { x = { get g() { return arguments; } }; }", None),
+    (
+        "class C { x = { [arguments]: 1 }; }",
+        Some(Rule::InitializerContents),
+    ),
+    ("class C { x = { arguments: 1 }; }", None),
+    (
+        "class C { x = { arguments }; }",
+        Some(Rule::InitializerContents),
+    ),
+    ("class C { x = this.arguments; }", None),
+    (
+        "class C { x = class { [arguments] = 1; }; }",
+        Some(Rule::InitializerContents),
+    ),
+    (
+        "class C { x = class { y = arguments; }; }",
+        Some(Rule::InitializerContents),
+    ),
+    ("class C { x = class { m() { return arguments; } }; }", None),
+    (
+        "class C { x = class { static { arguments; } }; }",
+        Some(Rule::InitializerContents),
+    ),
+    (
+        "class C { static { arguments; } }",
+        Some(Rule::InitializerContents),
+    ),
+    (
+        "class C { static { () => arguments; } }",
+        Some(Rule::InitializerContents),
+    ),
+    ("class C { static { (function () { arguments; }); } }", None),
+    ("function f() { class C { [arguments[0]] = 1; } }", None),
+    (
+        "function f() { class C { static [arguments[0]] = 1; } }",
+        None,
+    ),
+    (
+        "class A {} class C extends A { x = super(); }",
+        Some(Rule::InitializerContents),
+    ),
+    (
+        "class A {} class C extends A { x = () => super(); }",
+        Some(Rule::InitializerContents),
+    ),
+    ("class A {} class C extends A { x = super.x; }", None),
+    ("class A {} class C extends A { x = () => super.x; }", None),
+    (
+        "class A {} class C extends A { static { super(); } }",
+        Some(Rule::InitializerContents),
+    ),
+    ("class A {} class C extends A { static x = super.x; }", None),
+    (
+        "class A {} class C extends A { constructor() { super(); this.x = () => arguments; } }",
+        None,
+    ),
+    (
+        "class C { x = typeof arguments; }",
+        Some(Rule::InitializerContents),
+    ),
+    (
+        "class C { x = (a = arguments) => a; }",
+        Some(Rule::InitializerContents),
+    ),
+    (
+        "function f() { return class { [arguments.length] = 1; }; }",
+        None,
+    ),
 ];
 
 #[test]

@@ -1,11 +1,13 @@
-//! ECMAScript's early errors about declared names, for a JavaScript file
-//! TypeScript does not check: plain JS, or a file `checkJs: false` leaves.
+//! ECMAScript's early errors about declared names, and about what a class
+//! field's initializer may contain, for a JavaScript file TypeScript does not
+//! check: plain JS, or a file `checkJs: false` leaves.
 //!
 //! JavaScript rejects, before anything runs, a program that declares one name
 //! twice where a scope allows it once: `{ let f; function f() {} }`, a `var`
 //! beside a `let` of its name, a parameter redeclared by its body's `let`, a
 //! function declaration as the body of an `if`, a class's private name declared
-//! twice. TypeScript checks a plain-JS file but keeps none of these as errors,
+//! twice, `arguments` or `super()` in a field's initializer. TypeScript checks a
+//! plain-JS file but keeps none of these as errors,
 //! and an unchecked one not at all. Its codes cannot stand for them: TS2300 and
 //! TS2451 are drawn by valid test262 programs too, because TypeScript's binder
 //! merges declarations by its own rules, and 52 of the measured negatives draw
@@ -53,6 +55,7 @@ pub(crate) enum Rule {
     DeclarationAsBody,
     LabelledFunction,
     DuplicatePrivateName,
+    InitializerContents,
 }
 
 /// The rules, one line each: the rule, its clause in ECMA-262, and the message
@@ -112,6 +115,13 @@ pub(crate) const RULES: &[(Rule, &str, &str)] = &[
         "15.7.1 ClassBody: PrivateBoundIdentifiers contains a duplicate, unless the name is used \
          once for a getter and once for a setter, both static or both not",
         "is declared twice as a private name of one class",
+    ),
+    (
+        Rule::InitializerContents,
+        "15.7.1 FieldDefinition, ClassStaticBlockBody: ContainsArguments, or Contains SuperCall; \
+         an arrow function hides neither, any other function both, and a method's computed name \
+         is outside it",
+        "cannot be used, outside a nested function, in",
     ),
 ];
 
@@ -262,6 +272,46 @@ impl Walk {
         }
     }
 
+    /// `arguments` or a `super()` call: an error where the nearest function
+    /// around it is a class field's initializer or a static block, as
+    /// `ContainsArguments` and `Contains SuperCall` look through arrows and stop
+    /// at any other function. Rare, so each one walks up to find its owner.
+    fn initializer_contents(&mut self, node: P<Node>, what: &'static str) {
+        let mut child = node;
+        while let Some(owner) = child.parent() {
+            let place = match owner.kind() {
+                Kind::PropertyDeclaration if owner.initializer() == Some(child) => {
+                    "a class field's initializer"
+                }
+                Kind::ClassStaticBlockDeclaration => "a class static block",
+                // A function's own `arguments` and `super`, except in its
+                // computed name, which is evaluated around it.
+                Kind::FunctionDeclaration
+                | Kind::FunctionExpression
+                | Kind::MethodDeclaration
+                | Kind::GetAccessor
+                | Kind::SetAccessor
+                | Kind::Constructor
+                    if owner.name() != Some(child) =>
+                {
+                    return;
+                }
+                _ => {
+                    child = owner;
+                    continue;
+                }
+            };
+            self.clashes.push(Clash {
+                rule: Rule::InitializerContents,
+                name: what,
+                at: node,
+                first: None,
+                statement: place,
+            });
+            return;
+        }
+    }
+
     /// Names bound once each: a second binding of one is reported under `rule`.
     fn unique(&mut self, bound: &[Bound], rule: Rule) -> FxHashMap<&'static str, P<Node>> {
         let mut names = FxHashMap::default();
@@ -398,6 +448,16 @@ impl Walk {
             | Kind::SetAccessor
             | Kind::Constructor => self.function(node),
             Kind::ClassDeclaration | Kind::ClassExpression => self.private_names(node),
+            Kind::Identifier if node.text() == "arguments" && is_reference(node) => {
+                self.initializer_contents(node, "arguments");
+            }
+            Kind::CallExpression
+                if node
+                    .expression()
+                    .is_some_and(|callee| callee.kind() == Kind::SuperKeyword) =>
+            {
+                self.initializer_contents(node, "super()");
+            }
             Kind::ClassStaticBlockDeclaration => {
                 let body = node.as_class_static_block_declaration().body;
                 self.enter(
@@ -536,6 +596,22 @@ impl Walk {
         };
         if declaration {
             self.misplaced(Rule::DeclarationAsBody, body, statement);
+        }
+    }
+}
+
+/// Whether an identifier is an `IdentifierReference`: not a property's or a
+/// member's name, not a declaration's own name, not a label. A shorthand
+/// property `{ arguments }` is both a name and a reference.
+fn is_reference(identifier: P<Node>) -> bool {
+    let Some(parent) = identifier.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        Kind::ShorthandPropertyAssignment => true,
+        Kind::LabeledStatement | Kind::BreakStatement | Kind::ContinueStatement => false,
+        _ => {
+            !tsrs_ast::is_identifier_name(identifier) && !tsrs_ast::is_declaration_name(identifier)
         }
     }
 }

@@ -598,6 +598,7 @@ impl NativeFile {
         let message = match clash.rule {
             Rule::DeclarationAsBody => format!("{stem} {}", clash.statement),
             Rule::LabelledFunction => stem.to_owned(),
+            Rule::InitializerContents => format!("`{}` {stem} {}", clash.name, clash.statement),
             _ => match clash.first {
                 Some(first) => {
                     let start = tsrs_scanner::get_token_pos_of_node(first, self.source, false);
