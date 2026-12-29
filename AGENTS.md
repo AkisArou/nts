@@ -105,6 +105,7 @@ at a time.
   machine's OOM killer is an infrastructure failure, and the command runs once
   more; a second such kill, or one at the job's own `--memory-max`, ends with
   the command's status.
+- It also waits, before the line, while a disk it writes is below its floor: name one it cannot see with `--writes <folder>`.
 - A job started inside another starts at once, but a second concurrent job of a
   key inside a started job of that key is refused.
 - Standard proofs use the same keys in every task: `hir-compare` for the

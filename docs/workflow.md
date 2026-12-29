@@ -1791,7 +1791,15 @@ the tooling strict checker owns the source's type checking.
   seconds with no `du`, and
   reclaims again at most every `RECLAIM_AGAIN_MS`. Builds (the landing build,
   `build.ts`, Clippy, test profiles, the inner loop) and run temporaries
-  (`TemporaryAdmission`) admit the same way. A waiting request publishes one
+  (`TemporaryAdmission`) admit the same way. `admit.ts` admits a job by the
+  disks of its working folder, `TMPDIR`, `CARGO_TARGET_DIR` and each
+  `--writes <folder>`, before the job enters the machine's line and before
+  each run again, so a job that waits for disk holds no place. It never
+  reclaims itself: a reclamation can take minutes in which it would answer no
+  signal and keep no eviction watch. A filesystem with no declared floor
+  (`/tmp`) is not waited for, a job started inside another does not wait, and
+  `admit.ts --status` shows every wait with its disk and the space free there.
+  A waiting request publishes one
   record in the capacity's waits file, with its owner's birth identity and
   cgroup, actual mount and device, its floor's anchor (the `DISK_FLOORS`
   mount), free bytes, floor and start time. A device number (`st_dev`) holds

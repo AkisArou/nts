@@ -61,8 +61,9 @@ type DiskMaintenance=NonNullable<ReclaimOptions['maintenance']>;
 type ProtectedDiskRoot={root:string;target:string};
 /** A paced reading (DiskCapacity.paced), and the reclamation it ran, if any. */
 export type PacedDisk={read():{reading:DiskReading;reclamation:ReclaimReport|null}};
-/** How a waiting admission reports and paces itself. */
-export type DiskWaitOptions={report?:(line:string)=>void;everyMs?:number;signal?:AbortSignal};
+/** How a waiting admission reports and paces itself, and whether it reclaims
+ * while it waits (it does, unless its owner says `reclaims: false`). */
+export type DiskWaitOptions={report?:(line:string)=>void;everyMs?:number;signal?:AbortSignal;reclaims?:boolean};
 
 const gib=(bytes:number)=>(bytes/GiB).toFixed(1)+' GiB';
 /** A waiting request in words. */
@@ -136,12 +137,13 @@ export class DiskCapacity {
    * is statfs alone, except that a reading below the floor reclaims (then
    * reads again) on its first refusal and at most every RECLAIM_AGAIN_MS
    * after. Reclamation measures candidates (`du`) and takes the pool lock, so
-   * a waiter that re-reads often must never reclaim on every reading. */
-  paced(path:string):PacedDisk{
+   * a waiter that re-reads often must never reclaim on every reading. Without
+   * `reclaims`, it only reads. */
+  paced(path:string,reclaims=true):PacedDisk{
     let reclaimedAt:number|undefined;
     return {read:()=>{
       const reading=this.reading(path);
-      if(reading.admitted||reclaimedAt!==undefined&&this.host.now()-reclaimedAt<RECLAIM_AGAIN_MS)return {reading,reclamation:null};
+      if(reading.admitted||!reclaims||reclaimedAt!==undefined&&this.host.now()-reclaimedAt<RECLAIM_AGAIN_MS)return {reading,reclamation:null};
       reclaimedAt=this.host.now();
       const reclamation=this.reclaim(path);
       return {reading:this.reading(path),reclamation};
@@ -165,7 +167,7 @@ export class DiskCapacity {
   /** The waiting admission for an owner that cannot yield (a build command):
    * blocks this process between readings, with its wait recorded. It pauses
    * no job: it could not resume one through the line. */
-  admitSync(path:string,what:string,{report=line=>process.stderr.write(line+'\n'),everyMs=5000}:Omit<DiskWaitOptions,'signal'>={}):void{
+  admitSync(path:string,what:string,{report=line=>process.stderr.write(line+'\n'),everyMs=5000}:Omit<DiskWaitOptions,'signal'|'reclaims'>={}):void{
     const wait=this.waiting(path,what,report);
     try{while(!wait.next())sleep(everyMs);}finally{wait.end();}
   }
@@ -173,9 +175,9 @@ export class DiskCapacity {
    * started job it runs in holds back its growth (`diskPauseHook`); once the
    * disk admits, that job resumes through its line, and the disk is read
    * again, since nothing held it while the job waited for memory. */
-  async admit(path:string,what:string,{report=line=>process.stderr.write(line+'\n'),everyMs=5000,signal}:DiskWaitOptions={}):Promise<void>{
+  async admit(path:string,what:string,{report=line=>process.stderr.write(line+'\n'),everyMs=5000,signal,reclaims=true}:DiskWaitOptions={}):Promise<void>{
     signal?.throwIfAborted();
-    const held=diskPauseHook(this.env,this.host,report,{everyMs}),disk=this.paced(path);
+    const held=diskPauseHook(this.env,this.host,report,{everyMs}),disk=this.paced(path,reclaims);
     try{
       for(;;){
         const wait=this.waiting(path,what,report,disk);
@@ -183,6 +185,18 @@ export class DiskCapacity {
         if(!await held?.admitted(signal))return;
       }
     }finally{await held?.end();}
+  }
+  /** The waiting admission for a job that writes several folders: one wait for
+   * each filesystem they are on, in the folders' order. A filesystem with no
+   * floor of its own (/tmp) is not waited for. */
+  async admitFolders(paths:readonly string[],what:string,options:DiskWaitOptions={}):Promise<void>{
+    const waited=new Set<string>(),floored=new Set(this.filesystems().map(row=>row.device));
+    for(const path of paths){
+      const device=diskDevice(this.observeDisk(path));
+      if(waited.has(device)||!floored.has(device))continue;
+      waited.add(device);
+      await this.admit(path,what,options);
+    }
   }
   private fence(root:string):DiskIntent|undefined{return this.state.liveIntents().find(intent=>![...this.poolIntents.values()].some(own=>own.id===intent.id)&&overlaps(intent.root,root));}
   /** Pool work has a nonwaiting owner; only a selected tree gets an intent. A

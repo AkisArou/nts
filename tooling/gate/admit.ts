@@ -1,6 +1,6 @@
 // Run a command once the machine's line admits it, or say what the line holds:
 //
-//   node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority <rank>] [--what <label>] -- <command> [args...]
+//   node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority <rank>] [--what <label>] [--writes <folder>] -- <command> [args...]
 //   node tooling/gate/admit.ts --status [--json]
 //
 // The command waits its turn in the machine's line (live-admission.ts), at
@@ -10,6 +10,14 @@
 // count what `--key`'s earlier runs say it is still expected to take; its
 // peak, sampled while it runs, joins that key's history (step-scheduling.ts).
 // Nothing is reserved or held for it.
+//
+// **Before it enters the line it waits for disk**, holding no place: until
+// every disk it writes is at or above its floor (disk-capacity.ts). Those are
+// the disks of its working folder, TMPDIR and CARGO_TARGET_DIR, and of each
+// `--writes <folder>`. It reads free space and never reclaims: a reclamation
+// can take minutes in which this process would answer no signal and keep no
+// eviction watch, and the hourly upkeep and the waiting builds do it. A run
+// again waits the same way; a job started inside another does not wait.
 //
 // **It runs in a slice of its own** among every rank's work, at its rank's
 // CPU weight and OOM score, bound to the unit it was started in, so stopping
@@ -58,7 +66,7 @@
 // found. A SIGINT, SIGTERM or SIGHUP while it waits withdraws it, and admit
 // then ends by that signal.
 //
-// `--status` shows waiters, started jobs, recent OOM retries, landing kernel
+// `--status` shows waiters, disk waits, started jobs, recent OOM retries, landing kernel
 // protection and memory holders. `--json` gives the versioned memory envelope.
 import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync, writeSync } from "node:fs";
@@ -76,6 +84,7 @@ import { impossiblePeaks, sharedHistories } from "./step-scheduling.ts";
 import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
 import { describeLayer, landingProtectionLayers, userManagerShow, type ManagerShow, type ProtectionLayer } from "./landing-protection.ts";
 import { keyForecast, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
+import { DiskCapacity } from "./disk-capacity.ts";
 import { measurementAdmission, measurementWaiters, MeasurementBusy } from "./measurement-admission.ts";
 import { EVICTIONS_MAX, evictableEntry, takeEviction, watchEvictions } from "./eviction.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
@@ -89,7 +98,7 @@ import { LEAN_FLAGS, leanProcess } from "./lean-process.ts";
 const RANKS = PRIORITIES.join("|");
 /** The status's rank column: as wide as the longest rank's name. */
 const RANK_WIDTH = Math.max(...PRIORITIES.map(rank => rank.length));
-const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority ${RANKS}] [--what <label>] -- <command> [args...]\n`
+const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority ${RANKS}] [--what <label>] [--writes <folder>] -- <command> [args...]\n`
   + "       node tooling/gate/admit.ts --status [--json]";
 /** How many times the machine's OOM killer may end one command before it ends as infrastructure. */
 export const MACHINE_KILL_RUNS = 2;
@@ -115,13 +124,14 @@ function say(line: string): void {
   try { writeSync(2, `${line}\n`); } catch { /* there is nowhere left to say it */ }
 }
 
-type Options = { key: string; priority: Priority; what: string; command: string; args: string[]; memoryMax?: number;
+type Options = { key: string; priority: Priority; what: string; command: string; args: string[]; writes: string[]; memoryMax?: number;
   measurement?: { lock: string; wait: boolean; quiet: boolean } };
 
 function parse(argv: readonly string[]): Options {
   let what: string | undefined, key: string | undefined, memoryMax: number | undefined;
   let priority: Priority | undefined;
   let measurementLock: string | undefined, measurementWait = false, measurementQuiet = true;
+  const writes: string[] = [];
   let at = 0;
   for (; at < argv.length && argv[at] !== "--"; at++) {
     const arg = argv[at]!, equals = arg.startsWith("--") ? arg.indexOf("=") : -1;
@@ -142,13 +152,14 @@ function parse(argv: readonly string[]): Options {
       if (!(PRIORITIES as readonly string[]).includes(given)) throw new Refusal(`--priority is one of ${PRIORITIES.join(", ")}, not ${given}`, 125, true);
       priority = given as Priority;
     } else if (flag === "--what") what = value();
+    else if (flag === "--writes") writes.push(resolve(value()));
     else throw new Refusal(`unknown argument ${arg}; the command goes after --`, 125, true);
   }
   const [command, ...args] = argv.slice(at + 1);
   if (key === undefined) throw new Refusal("--key names the job in the scheduling history", 125, true);
   if (command === undefined || command === "") throw new Refusal("no command after --", 125, true);
   try { priority ??= priorityOf(process.env); } catch (error) { throw new Refusal((error as Error).message, 125); }
-  return { key, priority, what: what ?? [command, ...args].join(" "), command, args, ...(memoryMax === undefined ? {} : { memoryMax }),
+  return { key, priority, what: what ?? [command, ...args].join(" "), command, args, writes, ...(memoryMax === undefined ? {} : { memoryMax }),
     ...(measurementLock === undefined ? {} : { measurement: { lock: measurementLock, wait: measurementWait, quiet: measurementQuiet } }) };
 }
 
@@ -404,6 +415,8 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   });
   // Every admit.ts in the line takes its turn at the eviction watch: it lasts while any of them does.
   const watch = watchEvictions(dir, host, say);
+  const disk = new DiskCapacity({ env, host });
+  const written = [process.cwd(), ...[env.TMPDIR, env.CARGO_TARGET_DIR].flatMap(folder => folder ? [resolve(folder)] : []), ...options.writes];
   try {
     // The job's payload inherits the launcher descriptors in this slice.
     // startBoundSlice publishes the new boundary before the payload enters.
@@ -424,6 +437,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       const childEnv = { ...env, [JOB_ENV]: attempt, NTS_TOOLING_SLICE: name };
       let start;
       try {
+        await disk.admitFolders(written, options.what, { report: say, signal: waiting.signal, reclaims: false });
         joint = measurement();
         start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id: attempt, report: say, signal: waiting.signal, forecast,
           commit: start => writeStarted(dir, { ...entry, ...start }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
@@ -503,7 +517,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 14;
+const LINE_STATUS_VERSION = 15;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -516,6 +530,12 @@ export type LineStatus = {
    */
   line: { id: string; what: string; rank: Priority; pid: number; arrived: string; waited_s: number; resumes: string | null }[];
   measurement_waiting: { id: string; what: string; rank: Priority; pid: number; waited_s: number | null }[];
+  /**
+   * The jobs and builds that wait for disk (disk-capacity.ts's `diskWaits`):
+   * the disk by its floor's mount, and its free bytes as the waiter last read
+   * them. Version 15 added it.
+   */
+  disk_waiting: { id: string; what: string; pid: number; waited_s: number; disk: string; free_bytes: number; floor_bytes: number }[];
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
     /** The growth still to come a start counts for it now (live-admission.ts's `countedJobGrowth`). Version 13 removed `nested_excess_bytes`. */
     sampled_peak_bytes: number | null; to_come_bytes: number;
@@ -625,6 +645,8 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     measurement_waiting: measurementWaiters(dir).filter(ticket => !memoryWaiters.has(ticket.owner.pid)).map(ticket => ({
       id: ticket.id, what: ticket.what ?? "measurement", rank: ticket.priority, pid: ticket.owner.pid,
       waited_s: ticket.arrived === undefined ? null : Math.max(0, (now - ticket.arrived) / 1000) })),
+    disk_waiting: new DiskCapacity({ env, host }).diskWaits().map(wait => ({ id: wait.id, what: wait.what, pid: wait.pid,
+      waited_s: Math.max(0, (now - Date.parse(wait.since)) / 1000), disk: wait.anchor ?? wait.mount ?? wait.path, free_bytes: wait.freeBytes, floor_bytes: wait.floorBytes })),
     started: started.map(({ job, charge }) => {
       const bytes = countedJobGrowth(job, host, charge ?? 0), pause = readDiskPauses(dir, job.id)[0];
       return { id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
@@ -661,6 +683,8 @@ export function describeStatus(status: LineStatus): string {
       + (waiter.resumes === null ? "" : `  (resumes ${waiter.resumes} after its disk wait, at its arrival ${clock(waiter.arrived)})`)),
     `  waiting for measurement CPUs (${status.measurement_waiting.length})${status.measurement_waiting.length ? ":" : ": none"}`,
     ...status.measurement_waiting.map(waiter => `    ${waiter.rank.padEnd(RANK_WIDTH)} ${waiter.waited_s === null ? "" : `waited ${Math.round(waiter.waited_s)} s  `}pid ${waiter.pid}  ${waiter.what}`),
+    `  waiting for disk (${status.disk_waiting.length})${status.disk_waiting.length ? ":" : ": none"}`,
+    ...status.disk_waiting.map(waiter => `    ${waiter.disk}: ${gib(waiter.free_bytes)} free, below its ${gib(waiter.floor_bytes)} floor  waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
     ...status.started.flatMap(job => [`    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
       + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `

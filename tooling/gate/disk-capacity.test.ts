@@ -141,6 +141,28 @@ test('below its floor reclamation runs once, then the job waits on statfs alone 
   assert.deepEqual(capacity.diskWaits(),[],'and removed once admitted');
 });
 
+test('a job that writes several folders waits for the disk below its floor alone, once, without reclaiming; on the other disk it starts at once',async t=>{
+  const {root,capacity,reclaims}=fixtureCapacity(t,'disk-folders',100*GiB);
+  const [job,data,tmp]=[join(root,'job'),join(root,'data'),join(root,'tmp')],free={[job]:100*GiB,[data]:39*GiB,[tmp]:GiB};
+  const mounts:Record<string,string>={[job]:'/',[data]:'/mnt/nts-data',[tmp]:'/tmp'};
+  // Three filesystems: the two that have a floor, each also read at its mount, and one with none.
+  capacity.host.disk=path=>{
+    const [folder,mount]=Object.entries(mounts).find(([folder,mount])=>path===mount||path.startsWith(folder))!;
+    return {freeBytes:free[folder]!,freeInodes:100,mount};
+  };
+  let reads=0;const reading=capacity.reading.bind(capacity);
+  capacity.reading=path=>{if(path.startsWith(data)&&++reads===4)free[data]=41*GiB;return reading(path);};
+  const seen:unknown[]=[];
+  const admit=(folders:string[])=>capacity.admitFolders(folders,'a count',{everyMs:1,reclaims:false,
+    report:line=>{if(line.includes(' waits for disk'))seen.push(...capacity.diskWaits().map(wait=>[wait.anchor,wait.freeBytes/GiB]));}});
+  await admit([job,tmp]);
+  assert.deepEqual([seen,reads],[[],0],'the control: no wait where every disk it writes has room, and none for a disk with no floor');
+  await admit([job,data,join(data,'target'),tmp]);
+  assert.deepEqual(seen,[['/mnt/nts-data',39]],'its one wait names the disk and what is free there');
+  assert.equal(reads,4,'the second folder on that disk is not read again');
+  assert.equal(reclaims(),0);
+});
+
 test('reclamation that brings free back above the floor admits without a wait',t=>{
   const {root,capacity,reclaims,free}=fixtureCapacity(t,'disk-reclaimed',30*GiB);
   free(20*GiB);
