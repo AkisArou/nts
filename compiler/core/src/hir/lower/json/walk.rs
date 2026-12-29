@@ -260,11 +260,20 @@ impl FuncBuilder<'_> {
         )
     }
 
-    /// Leave `text` as the walk's failure.
+    /// Leave `text` as the walk's failure, if it has none yet: the walk goes on
+    /// past one, and JavaScript throws the first.
     pub(super) fn json_fail_text(&mut self, text: &str, cx: &Cx) {
         let Some(state) = cx.walk else { return };
+        let first = self.json_number(0.0, cx);
+        let failure = self.json_slot(state, first, cx);
+        let failed = self.json_has_tag(failure, tags::STRING, cx);
+        let (fails, passes) = (self.new_block(), self.new_block());
+        self.json_branch(failed, (passes, Vec::new()), (fails, Vec::new()));
+        self.switch_to(fails);
         let message = self.json_constant(text, cx);
         self.json_state_set(state, 0.0, message, &cx.origin);
+        self.json_jump(passes, Vec::new());
+        self.switch_to(passes);
     }
 
     /// `text`, erased.
