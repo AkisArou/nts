@@ -50,3 +50,4 @@ The tool-written measurements and per-project facts are retained under
 ~/.cache/nts-scratch/759: comparison.json, the three arms' summary.json files,
 live-reuse-evidence.json and comment-byte-control.json. The named parent log
 is nts-759-compare-v2.log. The review note retains the exact launch conditions.
+Note (2026-12-29): raw measurements no longer kept.

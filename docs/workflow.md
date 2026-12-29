@@ -2527,20 +2527,28 @@ the tooling strict checker owns the source's type checking.
     folder's name; a pin or run the full check's state, `main` or `verified`
     names; a registered worktree; a folder a live process or unit uses,
     through any mount of its disk, or with a mount inside.
-  - **What cannot be read keeps the root.** Without GitHub's issues, the full
-    check's state or the worktrees, nothing in the roots they decide goes;
-    the pass names the root and the cause, and ends `INSTRUMENT`.
+  - **A cited folder stays until its evidence is copied.** Before a folder
+    goes, the pass looks for its path, or a run's bare name, in every file of
+    `main` outside `results/` and in every issue and comment. Each path cited
+    needs a row in `keep/index.tsv` for itself or a folder above it, whose
+    copy is there. Without one the folder stays, and every pass logs
+    `kept <folder>: <who> cites <path>, which keep/index.tsv does not list`.
+    Copying the path and adding its row lets the folder go.
+  - **What cannot be read keeps the root.** Without GitHub's issues and
+    comments, `main`'s text, `keep/index.tsv` or the worktrees, nothing goes;
+    without the full check's state, no pin or full-check run does. The pass
+    names the root and the cause, and ends `INSTRUMENT`.
   - **Links are never followed**, and an entry on another device or of
     another user keeps its folder by name. A folder is renamed to
     `.removing-<name>` before its files go, so a stopped removal leaves no
     half folder under its own name; the next pass finishes it.
-  - **Evidence goes to `~/.cache/nts-scratch/keep/`.** Citing a path does not
-    keep it. When a record, a page or an issue cites it, copy it to `keep/`
-    under its path relative to `~/.cache`, a large folder as one archive
-    beside that path (`tar | zstd -3 --long=27`, read back with `--long=27`).
-    Add its row to `keep/index.tsv` (old path, kept path, SHA-256, who cites
-    it) and its digest to `keep/SHA256SUMS`, and cite the kept path. A record that
-    cites the old path is resolved through that index and is not rewritten.
+  - **Evidence goes to `~/.cache/nts-scratch/keep/`.** When a record, a page
+    or an issue cites a path, copy it to `keep/` under its path relative to
+    `~/.cache`, a large folder as one archive beside that path
+    (`tar | zstd -3 --long=27`, read back with `--long=27`). Add its row to
+    `keep/index.tsv` (old path, kept path, SHA-256, who cites it) and its
+    digest to `keep/SHA256SUMS`, and cite the kept path. A record that cites
+    the old path is resolved through that index and is not rewritten.
   - **What it says.** Each pass logs every folder it removed with its size,
     age and rule. `node tooling/full-check/cleanup.ts --dry-run` prints what
     the next pass would remove. While the committed `CLEANUP_REMOVES` in
@@ -4064,8 +4072,8 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#fresh-start-11-06)).
 - **Scratch, runs and pins are cleaned by age** (12-29): whole folders past
   their root's days in `keep.json`, with the evidence copied to
-  `nts-scratch/keep/` first. It replaces the sweeps that proved from
-  citations what could go
+  `nts-scratch/keep/` first; a cited folder with no copy there stays. It
+  replaces the sweeps that proved from citations what could go
   ([log](records/notebooks/decisions-log.md#scratch-runs-and-pins-are-cleaned-by-age-12-29)).
   The count also stops an empty nts slice bound to no active unit and older
   than the count's hour, by name; every other red line stays report-only

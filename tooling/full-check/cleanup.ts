@@ -1,13 +1,14 @@
 // Cleanup by age (docs/workflow.md, The machine). keep.json's `aged` rows are
 // the only folders it looks in. Each folder directly inside one is a unit:
 // it goes whole once nothing inside it has changed for the row's days, or it
-// stays. A guard that cannot be read keeps everything in its root, by name.
+// stays. One that main or an issue still cites stays, by name, until keep/
+// holds what they cite. A guard that cannot be read keeps everything in its root.
 //
 //   node tooling/full-check/cleanup.ts [--dry-run]   path, size, age and rule of each folder it removes, or would
 import {spawnSync} from 'node:child_process';
-import {lstatSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync} from 'node:fs';
+import {existsSync,lstatSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {join,sep} from 'node:path';
+import {basename,dirname,join,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {assertNoUnitUsers} from '../gate/disk-reclamation.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
@@ -20,7 +21,8 @@ import {layout} from './layout.ts';
 /** The committed switch. While it is false every run is a dry run. */
 export const CLEANUP_REMOVES: boolean = true;
 
-const DAY = 86_400_000, GITHUB_LIMIT = 50_000;
+const DAY = 86_400_000;
+const COPIES = 'nts-scratch/keep/index.tsv';
 /** A unit is renamed to this before its files go, so a stopped removal never leaves a half folder under its own name. */
 const REMOVING = '.removing-';
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -32,6 +34,10 @@ export type Guards = {
   issues: () => ReadonlyMap<number, number | null>;
   /** The full check's state and the commits of main and verified, as text. */
   fullCheck: () => string;
+  /** The text of main's files and of every issue and comment, by who wrote it. */
+  citations: () => ReadonlyMap<string, string>;
+  /** The paths under ~/.cache that keep/index.tsv lists and whose copy is there. */
+  copied: () => ReadonlySet<string>;
   /** The paths of the repository's checked-out worktrees. */
   worktrees: () => readonly string[];
   /** Throws, naming the holder, while a live process or unit uses the folder or a mount is inside it. */
@@ -53,6 +59,25 @@ function named(name: string, rule: AgedRoot, guards: Guards, now: number): strin
     if (closed === undefined) return `GitHub knows no issue #${number}`;
     if (closed === null) return `issue #${number} is open`;
     if (now - closed < rule.days * DAY) return `issue #${number} closed less than ${rule.days} days ago`;
+  }
+  return null;
+}
+
+const literal = (text: string) => text.replace(/[^\w]/g, '\\$&');
+/** Who cites a path in `unit` that keep/ holds no copy of, or null. `unit` is
+ * relative to ~/.cache; a run is also cited by its bare name, with or without
+ * its time. A cited path that is not there stands for the folder it was in. */
+function cited(unit: string, cache: string, guards: Guards): string | null {
+  const name = basename(unit), folder = dirname(unit), run = /^(.+-[0-9a-f]{12})-(?:\d{8}T\d{6}Z|\d{13})/.exec(name) ?? /^\d{8}T\d{6}-\d+$/.exec(name);
+  const forms = [folder === '.' ? `(?<=(?<!/keep)/)${literal(name)}` : `(?<![\\w-]|keep/)${literal(unit)}`,
+    ...run ? [`(?<![\\w-]|keep/${literal(folder)}/)(?:${[...run].map(literal).join('|')})`] : []];
+  const mention = new RegExp(`(?:${forms.join('|')})(?![\\w-]|\\.\\w)((?:/[\\w.+@%=~-]+)*)`, 'g');
+  for (const [who, text] of guards.citations()) for (const [, inside] of text.matchAll(mention)) {
+    let path = unit + inside!.replace(/[./]+$/, '');
+    while (path !== unit && !lstatSync(join(cache, path), {throwIfNoEntry: false})) path = dirname(path);
+    let copy = path;
+    while (copy !== '.' && !guards.copied().has(copy)) copy = dirname(copy);
+    if (copy === '.') return `${who} cites ${path}, which keep/index.tsv does not list`;
   }
   return null;
 }
@@ -94,6 +119,8 @@ export function cleanup(cache: string, keep: Record<string, Keep>, guards: Guard
       if (!dryRun) for (const unit of units) if (unit.startsWith(REMOVING)) discard(join(root, unit));
       const worktrees = guards.worktrees();
       // Read before anything goes: a root whose guard is unreadable loses nothing.
+      guards.citations();
+      guards.copied();
       if (rule.names === 'issue') guards.issues();
       else if (rule.names === 'full-check') guards.fullCheck();
       for (const unit of units) {
@@ -104,6 +131,8 @@ export function cleanup(cache: string, keep: Record<string, Keep>, guards: Guard
         try {
           const old = settled(path, now - rule.days * DAY);
           if (!old) continue;
+          const citation = cited(join(name, unit), cache, guards);
+          if (citation) throw Error(citation);
           guards.assertUnused(path);
           if (!dryRun) {
             if (!settled(path, now - rule.days * DAY)) continue;
@@ -149,12 +178,27 @@ export function liveGuards(repo: string, cache: string): Guards {
     if (r.error || r.status !== 0) throw Error(`${command} ${args.slice(0, 3).join(' ')} failed: ${r.error?.message ?? r.stderr.trim()}`);
     return r.stdout;
   };
+  const github = <Row>(path: string, fields: string) => {
+    const rows = read('gh', ['api', '--paginate', `repos/{owner}/{repo}/${path}per_page=100`, '--jq', `.[] | {${fields}}`]).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as Row);
+    if (rows.length === 0) throw Error(`GitHub's list of ${path} is empty`);
+    return rows;
+  };
+  /** Issues and pull requests, which GitHub lists and numbers together. */
+  const issues = once(() => github<{number: number; closed_at: string | null; title: string; body: string | null}>('issues?state=all&', 'number, closed_at, title, body'));
   return {
-    issues: once(() => new Map(['issue', 'pr'].flatMap(kind => {
-      const rows = JSON.parse(read('gh', [kind, 'list', '--state', 'all', '--limit', String(GITHUB_LIMIT), '--json', 'number,closedAt'])) as {number: number; closedAt: string | null}[];
-      if (rows.length === 0 || rows.length === GITHUB_LIMIT) throw Error(`GitHub's ${kind} list is empty or cut short`);
-      return rows.map(row => [row.number, row.closedAt === null ? null : Date.parse(row.closedAt)] as const);
-    }))),
+    issues: once(() => new Map(issues().map(row => [row.number, row.closed_at === null ? null : Date.parse(row.closed_at)]))),
+    citations: once(() => {
+      const texts = new Map<string, string>(), add = (who: string, text: string) => texts.set(who, `${texts.get(who) ?? ''}${text}\n`);
+      // results/ is left out: those files are the measurements, and name the run that wrote them.
+      const main = 'refs/heads/main', lines = read('git', gitArguments(['grep', '-I', '-z', '-E', 'nts-|nts/|[0-9a-f]{12}|[0-9]T[0-9]{6}', main, '--', '.', ':(exclude)results']));
+      for (const [, who, text] of lines.matchAll(/^refs\/heads\/main:([^\0]*)\0([^\n]*)$/gm)) add(who!, text!);
+      if (texts.size === 0) throw Error('main has no text to read');
+      for (const row of issues()) add(`#${row.number}`, `${row.title}\n${row.body ?? ''}`);
+      for (const row of github<{issue_url: string; body: string | null}>('issues/comments?', 'issue_url, body')) add(`#${basename(row.issue_url)}`, row.body ?? '');
+      return texts;
+    }),
+    copied: once(() => new Set(readFileSync(join(cache, COPIES), 'utf8').split('\n').map(line => line.split('\t'))
+      .filter(([path, copy]) => path && copy && existsSync(join(cache, copy))).map(([path]) => path!.replace(/\/$/, '')))),
     fullCheck: once(() => readFileSync(layout(cache).state, 'utf8') + read('git', gitArguments(['rev-parse', 'refs/heads/main', 'refs/heads/verified']))),
     worktrees: once(() => read('git', gitArguments(['worktree', 'list', '--porcelain'])).split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice(9))),
     assertUnused: path => {

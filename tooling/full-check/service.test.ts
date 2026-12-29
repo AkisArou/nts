@@ -9373,7 +9373,7 @@ test("a stop when a held count probe is consumed keeps its evidence past the run
   // Four days on, past the runs' three: only the state's name keeps the run.
   const now = fs.lstatSync(retained).ctimeMs + 4 * 86_400_000, runs = { "nts-full-check/runs": readKeep()["nts-full-check/runs"]! };
   const aged = (fullCheck: () => string) => cleanup(dirname(paths.home), runs,
-    { issues: () => new Map(), worktrees: () => [], assertUnused: () => {}, fullCheck }, now, true).removed.map(row => row.path);
+    { issues: () => new Map(), citations: () => new Map(), copied: () => new Set(), worktrees: () => [], assertUnused: () => {}, fullCheck }, now, true).removed.map(row => row.path);
   assert.ok(aged(() => "").includes(retained), "the run is old enough to go");
   assert.ok(!aged(() => readFileSync(paths.state, "utf8")).includes(retained));
   assert.ok(existsSync(retained));

@@ -6921,6 +6921,12 @@ a folder. The decisions it supersedes are the sweep's (11-08, 11-09, 11-29,
 12-19), issue scratch retention (11-15, 11-27, 11-29, 12-01, 12-28) and raw
 cost retention (12-19), with the nightly disk census. The coordinator reviewed
 the first dry run before `CLEANUP_REMOVES` was set.
+
+The first pass removed some cited folders: the hand-made list of evidence to
+copy had left out citations of a whole folder and those in closed issues. So
+the cleanup itself now looks for a folder's name before it goes (#1874), and
+keeps and names one that is cited and not in `keep/index.tsv`. It proves
+nothing from a citation: a mention it cannot place keeps the whole folder.
 [Workflow](../../workflow.md#decisions)
 
 ## A weak alias class can contain a frame allocation (12-28)

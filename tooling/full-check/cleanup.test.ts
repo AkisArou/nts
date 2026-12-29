@@ -20,7 +20,7 @@ function fixture(t: TestContext, rule: AgedRoot = RULE) {
     return join(root, path);
   };
   const guards: Guards = { issues: () => new Map([[7, 0], [8, null], [9, lstatSync(root).ctimeMs + 10 * DAY], [99, 0]]),
-    fullCheck: () => "", worktrees: () => [], assertUnused: () => {} };
+    fullCheck: () => "", citations: () => new Map(), copied: () => new Set(), worktrees: () => [], assertUnused: () => {} };
   const keep: Record<string, Keep> = { "nts-scratch": rule };
   return { cache, root, file, guards, there: (unit: string) => existsSync(join(root, unit)),
     run: (dryRun: boolean, days = 15, changed: Partial<Guards> = {}) =>
@@ -72,9 +72,42 @@ test("a folder a live process uses stays, and its holder is named", t => {
   assert.ok(f.there("7-used/file"));
 });
 
+test("a cited folder stays and is named, until keep/ holds the path that is cited", t => {
+  const f = fixture(t);
+  for (const path of ["7/a/log", "7/b/log", "7-more/log", "99/log"]) f.file(path);
+  const run = (text: string, ...copied: string[]) => {
+    const { removed, lines } = f.run(true, 15, { citations: () => new Map([["docs/page.md", text]]), copied: () => new Set(copied) });
+    return [removed.map(row => row.path.slice(f.root.length + 1)).join(" "), lines.find(line => line.startsWith("kept "))];
+  };
+  const kept = (path: string) => ["7-more 99", `kept ~/.cache/nts-scratch/7: docs/page.md cites nts-scratch/${path}, which keep/index.tsv does not list`];
+  const all = ["7 7-more 99", undefined];
+  // The whole folder, a path in it, a list or a pattern of paths, and one that is not there.
+  for (const text of ["~/.cache/nts-scratch/7: the logs.", "/mnt/nts-data/nts-scratch/7.", "nts-scratch/7/...", "nts-scratch/7/{a,b}/log", "`nts-scratch/7/*/log`", "nts-scratch/7/c/log"]) assert.deepEqual(run(text), kept("7"));
+  assert.deepEqual(run("$HOME/.cache/nts-scratch/7/a/log."), kept("7/a/log"));
+  // A copy of one cited path does not stand for another, nor for the whole folder.
+  assert.deepEqual(run("nts-scratch/7/a/log nts-scratch/7/b/log", "nts-scratch/7/a"), kept("7/b/log"));
+  assert.deepEqual(run("nts-scratch/7", "nts-scratch/7/a/log", "nts-scratch/7/b/log"), kept("7"));
+  for (const text of ["nts-scratch/7/a/log", "nts-scratch/7/", "nts-scratch/7/..."]) assert.deepEqual(run(text, "nts-scratch/7"), all);
+  for (const text of ["nts-scratch/77", "nts-scratch/7-other", "nts-scratch/7.tar.zst", "~/.cache/nts-scratch/keep/nts-scratch/7/a/log", "issue 7"]) assert.deepEqual(run(text), all);
+});
+
+test("a run is cited by its bare name, with or without its time", t => {
+  const f = fixture(t, { kind: "aged", days: 14, why: "fixture" });
+  const one = "wide-93bdc5ecd4bd-20261204T000758Z", two = "wide-93bdc5ecd4bd-20261205T000000Z", gate = "20261204T000758-42";
+  for (const unit of [one, two, gate]) f.file(`${unit}/log`);
+  const stays = (text: string) => {
+    const gone = f.run(true, 15, { citations: () => new Map([["#1380", text]]) }).removed.map(row => row.path.slice(f.root.length + 1));
+    return [one, two, gate].filter(unit => !gone.includes(unit));
+  };
+  assert.deepEqual(stays(`run ${one}, step 3`), [one]);
+  assert.deepEqual(stays("run wide-93bdc5ecd4bd…"), [one, two]);
+  assert.deepEqual(stays(`${gate}/summary.json`), [gate]);
+  assert.deepEqual(stays(`core-${one} keep/nts-scratch/${one} at 93bdc5ecd4bd`), []);
+});
+
 test("a guard that cannot be read keeps everything in its root, by name", t => {
   const unread = () => { throw Error("GitHub is unreachable"); };
-  for (const guard of ["issues", "worktrees"] as const) {
+  for (const guard of ["issues", "worktrees", "citations", "copied"] as const) {
     const f = fixture(t);
     f.file("7/file"); f.file("notes/file");
     const result = f.run(false, 15, { [guard]: unread });
