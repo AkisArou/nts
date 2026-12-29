@@ -365,6 +365,7 @@ function cargoCache(target:string):boolean{
 const cargoProfileDirectories=new Set(['.fingerprint','build','deps','examples','incremental']);
 const cargoProfileLock=/^\.cargo-(?:[a-z]+-)*lock$/;
 const cargoFingerprint=/^.+-[a-f0-9]{16}$/;
+const cargoUnit=/^[a-f0-9]{16}$/;
 const cargoReceipt=/^(?:bin|lib|test-bin|test-lib|build-script|run-build-script)-[\w-]+$/;
 
 function readOutputFile(path:string,maxBytes:number):string|undefined{
@@ -380,18 +381,24 @@ function readOutputFile(path:string,maxBytes:number):string|undefined{
   }finally{closeSync(fd);}
 }
 
+/** The folders of a profile that hold fingerprint receipts: `.fingerprint/<package>-<hash>`,
+ * and since Cargo 1.100 `build/<package>/<hash>/fingerprint`. A profile both built in has both. */
+function cargoReceiptDirectories(profile:string):string[]{
+  const directories=(path:string,name?:RegExp)=>outputEntries(path)
+    .filter(entry=>entry.isDirectory()&&(!name||name.test(entry.name))).map(entry=>join(path,entry.name));
+  return [...directories(join(profile,'.fingerprint'),cargoFingerprint),
+    ...directories(join(profile,'build')).flatMap(unit=>directories(unit,cargoUnit)).map(unit=>join(unit,'fingerprint'))];
+}
+
 /** Cargo can reuse a target directory nts created before it could tag it.
  * Require its physical profile lock and fingerprint receipts. */
 function cargoProfileLayout(host:HostObservations,path:string):boolean{
   removableDisk(host,path);
   const entries=outputEntries(path);
-  if(!entries.some(entry=>entry.name==='.cargo-lock'&&entry.isFile())||
-    !entries.some(entry=>entry.name==='.fingerprint'&&entry.isDirectory()))return false;
-  const fingerprint=join(path,'.fingerprint'),artifacts=new Set<string>();
+  if(!entries.some(entry=>entry.name==='.cargo-lock'&&entry.isFile()))return false;
+  const artifacts=new Set<string>();
   let proven=false;
-  for(const entry of outputEntries(fingerprint)){
-    if(!entry.isDirectory()||!cargoFingerprint.test(entry.name))continue;
-    const directory=join(fingerprint,entry.name);
+  for(const directory of cargoReceiptDirectories(path)){
     for(const receipt of outputEntries(directory)){
       if(!receipt.isFile()||!cargoReceipt.test(receipt.name))continue;
       const digest=readOutputFile(join(directory,receipt.name),16);

@@ -223,6 +223,31 @@ test('below-floor proof reclaims tagless free and detached held Cargo output bef
   assert.equal(f.s.git(['branch','--show-current'],newer),'1612');
 });
 
+test('a tagless profile is Cargo output by receipts in either place Cargo writes them, or in both, and by nothing else',t=>{
+  const unit='build/collector-fixture/0123456789abcdef/fingerprint';
+  for(const [layout,removed] of [['.fingerprint',true],['build',true],['both',true],['neither',false],['linked unit',false]] as const){
+    const f=fixture(t),tree=f.tree('1'),profile=taglessProfile(f,join(tree,'target/release'),16*GiB);
+    const old=join(profile,'.fingerprint',fingerprintName),current=join(profile,unit);
+    // Cargo's own folders, without a receipt in them.
+    for(const name of ['deps','examples','incremental','build/collector-fixture/fedcba9876543210/out'])mkdirSync(join(profile,name),{recursive:true});
+    if(layout==='build'||layout==='linked unit'){
+      mkdirSync(dirname(current),{recursive:true});
+      const outside=join(f.s.dir,'outside-receipts');
+      renameSync(old,layout==='build'?current:outside);rmSync(dirname(old),{recursive:true});
+      if(layout==='linked unit')symlinkSync(outside,current);
+    }
+    if(layout==='both'){
+      mkdirSync(current,{recursive:true});
+      for(const suffix of ['','.json'])writeFileSync(join(current,'bin-second'+suffix),readFileSync(join(old,receiptName+suffix)));
+      writeFileSync(join(profile,'second'),'built by the other Cargo');
+    }
+    if(layout==='neither')rmSync(old,{recursive:true});
+    const report=reclaimDisk(f.options);
+    assert.equal(existsSync(profile),!removed,layout+': '+JSON.stringify(report));
+    if(!removed)assert.match(report.kept.find(row=>row.root===profile)?.reason??'',/no proven Cargo profile layout/);
+  }
+});
+
 for(const guard of ['missing lock','linked lock','linked fingerprint','mounted fingerprint','empty fingerprint','missing receipt','unknown profile file','changed profile','lock removed before detach'] as const){
   test('tagless Cargo profile is retained with '+guard,t=>{
     const f=fixture(t),tree=f.tree('1'),profile=taglessProfile(f,join(tree,'target/release'),16*GiB,
