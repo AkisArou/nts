@@ -25,6 +25,9 @@ pub(super) enum Exit {
     /// then leave rather than come back.
     Finally(NodeId),
     Iterator(iterator_close::Action),
+    /// A generator walked here, which a way out closes
+    /// ([`super::generator_iteration::GeneratorClose`]).
+    Generator(super::generator_iteration::GeneratorClose),
 }
 
 /// One `await` inside a `try`, whose rejection is an edge into the handler.
@@ -197,7 +200,9 @@ impl FuncBuilder<'_> {
         if let Some(at) = caught_at {
             let mut target = match &self.exits[at] {
                 Exit::Handler(frame) => frame.block,
-                Exit::Finally(_) | Exit::Iterator(_) => unreachable!("rposition found a handler"),
+                Exit::Finally(_) | Exit::Iterator(_) | Exit::Generator(_) => {
+                    unreachable!("rposition found a handler")
+                }
             };
             if target.is_none() {
                 let block = self.new_block();
@@ -625,6 +630,7 @@ impl FuncBuilder<'_> {
             let lowered = match &above[0] {
                 Exit::Finally(body) => self.lower_statement(*body),
                 Exit::Iterator(action) => self.close_iterator(*action, pending_throw),
+                Exit::Generator(close) => self.close_walked_generator(close, pending_throw),
                 Exit::Handler(_) => unreachable!("skipped above"),
             };
             self.exits.extend(above);

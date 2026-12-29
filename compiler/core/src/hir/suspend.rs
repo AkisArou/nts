@@ -68,7 +68,16 @@ use super::{
 };
 
 /// Fixed frame fields, before the parameters.
-const FIELD_STATE: u32 = 0;
+///
+/// `state` is where the resumption continues: `0` is the start, `k` the
+/// suspension numbered `k`, and `-1` finished. A **generator closed while
+/// suspended** at `k` has `-(k + 1)` written here before it is resumed
+/// (`IteratorClose`, `return()`), clear of `-1`: the dispatch sends it to the
+/// same landing, where a `yield` whose value is read answers `true` --
+/// resumed to return -- and the body leaves through its `finally`s. A `yield`
+/// with nothing to run on the way out reads no value, and its state falls to
+/// the finished block.
+pub const FIELD_STATE: u32 = 0;
 const FIELD_RESULT: u32 = 1;
 const FIELD_AWAITED: u32 = 2;
 const FIXED_FIELDS: u32 = 3;
@@ -1534,6 +1543,7 @@ fn resume_function(
             // a property of the function the moment `await` and `yield` could
             // appear in the same body.
             if matches!(build.values[awaited.0 as usize].kind, OpKind::Yield { .. }) {
+                read_returning(&mut build, frame, awaited, slot_of);
                 from = op + 1;
                 continue;
             }
@@ -1594,7 +1604,8 @@ fn resume_function(
         }
     }
 
-    let mut blocks = dispatch_chain(&mut build, frame, &resume_at, mode);
+    let returning = returning_states(func, points);
+    let mut blocks = dispatch_chain(&mut build, frame, &resume_at, &returning, mode);
     if shared_exit {
         blocks.push(rejection_exit(&mut build, frame, mode));
     }
@@ -1847,7 +1858,8 @@ fn segment_layout(
         OpKind::Await { rejects_to, .. } => 2 + usize::from(rejects_to.is_some()),
         _ => 1,
     };
-    let base = u32::try_from(points.len() + 2 + usize::from(shared_exit)).unwrap_or(0);
+    let returning = returning_states(func, points).len();
+    let base = u32::try_from(points.len() + 2 + returning + usize::from(shared_exit)).unwrap_or(0);
     let mut starts = Vec::new();
     let mut count = 0u32;
     for index in 0..func.blocks.len() {
@@ -2136,6 +2148,53 @@ fn read_by_unerasing(payload: &HirType) -> bool {
 
 /// The landing of an `await` of a value in hand: the `await` becomes that
 /// value, read back out of the frame slot its definition was stored in.
+/// The states a closed generator resumes into: each `yield` whose value -- was
+/// it resumed to return? -- the body reads. Numbered as the dispatch numbers
+/// them, the first suspension being state 1.
+fn returning_states(func: &Func, points: &[(usize, usize, ValueId)]) -> Vec<usize> {
+    points
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, value))| {
+            let op = &func.values[value.0 as usize];
+            matches!(op.kind, OpKind::Yield { .. }) && op.ty == HirType::Bool
+        })
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
+/// A `yield`'s value where it lands: whether this resumption closes the
+/// generator, which a negative `state` says (see [`FIELD_STATE`]). Nothing is
+/// written where the body does not read it.
+fn read_returning(
+    build: &mut Build,
+    frame: ValueId,
+    landed: ValueId,
+    slot_of: &rustc_hash::FxHashMap<ValueId, u32>,
+) {
+    if build.values[landed.0 as usize].ty != HirType::Bool {
+        return;
+    }
+    let state = build.get(
+        frame,
+        FIELD_STATE,
+        HirType::Int {
+            bits: 32,
+            signed: true,
+        },
+    );
+    let zero = build.constant(0);
+    build.values[landed.0 as usize].kind = OpKind::Binary {
+        op: super::BinOp::Lt,
+        lhs: state,
+        rhs: zero,
+    };
+    build.ops.push(landed);
+    if let Some(slot) = slot_of.get(&landed).copied() {
+        build.set(frame, slot, landed);
+    }
+}
+
 fn read_in_hand(
     build: &mut Build,
     frame: ValueId,
@@ -2323,6 +2382,7 @@ fn dispatch_chain(
     build: &mut Build,
     frame: ValueId,
     resume_at: &[super::BlockId],
+    returning: &[usize],
     mode: Mode,
 ) -> Vec<super::Block> {
     let state = build.get(
@@ -2333,9 +2393,20 @@ fn dispatch_chain(
             signed: true,
         },
     );
+    // Each state's own test, then a closed one's (`-(k + 1)`) for each `yield` that
+    // reads whether it was resumed to return: both land in one place.
+    let tests = resume_at
+        .iter()
+        .enumerate()
+        .map(|(which, target)| (i64::try_from(which).unwrap_or(0), *target))
+        .chain(
+            returning
+                .iter()
+                .map(|which| (-1 - i64::try_from(*which).unwrap_or(0), resume_at[*which])),
+        );
     let mut blocks = Vec::new();
-    for (which, target) in resume_at.iter().enumerate() {
-        let marker = build.constant(i64::try_from(which).unwrap_or(0));
+    for (which, (marker, target)) in tests.enumerate() {
+        let marker = build.constant(marker);
         let same = build.push(
             OpKind::Binary {
                 op: super::BinOp::Eq,
@@ -2349,14 +2420,15 @@ fn dispatch_chain(
             ops: std::mem::take(&mut build.ops),
             terminator: Terminator::Branch {
                 cond: same,
-                then_target: *target,
+                then_target: target,
                 then_args: Vec::new(),
                 else_target: super::BlockId(u32::try_from(which + 1).unwrap_or(0)),
                 else_args: Vec::new(),
             },
         });
     }
-    // The only state outside the suspension markers is completed (-1).
+    // Outside the markers: completed (-1), or closed at a `yield` that runs
+    // nothing on the way out, which finishes here.
     // Async functions are resumed by a single pending reaction, whereas a
     // generator can be stepped any number of times after completion.
     let terminator = match mode {

@@ -661,7 +661,7 @@ fn refuse_optional_projection(
     name
 }
 
-fn refuse_slot_calls(program: &mut Program, refused: &BTreeMap<u32, String>) {
+pub(super) fn refuse_slot_calls(program: &mut Program, refused: &BTreeMap<u32, String>) {
     if refused.is_empty() {
         return;
     }

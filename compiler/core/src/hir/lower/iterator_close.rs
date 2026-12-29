@@ -347,8 +347,23 @@ impl FuncBuilder<'_> {
             }
         }
         self.raising_calls.extend(handled);
+        self.lower_closing_body(at, Exit::Iterator(Action { at, iterator }), depth, lower)
+    }
+
+    /// A walk's body with `exit` -- what closes the walk's iterator or
+    /// generator -- on the stack, and a handler inside it: a raising call or a
+    /// rejected `await` in the body reaches only the innermost handler
+    /// (`emit_the_raise_test`, `record_rejection`), which throws again on the
+    /// way out through `exit`, so the walk is closed before the throw goes on.
+    pub(super) fn lower_closing_body(
+        &mut self,
+        at: NodeId,
+        exit: Exit,
+        depth: usize,
+        lower: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
         let entry = self.bindings.clone();
-        self.exits.push(Exit::Iterator(Action { at, iterator }));
+        self.exits.push(exit);
         self.breakables[depth].continues_at = self.exits.len();
         self.exits.push(Exit::Handler(Handler {
             block: None,
@@ -388,15 +403,25 @@ impl FuncBuilder<'_> {
         if pending.is_none() {
             return self.iterator_return(action, true);
         }
-        // The original throw wins over GetMethod, defaults, the call and its
-        // result. Catch that secondary completion; the outer payload stays SSA.
+        self.close_discarding(action.at, |this| this.iterator_return(action, false))
+    }
+
+    /// Close on the way out of a `throw`: the original throw wins over anything
+    /// the close raises -- for an iterator, `GetMethod`, defaults, the call and its
+    /// result; for a generator, the `finally`s it runs. That secondary
+    /// completion is caught here; the outer payload stays SSA.
+    pub(super) fn close_discarding(
+        &mut self,
+        at: NodeId,
+        close: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
         let entry = self.bindings.clone();
         self.exits.push(Exit::Handler(Handler {
             block: None,
             edges: Vec::new(),
             rejections: Vec::new(),
         }));
-        let closed = self.iterator_return(action, false);
+        let closed = close(self);
         let Some(Exit::Handler(frame)) = self.exits.pop() else {
             unreachable!("pushed above")
         };
@@ -409,7 +434,7 @@ impl FuncBuilder<'_> {
             });
         }
         if let Some(handler) = frame.block {
-            let origin = self.origin(action.at);
+            let origin = self.origin(at);
             self.lower_arm(|this| {
                 this.open_handler(handler, &frame, &entry, &origin);
                 this.switch_to(handler);

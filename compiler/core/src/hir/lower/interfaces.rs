@@ -1448,18 +1448,21 @@ pub(super) fn declare_interface_methods(
         .map(|(at, func)| (func.name.as_str(), at))
         .collect();
     let mut bodies = rustc_hash::FxHashMap::default();
+    let mut entries: rustc_hash::FxHashMap<u32, Vec<usize>> = rustc_hash::FxHashMap::default();
     for layout in layout_collector.layouts() {
         for (&slot, entry) in &layout.methods {
             if let Some(at) = by_name.get(entry.as_str())
                 && !program.funcs[*at].abstract_declaration
             {
                 bodies.entry(slot).or_insert(*at);
+                entries.entry(slot).or_default().push(*at);
             }
         }
     }
     let existing_layouts = layout_collector.layouts().len();
     builder.layouts = BuilderLayouts::Collected(std::mem::take(layout_collector));
     let mut declare: Vec<Func> = Vec::new();
+    let mut refused_slots = std::collections::BTreeMap::new();
     let mut slots: Vec<_> = hierarchy.slots.iter().collect();
     slots.sort_unstable_by_key(|(_, slot)| **slot);
     for ((root, member, raising), slot) in slots {
@@ -1506,6 +1509,31 @@ pub(super) fn declare_interface_methods(
             ));
             continue;
         };
+        if let Some(position) = rest_position(builder, *root, member)
+            && let Some(&at) = entries
+                .get(slot)
+                .into_iter()
+                .flatten()
+                .find(|&&at| !takes_the_rest_at(&program.funcs[at], position))
+        {
+            let reason = format!(
+                "an interface method with a rest parameter, implemented by `{}` without one: \
+                 a call packs its rest arguments into one array, and this implementation takes \
+                 them one by one",
+                program.funcs[at].name
+            );
+            let mut names = vec![(*slot, declared)];
+            if let Some(raising) = hierarchy.slots.get(&(*root, member.clone(), true)) {
+                names.push((*raising, format!("{}{RAISING_SUFFIX}", names[0].1)));
+            }
+            for (slot, name) in names {
+                refused_slots.insert(slot, name.clone());
+                program
+                    .uncompiled
+                    .push(crate::hir::Uncompiled::refused(name, reason.clone()));
+            }
+            continue;
+        }
         let shell =
             self::declaration(builder, *root, member, body, &declared).unwrap_or_else(|| {
                 declaration_shell(
@@ -1517,6 +1545,9 @@ pub(super) fn declare_interface_methods(
         declare.push(shell);
     }
     // Sorted, so one compiler on one input emits them in one order.
+    // A call through a refused slot names it directly, so the cascade
+    // refuses its callers by name as it does any refused callee.
+    super::virtual_returns::refuse_slot_calls(program, &refused_slots);
     declare.sort_by(|a, b| a.name.cmp(&b.name));
     program.funcs.extend(declare);
     let added = builder.layouts.split_off(existing_layouts);
@@ -1525,6 +1556,29 @@ pub(super) fn declare_interface_methods(
     (*layout_collector, ()) = std::mem::take(layout_collector).with_program(program, |program| {
         record_unimplemented_interfaces(hierarchy, program);
     });
+}
+
+/// Where the interface's signature for `member` declares a rest parameter: a
+/// call through the interface packs the arguments from there into one array
+/// (`...[value]: [] | [TNext]` is `Iterator`'s `next`).
+fn rest_position(builder: &FuncBuilder, root: TypeId, member: &super::MemberKey) -> Option<usize> {
+    let property = property(builder.snapshot, root, &member.key)?;
+    signature(builder.snapshot, property.ty)?
+        .parameters
+        .iter()
+        .position(|parameter| parameter.rest)
+}
+
+/// Whether an implementation receives a call's packed rest arguments: it
+/// declares the parameters before the rest and then the rest itself, an
+/// array. One that declares fewer, or takes positions where the rest is,
+/// would read the array as its first argument -- so the slot is refused.
+fn takes_the_rest_at(implementation: &super::Func, position: usize) -> bool {
+    implementation.params.len() == position + 2
+        && matches!(
+            implementation.params[position + 1].ty,
+            HirType::Managed(ManagedType::Array(_))
+        )
 }
 
 /// A contextual literal can allocate the interface's own layout and give a

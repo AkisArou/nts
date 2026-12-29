@@ -50,10 +50,10 @@
 // async generator` before that and this row never saw them. So this row's
 // corpus did not grow; the refusal in front of it moved.
 //
-// The synchronous arms below are kept because they are the smaller reproduction
-// and the machinery is shared, and the asynchronous pair beside them is the
-// shape that actually occurs. Both split the same way: exhaustion agrees, the
-// `break` does not.
+// Since #1857 a synchronous generator is closed when its walk is left, so the
+// refusal now covers only `async function*`, and the synchronous arms below
+// compile and agree with node. The asynchronous pair is the shape that occurs,
+// and it still splits: exhaustion would agree, the `break` would not.
 
 let closed = 0;
 

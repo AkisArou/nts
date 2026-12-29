@@ -1868,6 +1868,11 @@ impl FuncBuilder<'_> {
                 this.bind_head(id, &head, &element_symbols, values)?;
                 this.lower_statement(body)
             })?;
+        } else if let Some(close) = Self::generator_close_of(&walk, id) {
+            self.lower_generator_body(close, record.depth, |this| {
+                this.bind_head(id, &head, &element_symbols, values)?;
+                this.lower_statement(body)
+            })?;
         } else {
             self.bind_head(id, &head, &element_symbols, values)?;
             self.lower_statement(body)?;

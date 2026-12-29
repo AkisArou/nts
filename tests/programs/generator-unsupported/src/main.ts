@@ -1,4 +1,4 @@
-// Generators, and the three things a `function*` is still refused for.
+// Generators, and the two things a `function*` is still refused for.
 //
 // Its own fixture rather than a corner of `tests/programs/unsupported`, because that
 // one asserts every export in it is refused *by the lowering*. These are
@@ -28,14 +28,10 @@ export function yieldValue(n: number): number {
   return total;
 }
 
-// A `finally` that spans a `yield`, which is **iterator closing**.
-//
-// A `for...of` left by `break` or `return` calls `gen.return()` on the way out,
-// which resumes the generator inside its `try` so the `finally` runs. Nothing
-// here does that: an abandoned walk stops calling the resumption and the frame
-// sits at whatever state it stopped in.
-//
-// This was a wrong answer that ran, and the fixture is the shape that found it.
+// A `finally` that spans a `yield`, which is **iterator closing**: a `for...of`
+// left by `break` or `return` calls `gen.return()` on the way out, which
+// resumes the generator inside its `try` so the `finally` runs. It was a wrong
+// answer that ran, then a refusal, and since #1857 it compiles and agrees.
 let closedTimes = 0;
 
 function* guarded(n: number): Generator<number, void, unknown> {

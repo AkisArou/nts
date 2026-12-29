@@ -1164,6 +1164,7 @@ impl FuncBuilder<'_> {
     ) -> Result<(), Diagnostic> {
         let walk = self.walk_of(pattern, value, None, 1)?;
         let origin = self.origin(pattern);
+        let mut done = None;
         for element in self.children(pattern) {
             // An assignment pattern's elision, `[,] = gen`, is a step that
             // keeps nothing, as a binding's empty element is.
@@ -1188,7 +1189,8 @@ impl FuncBuilder<'_> {
             // **The step comes first and happens for every element**, which is the whole of what
             // an elision means here: the specification steps the iterator and throws the value
             // away, and the body's `throw` is what that step is for.
-            let (_cursor, _done) = self.protocol_step(pattern, &walk, &origin)?;
+            let (_cursor, stepped) = self.protocol_step(pattern, &walk, &origin)?;
+            done = Some(stepped);
             if parts.is_empty() {
                 continue;
             }
@@ -1196,6 +1198,34 @@ impl FuncBuilder<'_> {
                 element,
                 "a name bound from a pattern over a generator, whose element would have to be                  `undefined` where the iterator is done and has no room for one",
             ));
+        }
+        // **A pattern that ends before the generator does closes it**: the
+        // iterator record is not done, so `IteratorClose` runs, and the
+        // generator's `finally`s with it. One the last step finished is left.
+        if let Some(close) = Self::generator_close_of(&walk, pattern) {
+            match done {
+                None => {
+                    self.close_generator(&close, &origin);
+                }
+                Some(done) => {
+                    let closing = self.new_block();
+                    let after = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: done,
+                        then_target: after,
+                        then_args: Vec::new(),
+                        else_target: closing,
+                        else_args: Vec::new(),
+                    });
+                    self.switch_to(closing);
+                    self.close_generator(&close, &origin);
+                    self.terminate(Terminator::Jump {
+                        target: after,
+                        args: Vec::new(),
+                    });
+                    self.switch_to(after);
+                }
+            }
         }
         Ok(())
     }

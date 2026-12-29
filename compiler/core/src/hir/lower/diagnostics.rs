@@ -959,34 +959,35 @@ fn contains_a_cycle(snapshot: &SemanticSnapshot, ty: TypeId, path: &mut Vec<Type
 ///   to survive being resumed from both a consumer and an awaited promise.
 /// - `for await` is a loop whose *iteration protocol* suspends, so the
 ///   suspension points are inside machinery the source never wrote.
-/// - A `finally` that spans a **`yield`** is iterator closing: a `for...of`
-///   left by `break` calls `gen.return()`, which resumes the generator inside
-///   its `try` and runs the `finally`. Nothing here does that -- an abandoned
-///   walk simply stops calling the resumption.
+/// - A `finally` that spans a **`yield`** of an async generator is iterator
+///   closing through that generator's own protocol: a `for await` left by
+///   `break` awaits `gen.return()`, which nothing here builds. A synchronous
+///   generator is closed (`FuncBuilder::close_generator`).
 ///
 /// A `finally` that spans an `await` is **not** on this list any more: a
 /// rejection is an edge into a handler, and `lower_unguarded` synthesises the
 /// handler a `try`/`finally` never wrote.
 pub(super) fn refused_by_name(snapshot: &SemanticSnapshot, id: NodeId) -> Option<&'static str> {
-    snapshot.nodes.get(id.0 as usize)?;
+    let modifiers = snapshot.nodes.get(id.0 as usize)?.modifiers;
+    let asynchronous_generator = modifiers
+        .contains(nts_semantic_schema::DeclarationModifiers::ASYNC)
+        && modifiers.contains(nts_semantic_schema::DeclarationModifiers::GENERATOR);
     let mut found = None;
     walk(snapshot, id, &mut |child| {
         if found.is_some() {
             return;
         }
         let kind = kind_at(snapshot, child);
-        // The same for a `yield`, and it is **iterator closing**: a `for...of`
-        // left by `break` or `return` calls `gen.return()` on the way out,
-        // which resumes the generator inside its `try` and runs the `finally`.
-        // Nothing here does that -- an abandoned walk simply stops calling the
-        // resumption, and the frame sits at whatever state it stopped in.
-        //
-        // Measured rather than assumed, and it was a wrong answer that ran:
-        // a generator whose `finally` incremented a module-scope counter
-        // disagreed with node on **26 of 29 cases** the moment the walk had a
-        // `break` in it. The refusal is at the `try` because that is the only
-        // place that can see the question; the loop that abandons it is in
-        // another function.
+        // The same for a `yield` of an async generator, and it is **iterator
+        // closing**: a `for await` left by `break` or `return` awaits
+        // `gen.return()` on the way out, which resumes the generator inside its
+        // `try` and runs the `finally`. A synchronous generator is closed by the
+        // walk (`FuncBuilder::close_generator`); an async one's close is a
+        // promise step nothing here builds, so an abandoned walk would leave the
+        // `finally` unrun -- measured once as 26 of 29 cases disagreeing with
+        // node. The refusal is at the `try` because that is the only place that
+        // can see the question; the loop that abandons it is in another
+        // function.
         //
         // A `catch` that spans a `yield` is **not** refused, and that is
         // measured too: 29 of 29 agree. The `await` rule refuses one because a
@@ -994,7 +995,8 @@ pub(super) fn refused_by_name(snapshot: &SemanticSnapshot, id: NodeId) -> Option
         // nothing resumes a generator with a failure -- a `throw` in the body
         // and the handler that catches it are both in the resumption, in
         // blocks the split preserved.
-        if kind == Some(syntax::TRY_STATEMENT)
+        if asynchronous_generator
+            && kind == Some(syntax::TRY_STATEMENT)
             && has_finally(snapshot, child)
             && contains_kind(snapshot, child, syntax::YIELD_EXPRESSION)
         {

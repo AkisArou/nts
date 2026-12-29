@@ -1700,6 +1700,38 @@ impl FuncBuilder<'_> {
             .any(|exit| matches!(exit, Exit::Handler(_)))
     }
 
+    /// Whether a `try` in this function would catch a throw from here: a
+    /// handler other than the one a walk pushes over its body to close what it
+    /// walks ([`Self::lower_closing_body`]), which rethrows once it has.
+    pub(super) fn a_try_in_this_function_would_catch(&self) -> bool {
+        self.exits
+            .iter()
+            .enumerate()
+            .any(|(at, exit)| matches!(exit, Exit::Handler(_)) && self.closes_at(at).is_none())
+    }
+
+    /// Whether a throw from here would close a walk in this function, and the
+    /// close runs code: an iterator's `return()`, or a generator's `finally`
+    /// ([`Self::closing_runs_code`]). A generator whose close runs nothing loses
+    /// nothing to a throw that ends the program.
+    pub(super) fn a_walk_closed_from_here_runs_code(&self) -> bool {
+        (0..self.exits.len()).any(|at| match self.closes_at(at) {
+            Some(Exit::Generator(close)) => self.closing_runs_code(close.frame),
+            Some(_) => true,
+            None => false,
+        })
+    }
+
+    /// The walk whose closing handler is the exit at `at`, if it is one.
+    fn closes_at(&self, at: usize) -> Option<&Exit> {
+        if !matches!(self.exits.get(at), Some(Exit::Handler(_))) {
+            return None;
+        }
+        at.checked_sub(1)
+            .map(|before| &self.exits[before])
+            .filter(|exit| matches!(exit, Exit::Iterator(_) | Exit::Generator(_)))
+    }
+
     /// The test itself, given an origin: the half a body this compiler *builds*
     /// needs, where there is no call node to ask about.
     ///
@@ -1755,7 +1787,9 @@ impl FuncBuilder<'_> {
             let thrown = self.runtime_call("nts_raise_take", Vec::new(), HirType::Erased, origin);
             let mut target = match &self.exits[at] {
                 Exit::Handler(frame) => frame.block,
-                Exit::Finally(_) | Exit::Iterator(_) => unreachable!("rposition found a handler"),
+                Exit::Finally(_) | Exit::Iterator(_) | Exit::Generator(_) => {
+                    unreachable!("rposition found a handler")
+                }
             };
             if target.is_none() {
                 let block = self.new_block();

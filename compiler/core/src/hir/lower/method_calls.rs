@@ -919,6 +919,29 @@ impl FuncBuilder<'_> {
             .called_member_name(member)
             .ok_or_else(|| self.unsupported(member, "a computed method name"))?;
         let key = self.required_access_key(id, &member_name)?;
+        // **A generator can be the receiver, and its frame fills no interface
+        // slot.** A generator is assignable to `Iterator<T>` and to any
+        // interface declaring its `next`, `return` or `throw`, and a frame is
+        // stepped and closed at the generator's own slot: through the
+        // interface the call found no entry, and `g.return?.()` on a started
+        // generator skipped its `finally`. Refused by name until the slot has
+        // one calling convention a frame adapts to.
+        if matches!(member_name.as_str(), "next" | "return" | "throw")
+            && self.hierarchy.generator_slot.is_some()
+            && self.hierarchy.faces.contains(&type_id)
+            && self
+                .generator_element_of(&HirType::Managed(ManagedType::Object(type_id)))
+                .is_none()
+        {
+            return Err(self.unsupported(
+                member,
+                &format!(
+                    "a `{member_name}` call through an interface in a program with generators -- \
+                     a generator held as the interface does not fill its slots, so the call \
+                     cannot reach one"
+                ),
+            ));
+        }
         if let Some(contract) = self.projected_callable(type_id, &key) {
             let object = self
                 .children(id)
@@ -942,6 +965,14 @@ impl FuncBuilder<'_> {
                 .is_some()
         {
             return self.generator_next(id, receiver, member, arguments);
+        }
+        // `g.return(v)`: close it, as leaving a walk of it early does.
+        if member_name == "return"
+            && self
+                .generator_element_of(&self.values[receiver.0 as usize].ty.clone())
+                .is_some()
+        {
+            return self.generator_return(id, receiver, member, arguments);
         }
 
         // A method nothing in the hierarchy declares. Falling back to the

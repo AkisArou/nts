@@ -1,9 +1,10 @@
 //! Emit the entry and suspension operations of generators and async bodies, including their frame and promise setup.
 
 use super::{
-    Absent, ClosureInfo, ClosureSource, DeclarationModifiers, Diagnostic, FuncBuilder,
-    GeneratorKind, HirType, Layout, ManagedType, NodeId, OpKind, Representation, SemanticSnapshot,
-    Step, TypeId, ValueId, Walk, provided, representation_within, syntax,
+    Absent, ClosureInfo, ClosureSource, DeclarationModifiers, Diagnostic, Exit, FuncBuilder,
+    GeneratorKind, HirType, Layout, ManagedType, NodeId, OpKind, Origin, Representation,
+    SemanticSnapshot, Step, Terminator, TypeId, ValueId, Walk, provided, representation_within,
+    syntax,
 };
 
 /// Which generator each `function*` is, in source order. See
@@ -464,7 +465,54 @@ impl FuncBuilder<'_> {
         // coercing at one end only is how they come to disagree.
         let value = self.coerce(value, &yields, operand)?;
         let origin = self.origin(id);
-        Ok(self.push(OpKind::Yield { value }, HirType::Void, origin))
+        self.suspend_at_yield(value, &origin)
+    }
+
+    /// Stop at a `yield`, and leave through the way out from here when the walk
+    /// closes the generator instead of stepping it.
+    ///
+    /// `IteratorClose` and `return()` resume a suspended generator **with a
+    /// return completion**: every `finally` around this `yield` runs, and every
+    /// iterator walked across it closes, innermost first -- exactly what a
+    /// `return;` here runs. So where anything would, the `yield` answers whether
+    /// it was resumed to return, and the true arm is that `return;`. A `yield`
+    /// with nothing around it answers nothing, and a closed generator stopped
+    /// there just finishes ([`crate::hir::suspend::FIELD_STATE`]).
+    ///
+    /// An `async function*` is closed through its own protocol, which a walk
+    /// does not reach here, so its `yield` answers nothing.
+    fn suspend_at_yield(&mut self, value: ValueId, origin: &Origin) -> Result<ValueId, Diagnostic> {
+        let synchronous = self
+            .generator
+            .as_ref()
+            .is_some_and(|frame| frame.kind == GeneratorKind::Sync);
+        let runs_on_the_way_out = self
+            .exits
+            .iter()
+            .any(|exit| !matches!(exit, Exit::Handler(_)));
+        if !(synchronous && runs_on_the_way_out) {
+            return Ok(self.push(OpKind::Yield { value }, HirType::Void, origin.clone()));
+        }
+        let closed = self.push(OpKind::Yield { value }, HirType::Bool, origin.clone());
+        let leaving = self.new_block();
+        let stepped = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: closed,
+            then_target: leaving,
+            then_args: Vec::new(),
+            else_target: stepped,
+            else_args: Vec::new(),
+        });
+        self.switch_to(leaving);
+        self.lower_arm(|this| {
+            this.unwind_to(0, None)?;
+            if !this.is_terminated() {
+                this.terminate(Terminator::Return(None));
+            }
+            Ok(())
+        })?;
+        self.switch_to(stepped);
+        Ok(closed)
     }
 
     /// `yield* e`: delegate to another iterable.
@@ -530,11 +578,15 @@ impl FuncBuilder<'_> {
         // `yield` is: the store and the outer walk's load are the same field,
         // and coercing at one end only is how they come to disagree.
         let element = self.coerce(element, &yields, sequence)?;
-        self.push(
-            OpKind::Yield { value: element },
-            HirType::Void,
-            origin.clone(),
-        );
+        // Closing this generator at the `yield` closes the one it delegates to.
+        match Self::generator_close_of(&walk, id) {
+            Some(close) => self.lower_generator_body(close, record.depth, |this| {
+                this.suspend_at_yield(element, &origin).map(|_| ())
+            })?,
+            None => {
+                self.suspend_at_yield(element, &origin)?;
+            }
+        }
 
         let step = match index {
             None => Step::None,

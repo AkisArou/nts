@@ -1,10 +1,24 @@
 //! Lower generator and iterator-result operations, including async steps, generator dispatch, and value-presence checks.
 
 use super::{
-    BinOp, Callee, Diagnostic, FuncBuilder, GeneratorKind, HirType, Layout, ManagedType, NodeId,
-    OpKind, Origin, PropertyKey, SemanticSnapshot, TypeId, TypeKind, ValueId, Walk,
-    abstract_generator_kind, provided, syntax, without_the_raising_suffix,
+    BinOp, Callee, Diagnostic, Exit, FuncBuilder, GeneratorKind, HirType, Layout, ManagedType,
+    NodeId, OpKind, Origin, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId,
+    Walk, abstract_generator_kind, contains_kind, has_finally, kind_at, provided, syntax, walk,
+    without_the_raising_suffix,
 };
+use crate::hir::{generator_frame, is_generator_frame};
+
+/// A generator a walk steps, and how to close it ([`FuncBuilder::close_generator`]).
+#[derive(Clone)]
+pub(super) struct GeneratorClose {
+    /// The walk, for the origin of what the close emits.
+    pub at: NodeId,
+    pub frame: ValueId,
+    /// The walk's own resumption, direct or through the slot.
+    pub resume: Callee,
+    /// Whether that resumption is the raising one, whose flag is tested.
+    pub raises: bool,
+}
 
 /// The element type of an `IteratorResult<T, …>`, where this type is one.
 ///
@@ -273,10 +287,17 @@ impl FuncBuilder<'_> {
     /// because the question differs: that one is handed a frame's type id and
     /// asks what it yields, and this one is handed *any* representation and asks
     /// whether it is a frame at all.
+    ///
+    /// A frame, or an abstract generator, and nothing else: `Iterator<T>` has a
+    /// type argument too, but it holds a user's iterator as well as a frame, so
+    /// a call on it takes the interface's dispatch.
     pub(super) fn generator_element_of(&self, ty: &HirType) -> Option<HirType> {
         let HirType::Managed(ManagedType::Object(frame)) = ty else {
             return None;
         };
+        if !is_generator_frame(*frame) && abstract_generator_kind(self.snapshot, *frame).is_none() {
+            return None;
+        }
         self.generator_element(*frame)
     }
 
@@ -365,13 +386,22 @@ impl FuncBuilder<'_> {
             // would be width paid for a dispatch the corpora never make, and the refusal costs
             // them nothing. The JVM lane cleared the design and it is in the plan; what it
             // waits on is a population that dispatches there.
-            None if self.a_handler_in_this_function_would_catch() => {
+            None if self.a_try_in_this_function_would_catch() => {
                 return Err(self.unsupported(
                     sequence,
                     "a `for...of` inside a `try` over a generator this site did not make -- it \
                      arrived as a parameter, a field or another call's result, so the step \
                      dispatches at the resumption slot, which holds the ordinary body, and a \
                      `throw` from it would end the program rather than reach this handler",
+                ));
+            }
+            None if self.a_walk_closed_from_here_runs_code() => {
+                return Err(self.unsupported(
+                    sequence,
+                    "a `for...of` over a generator this site did not make, inside a walk whose \
+                     close runs code -- the step dispatches at the resumption slot, which holds \
+                     the ordinary body, and a `throw` from it would end the program without \
+                     closing the walk",
                 ));
             }
             None => self.generator_dispatch(sequence, frame)?,
@@ -559,6 +589,261 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let object = self.allocate(HirType::Managed(ManagedType::Object(result)), &origin);
+        self.field_set(object, 0, done, &origin);
+        let value = self.coerce(yielded, &layout.fields[1].ty.clone(), member)?;
+        self.field_set(object, 1, value, &origin);
+        Ok(object)
+    }
+
+    /// `IteratorClose` of a generator: what leaving a walk of one early, an
+    /// array pattern that stops short of its end and `return()` all do.
+    ///
+    /// By its state ([`crate::hir::suspend::FIELD_STATE`]). Suspended at the
+    /// `k`th `yield`, it is resumed with `-(k + 1)` there, so the `yield` lands in the
+    /// way out it lowered -- every `finally` around it runs -- and answers
+    /// `done` unless a `finally` yields again. Not started, it finishes without
+    /// running anything; finished, it stays so. Either answers `done`.
+    pub(super) fn close_generator(&mut self, close: &GeneratorClose, origin: &Origin) -> ValueId {
+        const STATE: HirType = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        let state = self.push(
+            OpKind::FieldGet {
+                object: close.frame,
+                field: crate::hir::suspend::FIELD_STATE,
+            },
+            STATE,
+            origin.clone(),
+        );
+        let zero = self.push(OpKind::ConstInt(0), STATE, origin.clone());
+        let suspended = self.push(
+            OpKind::Binary {
+                op: BinOp::Gt,
+                lhs: state,
+                rhs: zero,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        let resumed = self.new_block();
+        let finished = self.new_block();
+        let join = self.new_block();
+        let done = self.push_block_param(join, HirType::Bool, origin.clone());
+        self.terminate(Terminator::Branch {
+            cond: suspended,
+            then_target: resumed,
+            then_args: Vec::new(),
+            else_target: finished,
+            else_args: Vec::new(),
+        });
+        self.switch_to(resumed);
+        // `-(k + 1)`, clear of the finished state `-1` (`FIELD_STATE`).
+        let minus_one = self.push(OpKind::ConstInt(-1), STATE, origin.clone());
+        let closing = self.push(
+            OpKind::Binary {
+                op: BinOp::Sub,
+                lhs: minus_one,
+                rhs: state,
+            },
+            STATE,
+            origin.clone(),
+        );
+        self.field_set(
+            close.frame,
+            crate::hir::suspend::FIELD_STATE,
+            closing,
+            origin,
+        );
+        let answered = self.push(
+            OpKind::Call {
+                callee: close.resume.clone(),
+                args: vec![close.frame],
+                frame: None,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        if close.raises {
+            self.emit_the_raise_test(origin);
+        }
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: vec![answered],
+        });
+        self.switch_to(finished);
+        let completed = self.push(OpKind::ConstInt(-1), STATE, origin.clone());
+        self.field_set(
+            close.frame,
+            crate::hir::suspend::FIELD_STATE,
+            completed,
+            origin,
+        );
+        let yes = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: vec![yes],
+        });
+        self.switch_to(join);
+        done
+    }
+
+    /// The body of a walk over a generator, which a way out of it closes: a
+    /// `break`, a `return`, a `continue` or `break` to an outer loop, a `throw`
+    /// lowered here, or one a call or a rejected `await` in the body raises
+    /// ([`Self::lower_closing_body`]). Running to the end closes nothing; the
+    /// generator is done.
+    /// A `continue` of this walk stays inside it.
+    pub(super) fn lower_generator_body(
+        &mut self,
+        close: GeneratorClose,
+        depth: usize,
+        lower: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        let at = close.at;
+        self.lower_closing_body(at, Exit::Generator(close), depth, lower)
+    }
+
+    /// A walk's generator closed on a way out of it; on a `throw`'s, anything
+    /// the close raises is discarded and the original throw goes on.
+    pub(super) fn close_walked_generator(
+        &mut self,
+        close: &GeneratorClose,
+        pending: Option<ValueId>,
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(close.at);
+        if pending.is_none() {
+            self.close_generator(close, &origin);
+            return Ok(());
+        }
+        let close = close.clone();
+        self.close_discarding(close.at, |this| {
+            this.close_generator(&close, &origin);
+            Ok(())
+        })
+    }
+
+    /// What closes the generator a walk steps, where a way out of the walk has
+    /// to: a synchronous frame. An async generator's close is a promise step of
+    /// its own, which nothing here builds, so it answers `None`.
+    /// Whether closing `frame` runs code: whether a generator that can be
+    /// behind it has a `finally` around a `yield`, which a close resumes into.
+    /// A frame of one generator answers for it; one typed as an abstract
+    /// generator answers for every generator extending it, the program being
+    /// closed.
+    pub(super) fn closing_runs_code(&self, frame: ValueId) -> bool {
+        let HirType::Managed(ManagedType::Object(ty)) = &self.values[frame.0 as usize].ty else {
+            return true;
+        };
+        let runs = |node: NodeId| {
+            let mut found = false;
+            walk(self.snapshot, node, &mut |child| {
+                found = found
+                    || (kind_at(self.snapshot, child) == Some(syntax::TRY_STATEMENT)
+                        && has_finally(self.snapshot, child)
+                        && contains_kind(self.snapshot, child, syntax::YIELD_EXPRESSION));
+            });
+            found
+        };
+        if is_generator_frame(*ty) {
+            return self
+                .generators
+                .iter()
+                .find(|(_, index)| generator_frame(**index) == *ty)
+                .is_none_or(|(node, _)| runs(*node));
+        }
+        self.generators.iter().any(|(node, index)| {
+            self.generator_declared(generator_frame(*index))
+                .is_none_or(|declared| declared == *ty)
+                && runs(*node)
+        })
+    }
+
+    pub(super) fn generator_close_of(walk: &Walk, at: NodeId) -> Option<GeneratorClose> {
+        match walk {
+            Walk::Generator {
+                frame,
+                resume,
+                asynchronous: false,
+                raises,
+                ..
+            } => Some(GeneratorClose {
+                at,
+                frame: *frame,
+                resume: resume.clone(),
+                raises: *raises,
+            }),
+            _ => None,
+        }
+    }
+
+    /// `g.return(v)` where `g` is a generator the program is holding: the
+    /// close a walk makes when it is left early ([`Self::close_generator`]), and
+    /// the result that close answers.
+    ///
+    /// `value` is read from `yielded`, as `next()` reads it, which is the
+    /// element exactly where the close answers *not done* -- a `finally` that
+    /// yielded on the way out. Where it answers `done` the value is `v`, and
+    /// nothing can read it there: `refuse_unguarded_iterator_value` permits
+    /// `.value` only where the checker has ruled the finished arm out. So `v`
+    /// is evaluated, for its effects, and given no slot, as `TReturn` has none.
+    pub(super) fn generator_return(
+        &mut self,
+        id: NodeId,
+        frame: ValueId,
+        member: NodeId,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        if arguments.len() > 1 {
+            return Err(self.unsupported(id, "a `return()` with more than one argument"));
+        }
+        let walk = self.generator_walk(member, frame)?;
+        let Some(close) = Self::generator_close_of(&walk, id) else {
+            return Err(self.unsupported(
+                id,
+                "a `return()` on an async generator, whose result is a promise",
+            ));
+        };
+        let Walk::Generator { element, .. } = walk else {
+            unreachable!("a close is made only for a generator walk");
+        };
+        let Some(HirType::Managed(ManagedType::Object(result))) = self.type_of(id) else {
+            return Err(self.unrepresentable(id, "a `return()` result"));
+        };
+        let layout = self.layout_of(id, result)?;
+        if !self.is_a_provided_iterator_result(&layout) {
+            return Err(
+                self.unsupported(id, "a `return()` whose result is not an `IteratorResult`")
+            );
+        }
+        if matches!(element, HirType::Never) {
+            return Err(self.unsupported(
+                id,
+                "a `return()` on a generator that yields nothing, whose frame has no element \
+                 slot to answer with",
+            ));
+        }
+        for argument in arguments {
+            self.lower_expression(*argument)?;
+        }
+        let origin = self.origin(member);
+        let done = self.close_generator(&close, &origin);
+        let yielded = self.push(
+            OpKind::FieldGet {
+                object: frame,
+                field: crate::hir::suspend::FIELD_YIELDED,
+            },
+            element,
+            origin.clone(),
+        );
+        let object = self.push(
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            HirType::Managed(ManagedType::Object(result)),
+            origin.clone(),
+        );
         self.field_set(object, 0, done, &origin);
         let value = self.coerce(yielded, &layout.fields[1].ty.clone(), member)?;
         self.field_set(object, 1, value, &origin);
