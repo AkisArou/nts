@@ -79,7 +79,7 @@ import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
 import { ownedProcessGroup } from "./process-group.ts";
 import { describeHolderRows, memoryHolders, type HeldJob, type MemoryHolders } from "./memory-holders.ts";
 import { placeScopedOom, PRIORITIES, priorityOf, rankForOom, rankOfSlice, type Priority } from "./ranks.ts";
-import { leanProcess } from "./lean-process.ts";
+import { LEAN_FLAGS, leanProcess } from "./lean-process.ts";
 
 const RANKS = PRIORITIES.join("|");
 /** The status's rank column: as wide as the longest rank's name. */
@@ -657,7 +657,7 @@ function status(argv: readonly string[]): void {
 
 runAsCommand(import.meta.url, async () => {
   // A waiting admit.ts holds the line's place for minutes to hours: it runs lean (lean-process.ts).
-  leanProcess(import.meta.url, ADMIT_HEAP_FLAGS);
+  leanProcess(import.meta.url, [...LEAN_FLAGS, ...ADMIT_HEAP_FLAGS]);
   try { return await main(process.argv.slice(2)); }
   catch (error: unknown) {
     say(`${error instanceof MeasurementBusy ? "" : "admit: "}${error instanceof Error ? error.message : String(error)}`);

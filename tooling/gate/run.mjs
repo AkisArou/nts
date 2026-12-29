@@ -145,7 +145,12 @@ import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
 import {TreeAuditError,TreeWriteAudit,knownWriteLines,sanctionedOutputs,sharedWriteLines,stepWriteLines,stepWriteReason} from './tree-writes.ts';
 import {startTreeWalker} from './tree-walker.ts';
+import {leanProcess} from './lean-process.ts';
 
+// A run mostly waits for its steps: it starts lean, from the compile cache,
+// before anything else it does (lean-process.ts). No V8 size flags: it builds
+// its summary in memory, up to 430 MB on a wide run.
+leanProcess(import.meta.url);
 const HARNESS = dirname(fileURLToPath(import.meta.url));
 const BUILD = fileURLToPath(new URL('./build.ts',import.meta.url));
 const args = process.argv.slice(2);

@@ -40,6 +40,11 @@ function inheritedGrant(fd:number):HostStateGrant|undefined{
   }
 }
 
+/** Whether this process was handed a grant: still on its descriptor, or already taken by its command entry. */
+export function hostStateGrantHanded():boolean{
+  return grant!==undefined||inheritedGrant(HOST_STATE_GRANT_FD)!==undefined;
+}
+
 /** The real command entry consumes its descriptor before running its body. */
 export function takeHostStateGrant():void{
   const value=inheritedGrant(HOST_STATE_GRANT_FD);

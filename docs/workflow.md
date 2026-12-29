@@ -2852,6 +2852,14 @@ the tooling strict checker owns the source's type checking.
     stripper; a start that had to strip a changed file keeps it in the cache
     and starts once more. `lean-process.test.ts` bounds what its closure
     holds.
+  - A gate run's `run.mjs` mostly waits for its steps, so it starts the same
+    way, from the compile cache, as its first statement. It keeps V8's own
+    sizes and heap limit: it builds its summary in memory, up to 430 MB on a
+    wide run, and the small young generation and single helper thread made
+    that work 30 to 50% slower. A process handed a descriptor (the gate lock
+    on descriptor 8, an IPC channel, a test's host-state grant) never
+    replaces itself: Node marks inherited descriptors close-on-exec at
+    start-up, so a new image would lose them. Such a run forgoes the saving.
   - The full check's controller admits each measured run in the line at its
     rank before the run's slice exists (`measure-command.ts`), and its start
     registers the run as one started job under its kind's key
