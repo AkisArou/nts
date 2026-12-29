@@ -18,13 +18,14 @@
 //! compared with the open ones as it is entered, as V8 does.
 
 use super::{
-    Cx, HirType, Lowered, ManagedType, Named, Plan, STRING, Shape, Undefined, Value, json_param,
+    Cx, Held, HirType, Lowered, ManagedType, Named, Plan, STRING, Shape, Undefined, Value,
+    json_param,
 };
 use crate::hir::lower::{
-    Absent, BinOp, Callee, ClassTest, Diagnostic, FuncBuilder, NodeId, OpKind, Origin, Terminator,
-    TypeId, ValueId,
+    Absent, BinOp, BlockId, Callee, ClassTest, Diagnostic, FuncBuilder, NodeId, OpKind, Origin,
+    Terminator, TypeId, ValueId,
 };
-use crate::hir::{ArrayFill, SYNTHETIC_TYPE_FLOOR, made_class, tags};
+use crate::hir::{ArrayFill, SYNTHETIC_TYPE_FLOOR, claims, made_class, tags};
 use nts_semantic_schema::TypeKind;
 use std::collections::BTreeSet;
 
@@ -703,11 +704,12 @@ impl FuncBuilder<'_> {
             cx.origin.clone(),
         );
         let next = self.json_add(at, 1.0, cx);
-        let omitted = self.json_is_omitted(value, element, cx);
-        self.json_branch(
-            omitted,
+        self.json_sort_an_entry(
+            value,
+            element,
+            cx,
+            written,
             (head, vec![head_out, next, wrote]),
-            (written, Vec::new()),
         );
 
         self.switch_to(written);
@@ -729,6 +731,52 @@ impl FuncBuilder<'_> {
 
         self.switch_to(done);
         self.json_text(head_out, "}", cx)
+    }
+
+    /// Go to `skipped` where `value`, a table's entry, is one an object omits,
+    /// and to `written` where `element` writes it.
+    ///
+    /// A `Record<string, number>` is a `Record<string, unknown>` too, and any
+    /// value is written to it through that view, so an entry that is not of
+    /// the kind `element` reads stops by name. The kind is asked first: an
+    /// entry that has it is asked nothing about absences here.
+    fn json_sort_an_entry(
+        &mut self,
+        value: ValueId,
+        element: &Plan,
+        cx: &Cx,
+        written: BlockId,
+        skipped: (BlockId, Vec<ValueId>),
+    ) {
+        let kind = match &element.held {
+            // An object's dispatcher asks its layout.
+            Held::Erased { have, .. } if !matches!(element.value, Value::Object { .. }) => {
+                claims::claimed_tag(have)
+            }
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            let omitted = self.json_is_omitted(value, element, cx);
+            self.json_branch(omitted, skipped, (written, Vec::new()));
+            return;
+        };
+        let (other, there) = (self.new_block(), self.new_block());
+        let fits = self.json_has_tag(value, kind, cx);
+        self.json_branch(fits, (written, Vec::new()), (other, Vec::new()));
+        self.switch_to(other);
+        let omitted = self.json_is_omitted(value, element, cx);
+        self.json_branch(omitted, skipped, (there, Vec::new()));
+        self.switch_to(there);
+        if matches!(element.held, Held::Erased { nullable: true, .. }) {
+            let null = self.json_has_tag(value, tags::NULL, cx);
+            let stops = self.new_block();
+            self.json_branch(null, (written, Vec::new()), (stops, Vec::new()));
+            self.switch_to(stops);
+        }
+        self.json_stop(
+            "`JSON.stringify` of a table with an entry its type does not say it has",
+            cx,
+        );
     }
 
     /// `(walk, container, constructor) => entered`.

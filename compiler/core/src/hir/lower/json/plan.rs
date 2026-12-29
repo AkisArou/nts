@@ -237,6 +237,18 @@ impl FuncBuilder<'_> {
                 Value::Array { writer }
             }
             ManagedType::Table(_, slot) => {
+                // Held narrower than its type says, as `const wider:
+                // Record<string, unknown> = counts` is, it may have been
+                // written as wide as the type.
+                let stated = ty.and_then(|ty| self.represent(ty));
+                let slot = match &stated {
+                    Some(HirType::Managed(ManagedType::Table(_, stated)))
+                        if **stated == HirType::Erased =>
+                    {
+                        stated
+                    }
+                    _ => slot,
+                };
                 let element = self.json_entry(planning, slot)?;
                 let writer = Named {
                     name: format!("Table<{}>#json", element.key()),
