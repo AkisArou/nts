@@ -2,7 +2,7 @@ import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {chmodSync,existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
@@ -14,7 +14,7 @@ import {DiskCapacity,RECLAIM_AGAIN_MS,type TemporaryDiskWait} from './disk-capac
 import {describeFullCheckDiskWait,waitReclaimer} from '../full-check/disk-wait.ts';
 import {TemporaryAdmission} from './admission.ts';
 import {COST_HISTORY_NAME,writeCostHistory} from './step-scheduling.ts';
-import {reclaimDisk,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,observedReclaimOwnership,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';
+import {reclaimDisk,orderReclamation,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,observedReclaimOwnership,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';
 import {GateResource} from './gate-resource.ts';
 import {acquire,processIdentity,withLock} from '../landing/lock.ts';
 import {assertNoProcessUsers,observeTreeProcesses,processCgroup} from '../landing/tree-users.ts';
@@ -140,7 +140,7 @@ for(const guard of ['branch','service','claim','unit','tracked','lock','replacem
 
 function fixture(t:TestContext){
   const s=scratchRepo(t,'disk-reclamation');
-  s.commit({'.gitignore':'target/\nlocal/\n','Cargo.toml':'[workspace]\n[profile.nts-dev]\ndebug=0\n'},'build policy');
+  s.commit({'.gitignore':'target/\nlocal/\nnode_modules\n/third_party/\n','Cargo.toml':'[workspace]\n[profile.nts-dev]\ndebug=0\n'},'build policy');
   // Reclamation order is a supplied fact, never the seconds fixture setup
   // happened to cross while the machine ran other checks.
   s.env.GIT_COMMITTER_DATE='@1000000000 +0000';
@@ -169,7 +169,7 @@ function fixture(t:TestContext){
   };
   // Watermarks one and two 7 GiB builds above a 40 GiB floor.
   const options={pool:{dir,git:{root:s.root,env:s.env}},host,watermarks:{lowBytes:47*GiB,highBytes:54*GiB},
-    freeBytes:free,protectedRoots:()=>[],services:[] as ReclaimTarget[],ownership:((_tree,_target)=>{}) as ReclaimOwnership};
+    freeBytes:free,changedAt:()=>host.wallNow(),protectedRoots:()=>[],services:[] as ReclaimTarget[],ownership:((_tree,_target)=>{}) as ReclaimOwnership};
   return {s,dir,env,host,tree,output,options,outputs,setFree:(bytes:number)=>{initialFree=bytes;}};
 }
 
@@ -782,6 +782,21 @@ test('ordinary upkeep never evicts detached targets without pressure',t=>{
   assert.deepEqual(report.removed,[]);assert.ok(existsSync(join(tree,'target/debug')));
 });
 
+test('ordinary upkeep keeps no warm target and waits for no idle time where new trees do not go',t=>{
+  const at=(newTrees?:string)=>{
+    const f=fixture(t),free=['1','2','3'].map(name=>f.tree(name)),held=f.tree('4');
+    f.s.git(['switch','-q','-c','884'],held);
+    for(const tree of [...free,held])f.output(tree);
+    f.setFree(80*GiB);
+    // Every tree moved after `before`: none is idle long enough.
+    const report=reclaimDisk({...f.options,maintenance:{before:0,keep:2,newTrees:newTrees??f.options.pool.dir}});
+    assert.ok(existsSync(join(held,'target')),'a held tree keeps its output');
+    return [report.removed.map(row=>row.kind),free.filter(tree=>existsSync(join(tree,'target'))).length];
+  };
+  assert.deepEqual(at('/data/pool'),[['free-build-output','free-build-output','free-build-output'],0]);
+  assert.deepEqual(at(),[[],3],'in the folder new trees go in, they wait');
+});
+
 test('a detached tree with a real cwd or target fd owner is retained',async t=>{
   for(const where of ['cwd','fd']){
     const f=fixture(t),tree=f.tree('1');f.s.git(['switch','-q','-c','884'],tree);const output=f.output(tree,'nts-dev',16*GiB);writeFileSync(join(tree,'target/stray'),'retained');
@@ -833,6 +848,94 @@ test('free build output keeps the checkout and two warm targets; unbuilt removal
   assert.equal(report.removed.filter(row=>row.kind==='free-build-output').length,1,JSON.stringify(report?.kept));
   assert.ok(trees.every(path=>existsSync(path)),( 'built checkouts remain registered')+'; kept='+JSON.stringify(report?.kept));
   assert.equal(trees.filter(path=>existsSync(join(path,'target'))).length,2,JSON.stringify(report?.kept));
+});
+
+test('an unbuilt checkout goes with what tools wrote in it, and stays for scratch younger than fourteen days',t=>{
+  const f=fixture(t),day=24*3_600_000,aged=f.tree('1'),recent=f.tree('2');
+  for(const tree of [aged,recent]){
+    mkdirSync(join(tree,'third_party'),{recursive:true});symlinkSync(join(f.s.dir,'typescript.d'),join(tree,'third_party/typescript'));
+    for(const path of ['node_modules/tool/index.js','tests/node_modules/tool.js','target/gate-costs/steps.json','target/tooling-types.tsbuildinfo','target/12-probe/result'])
+      {mkdirSync(dirname(join(tree,path)),{recursive:true});writeFileSync(join(tree,path),'written');}
+  }
+  const report=reclaimDisk({...f.options,changedAt:path=>f.host.wallNow()-(path.startsWith(aged)?15:path.endsWith('result')?13:20)*day});
+  assert.deepEqual(report.removed.map(row=>[row.root,row.kind]),[[aged,'unbuilt-checkout']],JSON.stringify(report));
+  assert.equal(existsSync(aged),false);assert.ok(existsSync(join(recent,'target/12-probe/result')));
+  assert.ok(report.kept.some(row=>row.root===recent&&row.reason==='scratch nobody declared, changed in the last 14 days: '+join(recent,'target/12-probe/result')),JSON.stringify(report));
+});
+
+for(const [work,reason,put] of [
+  ['a branch',/branch remains owned: 884/,(s,tree)=>s.git(['switch','-q','-c','884'],tree)],
+  ['a commit main does not hold',/unpublished detached commits/,(s,tree)=>s.commit({'new.ts':'export {};\n'},'unlanded',tree)],
+  ['an edited file',/uncommitted changes/,(_s,tree)=>writeFileSync(join(tree,'Cargo.toml'),'edited')],
+  ['an untracked file',/uncommitted changes/,(_s,tree)=>writeFileSync(join(tree,'notes.md'),'mine')],
+  ['an untracked file in a tool folder that is not ignored',/uncommitted changes/,(_s,tree)=>{mkdirSync(join(tree,'tests/target'),{recursive:true});writeFileSync(join(tree,'tests/target.txt'),'mine');}],
+  ['an ignored file no tool declares',/ignored local data: local\/value/,(_s,tree)=>{mkdirSync(join(tree,'local'));writeFileSync(join(tree,'local/value'),'mine');}],
+  ['files in a submodule Git never fetched',/a submodule holds files: vendored/,(_s,tree)=>writeFileSync(join(tree,'vendored/notes'),'mine')],
+  ['a corpus fetched into the tree itself',/ignored local data: third_party\/typescript\/patched/,(_s,tree)=>{mkdirSync(join(tree,'third_party/typescript'),{recursive:true});writeFileSync(join(tree,'third_party/typescript/patched'),'mine');}],
+  ['a link no tool declares',/ignored local data: third_party\/mine/,(s,tree)=>{mkdirSync(join(tree,'third_party'));mkdirSync(join(s.dir,'third_party/mine'),{recursive:true});symlinkSync(s.dir,join(tree,'third_party/mine'));}],
+  ['a rebase between two steps',/a Git operation is in progress: rebase-merge/,(s,tree)=>mkdirSync(join(s.git(['rev-parse','--absolute-git-dir'],tree),'rebase-merge'))],
+  ['a presence record nobody can read',/worker\.json/,(_s,tree)=>writeFileSync(workerPresenceFile(tree),'{broken')],
+] as [string,RegExp,(s:ReturnType<typeof scratchRepo>,tree:string)=>unknown][])test('an idle checkout with only tool output stays for '+work,t=>{
+  const f=fixture(t);
+  // As in nts, main names a submodule nobody fetched: an empty folder.
+  f.s.git(['update-index','--add','--cacheinfo','160000,'+f.s.git(['rev-parse','HEAD'])+',vendored']);f.s.git(['commit','-q','-m','a submodule']);
+  const tree=f.tree('1'),control=f.tree('2');
+  for(const each of [tree,control]){mkdirSync(join(each,'target/gate-costs'),{recursive:true});writeFileSync(join(each,'target/gate-costs/steps.json'),'{}');}
+  put(f.s,tree);f.setFree(100*GiB);
+  const report=reclaimDisk({...f.options,maintenance:{before:Infinity,keep:2,newTrees:'/data/pool'}});
+  assert.deepEqual(report.removed.map(row=>row.root),[control],JSON.stringify(report));
+  assert.ok(existsSync(join(tree,'target/gate-costs/steps.json')));
+  assert.ok(report.kept.some(row=>row.root===tree&&reason.test(row.reason)),JSON.stringify(report.kept));
+});
+
+test('an idle checkout with only tool output stays while a process works in it, and while that cannot be read',async t=>{
+  const f=fixture(t),used=f.tree('1'),unread=f.tree('2'),control=f.tree('3');
+  for(const each of [used,unread,control]){mkdirSync(join(each,'target/gate-costs'),{recursive:true});writeFileSync(join(each,'target/gate-costs/steps.json'),'{}');}
+  const child=spawn('cat',[],{cwd:used,env:f.s.env,stdio:['pipe','ignore','pipe']}),exited=once(child,'exit');
+  try{
+    await once(child,'spawn');
+    const report=reclaimDisk({...f.options,ownership:(root,target)=>{
+      if(root===unread)throw Error('process ownership is unavailable: /proc/7/cwd');
+      assertNoProcessUsers([root,target],{pids:[child.pid!]});
+    }});
+    assert.deepEqual(report.removed.map(row=>row.root),[control],JSON.stringify(report));
+    assert.ok(existsSync(join(used,'target/gate-costs/steps.json'))&&existsSync(join(unread,'target/gate-costs/steps.json')));
+    assert.match(report.kept.find(row=>row.root===used)?.reason??'',/owns cwd/);
+    assert.match(report.kept.find(row=>row.root===unread)?.reason??'',/process ownership is unavailable/);
+  }finally{child.stdin.end();await exited;}
+});
+
+test('warm means a finished nts-dev build of the current configuration, the newest first',()=>{
+  const target=(tree:string)=>({tree,target:tree+'/target',service:false}),trees=['old','new','newest','clippy-only'].map(target);
+  const rows=trees.map((row,index)=>({tree:row.tree,root:row.target,target:row.target,kind:'free-build-output' as const,movedAt:index}));
+  const {retained}=orderReclamation(rows,trees,row=>row.tree!=='clippy-only');
+  assert.deepEqual([...retained],['newest/target','new/target']);
+});
+
+test('a stash made in a checkout outlives it',t=>{
+  const f=fixture(t),tree=f.tree('1');
+  writeFileSync(join(tree,'Cargo.toml'),'stashed');f.s.git(['stash','push','-q'],tree);
+  assert.deepEqual(reclaimDisk(f.options).removed.map(row=>row.root),[tree]);
+  assert.match(f.s.git(['stash','show','-p','stash@{0}']),/\+stashed/);
+});
+
+for(const first of ['take','removal'] as const)test('a take racing an idle checkout removal: the '+first+' came first',t=>{
+  const f=fixture(t),tree=f.tree('1'),added=join(f.s.dir,'added');mkdirSync(added);f.setFree(100*GiB);
+  const p=new Pool(f.dir,f.options.pool.git,()=>{},{host:f.host,users:()=>[],reclamation:{services:[],ownership:f.options.ownership}});
+  let taken:string|undefined;
+  const take=()=>{taken=p.take('884').path;};
+  const report=reclaimDisk({...f.options,maintenance:{before:Infinity,keep:2,newTrees:added},
+    ownership:()=>{if(first==='removal')assert.throws(take,/tree resource lock is held/,'the claimed tree is never handed out');},
+    // The plan has measured the tree and not claimed it yet.
+    host:{...f.host,disk:(path:string)=>{if(first==='take'&&path===tree&&!taken)take();return f.host.disk(path);}}});
+  if(first==='take'){
+    assert.equal(taken,tree);assert.deepEqual(report.removed,[]);
+    assert.ok(report.kept.some(row=>row.root===tree&&row.reason==='branch remains owned: 884'),JSON.stringify(report.kept));
+    assert.equal(f.s.git(['branch','--show-current'],tree),'884');
+  }else{
+    assert.deepEqual(report.removed.map(row=>row.root),[tree],JSON.stringify(report));
+    take();assert.ok(existsSync(taken!));assert.equal(f.s.git(['branch','--show-current'],taken!),'884');
+  }
 });
 
 test('unbuilt checkout removal clears detached presence and keeps a future record and its tree',t=>{
@@ -1586,7 +1689,7 @@ test('Cargo target/tmp is metadata and cannot keep the legacy scratch migration 
   mkdirSync(path,{recursive:true});writeFileSync(join(path,'metadata'),'Cargo integration scratch');
   const report=reclaimDisk(f.options);
   assert.ok(!report.removed.some(row=>row.kind==='legacy-scratch'));
-  assert.ok(existsSync(path),'warm target retains Cargo metadata');
+  assert.deepEqual(report.removed.map(row=>row.kind),['unbuilt-checkout'],'nor its checkout');
 });
 
 test("reclamation's ownership guard reads the supplied host's unit view and processes, never the account's manager",t=>{

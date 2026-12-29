@@ -584,7 +584,8 @@ test("keep.json declares every cargo target the services' layouts, pin.ts and pi
 
 test('scratch declarations name the owner roots and bound the legacy migration',()=>{
   const policy=readKeep()['nts-pool']!;
-  assert.deepEqual(policy.targetScratch,{'test-scratch':'compiler/test-support/scratch.rs',interop:'tests/interop/c-from-ts/build.sh'});
+  assert.deepEqual(policy.targetScratch,{'test-scratch':'compiler/test-support/scratch.rs',interop:'tests/interop/c-from-ts/build.sh',
+    memory:'tooling/memory/run.sh',bench:'tooling/bench/src/cli.rs'});
   assert.ok(policy.legacyTargetScratch?.includes('accumulator-tests'));
   assert.ok(!policy.legacyTargetScratch?.includes('unowned-scratch'));
   assert.ok(!policy.legacyTargetScratch?.includes('tmp'),'Cargo metadata is not legacy scratch');

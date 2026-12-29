@@ -1705,8 +1705,13 @@ the tooling strict checker owns the source's type checking.
   pool's filesystem is at or above its disk floor; below it, after one
   reclamation, `take` says why and exits 75, so a scheduler waits and retries.
   A tree goes back warm when its task lands or is discarded, and the full
-  check's hourly upkeep reclaims idle build output while keeping two warm
-  targets; an unbuilt idle checkout is removed through Git.
+  check's hourly upkeep reclaims build output idle for twelve hours while
+  keeping the two newest warm ones: those with a finished `nts-dev` build of the
+  current toolchain and Cargo settings. An idle checkout without Cargo output is
+  removed through Git, with what tools wrote in it and scratch untouched for
+  fourteen days; any other file keeps it, by name.
+  While new trees go in a folder on another disk, `take` hands out no free tree
+  of the pool's home, so the upkeep removes those at once and keeps none warm.
   Agents do not make worktrees of their own. The shared checkout
   `~/Projects/nts` stays on `main`.
   The pool's `status --json` emits version 3. It skips target size scans and
@@ -2988,14 +2993,15 @@ the first node task.
   Plain branch switches remain named, protected mismatches
   ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
-- **Gate disk reclamation follows declared writers.** The hourly survey runs outside memory admission. Pool and cache
-  upkeep, the cleanup by age and the full count run in distinct bounded units inside
-  the coalesced maintenance job, after admission. Pressure reclamation runs in
+- **Gate disk reclamation follows declared writers.** The hourly survey and its pass over
+  cache upkeep, the cleanup by age and pool upkeep run outside memory admission,
+  each owner in a bounded unit of its own. The full count runs in the coalesced
+  maintenance job, after admission. Pressure reclamation runs in
   `DiskCapacity`. Cargo
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
   pidless-lock grace use the shared monotonic clock capability. Every declared target uses its own generation for obsolete profiles;
   current output stays. Pressure and idle upkeep keep two compatible warm
-  free trees. Compiler tests and interop write into explicit scratch roots;
+  free trees, in the folder new trees go in. Compiler tests and interop write into explicit scratch roots;
   only clean free trees offer those roots and the bounded legacy migration
   ([reclamation decision](records/notebooks/decisions-log.md#gate-disk-deletion-policies-11-25),
   [hourly survey decision](records/notebooks/decisions-log.md#the-hourly-survey-runs-outside-the-machine-line-12-20)).

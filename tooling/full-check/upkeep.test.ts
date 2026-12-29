@@ -22,7 +22,7 @@ test("each owner runs once, cheap bounded owners first, and one owner's failure 
   let clock = 0;
   const outcomes: Record<UpkeepOwner, () => OwnerRun> = {
     "node-cache": () => ({ state: "PASS" }),
-    cleanup: () => ({ state: "INSTRUMENT", why: "timed out after 900 s, its unit stopped" }),
+    cleanup: () => ({ state: "INSTRUMENT", why: "timed out after 1500 s, its unit stopped" }),
     pool: () => { throw Error("tree resource lock is held"); },
   };
   await assert.rejects(runUpkeepOwners(async (owner, bound) => {
@@ -31,15 +31,15 @@ test("each owner runs once, cheap bounded owners first, and one owner's failure 
     clock += bound * 1000;
     return outcomes[owner]();
   }, line => lines.push(line), () => clock), {
-    message: "cleanup timed out after 900 s, its unit stopped; pool tree resource lock is held",
+    message: "cleanup timed out after 1500 s, its unit stopped; pool tree resource lock is held",
   });
   assert.deepEqual(ran, UPKEEP_OWNERS.map(owner => [owner, UPKEEP_BOUNDS_S[owner]]));
   assert.deepEqual(ran.map(([owner]) => owner), ["node-cache", "cleanup", "pool"]);
-  assert.equal(Object.values(UPKEEP_BOUNDS_S).reduce((sum, bound) => sum + bound, 0), 21 * 60, "the hour's upkeep minutes, divided");
+  assert.equal(Object.values(UPKEEP_BOUNDS_S).reduce((sum, bound) => sum + bound, 0), 60 * 60, "the hour's upkeep minutes, divided");
   assert.deepEqual(lines, [
-    "upkeep node-cache: starts, bound 120 s", "upkeep node-cache: PASS in 120.0 s",
-    "upkeep cleanup: starts, bound 900 s", "upkeep cleanup: INSTRUMENT -- timed out after 900 s, its unit stopped, after 900.0 s",
-    "upkeep pool: starts, bound 240 s", "upkeep pool: INSTRUMENT -- tree resource lock is held, after 240.0 s",
+    "upkeep node-cache: starts, bound 600 s", "upkeep node-cache: PASS in 600.0 s",
+    "upkeep cleanup: starts, bound 1500 s", "upkeep cleanup: INSTRUMENT -- timed out after 1500 s, its unit stopped, after 1500.0 s",
+    "upkeep pool: starts, bound 1500 s", "upkeep pool: INSTRUMENT -- tree resource lock is held, after 1500.0 s",
   ]);
 });
 

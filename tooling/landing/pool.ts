@@ -3,9 +3,10 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 // The worktree pool, elastic (docs/workflow.md, "The machine"). A task takes a
 // free tree, warm with the cargo target the task before it built; when every
-// tree is held, the pool grows by one, while the disk is above its floor. The full check's hourly upkeep removes free trees idle for
-// days and keeps a few warm, so the pool is as large as the work, not a number
-// chosen in advance.
+// tree is held, the pool grows by one, while the disk is above its floor. The
+// full check's hourly upkeep removes free trees idle for half a day, and those
+// where no new tree goes, and keeps two warm, so the pool is as large as the
+// work, not a number chosen in advance.
 //
 //   node tooling/landing/pool.ts status                    full status in text
 //   node tooling/landing/pool.ts status --json              fast status with null for skipped measurements
@@ -68,11 +69,11 @@ import {GateResource} from '../gate/gate-resource.ts';
 import {ADDED_FROM,poolAt,poolFolders,treeName,treePath,POOL_HOME,type PoolFolders} from '../gate/pool-folders.ts';
 export {POOL_HOME,isPoolTree} from '../gate/pool-folders.ts';
 
-const GB = 2 ** 30, HOUR = 3_600_000, DAY = 24 * HOUR;
+const GB = 2 ** 30, HOUR = 3_600_000;
 /** Where a branch is marked for checkout and local ref cleanup at the landed commit. */
 export const LANDED_REFS = "refs/nts/landed/";
-/** A free tree idle longer than this goes in the hourly upkeep. */
-export const IDLE_LIMIT_MS = 3 * DAY;
+/** A free tree idle longer than this goes in the hourly upkeep: its checkout and build output are 7 to 15 GB. */
+export const IDLE_LIMIT_MS = 12 * HOUR;
 /** The free trees the upkeep always keeps, warm for the next tasks. */
 export const WARM_MINIMUM = 2;
 
@@ -130,7 +131,7 @@ type PresenceUpkeep = {
 export type Pruned = PresenceUpkeep & {
   released: { tree: PoolTree; branch: string; outcome: BranchOutcome[] }[]; waiting: { tree: PoolTree; why: string }[];
   branchCleanups: { branch: string; outcome: BranchOutcome }[];
-  removed: { tree: PoolTree; targetBytes: number | null }[]; kept: { tree: PoolTree; why: string }[]; free: number;
+  removed: Pick<PoolTree,'name'|'path'>[]; kept: { tree: PoolTree; why: string }[]; free: number;
   reclamation:DiskUpkeep|null;
 };
 
@@ -761,7 +762,7 @@ export class Pool {
   migratePresence(): PresenceUpkeep {
     const out: PresenceUpkeep = { migrated: [], detachWaiting: [] };
     if (!this.effects.exists(this.dir)) return out;
-    const pending = this.inventory().filter(tree => {
+    const pending = this.checkouts(this.names()).filter(tree => {
       const branch=tree.branch??tree.presence?.recordedBranch;
       return tree.presence?.diagnostic || branch && this.effects.migrationPending(tree.path,branch);
     });
@@ -799,7 +800,9 @@ export class Pool {
     if (!this.effects.exists(this.dir)) return out;
     const timed = <T>(name: string, work: () => T): T => { const ended = phase(name), value = work(); ended(); return value; };
     timed("landed tree resets", () => {
-      for (const name of this.locked(() => this.inventory().filter(t => t.state === "landed").map(t => t.name))) {
+      // The branch and its mark select a tree; its full inventory, under its own lock below, decides.
+      const landed = this.landed();
+      for (const { name } of this.checkouts(this.names()).filter(({ checkout, presence }) => checkout && heldState(checkout, presence, landed) === "landed")) {
         this.locked(() => {
           const tree = this.inventory([name])[0]!, landed = tree.branch ? this.landed().get(tree.branch) : undefined;
           if (landed === undefined) return;
@@ -819,15 +822,12 @@ export class Pool {
         else if(!held.has(branch)&&!attempted.has(branch))out.branchCleanups.push({branch,outcome:this.deleteLandedBranch(branch,landed)});
       }
     }));
-    const trees=this.inventory();
-    out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep}));
-    this.locked(()=>{
-      for(const removal of out.reclamation?.removed??[]){
-        const tree=trees.find(row=>row.path===removal.root);
-        if(tree&&removal.kind==='unbuilt-checkout')out.removed.push({tree,targetBytes:null});
-      }
-      out.free=this.trees().filter(tree=>tree.state==='free').length;
-    });
+    out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep,newTrees:this.newFolder()}));
+    for(const {kind,root} of out.reclamation.removed){
+      const name=kind==='unbuilt-checkout'?treeName(this.folders,root):null;
+      if(name!==null)out.removed.push({name,path:root});
+    }
+    if(out.removed.length)out.free=this.locked(()=>this.trees().filter(tree=>tree.state==='free').length);
     return out;
   }
 

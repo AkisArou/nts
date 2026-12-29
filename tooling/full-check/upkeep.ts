@@ -18,8 +18,9 @@ export type UpkeepOwner = (typeof UPKEEP_OWNERS)[number];
 export const MAINTENANCE_OWNERS = ["count"] as const;
 export type MaintenanceOwner = UpkeepOwner | "count";
 const COUNT_BOUND_S = 30 * 60;
-/** Each owner's bound, in seconds. */
-export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-cache": 120, cleanup: 900, pool: 240 };
+/** Each owner's bound, in seconds. It stops a hang, not a slow pass: at the
+ * lowest priority on a full machine an owner takes ten times its idle time. */
+export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-cache": 600, cleanup: 1500, pool: 1500 };
 export const UPKEEP_UNIT_PREFIX = "nts-full-check-upkeep";
 
 export const ALL_OWNERS: readonly MaintenanceOwner[] = [...UPKEEP_OWNERS, ...MAINTENANCE_OWNERS];

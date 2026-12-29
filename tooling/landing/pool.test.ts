@@ -823,7 +823,7 @@ test("a landed branch that moves on is its task's again: its mark goes and its t
 });
 
 test("the upkeep removes free trees idle past the limit, cold ones first, keeps the warm minimum, and never touches a held or dirty tree", t => {
-  assert.equal(IDLE_LIMIT_MS, 3 * DAY);
+  assert.equal(IDLE_LIMIT_MS, DAY / 2);
   assert.equal(WARM_MINIMUM, 2);
   const { s, p, at, freedAt } = pool(t, 0);
   at(6 * DAY).init(6);
@@ -847,7 +847,7 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   const pruned = p.prune({ now: NOW, phase: name => { phases.push(`${name} starts`); return () => phases.push(`${name} ends`); } });
   assert.deepEqual(phases, ["landed tree resets", "worker presence migration", "landed branch cleanup", "disk reclamation"]
     .flatMap(name => [`${name} starts`, `${name} ends`]), "each phase is named as it starts and ends, so a hang names its phase");
-  assert.deepEqual(pruned.removed.map(r => r.tree.name), ["3"], "the unbuilt checkout goes through Git");
+  assert.deepEqual(pruned.removed.map(r => r.name), ["3"], "the unbuilt checkout goes through Git");
   assert.deepEqual(pruned.reclamation?.removed.map(row=>row.kind),['unbuilt-checkout','free-build-output']);
   assert.ok(existsSync(join(p.dir,'2')), 'a built checkout survives output eviction');
   assert.equal(existsSync(join(p.dir,'2/target')),false);
@@ -855,11 +855,28 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], join(p.dir, "1")), "fix/held");
   assert.equal(readFileSync(join(p.dir, "6", "uncommitted.txt"), "utf8"), "nobody committed this\n");
   assert.match(pruneLines(pruned).join("\n"), /disk: removed .*unbuilt-checkout/);
-  assert.deepEqual(p.prune({now:NOW}).removed.map(row=>row.tree.name),['2'],'a later idle upkeep can remove the now unbuilt checkout');
+  assert.deepEqual(p.prune({now:NOW}).removed.map(row=>row.name),['2'],'a later idle upkeep can remove the now unbuilt checkout');
   assert.deepEqual(names(p), ["1 held fix/held", "4 free", "5 free", "6 dirty"]);
   assert.throws(()=>p.prune({keep:1,now:NOW}),/at least two warm/);
   assert.deepEqual(p.prune({now:NOW}).reclamation?.removed,[]);
 
+});
+
+test("the upkeep removes a free tree of the home at once while new trees go on a second disk", t => {
+  const added = { folder: "/data/pool", freeBytes: 1000 * GB }, { p } = pool(t, 3, { added });
+  const output = join(p.dir, "1", "target/nts-dev");
+  mkdirSync(output, { recursive: true });
+  writeFileSync(join(p.dir, "1/target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n");
+  completeBuild(join(p.dir, "1"), "nts-dev", output);
+  p.take("fix/a");
+  added.freeBytes = FLOOR - 1;
+  assert.deepEqual(p.prune({ now: NOW }).reclamation?.removed, [], "that disk is full, so tasks take the home's");
+  assert.equal(p.take("fix/b").path, join(p.dir, "1"), "warm");
+  p.give("fix/b");
+  added.freeBytes = 1000 * GB;
+  assert.deepEqual(p.prune({ now: NOW }).removed.map(row => row.name), ["2", "3"], "unbuilt; the build output of 1 goes first");
+  assert.deepEqual(p.prune({ now: NOW }).removed.map(row => row.name), ["1"]);
+  assert.deepEqual(names(p), ["101 held fix/a"]);
 });
 
 test("status shows each tree's state, task, idle time and target size, for a scheduler too", t => {

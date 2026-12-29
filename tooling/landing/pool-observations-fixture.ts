@@ -115,7 +115,7 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
           return { path, allocatedBytes: null, ageMs: diskHost.wallNow() - files.statSync(path).mtimeMs, kind: null, diagnostic: "missing trash receipt" };
         });
       };
-      const reclaim = (path: string, protect: readonly { root: string; target: string }[] = [], maintenance?: { before: number; keep: number }) => {
+      const reclaim = (path: string, protect: readonly { root: string; target: string }[] = [], maintenance?: { before: number; keep: number; newTrees?: string }) => {
         const before = capacity.reading(path);
         const triggered = before.freeBytes < before.lowBytes;
         const report: ReclaimReport = {
@@ -152,11 +152,12 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
           if (cache && !leftovers.length) add(target, kind);
           else for (const name of ["nts-dev", "clippy"]) if (completed(path, name) || cache && files.existsSync(join(target, name))) add(join(target, name), kind);
         }
-        const { retained, warmReason } = orderReclamation(candidates, inventory,
-          target => ["nts-dev", "clippy"].filter(name => completed(target.tree, name)).length, maintenance?.keep);
+        const unused = (tree: string) => maintenance?.newTrees !== undefined && dirname(tree) !== maintenance.newTrees;
+        const { retained, warmReason } = orderReclamation(candidates, inventory.filter(target => !unused(target.tree)),
+          target => completed(target.tree, "nts-dev"), maintenance?.keep);
         for (const candidate of candidates) {
           if (triggered && report.after >= before.highBytes) break;
-          if (!triggered && maintenance && candidate.movedAt >= maintenance.before) continue;
+          if (!triggered && maintenance && !unused(candidate.tree) && candidate.movedAt >= maintenance.before) continue;
           if (candidate.kind === "free-build-output" && retained.has(candidate.target)) {
             keep(candidate.target, warmReason, true);
             continue;

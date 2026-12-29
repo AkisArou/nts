@@ -40,23 +40,28 @@ export type ReclaimOptions={
   protectedRoots:()=>readonly {root:string;target:string}[];
   services:readonly ReclaimTarget[];ownership:ReclaimOwnership;
   locked?:<T>(body:()=>T,operation?:string,root?:string)=>T;
+  /** When a file last changed; a fixture supplies its own ages. */
+  changedAt?:(path:string)=>number;
   /** Fixture deletion barrier; the production remover remains the owner. */
   removePayload?:(path:string,kind:ReclaimKind,remove:()=>void)=>void;
   /** The ordinary idle upkeep uses the same remover and safety checks. */
-  maintenance?:{before:number;keep:number};
+  maintenance?:{before:number;keep:number;
+    /** The folder new trees go in: `take` hands out no free tree outside it, so
+     * those are kept neither warm nor for a time. Every folder's, when absent. */
+    newTrees?:string};
 };
 type Identity={path:string;dev:number;ino:number;uid:number};
 type Candidate={tree:string;root:string;kind:ReclaimKind;identity:Identity[];service:boolean;target:string;movedAt:number;branch?:string;lock?:TargetLock};
 type ReclaimOrder = Pick<Candidate,'root'|'target'|'kind'|'movedAt'>;
 /** Order candidates and retain the current warm targets from one inventory. */
-export function orderReclamation(candidates:ReclaimOrder[],poolTargets:ReclaimTarget[],warmth:(target:ReclaimTarget)=>number,keep=2){
-  // Stale markers and empty folders cannot displace a current completed generation.
-  // Recent use breaks equal warmth.
-  const warmTargets=poolTargets.filter(target=>candidates.some(row=>row.target===target.target&&row.kind==='free-build-output'));
-  warmTargets.sort((a,b)=>warmth(b)-warmth(a)||(candidates.find(row=>row.target===b.target)?.movedAt??0)-(candidates.find(row=>row.target===a.target)?.movedAt??0)||a.tree.localeCompare(b.tree));
+export function orderReclamation(candidates:ReclaimOrder[],poolTargets:ReclaimTarget[],warm:(target:ReclaimTarget)=>boolean,keep=2){
+  // Warm is a finished nts-dev build of the current configuration: the next task's
+  // build is then incremental. The newest go first, their sources being nearest main.
+  const warmTargets=poolTargets.filter(target=>candidates.some(row=>row.target===target.target&&row.kind==='free-build-output')&&warm(target));
+  warmTargets.sort((a,b)=>(candidates.find(row=>row.target===b.target)?.movedAt??0)-(candidates.find(row=>row.target===a.target)?.movedAt??0)||a.tree.localeCompare(b.tree));
   const warmMinimum=Math.max(2,keep);
   const warmReason=warmMinimum===2?'two warm free targets retained':`${warmMinimum} warm free targets retained`;
-  const retained=new Set(warmTargets.filter(target=>warmth(target)>0).slice(0,warmMinimum).map(row=>row.target));
+  const retained=new Set(warmTargets.slice(0,warmMinimum).map(row=>row.target));
   const rank:Record<ReclaimKind,number>={'obsolete-profile':0,'test-scratch':1,'legacy-scratch':1,'unbuilt-checkout':2,'free-build-output':3,'detached-build-output':4};
   candidates.sort((a,b)=>rank[a.kind]-rank[b.kind]||a.movedAt-b.movedAt||a.root.localeCompare(b.root));
   return {retained,warmReason};
@@ -254,6 +259,29 @@ function buildProfilePath(target:string,root:string):CargoProfile|'clippy/debug'
   const name=basename(root);
   if(dirname(root)===target&&isCargoProfile(name))return name;
   return root===join(target,'clippy','debug')?'clippy/debug':null;
+}
+/** Ignored files outside target/ that a tool writes again when they are gone, by their writer. */
+const GENERATED:readonly {path:RegExp;writer:string;link?:true}[]=[
+  // A real folder at these paths is a corpus somebody fetched there: it stays.
+  {path:/^third_party\/(?:typescript|test262|are-we-fast-yet)$/,writer:'tooling/inputs/corpus.ts',link:true},
+  {path:/^third_party\/(?:node-inputs|node|node-source)$/,writer:'tooling/inputs/node-inputs.ts',link:true},
+  {path:/(?:^|\/)node_modules\//,writer:'tooling/inputs/linker.ts, by pnpm install'},
+  {path:/(?:^|\/)\.nts\//,writer:'nts deps and nts build'},
+  {path:/(?:^|\/)tsconfig\.nts\.json$/,writer:'nts deps'},
+  {path:/(?:^|\/)\.types\//,writer:'tsc -b tests/workspace/tsconfig.solution.json'},
+  {path:/(?:^|\/)[^/]*\.tsbuildinfo$/,writer:'tsc'},
+  {path:/^tests\/interop\/[^/]+\/target\//,writer:'nts build in that project'},
+  {path:/^tests\/interop\/[^/]+\/\.build\//,writer:'swift build in that project'},
+];
+/** A file nobody declared under a free tree's target/ is some task's scratch:
+ * the tree stays until it is as old as issue scratch may be (keep.json). */
+const UNKNOWN_SCRATCH_MS=14*24*3_600_000;
+/** The first path at or under `path` that changed after `since`, never through a link. */
+function changedWithin(path:string,since:number,changedAt:(path:string)=>number):string|null{
+  if(changedAt(path)>=since)return path;
+  if(!lstatSync(path).isDirectory())return null;
+  for(const name of readdirSync(path)){const found=changedWithin(join(path,name),since,changedAt);if(found)return found;}
+  return null;
 }
 const cargoMetadata=/^(?:tmp|CACHEDIR\.TAG|\.rustc_info(?:[^/]*)\.json|\.rustdoc_fingerprint\.json)$/;
 /** Inventory only. Writer attribution alone grants no deletion; the scratch
@@ -645,6 +673,10 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     if(presence?.state==='attached')throw new TaskBranch('detached checkout remains owned by an attached worker: '+presence.recordedBranch);
     if(gitRead(pool.git,['status','--porcelain','--untracked-files=all'],tree))throw Error('uncommitted changes');
     if(Number(gitRead(pool.git,['rev-list','--count',revision+'..HEAD'],tree))!==0)throw Error('unpublished detached commits');
+    // Between two steps a rebase or bisect leaves HEAD detached on main and the status clean.
+    const gitDir=gitRead(pool.git,['rev-parse','--absolute-git-dir'],tree);
+    const operation=['rebase-merge','rebase-apply','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','BISECT_LOG'].find(name=>existsSync(join(gitDir,name)));
+    if(operation)throw Error('a Git operation is in progress: '+operation);
   };
   const detached=(tree:string,branch:string):number=>{
     const current=registered().find(row=>resolve(row.path)===tree);
@@ -711,10 +743,8 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       const movedText=target.service?'':gitRead(pool.git,['reflog','-1','--date=unix','--format=%gd','HEAD'],target.tree);
       const moved=/@\{(\d+)\}/.exec(movedText)?.[1];
       const movedAt=moved?Number(moved)*1000:lstatSync(target.tree).mtimeMs;
-      if(!isDirectory(target.target)){
-        if(!target.service&&!existsSync(target.target))add(target,target.tree,'unbuilt-checkout',movedAt);
-        continue;
-      }
+      if(!target.service&&!cargoProfiles.some(name=>existsSync(join(target.target,name))))add(target,target.tree,'unbuilt-checkout',movedAt);
+      if(!isDirectory(target.target))continue;
       if(!target.service)for(const name of readdirSync(target.target)){
         const kind=scratchKind(scratch,name);
         if(kind&&isDirectory(join(target.target,name)))add(target,join(target.target,name),kind,movedAt);
@@ -723,13 +753,16 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       if(!target.service)offerBuildOutput(target,disk,'free-build-output',movedAt);
     }catch(error){candidates.length=start;if(!missing(error))keep(target.tree,error);}
   }
-  const warmth=(target:ReclaimTarget)=>['nts-dev','clippy'].filter(name=>isDirectory(join(target.target,name))&&marker(join(target.target,name),name as BuildOutputName)==='current').length;
-  const {retained,warmReason}=orderReclamation(candidates,poolTargets,warmth,options.maintenance?.keep);
+  const warm=(target:ReclaimTarget)=>isDirectory(join(target.target,'nts-dev'))&&marker(join(target.target,'nts-dev'),'nts-dev')==='current';
+  const newTrees=options.maintenance?.newTrees;
+  const changedAt=options.changedAt??(path=>{const info=lstatSync(path);return Math.max(info.mtimeMs,info.ctimeMs);});
+  const unused=(tree:string)=>newTrees!==undefined&&treeName(pool,tree)!==null&&dirname(tree)!==newTrees;
+  const {retained,warmReason}=orderReclamation(candidates,poolTargets.filter(target=>!unused(target.tree)),warm,options.maintenance?.keep);
   for(const candidate of candidates){
     const {root,tree,kind}=candidate;
     const freeBytes=options.freeBytes();report.after=freeBytes;
     if(report.triggered&&freeBytes>=watermarks.highBytes)break;
-    if(!report.triggered&&options.maintenance&&candidate.movedAt>=options.maintenance.before)continue;
+    if(!report.triggered&&options.maintenance&&!unused(tree)&&candidate.movedAt>=options.maintenance.before)continue;
     if(kind==='free-build-output'&&retained.has(candidate.target)){if(!report.kept.some(row=>row.root===candidate.target&&row.reason===warmReason))keep(candidate.target,warmReason,true);continue;}
     // A previous obsolete-profile removal may have consumed this candidate.
     if(!existsSync(root))continue;
@@ -751,13 +784,28 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
         else if(!candidate.service)free(tree);
         if(kind==='unbuilt-checkout'){
           assertWorkerPresenceWritable(tree);
-          // Ignored user files also belong to their author. Only the linker's
-          // exact shared input links may disappear with an unbuilt checkout.
+          // Git moves and removes no worktree with a populated submodule, and its
+          // status says nothing of files in one that was never fetched.
+          for(const line of gitRead(pool.git,['ls-files','--stage','-z'],tree).split('\0').filter(line=>line.startsWith('160000 '))){
+            const path=line.slice(line.indexOf('\t')+1);
+            if(existsSync(join(tree,path))&&readdirSync(join(tree,path)).length)throw Error('a submodule holds files: '+path);
+          }
+          // Ignored user files also belong to their author. The linker's exact
+          // shared input links, what a tool generates again, and scratch of
+          // target/ past its age may disappear with an unbuilt checkout.
+          if(cargoProfiles.some(name=>existsSync(join(tree,'target',name))))throw Error('checkout acquired build output');
+          for(const {root,writer} of targetLeftovers(tree)){
+            if(basename(root)!==DISK_TRASH&&!/unknown$/.test(writer))continue;
+            const young=changedWithin(root,host.wallNow()-UNKNOWN_SCRATCH_MS,changedAt);
+            if(young)throw Error('scratch nobody declared, changed in the last 14 days: '+young);
+          }
           const ignored=gitRead(pool.git,['ls-files','--others','--ignored','--exclude-standard','-z'],tree).split('\0').filter(Boolean);
           for(const path of ignored){
-            if(!lstatSync(join(tree,path)).isSymbolicLink()||realpathSync(join(tree,path))!==realpathSync(join(pool.git.root,path)))throw Error('ignored local data: '+path);
+            const link=lstatSync(join(tree,path)).isSymbolicLink();
+            if(path.startsWith('target/')||GENERATED.some(row=>row.path.test(path)&&(link||!row.link)))continue;
+            const shared=join(pool.git.root,path);
+            if(!link||!existsSync(shared)||realpathSync(join(tree,path))!==realpathSync(shared))throw Error('ignored local data: '+path);
           }
-          if(existsSync(join(tree,'target')))throw Error('checkout acquired build output');
         }else if(kind==='test-scratch'||kind==='legacy-scratch'){
           if(candidate.service||candidate.branch||dirname(root)!==candidate.target||scratchKind(scratch,basename(root))!==kind)throw Error('scratch is not in a free tree or declared namespace');
           if(gitRead(pool.git,['ls-files','--','target/'+basename(root)],tree))throw Error('tracked target scratch');
@@ -779,6 +827,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           if(!cargoTargetLayout(root,cache,proven))throw Error('target contents lack Cargo provenance: '+root);
         }else if(basename(root)!=='debug'&&marker(root,basename(root) as BuildOutputName,candidate.service?tree:undefined)!=='obsolete')throw Error('profile is no longer obsolete');
       };
+      certify(); // Before a trash entry is made for it.
       const folder=folderOn(disk),location:TrashLocation=folder!==undefined?{parent:folder}:
         {parent:candidate.target,target:candidate};
       if(root===location.parent||!sameMount(disk,host.disk(location.parent)))throw Error('no disk trash root on the candidate mount: '+root);
@@ -799,8 +848,6 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           if(kind==='unbuilt-checkout'){
             if(!git.checkout)throw Error('checkout has no bounded linked-worktree move: '+tree);
             if(existsSync(join(git.checkout.gitDir,'locked')))throw Error('Git worktree is locked: '+tree);
-            if(gitRead(pool.git,['ls-files','--stage','-z'],tree).split('\0').some(line=>line.startsWith('160000 ')))
-              throw Error('submodule checkout is not a bounded relocation: '+tree);
           }
           const before=options.freeBytes();
           const ownerFacts=options.ownership(tree,kind==='unbuilt-checkout'?join(tree,'target'):root)??[];

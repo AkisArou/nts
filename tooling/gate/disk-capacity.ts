@@ -25,7 +25,7 @@ import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
 import {diskDevice,hostObservations,type DiskSpace,type HostObservations} from './host-observations.ts';
 import {assertStateVersion,assertWritableState} from './state-version.ts';
 import {durableRecord} from './durable-record.ts';
-import {describeReclamation,diskTrash,poolReclaimTargets,reclaimDisk,observedReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
+import {describeReclamation,diskTrash,poolReclaimTargets,reclaimDisk,observedReclaimOwnership,type ReclaimOptions,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
 import {declaredTargets,readKeep} from '../full-check/keep.ts';
 import {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 import {diskPauseHook} from './live-admission.ts';
@@ -57,7 +57,7 @@ export type DiskWaitRecord={readonly id:string;update(reading:DiskReading):void;
 export type TemporaryDiskLease=Readonly<{id:string;pid:number;identity:string;path:string;bytes:number}>&{release():void};
 export type PoolCapacitySource=PoolFolders&{git:Git};
 export type DiskUpkeep=Pick<ReclaimReport,'removed'|'kept'>;
-type DiskMaintenance={before:number;keep:number};
+type DiskMaintenance=NonNullable<ReclaimOptions['maintenance']>;
 type ProtectedDiskRoot={root:string;target:string};
 /** A paced reading (DiskCapacity.paced), and the reclamation it ran, if any. */
 export type PacedDisk={read():{reading:DiskReading;reclamation:ReclaimReport|null}};
