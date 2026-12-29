@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:2b362983e0e3b8a4fff9b2e9f2705eb34690f7115b0ee89e95c9b4e45fe8c0f7"
+      "source": "sha256:ed888cba49a8b8383bcb691ed713a726b34f784b4588b6c0072c69f42c3d17ac"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -814,6 +814,7 @@
         "tooling/gate/child-rusage.test.ts",
         "tooling/gate/child-rusage.ts",
         "tooling/gate/child-usage.ts",
+        "tooling/gate/clippy.test.ts",
         "tooling/gate/clippy.ts",
         "tooling/gate/command-entry.test.ts",
         "tooling/gate/command-liveness.test.ts",
@@ -1599,7 +1600,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:cde647c6bfa8d792f49441d335f437ca9be26b077a6a2e40d6ec6de04ee31b82"
+      "source": "sha256:38e38023f8901c8dfed775637022a79e2babc314bb4f4ed9e16198a0daacf2fb"
     }
   }
 }
