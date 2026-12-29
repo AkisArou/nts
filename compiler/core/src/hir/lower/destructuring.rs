@@ -476,6 +476,11 @@ impl FuncBuilder<'_> {
             // of index 0 -- until a checked read became an effect, since it may
             // stop, and `for ([,] of [[]])` aborted.
             let read = self.pattern_element_read(element, property, object, value, position)?;
+            let read = if object {
+                read
+            } else {
+                self.at_its_tuple_position(target, element, position, read)
+            };
 
             // **A nested pattern**: `[[a, b]] = xss`, `[{ x: a }] = rows`,
             // `({ p: [a, b] } = o)`. The element's destination is itself an
@@ -519,6 +524,48 @@ impl FuncBuilder<'_> {
             self.write_place(destination, &place, read)?;
         }
         Ok(())
+    }
+
+    /// `read`, element `position` of what is assigned to `pattern`, at the type
+    /// that position is declared with.
+    ///
+    /// A tuple of different references is an array of erased values
+    /// (`tuple_representation`), and a read of one unerases to its position's
+    /// type, as `pair[0]` does. `[a, b] = ["x", new Point()]` left the read
+    /// erased, and so was refused at `a`; `[f, g] = [g, f]` was too, since two
+    /// function types are two types.
+    ///
+    /// Only a position before any rest, which is the one the type names.
+    fn at_its_tuple_position(
+        &mut self,
+        pattern: NodeId,
+        element: NodeId,
+        position: usize,
+        read: ValueId,
+    ) -> ValueId {
+        if self.values[read.0 as usize].ty != HirType::Erased {
+            return read;
+        }
+        let declared = self
+            .syntactic_parent(pattern)
+            .and_then(|parent| self.assignment_default(parent))
+            .filter(|(target, _)| *target == pattern)
+            .and_then(|(_, source)| self.snapshot.node_types.get(&source))
+            .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+            .and_then(|record| match &record.kind {
+                TypeKind::Tuple(tuple) if position < tuple.fixed_length as usize => {
+                    tuple.elements.get(position).copied()
+                }
+                _ => None,
+            })
+            .and_then(|ty| self.represent(ty));
+        match declared {
+            Some(ty @ HirType::Managed(_)) => {
+                let origin = self.origin(element);
+                self.push(OpKind::unerase(read), ty, origin)
+            }
+            _ => read,
+        }
     }
 
     /// A nested JavaScript pattern whose array proves a present reference's type.
