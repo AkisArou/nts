@@ -188,6 +188,13 @@ pub struct Templates<'a> {
     /// }` the checker already made at a call site reuses that record, and two
     /// literals of the same shape stay two records.
     object_forms: FxHashMap<Owner, Vec<TypeId>>,
+    /// Tuples mentioning exactly one owner's type parameters, by owner: the
+    /// `[string, V]` of `toMap<V>(entries: [string, V][])`.
+    ///
+    /// As anonymous as an object form and laid out the same way, so shared the
+    /// same way without this: `toMap<boolean>` and `toMap<number | null>` read
+    /// one pair layout, whichever copy laid it out first.
+    tuple_forms: FxHashMap<Owner, Vec<TypeId>>,
     /// Whether a type mentions a parameter, for every type a lookup asked
     /// about: the substitution walk asks it at every node it reaches.
     mentions: RefCell<FxHashMap<TypeId, bool>>,
@@ -235,6 +242,7 @@ impl<'a> Templates<'a> {
         let mut templates: FxHashMap<Owner, Vec<TypeId>> = FxHashMap::default();
         let mut function_forms: FxHashMap<Owner, Vec<TypeId>> = FxHashMap::default();
         let mut object_forms: FxHashMap<Owner, Vec<TypeId>> = FxHashMap::default();
+        let mut tuple_forms: FxHashMap<Owner, Vec<TypeId>> = FxHashMap::default();
         for (at, record) in snapshot.types.iter().enumerate() {
             let ty = TypeId(u32::try_from(at).unwrap_or(u32::MAX));
             // In this loop rather than a second pass over the type table: it
@@ -273,6 +281,11 @@ impl<'a> Templates<'a> {
             {
                 object_forms.entry(owner).or_default().push(ty);
             }
+            if matches!(record.kind, TypeKind::Tuple(_))
+                && let Some(owner) = one_owner_of(snapshot, &owners, ty)
+            {
+                tuple_forms.entry(owner).or_default().push(ty);
+            }
             let Some(symbol) = record.symbol else {
                 continue;
             };
@@ -309,6 +322,7 @@ impl<'a> Templates<'a> {
             .values_mut()
             .chain(function_forms.values_mut())
             .chain(object_forms.values_mut())
+            .chain(tuple_forms.values_mut())
         {
             list.sort_by_key(|ty| ty.0);
             list.dedup();
@@ -320,6 +334,7 @@ impl<'a> Templates<'a> {
             by_owner: templates,
             function_forms,
             object_forms,
+            tuple_forms,
             mentions: RefCell::new(FxHashMap::default()),
             required_call_forms: OnceCell::new(),
             owners,
@@ -420,6 +435,7 @@ impl<'a> Templates<'a> {
             .flatten()
             .chain(self.function_forms.get(&owner).into_iter().flatten())
             .chain(self.object_forms.get(&owner).into_iter().flatten())
+            .chain(self.tuple_forms.get(&owner).into_iter().flatten())
         {
             if let Some(instance) = substitute(&mut lookup, *template, sigma, 0)
                 && instance != *template
@@ -444,6 +460,7 @@ impl<'a> Templates<'a> {
             .keys()
             .chain(required.keys())
             .chain(self.object_forms.keys())
+            .chain(self.tuple_forms.keys())
             .copied()
             .collect();
         owners.sort_by_key(|owner| match owner {
@@ -463,6 +480,7 @@ impl<'a> Templates<'a> {
                     .flatten()
                     .chain(required.get(&owner).into_iter().flatten())
                     .chain(self.object_forms.get(&owner).into_iter().flatten())
+                    .chain(self.tuple_forms.get(&owner).into_iter().flatten())
                 {
                     if substitute(&mut lookup, *template, &sigma, 0).is_none() {
                         plan.push((*template, sigma.clone()));
