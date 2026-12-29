@@ -1731,6 +1731,7 @@ tests/programs/a-cut-coercion-through-an-asserted-alias	top-level-cut	a statemen
 tests/programs/a-cut-coercion-through-an-asserted-alias-control	top-level-cut	a statement at src/main.ts:19:1	#1663 the number literal control preserves both readers
 tests/programs/a-cut-coercion-through-an-asserted-alias-primitive-control	top-level-cut	a statement at src/main.ts:19:1	#1663 the asserted primitive control preserves both readers
 tests/programs/a-cut-static-block-keeps-its-class	top-level-cut	a statement at src/main.ts:16:1	the static evaluation of Subject is skipped when present cannot carry a throw; the constructor and methods still compile
+tests/programs/a-key-an-object-may-lack	top-level-cut	a statement calling overAnother	#1858: in `{ ...first, ...second }` either source may hold `depth`, so where it falls among the copy's keys depends on which one has it; `Object.keys` of it is refused by name, which cuts the two module-scope prints of `overAnother`. Remove when such a copy keeps the order its sources give
 tests/programs/a-module-read-of-a-cut-binding	top-level-cut	the initializer of label	the example's subject: a module read of a cut binding is cut with it (641b21042)
 tests/programs/a-module-read-of-a-cut-binding	top-level-cut	the initializer of made	the example's subject: `make` is refused on purpose
 tests/programs/a-module-read-of-a-cut-binding	top-level-cut	the initializer of size	the example's subject: the cut goes on through `label`

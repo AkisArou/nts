@@ -80,6 +80,7 @@ array-from-unsupported 1 the constructs the name promises
 # differential compares 3 functions instead of 8 -- the only way round in which
 # this example tests anything.
 a-member-read-through-a-bracket 1 a variable key, which is a member decided at run time
+a-key-an-object-may-lack 1 #1858: in `overAnother`, `{ ...first, ...second }` may take `depth` from either source, so `Object.keys` of the copy is refused by name and its two module-scope prints are cut (registered in integrity.known); the other exports agree
 
 # #1663 deliberately cuts a statement after a coercing call.
 a-cut-coercion-through-an-asserted-alias 2 WeakRef allocation and module cut (taints `readCount`)
