@@ -4,7 +4,7 @@ use super::{
     Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
     MemberKind, NodeData, NodeId, Op, OpKind, Origin, PropertyKey, PropertyRecord,
     SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, access, class_symbol,
-    closure_values::cell_type, compound_operator, logical_assignment,
+    closure_values::cell_type, compound_operator, copied_keys, logical_assignment,
     own_keys::enumerated_optional_keys, property_keys, syntax,
 };
 
@@ -31,6 +31,8 @@ pub(super) struct AddedKeys {
     pub(super) assigned: rustc_hash::FxHashSet<String>,
     pub(super) deleted: rustc_hash::FxHashSet<String>,
     pub(super) unknown: bool,
+    /// The object literals that take another object's keys.
+    pub(super) copies: std::rc::Rc<[NodeId]>,
 }
 
 impl AddedKeys {
@@ -100,7 +102,10 @@ impl AddedKeys {
     reason = "keep semantic text and key projection beside its existing dispatch"
 )]
 pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> AddedKeys {
-    let mut added = AddedKeys::default();
+    let mut added = AddedKeys {
+        copies: copied_keys::copies(probe).into(),
+        ..AddedKeys::default()
+    };
     for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
         let kind = probe.kind_of(id);

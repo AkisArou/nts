@@ -13,7 +13,10 @@ use super::{
     Absent, Enumerated, Held, HirType, Layout, ManagedType, Member, Named, Plan, Shape, Value,
     Writer, quoted, same_members, walk,
 };
-use crate::hir::lower::{self, FuncBuilder};
+use crate::hir::lower::{
+    self, FuncBuilder,
+    copied_keys::{AN_ERRORS_KEYS, Lister},
+};
 use nts_semantic_schema::{MemberKind, NodeId, TupleElementKind, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -209,6 +212,9 @@ impl FuncBuilder<'_> {
             ManagedType::String => {
                 planning.request(super::QUOTE, Shape::Quote);
                 Value::String
+            }
+            ManagedType::Object(object) if self.hierarchy.names_an_error(*object) => {
+                return Err(Why::Refused(AN_ERRORS_KEYS.to_owned()));
             }
             // `object`, or a function's type: what it holds is whatever was
             // put there.
@@ -688,6 +694,8 @@ impl FuncBuilder<'_> {
                 names.join("`, `")
             )));
         }
+        self.copies_list_their_keys(planning.at, object, layout, Lister::Json)
+            .map_err(Why::Refused)?;
         let enumerable = self.enumerable_fields(object, layout);
         let enumerable = self
             .without_an_errors_own(object, enumerable)

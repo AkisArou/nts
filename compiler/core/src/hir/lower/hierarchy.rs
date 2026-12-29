@@ -406,6 +406,16 @@ impl Hierarchy {
             .any(|here| self.provided_errors.contains_key(&here))
     }
 
+    /// Whether `ty` names errors: one itself, or an interface that extends one.
+    pub(super) fn names_an_error(&self, ty: TypeId) -> bool {
+        self.ancestors(ty).any(|here| {
+            self.provided_errors.contains_key(&here)
+                || self
+                    .inherited_interfaces(here)
+                    .any(|face| self.provided_errors.contains_key(&face))
+        })
+    }
+
     /// The nearest class at or above `ty` that declares `member`.
     pub(super) fn declaring(
         &self,

@@ -42,7 +42,8 @@ the writers know nothing of it.
 
 **Refused by name,** in the program or, where only the value says so, when the
 writer meets it: a replacer, `toJSON` and with it `Date`, a getter, and an
-object whose key order its layout does not hold; and
+object whose keys, or their order, its layout does not hold, as an error's and a
+copy of one; and
 
 - an entry of a record that is not of the kind the record's type states: a
   `Record<string, number>` is a `Record<string, unknown>` too, and any value is

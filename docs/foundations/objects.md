@@ -66,7 +66,11 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   header records; the bit is kept only for the properties some code asks about.
   Refused by name where one order cannot be every object's: literals that
   disagree, or a key other than the last that the program adds or deletes after
-  construction (`hir/lower/own_keys.rs`).
+  construction (`hir/lower/own_keys.rs`). Refused, too, for an error, whose
+  `message` is its own and not enumerable, and for a copy (`{ ...o }`) that has
+  not the keys, in the order, that JavaScript's has: of an error, of an object
+  with more keys than its type names, or written in another order
+  (`hir/lower/copied_keys.rs`).
 - **Presence** (`"k" in o`, `Object.hasOwn`, a key's place in the list above,
   and `{ k: 1, ...o }`, which keeps its own `k` where `o` has none) reads the
   same bit. Its position is a fact about the layout, so every type of one shape

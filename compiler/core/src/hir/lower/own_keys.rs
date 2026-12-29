@@ -13,7 +13,11 @@
 use super::{
     Absent, ArrayFill, BinOp, ClassTest, Declares, Diagnostic, Enumerated, FuncBuilder, HirType,
     Layout, ManagedType, NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, Terminator, TypeId,
-    TypeKind, ValueId, interfaces, object_builtins::property_order, syntax,
+    TypeKind, ValueId,
+    copied_keys::{AN_ERRORS_KEYS, Lister},
+    interfaces,
+    object_builtins::property_order,
+    syntax,
 };
 
 /// One own enumerable key.
@@ -235,6 +239,12 @@ impl FuncBuilder<'_> {
         object: ValueId,
     ) -> Result<OwnKeys, Diagnostic> {
         let (owner, layout) = self.own_layout(id, argument, object)?;
+        if self.hierarchy.names_an_error(owner) {
+            return Err(self.unsupported(
+                id,
+                &format!("an `Object` static or `for...in` over {AN_ERRORS_KEYS}"),
+            ));
+        }
         self.keys_laid_out(id, Some(argument), owner, layout)
     }
 
@@ -247,6 +257,10 @@ impl FuncBuilder<'_> {
         owner: TypeId,
         layout: Layout,
     ) -> Result<OwnKeys, Diagnostic> {
+        self.copies_list_their_keys(id, owner, &layout, Lister::Keys)
+            .map_err(|why| {
+                self.unsupported(id, &format!("an `Object` static or `for...in` over {why}"))
+            })?;
         let enumerable = self.enumerable_fields(owner, &layout);
         let enumerable = self
             .without_an_errors_own(owner, enumerable)

@@ -1,0 +1,257 @@
+//! Whether the copy an object literal makes by a spread has the keys, in the
+//! order, that JavaScript's has.
+//!
+//! `{ ...source }` copies the fields of `source`'s layout. JavaScript copies its
+//! own enumerable properties, which are not always those: an error's `message`
+//! is not enumerable, and an object may have more properties than the type it is
+//! held at names. And the copy's keys are in the order its members wrote them,
+//! where its layout has the order the checker gave its type. A copy that differs
+//! keeps its fields and can be read; listing its keys is refused
+//! ([`FuncBuilder::copies_list_their_keys`]).
+
+use super::{
+    Declares, FuncBuilder, HirType, Layout, ManagedType, NodeId, PropertyKey, TypeId, TypeKind,
+    object_builtins::property_order, syntax,
+};
+
+/// Why the keys of an error are not listed, after what lists them.
+pub(super) const AN_ERRORS_KEYS: &str =
+    "an error, whose `message`, `name` and `stack` are not among its keys";
+
+/// What lists the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lister {
+    /// An `Object` static or `for...in`.
+    Keys,
+    /// `JSON.stringify`.
+    Json,
+}
+
+/// Every object literal of the program that spreads something.
+pub(super) fn copies(probe: &FuncBuilder) -> Vec<NodeId> {
+    (0..probe.snapshot.nodes.len())
+        .filter_map(|at| u32::try_from(at).ok().map(NodeId))
+        .filter(|&id| {
+            probe.kind_of(id) == Some(syntax::OBJECT_LITERAL_EXPRESSION)
+                && probe
+                    .children(id)
+                    .into_iter()
+                    .any(|member| probe.kind_of(member) == Some(syntax::SPREAD_ASSIGNMENT))
+        })
+        .collect()
+}
+
+impl FuncBuilder<'_> {
+    /// Whether every copy the program makes as `owner`, laid out as `layout`,
+    /// has the keys `lister` would read from the layout, in its order; the
+    /// reason where one does not.
+    pub(super) fn copies_list_their_keys(
+        &mut self,
+        id: NodeId,
+        owner: TypeId,
+        layout: &Layout,
+        lister: Lister,
+    ) -> Result<(), String> {
+        self.copied_keys(id, owner, layout, lister, &mut Vec::new())
+    }
+
+    fn copied_keys(
+        &mut self,
+        id: NodeId,
+        owner: TypeId,
+        layout: &Layout,
+        lister: Lister,
+        seen: &mut Vec<TypeId>,
+    ) -> Result<(), String> {
+        if seen.contains(&owner) {
+            return Ok(());
+        }
+        seen.push(owner);
+        let layout_keys = self.keys_of_the_layout(owner, layout);
+        let optional = lister == Lister::Keys
+            && layout_keys.iter().any(|name| {
+                self.declares(owner, &PropertyKey::Name(name.clone())) == Declares::Optionally
+            });
+        let copies = self.added_keys.copies.clone();
+        for literal in copies.iter().copied() {
+            if self.builds(literal, owner, layout)
+                || optional && self.builds_one_named_alike(literal, &layout_keys)
+            {
+                self.copy_of(id, literal, &layout_keys, (lister, optional), seen)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn keys_of_the_layout(&self, owner: TypeId, layout: &Layout) -> Vec<String> {
+        let fields = self.enumerable_fields(owner, layout);
+        property_order(fields.iter().map(|(_, name)| name.as_str()))
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    /// Whether `literal` makes an object laid out as `owner`, at its context's
+    /// type or its own.
+    fn builds(&self, literal: NodeId, owner: TypeId, layout: &Layout) -> bool {
+        let context = self.contextual_union_member(literal).or_else(|| {
+            match self.contextual_type(literal, 0) {
+                Some(HirType::Managed(ManagedType::Object(ty))) => Some(ty),
+                _ => None,
+            }
+        });
+        let own = self.snapshot.node_types.get(&literal).copied();
+        [context, own]
+            .into_iter()
+            .flatten()
+            .any(|ty| ty == owner || layout.types.contains(&ty))
+    }
+
+    /// Whether `literal`'s own type has the names `listed`: one layout may hold
+    /// it and a type of those names written elsewhere.
+    fn builds_one_named_alike(&self, literal: NodeId, listed: &[String]) -> bool {
+        self.snapshot
+            .node_types
+            .get(&literal)
+            .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+            .is_some_and(|record| match &record.kind {
+                TypeKind::Object { properties } => {
+                    properties.len() == listed.len()
+                        && properties.iter().all(|property| {
+                            property
+                                .name
+                                .public_name()
+                                .is_some_and(|name| listed.iter().any(|key| *key == name))
+                        })
+                }
+                _ => false,
+            })
+    }
+
+    /// Whether the copy `literal` makes has the keys `layout_keys`, in that order.
+    fn copy_of(
+        &mut self,
+        id: NodeId,
+        literal: NodeId,
+        layout_keys: &[String],
+        (lister, optional): (Lister, bool),
+        seen: &mut Vec<TypeId>,
+    ) -> Result<(), String> {
+        // JavaScript's order, and the keys whose place depends on whether a
+        // source has them.
+        let mut written: Vec<String> = Vec::new();
+        let mut unsettled: Vec<String> = Vec::new();
+        for member in self.children(literal) {
+            let keys = if self.kind_of(member) == Some(syntax::SPREAD_ASSIGNMENT) {
+                self.keys_a_spread_copies(id, member, (lister, optional), seen)?
+            } else {
+                self.member_key(member)
+                    .and_then(|key| key.public_name().map(|name| (name.to_owned(), false)))
+                    .into_iter()
+                    .collect()
+            };
+            for (key, may_lack) in keys {
+                if optional && unsettled.contains(&key) {
+                    return Err(format!(
+                        "a copy whose source may have no `{key}`, which its literal writes again"
+                    ));
+                }
+                if written.contains(&key) {
+                    continue;
+                }
+                if may_lack {
+                    unsettled.push(key.clone());
+                }
+                written.push(key);
+            }
+        }
+        let places: Vec<usize> = property_order(written.iter().map(String::as_str))
+            .into_iter()
+            .filter_map(|(_, name)| layout_keys.iter().position(|key| *key == name))
+            .collect();
+        if places.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(format!(
+                "a copy whose literal writes its keys as `{}`, in an order other than its layout's",
+                written.join("`, `")
+            ));
+        }
+        Ok(())
+    }
+
+    /// The keys `...source` copies, each with whether a source may lack it.
+    fn keys_a_spread_copies(
+        &mut self,
+        id: NodeId,
+        spread: NodeId,
+        (lister, optional): (Lister, bool),
+        seen: &mut Vec<TypeId>,
+    ) -> Result<Vec<(String, bool)>, String> {
+        let source = self.children(spread).first().copied();
+        let Some(HirType::Managed(ManagedType::Object(from))) = source
+            .and_then(|source| self.snapshot.node_types.get(&source).copied())
+            .and_then(|ty| self.represent(self.class_behind(ty)))
+        else {
+            // One with no fields, whose copy is refused where it is made.
+            return Ok(Vec::new());
+        };
+        if self.hierarchy.names_an_error(from) {
+            return Err(format!("a copy of {AN_ERRORS_KEYS}"));
+        }
+        let Ok(layout) = self.layout_of(id, from) else {
+            return Ok(Vec::new());
+        };
+        self.copied_keys(id, from, &layout, lister, seen)?;
+        let keys = self.keys_of_the_layout(from, &layout);
+        if optional {
+            self.no_other_keys(id, from, &keys)?;
+        }
+        Ok(keys
+            .into_iter()
+            .map(|key| {
+                let lacks = super::interfaces::property(
+                    self.snapshot,
+                    from,
+                    &PropertyKey::Name(key.clone()),
+                )
+                .is_some_and(|property| {
+                    property.optional && !self.defined_at_construction(property)
+                });
+                (key, lacks)
+            })
+            .collect())
+    }
+
+    /// Whether what is held as `from` and copied has no key `from` does not
+    /// name.
+    ///
+    /// Asked only of a copy whose type has an optional property. An object with
+    /// more keys may reach any type; for the others the copy is listed, and is
+    /// wrong for such an object.
+    fn no_other_keys(&mut self, id: NodeId, from: TypeId, keys: &[String]) -> Result<(), String> {
+        for held in self.hierarchy.access_families.structural_owners(self, from) {
+            if held == from {
+                continue;
+            }
+            if self.hierarchy.names_an_error(held) {
+                if keys.iter().any(|key| key == "message" || key == "name") {
+                    return Err(format!("a copy of what may be {AN_ERRORS_KEYS}"));
+                }
+                continue;
+            }
+            let Ok(layout) = self.layout_of(id, held) else {
+                continue;
+            };
+            if let Some(other) = self
+                .keys_of_the_layout(held, &layout)
+                .into_iter()
+                .find(|key| !keys.contains(key))
+            {
+                return Err(format!(
+                    "a copy of an object that may have the key `{other}`, which its type does not \
+                     name"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
