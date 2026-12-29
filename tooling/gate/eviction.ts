@@ -15,6 +15,10 @@
 // the holder of the flock on `<line>/watch.lock`. Every admit.ts that waits in
 // the line or runs a command tries to take it, so the watcher lives exactly
 // while an evictable job's own admit.ts does, and outlives any one of them.
+// Each names itself and its rule (`LINE_RULE_VERSION`) in `<line>/watchers/`;
+// a watcher that sees a live copy of a newer rule there gives up the lock and
+// leaves it to that copy (`newerWatcher`), so an old tree's process never
+// keeps the watch's choices.
 // Available memory below EVICT_MARK_BYTES for EVICT_SUSTAIN_MS, memory
 // pressure (PSI full avg10) at or above the line's PRESSURE_FULL_MAX, or a
 // landing's step first in line that has waited LANDING_WAIT_MS for room
@@ -43,12 +47,13 @@
 //
 // Chosen by replaying 2026-12-26 to 12-29's line log
 // (docs/records/notebooks/admission-own-run-20261229.md).
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileLockDeadline, lockFileSync, type FileLock } from "../differential/file-lock.ts";
 import { HostObservationError, type HostObservations } from "./host-observations.ts";
-import { alive, appendLog, decideStart, gib, liveObservation, lockLine, PRESSURE_FULL_MAX, readLine, readStarted, START_FLOOR_BYTES, waiterOrder,
-  type AdmissionObservation, type StartedJob, type Waiter } from "./live-admission.ts";
+import { alive, appendLog, decideStart, gib, LINE_RULE_VERSION, liveObservation, lockLine, PRESSURE_FULL_MAX, processIdentity, readLine, readStarted, START_FLOOR_BYTES, waiterOrder,
+  type AdmissionObservation, type ProcessIdentity, type StartedJob, type Waiter } from "./live-admission.ts";
 import { durableRecord } from "./durable-record.ts";
 import { userManager, userManagerFailure } from "./user-manager.ts";
 import type { Priority } from "./ranks.ts";
@@ -74,6 +79,30 @@ export const WATCH_POLL_MS = 1_000;
 export const WATCH_TAKE_MS = 5_000;
 export const EVICTED_DIR = "evicted";
 const WATCH_LOCK = "watch.lock";
+export const WATCHERS_DIR = "watchers";
+
+/** A copy that takes part in the watch: its process and the rule it decides by. */
+export type Watcher = { owner: ProcessIdentity; rule: number };
+
+/**
+ * A live watcher in `dir` whose rule is newer than `rule`, which a watcher of
+ * `rule` leaves the watch to; null when none is. A gone owner's file is removed.
+ */
+export function newerWatcher(dir: string, rule: number, isAlive: (owner: ProcessIdentity) => boolean = alive): Watcher | null {
+  const folder = join(dir, WATCHERS_DIR);
+  let names: string[];
+  try { names = readdirSync(folder); } catch { return null; }
+  let newest: Watcher | null = null;
+  for (const name of names) {
+    if (!name.endsWith(".json") || name.startsWith(".")) continue;
+    let value: Watcher;
+    try { value = JSON.parse(readFileSync(join(folder, name), "utf8")) as Watcher; } catch { continue; }
+    if (typeof value !== "object" || value === null || !Number.isSafeInteger(value.rule) || typeof value.owner !== "object" || value.owner === null) continue;
+    if (!isAlive(value.owner)) { rmSync(join(folder, name), { force: true }); continue; }
+    if (value.rule > rule && (newest === null || value.rule > newest.rule)) newest = value;
+  }
+  return newest;
+}
 
 /** A landing's step first in line that the line holds for room now (`landingWait`). */
 export type LandingWait = { id: string; what: string };
@@ -200,10 +229,24 @@ export function evictOne(options: EvictOptions): StartedJob | "none" | null {
  * until stopped. The timers never keep the process alive.
  */
 export function watchEvictions(dir: string, host: HostObservations,
-  report: (line: string) => void = console.error, kill?: (scope: string) => string | null): { stop(): void } {
+  report: (line: string) => void = console.error, kill?: (scope: string) => string | null, rule = LINE_RULE_VERSION): { stop(): void } {
   let held: FileLock | null = null, watch = watchStart(), timer: NodeJS.Timeout | undefined, stopped = false, unread: string | undefined, skipped = false;
+  let yielded: number | null = null, self: string | null = null;
+  const owner = processIdentity(process.pid);
+  if (owner !== null) {
+    try { self = join(dir, WATCHERS_DIR, `${randomUUID()}.json`); mkdirSync(join(dir, WATCHERS_DIR), { recursive: true }); durableRecord(self, { owner, rule } satisfies Watcher, { compact: true }); }
+    catch (error) { self = null; report(`memory: cannot name this copy among the eviction watchers: ${String(error)}`); }
+  }
   const schedule = (ms: number) => { if (!stopped) { timer = setTimeout(tick, ms); timer.unref(); } };
   const tick = () => {
+    const newer = newerWatcher(dir, rule);
+    if (newer !== null) {
+      if (held !== null || yielded !== newer.rule) report(`memory: this copy (rule ${rule}) leaves the eviction watch to pid ${newer.owner.pid}'s (rule ${newer.rule})`);
+      held?.release(); held = null; yielded = newer.rule;
+      schedule(WATCH_TAKE_MS);
+      return;
+    }
+    yielded = null;
     if (held === null) {
       try { mkdirSync(dir, { recursive: true }); held = lockFileSync(join(dir, WATCH_LOCK), `the eviction watch in ${dir}`, fileLockDeadline()); }
       catch (error) { report(`memory: cannot take the eviction watch: ${String(error)}`); }
@@ -236,6 +279,6 @@ export function watchEvictions(dir: string, host: HostObservations,
     schedule(WATCH_POLL_MS);
   };
   schedule(0);
-  return { stop() { stopped = true; if (timer) clearTimeout(timer); held?.release(); held = null; } };
+  return { stop() { stopped = true; if (timer) clearTimeout(timer); held?.release(); held = null; if (self !== null) rmSync(self, { force: true }); } };
 }
 

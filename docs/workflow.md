@@ -3015,11 +3015,21 @@ the tooling strict checker owns the source's type checking.
     starts never pass on one reading. A measurement that also takes CPUs 4–5
     waits for them outside the line, keeping its arrival, so a CPU wait holds
     nobody behind it.
+  - Every process decides by the copy of the line's code its own tree held
+    when it started, so readers of several rules can share the line. A
+    waiter names its rule (`LINE_RULE_VERSION`), and a reader skips a waiter
+    ahead of it with an older or missing one: an old copy decides only its
+    own start. An eviction watcher gives up `watch.lock` to a live copy of a
+    newer rule named in `<line>/watchers/`. A change to the code that decides
+    a start or an eviction raises the version: `live-admission.test.ts` holds
+    each version's digest of that code and fails with "bump the rule" when it
+    moves alone.
   - A started job counts its growth still to come only while it is younger
     than `YOUNG_MS` (three minutes), whatever its rank. Its age runs from its
     start, the time its entry's commit stamps under the line's lock
     (`since`), not from when it joined the line, whose arrival its `place`
-    keeps for ordering: what a job takes shows in MemAvailable within
+    keeps for ordering, or from its resume after a disk wait when that is
+    later (`resumed`), since its growth was held back while it waited: what a job takes shows in MemAvailable within
     minutes of its start, and after that the
     eviction watch answers a machine that runs short. That growth is its
     key's measured peak (the

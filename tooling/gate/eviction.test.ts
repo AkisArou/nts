@@ -3,11 +3,15 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { afterEviction, chooseVictim, evictableEntry, evictionDue, evictOne, EVICTED_DIR, EVICTIONS_MAX, EVICT_MARK_BYTES, EVICT_SETTLE_MS, EVICT_SUSTAIN_MS,
-  LANDING_WAIT_MS, landingWait, takeEviction, watchStart, type EvictionReading } from "./eviction.ts";
-import { decideStart, LOG_DIR, PRESSURE_FULL_MAX, processIdentity, START_FLOOR_BYTES, STARTED_DIR, STARTED_VERSION, startedGrowth, startedProblem, writeStarted, YOUNG_MS,
+  LANDING_WAIT_MS, landingWait, newerWatcher, takeEviction, watchEvictions, watchStart, type EvictionReading } from "./eviction.ts";
+import { decideStart, LINE_RULE_VERSION, LOG_DIR, PRESSURE_FULL_MAX, processIdentity, START_FLOOR_BYTES, STARTED_DIR, STARTED_VERSION, startedGrowth, startedProblem, writeStarted, YOUNG_MS,
   type AdmissionObservation, type StartedJob, type Waiter } from "./live-admission.ts";
 import { durableRecord } from "./durable-record.ts";
 import { testScratch } from "./test-scratch.ts";
+import { ownMemory } from "./test-memory.ts";
+import { hostObservations } from "./host-observations.ts";
+import { waitFor } from "./test-wait.ts";
+import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 
 const GiB = 2 ** 30;
 const me = processIdentity(process.pid)!;
@@ -191,4 +195,22 @@ test("a job of any rank, a landing's too, counts its growth only while younger t
   writeStarted(dir, { ...job("landing-old", "landing", at - YOUNG_MS, false), peakBytes: 9 * GiB });
   const growth = new Map(startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => at }, () => true).map(row => [row.id, row.bytes]));
   assert.deepEqual([growth.get("young"), growth.get("old"), growth.get("landing-young"), growth.get("landing-old")], [5 * GiB, 0, 3 * GiB, 0]);
+});
+
+test("an older copy leaves the eviction watch to a live copy of a newer rule, which takes it; a copy of the same rule leaves the holder be", async t => {
+  const env = ownMemory(join(testScratch(t, "eviction-watch-rule"), "memory")), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
+  const taken = () => { const lock = lockFileSync(join(dir, "watch.lock"), "the test's look at the watch", fileLockDeadline()); lock?.release(); return lock === null; };
+  const said: string[] = [], older = LINE_RULE_VERSION - 1;
+  const watchers = [watchEvictions(dir, host, line => said.push(line), undefined, older)];
+  try {
+    await waitFor("the older copy to take the watch", taken);
+    // Control: a live copy of the same rule is no reason to leave.
+    watchers.push(watchEvictions(dir, host, () => {}, undefined, older));
+    assert.equal(newerWatcher(dir, older), null);
+    watchers.push(watchEvictions(dir, host, () => {}, undefined, LINE_RULE_VERSION));
+    assert.equal(newerWatcher(dir, older)?.rule, LINE_RULE_VERSION);
+    await waitFor("the older copy to leave the watch", () => said.some(line => line.includes(`(rule ${older}) leaves the eviction watch to pid ${process.pid}'s (rule ${LINE_RULE_VERSION})`)));
+    await waitFor("the newer copy to take it", taken);
+  } finally { for (const watcher of watchers) watcher.stop(); }
+  assert.equal(newerWatcher(dir, older), null, "a stopped copy is no longer among the watchers");
 });

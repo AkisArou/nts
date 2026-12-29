@@ -130,6 +130,17 @@ export const UNMEASURED_GROWTH = 0.25;
  * fell 21% and no moment ran out of memory.
  */
 export const YOUNG_MS = 3 * 60_000;
+/**
+ * The version of the rule this copy decides by: `decideStart`, the growth it
+ * counts and the eviction watch's choices. Every process runs the copy its own
+ * tree held when it started, so the line can hold readers of several rules at
+ * once. A waiter names its version (`Waiter.rule`); a reader skips a waiter
+ * ahead of it with an older or missing one, so an old copy decides only its
+ * own start, and an older eviction watch gives up its lock to a newer one
+ * (eviction.ts). live-admission.test.ts holds a digest of the deciding code
+ * per version and fails with "bump the rule" when the code moves without it.
+ */
+export const LINE_RULE_VERSION = 1;
 const WAIT_REPORT_MS = 300_000;
 const LOCK_RETRY_MS = 20;
 export const WAITERS_DIR = "waiters";
@@ -175,6 +186,8 @@ export const newJobId = (dir: string): string => `${randomUUID()}.${lineIdentity
  */
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string; resumes?: string;
   placed?: { pid: number }; entered?: number;
+  /** The rule its copy decides by (`LINE_RULE_VERSION`); absent from a copy that predates it. */
+  rule?: number;
   /**
    * A job evicted EVICTIONS_MAX times (eviction.ts) starts only when the room
    * left holds its own forecast peak (`peakBytes`; the start floor when never
@@ -275,7 +288,8 @@ export function countedGrowth(rank: Priority, growth: readonly AdmittedGrowth[])
  */
 export function decideStart(self: Waiter, waiters: readonly Waiter[], observation: AdmissionObservation): StartDecision {
   const line = waiters.filter(waiter => waiter.id !== self.id).sort(waiterOrder);
-  const before = line.filter(waiter => waiterOrder(waiter, self) < 0);
+  // A waiter of an older rule decides its own start by that rule and holds nobody of a newer one.
+  const before = line.filter(waiter => waiterOrder(waiter, self) < 0 && (waiter.rule ?? 0) >= (self.rule ?? 0));
   const counted = countedGrowth(self.rank, observation.growth);
   const growthBytes = counted.reduce((sum, job) => sum + job.bytes, 0), largestGrowth = counted[0] ?? null;
   const roomBytes = observation.availableBytes - growthBytes;
@@ -356,7 +370,7 @@ function validWaiter(value: unknown): value is Waiter {
   return typeof w === "object" && w !== null && typeof w.id === "string" && (PRIORITIES as readonly string[]).includes(w.rank)
     && Number.isSafeInteger(w.arrived) && Number.isSafeInteger(w.pid) && w.pid > 0 && typeof w.boot === "string" && typeof w.start === "string" && typeof w.what === "string"
     && (w.resumes === undefined || typeof w.resumes === "string") && (w.placed === undefined || validPlace({ arrived: w.arrived, id: w.id, pid: w.placed.pid }))
-    && (w.entered === undefined || Number.isSafeInteger(w.entered))
+    && (w.entered === undefined || Number.isSafeInteger(w.entered)) && (w.rule === undefined || Number.isSafeInteger(w.rule))
     && (w.strict === undefined || (typeof w.strict === "object" && w.strict !== null && (w.strict.peakBytes === null || Number.isSafeInteger(w.strict.peakBytes))));
 }
 
@@ -374,9 +388,9 @@ function writeWhole(dir: string, name: string, value: unknown): string {
   return path;
 }
 
-/** Joins the line in `dir`; returns the file to leave it by. */
+/** Joins the line in `dir` under this copy's rule (`LINE_RULE_VERSION`); returns the file to leave it by. */
 export function enterLine(dir: string, waiter: Waiter): string {
-  return writeWhole(join(dir, WAITERS_DIR), waiterFile(waiter), waiter);
+  return writeWhole(join(dir, WAITERS_DIR), waiterFile(waiter), { ...waiter, rule: LINE_RULE_VERSION });
 }
 
 export function leaveLine(path: string): void {
@@ -472,6 +486,13 @@ export type StartedJob = {
    * counts it once it passes the key's peak (`jobGrowth`).
    */
   sampledPeak?: number;
+  /**
+   * When it last resumed after a disk wait (`resumeAfterDisk`), as the
+   * resume's commit says it beside the entry, merged in when read and never
+   * written in the entry: its growth was held back while it waited, so its
+   * age (`jobAge`) runs again from here.
+   */
+  resumed?: string;
   /**
    * The keys (a job's key, a gate run's running steps) whose peak came from
    * another tree's history, by the histories it came from
@@ -576,8 +597,8 @@ export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => bo
       leaveStarted(dir, value.id);
       continue;
     }
-    const sampled = readSampledPeak(dir, value.id);
-    jobs.push(sampled === undefined ? value : { ...value, sampledPeak: sampled });
+    const sampled = readSampledPeak(dir, value.id), resumed = readResumed(dir, value.id);
+    jobs.push({ ...value, ...(sampled === undefined ? {} : { sampledPeak: sampled }), ...(resumed === undefined ? {} : { resumed }) });
   }
   sweepSampledPeaks(dir);
   return jobs.sort((a, b) => Date.parse(a.since) - Date.parse(b.since) || a.id.localeCompare(b.id));
@@ -754,8 +775,13 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sample
   return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
 }
 
-/** How long a started job has run at `now` (wall milliseconds), from its start (`StartedJob.since`), not from when it joined the line. */
-export const jobAge = (job: Pick<StartedJob, "since">, now: number) => Math.max(0, now - Date.parse(job.since));
+/**
+ * How long a started job has run at `now` (wall milliseconds), from its start
+ * (`StartedJob.since`), not from when it joined the line, or from its last
+ * resume after a disk wait when that is later.
+ */
+export const jobAge = (job: Pick<StartedJob, "since" | "resumed">, now: number) =>
+  Math.max(0, now - Math.max(Date.parse(job.since), job.resumed === undefined ? -Infinity : Date.parse(job.resumed)));
 
 const nestedDirectory = (dir: string, parent: string) => join(dir, STARTED_DIR, `${parent}.children`);
 /**
@@ -1261,7 +1287,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const isAlive = options.alive ?? alive;
   // A kept place is written where every reader orders by it (`Waiter`); this process stays the waiter's liveness.
   const kept = options.resumes?.place, now = host.wallNow();
-  const waiter: Waiter = { id: kept?.id ?? options.id ?? randomUUID(), rank, arrived: kept?.arrived ?? options.arrived ?? now, pid: self.pid, boot: self.boot, start: self.start, what,
+  const waiter: Waiter = { id: kept?.id ?? options.id ?? randomUUID(), rank, arrived: kept?.arrived ?? options.arrived ?? now, pid: self.pid, boot: self.boot, start: self.start, what, rule: LINE_RULE_VERSION,
     ...(options.resumes === undefined ? {} : { resumes: options.resumes.id, placed: { pid: kept!.pid } }),
     ...(kept !== undefined || options.arrived !== undefined ? { entered: now } : {}), ...(options.strict ? { strict: options.strict } : {}) };
   const observe = options.observe ?? (() => liveObservation(host, dir));
@@ -1454,6 +1480,16 @@ const realDir = (dir: string) => { try { return realpathSync(dir); } catch { ret
 /** One disk wait's pause of a started job, beside its entry under `<id>.disk/`; it expires with its owner, the waiting process. */
 export type DiskPause = { version: 1; owner: ProcessIdentity; what: string; since: string };
 const pauseDirectory = (dir: string, job: string) => join(dir, STARTED_DIR, `${job}.disk`);
+/** Beside a job's pauses, when it last resumed (`StartedJob.resumed`): not a `.json` file, so no reader takes it for a pause. */
+const RESUMED_FILE = "resumed";
+
+function readResumed(dir: string, job: string): string | undefined {
+  if (!START_ID.test(job)) return undefined;
+  try {
+    const value: unknown = JSON.parse(readFileSync(join(pauseDirectory(dir, job), RESUMED_FILE), "utf8"));
+    return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? value : undefined;
+  } catch { return undefined; }
+}
 
 function validPause(value: unknown): value is DiskPause {
   const pause = value as DiskPause;
@@ -1574,8 +1610,9 @@ export function diskPauseHook(env: NodeJS.ProcessEnv, host: HostObservations, re
  * this process's own identity says only whether the waiter still runs. The pause at
  * `pausePath` stays while it waits, so it charges no start ahead of it, and
  * goes in its start (`admitLive`'s commit), under the line's lock: the next
- * start counts the job's growth again. A job that has ended has nothing to
- * resume.
+ * start counts the job's growth again, for YOUNG_MS from the resume, which
+ * the commit stamps beside it (`StartedJob.resumed`). A job that has ended has
+ * nothing to resume.
  */
 export async function resumeAfterDisk(held: LineJob, pausePath: string,
   options: { what: string; host: HostObservations; report: (line: string) => void; signal?: AbortSignal; everyMs?: number }): Promise<void> {
@@ -1583,6 +1620,6 @@ export async function resumeAfterDisk(held: LineJob, pausePath: string,
   if (!readStart(dir, job.id)) { rmSync(pausePath, { force: true }); return; }
   const place = job.place ?? { arrived: Date.parse(job.since), pid: job.owner.pid, id: job.id };
   await admitLive({ rank: job.rank, what: `${options.what}, resuming ${job.what}`, dir, host: options.host, resumes: { id: job.id, place },
-    commit: () => rmSync(pausePath, { force: true }),
+    commit: start => { writeWhole(pauseDirectory(dir, job.id), RESUMED_FILE, start.since); rmSync(pausePath, { force: true }); },
     report: options.report, ...(options.signal ? { signal: options.signal } : {}), ...(options.everyMs === undefined ? {} : { everyMs: options.everyMs }) });
 }

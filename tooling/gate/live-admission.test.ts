@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingP90, landingPeaks, landingProtection, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, jobAge, YOUNG_MS, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  countedGrowth, gib, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type PendingStart, type StartedJob, type Waiter,
+  countedGrowth, gib, apportion, LINE_RULE_VERSION, UNMEASURED_GROWTH, waiterOrder, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type PendingStart, type StartedJob, type Waiter,
   attachNested, countedJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
   diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
 } from "./live-admission.ts";
@@ -37,7 +37,10 @@ import { assignTestValues, fixtureEnvironment, testEnvironmentHandoff } from "./
 import { ownMemory } from "./test-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 import { spawnTest, waitFor } from "./test-wait.ts";
-import { RANK_SLICE, RANK_SLICES } from "./ranks.ts";
+import { PRIORITIES, RANK_SLICE, RANK_SLICES } from "./ranks.ts";
+import { createHash } from "node:crypto";
+import { afterEviction, chooseVictim, EVICT_MARK_BYTES, EVICT_SETTLE_MS, EVICT_SUSTAIN_MS, EVICTABLE_RANKS, EVICTIONS_MAX, evictionDue, LANDING_WAIT_MS, landingWait,
+  newerWatcher } from "./eviction.ts";
 import { gateEnvironment } from "./canonical-environment.ts";
 import { FIXTURE_ENVIRONMENT } from "./cache-environment.ts";
 import { DiskCapacity } from "./disk-capacity.ts";
@@ -56,6 +59,41 @@ const GiB = 2 ** 30;
 const me = processIdentity(process.pid)!;
 const waiter = (id: string, rank: Waiter["rank"], arrived: number, fields: Partial<Waiter> = {}): Waiter => ({ id, rank, arrived, ...me, what: id, ...fields });
 const machine = (fields: Partial<AdmissionObservation> = {}): AdmissionObservation => ({ availableBytes: 16 * GiB, memoryFullAvg10: 0, growth: [], ...fields });
+
+/**
+ * Each rule version's digest of the code that decides a start or an
+ * eviction (`ruleDigest`): a change to that code is a new version, so a
+ * reader of the new rule skips the old copies' waiters (`LINE_RULE_VERSION`).
+ */
+const RULE_DIGESTS: Readonly<Record<number, string>> = { 1: "97bc0a29cda07c22" };
+
+/** The deciding functions' text, whitespace folded (type annotations strip to blanks), and the constants they read. */
+function ruleDigest(): string {
+  const code = [decideStart, waiterOrder, placeOf, countedGrowth, countedJobGrowth, jobGrowth, jobAge, startedGrowth, readStarted, liveObservation,
+    evictionDue, afterEviction, landingWait, chooseVictim, newerWatcher].map(decides => decides.toString().replace(/\s+/g, " "));
+  const values = { START_FLOOR_BYTES, PRESSURE_FULL_MAX, YOUNG_MS, UNMEASURED_GROWTH, PRIORITIES, EVICT_MARK_BYTES, EVICT_SUSTAIN_MS, EVICT_SETTLE_MS,
+    LANDING_WAIT_MS, EVICTIONS_MAX, EVICTABLE_RANKS };
+  return createHash("sha256").update(JSON.stringify({ code, values })).digest("hex").slice(0, 16);
+}
+
+test("the rule's version moves with the code that decides a start or an eviction", () => {
+  const digest = ruleDigest(), latest = Math.max(...Object.keys(RULE_DIGESTS).map(Number));
+  assert.equal(LINE_RULE_VERSION, latest, "LINE_RULE_VERSION is the newest version RULE_DIGESTS holds");
+  assert.equal(digest, RULE_DIGESTS[latest], `bump the rule: the code that decides a start or an eviction changed. Raise LINE_RULE_VERSION to ${latest + 1} and add ${latest + 1}: "${digest}" to RULE_DIGESTS`);
+});
+
+test("a waiter of an older rule, or of none, holds no waiter of a newer one behind it; one of the same rule does", () => {
+  const newer = waiter("newer", "agent", 2, { rule: LINE_RULE_VERSION }), observation = machine();
+  for (const old of [waiter("none", "agent", 1), waiter("older", "agent", 1, { rule: LINE_RULE_VERSION - 1 })]) {
+    const decision = decideStart(newer, [old, newer], observation);
+    assert.deepEqual([decision.start, decision.head, decision.ahead], [true, null, 0], `${old.id} first in line holds nobody of rule ${LINE_RULE_VERSION}`);
+    assert.equal(decideStart(old, [old, newer], observation).start, true, "it decides its own start by its own rule");
+  }
+  // Control: the same waiter at the current rule holds the later arrival behind it.
+  const same = waiter("same", "agent", 1, { rule: LINE_RULE_VERSION });
+  const held = decideStart(newer, [same, newer], observation);
+  assert.deepEqual([held.start, held.head?.id], [false, "same"]);
+});
 
 test("a job starts at the start floor and not below it; nothing knows its size", () => {
   const self = waiter("self", "agent", 1);
@@ -627,6 +665,7 @@ test("a job that waited 10 minutes and has just started counts its key's peak, s
   const lines: string[] = [];
   const admission = admitJob({ key: "waited-build", what: "the waited build" }, { env, report: line => lines.push(line) });
   await waitFor("the build to wait for room", () => lines.some(line => line.includes("the waited build waits")));
+  assert.equal(readLine(dir, alive)[0]?.rule, LINE_RULE_VERSION, "its waiter names the rule it decides by");
   machineAt(14 * GiB, started);
   const job = await admission;
   try {
@@ -1964,6 +2003,11 @@ test("a disk pause resumes through the line at the job's rank and arrival: ahead
   assert.equal(logRecords(l.dir).filter(row => row.kind === "start").at(-1)!.growth_bytes, 0, "its own 17.6 GiB is not counted against its own resume");
   assert.deepEqual(readDiskPauses(l.dir, run.id), [], "the pause went in the resume's start");
   assert.equal(l.growth().find(job => job.id === run.id)?.bytes, Math.round(17.6 * GiB), "every start after it counts the run again");
+  // Its growth was held back while it waited: it counts for YOUNG_MS from its resume, however long ago it started.
+  assert.equal(readStarted(l.dir).find(job => job.id === run.id)?.resumed, new Date(5000).toISOString());
+  const counted = (now: number) => startedGrowth(l.dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => now }).find(job => job.id === run.id)?.bytes;
+  assert.equal(counted(1000 + YOUNG_MS), Math.round(17.6 * GiB), "YOUNG_MS after its start, still young from its resume");
+  assert.equal(counted(5000 + YOUNG_MS), 0, "the control: YOUNG_MS after its resume, nothing");
   for (const waiting of later) { waiting.abort.abort(new Error("seen")); assert.equal(await waiting.outcome, "withdrawn", `${waiting.job.what} never started ahead of the run`); }
 });
 
