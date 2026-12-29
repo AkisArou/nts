@@ -1,4 +1,5 @@
 // Control: typed-array-methods-on-a-moved-buffer-control.
+// expect-ir: all: count call.extern(nts_view_out_of_bounds) in resizedInsideComparator >= 1
 
 function first(view: Uint16Array): number | undefined {
   return view.at(0);

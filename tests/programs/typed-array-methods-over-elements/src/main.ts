@@ -219,6 +219,7 @@ export function besideAnArrayWithAHole(seed: number): string {
 
 // expect-ir: all: no array.get.checked in unboxedWalks
 // expect-ir: all: no array.set.checked in unboxedWalks
+// expect-ir: all: no call.extern(nts_view_out_of_bounds) in unboxedWalks
 // expect-ir: c llvm: no erase in hot unboxedWalks
 export function unboxedWalks(n: number): number {
   const signed = new Int32Array(n & 7).map((value, index) => value + index);
