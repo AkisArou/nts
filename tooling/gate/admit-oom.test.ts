@@ -44,9 +44,9 @@ test("the admit status reader names unsupported versions before reading the payl
     holders: { unavailable: "memory holders: own cgroup / is under no user's systemd manager" },
   };
   assert.throws(() => parseLineStatus(JSON.stringify(ledger)),
-    { message: "admit status JSON version 1 is unsupported (expected 13)" });
+    { message: "admit status JSON version 1 is unsupported (expected 14)" });
   assert.throws(() => parseLineStatus(JSON.stringify({ version: 3, kind: "memory" })),
-    { message: "admit status JSON version 3 is unsupported (expected 13)" });
+    { message: "admit status JSON version 3 is unsupported (expected 14)" });
 });
 
 test("--status names every raised layer on both slices even when the landing kernel reading is zero", t => {
@@ -86,7 +86,7 @@ test("--status names every raised layer on both slices even when the landing ker
   assert.match(described, /16\.8 GiB raised with no landing running/);
   assert.ok(described.includes(`persistent drop-in ${childPersistent.where}`));
   assert.ok(described.includes(`manager ${RANK_SLICE} MemoryLow=${bytes}`));
-  assert.match(described, /The line keeps what the kernel protects from every lower rank until the landing service, which the line wakes, releases it/);
+  assert.match(described, /raised with no landing running, until the landing service, which the line wakes, releases it/);
   const wake = { version: 1, at: "2026-12-13T01:20:02.000Z", by: { pid: 4577, what: "an agent's build" }, outcome: "ready: started nts-landing-check" };
   writeFileSync(join(home, "release-wake.json"), JSON.stringify(wake));
   assert.deepEqual(status().last_wake, wake);
@@ -99,7 +99,7 @@ test("--status names every raised layer on both slices even when the landing ker
   const unread = status();
   assert.deepEqual([unread.bytes, unread.stale], [null, true], "the layers still name the raise");
   assert.match(describeProtection(unread),
-    /^  landing protection: raised with no landing running\. The line keeps .* releases it\. Kernel unread: host observation protection is missing/,
+    /^  landing protection: raised with no landing running, until the landing service, which the line wakes, releases it\. Kernel unread: host observation protection is missing/,
     "a stale raise is named as such beside the kernel's read error");
   assert.deepEqual(unread.raised?.slice(1), [parentRuntime, childPersistent], "control files are read independently of the kernel");
 
@@ -185,9 +185,9 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
     process.execPath, ADMIT, "--status", "--json"], { env: ran.env });
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const shown = parseLineStatus(status.stdout);
-  assert.equal(shown.version, 13, "admit status JSON version");
+  assert.equal(shown.version, 14, "admit status JSON version");
   assert.deepEqual(Object.keys(shown).sort(), [
-    "at", "holders", "impossible_peaks", "kind", "landing_forecast", "landing_protection", "line", "line_dir", "machine", "measurement_waiting", "oom_retries", "started", "version",
+    "at", "holders", "impossible_peaks", "kind", "landing_protection", "line", "line_dir", "machine", "measurement_waiting", "oom_retries", "started", "version",
   ], "admit status JSON version 12 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");

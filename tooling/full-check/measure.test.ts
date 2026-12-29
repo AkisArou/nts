@@ -637,9 +637,8 @@ test("a run's wait in its own line says why it waits as its line decides it now,
   const entry:StartedJob={version:STARTED_VERSION,id:"run",rank:"culprit-search",what:gate,key:null,owner:me,measure:{cgroup:group},peakBytes:null,toCome:0,since:"2026-12-20T14:30:59Z"};
   const steps=(tooling:number)=>stepsGrowth([{name:"tests",peak:tenth(111),charge:tenth(10)},{name:"program-oracles",peak:tenth(41),charge:tenth(3)},{name:"tooling",peak:tenth(tooling),charge:0}]);
   const inSlice=()=>group,live=()=>true;
-  // The line's own figures beside the machine's: available memory and the landing's kept headroom.
-  const seen=(available:number,kept=0)=>():AdmissionObservation=>({availableBytes:tenth(available),memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,
-    landingPeaks:{whole:0,legacy:0,wholeBytes:0,legacyBytes:0},landingProtectionBytes:tenth(kept),growth:startedGrowth(own,{cgroupCharge:()=>0,processCharge:()=>0,wallNow:()=>0},live)});
+  // The line's own figures beside the machine's: available memory.
+  const seen=(available:number)=>():AdmissionObservation=>({availableBytes:tenth(available),memoryFullAvg10:0,growth:startedGrowth(own,{cgroupCharge:()=>0,processCharge:()=>0,wallNow:()=>0},live)});
   assert.equal(runLineWait(own,group,seen(182),inSlice,live),null,"nothing waits");
   const leave=enterLine(own,{id:"native-counts",rank:"culprit-search",arrived:1,...me,what:`native-counts of ${gate}`});
   writeStarted(own,gateRunEntry(entry,steps(158),null,{}));
@@ -659,13 +658,10 @@ test("a run's wait in its own line says why it waits as its line decides it now,
   assert.match(status(progress),new RegExp(`its native-counts of ${gate} \\(native-counts\\) waits in its memory line since 1970-01-01T00:00:00\\.000Z, 1 min: `
     +`-7\\.7 GiB of room \\(18\\.2 GiB available, 25\\.9 GiB still to come for 1 started job, most for ${gate} \\(25\\.9 GiB; its largest step: tooling, 12\\.0 GiB\\)\\) is below the 4\\.0 GiB start floor$`,"m"),
     "why it waits is the newest reading");
-  // Controls: a wait the machine or the landing's headroom holds alone says so.
+  // Control: a wait the machine holds alone says so.
   // core-7dabfe3787f7-20261220T112238Z full-check.log:945: 2.6 GiB available, below the floor before any sibling is counted.
   m.sample(6000,{wait:runLineWait(own,group,seen(26),inSlice,live)});
   assert.match(status(m.progress(true)),/: -23\.3 GiB of room \(2\.6 GiB available, 25\.9 GiB still to come/);
-  // Line 1357: the landing's kept headroom alone took all 13.6 GiB available.
-  m.sample(7000,{wait:runLineWait(own,group,seen(136,159),inSlice,live)});
-  assert.match(status(m.progress(true)),/: -28\.2 GiB of room \(13\.6 GiB available, 15\.9 GiB kept for the landing, 25\.9 GiB still to come/);
   writeStarted(own,{...entry,toCome:0});
   m.sample(8000,{wait:runLineWait(own,group,seen(26),inSlice,live)});
   assert.match(status(m.progress(true)),/1 min: 2\.6 GiB of room \(2\.6 GiB available\) is below the 4\.0 GiB start floor$/m,"with nothing still to come, the reason names no started job");
@@ -679,8 +675,7 @@ test("a run's wait in its own line says why it waits as its line decides it now,
 test("a run's resume in the machine's line after its disk wait is a memory wait of the run: its bound is not spent by it, as a wait no line names spends it",t=>{
   // A 900 s stall bound, 890 s of it spent waiting for disk; the release build then resumes the run in the machine's line and waits 11 s for memory there.
   const {root}=observeFilesystem(t),machine=join(root,"machine"),me=identity,run="run-entry";
-  const seen=(available:number)=>():AdmissionObservation=>({availableBytes:available*GiB,memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,
-    landingPeaks:{whole:0,legacy:0,wholeBytes:0,legacyBytes:0},landingProtectionBytes:0,growth:[]});
+  const seen=(available:number)=>():AdmissionObservation=>({availableBytes:available*GiB,memoryFullAvg10:0,growth:[]});
   const live=()=>true;
   assert.equal(runResumeWait(machine,run,seen(3),live),null,"nothing resumes the run");
   enterLine(machine,{id:"other",rank:"agent",arrived:1,...me,what:"an agent build"});
@@ -1498,7 +1493,7 @@ test("the controller admits a measured run in the memory line at its rank before
   enterLine(ledger,{id:"landing",rank:"landing",arrived:0,...identity,pid:2,what:"a landing"});
   const admitted=await admitLive({
     rank,what,dir:ledger,host,self:identity,alive,id:"measured",report:line=>reports.push(line),
-    observe:()=>({availableBytes:32*GiB,memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,landingPeaks:{whole:0,legacy:0,wholeBytes:0,legacyBytes:0},landingProtectionBytes:0,growth:[]}),
+    observe:()=>({availableBytes:32*GiB,memoryFullAvg10:0,growth:[]}),
     wait:async()=>{
       assert.deepEqual(readLine(ledger,alive).map(row=>row.rank),["landing","culprit-search"]);
       assert.equal(started,false);

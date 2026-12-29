@@ -2204,7 +2204,7 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
     try{await resolutionClosed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     // The gate run's peak and its cache-inclusive cgroup memory.peak are
     // evidence in the line's log. The landing owner (landing/run.ts) writes
-    // the whole-landing peak that sizes the landing headroom.
+    // the whole-landing peak that sizes the landing slice's protection.
     if(scopes){
       /** @type {number | null} */
       let peak=null;

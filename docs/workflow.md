@@ -552,8 +552,7 @@ folder's `measurement-progress.json` is kept up to date while the run lasts.
 `service.ts --status` shows from it what the run has run, lost and stalled
 against its bounds, and its line wait (the step start of its own that waits),
 since when, and why it waits: the reason its line's decision gives it at the
-last reading (available memory, the landing's kept headroom and the growth
-counted, `runLineWait`), so a wait that never ends is seen while it lasts,
+last reading (available memory and the growth counted, `runLineWait`), so a wait that never ends is seen while it lasts,
 with what holds it. The held
 reason names the bound and the measured progress. The controller owns this bound, including for
 historical runners, and stops the measurement's whole slice when it expires. Tooling and measurement slices
@@ -653,8 +652,8 @@ names (`tooling/landing/selection-memory.ts`): the service's is a landing's,
 `--dry-run`'s an agent's. A dry run therefore waits its turn like any agent
 job, says what it waits for as it starts waiting, and goes behind a waiting
 landing. The selection ends before the work it chose starts; that work is
-admitted on its own, and the landing's slice keeps its headroom for the
-whole time the service runs, so nothing waits for a gap between them.
+admitted on its own, first in line, and nothing is kept for the landing
+between them.
 
 **Installed packages are current before a step runs.** The landing service's
 tree preparation links each tip with its own linker, which republishes the
@@ -2958,7 +2957,7 @@ the tooling strict checker owns the source's type checking.
   memory line alone. A dead ticket owner drops out of status, and CPU tickets
   carry no forecast. It names each job peak a history keeps above the
   machine's memory, which forecasts ignore. `--json` prints the same in a
-  `kind: "memory"` envelope at version 13, with the CPU waiters in `measurement_waiting`. A line row
+  `kind: "memory"` envelope at version 14, with the CPU waiters in `measurement_waiting`. A line row
   carries its `arrived` time (its place's, which a resume keeps), the time
   it has waited since it entered the line itself (`waited_s`), and the
   started job it `resumes` after a disk wait (or null); a started row carries its `disk_pause` (what waits, since
@@ -2974,36 +2973,23 @@ the tooling strict checker owns the source's type checking.
   Nothing is reserved or held for a job; the line decides when it starts.
   - The line is one file per waiter, ordered by rank and then arrival; a dead
     waiter's file is dropped. The head starts when MemAvailable less the
-    growth still to come from started jobs at its rank or higher meets the
-    start floor, and memory PSI `full` avg10 is under its threshold. Other
-    ranks account for a running or waiting landing through its headroom: the
-    landing's protection less what the landing slice holds. The protection
-    is one figure read in two places, and the larger counts, never their
-    sum: the landing slice's `memory.low`, which the landing service sets
-    explicitly to the landing p90 while a change is checked and to zero
-    otherwise, and the p90 in the line's own log while the line sees a
-    landing (its slice holds a process, or a landing waits). A line of its
-    own, such as a full-check candidate's run ledger, holds no landing peak
-    and no landing waiter, so it keeps the landing's room through the
-    kernel's figure. The reading does not rely on recursive memory
-    protection: `memory.low` is read where the landing service wrote it,
-    through `HostObservations`, whose fixture capability owns it, so the
-    host's landing never holds a fixture's line. The kernel reclaims from
-    lower ranks first.
-  - A landing start counts the forecast growth of started landing jobs,
-    bounded by the headroom's figure: the landing is forecast by its
-    measured envelope, the larger reading of its protection, less what its
-    slice holds. A sum of each step's own peak is no forecast of the joint
-    peak of steps that do not peak together, so the envelope bounds it. The
-    sum counts whole when it is the smaller, when there is no protection,
-    when the log holds fewer landing peaks than a p90 needs (whole landings',
-    with the legacy rows that floor a short history), and once the slice
-    holds more than the envelope, which refutes it. A landing that grows past its envelope
-    takes its memory from lower ranks, in their reclaim and OOM order: that
-    overrun falls on them, never on the landing's bound. The start record,
-    the wait reason and `admit.ts --status` (`landing_forecast`) name the
-    sum, the envelope, which reading of the protection it is, and which
-    decided.
+    growth still to come from started jobs at its rank or higher, a
+    landing's included, meets the start floor, and memory PSI `full` avg10
+    is under its threshold. One rule holds for every rank: a job waits only
+    while memory is short now, and nothing is kept for a landing, running or
+    waiting. What protects a landing is its first place in the line, the
+    eviction watch, which never stops a landing's job, the landing slice's
+    `memory.low` (below), so the kernel reclaims from lower ranks first, and
+    the OOM order. The watch (`eviction.ts`) stops the newest admit.ts job of
+    the full check's rank, else of an agent's, when available memory stays
+    below its 3 GiB mark for 3 s, when pressure reaches the line's bound, or
+    when a landing's step first in line has waited 30 s for room by the
+    line's own decision while available memory is below the start floor
+    (`landingWait`; a wait for pressure, or for the landing's own young
+    growth with the memory there, does not count).
+    It stops one job at a time, and the next 5 s later (`EVICT_SETTLE_MS`)
+    if the machine is still short; with only a landing's jobs and
+    measurements holding the memory it stops nothing.
   - A started job is registered in the line's `started/` folder until it
     ends; a dead owner's entry is dropped. The start is decided again under
     the line's lock, and the job's entry is written before its waiter leaves
@@ -3011,7 +2997,11 @@ the tooling strict checker owns the source's type checking.
     starts never pass on one reading. A measurement that also takes CPUs 4–5
     waits for them outside the line, keeping its arrival, so a CPU wait holds
     nobody behind it.
-  - A started job's growth still to come is its key's measured peak (the
+  - A started job counts its growth still to come only while it is younger
+    than `YOUNG_MS` (three minutes), whatever its rank: what a job takes
+    shows in MemAvailable within minutes of its start, and after that the
+    eviction watch answers a machine that runs short. That growth is its
+    key's measured peak (the
     largest of its last few, `jobPeak` in `step-scheduling.ts`) less what it
     holds now. The peak is its tree's own; a key its tree never measured
     takes the largest peak any history on the machine has measured for it,
@@ -3106,7 +3096,7 @@ the tooling strict checker owns the source's type checking.
     whole-landing peaks. Every selected step must reach a completed verdict.
     That includes an accepted skip or a failure at the last step. Early
     refusals, holds and cancellations leave evidence only. Until five whole
-    peaks have been recorded, the live line and `MemoryLow` use the larger of
+    peaks have been recorded, `MemoryLow` uses the larger of
     the whole-landing p90 and the legacy p90 from unmarked rows. Sampling
     failures are reported in `landing-peak.log`. A landing without a usable
     reading leaves the cut-over sample count as it was.
@@ -4573,12 +4563,6 @@ death; an absent timestamp remains explicit after forced termination.
   2027-01-05: ending it sets `CADENCE = STEADY_CADENCE`
   ([log](records/notebooks/decisions-log.md#cores-run-on-a-six-hour-cadence-during-the-sprint-12-29)).
 
-- **A long run's own holding bounds its growth** (12-29). A started job that
-  has run an hour counts at most the most it has held in this run, plus half,
-  less what it holds now; its key's peak decides before that. Counting the
-  largest growth whole and the others' at a share waits for eviction
-  ([log](records/notebooks/decisions-log.md#a-long-runs-own-holding-bounds-its-growth-12-29)).
-
 - **A nested claim adds nothing to its parent's growth; a key's peak is
   still borrowed from another tree** (12-29). The parent's key peak was
   measured with its children inside it, and in the replay of 12-26 to 12-29
@@ -4589,12 +4573,23 @@ death; an absent timestamp remains explicit after forced termination.
   the borrowing stays
   ([log](records/notebooks/decisions-log.md#a-nested-claim-adds-nothing-to-its-parents-growth-12-29)).
 
+- **A landing waits by the same rule as every job** (12-29). A landing's
+  steps count only young jobs' growth, and no rank keeps the landing's p90
+  free: a job waits only while memory is short now. The landing's place
+  first in the line, the eviction watch, which never stops its jobs and
+  counts its step's 30 s wait for room as a short machine, and the kernel's
+  slice protection and OOM order protect it; the watch stops the next job
+  5 s after the last while the machine stays short. In the replay of
+  12-26 to 12-29 the landing steps' waiting fell from 333 to about 54
+  minutes and agents' by 4.5%, for 99 more evictions
+  ([log](records/notebooks/decisions-log.md#a-landing-waits-by-the-same-rule-as-every-job-12-29)).
+
 - **Only young jobs count, and a short machine evicts an agent's job**
   (12-29). A start counts the growth of jobs younger than three minutes; the
   eviction watch stops the newest admit.ts job of the full check's rank,
   else of an agent's, when available memory stays below 3 GiB for 3 s or
-  pressure reaches its bound, and runs it again in its first place. It is on
-  trial for 48 hours against the forecasts, which one switch restores
+  pressure reaches its bound, and runs it again in its first place. The
+  forecast rule it replaced, and an hour-old job's own-run bound, are gone
   ([log](records/notebooks/decisions-log.md#only-young-jobs-count-and-a-short-machine-evicts-an-agents-job-12-29)).
 
 - **A core runs the tooling tests its range reaches, and every file once a

@@ -15,16 +15,23 @@
 // the holder of the flock on `<line>/watch.lock`. Every admit.ts that waits in
 // the line or runs a command tries to take it, so the watcher lives exactly
 // while an evictable job's own admit.ts does, and outlives any one of them.
-// Available memory below EVICT_MARK_BYTES for EVICT_SUSTAIN_MS, or memory
-// pressure (PSI full avg10) at or above the line's PRESSURE_FULL_MAX, makes an
-// eviction due (`evictionDue`).
+// Available memory below EVICT_MARK_BYTES for EVICT_SUSTAIN_MS, memory
+// pressure (PSI full avg10) at or above the line's PRESSURE_FULL_MAX, or a
+// landing's step first in line that has waited LANDING_WAIT_MS for room
+// while available memory is below the start floor (`landingWait`) makes an
+// eviction due (`evictionDue`). A landing takes what
+// it needs this way, without any memory kept free for it: its wait counts
+// only while the line's own decision holds it for room, never for pressure,
+// and the victims are never a landing's jobs or a measurement, so a landing
+// short beside only those evicts nothing.
 //
 // **Whom.** Under the line's lock, the newest started evictable job of the
 // lowest rank (the full check's before agents', the kernel's order;
 // `chooseVictim`). The watcher writes `<line>/evicted/<id>.json` and then
 // kills that job's scope by its unit name (`systemctl --user kill`), never a
 // process by its pid. One victim at a time: the next eviction waits until
-// EVICT_SETTLE_MS have passed, so the machine shows what the first freed.
+// EVICT_SETTLE_MS have passed, so the machine shows what the first freed, and
+// then follows at once if the machine is still short.
 //
 // **What it costs the job.** admit.ts finds the marker beside a run that
 // ended by SIGKILL, records nothing as a failure, and waits its turn again in
@@ -40,7 +47,8 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileLockDeadline, lockFileSync, type FileLock } from "../differential/file-lock.ts";
 import { HostObservationError, type HostObservations } from "./host-observations.ts";
-import { alive, appendLog, gib, lockLine, PRESSURE_FULL_MAX, readStarted, type StartedJob } from "./live-admission.ts";
+import { alive, appendLog, decideStart, gib, liveObservation, lockLine, PRESSURE_FULL_MAX, readLine, readStarted, START_FLOOR_BYTES, waiterOrder,
+  type AdmissionObservation, type StartedJob, type Waiter } from "./live-admission.ts";
 import { durableRecord } from "./durable-record.ts";
 import { userManager, userManagerFailure } from "./user-manager.ts";
 import type { Priority } from "./ranks.ts";
@@ -48,8 +56,15 @@ import type { Priority } from "./ranks.ts";
 /** Available memory below which, held EVICT_SUSTAIN_MS, a job is evicted. */
 export const EVICT_MARK_BYTES = 3 * 2 ** 30;
 export const EVICT_SUSTAIN_MS = 3_000;
-/** How long after an eviction the watcher waits before it may evict again. */
-export const EVICT_SETTLE_MS = 15_000;
+/**
+ * How long after an eviction the watcher waits before it may evict again.
+ * Replayed over 12-26 to 12-29 from 3 to 8 s, the work thrown away moved by
+ * under 1% and the one moment out of memory stayed, a burst of starts within
+ * a second (docs/records/notebooks/admission-own-run-20261229.md).
+ */
+export const EVICT_SETTLE_MS = 5_000;
+/** How long a landing's step first in line waits for room before the watch makes it. */
+export const LANDING_WAIT_MS = 30_000;
 /** Evictions a job takes before it waits for a strict start and is never evicted again. */
 export const EVICTIONS_MAX = 2;
 /** The ranks whose admit.ts jobs may be evicted, the first evicted first. */
@@ -60,23 +75,57 @@ export const WATCH_TAKE_MS = 5_000;
 export const EVICTED_DIR = "evicted";
 const WATCH_LOCK = "watch.lock";
 
+/** A landing's step first in line that the line holds for room now (`landingWait`). */
+export type LandingWait = { id: string; what: string };
 /** What the watcher reads at each poll. */
-export type EvictionReading = { now: number; availableBytes: number; memoryFullAvg10: number };
-/** The watcher's memory between polls: since when memory has been below the mark, and until when it waits after an eviction. */
-export type EvictionWatch = { lowSince: number | null; settledAt: number };
-export const watchStart = (): EvictionWatch => ({ lowSince: null, settledAt: -Infinity });
+export type EvictionReading = { now: number; availableBytes: number; memoryFullAvg10: number; landingWait?: LandingWait | null };
+/**
+ * The watcher's memory between polls: since when memory has been below the
+ * mark, since when the landing step at the head has waited for room, and
+ * until when it waits after an eviction.
+ */
+export type EvictionWatch = { lowSince: number | null; landingSince: { id: string; since: number } | null; settledAt: number };
+export const watchStart = (): EvictionWatch => ({ lowSince: null, landingSince: null, settledAt: -Infinity });
+
+/**
+ * The landing's step at the head of `line` while the line's decision holds it
+ * for room and memory is short now: available memory itself below the start
+ * floor, with pressure under the line's bound. Null when the head is no
+ * landing's, when it would start, when it waits for pressure, which eviction
+ * does not free, or when only its own young jobs' growth holds it, which ends
+ * by itself within YOUNG_MS while the memory is there. A pure function.
+ */
+export function landingWait(line: readonly Waiter[], observation: AdmissionObservation): LandingWait | null {
+  const head = [...line].sort(waiterOrder)[0];
+  if (head === undefined || head.rank !== "landing") return null;
+  const decision = decideStart(head, line, observation);
+  const forRoom = !decision.start && decision.head === null && decision.roomBytes < decision.floorBytes
+    && observation.availableBytes < START_FLOOR_BYTES && observation.memoryFullAvg10 < PRESSURE_FULL_MAX;
+  return forRoom ? { id: head.id, what: head.what } : null;
+}
 
 /** Whether an eviction is due at `reading`, and the watch to carry to the next poll. A pure function. */
 export function evictionDue(watch: EvictionWatch, reading: EvictionReading): { watch: EvictionWatch; why: string | null } {
   const low = reading.availableBytes < EVICT_MARK_BYTES;
   const lowSince = low ? watch.lowSince ?? reading.now : null;
-  const next = { ...watch, lowSince };
+  const waiting = reading.landingWait ?? null;
+  const landingSince = waiting === null ? null : watch.landingSince?.id === waiting.id ? watch.landingSince : { id: waiting.id, since: reading.now };
+  const next = { ...watch, lowSince, landingSince };
   if (reading.now < watch.settledAt) return { watch: next, why: null };
   if (reading.memoryFullAvg10 >= PRESSURE_FULL_MAX) return { watch: next, why: `memory pressure (full avg10 ${reading.memoryFullAvg10}%) is at or above ${PRESSURE_FULL_MAX}%` };
   if (lowSince !== null && reading.now - lowSince >= EVICT_SUSTAIN_MS)
     return { watch: next, why: `${gib(reading.availableBytes)} available, below the ${gib(EVICT_MARK_BYTES)} mark for ${Math.round((reading.now - lowSince) / 1000)} s` };
+  if (waiting !== null && landingSince !== null && reading.now - landingSince.since >= LANDING_WAIT_MS)
+    return { watch: next, why: `the landing's ${waiting.what} has waited ${Math.round((reading.now - landingSince.since) / 1000)} s for room, first in line, with ${gib(reading.availableBytes)} available` };
   return { watch: next, why: null };
 }
+
+/**
+ * The watch after an eviction at `now`: it settles for EVICT_SETTLE_MS and
+ * keeps since when memory has been low and the landing has waited, so a
+ * machine still short when it settles stops the next job at once.
+ */
+export const afterEviction = (watch: EvictionWatch, now: number): EvictionWatch => ({ ...watch, settledAt: now + EVICT_SETTLE_MS });
 
 /** The job an eviction stops among `jobs`: the newest evictable one of the lowest evictable rank; null when none is. */
 export function chooseVictim(jobs: readonly StartedJob[]): StartedJob | null {
@@ -146,7 +195,7 @@ export function evictOne(options: EvictOptions): StartedJob | "none" | null {
  * watcher every WATCH_TAKE_MS and, once it is, polls every WATCH_POLL_MS
  * until stopped. The timers never keep the process alive.
  */
-export function watchEvictions(dir: string, host: Pick<HostObservations, "memory" | "machinePressure" | "now" | "wallNow">,
+export function watchEvictions(dir: string, host: HostObservations,
   report: (line: string) => void = console.error, kill?: (scope: string) => string | null): { stop(): void } {
   let held: FileLock | null = null, watch = watchStart(), timer: NodeJS.Timeout | undefined, stopped = false, unread: string | undefined, skipped = false;
   const schedule = (ms: number) => { if (!stopped) { timer = setTimeout(tick, ms); timer.unref(); } };
@@ -157,7 +206,10 @@ export function watchEvictions(dir: string, host: Pick<HostObservations, "memory
       if (held === null) { schedule(WATCH_TAKE_MS); return; }
     }
     try {
-      const reading = { now: host.now(), availableBytes: host.memory().availableBytes, memoryFullAvg10: host.machinePressure().resources.memory.full.avg10 };
+      const line = readLine(dir, alive);
+      // The register is read only while a landing waits: the line's own decision says whether it waits for room.
+      const head = line.some(waiter => waiter.rank === "landing") ? landingWait(line, liveObservation(host, dir)) : null;
+      const reading = { now: host.now(), availableBytes: host.memory().availableBytes, memoryFullAvg10: host.machinePressure().resources.memory.full.avg10, landingWait: head };
       unread = undefined;
       const due = evictionDue(watch, reading);
       watch = due.watch;
@@ -168,9 +220,9 @@ export function watchEvictions(dir: string, host: Pick<HostObservations, "memory
         skipped = true;
       } else if (outcome !== null) {
         skipped = false;
-        watch = { lowSince: null, settledAt: reading.now + EVICT_SETTLE_MS };
+        watch = afterEviction(watch, reading.now);
       }
-      if (due.why === null && watch.lowSince === null) skipped = false;
+      if (due.why === null && watch.lowSince === null && watch.landingSince === null) skipped = false;
     } catch (error) {
       // An unread machine evicts nothing, and the watch never ends the command it runs beside: said once until it reads again.
       const message = error instanceof HostObservationError ? `cannot read the machine: ${error.message}` : String(error);

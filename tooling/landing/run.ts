@@ -24,8 +24,8 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // the landing rank, ahead of agents' work and the full check, and an agent's
 // own `check.ts rerun` at the agent rank. The build starts as a job of its
 // own in the line (`landing-build`), and ends before the gate run, whose
-// steps each start in the line in turn. A landing's slice keeps its headroom
-// the whole time (live-admission.ts), so nothing waits for the gap between.
+// steps each start in the line in turn, each first in line; nothing is kept
+// for the landing between them (live-admission.ts).
 //
 // **Memory pressure is a wait, never a verdict.** A step the runner reports as
 // an instrument failure of kind memory-pressure runs again, alone, in a run

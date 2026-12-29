@@ -10,8 +10,8 @@
 // waiting landing.
 //
 // The selection ends before the work it chose starts, which is admitted on
-// its own: a landing's slice keeps its headroom for the whole time the
-// service runs (live-admission.ts), so nothing waits for a gap between them.
+// its own: each asks first in line, and nothing is kept for the landing in
+// between (live-admission.ts).
 import { admitJob, type JobAdmission, type JobRequest } from "../gate/job-admission.ts";
 import { PRIORITY_ENV, type Priority } from "../gate/ranks.ts";
 

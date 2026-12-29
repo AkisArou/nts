@@ -6,65 +6,48 @@
 // life, and the kernel enforces what admission cannot.
 //
 // **A job starts when it is first in line and the machine has room**
-// (`decideStart`):
+// (`decideStart`), by one rule for every rank, a landing's included:
 //
-//   room = MemAvailable - landing headroom - growth still to come
+//   room = MemAvailable - growth still to come of the young started jobs
 //   start when room >= START_FLOOR_BYTES and memory PSI full avg10 < PRESSURE_FULL_MAX
 //
 // The floor is the same for every job, and nothing here charges the starting
-// job's own size. The kernel enforces the rest: the landing's slice is
-// protected (MemoryLow, set by rank-slices.ts from the landing service), so
-// under pressure the lower ranks' slices are reclaimed first; the OOM scores
-// (ranks.ts) order kills; each step and case has its runaway MemoryMax. A job
-// the kernel kills when no limit was reached is the machine's failure, and
-// runs again once (admit.ts; a gate step through its memory-pressure result).
+// job's own size or keeps memory free for a job not yet started: a job waits
+// only while memory is short now. What protects a landing is its place first
+// in the line, the eviction watch (eviction.ts), which stops the newest full
+// check's or agent's job when the machine runs short and never a landing's,
+// and the kernel: the landing's slice is protected (MemoryLow, the landing
+// p90 while a landing is checking, set by rank-slices.ts from the landing
+// service), so under pressure the lower ranks' slices are reclaimed first;
+// the OOM scores (ranks.ts) order kills; each step and case has its runaway
+// MemoryMax. A job the kernel kills when no limit was reached is the
+// machine's failure, and runs again once (admit.ts; a gate step through its
+// memory-pressure result). A raise of the landing's protection with no
+// landing checking is stale (tooling from before that rule raised it, on
+// 2026-12-13 a historical benchmark count): the machine's line wakes the
+// service to release it (release-wake.ts, landing-protection.ts).
 //
-// **The landing headroom** is what a landing is expected to take that it does
-// not hold yet: the landing's protection less what the landing's slice holds
-// now. The protection is the larger of two readings of one figure, never their
-// sum. The kernel's is the landing slice's memory.low, which only the landing
-// service writes (rank-slices.ts): the landing p90 while a landing is checking,
-// zero otherwise. A raise in any of its layers with no landing checking is
-// stale (tooling from before that rule raised it, on 2026-12-13 a historical
-// benchmark count): the machine's line wakes the service to release it
-// (release-wake.ts, landing-protection.ts) and counts the kernel's until then.
-// Every line reads it, whatever its nesting: a full-check candidate admits its
-// steps in a line of its own, whose log holds no landing peak and whose waiters
-// are never a landing's (the global OOMs of 21:19Z 12-03). The line's own is
-// the p90 of the whole landings' measured peaks in its log (`run-peak` records
-// written by the landing owner), counted while the line sees a landing (its
-// slice holds a process, or a landing waits), so a failed raise never takes the
-// headroom away. With fewer than LANDING_MIN_SAMPLES peaks the p90 is the
-// largest so far, and zero before the first. The peak and what is held are one
-// basis (RUN_PEAK_BASIS): memory.stat's anon + kernel + shmem, page cache left
-// out, which the kernel can drop for anyone. A peak recorded on any other basis
-// is not a landing peak and is never counted. Until there are enough whole
-// samples for a p90, the unmarked history supplies a transition floor.
-//
-// **The growth still to come** is, for each started job (the register below),
-// what it is still expected to take beyond what it holds: the peak its key
-// last measured (step-scheduling.ts's `measuredPeak`) less its charge now, or
-// for a job whose key no history on the machine has measured UNMEASURED_GROWTH
-// of its charge; a gate run publishes its own figure from its running steps
-// (`toCome`). A key its own tree never measured takes the largest peak another
-// history on the machine holds for it (step-scheduling.ts's `admissionPeaks`),
-// and its entry names that history (`borrowed`). A job that has
-// held more than its key's peak (its sampler's figure, or its charge now) has
-// refuted that peak and counts as never measured, and never less than what it
-// has already shown it holds: the larger of its most held less its charge and
-// UNMEASURED_GROWTH of its charge (`jobGrowth`). A gate step past its own peak
-// counts the same way. A start counts
-// the growth of started jobs at its own rank or higher; lower ranks are
-// reclaimed and killed first. Other ranks account for the landing through
-// its headroom. A landing start bounds the landing's summed growth by the
-// same figure, its measured envelope less what its slice holds
-// (`landingForecast`): each step's own peak, summed over steps that never
-// peak together, is no forecast of the landing's joint peak. A landing past
-// its envelope takes memory from lower ranks first, which is what their
-// rank is for. The term is bounded by what is running: a
-// job's part is zero once it holds its peak, and goes with the job. Two
-// individually eligible heavy jobs therefore cannot both start into the same
-// memory (the global OOM of 07:26Z 11-29).
+// **The growth still to come** is, for each started job younger than
+// YOUNG_MS (the register below), what it is still expected to take beyond
+// what it holds: memory a job will take shows in what is available within
+// minutes of its start, and after that the eviction watch answers a machine
+// that runs short. It is the peak its key last measured
+// (step-scheduling.ts's `measuredPeak`) less its charge now, or for a job
+// whose key no history on the machine has measured UNMEASURED_GROWTH of its
+// charge; a gate run publishes its own figure from its running steps
+// (`toCome`). A key its own tree never measured takes the largest peak
+// another history on the machine holds for it (step-scheduling.ts's
+// `admissionPeaks`), and its entry names that history (`borrowed`). A job
+// that has held more than its key's peak (its sampler's figure, or its charge
+// now) has refuted that peak and counts as never measured, and never less
+// than what it has already shown it holds: the larger of its most held less
+// its charge and UNMEASURED_GROWTH of its charge (`jobGrowth`). A gate step
+// past its own peak counts the same way. A start counts the growth of
+// started jobs at its own rank or higher; lower ranks are reclaimed and
+// killed first. The term is bounded by what is running: a job's part is zero
+// once it holds its peak, and goes with the job. Two individually eligible
+// heavy jobs therefore cannot both start into the same memory (the global
+// OOM of 07:26Z 11-29).
 //
 // **The line.** One file per waiting job under `<line>/waiters/`, naming its
 // rank, its arrival and its process (pid, boot, start time). Waiters are
@@ -108,7 +91,7 @@
 //
 // **The log** is `<line>/live/<UTC day>.jsonl`, one JSON line per event: each
 // `start` (its wait, the room, growth and pressure it saw), each `run-peak`
-// (the landing headroom's input), a landing run's `landing-pressure` at its
+// (the landing protection's input), a landing run's `landing-pressure` at its
 // start and end, each `oom-retry`, `evicted`, `evict-skipped` and `job-run` (admit.ts, eviction.ts). It is evidence and the
 // landing's peaks; a failed write is said once and changes no decision.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -133,37 +116,19 @@ export const START_FLOOR_BYTES = 4 * 2 ** 30;
  * largest 5.73: only a machine thrashing reaches it.
  */
 export const PRESSURE_FULL_MAX = 5;
-/** The landing peaks the headroom's p90 is taken over, and how many it needs before it is a p90. */
+/** The landing peaks the protection's p90 is taken over, and how many it needs before it is a p90. */
 export const LANDING_PEAK_SAMPLES = 20;
 export const LANDING_MIN_SAMPLES = 5;
 export const ADMISSION_POLL_MS = 1000;
 /** What a never-measured job is expected still to take, as a share of what it holds now. */
 export const UNMEASURED_GROWTH = 0.25;
 /**
- * How long a job runs before its own run, not its key's history, bounds its
- * growth: from then it counts at most the most it has held in this run, plus
- * OWN_RUN_MARGIN of that, less what it holds now (`jobGrowth`). Chosen by
- * replaying 2026-12-22 to 12-29's line log (docs/records/notebooks/
- * admission-own-run-20261229.md): at 60 minutes and half again, the own-run
- * figure fell short of what a job went on to take at 2 of 457 readings, by
- * 2.4 GiB at most, inside the start floor; at 20 or 30 minutes, or a quarter
- * more, it fell short at 2 to 12% of readings and by up to 10.5 GiB.
+ * How long a started job's growth still to come counts toward the starts
+ * after it (`countedJobGrowth`), whatever its rank. Chosen by replaying
+ * 2026-12-26 to 12-29's line log (docs/records/notebooks/
+ * admission-own-run-20261229.md): with the eviction watch, agents' waiting
+ * fell 21% and no moment ran out of memory.
  */
-export const OWN_RUN_AGE_MS = 60 * 60_000;
-export const OWN_RUN_MARGIN = 0.5;
-/**
- * The line's rule for the growth a start counts. `young`: a started job of
- * any rank but a landing's counts its growth (its key's peak less what it
- * holds, or its published figure) only while it is younger than YOUNG_MS,
- * since memory a job will take shows in what is available within minutes of
- * its start; after that the eviction watch (eviction.ts) answers a machine
- * that runs short. `forecast`: every started job counts its forecast for as
- * long as it runs (`jobGrowth`). The landing's envelope and headroom are the
- * same under both. Chosen by replaying 2026-12-26 to 12-29's line log
- * (docs/records/notebooks/admission-own-run-20261229.md): with the watch,
- * agents' waiting fell 21% and no moment ran out of memory.
- */
-export const ADMISSION_RULE: "young" | "forecast" = "young";
 export const YOUNG_MS = 3 * 60_000;
 const WAIT_REPORT_MS = 300_000;
 const LOCK_RETRY_MS = 20;
@@ -245,34 +210,12 @@ export type HeldForDisk = { what: string; since: string; heldBytes: number };
 /** One step's part of a gate run's growth still to come. */
 export type GrowthPart = { name: string; bytes: number };
 
-/**
- * The landing peaks in a line's log, as the protection reads them: the whole
- * landings' and the legacy (unmarked) rows', each with its own estimate (its
- * p90, or its largest below LANDING_MIN_SAMPLES; zero with none). With
- * LANDING_MIN_SAMPLES whole peaks the whole estimate is the protection; with
- * fewer, the larger of the two estimates is, and the legacy rows join the
- * peaks that make an envelope eligible (`eligiblePeaks`).
- */
-export type LandingPeaks = { whole: number; legacy: number; wholeBytes: number; legacyBytes: number };
-
-/** The peaks a landing envelope needs at least LANDING_MIN_SAMPLES of: the whole landings', with the legacy rows while those are short. */
-export const eligiblePeaks = (peaks: LandingPeaks) => peaks.whole >= LANDING_MIN_SAMPLES ? peaks.whole : peaks.whole + peaks.legacy;
-
 /** What a decision reads of the machine. */
 export type AdmissionObservation = {
   availableBytes: number;
   /** Memory PSI `full` avg10 of the whole machine, in percent. */
   memoryFullAvg10: number;
-  /** What the landing's slice holds (RUN_PEAK_BASIS) while it holds any process; null while it holds none. */
-  landingChargeBytes: number | null;
-  landingP90Bytes: number;
-  /** The two populations that p90 is taken from, and each one's estimate (`landingEnvelope`). */
-  landingPeaks: LandingPeaks;
-  /** The landing slice's memory.low: the landing p90 while a landing is checking, zero otherwise (rank-slices.ts). */
-  landingProtectionBytes: number;
-  /** Why the landing's slice could not be read, when it could not: it then counts as holding nothing, as no landing would. */
-  landingUnread?: string;
-  /** Every started job's growth still to come; other ranks account for landings through headroom. */
+  /** Every started job's growth still to come (`countedJobGrowth`: zero once it is no longer young). */
   growth: readonly AdmittedGrowth[];
 };
 
@@ -280,43 +223,13 @@ export type StartDecision = {
   start: boolean;
   /** Why it waits; null when it starts. */
   reason: string | null;
-  roomBytes: number; headroomBytes: number;
+  roomBytes: number;
   /** The room this start needs: the start floor, or a strict start's own forecast (`Waiter.strict`). */
   floorBytes: number;
   /** The started jobs' growth still to come this decision counted, and the largest of them. */
   growthBytes: number; largestGrowth: AdmittedGrowth | null;
   /** Live waiters ahead of it, and the first of them. */
   ahead: number; head: Waiter | null;
-  /** A landing start's forecast of the landing (`landingForecast`), which `growthBytes` counts; null for any other rank. */
-  landing: LandingForecast | null;
-};
-
-/**
- * The landing's growth still to come, as a landing start counts it: the sum
- * of its started jobs' forecasts (a gate run's running steps, each at its own
- * measured peak), bounded by its measured envelope less what its slice holds.
- * The envelope is the landing's protection, the one figure every other rank
- * keeps for it (`landingHeadroom`). A sum of each step's largest peak is not
- * the joint peak of steps that never peak together; the envelope is that joint
- * peak, measured. Without enough landing peaks behind the protection, without
- * any protection, or once the slice holds more than the envelope (refuted, as `jobGrowth`
- * counts a job past its peak), the sum counts alone.
- */
-export type LandingForecast = {
-  /** The landing-rank started jobs' growth still to come, summed. */
-  sumBytes: number;
-  /** The envelope the sum is bounded by, or null when there is none, and why. */
-  envelopeBytes: number | null; noEnvelope: string | null;
-  /** Its two readings: the landing slice's memory.low and the line's log p90; the larger is the envelope, and `source` names it. */
-  kernelBytes: number; logBytes: number; source: "kernel" | "log";
-  /** What the landing's slice holds now. */
-  chargeBytes: number;
-  /** The growth counted: the sum, or the envelope less the charge where that is smaller. */
-  countedBytes: number;
-  /** Which figure decided `countedBytes`. */
-  decided: "sum" | "envelope";
-  /** The log's two populations behind its reading, and how many of them count toward the envelope's minimum. */
-  peaks: LandingPeaks; eligiblePeaks: number;
 };
 
 const rankIndex = (rank: Priority) => PRIORITIES.indexOf(rank);
@@ -325,18 +238,6 @@ const rankIndex = (rank: Priority) => PRIORITIES.indexOf(rank);
 export function waiterOrder(a: Waiter, b: Waiter): number {
   const p = placeOf(a), q = placeOf(b);
   return rankIndex(a.rank) - rankIndex(b.rank) || p.arrived - q.arrived || p.pid - q.pid || (p.id < q.id ? -1 : p.id > q.id ? 1 : 0) || a.pid - b.pid;
-}
-
-/**
- * What a running or waiting landing is still expected to take: its protection
- * less what its slice holds. The protection is the larger of the kernel's
- * (memory.low, raised while a landing is checking) and the line's own p90
- * while the line sees a landing; one figure read twice, never summed.
- */
-export function landingHeadroom(observation: AdmissionObservation, waiters: readonly Waiter[]): number {
-  const seen = observation.landingChargeBytes !== null || waiters.some(waiter => waiter.rank === "landing");
-  const protection = Math.max(observation.landingProtectionBytes, seen ? observation.landingP90Bytes : 0);
-  return Math.max(0, protection - (observation.landingChargeBytes ?? 0));
 }
 
 /** A size as people read one: 8.0 GiB, 512.0 MiB. */
@@ -354,61 +255,11 @@ export function parseBytes(text: string): number {
 
 /**
  * The started jobs' growth a start at `rank` counts: theirs at its rank or
- * higher, with the largest first. A landing start counts live landing jobs,
- * whose sum its envelope bounds (`landingForecast`).
- * Other ranks account for landings through headroom.
+ * higher, a landing's included, with the largest first.
  */
 export function countedGrowth(rank: Priority, growth: readonly AdmittedGrowth[]): AdmittedGrowth[] {
-  return growth.filter(job => job.bytes > 0 && rankIndex(job.rank) <= rankIndex(rank) && (job.rank !== "landing" || rank === "landing"))
+  return growth.filter(job => job.bytes > 0 && rankIndex(job.rank) <= rankIndex(rank))
     .sort((a, b) => b.bytes - a.bytes || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-}
-
-/** The landing's growth still to come as a landing start counts it (see `LandingForecast`). */
-export function landingForecast(observation: AdmissionObservation): LandingForecast {
-  const sumBytes = countedGrowth("landing", observation.growth).filter(job => job.rank === "landing").reduce((sum, job) => sum + job.bytes, 0);
-  const chargeBytes = observation.landingChargeBytes ?? 0, peaks = observation.landingPeaks, eligible = eligiblePeaks(peaks);
-  // A landing start is a landing the line sees: the log's p90 counts beside the kernel's.
-  const kernelBytes = observation.landingProtectionBytes, logBytes = observation.landingP90Bytes;
-  const envelope = Math.max(kernelBytes, logBytes), source = kernelBytes > logBytes ? "kernel" as const : "log" as const;
-  const readings = { kernelBytes, logBytes, source, peaks, eligiblePeaks: eligible };
-  const noEnvelope = eligible < LANDING_MIN_SAMPLES
-    ? `${eligible} landing peak${eligible === 1 ? "" : "s"} in the log (${peaks.whole} whole, ${peaks.legacy} legacy), fewer than the ${LANDING_MIN_SAMPLES} an envelope needs`
-    : envelope <= 0 ? "no landing protection"
-    : chargeBytes > envelope ? `the landing holds ${gib(chargeBytes)}, past its ${gib(envelope)} envelope`
-    : null;
-  if (noEnvelope !== null) return { sumBytes, envelopeBytes: null, noEnvelope, chargeBytes, countedBytes: sumBytes, decided: "sum", ...readings };
-  const remaining = Math.max(0, envelope - chargeBytes);
-  return { sumBytes, envelopeBytes: envelope, noEnvelope: null, chargeBytes, countedBytes: Math.min(sumBytes, remaining),
-    decided: remaining < sumBytes ? "envelope" : "sum", ...readings };
-}
-
-/** Which of the log's estimates its reading is, of how many peaks, and the other population's where it has one. */
-function describeLogEstimate(peaks: LandingPeaks): string {
-  const of = (count: number, kind: string) => `${count < LANDING_MIN_SAMPLES ? "largest" : "p90"} of ${count} ${kind} peak${count === 1 ? "" : "s"}`;
-  const whole = of(peaks.whole, "whole-landing");
-  if (peaks.whole >= LANDING_MIN_SAMPLES || peaks.legacy === 0) return whole;
-  const legacy = of(peaks.legacy, "legacy");
-  // An empty population has no estimate: its zero is no reading to set beside the other.
-  if (peaks.whole === 0) return `${legacy}; ${peaks.legacy} peaks in all make it eligible`;
-  const [chosen, other, otherBytes] = peaks.wholeBytes >= peaks.legacyBytes ? [whole, legacy, peaks.legacyBytes] : [legacy, whole, peaks.wholeBytes];
-  return `${chosen}, above the ${other} at ${gib(otherBytes)}; ${peaks.whole + peaks.legacy} peaks in all make it eligible`;
-}
-
-/** A landing envelope as people read it: its size, which reading it is, and the other reading where it differs. */
-function describeEnvelope(forecast: LandingForecast): string {
-  if (forecast.envelopeBytes === null) return `no envelope (${forecast.noEnvelope})`;
-  const log = `the log's ${describeLogEstimate(forecast.peaks)}`;
-  const which = forecast.kernelBytes === forecast.logBytes ? `${log} and the landing slice's memory.low`
-    : forecast.source === "kernel" ? `the landing slice's memory.low; ${log} is ${gib(forecast.logBytes)}`
-    : `${log}${forecast.kernelBytes > 0 ? `; the landing slice's memory.low is ${gib(forecast.kernelBytes)}` : ""}`;
-  return `its envelope ${gib(forecast.envelopeBytes)} (${which}) less the ${gib(forecast.chargeBytes)} it holds`;
-}
-
-/** A landing forecast as people read it. */
-export function describeLandingForecast(forecast: LandingForecast): string {
-  return forecast.decided === "envelope"
-    ? `${gib(forecast.countedBytes)} to come by ${describeEnvelope(forecast)}, below the ${gib(forecast.sumBytes)} its started jobs' forecasts sum to`
-    : `${gib(forecast.countedBytes)} to come by the sum of its started jobs' forecasts; ${describeEnvelope(forecast)}`;
 }
 
 /**
@@ -418,25 +269,20 @@ export function describeLandingForecast(forecast: LandingForecast): string {
 export function decideStart(self: Waiter, waiters: readonly Waiter[], observation: AdmissionObservation): StartDecision {
   const line = waiters.filter(waiter => waiter.id !== self.id).sort(waiterOrder);
   const before = line.filter(waiter => waiterOrder(waiter, self) < 0);
-  const headroomBytes = self.rank === "landing" ? 0 : landingHeadroom(observation, line);
   const counted = countedGrowth(self.rank, observation.growth);
-  // A landing start counts only landing jobs, whose sum its envelope bounds.
-  const landing = self.rank === "landing" ? landingForecast(observation) : null;
-  const growthBytes = landing?.countedBytes ?? counted.reduce((sum, job) => sum + job.bytes, 0), largestGrowth = counted[0] ?? null;
-  const roomBytes = observation.availableBytes - headroomBytes - growthBytes;
+  const growthBytes = counted.reduce((sum, job) => sum + job.bytes, 0), largestGrowth = counted[0] ?? null;
+  const roomBytes = observation.availableBytes - growthBytes;
   // A strict start needs room for its own forecast, unless no other agent's or full check's job runs:
   // then the room it sees is all this machine will offer, and waiting longer would hold its rank forever.
   const alone = !observation.growth.some(job => job.id !== self.id && (job.rank === "agent" || job.rank === "full-check"));
   const floorBytes = Math.max(START_FLOOR_BYTES, self.strict && !alone ? self.strict.peakBytes ?? 0 : 0);
   const head = before[0] ?? null;
-  const common = { roomBytes, headroomBytes, floorBytes, growthBytes, largestGrowth, ahead: before.length, head, landing };
+  const common = { roomBytes, floorBytes, growthBytes, largestGrowth, ahead: before.length, head };
   if (head !== null) return { start: false, reason: `${before.length} ahead of it, first ${head.what} (${head.rank})`, ...common };
   if (roomBytes < floorBytes) {
     const jobs = `${counted.length} started job${counted.length === 1 ? "" : "s"}`;
-    const growing = largestGrowth === null ? ""
-      : landing?.decided === "envelope" ? `, ${gib(growthBytes)} still to come for the landing by ${describeEnvelope(landing)}, below the ${gib(landing.sumBytes)} its ${jobs} forecast, most for ${describeGrowth(largestGrowth)}`
-      : `, ${gib(growthBytes)} still to come for ${jobs}, most for ${describeGrowth(largestGrowth)}${landing === null ? "" : landing.envelopeBytes === null ? `; no landing envelope (${landing.noEnvelope})` : `; within the landing's ${describeEnvelope(landing).replace(/^its /, "")}`}`;
-    return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${headroomBytes ? `, ${gib(headroomBytes)} kept for the landing` : ""}${growing}) is below ${floorBytes > START_FLOOR_BYTES ? `its own ${gib(floorBytes)} forecast, which a start after its evictions needs` : `the ${gib(START_FLOOR_BYTES)} start floor`}`, ...common };
+    const growing = largestGrowth === null ? "" : `, ${gib(growthBytes)} still to come for ${jobs}, most for ${describeGrowth(largestGrowth)}`;
+    return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${growing}) is below ${floorBytes > START_FLOOR_BYTES ? `its own ${gib(floorBytes)} forecast, which a start after its evictions needs` : `the ${gib(START_FLOOR_BYTES)} start floor`}`, ...common };
   }
   if (observation.memoryFullAvg10 >= PRESSURE_FULL_MAX) {
     return { start: false, reason: `memory pressure (full avg10 ${observation.memoryFullAvg10}%) is at or above ${PRESSURE_FULL_MAX}%`, ...common };
@@ -878,23 +724,16 @@ export function jobCharge(measure: JobMeasure, host: Pick<HostObservations, "cgr
 }
 
 /**
- * One started job's growth still to come, with what it holds now and how
- * long it has run. A job whose most held (its sampler's figure, or its
+ * One started job's growth still to come, with what it holds now: its key's
+ * peak less its charge. A job whose most held (its sampler's figure, or its
  * charge) passed its key's peak has refuted that peak: it counts as never
- * measured, and never less than what it has already shown it holds. Below
- * its key's peak, a job that has run OWN_RUN_AGE_MS counts at most the most
- * it has held, plus OWN_RUN_MARGIN of that, less its charge: a key's peak is
- * the largest of its runs, and a long run that has stayed far below it is
- * evidence of its own (bench-session counted 5.9 GiB to come on 12-29 after
- * holding 1.4 GiB at most in 3.5 hours). A gate run publishes its own figure.
+ * measured, and never less than what it has already shown it holds. A gate
+ * run publishes its own figure.
  */
-export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sampledPeak">, charge: number, ageMs = 0): number {
+export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sampledPeak">, charge: number): number {
   if (job.toCome !== null) return job.toCome;
   const held = Math.max(charge, job.sampledPeak ?? 0);
-  if (job.peakBytes !== null && held <= job.peakBytes) {
-    const byKey = Math.max(0, job.peakBytes - charge);
-    return ageMs < OWN_RUN_AGE_MS ? byKey : Math.min(byKey, Math.max(0, Math.ceil((1 + OWN_RUN_MARGIN) * held) - charge));
-  }
+  if (job.peakBytes !== null && held <= job.peakBytes) return Math.max(0, job.peakBytes - charge);
   return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
 }
 
@@ -1040,8 +879,8 @@ export type NestedDecision = typeof NESTED_DECISIONS[number];
  * What a job counted in one line as a whole (a full-check run, registered by
  * its controller under its key) is still expected to take, from what the
  * line its own run waits in counts (`inner`: each started job there, its
- * growth still to come, and a gate run's `waiting`): the same min(sum,
- * envelope) as a landing's (`landingForecast`). The sum is the inner jobs'
+ * growth still to come, and a gate run's `waiting`): the smaller of a sum
+ * and an envelope. The sum is the inner jobs'
  * growth and the step a gate run waits to start; the envelope is the job's
  * key peak less what it holds (`charge`), and is refuted once it has held
  * more at any sample (`mostHeld`, its sampler's high-water mark): a run that
@@ -1104,12 +943,10 @@ export function nestedRunForecaster(peakBytes: number | null): (inner: Parameter
 
 /**
  * What a start counts of a started job's growth still to come (`jobGrowth`):
- * under the young rule (ADMISSION_RULE), none once a job other than a
- * landing's has run YOUNG_MS.
+ * none once the job, of whatever rank, has run YOUNG_MS.
  */
 export function countedJobGrowth(job: StartedJob, host: Pick<HostObservations, "wallNow">, charge: number): number {
-  const age = jobAge(job, host.wallNow());
-  return ADMISSION_RULE === "forecast" || job.rank === "landing" || age < YOUNG_MS ? jobGrowth(job, charge, age) : 0;
+  return jobAge(job, host.wallNow()) < YOUNG_MS ? jobGrowth(job, charge) : 0;
 }
 
 /**
@@ -1205,22 +1042,15 @@ export function landingPeaks(dir: string): number[] {
   return landingPeakHistory(dir).whole;
 }
 
-/** What the landing's slice is protected for, and the headroom's p90: whole landings' p90, with the legacy floor until there are enough. */
-export function landingProtection(dir: string): number {
-  return landingEnvelope(dir).bytes;
-}
-
 /**
- * The landing's protection, and the two populations of the log's peaks it is
- * read from (`LandingPeaks`): the whole landings' estimate, or while there are
+ * What the landing's slice is protected for (its memory.low while a landing
+ * is checking, rank-slices.ts): the whole landings' p90, or while there are
  * fewer than LANDING_MIN_SAMPLES of them, the larger of theirs and the legacy
  * rows' transition floor.
  */
-export function landingEnvelope(dir: string): { bytes: number; peaks: LandingPeaks } {
-  const { whole, legacy } = landingPeakHistory(dir), p90 = landingP90(whole), legacyBytes = landingP90(legacy);
-  const peaks = { whole: whole.length, legacy: legacy.length, wholeBytes: p90, legacyBytes };
-  // Switch when the whole sample set first meets the existing p90 minimum.
-  return { bytes: whole.length < LANDING_MIN_SAMPLES ? Math.max(p90, legacyBytes) : p90, peaks };
+export function landingProtection(dir: string): number {
+  const { whole, legacy } = landingPeakHistory(dir), p90 = landingP90(whole);
+  return whole.length < LANDING_MIN_SAMPLES ? Math.max(p90, landingP90(legacy)) : p90;
 }
 
 /** The OOM retries in `dir`'s log since `sinceMs` (wall clock), newest first: `admit.ts --status` shows them. */
@@ -1249,11 +1079,10 @@ export function recordRunPeak(dir: string, rank: Priority, what: string, peakByt
 /**
  * A gate run's own sampler of what it holds, on RUN_PEAK_BASIS, run on the
  * runner's memory clock. A landing run samples the landing's rank slice, the
- * slice whose holding the headroom subtracts, so the p90 and what is
- * subtracted from it are one measure; any other run samples its own group.
+ * slice its protection's p90 is for; any other run samples its own group.
  * A landing run also keeps the most memory stall (`full` avg10) its slice
  * showed, and writes `landing-pressure` at its start and end. Evidence and
- * the headroom's input only: a reading that fails is skipped, never the run's failure.
+ * the protection's input only: a reading that fails is skipped, never the run's failure.
  */
 export class RunPeakSampler {
   readonly group: string;
@@ -1323,23 +1152,10 @@ export function landingKernelProtection(host: Pick<HostObservations, "ownCgroup"
   return host.cgroupMemoryLow(landing);
 }
 
-/** What a decision reads, through `host`; the landing peaks from `dir`'s log; the started jobs' growth from its register. */
+/** What a decision reads, through `host`; the started jobs' growth from `dir`'s register. */
 export function liveObservation(host: HostObservations, dir: string, growth: () => readonly AdmittedGrowth[] = () => startedGrowth(dir, host)): AdmissionObservation {
   const { availableBytes } = host.memory();
-  const memoryFullAvg10 = host.machinePressure().resources.memory.full.avg10;
-  let landingChargeBytes: number | null = null, landingProtectionBytes = 0;
-  const unread: string[] = [];
-  const reportUnread = (error: unknown) => {
-    if (!(error instanceof HostObservationError)) throw error;
-    unread.push(error.message);
-  };
-  try { landingChargeBytes = host.landingCharge(rankGroup(host, "landing")); }
-  catch (error) { reportUnread(error); }
-  try { landingProtectionBytes = landingKernelProtection(host); }
-  catch (error) { reportUnread(error); }
-  const envelope = landingEnvelope(dir);
-  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: envelope.bytes, landingPeaks: envelope.peaks, landingProtectionBytes,
-    ...(unread.length ? { landingUnread: unread.join("; ") } : {}), growth: growth() };
+  return { availableBytes, memoryFullAvg10: host.machinePressure().resources.memory.full.avg10, growth: growth() };
 }
 
 // ---------------------------------------------------------------------------
@@ -1517,17 +1333,11 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
       const waitedMs = host.now() - from, { decision, observation } = started;
       if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
       appendLog(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
-        waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
-        growth_bytes: decision.growthBytes, ...(decision.landing ? { landing_forecast: { sum_bytes: decision.landing.sumBytes, envelope_bytes: decision.landing.envelopeBytes,
-          no_envelope: decision.landing.noEnvelope, charge_bytes: decision.landing.chargeBytes, counted_bytes: decision.landing.countedBytes, decided: decision.landing.decided,
-          kernel_bytes: decision.landing.kernelBytes, log_bytes: decision.landing.logBytes, source: decision.landing.source,
-          log_peaks: { whole: decision.landing.peaks.whole, legacy: decision.landing.peaks.legacy, whole_bytes: decision.landing.peaks.wholeBytes, legacy_bytes: decision.landing.peaks.legacyBytes },
-          eligible_peaks: decision.landing.eligiblePeaks } } : {}),
+        waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, growth_bytes: decision.growthBytes,
         growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
           ...(job.chargeBytes === undefined ? {} : { charge_bytes: job.chargeBytes }), ...(job.mostBytes === undefined ? {} : { most_bytes: job.mostBytes }),
           ...(job.part ? { part: job.part } : {}), ...(job.decided ? { decided: job.decided } : {}) })),
-        available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
-        landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}),
+        available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10,
         ...(options.forecast ? { forecast: { peak_bytes: options.forecast.peakBytes, borrowed: options.forecast.borrowed } } : {}) }, report);
       // A line with room starts every job at once, so a stale raise is read at
       // starts too: once recorded, outside the lock, from files alone.

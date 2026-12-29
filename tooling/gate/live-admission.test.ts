@@ -13,9 +13,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import {
-  admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
-  readLine, readStarted, recordRunPeak, OWN_RUN_AGE_MS, OWN_RUN_MARGIN, jobAge, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
-  countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
+  admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingP90, landingPeaks, landingProtection, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
+  readLine, readStarted, recordRunPeak, jobAge, YOUNG_MS, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
+  countedGrowth, gib, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
   attachNested, countedJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
   diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
 } from "./live-admission.ts";
@@ -23,7 +23,7 @@ import { readProcessStat } from "../differential/process-stat/main.ts";
 import { parseShown, rankSliceProperties, reconcileRankSlices, sliceChanges } from "./rank-slices.ts";
 import { rankMemoryLowDropIns } from "./rank-slice-drop-ins.ts";
 import { mkdirSync } from "node:fs";
-import type { HostObservationFixture, HostObservations } from "./host-observations.ts";
+import type { HostObservations } from "./host-observations.ts";
 import { COST_HISTORY_NAME, historyFile, machinePeaks, partsToCome, stepsGrowth, readCostHistory, shareHistory, stepForecast, writeCostHistory } from "./step-scheduling.ts";
 import { describeStatus, lineStatus } from "./admit.ts";
 import { admitJob, keyForecast, recordJobPeak } from "./job-admission.ts";
@@ -31,7 +31,7 @@ import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { releaseWaker } from "../landing/release-wake.ts";
 import { killCause } from "./scopes/step-scope.ts";
-import { CgroupObservations, hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
+import { hostObservations, parseMemoryProtection, parseUnreclaimed } from "./host-observations.ts";
 import { MeasurementBusy, measurementAdmission, measurementQueue } from "./measurement-admission.ts";
 import { assignTestValues, fixtureEnvironment, testEnvironmentHandoff } from "./test-environment.ts";
 import { ownMemory } from "./test-memory.ts";
@@ -55,11 +55,7 @@ import { oracleWorkspaceFixture } from "../differential/oracle-workspace-fixture
 const GiB = 2 ** 30;
 const me = processIdentity(process.pid)!;
 const waiter = (id: string, rank: Waiter["rank"], arrived: number, fields: Partial<Waiter> = {}): Waiter => ({ id, rank, arrived, ...me, what: id, ...fields });
-/** A log of `whole` whole-landing peaks (and `legacy` unmarked rows) whose estimate is `bytes`. */
-const logPeaks = (bytes: number, whole = LANDING_PEAK_SAMPLES, legacy = 0, legacyBytes = 0): LandingPeaks => ({ whole, legacy, wholeBytes: bytes, legacyBytes });
-const machine = (fields: Partial<AdmissionObservation> = {}): AdmissionObservation =>
-  ({ availableBytes: 16 * GiB, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 10 * GiB, landingProtectionBytes: 0, growth: [], ...fields,
-    landingPeaks: fields.landingPeaks ?? logPeaks(fields.landingP90Bytes ?? 10 * GiB) });
+const machine = (fields: Partial<AdmissionObservation> = {}): AdmissionObservation => ({ availableBytes: 16 * GiB, memoryFullAvg10: 0, growth: [], ...fields });
 
 test("a job starts at the start floor and not below it; nothing knows its size", () => {
   const self = waiter("self", "agent", 1);
@@ -77,18 +73,22 @@ test("memory pressure at the threshold holds every start; just under it does not
   assert.match(held.reason!, /memory pressure \(full avg10 5%\)/);
 });
 
-test("a running landing's uncharged headroom is kept from every other rank, never from the landing itself", () => {
-  const running = machine({ availableBytes: 9 * GiB, landingChargeBytes: 4 * GiB, landingP90Bytes: 10 * GiB });
-  const agent = decideStart(waiter("a", "agent", 1), [], running);
-  assert.equal(agent.headroomBytes, 6 * GiB, "p90 less what the landing's slice holds");
-  assert.equal(agent.roomBytes, 3 * GiB);
-  assert.equal(agent.start, false, "3 GiB of room is below the floor");
-  const landing = decideStart(waiter("l", "landing", 1), [], running);
-  assert.equal(landing.headroomBytes, 0);
-  assert.equal(landing.start, true, "the landing can start without outstanding landing growth");
-  assert.equal(landingHeadroom(machine({ landingChargeBytes: 12 * GiB }), []), 0, "a landing past its p90 keeps nothing more");
-  assert.equal(landingHeadroom(machine(), []), 0, "no landing runs or waits");
-  assert.equal(landingHeadroom(machine(), [waiter("l", "landing", 1)]), 10 * GiB, "a waiting landing keeps its whole p90");
+test("a landing's young growth holds every rank's start, its own steps' too, and nothing more is kept for a landing", () => {
+  // The 12-29 05:20 landing of 6cea46cdb29e: its gate run published 27.1 GiB
+  // still to come for tests and tooling while 20.9 GiB were available.
+  const run: AdmittedGrowth = { id: "run", what: "gate run 6cea46cdb29e-1798521480755", rank: "landing", bytes: Math.round(27.1 * GiB) };
+  const young = machine({ availableBytes: Math.round(20.9 * GiB), growth: [run] });
+  for (const rank of ["landing", "culprit-search", "agent", "full-check"] as const) {
+    const decision = decideStart(waiter(rank, rank, 1), [], young);
+    assert.deepEqual([decision.start, decision.growthBytes], [false, run.bytes], rank);
+    assert.match(decision.reason!, /27\.1 GiB still to come for 1 started job, most for gate run 6cea46cdb29e-1798521480755/);
+  }
+  // Past YOUNG_MS its run counts nothing (startedGrowth), and every rank starts on what is available now.
+  const old = machine({ availableBytes: Math.round(20.9 * GiB), growth: [{ ...run, bytes: 0 }] });
+  for (const rank of ["landing", "agent"] as const) assert.deepEqual([decideStart(waiter(rank, rank, 1), [], old).start, decideStart(waiter(rank, rank, 1), [], old).roomBytes], [true, old.availableBytes], rank);
+  // Control: what is available now is all a start reads; no landing figure is kept beside it.
+  assert.equal(decideStart(waiter("a", "agent", 1), [], machine({ availableBytes: START_FLOOR_BYTES })).start, true, "the floor starts an agent beside a checking landing");
+  assert.equal(decideStart(waiter("a", "agent", 1), [], machine({ availableBytes: START_FLOOR_BYTES - 1 })).start, false);
 });
 
 test("rank comes before arrival, and arrival orders a rank", () => {
@@ -250,7 +250,7 @@ test("a job that starts at once beside a stale raise wakes the landing service a
   writeFileSync(join(dropIn, "50-MemoryLow.conf"), `[Slice]\nMemoryLow=${stale}\n`);
   const home = join(dir, "landing");
   mkdirSync(home);
-  const row = machine({ availableBytes: 25722900480, memoryFullAvg10: 0.76, landingP90Bytes: 17532084224, landingProtectionBytes: stale,
+  const row = machine({ availableBytes: 25722900480, memoryFullAvg10: 0.76,
     growth: [{ id: "41585f85-73f9-4df5-a060-42e798d6c6f5", what: "1105 replay remaining arms with accepted host tooling", rank: "agent", bytes: 293259600 }] });
   const wakes: { what: string; recorded: boolean; inLine: number }[] = [];
   const job = (what: string) => {
@@ -263,7 +263,7 @@ test("a job that starts at once beside a stale raise wakes the landing service a
   };
   const start = await job("landing selection of f95c4c010138 (--owed-tests)");
   assert.ok(start.decision.start && start.waitedMs >= 0);
-  assert.equal(start.decision.roomBytes, 8654522032, "the ledger row's room, so the job never waits");
+  assert.equal(start.decision.roomBytes, 25429640880, "what is available less the agent's growth: a stale raise is the kernel's, never kept by the line");
   assert.deepEqual(wakes, [{ what: "landing selection of f95c4c010138 (--owed-tests)", recorded: true, inLine: 0 }],
     "the immediate start woke the service once, after recording its start and leaving the line");
 
@@ -276,7 +276,7 @@ test("a job that starts at once beside a stale raise wakes the landing service a
   assert.equal(wakes.length, 1, JSON.stringify(wakes));
 });
 
-test("the landing headroom reads the newest twenty landing peaks however many days back they lie", t => {
+test("the landing protection reads the newest twenty landing peaks however many days back they lie", t => {
   const dir = testScratch(t, "live-admission-old-peaks"), log = join(dir, LOG_DIR);
   mkdirSync(log, { recursive: true });
   const peak = (bytes: number, rank = "landing", whole = true) => JSON.stringify({ version: 1, kind: "run-peak", rank, what: "run", basis: RUN_PEAK_BASIS, peak_bytes: bytes, whole_landing: whole, at: "x" });
@@ -292,7 +292,7 @@ test("the landing headroom reads the newest twenty landing peaks however many da
   assert.equal(landingP90(landingPeaks(dir)), 23 * GiB);
 });
 
-test("the landing's run peaks in the line's log size its headroom; other ranks' do not", t => {
+test("the landing's run peaks in the line's log size its protection; other ranks' do not", t => {
   const dir = testScratch(t, "live-admission-peaks");
   recordRunPeak(dir, "landing", "landing run", 9 * GiB, 11 * GiB, () => {}, true);
   recordRunPeak(dir, "agent", "agent run", 20 * GiB, null, () => {}, true);
@@ -301,7 +301,7 @@ test("the landing's run peaks in the line's log size its headroom; other ranks' 
   assert.equal(landingP90(landingPeaks(dir)), 9 * GiB);
 });
 
-test("a landing peak on any other basis is excluded by its basis: the trial's first, cache-inclusive memory.peak record never sizes the headroom", t => {
+test("a landing peak on any other basis is excluded by its basis: the trial's first, cache-inclusive memory.peak record never sizes the protection", t => {
   const dir = testScratch(t, "live-admission-basis"), log = join(dir, LOG_DIR);
   mkdirSync(log, { recursive: true });
   // As the trial's first landing wrote it (2026-11-28, 13:22:54Z): memory.peak, no basis.
@@ -339,24 +339,15 @@ function landingHost(state: { stat: string; full: number; machineFull: number; f
     cgroupText: (_group: string, file: string) => { if (state.fail || file !== "memory.stat") throw new Error("gone"); return state.stat; },
     cgroupMemoryLow: () => parseMemoryProtection(state.low ?? "0"),
     cgroupChildren: () => [rankGroup({ ownCgroup: () => own }, "landing")],
-    landingCharge: () => state.populated === false ? null : parseUnreclaimed(state.stat),
     cgroupCharge: () => { throw new Error("the charge is not the p90's basis"); },
   } as unknown as HostObservations;
   return host;
 }
 
-test("a running landing's holding is subtracted on the p90's own basis", t => {
-  const dir = testScratch(t, "live-admission-held-basis");
-  recordRunPeak(dir, "landing", "landing run", 10 * GiB, 18 * GiB, () => {}, true);
-  const observation = liveObservation(landingHost({ stat: STAT(3 * GiB, GiB / 2, GiB / 2, 8 * GiB), full: 0, machineFull: 0 }), dir, () => []);
-  assert.equal(observation.landingChargeBytes, 4 * GiB, "anon + kernel + shmem, not memory.current");
-  assert.equal(landingHeadroom(observation, []), 6 * GiB);
-});
-
 test("legacy protection stays in force until five whole landings can size it", async t => {
   const dir = testScratch(t, "live-admission-peak-cutover"), log = join(dir, LOG_DIR);
   const host = landingHost({ stat: STAT(GiB, 0, 0), full: 0, machineFull: 0 });
-  const protection = () => liveObservation(host, dir, () => []).landingP90Bytes;
+  const protection = () => landingProtection(dir);
   const sample = (bytes: number, whole: boolean) => recordRunPeak(dir, "landing", "landing run", bytes, null, undefined, whole);
   mkdirSync(log, { recursive: true });
   writeFileSync(join(log, "2026-11-28.jsonl"), [12, 11, 10, 9, 8].map(gib => JSON.stringify({
@@ -434,7 +425,7 @@ test("a landing run samples its rank slice's most held and most stalled, and wri
   const state = { stat: STAT(2 * GiB, GiB / 2, 0), full: 0.5, machineFull: 1.5, fail: false };
   const host = landingHost(state);
   const landing = new RunPeakSampler(host, "landing", "/the/run.slice");
-  assert.equal(landing.group, rankGroup(host, "landing"), "the slice the headroom subtracts");
+  assert.equal(landing.group, rankGroup(host, "landing"), "the slice its protection is for");
   assert.equal(landing.peakBytes(), null, "nothing before a reading");
   landing.sample(); landing.pressure(dir, "run-1", "start", () => {});
   state.stat = STAT(5 * GiB, GiB, 0); state.full = 7; landing.sample();
@@ -504,23 +495,23 @@ test("a step killed with no cgroup limit reached was killed by the machine runni
 
 const growing = (id: string, rank: Waiter["rank"], bytes: number): AdmittedGrowth => ({ id, what: id, rank, bytes });
 
-test("a landing counts its own rank's growth and other ranks account for the landing through headroom", () => {
-  const growth = [growing("agent-build", "agent", 6 * GiB), growing("culprit", "culprit-search", 3 * GiB), growing("records", "full-check", 20 * GiB), growing("landing-run", "landing", 30 * GiB)];
-  const observation = machine({ availableBytes: 14 * GiB, landingP90Bytes: 0, growth });
+test("a start counts the growth of its own rank and every higher one, a landing's included", () => {
+  const growth = [growing("agent-build", "agent", 6 * GiB), growing("culprit", "culprit-search", 3 * GiB), growing("records", "full-check", 20 * GiB), growing("landing-run", "landing", GiB)];
+  const observation = machine({ availableBytes: 14 * GiB, growth });
   const agent = decideStart(waiter("a", "agent", 1), [], observation);
-  assert.equal(agent.growthBytes, 9 * GiB, "its own rank's and the culprit search's; a lower rank's is reclaimed first, a landing's is its headroom");
-  assert.equal(agent.roomBytes, 5 * GiB);
+  assert.equal(agent.growthBytes, 10 * GiB, "its own rank's, the culprit search's and the landing's; a lower rank's is reclaimed first");
+  assert.equal(agent.roomBytes, 4 * GiB);
   assert.equal(agent.start, true);
   assert.equal(agent.largestGrowth?.id, "agent-build");
   const culprit = decideStart(waiter("c", "culprit-search", 1), [], observation);
-  assert.equal(culprit.growthBytes, 3 * GiB, "a higher rank is not held by an agent's growth");
+  assert.equal(culprit.growthBytes, 4 * GiB, "a higher rank is not held by an agent's growth");
   const landing = decideStart(waiter("l", "landing", 1), [], observation);
-  assert.deepEqual([landing.growthBytes, landing.start], [30 * GiB, false]);
+  assert.deepEqual([landing.growthBytes, landing.start], [GiB, true]);
   const background = decideStart(waiter("b", "full-check", 1), [], observation);
-  assert.equal(background.growthBytes, 29 * GiB);
+  assert.equal(background.growthBytes, 30 * GiB);
   assert.equal(background.start, false);
-  assert.match(background.reason!, /29\.0 GiB still to come for 3 started jobs, most for records \(20\.0 GiB\)/);
-  assert.deepEqual(countedGrowth("full-check", growth).map(job => job.id), ["records", "agent-build", "culprit"], "the largest first");
+  assert.match(background.reason!, /30\.0 GiB still to come for 4 started jobs, most for records \(20\.0 GiB\)/);
+  assert.deepEqual(countedGrowth("full-check", growth).map(job => job.id), ["records", "agent-build", "culprit", "landing-run"], "the largest first");
 });
 
 test("the December 1 landing holds its OOM tooling start and admits the healthy retry", () => {
@@ -528,11 +519,11 @@ test("the December 1 landing holds its OOM tooling start and admits the healthy 
   // Both attempts selected 57 roots at width eight.
   const peak = 9_985_741_760 + 512 * 2 ** 20;
   // All landing charge is attributed to the tests for a lower bound on outstanding growth.
-  const landingChargeBytes = 705_769_472;
-  const testsGrowth = partsToCome([{ peak, charge: landingChargeBytes }]);
+  const charge = 705_769_472;
+  const testsGrowth = partsToCome([{ peak, charge }]);
   const landing = growing("gate run a870f4dc8954-1796157635173", "landing", testsGrowth);
   const observation = machine({
-    availableBytes: 8_976_171_008, memoryFullAvg10: 0.03, landingChargeBytes, landingP90Bytes: 13_239_701_504, growth: [landing],
+    availableBytes: 8_976_171_008, memoryFullAvg10: 0.03, growth: [landing],
   });
   const tooling = waiter("tooling", "landing", 1);
   const held = decideStart(tooling, [], observation);
@@ -542,209 +533,32 @@ test("the December 1 landing holds its OOM tooling start and admits the healthy 
   assert.equal(decideStart(tooling, [], { ...observation, growth: [] }).start, true);
 
   const retry = machine({
-    availableBytes: 17_364_172_800, memoryFullAvg10: 0.58, landingChargeBytes: 753_967_104,
-    landingP90Bytes: 13_239_701_504, growth: [growing("healthy retry", "landing", partsToCome([{ peak, charge: 0 }]))],
+    availableBytes: 17_364_172_800, memoryFullAvg10: 0.58, growth: [growing("healthy retry", "landing", partsToCome([{ peak, charge: 0 }]))],
   });
   assert.equal(decideStart(tooling, [], retry).roomBytes, 6_841_560_128);
   assert.equal(decideStart(tooling, [], retry).start, true, "admit even before tests receive any of the charge");
 });
 
-// The 2026-12-17T12:14:58Z `admit.ts --status` (scratch coordinator/admit-status-1217T1215.txt,
-// SHA-256 ecaf183a...c3): the landing's `records` step at the head for 541 s with 21.7 GiB
-// available, behind its own run's 20.8 GiB of summed step forecasts (tests and tooling).
-const SNAPSHOT_1217 = {
-  availableBytes: Math.round(21.7 * GiB), protection: Math.round(14.3 * GiB), landingSlice: Math.round(1.7 * GiB),
-  landingRun: Math.round(20.8 * GiB), agent1511: Math.round(5.1 * GiB), fullCheckCore: Math.round(20.9 * GiB),
-};
-function snapshot1217(fields: Partial<AdmissionObservation> = {}) {
-  const at = SNAPSHOT_1217;
-  const observation = machine({
-    availableBytes: at.availableBytes, landingChargeBytes: at.landingSlice, landingP90Bytes: at.protection, landingProtectionBytes: at.protection,
-    growth: [growing("gate run c22990477936-1797509016699", "landing", at.landingRun), growing("1511 typescript records", "agent", at.agent1511),
-      growing("full check run core-2ed9160a746b", "full-check", at.fullCheckCore)],
-    ...fields,
-  });
-  const records = waiter("records", "landing", 1);
-  const waiting = [records, waiter("1478-round2-core", "agent", 2), waiter("typescript-c", "agent", 3), waiter("1661 reviewed compiler pin", "agent", 4),
-    waiter("record-oracles", "full-check", 5), waiter("hourly count", "full-check", 6)];
-  return { observation, records, waiting };
-}
-
-test("the December 17 snapshot: the landing's records step starts within its envelope, and no lower-rank decision changes", () => {
-  const { observation, records, waiting } = snapshot1217();
-  const at = SNAPSHOT_1217;
-  const started = decideStart(records, waiting, observation);
-  assert.equal(started.start, true);
-  assert.equal(started.growthBytes, at.protection - at.landingSlice, "the envelope less what the slice holds");
-  assert.equal(started.roomBytes, at.availableBytes - (at.protection - at.landingSlice));
-  assert.equal(gib(started.roomBytes), "9.1 GiB");
-  assert.deepEqual(started.landing, { sumBytes: at.landingRun, envelopeBytes: at.protection, noEnvelope: null, chargeBytes: at.landingSlice,
-    countedBytes: at.protection - at.landingSlice, decided: "envelope", kernelBytes: at.protection, logBytes: at.protection, source: "log", peaks: logPeaks(at.protection), eligiblePeaks: LANDING_PEAK_SAMPLES });
-  // The counterfactual: the same reading without an envelope is the 541 s wait.
-  const unbounded = { ...observation, landingPeaks: logPeaks(0, 0) };
-  const waited = decideStart(records, waiting, unbounded);
-  assert.equal(waited.start, false);
-  assert.equal(gib(waited.roomBytes), "921.6 MiB");
-  assert.match(waited.reason!, /20\.8 GiB still to come for 1 started job, most for gate run c22990477936-1797509016699 \(20\.8 GiB\); no landing envelope \(0 landing peaks in the log \(0 whole, 0 legacy\), fewer than the 5 an envelope needs\)\) is below the 4\.0 GiB start floor/);
-  // Every lower-rank waiter decides exactly as it did: the envelope is a landing start's alone.
-  for (const self of waiting.slice(1)) {
-    assert.deepEqual(decideStart(self, waiting, observation), decideStart(self, waiting, unbounded), self.what);
-    assert.equal(decideStart(self, waiting, observation).landing, null);
-  }
-  // With the landing step started, its run's growth takes the step's forecast; the line behind it still holds.
-  const after = { ...observation, growth: [...observation.growth.slice(1), growing("gate run c22990477936-1797509016699", "landing", at.landingRun + Math.round(1.5 * GiB))] };
-  const behind = waiting.slice(1);
-  const agent = decideStart(behind[1]!, behind, after);
-  assert.equal(agent.start, false, "an agent job is still held");
-  assert.match(agent.reason!, /^1 ahead of it, first 1478-round2-core \(agent\)$/);
-  const background = decideStart(behind[3]!, behind, after);
-  assert.equal(background.start, false);
-  assert.equal(background.headroomBytes, at.protection - at.landingSlice, "other ranks keep the same landing figure as headroom");
-  assert.equal(background.growthBytes, at.agent1511 + at.fullCheckCore, "lower ranks count their own and higher ranks' growth, as before");
-  for (const self of behind) assert.deepEqual(decideStart(self, behind, after), decideStart(self, behind, { ...after, landingPeaks: logPeaks(0, 0) }), self.what);
-});
-
-test("a landing start counts no envelope until the log holds enough landing peaks for a p90", () => {
-  const { observation, records, waiting } = snapshot1217();
-  const short = decideStart(records, waiting, { ...observation, landingPeaks: logPeaks(SNAPSHOT_1217.protection, LANDING_MIN_SAMPLES - 1) });
-  assert.equal(short.start, false);
-  assert.equal(short.growthBytes, SNAPSHOT_1217.landingRun, "one peak short of the minimum: the full sum");
-  assert.equal(short.landing?.decided, "sum");
-  assert.match(short.landing!.noEnvelope!, /^4 landing peaks in the log \(4 whole, 0 legacy\), fewer than the 5 an envelope needs$/);
-  const enough = decideStart(records, waiting, { ...observation, landingPeaks: logPeaks(SNAPSHOT_1217.protection, LANDING_MIN_SAMPLES) });
-  assert.deepEqual([enough.start, enough.landing?.decided], [true, "envelope"]);
-  const unprotected = decideStart(records, waiting, { ...observation, landingP90Bytes: 0, landingProtectionBytes: 0 });
-  assert.deepEqual([unprotected.start, unprotected.growthBytes, unprotected.landing?.noEnvelope], [false, SNAPSHOT_1217.landingRun, "no landing protection"]);
-});
-
-test("a landing start's envelope bounds only growth still to come: never below nothing, and refuted once the slice passes it", () => {
-  const self = waiter("step", "landing", 1), envelope = 14 * GiB;
-  const at = (landingChargeBytes: number, run: number) => decideStart(self, [], machine({ availableBytes: 8 * GiB, landingChargeBytes,
-    landingP90Bytes: envelope, landingProtectionBytes: envelope, growth: [growing("landing-run", "landing", run)] }));
-  const near = at(envelope - GiB / 2, 6 * GiB);
-  assert.deepEqual([near.growthBytes, near.landing?.decided, near.start], [GiB / 2, "envelope", true], "min(sum, envelope less charge)");
-  const full = at(envelope, 6 * GiB);
-  assert.deepEqual([full.growthBytes, full.landing?.decided, full.roomBytes], [0, "envelope", 8 * GiB], "an envelope met to the byte leaves nothing to come");
-  const past = at(envelope + 1, 6 * GiB);
-  assert.deepEqual([past.growthBytes, past.landing?.decided, past.start], [6 * GiB, "sum", false], "a slice past its envelope has refuted it: the sum counts");
-  assert.match(past.landing!.noEnvelope!, /^the landing holds 14\.0 GiB, past its 14\.0 GiB envelope$/);
-  const within = at(GiB, 3 * GiB);
-  assert.deepEqual([within.growthBytes, within.landing?.decided], [3 * GiB, "sum"], "a sum inside the envelope counts whole: the same rank's forecast is never dropped");
-  assert.equal(describeLandingForecast(within.landing!), "3.0 GiB to come by the sum of its started jobs' forecasts; its envelope 14.0 GiB (the log's p90 of 20 whole-landing peaks and the landing slice's memory.low) less the 1.0 GiB it holds");
-  assert.equal(describeLandingForecast(near.landing!), "512.0 MiB to come by its envelope 14.0 GiB (the log's p90 of 20 whole-landing peaks and the landing slice's memory.low) less the 13.5 GiB it holds, below the 6.0 GiB its started jobs' forecasts sum to");
-});
-
-test("a landing forecast names which reading of the protection is its envelope, and the other where it differs", () => {
-  // The machine line's 2026-12-04T05:41:49.767Z landing start (live/2026-12-04.jsonl): the kernel's
-  // memory.low 17,663,262,720 bytes beside the log's p90 of 17,663,004,672.
-  const kernel = 17_663_262_720, log = 17_663_004_672;
-  const forecast = (kernelBytes: number, logBytes: number) => landingForecast(machine({ landingChargeBytes: 135_618_560,
-    landingProtectionBytes: kernelBytes, landingP90Bytes: logBytes, growth: [growing("landing-run", "landing", 20 * GiB)] }));
-  const byKernel = forecast(kernel, log);
-  assert.deepEqual([byKernel.envelopeBytes, byKernel.source, byKernel.kernelBytes, byKernel.logBytes], [kernel, "kernel", kernel, log]);
-  assert.match(describeLandingForecast(byKernel), /by its envelope 16\.5 GiB \(the landing slice's memory\.low; the log's p90 of 20 whole-landing peaks is 16\.4 GiB\) less the 129\.3 MiB it holds/);
-  const byLog = forecast(log, kernel);
-  assert.deepEqual([byLog.envelopeBytes, byLog.source], [kernel, "log"]);
-  assert.match(describeLandingForecast(byLog), /by its envelope 16\.5 GiB \(the log's p90 of 20 whole-landing peaks; the landing slice's memory\.low is 16\.4 GiB\)/);
-  assert.match(describeLandingForecast(forecast(0, log)), /by its envelope 16\.4 GiB \(the log's p90 of 20 whole-landing peaks\) less/, "no kernel reading to name");
-});
-
-test("a landing within its envelope still waits while what is available is below the floor", () => {
-  const { observation, records, waiting } = snapshot1217();
-  const counted = SNAPSHOT_1217.protection - SNAPSHOT_1217.landingSlice;
-  const below = decideStart(records, waiting, { ...observation, availableBytes: counted + START_FLOOR_BYTES - 1 });
-  assert.equal(below.start, false);
-  assert.equal(below.landing?.decided, "envelope");
-  assert.equal(below.roomBytes, START_FLOOR_BYTES - 1);
-  assert.match(below.reason!, /still to come for the landing by its envelope 14\.3 GiB \(the log's p90 of 20 whole-landing peaks and the landing slice's memory\.low\) less the 1\.7 GiB it holds, below the 20\.8 GiB its 1 started job forecast, most for gate run c22990477936-1797509016699 \(20\.8 GiB\)\) is below the 4\.0 GiB start floor$/);
-  assert.equal(decideStart(records, waiting, { ...observation, availableBytes: counted + START_FLOOR_BYTES }).start, true, "exactly the floor starts");
-  assert.equal(decideStart(records, waiting, { ...observation, memoryFullAvg10: PRESSURE_FULL_MAX }).start, false, "pressure still holds it");
-});
-
-test("a landing forecast reads its envelope's samples from the line's log", t => {
-  const dir = testScratch(t, "landing-envelope-samples");
-  const observe = () => liveObservation(hostObservations(ownMemory(join(dir, "memory"))), dir, () => [growing("landing-run", "landing", 20 * GiB)]);
-  for (let n = 0; n < LANDING_MIN_SAMPLES - 1; n++) recordRunPeak(dir, "landing", `landing ${n}`, 14 * GiB, null, () => {}, true);
-  assert.deepEqual([observe().landingPeaks, landingForecast(observe()).decided], [logPeaks(14 * GiB, LANDING_MIN_SAMPLES - 1), "sum"]);
-  recordRunPeak(dir, "landing", "landing 4", 14 * GiB, null, () => {}, true);
-  recordRunPeak(dir, "landing", "a partial run", 30 * GiB, null, () => {}, false);
-  assert.deepEqual(observe().landingPeaks, logPeaks(14 * GiB, LANDING_MIN_SAMPLES), "only whole landings are whole peaks");
-  assert.deepEqual([landingForecast(observe()).envelopeBytes, landingForecast(observe()).decided], [14 * GiB, "envelope"]);
-});
-
-test("the legacy rows that floor a short whole-landing history count as the envelope's peaks: the December 17 step starts on four whole landings", t => {
-  const dir = testScratch(t, "landing-envelope-legacy"), log = join(dir, LOG_DIR);
-  const at = SNAPSHOT_1217;
-  mkdirSync(log, { recursive: true });
-  // Unmarked rows, as landings before the whole-landing mark wrote them.
-  writeFileSync(join(log, "2026-11-28.jsonl"), [14.3, 12, 11].map(size => JSON.stringify({
-    version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: Math.round(size * GiB), at: "2026-11-28T13:22:54.000Z",
-  })).join("\n") + "\n");
-  for (const size of [9, 10, 11, 12]) recordRunPeak(dir, "landing", "landing run", size * GiB, null, () => {}, true);
-  const host = hostObservations(ownMemory(join(dir, "memory")));
-  const read = liveObservation(host, dir, () => []);
-  assert.deepEqual([read.landingP90Bytes, read.landingPeaks], [Math.round(14.3 * GiB), logPeaks(12 * GiB, 4, 3, Math.round(14.3 * GiB))], "the transition floor and the peaks behind it");
-  const { observation, records, waiting } = snapshot1217({ landingP90Bytes: read.landingP90Bytes, landingPeaks: read.landingPeaks });
-  const started = decideStart(records, waiting, observation);
-  assert.deepEqual([started.start, gib(started.roomBytes), started.landing?.decided], [true, "9.1 GiB", "envelope"]);
-  assert.equal(at.protection, read.landingP90Bytes);
-  // Control: four whole landings and nothing else are fewer peaks than a p90 needs.
-  const bare = testScratch(t, "landing-envelope-four");
-  for (const size of [9, 10, 11, 12]) recordRunPeak(bare, "landing", "landing run", size * GiB, null, () => {}, true);
-  const four = liveObservation(hostObservations(ownMemory(join(bare, "memory"))), bare, () => []);
-  assert.deepEqual(four.landingPeaks, logPeaks(12 * GiB, 4));
-  assert.equal(decideStart(records, waiting, { ...observation, landingPeaks: four.landingPeaks }).start, false);
-});
-
-test("a legacy-only history's reading names the legacy estimate alone: the November 28 landing selection", t => {
-  // The landing peaks before live/2026-11-28.jsonl:2502's 22:06:16.785Z landing selection, oldest
-  // first: five unmarked rows and no whole landing.
-  const legacy = [16_126_390_272, 15_636_168_704, 14_474_280_960, 16_209_379_328, 3_578_224_640];
-  const dir = testScratch(t, "landing-envelope-november-28"), log = join(dir, LOG_DIR);
-  mkdirSync(log, { recursive: true });
-  writeFileSync(join(log, "2026-11-28.jsonl"), legacy.map(peak => JSON.stringify({
-    version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: peak, at: "2026-11-28T13:22:54.000Z",
-  })).join("\n") + "\n");
-  const read = liveObservation(hostObservations(ownMemory(join(dir, "memory"))), dir, () => [growing("landing-run", "landing", 20 * GiB)]);
-  assert.deepEqual([read.landingP90Bytes, read.landingPeaks], [16_209_379_328, logPeaks(0, 0, 5, 16_209_379_328)], "the log estimate the start recorded");
-  const forecast = landingForecast(read);
-  assert.deepEqual([forecast.envelopeBytes, forecast.eligiblePeaks], [16_209_379_328, 5]);
-  const text = describeLandingForecast(forecast);
-  assert.match(text, /its envelope 15\.1 GiB \(the log's p90 of 5 legacy peaks; 5 peaks in all make it eligible\)/);
-  assert.doesNotMatch(text, /whole-landing/, "no estimate is named for a population with no peaks");
-});
-
-test("a short history's reading names the estimate that supplied it, not the p90 of both populations: the November 29 landing selection", t => {
+test("the landing protection is the four whole landings' largest while the legacy rows' p90 is below it, and theirs when above: the November 29 landing selection", t => {
   // The landing peaks before live/2026-11-29.jsonl:17734's landing selection, oldest first: twenty
   // unmarked rows and four whole landings.
   const legacy = [3_634_192_384, 5_079_453_696, 12_297_486_336, 3_551_383_552, 11_443_322_880, 11_505_709_056, 11_836_342_272, 12_689_403_904,
     9_284_280_320, 11_755_028_480, 4_632_813_568, 13_207_695_360, 5_583_147_008, 9_593_868_288, 8_744_239_104, 13_157_965_824,
     3_739_320_320, 13_516_001_280, 3_150_938_112, 3_202_220_032];
   const whole = [3_277_164_544, 13_403_492_352, 3_889_573_888, 12_634_607_616];
-  const dir = testScratch(t, "landing-envelope-november-29"), log = join(dir, LOG_DIR);
-  mkdirSync(log, { recursive: true });
-  writeFileSync(join(log, "2026-11-28.jsonl"), legacy.map(peak => JSON.stringify({
-    version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: peak, at: "2026-11-28T13:22:54.000Z",
-  })).join("\n") + "\n");
-  for (const peak of whole) recordRunPeak(dir, "landing", "landing run", peak, null, () => {}, true);
-  const read = liveObservation(hostObservations(ownMemory(join(dir, "memory"))), dir, () => [growing("landing-run", "landing", 20 * GiB)]);
-  assert.deepEqual([read.landingP90Bytes, read.landingPeaks], [13_403_492_352, logPeaks(13_403_492_352, 4, 20, 13_157_965_824)],
-    "the protection is the four whole landings' largest, above the legacy rows' p90");
+  const history = (name: string, rows: readonly number[]) => {
+    const dir = testScratch(t, name);
+    mkdirSync(join(dir, LOG_DIR), { recursive: true });
+    writeFileSync(join(dir, LOG_DIR, "2026-11-28.jsonl"), rows.map(peak => JSON.stringify({
+      version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: peak, at: "2026-11-28T13:22:54.000Z",
+    })).join("\n") + "\n");
+    for (const peak of whole) recordRunPeak(dir, "landing", "landing run", peak, null, () => {}, true);
+    return dir;
+  };
+  assert.equal(landingProtection(history("landing-protection-november-29", legacy)), 13_403_492_352, "the whole landings' largest, above the legacy rows' p90");
   assert.equal(landingP90([...legacy, ...whole]), 13_207_695_360, "the p90 of all 24 differs from what the protection reads");
-  const forecast = landingForecast(read);
-  assert.deepEqual([forecast.envelopeBytes, forecast.source, forecast.eligiblePeaks], [13_403_492_352, "log", 24]);
-  assert.match(describeLandingForecast(forecast),
-    /its envelope 12\.5 GiB \(the log's largest of 4 whole-landing peaks, above the p90 of 20 legacy peaks at 12\.3 GiB; 24 peaks in all make it eligible\)/);
   // The legacy rows supplying it instead: three of them larger, so their p90 leads.
-  const lead = testScratch(t, "landing-envelope-legacy-lead");
-  mkdirSync(join(lead, LOG_DIR), { recursive: true });
-  writeFileSync(join(lead, LOG_DIR, "2026-11-28.jsonl"), [...legacy.slice(3), 20 * GiB, 20 * GiB, 20 * GiB].map(peak => JSON.stringify({
-    version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: peak, at: "2026-11-28T13:22:54.000Z",
-  })).join("\n") + "\n");
-  for (const peak of whole) recordRunPeak(lead, "landing", "landing run", peak, null, () => {}, true);
-  const led = landingForecast(liveObservation(hostObservations(ownMemory(join(lead, "memory"))), lead, () => [growing("landing-run", "landing", 20 * GiB)]));
-  assert.equal(led.envelopeBytes, led.peaks.legacyBytes);
-  assert.match(describeLandingForecast(led), /\(the log's p90 of 20 legacy peaks, above the largest of 4 whole-landing peaks at 12\.5 GiB; 24 peaks in all make it eligible\)/);
+  assert.equal(landingProtection(history("landing-protection-legacy-lead", [...legacy.slice(3), 20 * GiB, 20 * GiB, 20 * GiB])), 20 * GiB);
 });
 
 test("a drained landing step clears even subthreshold growth at once and admits the next step at the floor", t => {
@@ -757,7 +571,7 @@ test("a drained landing step clears even subthreshold growth at once and admits 
   writeStarted(dir, run);
   const landing = waiter("next-step", "landing", 1);
   const decide = () => decideStart(landing, [], machine({
-    availableBytes: START_FLOOR_BYTES, landingChargeBytes: GiB,
+    availableBytes: START_FLOOR_BYTES,
     growth: startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => 0 }, () => true),
   }));
   const at = (toCome: number) => ({ ...run, toCome });
@@ -777,27 +591,27 @@ test("a drained landing step clears even subthreshold growth at once and admits 
 test("everyone behind a head held by growth is held too: the head counts no more growth than they do", () => {
   const growth = [growing("survey", "agent", 10 * GiB)];
   const head = waiter("head", "agent", 1), behind = waiter("behind", "full-check", 2);
-  const observation = machine({ availableBytes: 12 * GiB, landingP90Bytes: 0, growth });
+  const observation = machine({ availableBytes: 12 * GiB, growth });
   assert.equal(decideStart(head, [head, behind], observation).start, false);
   assert.equal(decideStart(behind, [behind], observation).start, false, "alone, the lower rank counts at least as much");
 });
 
-test("a job that has run OWN_RUN_AGE_MS counts at most the most it held, plus the margin, less its charge; before that its key's peak", () => {
-  const MiB = 2 ** 20, job = { peakBytes: 6 * GiB, toCome: null, sampledPeak: 1400 * MiB };
-  // bench-session on 12-29: a 6.1 GiB key, 1.4 GiB at most in 3.5 hours, 0.2 GiB now.
-  assert.equal(jobGrowth(job, 200 * MiB, OWN_RUN_AGE_MS - 1), 6 * GiB - 200 * MiB, "young: its key's peak less its charge");
-  assert.equal(jobGrowth(job, 200 * MiB, OWN_RUN_AGE_MS), Math.ceil((1 + OWN_RUN_MARGIN) * 1400 * MiB) - 200 * MiB, "its own run's most, plus the margin");
-  assert.equal(jobGrowth(job, 200 * MiB), 6 * GiB - 200 * MiB, "an age not given is a young job's");
-  // Never above its key's peak less its charge, and never below zero.
-  assert.equal(jobGrowth({ ...job, sampledPeak: 5 * GiB + 512 * MiB }, 5 * GiB, 2 * OWN_RUN_AGE_MS), GiB);
-  assert.equal(jobGrowth({ ...job, sampledPeak: undefined }, 0, 2 * OWN_RUN_AGE_MS), 0, "a long run that never held anything counts nothing more");
-  // Controls: a refuted peak, an unmeasured key and a published figure keep their rules at any age.
-  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null, sampledPeak: 12 * GiB }, 4 * GiB, 2 * OWN_RUN_AGE_MS), 8 * GiB);
-  assert.equal(jobGrowth({ peakBytes: null, toCome: null }, 4 * GiB, 2 * OWN_RUN_AGE_MS), GiB);
-  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: 2 * GiB }, 0, 2 * OWN_RUN_AGE_MS), 2 * GiB);
+test("a start counts a started job's growth while it is younger than YOUNG_MS, whatever its rank", t => {
+  const dir = testScratch(t, "live-admission-young");
+  const at = Date.parse("2026-12-29T05:28:31Z");
+  const entry = (id: string, rank: StartedJob["rank"], age: number): StartedJob => ({ version: STARTED_VERSION, id, rank, what: id, key: null, owner: me,
+    measure: { cgroup: `/fixture/${id}` }, peakBytes: null, toCome: 5 * GiB, since: new Date(at - age).toISOString() });
+  for (const [id, rank, age] of [["landing-young", "landing", YOUNG_MS - 1], ["landing-old", "landing", YOUNG_MS], ["agent-young", "agent", 0], ["agent-old", "agent", 2 * YOUNG_MS]] as const)
+    writeStarted(dir, entry(id, rank, age));
+  const growth = startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => at }, () => true);
+  assert.deepEqual(growth.map(job => [job.id, job.bytes]).sort(), [["agent-old", 0], ["agent-young", 5 * GiB], ["landing-old", 0], ["landing-young", 5 * GiB]]);
+  const landing = decideStart(waiter("records", "landing", 1), [], machine({ availableBytes: 9 * GiB, growth }));
+  assert.deepEqual([landing.growthBytes, landing.start], [5 * GiB, true], "a landing's own step counts only its young landing job");
+  const agent = decideStart(waiter("build", "agent", 1), [], machine({ availableBytes: 9 * GiB, growth }));
+  assert.deepEqual([agent.growthBytes, agent.start], [10 * GiB, false], "an agent counts the young landing job beside its own rank's");
   // The register's age is its registration's: since, against the host's wall clock.
-  assert.equal(jobAge({ since: new Date(0).toISOString() }, OWN_RUN_AGE_MS), OWN_RUN_AGE_MS);
-  assert.equal(jobAge({ since: new Date(OWN_RUN_AGE_MS).toISOString() }, 0), 0, "a clock behind the stamp is no age");
+  assert.equal(jobAge({ since: new Date(0).toISOString() }, YOUNG_MS), YOUNG_MS);
+  assert.equal(jobAge({ since: new Date(YOUNG_MS).toISOString() }, 0), 0, "a clock behind the stamp is no age");
 });
 
 test("a started job's growth is its measured peak less its charge; never measured, a quarter of its charge; published, its holder's figure", () => {
@@ -1488,81 +1302,11 @@ test("a sampler's most-so-far beside a started entry is read with it, goes with 
 });
 
 // ---------------------------------------------------------------------------
-// A nested line keeps the landing's protection, and a started job past its
-// forecast counts what it showed (the global OOMs of 21:19-21:23Z 12-03, #1357).
+// A started job past its forecast counts what it showed (the global OOMs of
+// 21:19-21:23Z 12-03, #1357), and the rank slices' protection.
 // ---------------------------------------------------------------------------
 
-/** Five whole landings at `bytes` in `dir`'s log: its own p90. */
-const landingHistory = (dir: string, bytes: number) => { for (let i = 0; i < 5; i++) recordRunPeak(dir, "landing", "landing run", bytes, null, () => {}, true); };
 const tenth = (tenths: number) => Math.round(tenths * GiB / 10);
-
-test("a full-check run's own line keeps the checking landing's kernel protection: the core's steps beside #1351's landing wait", t => {
-  // As runs/core-731beeb08de0-20261203T210838Z/ledger logged it at 21:15:21Z:
-  // the run's own line holds no landing peak, its landing slice held 0.6 GiB,
-  // and its own gate run had 4.1 GiB still to come. The landing service had
-  // raised the slice's memory.low to the machine line's 16.3 GiB p90.
-  const ledger = testScratch(t, "live-admission-nested-landing");
-  const state = { stat: STAT(tenth(6), 0, 0), full: 0, machineFull: 0, low: String(tenth(163)) };
-  const host = { ...landingHost(state), memory: () => ({ availableBytes: tenth(216), totalBytes: 32 * GiB }) } as HostObservations;
-  const core = [growing("gate run core-731beeb08de0", "culprit-search", tenth(41))];
-  const step = waiter("gate-inputs", "culprit-search", 1);
-  const observation = liveObservation(host, ledger, () => core);
-  const held = decideStart(step, [], observation);
-  assert.equal(held.start, false, "17.5 GiB without the landing; 1.8 GiB with it, below the floor");
-  assert.equal(held.headroomBytes, tenth(163) - tenth(6), "the protection less what the landing's slice holds");
-  assert.deepEqual([observation.landingP90Bytes, observation.landingProtectionBytes], [0, tenth(163)], "the run's own log has no landing; the kernel names its protection");
-  // 21:18:51Z: the core's build started with 7.0 GiB available while the landing held 11.8 GiB.
-  state.stat = STAT(tenth(118), 0, 0);
-  const build = decideStart(waiter("build", "culprit-search", 2), [], liveObservation({ ...host, memory: () => ({ availableBytes: tenth(70), totalBytes: 32 * GiB }) },
-    ledger, () => [growing("gate run core-731beeb08de0", "culprit-search", tenth(27))]));
-  assert.equal(build.start, false);
-  assert.ok(build.roomBytes < 0, "the landing's remaining 4.5 GiB and the core's 2.7 GiB exceed what was available");
-  // Control: the same machine with no landing checking (memory.low released to zero) starts the step.
-  state.low = "0"; state.stat = STAT(tenth(6), 0, 0);
-  const control = decideStart(step, [], liveObservation(host, ledger, () => core));
-  assert.deepEqual([control.headroomBytes, control.start], [0, true]);
-  // The landing itself is never held by its own protection.
-  state.low = String(tenth(163));
-  assert.equal(decideStart(waiter("landing-step", "landing", 3), [], liveObservation(host, ledger, () => core)).start, true);
-});
-
-test("the kernel's and the line's readings of the landing's protection: the larger counts, never their sum", t => {
-  const dir = testScratch(t, "live-admission-protection-max");
-  landingHistory(dir, 16 * GiB);
-  const state: { stat: string; full: number; machineFull: number; low: string; populated?: boolean } = { stat: STAT(GiB, 0, 0), full: 0, machineFull: 0, low: String(16 * GiB) };
-  const host = landingHost(state);
-  const headroom = () => landingHeadroom(liveObservation(host, dir, () => []), []);
-  assert.equal(headroom(), 15 * GiB, "both present and equal: counted once");
-  state.low = String(12 * GiB);
-  assert.equal(headroom(), 15 * GiB, "the line's own p90 when larger");
-  state.low = String(20 * GiB);
-  assert.equal(headroom(), 19 * GiB, "the kernel's when larger");
-  state.low = "0";
-  assert.equal(headroom(), 15 * GiB, "a failed raise never takes the line's own headroom away");
-  state.populated = false;
-  assert.equal(headroom(), 0, "no landing seen and none protected: nothing kept");
-  assert.equal(landingHeadroom(liveObservation(host, dir, () => []), [waiter("l", "landing", 1)]), 16 * GiB, "a waiting landing keeps its whole p90");
-  state.low = "max";
-  assert.equal(liveObservation(host, dir, () => []).landingProtectionBytes, Number.MAX_SAFE_INTEGER, "the kernel's `max`");
-  state.low = "lots";
-  const unread = liveObservation(host, dir, () => []);
-  assert.deepEqual([unread.landingProtectionBytes, unread.landingP90Bytes], [0, 16 * GiB]);
-  assert.match(unread.landingUnread!, /memory protection is not a size: "lots"/, "an unreadable protection is named");
-});
-
-test("the machine line counts kernel protection even for an idle landing slice", t => {
-  const dir = testScratch(t, "live-admission-stale-protection"), bytes = 17989369856;
-  const landing = rankGroup({ ownCgroup: () => "/fixture-runner" }, "landing");
-  const memory = ownMemory(dir, {
-    availableKiB: 8 * 2 ** 20,
-    resident: { kind: "fixed", defaultBytes: 0, cgroups: { [landing]: 0 } },
-    protection: { default: bytes },
-  });
-  const observation = liveObservation(hostObservations(memory), memory.NTS_MEMORY_LEDGER);
-  assert.equal(observation.landingChargeBytes, null);
-  const decision = decideStart(waiter("agent", "agent", 1), [], observation);
-  assert.deepEqual([decision.start, decision.headroomBytes], [false, bytes]);
-});
 
 for (const writer of ["hidden", "late", "repeated"] as const) {
   test(`rank slice release verifies the ${writer} runtime writer against both layers and the kernel`, t => {
@@ -1661,8 +1405,8 @@ test("a started job past its key's peak counts what it has shown it holds, and t
   assert.equal(startedGrowth(dir, charge, () => true)[0]!.bytes, tenth(174) - tenth(124), "the most it held less its charge, not 1.1 GiB");
   const agent = decideStart(waiter("agent", "agent", 1), [], observe());
   assert.equal(agent.start, false);
-  assert.ok(agent.roomBytes < START_FLOOR_BYTES && observe().availableBytes - agent.growthBytes - agent.headroomBytes === agent.roomBytes);
-  assert.equal(decideStart(waiter("landing", "landing", 1), [], observe()).start, true, "a landing counts only landing growth");
+  assert.ok(agent.roomBytes < START_FLOOR_BYTES && observe().availableBytes - agent.growthBytes === agent.roomBytes);
+  assert.equal(decideStart(waiter("landing", "landing", 1), [], observe()).start, true, "a landing counts only its own rank's growth");
   // Holding past its peak now, it counts as never measured: a quarter of its charge.
   assert.equal(jobGrowth({ ...core, sampledPeak: tenth(140) }, tenth(140)), Math.ceil(tenth(140) / 4));
 });
@@ -1683,93 +1427,6 @@ test("a job started again under the same key never inherits its earlier run's mo
   assert.equal(startedGrowth(dir, charge, () => true)[0]!.bytes, 8 * GiB, "its key's peak less its charge");
 });
 
-test("a fixture's line keeps its own landing protection, never the host's, whatever its resident kind", t => {
-  // A fixture with live resident sampling once read the host's landing slice
-  // memory.low: while a real landing ran, 16.4 GiB, above the fixture's whole
-  // 8 GiB, so selection-memory.test.ts's selection never started (#1357).
-  const root = testScratch(t, "live-admission-owned-protection");
-  const decide = (name: string, resident: HostObservationFixture["resident"], bytes: number) => {
-    const host = hostObservations(ownMemory(join(root, name), { availableKiB: 8 * 2 ** 20, resident, protection: { default: bytes } }));
-    const observation = liveObservation(host, join(root, name, "line"), () => []);
-    return { observation, decision: decideStart(waiter("agent", "agent", 1), [], observation) };
-  };
-  // Fixed resident: the fixture names the landing slice among its own cgroups.
-  const landing = rankGroup({ ownCgroup: () => "/fixture-runner" }, "landing");
-  const fixed = { kind: "fixed" as const, defaultBytes: 0, cgroups: { [landing]: 0 }, members: { [landing]: { pids: [], unnamed: 0 } } };
-  assert.equal(decide("fixed-protected", fixed, 16 * GiB).observation.landingProtectionBytes, 16 * GiB, "the fixture's own figure");
-  assert.equal(decide("fixed-protected", fixed, 16 * GiB).decision.start, false, "above its whole room, it waits");
-  assert.equal(decide("fixed-open", fixed, 0).decision.start, true);
-  // Live resident: the landing slice is the host's, its protection still the fixture's.
-  const live = { kind: "live" as const };
-  const probe = hostObservations(ownMemory(join(root, "probe"), { resident: live }));
-  const hostHasLanding = probe.cgroupChildren(rankParentGroup(probe)).includes(rankGroup(probe, "landing"));
-  const owned = decide("live-protected", live, 16 * GiB), open = decide("live-open", live, 0);
-  assert.equal(owned.observation.landingProtectionBytes, hostHasLanding ? 16 * GiB : 0, "the fixture's own figure on the host's slice");
-  assert.equal(open.observation.landingProtectionBytes, 0, "whatever the host's landing holds");
-  assert.equal(open.decision.start, true, "the host's landing protection never holds a fixture");
-  // A capability that names no protection fails by name; the line's own p90 still stands.
-  const capability = ownMemory(join(root, "bare"), { resident: fixed });
-  writeFileSync(capability.NTS_HOST_OBSERVATIONS!, JSON.stringify({ ...JSON.parse(readFileSync(capability.NTS_HOST_OBSERVATIONS!, "utf8")), protection: undefined }));
-  const bare = liveObservation(hostObservations(capability), join(root, "bare", "line"), () => []);
-  assert.equal(bare.landingProtectionBytes, 0);
-  assert.match(bare.landingUnread!, /host observation protection is missing/);
-});
-
-test("a live-resident fixture's line uses its owned landing charge beside a populated landing", t => {
-  const dir = testScratch(t, "live-admission-owned-charge");
-  const runner = { ownCgroup: () => "/fixture-runner" };
-  const parent = rankParentGroup(runner), landing = rankGroup(runner, "landing"), child = `${landing}/check.scope`;
-  const stat = STAT(5 * GiB, GiB / 2, GiB / 2, 8 * GiB);
-  let present = true, members = "0\n";
-  const cgroups = new CgroupObservations({
-    inode: () => "1",
-    children: group => group === parent && present ? [RANK_SLICES.landing] : group === landing ? ["check.scope"] : [],
-    text: (group, file) => {
-      if (file === "cgroup.procs") return group === child ? members : "";
-      assert.deepEqual([group, file], [landing, "memory.stat"]);
-      return stat;
-    },
-  });
-  const capability = ownMemory(dir, { availableKiB: 8 * 2 ** 20, resident: { kind: "live" }, protection: { default: 8 * GiB }, landingChargeBytes: 2 * GiB });
-  const host = { ...hostObservations(capability), ...runner,
-    // Model the generic live-resident reads so this control also exercises main's path.
-    cgroupChildren: cgroups.children.bind(cgroups), cgroupPopulation: cgroups.population.bind(cgroups), cgroupText: cgroups.text.bind(cgroups),
-  };
-  const observe = () => liveObservation(host, capability.NTS_MEMORY_LEDGER, () => []);
-  const observation = observe(), decision = decideStart(waiter("agent", "agent", 1), [], observation);
-  assert.deepEqual([decision.start, decision.headroomBytes], [false, 6 * GiB]);
-  assert.equal(observation.landingChargeBytes, 2 * GiB);
-  assert.equal(observation.landingUnread, undefined);
-
-  // The live adapter keeps the former computation, including unnamed members in descendants.
-  const live = hostObservations({}, undefined, cgroups);
-  const population = host.cgroupPopulation(landing);
-  assert.deepEqual(population, { pids: [], unnamed: 1 });
-  assert.equal(live.landingCharge(landing), parseUnreclaimed(host.cgroupText(landing, "memory.stat")));
-  assert.equal(live.landingCharge(landing), 6 * GiB);
-  members = "";
-  assert.equal(live.landingCharge(landing), null, "an empty landing slice");
-  present = false;
-  assert.equal(live.landingCharge(landing), null, "an absent landing slice");
-  assert.equal(observe().landingChargeBytes, 2 * GiB, "owned charge survives a host landing's departure");
-
-  ownMemory(dir, { availableKiB: 8 * 2 ** 20 });
-  assert.equal(observe().landingChargeBytes, 2 * GiB, "memory updates keep the owned charge");
-  ownMemory(dir, { landingChargeBytes: null });
-  const absent = observe();
-  assert.equal(absent.landingChargeBytes, null);
-  assert.equal(absent.landingUnread, undefined, "explicit null is a reading");
-  const file = capability.NTS_HOST_OBSERVATIONS, packet = JSON.parse(readFileSync(file, "utf8"));
-  for (const resident of [packet.resident, { kind: "fixed", defaultBytes: 0 }]) {
-    for (const landingChargeBytes of [undefined, "not bytes", -1, 0.5]) {
-      writeFileSync(file, JSON.stringify({ ...packet, resident, landingChargeBytes }));
-      const unread = observe();
-      assert.equal(unread.landingChargeBytes, null);
-      assert.match(unread.landingUnread!, /host observation landingChargeBytes is missing or invalid/);
-    }
-  }
-});
-
 // The 12-05 landing of e01ce058d5eb in the machine's line
 // (~/.cache/nts-gate/admission-trial/live/2026-12-05.jsonl, lines 7427 and
 // 7428). tooling, which the landing tree never measured (a landing narrows it,
@@ -1781,9 +1438,9 @@ test("a live-resident fixture's line uses its owned landing charge beside a popu
 // these are that history's token peaks (~/.cache/nts-full-check/target/gate-costs,
 // read 2026-12-10).
 const DECEMBER_5 = {
-  runToCome: 11_221_705_288, p90: 18_250_346_496, protection: 18_250_465_280,
-  tooling: { availableBytes: 18_129_539_072, landingChargeBytes: 770_732_032, room: 6_907_833_784 },
-  next: { availableBytes: 17_810_362_368, landingChargeBytes: 936_099_840, room: 6_588_657_080 },
+  runToCome: 11_221_705_288,
+  tooling: { availableBytes: 18_129_539_072, room: 6_907_833_784 },
+  next: { availableBytes: 17_810_362_368, room: 6_588_657_080 },
   toolingPeak: Math.round(10.803 * GiB), fullCheckTooling: [799_344_348, 799_059_771, 537_276_637, 783_418_047, 703_642_400],
 };
 /** tooling's slots (step-table.mjs): an elastic step's forecast is its token peak times them. */
@@ -1810,8 +1467,7 @@ async function replayDecember5(t: TestContext, history: "full-check" | "none") {
     owner: me, measure: { cgroup: "/fixture/landing-run" }, peakBytes: null, toCome: DECEMBER_5.runToCome, since: "2026-12-05T09:30:42.429Z" };
   writeStarted(dir, run);
   const growth = () => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => 0 }, () => true);
-  const observe = (at: typeof DECEMBER_5.tooling) => machine({ availableBytes: at.availableBytes, landingChargeBytes: at.landingChargeBytes,
-    landingP90Bytes: DECEMBER_5.p90, landingProtectionBytes: DECEMBER_5.protection, growth: growth() });
+  const observe = (at: typeof DECEMBER_5.tooling) => machine({ availableBytes: at.availableBytes, growth: growth() });
   const host = hostObservations(env);
   // tooling's start commits the run's growth with tooling in it, at a charge of nothing yet.
   const started = await admitLive({ rank: "landing", what: "tooling of gate run e01ce058d5eb-1796462948491", dir, host, self: me, alive: () => true,
@@ -1829,15 +1485,11 @@ test("the December 5 tooling start, replayed with the full check's history: its 
   assert.deepEqual(forecast, { peakBytes: 799_344_348 * TOOLING_WIDTH, borrowed: [fullCheck] });
   assert.ok(forecast.peakBytes! >= DECEMBER_5.toolingPeak, "the borrowed forecast covers the peak tooling reached");
   assert.deepEqual(record.forecast, { peak_bytes: forecast.peakBytes, borrowed: [fullCheck] }, "the start record names where its forecast came from");
-  assert.equal(next.landing?.sumBytes, DECEMBER_5.runToCome + forecast.peakBytes!);
-  assert.equal(next.growthBytes, DECEMBER_5.protection - DECEMBER_5.next.landingChargeBytes, "the sum passes the landing's envelope, which bounds it");
+  assert.equal(next.growthBytes, DECEMBER_5.runToCome + forecast.peakBytes!, "the young gate run's growth, tooling's borrowed forecast in it");
   assert.equal(next.start, false, "example-refusals waits for tooling's growth");
-  assert.match(next.reason!, /still to come for the landing by its envelope 17\.0 GiB \(the landing slice's memory\.low; the log's p90 of 20 whole-landing peaks is 17\.0 GiB\) less the 892\.7 MiB it holds, below the 21\.6 GiB its 1 started job forecast, most for gate run e01ce058d5eb-1796462948491 .* below the 4\.0 GiB start floor/);
+  assert.match(next.reason!, /21\.6 GiB still to come for 1 started job, most for gate run e01ce058d5eb-1796462948491 .* below the 4\.0 GiB start floor/);
   assert.deepEqual(next.largestGrowth?.borrowed, { tooling: [fullCheck] }, "what holds it names the history");
   assert.deepEqual(status.started.map(row => [row.what, row.borrowed]), [["gate run e01ce058d5eb-1796462948491", { tooling: [fullCheck] }]], "--status names it");
-  assert.ok(!("unavailable" in status.landing_forecast), JSON.stringify(status.landing_forecast));
-  assert.deepEqual([status.landing_forecast.sumBytes, status.landing_forecast.decided, status.landing_forecast.noEnvelope],
-    [DECEMBER_5.runToCome + forecast.peakBytes!, "sum", "0 landing peaks in the log (0 whole, 0 legacy), fewer than the 5 an envelope needs"], "--status names the landing's forecast and what decided it");
 });
 
 test("the December 5 tooling start, replayed with no history anywhere: the quarter rule, as the ledger recorded it", async t => {
@@ -1846,7 +1498,6 @@ test("the December 5 tooling start, replayed with no history anywhere: the quart
   assert.deepEqual(forecast, { peakBytes: null, borrowed: [] });
   assert.deepEqual(record.forecast, { peak_bytes: null, borrowed: [] });
   assert.equal(next.growthBytes, DECEMBER_5.runToCome, "a quarter of tooling's charge of nothing: the ledger's unchanged figure");
-  assert.equal(next.landing?.decided, "sum", "within the envelope, the sum counts whole");
   assert.equal(next.roomBytes, DECEMBER_5.next.room, "line 7428's room, to the byte");
   assert.equal(next.start, true);
   assert.equal(next.largestGrowth?.borrowed, undefined);
@@ -1894,7 +1545,7 @@ function run0404(t: TestContext, withTokens: boolean) {
 
 const RUN_0404 = "gate run /home/akisarou/.cache/nts-full-check/runs/core-b7eb6ecc434f-20261218T031742Z";
 const observe0404 = (toCome: number, availableBytes = AT_0404.availableBytes) =>
-  machine({ availableBytes, landingP90Bytes: 0, landingPeaks: logPeaks(0, 0), growth: [{ id: "run", what: RUN_0404, rank: "culprit-search", bytes: toCome }] });
+  machine({ availableBytes, growth: [{ id: "run", what: RUN_0404, rank: "culprit-search", bytes: toCome }] });
 
 test("the 04:04 core run: jvm starts on its running steps' full-width forecasts, where per-token forecasts held it", t => {
   const jvm = waiter("jvm", "culprit-search", 1);
@@ -1928,7 +1579,7 @@ test("a full-check run in the machine's line counts the smaller of its key's pea
   assert.equal(nested.decided, "sum");
   assert.equal(nested.toCome, whole.toCome + jvmForecast, "its own line's growth and the step it waits to start");
   const agent = waiter("hir-compare runtime/node/console", "agent", 2);
-  const culprit = (toCome: number | null) => machine({ availableBytes: 18.1 * GiB, landingP90Bytes: 0, landingPeaks: logPeaks(0, 0),
+  const culprit = (toCome: number | null) => machine({ availableBytes: 18.1 * GiB,
     growth: [{ id: "core", what: "full check run core-b7eb6ecc434f", rank: "culprit-search", bytes: jobGrowth({ peakBytes: keyPeak, toCome }, held) }] });
   assert.equal(decideStart(agent, [agent], culprit(null)).start, false, "by its key's peak alone, as on 12-18");
   assert.equal(decideStart(agent, [agent], culprit(nested.toCome)).start, true);
@@ -1940,7 +1591,7 @@ test("a full-check run in the machine's line counts the smaller of its key's pea
   // A run that overran its key and fell back stays refuted: a 22 GiB key, a 24 GiB high-water mark, 18 GiB held now and 8 GiB due in its own line.
   const fellBack = nestedRunForecast([{ growth: 7 * GiB, run: true, waiting: GiB }], 22 * GiB, 18 * GiB, 24 * GiB);
   assert.deepEqual([fellBack.toCome, fellBack.decided, fellBack.why], [8 * GiB, "sum", "it has held more than its key's peak"]);
-  const overran = (toCome: number) => machine({ availableBytes: 10 * GiB, landingP90Bytes: 0, landingPeaks: logPeaks(0, 0),
+  const overran = (toCome: number) => machine({ availableBytes: 10 * GiB,
     growth: [{ id: "core", what: "full check run core-4ae5dfd9518b", rank: "culprit-search", bytes: jobGrowth({ peakBytes: 22 * GiB, toCome, sampledPeak: 24 * GiB }, 18 * GiB) }] });
   assert.equal(decideStart(agent, [agent], overran(fellBack.toCome!)).start, false, "8 GiB still to come leaves 2 GiB of 10: the agent waits");
   assert.equal(decideStart(agent, [agent], overran(nestedRunForecast([{ growth: 7 * GiB, run: true, waiting: GiB }], 22 * GiB, 18 * GiB).toCome!)).start, true,
@@ -1970,10 +1621,9 @@ test("a gate run says nothing waits until it has prepared: an oracle capture blo
   const keyPeak = Math.round(21.6 * GiB), held = Math.round(0.6 * GiB);
   const probe = (waiting: number | null | undefined) => nestedRunForecast([{ growth: 0, run: true, waiting }], keyPeak, held);
   assert.deepEqual([probe(gateRunWaiting(true, null)).toCome, probe(gateRunWaiting(true, null)).decided], [null, "key"]);
-  // At 18.65 GiB available with 14.4 GiB kept for the landing, an agent behind the probe:
+  // At 18.65 GiB available with 14.4 GiB kept for the landing (as lines then kept it), an agent behind the probe:
   const agent = waiter("hir-compare runtime/node/stream", "agent", 2);
-  const behind = (toCome: number | null) => machine({ availableBytes: Math.round(18.65 * GiB), landingP90Bytes: 0, landingPeaks: logPeaks(0, 0),
-    landingProtectionBytes: Math.round(14.4 * GiB),
+  const behind = (toCome: number | null) => machine({ availableBytes: Math.round(18.65 * GiB) - Math.round(14.4 * GiB),
     growth: [{ id: "probe", what: "full check run core-probe-a1c0eec49f08", rank: "culprit-search", bytes: jobGrowth({ peakBytes: keyPeak, toCome }, held) }] });
   assert.equal(decideStart(agent, [agent], behind(probe(0).toCome)).start, true, "the defect's control: waiting 0 while the capture waits unseen leaves the agent 4.25 GiB");
   assert.equal(decideStart(agent, [agent], behind(probe(gateRunWaiting(true, null)).toCome)).start, false, "the key's figure holds the agent behind the capture");
@@ -2005,7 +1655,6 @@ test("a started entry's waiting step is a byte count, null or absent; any other 
 const RUN_1267 = "gate run /home/akisarou/.cache/nts-full-check/runs/core-1267d9908184-20261220T143046Z";
 const AT_1441_STEPS = [{ name: "tests", peak: tenth(111), charge: tenth(10) }, { name: "program-oracles", peak: tenth(41), charge: tenth(3) },
   { name: "tooling", peak: tenth(158), charge: 0 }];
-const noLanding = (fields: Partial<AdmissionObservation>) => machine({ landingP90Bytes: 0, landingPeaks: logPeaks(0, 0), ...fields });
 const runEntry1267 = (fields: Partial<StartedJob> = {}): StartedJob => ({ version: STARTED_VERSION, id: "core-1267d", rank: "culprit-search", what: RUN_1267, key: null,
   owner: me, measure: { cgroup: "/fixture/core-1267d" }, peakBytes: null, toCome: 0, since: "2026-12-20T14:30:59.488Z", ...fields });
 const lineGrowth = (dir: string) => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => 0 }, () => true);
@@ -2016,12 +1665,12 @@ test("the 14:41:36 core-1267d wait names the sibling step it waits behind, by th
   assert.equal(gib(growth.toCome), "29.7 GiB", "the logged figure");
   assert.deepEqual(Object.values(growth.parts).reduce((sum, bytes) => sum + bytes, 0), growth.toCome, "the parts sum to the run's figure");
   writeStarted(dir, gateRunEntry(runEntry1267(), growth, null, {}));
-  const decision = decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: tenth(182), growth: lineGrowth(dir) }));
+  const decision = decideStart(nativeCounts, [nativeCounts], machine({ availableBytes: tenth(182), growth: lineGrowth(dir) }));
   assert.equal(decision.start, false, "the siblings' growth is real: tooling held 15.8 GiB in the run before");
   assert.equal(decision.reason, `-11.5 GiB of room (18.2 GiB available, 29.7 GiB still to come for 1 started job, most for ${RUN_1267} (29.7 GiB; its largest step: tooling, 15.8 GiB)) is below the 4.0 GiB start floor`);
   // The control: an entry from a runner that predates parts reads as the log printed it, and the decision's arithmetic is the same.
   writeStarted(dir, { ...runEntry1267(), toCome: growth.toCome });
-  const older = decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: tenth(182), growth: lineGrowth(dir) }));
+  const older = decideStart(nativeCounts, [nativeCounts], machine({ availableBytes: tenth(182), growth: lineGrowth(dir) }));
   assert.equal(older.reason, `-11.5 GiB of room (18.2 GiB available, 29.7 GiB still to come for 1 started job, most for ${RUN_1267} (29.7 GiB)) is below the 4.0 GiB start floor`);
   assert.deepEqual([older.start, older.roomBytes, older.growthBytes], [decision.start, decision.roomBytes, decision.growthBytes], "parts only name; nothing counts them");
 });
@@ -2070,7 +1719,7 @@ test("an agent held behind a full-check run bounded by its envelope is told the 
   const agent = waiter("1663 C HIR runtime/node/querystring", "agent", 2);
   const decide = (decided: StartedJob["decided"]) => {
     writeStarted(dir, runEntry1267({ id: "controller", what, key: "full-check-core", measure: { tree: process.pid }, peakBytes: tenth(246), toCome: forecast.toCome, decided }));
-    return decideStart(agent, [agent], noLanding({ availableBytes: tenth(201), growth: lineGrowth(dir) }));
+    return decideStart(agent, [agent], machine({ availableBytes: tenth(201), growth: lineGrowth(dir) }));
   };
   const envelope = decide("envelope");
   assert.match(envelope.reason!, new RegExp(`most for ${what} \\(22\\.2 GiB: its key's peak less what it holds\\)\\) is below the 4\\.0 GiB start floor$`));
@@ -2099,7 +1748,7 @@ test("a change of the run's largest step names the new one at once, at the figur
   const dir = testScratch(t, "largest-moves"), MiB = 2 ** 20, nativeCounts = waiter(`native-counts of ${RUN_1267}`, "culprit-search", 1);
   const sampled = (tooling: number, oracles: number) => gateRunEntry(runEntry1267(),
     stepsGrowth([{ name: "tooling", peak: tooling * MiB, charge: 0 }, { name: "program-oracles", peak: oracles * MiB, charge: 0 }]), 0, {});
-  const decide = () => decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: 5120 * MiB, growth: lineGrowth(dir) }));
+  const decide = () => decideStart(nativeCounts, [nativeCounts], machine({ availableBytes: 5120 * MiB, growth: lineGrowth(dir) }));
   const first = sampled(528, 512);
   writeStarted(dir, first);
   assert.match(decide().reason!, /its largest step: tooling, 528\.0 MiB\)\) is below/);
@@ -2137,7 +1786,7 @@ test("a split rounded within the published figure keeps the sampled largest step
   const sampled = (tooling: number, oracles: number, tests: number) => gateRunEntry(runEntry1267(), stepsGrowth([
     { name: "tooling", peak: tooling, charge: 0 }, { name: "program-oracles", peak: oracles, charge: 0 }, { name: "tests", peak: tests, charge: 0 },
   ]), 0, {});
-  const decide = () => decideStart(nativeCounts, [nativeCounts], noLanding({ availableBytes: 4100 * MiB, growth: lineGrowth(dir) }));
+  const decide = () => decideStart(nativeCounts, [nativeCounts], machine({ availableBytes: 4100 * MiB, growth: lineGrowth(dir) }));
   const published = sampled(0, 6_295_552, 0);
   assert.deepEqual([published.toCome, published.parts], [6_295_552, { "program-oracles": 6_295_552 }]);
   writeStarted(dir, published);
@@ -2489,6 +2138,9 @@ test("the disk loop reads the disk again after its resume: a disk that filled wh
 /** main just before disk pauses: the line reader of every branch cut before them. */
 const PRE_PAUSE_MAIN = "864aa2d3c98d9044e4ef4d0ec5eccf175d643382";
 type LineReader = Pick<typeof import("./live-admission.ts"), "admitLive" | "decideStart" | "readLine" | "readStarted" | "startedGrowth">;
+/** The landing fields an older reader's observation carries, read as no landing: this reader's observation has none. */
+const OLDER_LANDING = { landingChargeBytes: null, landingP90Bytes: 0, landingPeaks: { whole: 0, legacy: 0, wholeBytes: 0, legacyBytes: 0 }, landingProtectionBytes: 0 };
+const olderMachine = (fields: Partial<AdmissionObservation>): AdmissionObservation => ({ ...machine(fields), ...OLDER_LANDING });
 
 /** main's own live-admission.ts at PRE_PAUSE_MAIN, staged with its module closure. */
 async function olderReader(t: TestContext): Promise<LineReader> {
@@ -2512,9 +2164,9 @@ test("mixed revisions: an older reader counts a paused job in full, agrees on th
   const hook = diskPauseHook({ ...l.env, [JOB_ENV]: run.id }, l.host, () => {}, { everyMs: 5 })!;
   await hook.refused({ what: "the release build", since: new Date(2000).toISOString() });
   const agent = waiter("agent-build", "agent", 5000);
-  // What each reader observes: the same machine (the current reading's, since the older one reads the
-  // landing's kernel protection from the host's slices, which this fixture does not have), and the register as that reader reads it.
-  const olderObservation = () => ({ ...liveObservation(l.host, l.dir), growth: older.startedGrowth(l.dir, l.host) });
+  // What each reader observes: the same machine (the current reading's, with no landing in the older
+  // reader's landing fields, since this fixture has no landing slice), and the register as that reader reads it.
+  const olderObservation = () => ({ ...liveObservation(l.host, l.dir), ...OLDER_LANDING, growth: older.startedGrowth(l.dir, l.host) });
 
   // 1. The older reader counts the paused forecast in full and waits; this reader starts. The older one never sees more room.
   const before = older.decideStart(agent, [agent], olderObservation()), now = decideStart(agent, [agent], liveObservation(l.host, l.dir));
@@ -2563,7 +2215,7 @@ test("mixed revisions: on an exact tie of arrival an older reader orders a resum
   const olderGrowth = [{ id: paused.id, what: paused.what, rank: paused.rank, bytes: 8 * GiB }];
   for (const available of [3, 12]) {
     const decisions = {
-      older: older.decideStart(second, line, machine({ availableBytes: available * GiB, growth: olderGrowth })),
+      older: older.decideStart(second, line, olderMachine({ availableBytes: available * GiB, growth: olderGrowth })),
       now: decideStart(second, line, machine({ availableBytes: available * GiB, growth: [paused] })),
       resume: decideStart(resume, line, machine({ availableBytes: available * GiB, growth: [paused] })),
     };

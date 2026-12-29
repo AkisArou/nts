@@ -170,7 +170,7 @@ export function replayWaits(runs: readonly ReplayRun[]): ReplayReport {
         const roomLow = Math.max(state.roomBytes - state.roomRoundingBytes, figured - state.figuresRoundingBytes);
         const roomHigh = Math.min(state.roomBytes + state.roomRoundingBytes, figured + state.figuresRoundingBytes, START_FLOOR_BYTES - 1);
         // The control: the counted figure leaves the room as the line saw it, and starts only if the figures contradict the refusal.
-        if (roomLow > roomHigh || startsAt(run.rank, state, state.growthBytes, roomLow)) { report.control.states++; controlStarted = true; continue; }
+        if (roomLow > roomHigh || startsAt(run.rank, state.growthBytes, roomLow)) { report.control.states++; controlStarted = true; continue; }
         if (state.gateGrowthBytes === null) { report.states.unattributed++; continue; }
         const share = state.gateGrowthBytes, steps = running(from + state.after * 1000, start.step), tolerance = state.roundingBytes + PUBLISH_STEP;
         const bounds = growthBounds(steps.map(step => ({ counted: step.forecast, current: current(step), most: step.peak ?? run.peakBytes ?? 32 * GiB })),
@@ -183,7 +183,7 @@ export function replayWaits(runs: readonly ReplayRun[]): ReplayReport {
         const others = state.growthBytes - share;
         const worst = roomLow + (share - state.roundingBytes) - (bounds.max + PUBLISH_STEP);
         const best = roomHigh + (share + state.roundingBytes) - Math.max(0, bounds.min - PUBLISH_STEP);
-        if (!admitted && startsAt(run.rank, state, others + bounds.max + PUBLISH_STEP, worst)) {
+        if (!admitted && startsAt(run.rank, others + bounds.max + PUBLISH_STEP, worst)) {
           admitted = true; report.forecast.waits++; report.forecast.savedS += start.waited - state.after;
           // What the run held then is at least its steps' counted forecasts less their share: each step's charge is at least its forecast less its growth.
           const held = Math.max(0, sum(steps.map(step => step.forecast ?? 0)) - share - tolerance);
@@ -191,7 +191,7 @@ export function replayWaits(runs: readonly ReplayRun[]): ReplayReport {
           const joint = sum(steps.map(step => step.peak ?? 0)) + (starter?.peak ?? 0);
           if (roomLow + share - state.roundingBytes - Math.max(0, joint - held) < SYSTEM_BYTES) report.bounded++;
         }
-        if (startsAt(run.rank, state, others + Math.max(0, bounds.min - PUBLISH_STEP), best)) possible = true;
+        if (startsAt(run.rank, others + Math.max(0, bounds.min - PUBLISH_STEP), best)) possible = true;
       }
       if (controlStarted) report.control.waits++;
       if (!admitted && possible) report.forecast.unclassifiable++;
@@ -207,11 +207,15 @@ export function replayWaits(runs: readonly ReplayRun[]): ReplayReport {
   return report;
 }
 
-/** Whether the line's decision starts a step of `rank` at `state`'s kept memory with its run counting `toCome`, leaving `room`. */
-function startsAt(rank: Priority, state: ReplayState, toCome: number, room: number): boolean {
+/**
+ * Whether the line's decision starts a step of `rank` with its run counting
+ * `toCome`, leaving `room`: the room as the logged line saw it, which had
+ * already set aside the landing headroom (`keptBytes`) that lines of that
+ * time kept.
+ */
+function startsAt(rank: Priority, toCome: number, room: number): boolean {
   const self: Waiter = { id: "replayed", rank, arrived: 0, pid: 1, boot: "", start: "", what: "replayed" };
-  const observation: AdmissionObservation = { availableBytes: room + state.keptBytes + toCome, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 0,
-    landingPeaks: { whole: 0, legacy: 0, wholeBytes: 0, legacyBytes: 0 }, landingProtectionBytes: state.keptBytes,
+  const observation: AdmissionObservation = { availableBytes: room + toCome, memoryFullAvg10: 0,
     growth: [{ id: "run", what: "the replayed run", rank, bytes: toCome }] };
   return decideStart(self, [self], observation).start;
 }

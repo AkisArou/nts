@@ -61,11 +61,11 @@ import { randomUUID } from "node:crypto";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
-import { HostObservationError, hostObservations, scopeMayHold, type HostObservations } from "./host-observations.ts";
-import { admitLive, alive, appendLog, attachNested, countedJobGrowth, describeLandingForecast, gib, growthDetail, JOB_ENV, jobCharge, landingForecast, largestPart, landingKernelProtection, leaveStarted, lineDir, liveObservation, lockLine,
+import { hostObservations, scopeMayHold, type HostObservations } from "./host-observations.ts";
+import { admitLive, alive, appendLog, attachNested, countedJobGrowth, gib, growthDetail, JOB_ENV, jobCharge, largestPart, landingKernelProtection, leaveStarted, lineDir, lockLine,
   newJobId, parentClaim, ParentClaimError, SameKeyNesting, type StartedJob,
   parseBytes, readLine, readStarted, recentOomRetries, LINE_DIR, protectedGroups, writeStarted, type JointAdmission,
-  enteredAt, readDiskPauses, type GrowthPart, type LandingForecast, type NestedDecision } from "./live-admission.ts";
+  enteredAt, readDiskPauses, type GrowthPart, type NestedDecision } from "./live-admission.ts";
 import { LANDING_HOME } from "../landing/layout.ts";
 import { impossiblePeaks, sharedHistories } from "./step-scheduling.ts";
 import { lastReleaseWake, type ReleaseWake } from "../landing/release-wake.ts";
@@ -472,7 +472,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // ---------------------------------------------------------------------------
 
 // Bump this version whenever a serialized field is added, removed or retyped.
-const LINE_STATUS_VERSION = 13;
+const LINE_STATUS_VERSION = 14;
 
 export type LineStatus = {
   version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
@@ -524,13 +524,7 @@ export type LineStatus = {
    */
   landing_protection: { bytes: number | null; checking: boolean | null; stale: boolean; unread: string | null;
     raised?: ProtectionLayer[]; layers_unread?: string; last_wake?: ReleaseWake };
-  /**
-   * The landing's growth still to come as a landing start counts it now
-   * (live-admission.ts's `landingForecast`): its started jobs' summed
-   * forecast, its envelope less what its slice holds, and which of them
-   * decided; or why the machine could not be read. Version 7 added it.
-   */
-  landing_forecast: LandingForecast | { unavailable: string };
+  /** Version 14 removed `landing_forecast`: a landing's start counts its young jobs' growth, as every rank's does. */
   holders: MemoryHolders | { unavailable: string };
 };
 
@@ -610,21 +604,12 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env, landingHome: st
     oom_retries: recentOomRetries(dir, lastDay),
     impossible_peaks: impossiblePeaks(sharedHistories(dir), machine.totalBytes).map(({ history, key, peak }) => ({ history, key, peak_bytes: peak })),
     landing_protection: landingProtectionStatus(host, landingHome, env, userManagerShow),
-    landing_forecast: landingForecastStatus(host, dir),
     holders };
-}
-
-function landingForecastStatus(host: HostObservations, dir: string): LineStatus["landing_forecast"] {
-  try { return landingForecast(liveObservation(host, dir)); }
-  catch (error) {
-    if (!(error instanceof HostObservationError)) throw error;
-    return { unavailable: error.message };
-  }
 }
 
 export function describeProtection(protection: LineStatus["landing_protection"]): string {
   const { bytes, checking, stale, unread, last_wake: wake } = protection;
-  const kernel = stale ? `${bytes ? `${gib(bytes)} ` : ""}raised with no landing running. The line keeps what the kernel protects from every lower rank until the landing service, which the line wakes, releases it${bytes === null ? `. Kernel unread: ${unread}` : ""}`
+  const kernel = stale ? `${bytes ? `${gib(bytes)} ` : ""}raised with no landing running, until the landing service, which the line wakes, releases it${bytes === null ? `. Kernel unread: ${unread}` : ""}`
     : bytes === null ? `unread: ${unread}`
     : bytes > 0 ? `${gib(bytes)}${checking ? ", a landing is checking" : ""}`
     : `none in the landing slice${checking ? " (a landing is checking unprotected)" : ""}`;
@@ -655,7 +640,6 @@ export function describeStatus(status: LineStatus): string {
     `  impossible peaks ignored (above the machine's ${gib(status.machine.total_bytes)}) (${status.impossible_peaks.length})${status.impossible_peaks.length ? ":" : ": none"}`,
     ...status.impossible_peaks.map(row => `    ${row.key} ${gib(row.peak_bytes)} in ${row.history}`),
     describeProtection(status.landing_protection),
-    `  landing forecast: ${"unavailable" in status.landing_forecast ? `unavailable: ${status.landing_forecast.unavailable}` : describeLandingForecast(status.landing_forecast)}`,
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),
   ];
   return lines.join("\n") + "\n";

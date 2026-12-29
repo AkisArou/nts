@@ -183,3 +183,71 @@ The children's growth went; the borrowing stays. Raw output, in
 | replay-borrow.ts | 31a41dbdaca43e6e87bf190046e4209664fd1a4fcf05b8aa886c78045a0c2ea0 |
 | replay-borrow.log | 5e4df179a5dc4f826e76c9d4b0542ac09f7b8056b6fc03fdec80b58351dadad6 |
 | replay-borrow.json | 73e1f4ce881b70513d4d9f1f97abaa04f609f43fb40a095ab2e465e2590b4df1 |
+
+## Step 4: a landing waits by the same rule (12-29)
+
+On 12-29 the owner set aside waiting for a forecast of a landing: a
+landing's own steps count only young jobs' growth, as every rank's do, and
+no rank keeps the landing's p90 free (the headroom), so a job waits only
+while memory is short now. The landing's envelope, its headroom, the line's
+reading of the landing slice's charge and the `ADMISSION_RULE` switch went
+from the live path, with `OWN_RUN_AGE_MS`, which counted nothing under the
+young rule. The landing slice's `memory.low` at the landing p90 stays: it is
+the kernel's protection, not the line's.
+
+The replay of step 3 was run again with landing waiters replayed and landing
+jobs counted only while young, for every rank, with no headroom. It also
+ages a job that has no start record of its own (a gate run, which registers
+without waiting) from the first record that lists it, where step 3 counted
+none of them. No record is written while a landing's step heads the line, so
+the replay cannot move a landing step's start; each one's start under the
+rule is read from its own start record instead: at its arrival when what
+was available less its young jobs' growth met the floor, otherwise once
+those jobs passed three minutes. In minutes of waiting:
+
+| Rule | Landing steps | Agents | Full check | Evictions | Thrown away (min) | Least available left |
+|---|---|---|---|---|---|---|
+| Logged | 338 | 16,169 | 3,743 | | | |
+| Young 3 min, landing kept (landed) | 338 (as logged) | 12,285 | 3,354 | 149 | 479 | −3.19 GiB |
+| Young 3 min, landings by the same rule | about 54 | 11,735 | 3,506 | 248 | 718 | −3.19 GiB |
+| The same, two evictions per 15 s while a landing checks | about 54 | 11,749 | 3,506 | 249 | 715 | −0.23 GiB |
+
+The landings' 141 waits in the line (62 landings) fall from 333 to about 54
+minutes; 92 of them start at arrival. The 05:20Z landing of `6cea46cdb29e`,
+whose `records` step waited 510 s with 20.9 GiB available behind its
+envelope, would have waited 180 s, until its gate run was three minutes old.
+No moment had only a landing's early starts below the mark, so no landing
+job would be the watch's to stop. The one moment out of memory, 12-28
+22:48Z, is the same under both rules and holds no landing: a burst of four
+agents' jobs the replay started early against one reading of 13.7 GiB, each
+modelled as holding its whole peak at once. A second eviction per 15 s while
+a landing checks takes it to −0.23 GiB under both. Raw output, in
+`~/.cache/nts-scratch/1864/`:
+
+| File | SHA-256 |
+|---|---|
+| replay-landing.ts | e0a849ca3fd5612be21145996e15aa319527de528b5f259458f311b29109728d |
+| replay-landing.log | dcdd3c20483671637089ba12af83da2c7da2f5a6de8c2fb84b18f7a8f357548d |
+| replay-landing1.log (two evictions per 15 s) | f44666c9d60a11b8f293c16ecc433a25b9b23e2b6e78afd3866d9e0b15b89e62 |
+| landing-waits.ts | d830f84f125572dc43cd0d3235be71133267902c895db96acd95aa3008fa37e8 |
+| landing-waits.log | b0a5b9862ab44ef9eec0bc0b6c85a8edd784662a6cfff528ed18dabd841587fe |
+
+**The watch, with it.** Both gaps above went into the watch. It stops the
+next job 5 s after the last (`EVICT_SETTLE_MS`, from 15 s) whenever the
+machine is still short, and a landing's step first in line that the line has
+held 30 s for room is a short machine. The settle time was replayed from 3
+to 8 s: the work thrown away stayed at 711 to 713 minutes and the moment of
+12-28 22:48Z at −3.19 GiB under every value, since its burst of starts fell
+within a second, before any settle could pass; 5 s was taken. The replay
+cannot model the landing's wait (no record is written while a landing heads
+the line); under the same rule 49 of the 141 landing waits held their step
+past arrival, for its run's young growth, 26 of them for 30 s or more. The
+watch evicts for a landing's wait only while available memory itself is
+below the 4 GiB start floor, so those waits, with the memory there, end by
+themselves and stop nothing. The −3.19 GiB moment is accepted as a known
+case: the kernel's rank order and admit.ts's retry answer it, and the trial
+shows whether it is real.
+
+| File | SHA-256 |
+|---|---|
+| settle-sweep.log | a34edde1305fb033cdbba24f2d6efd4d41e2a9c240e42057ae28d52449ab0a87 |

@@ -6839,6 +6839,28 @@ most moments out of memory, so it waits for eviction. Each start's log now
 records the counted jobs' charges.
 [Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
 
+## A landing waits by the same rule as every job (12-29)
+
+The owner reminded the coordinator that waiting for a forecast of memory had
+been decided against: a landing's steps now count only young jobs' growth,
+as every rank's do, and no rank keeps the landing's p90 free, so a job waits
+only while memory is short now. The landing's envelope and headroom, the
+line's reading of the landing slice's charge and the trial's
+`ADMISSION_RULE` switch went from the line, with the hour-old job's own-run
+bound, which counted nothing under the young rule. A landing keeps its first
+place in the line, the eviction watch never stops its jobs, and its slice
+keeps `memory.low` at the landing p90. The watch now also counts a landing
+step's 30 s wait for room, first in line, as a short machine, the owner's
+idea that a landing takes what it needs without a reserve, and it stops the
+next job 5 s after the last, not 15, while the machine stays short. The
+landing's wait evicts only while available memory itself is below the start
+floor: a wait for its own young run's growth ends within three minutes with
+the memory there. In the replay of 12-26 to 12-29 the
+landing steps' waiting fell from 333 to about 54 minutes and agents' by
+4.5%, for 99 more evictions and 239 more minutes thrown away; no landing
+job would be stopped.
+[Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
+
 ## A nested claim adds nothing to its parent's growth (12-29)
 
 The coordinator asked for the forecast code that can go before the young

@@ -114,8 +114,8 @@ export const runLedger = (run: string) => join(run, "ledger");
 /**
  * A run's wait in its own line (a step start that waits for room), with the
  * reason that line's decision gives it now (`decideStart` on the waiting
- * step): the available memory, the landing's kept headroom and the started
- * jobs' growth it counts, naming the job counted most by its largest step.
+ * step): the available memory and the started jobs' growth it counts,
+ * naming the job counted most by its largest step.
  * Absent when the decision would start it at this reading.
  */
 export type RunWait = LineWait & { kind: "memory"; reason?: string };

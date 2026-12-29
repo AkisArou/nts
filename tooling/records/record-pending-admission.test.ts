@@ -68,8 +68,7 @@ test("after the 02:19Z peers clear, the outer recorder forecast alone holds orac
     { id: "build", rank: "agent", what: "landing build", bytes: 3_426_746_368 },
   ];
   const snapshot: AdmissionObservation = {
-    availableBytes: 15_097_913_344, memoryFullAvg10: 0, landingChargeBytes: null,
-    landingP90Bytes: 0, landingPeaks: { whole: 0, legacy: 0, wholeBytes: 0, legacyBytes: 0 }, landingProtectionBytes: 0, growth,
+    availableBytes: 15_097_913_344, memoryFullAvg10: 0, growth,
   };
   const queue = [
     { id: "http", rank: "agent", what: "hir-compare http", arrived: 1, pid: 2695126 },
