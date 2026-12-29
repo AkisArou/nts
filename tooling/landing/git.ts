@@ -12,7 +12,6 @@ import {oracleSourceDigests} from '../differential/oracle-source-digests.ts';
 import {RECORDS,recordPath,scopedProgramRecordRevert} from '../differential/oracle-record-paths.ts';
 import { oracleOwnerFixActive, oracleOwnerFixes } from "../records/oracle-owner-fix.ts";
 import { issuesNamed, withFixes } from "../tasks/links.ts";
-import { issueOfBranch } from '../tasks/branch.ts';
 import { chooseJdk } from "../gate/jdk.ts";
 import { TOOLING_DIAGNOSTICS } from "../gate/tooling-type-records.ts";
 
@@ -263,8 +262,8 @@ export function namingIssue(git: Git, base: string, tip: string, n: number): str
 
 type LandingReplay = { state: 'check'; tip: string } | { state: 'already' | 'refused' | 'withdrawn'; message: string };
 
-/** Decide what a submission leaves on this main, before any checkout or steps run. */
-export function landingReplay(git: Git, base: string, sha: string, branch: string | null, report: (line: string) => void,
+/** Decide what a submission leaves on this main, before any checkout or steps run. `issue` is the one it closes when it names it nowhere. */
+export function landingReplay(git: Git, base: string, sha: string, issue: number | null, report: (line: string) => void,
   rebase: typeof rebaseOnto = rebaseOnto): LandingReplay {
   const short = (commit: string) => commit.slice(0, 12);
   const rebased = rebase(git, base, sha);
@@ -289,7 +288,6 @@ export function landingReplay(git: Git, base: string, sha: string, branch: strin
   if (isAncestor(git, rebased.tip, base)) {
     return { state: 'already', message: `${short(sha)} is on main already` };
   }
-  const issue = branch === null ? null : issueOfBranch(branch);
   return { state: 'check', tip: issue === null ? rebased.tip : namingIssue(git, base, rebased.tip, issue) };
 }
 

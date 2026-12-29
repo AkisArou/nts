@@ -2,7 +2,7 @@
 // that completes a task says "Fixes #N", which GitHub reads when main reaches
 // the commit and closes the issue; one that leaves the task open says
 // "Part of #N". The landing service adds "Fixes #N" to a change from issue N's
-// branch that names it neither way, and the full check reads these lines to
+// branch, or submitted with `--issue N`, that names it neither way, and the full check reads these lines to
 // find the issue to reopen when it reverts the commit.
 
 /** GitHub's closing keywords, with or without a colon, or "Part of"; then the issue. */

@@ -70,9 +70,9 @@ function observedService(overrides: Partial<Config> = {}) {
       revParse:(_git,ref)=>revParse(git,ref),
       isAncestor:(_git,ancestor,tip)=>isAncestor(git,ancestor,tip),
       hasCommit:(_git,id)=>hasCommit(git,id),
-      replay:(_git,base,id,branch,report)=>{
+      replay:(_git,base,id,issue,report)=>{
         trace.push("replay");
-        return landingReplay(git,base,id,branch,report,(_git,base,id)=>s.rebase(base,id,(commit,path,tip)=>{
+        return landingReplay(git,base,id,issue,report,(_git,base,id)=>s.rebase(base,id,(commit,path,tip)=>{
           const measured=/^Records-measured-at: ([0-9a-f]{40})$/m.exec(commit.message)?.[1];
           if(!measured||path!==recordPath("tests/programs/changed"))return;
           const source="tests/programs/changed/main.ts";

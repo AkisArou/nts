@@ -116,6 +116,30 @@ test("changes waiting together land in one check, each with its own range, answe
   assert.match(rb.message, /^LANDED [0-9a-f]{12} as [0-9a-f]{12}: main is [0-9a-f]{12}; 2 of 3 changes landed together; pushed to origin$/);
 });
 
+test("a change submitted for an issue closes that one and not its branch's, through a hold and a retry", async t => {
+  const f = service(t), run = f.config.runSteps;
+  const naming = (branch: string, message: string, options: Parameters<Queue["submit"]>[1] = {}) => {
+    f.task(branch, { [`src/${branch}.txt`]: "one\n" });
+    return f.queue.submit(f.repo.commit({ [`src/${branch}.txt`]: "two\n" }, message, join(f.repo.dir, "trees", branch)), { branch, ...options });
+  };
+  // The control differs from the first only in what it was submitted with.
+  const named = naming("900-a", "names another\n\nFixes #901", { issue: 901 }), control = naming("910-b", "names another\n\nFixes #911");
+  const silent = naming("920-c", "names none", { issue: 921 });
+  f.config.runSteps = async options => ({ ...await run(options), state: "held", message: "memory ran out twice" });
+  await drain(f.config);
+  assert.deepEqual(f.states(named, control, silent), ["held", "held", "held"]);
+  f.config.runSteps = run;
+  for (const entry of [silent, control, named]) f.queue.retry(entry.id);
+  await drain(f.config);
+  assert.deepEqual(f.states(named, control, silent), ["landed", "landed", "landed"]);
+  const closing = (entry: Entry) => commitMessage(f.git, f.answer(entry).tip!).split("\n").filter(line => line.startsWith("Fixes "));
+  assert.deepEqual(closing(named), ["Fixes #901"], "the branch's issue 900 stays open");
+  assert.deepEqual(closing(control), ["Fixes #911", "Fixes #910"], "without one it is the branch's");
+  assert.deepEqual(closing(silent), ["Fixes #921"]);
+  const recent = new Map(f.status().recent.map(one => [one.id, one.issue]));
+  assert.deepEqual([named, control, silent].map(entry => recent.get(entry.id)), [901, 910, 921]);
+});
+
 test("the full check still finds, times and reverts one change of a landing", async t => {
   const f = service(t);
   const two = f.task("102-b", { "src/b.txt": "b\n" }), at = join(f.repo.dir, "trees", "102-b");

@@ -83,7 +83,9 @@ follows; this page is the why and the whole picture.
   issue N's branch that does not name the issue lands with `Fixes #N` added
   to its last commit. A slice that leaves its task open says `Part of #N`;
   a change that names its issue either way keeps its own words
-  (`tooling/tasks/links.ts`). A group stays open while any wanted part or
+  (`tooling/tasks/links.ts`). When the branch names another issue than the
+  one the change completes, `check.ts <commit> --issue <N>` says which it is;
+  the branch's issue is then left alone. A group stays open while any wanted part or
   child is unfinished.
 - **Undone work stays visible.** Close only when its work is on main, it
   duplicates another issue whose destination retains every remaining part,

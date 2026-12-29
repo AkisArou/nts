@@ -109,6 +109,21 @@ for (const failFirst of [true, false]) test(`a no-wait submit exits before the f
   assert.equal(c.queue.result(entry.id)?.state, "landed");
 });
 
+test("--issue says which issue a change is for; a value that is no issue's number queues nothing", t => {
+  const { c, env } = cliWithManager(t, false);
+  for (const value of ["#901", "0", "901-a", ""]) {
+    const refused = c.run(["HEAD", "--no-wait", "--issue", value], c.s.root, env);
+    assert.equal(refused.status, 2, refused.out);
+    assert.match(refused.out, /--issue takes an issue's number/);
+  }
+  assert.deepEqual(c.queue.waiting(), []);
+  const submitted = c.run(["HEAD", "--no-wait", "--branch", "900-a", "--issue", "901"], c.s.root, env);
+  assert.equal(submitted.status, 0, submitted.out);
+  assert.deepEqual(c.queue.waiting().map(entry => [entry.branch, entry.issue]), [["900-a", 901]]);
+  const [listed] = JSON.parse(c.run(["status", "--json"]).out).waiting;
+  assert.deepEqual([listed.branch, listed.issue], ["900-a", 901], "the status gives the issue it was submitted for");
+});
+
 test("the CLI names a failed start and its waiter and the full check start the same entry once", async t => {
   const { c, barrier, env, attempts, observeFullCheck } = cliWithManager(t, true);
   const launch = lockFileSync(barrier, "fixture service startup", fileLockDeadline())!;

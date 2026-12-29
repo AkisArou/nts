@@ -10,9 +10,10 @@ import {withStateWrite} from '../gate/state-file.ts';
 //   1. stack them: rebase the first onto main and each next one onto the one
 //      before it. A conflict with main refuses a change, naming the files; one
 //      that only conflicts with a change ahead of it goes back to its place,
-//      and the landing ends before it. A change from issue N's branch that
-//      does not name the issue says "Fixes #N" (tooling/tasks/links.ts), so
-//      the issue closes when main reaches it;
+//      and the landing ends before it. A change from issue N's branch, or
+//      submitted with `--issue N`, that does not name the issue says
+//      "Fixes #N" (tooling/tasks/links.ts), so the issue closes when main
+//      reaches it;
 //   2. select the landing steps of the whole stack (rules.ts over
 //      the step table, gate/change-steps.ts);
 //   3. run them once in the landing tree (run.ts). Red refuses the change at
@@ -44,7 +45,7 @@ import { fileURLToPath } from "node:url";
 import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, hasInventoryWriters, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git, type Pushed } from "./git.ts";
 import { acquire } from "./lock.ts";
 import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
-import { membersOf, Queue, readLandedSpan, UnreadableWaitingSubmissionError, type Entry, type Member, type Result } from "./queue.ts";
+import { issueOf, membersOf, Queue, readLandedSpan, UnreadableWaitingSubmissionError, type Entry, type Member, type Result } from "./queue.ts";
 import { createWithdrawalWatch, LandingWithdrawals, WithdrawalRequested, type WithdrawalWatch } from './withdrawal-watch.ts';
 import { failedStep, firstRedPrefix, rerunSteps, rerunVerdict, type Rerun } from "./attribution.ts";
 import {landingLayout} from './layout.ts';
@@ -452,10 +453,10 @@ function stackChanges(config: Config, queue: Queue, cancellation: LandingWithdra
     const answer = (result: Parameters<Queue["answer"]>[1]) => { cancellation.drop(entry.id); answers.push(queue.answer(entry, result)); };
     if (!known) { answer({ state: "refused", message: `${short(entry.sha)} is not a commit in ${config.root}` }); continue; }
     queue.setStatus({ state: "checking", id: queue.checking()!.id, sha: queue.checking()!.sha, message: `rebasing ${members.length ? `${short(entry.sha)} ` : ""}onto ${members.length ? "the changes ahead of it" : "main"} ${short(tip)}` });
-    let replay = effects.replay(g, tip, entry.sha, entry.branch, config.log);
+    let replay = effects.replay(g, tip, entry.sha, issueOf(entry), config.log);
     if (replay.state !== "check" && members.length) {
       const { message } = replay;
-      replay = effects.replay(g, base, entry.sha, entry.branch, () => {});
+      replay = effects.replay(g, base, entry.sha, issueOf(entry), () => {});
       if (replay.state === "check") { waits(entry, `waits for the next landing: on the changes ahead of it, ${message}`); break; }
     }
     if (replay.state === "already") { cancellation.drop(entry.id); answers.push(finishLanding(config, queue, entry, base, base, null, null, replay.message)); continue; }
@@ -568,7 +569,7 @@ async function findFault(config: Config, queue: Queue, { base, members }: Stack,
     }
   };
   const alone = async (member: Stacked): Promise<Rerun> => {
-    const replay = effects.git.replay(g, base, member.sha, member.branch, () => {});
+    const replay = effects.git.replay(g, base, member.sha, issueOf(member), () => {});
     if (replay.state !== "check") return "unknown";
     const { verdict, ran, selected } = await check(replay.tip, effects.git.changedPaths(g, base, replay.tip), `${short(member.sha)} by itself`);
     solo = verdict === "red" ? { found: { ...member, base, tip: replay.tip }, ran: ran!, selected: selected! } : undefined;

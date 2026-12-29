@@ -59,7 +59,7 @@ test('a records replay is withdrawn when its surviving edit is already on main',
     recordsMessage({commit: measured, part: 'core', main: measured, run: '/runs/core', attempt: 1, output: ''}));
   s.git(['switch', '-q', 'main']);
   const base = s.commit({[source]: 'new\n', ...alreadyRecorded}, 'B: changed fixture and recorded row');
-  assert.deepEqual(landingReplay(git, base, submission, 'records', () => {}), {
+  assert.deepEqual(landingReplay(git, base, submission, null, () => {}), {
     state: 'withdrawn',
     message: `withdrawn: nothing left after replay; left pending: ${fixture}`,
   });

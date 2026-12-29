@@ -5,7 +5,7 @@
 // parse; none searches the raw arguments.
 
 /** The options that take a value. */
-export const VALUED_OPTIONS: ReadonlySet<string> = new Set(["--branch", "--note", "--step", "--pid", "--what"]);
+export const VALUED_OPTIONS: ReadonlySet<string> = new Set(["--branch", "--issue", "--note", "--step", "--pid", "--what"]);
 
 /**
  * What each subcommand takes besides its positionals. Any other flag or
@@ -22,7 +22,7 @@ export const SUBCOMMAND_GRAMMAR: Readonly<Record<string, { flags: readonly strin
 };
 
 /** What a commit takes: an unknown mode refuses, so that asking for one never queues the change. */
-const COMMIT_GRAMMAR = { flags: ["--dry-run", "--no-wait", "--here", "--alone"], options: ["--branch", "--note"] };
+const COMMIT_GRAMMAR = { flags: ["--dry-run", "--no-wait", "--here", "--alone"], options: ["--branch", "--issue", "--note"] };
 
 /** The subcommands; any other first positional is a commit. */
 export const SUBCOMMANDS: ReadonlySet<string> = new Set(Object.keys(SUBCOMMAND_GRAMMAR));

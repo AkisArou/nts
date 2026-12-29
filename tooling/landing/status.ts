@@ -1,14 +1,13 @@
 // Read-only landing status acquisition and reporting, safe to import.
 import {join} from 'node:path';
-import {issueOfBranch} from '../tasks/branch.ts';
 import {FutureStateVersionError} from '../gate/state-version.ts';
 import {revParse} from './git.ts';
 import {holder} from './lock.ts';
 import {describePool,type Pool} from './pool.ts';
-import {describeStartFailure,landsAlone,membersOf,Queue,SERVICE_UNIT,type Checking,type Entry,type Result,type StartFailure,type Status} from './queue.ts';
+import {describeStartFailure,issueOf,landsAlone,membersOf,Queue,SERVICE_UNIT,type Checking,type Entry,type Result,type StartFailure,type Status} from './queue.ts';
 const short=(sha:string)=>sha.slice(0,12);
 
-/** A change as the status gives it, with the issue its task's branch names; `alone` says why it lands by itself, when it does. */
+/** A change as the status gives it, with the issue it was submitted for or its task's branch names; `alone` says why it lands by itself, when it does. */
 export type Change = { id: string; sha: string; branch: string | null; issue: number | null; by: string; first: boolean; submitted_at: string; note: string | null; alone?: string };
 /** A change of the landing being checked, with its own range once it is on the stack. */
 export type BatchMember = Change & { base: string | null; tip: string | null };
@@ -61,10 +60,9 @@ export function landingStatus(root: string, home:string, now:number): LandingSta
 }
 
 export function describeLandingStatus(queue: Queue, pid: number | null, now: number, readRef:(name:string)=>string,s=queue.status()): LandingStatus {
-  const issue = (branch: string | null) => branch === null ? null : issueOfBranch(branch);
   const change = (e: Entry): Change => {
     const alone = landsAlone(e);
-    return { id: e.id, sha: e.sha, branch: e.branch, issue: issue(e.branch), by: e.by, first: e.first, submitted_at: e.submitted_at, note: e.note ?? null, ...(alone ? { alone } : {}) };
+    return { id: e.id, sha: e.sha, branch: e.branch, issue: issueOf(e), by: e.by, first: e.first, submitted_at: e.submitted_at, note: e.note ?? null, ...(alone ? { alone } : {}) };
   };
   const waiting: Waiting[] = [], waitingDiagnostics: string[] = [];
   for (const { record } of queue.waitingRecords()) {
@@ -92,7 +90,7 @@ export function describeLandingStatus(queue: Queue, pid: number | null, now: num
     day: { landed: count("landed"), refused: count("refused"), held: count("held"), withdrawn: count("withdrawn"),
       median_wall_s: walls.length ? walls[Math.floor((walls.length - 1) / 2)]! : null, max_wall_s: walls.at(-1) ?? null },
     recent: results.slice(-RECENT).map(r => ({
-      id: r.id, sha: r.sha, state: r.state, at: r.at, message: r.message, branch: r.task ?? null, issue: issue(r.task ?? null),
+      id: r.id, sha: r.sha, state: r.state, at: r.at, message: r.message, branch: r.task ?? null, issue: issueOf({ branch: r.task ?? null, issue: r.issue }),
       base: r.base ?? null, tip: r.tip ?? null, run: r.run ?? null, wall_s: r.wall_s ?? null, estimate_s: r.estimate_s ?? null,
       landing: r.landing ?? [], deferred: r.deferred ?? [], pending: r.pending?.length ?? 0, refresh: r.refresh?.length ?? 0,
     })),

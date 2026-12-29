@@ -28,5 +28,7 @@ test("a subcommand takes only its own flags and options, so a mode beside it is 
   assert.deepEqual(foreign("rerun", "id-1", "--step", "tooling"), []);
   assert.deepEqual(foreign("serve"), []);
   assert.deepEqual(foreign("abc123", "--dry-run", "--branch", "b"), [], "a commit's own flags are the landing's and the dry run's");
+  assert.deepEqual(foreign("abc123", "--issue", "901"), []);
+  assert.deepEqual(foreign("retry", "id-1", "--issue", "901"), ["--issue"], "a change queued again keeps the issue it was submitted for");
   assert.deepEqual(foreign("abc123", "--owed-tests", "--step", "tests"), ["--owed-tests", "--step"], "a mode a commit does not have never queues it");
 });

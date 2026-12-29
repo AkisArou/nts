@@ -36,12 +36,15 @@ import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { revParse, sharedCheckout } from "./git.ts";
 import { holder, processIdentity } from "./lock.ts";
+import { issueOfBranch } from "../tasks/branch.ts";
 import type { InventoryPublication } from "./inventories.ts";
 
 export type Entry = {
   version: 1; id: string; sha: string;
   /** The task's branch, deleted when the change lands; null when it has none. */
   branch: string | null;
+  /** The issue it closes when no commit of it names that issue; absent, its branch's (issueOf). */
+  issue?: number;
   /** The tree it was submitted from, when it was a tree. */
   tree: string | null;
   first: boolean; submitted_at: string; by: string; note?: string;
@@ -85,6 +88,10 @@ function withMembers(checking: Checking, members: Member[]): Checking {
 export function landsAlone(entry: Entry): string | undefined {
   return entry.alone ?? (entry.by === "full-check" && entry.first ? "a full-check revert" : undefined);
 }
+/** The issue a change belongs to: the one it was submitted for, else the one its branch names. */
+export function issueOf(change: { branch: string | null; issue?: number }): number | null {
+  return change.issue ?? (change.branch === null ? null : issueOfBranch(change.branch));
+}
 export type State = "landed" | "refused" | "withdrawn" | "held";
 export type Result = {
   version: 1; id: string; sha: string; state: State; message: string; at: string;
@@ -96,6 +103,8 @@ export type Result = {
   withdrawnHold?: string;
   /** The task's branch the change came from (Entry.branch); absent in answers from before it was kept. */
   task?: string | null;
+  /** The issue it was submitted for (Entry.issue), when that was said. */
+  issue?: number;
   /** The change's own range on main; `commits` are base..tip, the change as it landed. */
   base?: string; tip?: string; commits?: string[]; run?: string;
   /** Every change the same check answered for, by id, when there was more than one. */
@@ -148,7 +157,7 @@ export type QueueEffects = {
   now: typeof now;
   uuid(): string;
 };
-type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string; alone?: string };
+type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string; alone?: string; issue?: number };
 export type HoldExpectation = { id: string; answerNonce: string };
 export type WithdrawOptions = { once?: boolean; held?: HoldExpectation; mayWithdraw?: () => boolean };
 export type AnswerOptions = { liveOnly?: boolean; excluding?: string };
@@ -223,7 +232,7 @@ export class Queue {
     this.checkCommit(sha);
     const first = options.first === true;
     const entry: Entry = { version: 1, id, sha, branch: options.branch ?? null,
-      tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}), ...(options.alone ? { alone: options.alone } : {}) };
+      tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}), ...(options.alone ? { alone: options.alone } : {}), ...(options.issue === undefined ? {} : { issue: options.issue }) };
     this.record(this.waitingPath(entry), entry);
     return entry;
   }
@@ -391,7 +400,7 @@ export class Queue {
       const history = entryOf(member ?? entry);
       const unprotected = member ? checking!.unprotected : undefined;
       const loud = unprotected ? { message: `${result.message}; LANDING UNPROTECTED: ${unprotected}`, unprotected } : {};
-      const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: this.effects.now(), task: entry.branch, ...result, ...loud, answerNonce:this.effects.uuid(),
+      const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: this.effects.now(), task: entry.branch, ...(entry.issue === undefined ? {} : { issue: entry.issue }), ...result, ...loud, answerNonce:this.effects.uuid(),
         submitted_at: history.submitted_at, first_checking_at: history.first_checking_at ?? null, selected_at: history.selected_at ?? null };
       this.record(this.path("results", `${entry.id}.json`), full);
       if (cleanup) {
@@ -733,10 +742,10 @@ function startService(sharedRoot: () => string, home: string, detached: StartRec
  * Queue `commit` to land, and make sure a service drains the queue. The full
  * check submits a revert with `first`, ahead of every change waiting.
  */
-export function submit(commit: string, options: { alone?: string; first?: boolean; branch?: string | null; tree?: string | null; by?: string; note?: string; root?: string; home?: string } = {}): Submission<Entry> {
+export function submit(commit: string, options: Placement & { root?: string; home?: string } = {}): Submission<Entry> {
   const root = options.root ?? sharedCheckout(), home = options.home ?? LANDING_HOME;
   const sha = revParse({ root }, commit);
   const queue = new Queue(home);
-  const entry = queue.submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note, alone: options.alone });
+  const entry = queue.submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note, alone: options.alone, issue: options.issue });
   return { entry, service: queue.reconcileService(root) };
 }

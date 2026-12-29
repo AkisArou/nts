@@ -126,7 +126,7 @@ function dryRun(root: string, sha: string): number {
   return 0;
 }
 
-const USAGE = "usage: check.ts <commit> [--dry-run | --no-wait] [--alone] [--branch <name>] | rerun <id> --step <name> | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
+const USAGE = "usage: check.ts <commit> [--dry-run | --no-wait] [--alone] [--branch <name>] [--issue <N>] | rerun <id> --step <name> | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
 
 export async function main(argv: string[]): Promise<number> {
   const parsed = parseCheckArguments(argv), [first, second] = parsed.positionals;
@@ -157,6 +157,8 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (flag("--here")) { say("--here is gone: queue the change (`check.ts <commit>`), and diagnose a refused one with `check.ts rerun <id> --step <name>`"); return 2; }
   if (!first || parsed.subcommand !== null) { console.error(USAGE); return 2; }
+  const issue = option("--issue");
+  if (issue !== undefined && !/^[1-9][0-9]{0,8}$/.test(issue)) { say(`--issue takes an issue's number, not ${issue}`); return 2; }
   try { assertLandingEnvironment(); } catch (error) { say((error as Error).message); return 2; }
   const tree = toplevel() || null;
   let sha: string;
@@ -168,7 +170,7 @@ export async function main(argv: string[]): Promise<number> {
   const missing = gateEnvironmentError(root, ["tests", "tooling"], null);
   if (missing) { say(missing); return 2; }
   const branch = option("--branch") ?? (tree && revParse({ root: tree }, "HEAD") === sha ? currentBranch(tree) : null);
-  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option("--note"), ...(flag("--alone") ? { alone: "its submitter asked" } : {}), root });
+  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option("--note"), ...(issue === undefined ? {} : { issue: Number(issue) }), ...(flag("--alone") ? { alone: "its submitter asked" } : {}), root });
   say(`queued ${entry.id}${branch ? ` (task ${branch})` : ""}: \`check.ts status\` shows the queue; \`check.ts withdraw ${entry.id}\` takes it out`);
   if (service?.state === "failed") say(service.message);
   return flag("--no-wait") ? 0 : wait(root, entry.id);
