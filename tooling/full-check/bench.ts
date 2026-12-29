@@ -1,8 +1,8 @@
 // The nightly benchmarks (docs/workflow.md, Benchmarks): after the nightly
 // wide steps, nts-bench measures `verified`, on CPU 4 with its sibling idle,
 // through the shared measurement lock. The session queues at full-check
-// priority and takes memory and the CPU mutex together. The session's
-// observation budget bounds that wait. Other EX_TEMPFAIL refusals leave the
+// priority and takes memory and the CPU mutex together; its observation
+// budget starts once it holds them. EX_TEMPFAIL refusals leave the
 // benchmarks due and retain their log and reason.
 //
 // The run is background work (background.ts): the benchmarks unit measures in
@@ -30,7 +30,7 @@ import { launcherEnvironment } from "../landing/run.ts";
 import { parseRun, results, strippedResults } from "../bench/run-record.ts";
 import { durableBytes } from "../gate/durable-record.ts";
 import { writeOutcome } from "./background.ts";
-import { assertMeasurementDrained, BENCH_BUDGET_WAITING, observedStatus, readMeasurementExit, readMeasurementUnit, recoverSession, recoveryJournal, SESSION_JOURNAL, SESSION_OUTCOME } from "./bench-session.ts";
+import { assertMeasurementDrained, BENCH_BUDGET_NO_JOURNAL, observedStatus, readMeasurementExit, readMeasurementUnit, recoverSession, recoveryJournal, SESSION_JOURNAL, SESSION_OUTCOME } from "./bench-session.ts";
 import { Git } from "./git.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 
@@ -120,11 +120,10 @@ export function recoverLostBenchmark(tree: string, run: string, observed?: Bench
   const status = exit?.status ?? observed?.status ?? (previous?.admitted && previous.wrapperStatus !== undefined ? previous.status : null);
   const oom = observed?.oom || (previous?.admitted && previous.oom) || exit?.oom ? { oom: true } : {};
   if (!existsSync(journal)) return budget
-    ? { admitted: false, status, ...oom, reason: BENCH_BUDGET_WAITING, budget }
+    ? { admitted: false, status, ...oom, reason: BENCH_BUDGET_NO_JOURNAL, budget }
     : null;
   try {
-    const retainUnreached = observed?.admitted === true && !observed.record && journal !== join(run, SESSION_JOURNAL);
-    const { record, unreached } = recoverSession(tree, journal, { status, ...oom, ...(budgetMs === undefined ? {} : { budgetMs }) }, retainUnreached);
+    const { record, unreached } = recoverSession(tree, journal, { status, ...oom, ...(budgetMs === undefined ? {} : { budgetMs }) });
     return { admitted: true, status, ...oom, budget: budget && { ...budget, unreached },
       ...(record ? { record } : { none: observed?.none ?? "the journal has no completed rows" }) };
   } catch (error) {

@@ -1612,23 +1612,33 @@ locked session on CPU 4 and keep the wall-time floor below.
   markers are preserved. Controller start order changes no memory rank: landings never wait for benchmarks, and a stale
   core keeps its culprit-search rank. Once the benchmark unit starts, core
   and records continue beside it; wide waits for its measurement.
-- **A session ends with its own outcome.** Its seven-and-a-half-hour observation
-  budget includes admission. At the budget it stops its measurement unit,
-  retains every completed row, names the cases not reached as `NOT_RUN`, and
-  ends the night without restarting. The partial immutable run keeps its
-  observations without replacing the newest complete run in `full.md`.
-  The containing unit's eight-hour guard bounds a runaway, including finalization.
+- **A session ends with its own outcome.** Its seven-and-a-half-hour
+  observation budget starts once its measurement holds the reserved core and
+  its memory: waiting for the machine spends none of it. At the budget it
+  stops its measurement unit and ends the night without restarting. However a
+  session ends early (its budget, a signal, an OOM kill), its record retains
+  every completed row and names the cases not reached as `NOT_RUN`, with the
+  end that left them. The partial immutable run keeps its observations without
+  replacing the newest complete run in `full.md`.
+  The containing unit's 32-hour guard is only for a runaway: a day of waiting,
+  then the budget and finalization.
 - **Only a record counts.** A held measurement lock queues the nightly attempt
-  through `with-lock --wait` at full-check priority within its observation
-  budget. A higher-ranked sitting goes first; release admits the queued night
-  without a new controller request. A wait that exhausts the budget ends
-  unmeasured with its refusal reason retained. Other admission refusals leave
+  through the shared measurement admission at full-check priority. A
+  higher-ranked sitting goes first; release admits the queued night
+  without a new controller request. Other admission refusals leave
   benchmarks due for a later attempt, keeping the log, outcome and reason in
   status. A run whose unit
-  stopped before it finished (stopped, killed, or past its eight-hour hang
-  guard) is started once more, then the night is a task; only a run that kept
+  stopped before it completed a row (stopped, killed, or past its guard)
+  is started once more, then the night is a task; only a run that kept
   a record counts as measured, and the full check's status says what stopped
   one.
+- **A night by hand.** With the controller stopped, `node
+  tooling/full-check/service.ts --nightly <commit>`, started in a unit from
+  the main checkout, runs one night at that commit through the controller's
+  own steps. It first recovers and publishes a night left over, then builds,
+  measures, publishes, and follows the record until it lands. The measured
+  commit's own code runs the session. The controller refuses to start beside
+  it, and takes over from its state once it is gone.
 - **Own-best history must cover the current measurements.** The report header
   and full-check status show established/total per backend. The denominator
   includes rows eligible for own-best (not spoiled) with a verified, rankable

@@ -27,12 +27,13 @@ import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { closeRunTemporary } from "../gate/run-temporary-lifetime.ts";
+import { waitFor } from "../gate/test-wait.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { treeProcessFixture } from "../landing/tree-users-fixture.ts";
 import { COLUMNS, COMPARATORS, parseRun, POLICY, renderFull, results, sealRun, type Cell, type RunRecord } from "../bench/run-record.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 import { removable } from "../gate/run-temporary.ts";
-import {runSession, SESSION_JOURNAL, type SessionBudgetObservation} from './bench-session.ts';
+import {assertMeasurementDrained, runSession, SESSION_JOURNAL, type SessionBudgetObservation} from './bench-session.ts';
 import { digestOf, requireCoveredDepInfo, sourceDigest } from "../bench/source-identity.ts";
 
 test('a partial session budget observation fails before accessing a live unit',async()=>{
@@ -207,49 +208,51 @@ writeFileSync(${JSON.stringify(join(run, "second.json"))}, JSON.stringify(bench(
   assert.match(readFileSync(join(run, "bench.log"), "utf8"), /nts-bench measured[\s\S]*not admitted: another program ran on CPU 5/);
 });
 
-for (const ending of ["released", "expired", "lost supervisor"] as const) test(`a held measurement waits within the session budget (${ending})`, t => {
+for (const ending of ["released", "lost supervisor"] as const) test(`waiting for the reserved core spends none of the session's budget (${ending})`, async t => {
   const root = scratch(t, "full-check-held-lock-"), tree = join(root, "tree"), run = join(root, "run");
-  const expireWhileWaiting = ending !== "released";
-  const result = join(run, "outcome.json"), ran = join(run, "ran"), binary = join(run, "measure");
+  const lost = ending === "lost supervisor";
+  const result = join(run, "outcome.json"), ran = join(run, "ran"), binary = join(run, "measure"), finish = join(run, "finish");
   for (const dir of [tree, run]) mkdirSync(dir);
+  // The payload ends once the test has seen its budget start.
   writeFileSync(binary, `#!${process.execPath}
-import {writeFileSync} from "node:fs";
+import {existsSync, watch, writeFileSync} from "node:fs";
+await new Promise(resolve => {
+  const observer = watch(${JSON.stringify(run)}, () => { if (existsSync(${JSON.stringify(finish)})) { observer.close(); resolve(); } });
+  if (existsSync(${JSON.stringify(finish)})) { observer.close(); resolve(); }
+});
 writeFileSync(${JSON.stringify(ran)}, "measured");
 `, { mode: 0o755 });
   inUnit(t, root, unit => `import assert from 'node:assert/strict';
 import {existsSync,mkdirSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {assertMeasurementDrained,runSession} from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
+import {readMeasurementUnit,runSession} from ${JSON.stringify(new URL("./bench-session.ts", import.meta.url).href)};
 import {waitFor} from ${JSON.stringify(new URL("../gate/test-wait.ts", import.meta.url).href)};
 import {measurementQueue} from ${JSON.stringify(new URL("../gate/measurement-admission.ts", import.meta.url).href)};
 const lock=process.env.NTS_MEASUREMENT_LOCK;
 const tickets=measurementQueue(lock);
 mkdirSync(lock);writeFileSync(join(lock,'pid'),String(process.pid));
-let expire,cancelled=false,ended=false;
+let budgets=0,cancelled=false,ended=false;
 const running=runSession(${JSON.stringify(tree)},${JSON.stringify(run)},${JSON.stringify(binary)},${JSON.stringify(join(root, "history"))},${JSON.stringify(unit)},500,${JSON.stringify(join(run, SESSION_JOURNAL))},
- {schedule(callback){expire=callback;return()=>{cancelled=true;};}}).then(result=>{ended=true;return result;});
+ {schedule(_expire,milliseconds){assert.equal(milliseconds,500);budgets++;return()=>{cancelled=true;};}}).then(result=>{ended=true;return result;});
 await waitFor('the nightly session to queue behind the sitting',()=>existsSync(tickets)&&readdirSync(tickets).some(name=>name.endsWith('.json')));
 assert.equal(ended,false);
-${expireWhileWaiting ? "expire();" : "rmSync(lock,{recursive:true});"}
-${ending === "lost supervisor" ? `assertMeasurementDrained(${JSON.stringify(run)}); process.exit(0);` : ""}
-const outcome=await running;assert.equal(cancelled,true);
+assert.equal(budgets,0,'a waiting session has no budget running');
+assert.equal(readMeasurementUnit(${JSON.stringify(run)}).budgetUntil,undefined);
+${lost ? "process.exit(0);" : "rmSync(lock,{recursive:true});"}
+await waitFor('the budget to start with the measurement',()=>budgets>0);
+assert.ok(Number.isFinite(readMeasurementUnit(${JSON.stringify(run)}).budgetUntil));
+writeFileSync(${JSON.stringify(finish)},'');
+const outcome=await running;assert.deepEqual([budgets,cancelled],[1,true]);
 assert.deepEqual(readdirSync(tickets),[]);
 writeFileSync(${JSON.stringify(result)},JSON.stringify(outcome));
 `);
-  if (ending === "lost supervisor") {
-    assert.equal(existsSync(result), false);
-    assert.equal(existsSync(ran), false);
-    assert.deepEqual(recoverLostBenchmark(tree, run), {
-      admitted: false, status: null, reason: "session time budget exhausted while waiting for measurement admission",
-      budget: { milliseconds: 500, unreached: [] },
-    });
-    return;
-  }
-  const outcome = JSON.parse(readFileSync(result, "utf8"));
-  assert.deepEqual(outcome, expireWhileWaiting
-    ? { admitted: false, reason: "session time budget exhausted while waiting for measurement admission", budget: { milliseconds: 500, unreached: [] } }
-    : { admitted: true, status: 0, wrapperStatus: 0 });
-  assert.equal(existsSync(ran), !expireWhileWaiting);
+  // The measurement's unit is bound to its supervisor's, and goes with it.
+  if (lost) await waitFor("the waiting measurement to stop with its supervisor", () => {
+    try { assertMeasurementDrained(run); return true; } catch { return false; }
+  });
+  assert.equal(existsSync(ran), !lost);
+  if (lost) assert.equal(recoverLostBenchmark(tree, run), null, "a night that never held the core is started again");
+  else assert.deepEqual(JSON.parse(readFileSync(result, "utf8")), { admitted: true, status: 0, wrapperStatus: 0 });
 });
 
 test("why a run was not admitted is the last refusal its log gives, the lock's or nts-bench's", () => {
@@ -384,6 +387,7 @@ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);
   const sessionModule = new URL("./bench-session.ts", import.meta.url).href;
   const memory = inUnit(t, run, unit => `import {assertMeasurementDrained,runSession} from ${JSON.stringify(sessionModule)};
 import {measureJob} from ${JSON.stringify(new URL("./bench.ts", import.meta.url).href)};
+import {waitFor} from ${JSON.stringify(new URL("../gate/test-wait.ts", import.meta.url).href)};
 import {testUserManager} from ${JSON.stringify(new URL("../gate/test-unit.ts", import.meta.url).href)};
 import assert from 'node:assert/strict';
 import {readFileSync,renameSync,readdirSync,watch,existsSync,writeFileSync} from 'node:fs';
@@ -394,7 +398,7 @@ const running = runSession(${JSON.stringify(repo.dir)}, ${JSON.stringify(run)}, 
   {schedule(callback,milliseconds){assert.equal(milliseconds,500);expire=callback;return()=>{cancelled=true;};}});
 await Promise.race([ready,running]);
 assert.ok(existsSync(${JSON.stringify(ready)}),'the payload must write its row before the session ends');
-assert.equal(typeof expire,'function');
+await waitFor('the budget to start with the measurement',()=>typeof expire==='function');
 ${oom ? `
 const path=process.env.NTS_HOST_OBSERVATIONS, packet=JSON.parse(readFileSync(path,'utf8'));
 packet.resident.defaultFiles['memory.events']=packet.resident.defaultFiles['memory.events'].replace('oom_kill 0','oom_kill 1');
@@ -437,10 +441,9 @@ measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify({ commit, run, bench: b
   assert.equal(record.complete, false);
   if (headerOnly) assertBudgetNightLeavesReadersAlone(assertAllNotRun(record, unreached));
   else assert.equal(record.rows[0].cells.node.nanoseconds, 100);
-  if (budget) {
-    assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
-    assert.match(record.rows[1].cells.node.reason, /time budget/);
-  } else assert.deepEqual(record.rows.map((row: { name: string }) => row.name), ["control"]);
+  assert.deepEqual(record.rows.map((row: { name: string }) => row.name), ["control", "not-reached"]);
+  assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
+  assert.match(record.rows[1].cells.node.reason, budget ? /time budget/ : stopBySignal ? /SIGTERM/ : /SIGKILL/);
   assert.deepEqual(record.provenance.session.unreached, unreached);
   assert.equal(record.provenance.session.status, status);
   assert.match(record.provenance.session.end, budget ? /time budget/ : stopBySignal ? /SIGTERM/ : /SIGKILL/);

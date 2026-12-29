@@ -227,7 +227,7 @@ export function fromNts(
           failure?.kind === "build_failed" ? "BUILD_FAILED" : "NOT_RUN",
           failure ? string(failure.reason) :
             values(object(raw.session ?? {}).unreached ?? []).includes(name)
-              ? "Session time budget exhausted before this case completed"
+              ? `Session ended before this case completed: ${string(object(raw.session!).end)}`
               : "No measurement was returned for this column",
           failure ? clean(failure) : (raw.failed ?? null),
         ),

@@ -4,7 +4,7 @@ import { registerCommandCloser, runAsCommand } from "../differential/command-ent
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, watch, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,20 +28,21 @@ import { systemdEnvironment } from "../gate/environment.ts";
 import { gateEnvironment, sealOracleRun } from "../gate/canonical-environment.ts";
 import { finishRunTemporary } from "../gate/run-temporary.ts";
 
-// The containing job's eight-hour guard is only for a runaway, including
-// finalization. Admission and waiting for the reserved core spend this budget.
+// The time a session may measure. It starts once the measurement holds the
+// reserved core and its memory; waiting for them spends none of it.
 export const BENCH_SESSION_BUDGET_MS = 7.5 * 60 * 60_000;
 export const BENCH_SESSION_STOP_MS = 5_000;
 export const SESSION_OUTCOME = "session.outcome.json";
 export const SESSION_JOURNAL = "bench-session.jsonl";
 export const SESSION_UNIT = "session.unit.json";
-export const BENCH_BUDGET_WAITING = "session time budget exhausted while waiting for measurement admission";
+export const BENCH_BUDGET_NO_JOURNAL = "session time budget exhausted before the measurement opened its journal";
 export type SessionBudgetObservation={schedule:(expire:()=>void,milliseconds:number)=>()=>void};
 
-type Measurement = { cwd: string; env: NodeJS.ProcessEnv; binary: string; journal: string };
+type Measurement = { cwd: string; env: NodeJS.ProcessEnv; binary: string; journal: string; run: string };
 type MeasurementExit = { status: number; oom: boolean };
 type SessionEnd = { status: number | null; oom?: boolean; budgetMs?: number };
-type MeasurementUnit = { unit: string; budgetUntil: number; budgetMs: number; budgetExpired?: true };
+/** `budgetUntil` is absent while the measurement still waits for the reserved core and memory. */
+type MeasurementUnit = { unit: string; budgetUntil?: number; budgetMs: number; budgetExpired?: true };
 const unitPattern = /^nts-bench-session-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/;
 const legacyJournalPattern = /^bench-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.jsonl$/;
 const handoffSuffix = ".command.json";
@@ -51,7 +52,7 @@ export function readMeasurementUnit(run: string): MeasurementUnit | undefined {
   if (!existsSync(receipt)) return;
   const value = JSON.parse(readFileSync(receipt, "utf8")) as MeasurementUnit;
   assert.ok(typeof value.unit === "string" && unitPattern.test(value.unit) &&
-    Number.isFinite(value.budgetUntil) && Number.isFinite(value.budgetMs) && value.budgetMs > 0 &&
+    (value.budgetUntil === undefined || Number.isFinite(value.budgetUntil)) && Number.isFinite(value.budgetMs) && value.budgetMs > 0 &&
     (value.budgetExpired === undefined || value.budgetExpired === true),
     `invalid benchmark measurement unit receipt at ${receipt}`);
   return value;
@@ -130,7 +131,7 @@ export function readMeasurementExit(journal: string): MeasurementExit | undefine
   } catch (error) { console.error(`benchmark exit receipt ${receipt} could not be read:`, error); }
 }
 
-async function measure(binary: string, { cwd, env, journal }: Measurement): Promise<number> {
+async function measure(binary: string, { cwd, env, journal, run }: Measurement): Promise<number> {
   const privateLock = env.NTS_MEASUREMENT_LOCK;
   const fixture = env[HOST_OBSERVATIONS] !== undefined || env.NTS_TEST_ENVIRONMENT !== undefined;
   assert.ok(!fixture || privateLock, "benchmark fixture requires an owned NTS_MEASUREMENT_LOCK");
@@ -153,6 +154,9 @@ async function measure(binary: string, { cwd, env, journal }: Measurement): Prom
       abort.signal.throwIfAborted();
       const host = hostObservations(env), group = host.ownCgroup();
       const before = cgroupEvents(host, group).oom_kill;
+      // The core and the memory are held: the supervisor's budget runs from this receipt.
+      const waited = readMeasurementUnit(run)!;
+      durableRecord(join(run, SESSION_UNIT), { ...waited, budgetUntil: host.wallNow() + waited.budgetMs } satisfies MeasurementUnit);
       const child = spawn(binary, ["--root", cwd, "--journal", journal],
         { cwd, env: { ...env, NTS_BENCH_CPUS: "4" }, stdio: "inherit" });
       const ended = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
@@ -190,7 +194,7 @@ async function measure(binary: string, { cwd, env, journal }: Measurement): Prom
 
 /** Reuse an already sealed record, including one made before publication was
  * interrupted. Otherwise seal only the producer's newline-committed frames. */
-export function recoverSession(tree: string, journal: string, termination: SessionEnd, retainUnreached = false): { record?: string; unreached: string[] } {
+export function recoverSession(tree: string, journal: string, termination: SessionEnd): { record?: string; unreached: string[] } {
   const { raw, unreached } = readJournal(journal);
   const metadata = raw.metadata as Metadata;
   assert.match(metadata.id, /^[a-z0-9-]+$/, "benchmark journal has an invalid record id");
@@ -227,13 +231,10 @@ export function recoverSession(tree: string, journal: string, termination: Sessi
   const provenance = prior && typeof prior === "object" && !Array.isArray(prior) ? prior : {};
   const end = endText(termination);
   const session = { kind: "recovered", ...termination, end, unreached };
-  const prefix = termination.budgetMs !== undefined
-    ? { ...raw, session: { unreached } }
-    : retainUnreached ? raw : { ...raw, cases: raw.cases.slice(0, raw.cases.length - unreached.length) };
   durableRecord(record, fromNts({
     ...metadata, complete: false, finishedAt: new Date().toISOString(),
     provenance: { ...provenance, session },
-  }, prefix, {}, hosts));
+  }, { ...raw, session }, {}, hosts));
   console.error(`benchmarks: ${end}; retained ${raw.cases.length - unreached.length} of ${raw.cases.length} workloads`);
   return { record, unreached };
 }
@@ -256,9 +257,8 @@ export async function runSession(tree: string, run: string, binary: string, hist
   const sealed = await sealOracleRun(planned);
   const handoff = join(run, `${unit}.command.json`);
   rmSync(exitReceipt(journal), { force: true });
-  const measurement = { unit, budgetMs, budgetUntil: planned.observations.wallNow() + budgetMs } satisfies MeasurementUnit;
-  durableRecord(join(run, SESSION_UNIT), measurement);
-  writeFileSync(handoff, JSON.stringify({ cwd: tree, env: sealed.env, binary, journal } satisfies Measurement));
+  durableRecord(join(run, SESSION_UNIT), { unit, budgetMs } satisfies MeasurementUnit);
+  writeFileSync(handoff, JSON.stringify({ cwd: tree, env: sealed.env, binary, journal, run } satisfies Measurement));
   const binding=temporaryScopeBinding(unit+'.service',ownerUnit+'.service',{slice:toolingSlice()??RANK_SLICES["full-check"],env:sealed.env});
   const child = spawn("systemd-run", ["--user", ...toolingSliceArgs(process.env, "full-check"), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
     ...withOomScore(lowPriority(), oomRank("full-check")).map(setting => `--property=${setting}`),
@@ -271,10 +271,19 @@ export async function runSession(tree: string, run: string, binary: string, hist
     const stopped = spawnSync("systemctl", ["--user", "stop", unit], { encoding: "utf8" });
     if (stopped.status !== 0 && !stopped.stderr.includes("not loaded")) throw new Error(`cannot stop ${unit}: ${stopped.stderr}`);
   };
-  const cancelBudget = budget.schedule(() => {
-    try { expireMeasurementBudget(run, measurement); stop(); }
-    catch (error) { console.error("benchmark budget could not stop its unit; waiting for its outcome:", error); }
-  }, budgetMs);
+  let cancelBudget: (() => void) | undefined;
+  const startBudget = () => {
+    const held = readMeasurementUnit(run);
+    if (cancelBudget || held?.budgetUntil === undefined) return;
+    cancelBudget = budget.schedule(() => {
+      try { expireMeasurementBudget(run, held); stop(); }
+      catch (error) { console.error("benchmark budget could not stop its unit; waiting for its outcome:", error); }
+    }, budgetMs);
+  };
+  // The measurement's receipt says when it holds the reserved core (measure).
+  const receipt = watch(run, (_event, name) => { if (name === null || name === SESSION_UNIT) startBudget(); });
+  receipt.on("error", error => { console.error("benchmark budget could not watch its receipt:", error); });
+  startBudget();
   let wrapperStatus: number;
   try {
     const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
@@ -283,15 +292,16 @@ export async function runSession(tree: string, run: string, binary: string, hist
     });
     wrapperStatus = observedStatus(exit.code, exit.signal);
   } finally {
-    cancelBudget();
+    receipt.close();
+    cancelBudget?.();
     assertMeasurementDrained(run);
     rmSync(handoff, { force: true });
     finishRunTemporary(planned.temporary, planned.env.HOME!, true,{host:planned.observations});
   }
   const exhausted = readMeasurementUnit(run)?.budgetExpired === true;
   if (exhausted && !existsSync(journal)) {
-    console.error(`not admitted: ${BENCH_BUDGET_WAITING}`);
-    return { admitted: false, reason: BENCH_BUDGET_WAITING, budget: { milliseconds: budgetMs, unreached: [] } };
+    console.error(`not admitted: ${BENCH_BUDGET_NO_JOURNAL}`);
+    return { admitted: false, reason: BENCH_BUDGET_NO_JOURNAL, budget: { milliseconds: budgetMs, unreached: [] } };
   }
   if (!exhausted && wrapperStatus === 75 && !existsSync(journal)) return { admitted: false, reason: "not admitted" };
   const measured = readMeasurementExit(journal);

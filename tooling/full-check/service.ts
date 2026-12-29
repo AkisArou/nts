@@ -2906,11 +2906,11 @@ const BENCH_FALLBACK_DURATION_MS = 3 * HOUR;
 // variation and publication room beyond the last measured duration.
 const BENCH_DEADLINE_MARGIN_MS = 90 * 60_000;
 /**
- * The benchmarks unit's hang guard: a night's run takes two to three hours,
- * and one still going at eight never finishes. Past it the unit is stopped,
- * gone with no outcome, and nothing of it is measured.
+ * The benchmarks unit's guard against a runaway: a day of waiting for the
+ * machine, then the session's own budget (BENCH_SESSION_BUDGET_MS) and its
+ * finalization. Past it the unit is stopped, gone with no outcome.
  */
-export const BENCH_HANG_GUARD = "8h";
+export const BENCH_HANG_GUARD = "32h";
 /** The benchmarks unit's outcome, and its own output, in its run's folder (measureJob). */
 export const BENCH_OUTCOME = "bench.outcome.json";
 export const BENCH_UNIT_LOG = "bench.unit.log";
@@ -3213,7 +3213,7 @@ function benchmarkDrainPending(fx: Effects, state: State, measuring: Measuring, 
   catch (error) { return defer(due.nestedDrain?.unit ?? "nested measurement", `cannot read the nested benchmark measurement identity (${message(error)})`); }
   for (const unit of units) {
     // Let the session supervisor's ordinary budget stop use its stop grace.
-    const expired = measurement !== undefined && +now >= measurement.budgetUntil + BENCH_SESSION_STOP_MS;
+    const expired = measurement?.budgetUntil !== undefined && +now >= measurement.budgetUntil + BENCH_SESSION_STOP_MS;
     if (containingGone || expired) {
       let active: boolean;
       try { active = fx.units.running(unit); }
@@ -3314,6 +3314,30 @@ async function followBenchmarkPublication(fx: Effects, state: State, mode: "all"
     given: result => benchmarkPublicationTask(bench, result),
     remake: main => publishBenchmark(fx, state, bench, main),
   }, mode);
+}
+
+/**
+ * One night at `commit`, by hand, while the controller is stopped
+ * (`--nightly <commit>`): the controller's own steps, each kept in its state,
+ * so a controller that starts after this command stops carries on from there.
+ * A night left over is answered and published first. False when `commit` kept
+ * no record.
+ */
+export async function nightlyAt(fx: Effects, commit: string, wait: () => Promise<void>): Promise<boolean> {
+  const settle = async (): Promise<State> => {
+    for (;;) {
+      const state = readState(fx.layout.state);
+      await followBenchmarks(fx, state);
+      if (!state.benchmarks_due?.measuring && (!state.bench_publication || state.bench_publication.settled)) return state;
+      await wait();
+    }
+  };
+  const state = await settle(), now = fx.now();
+  state.benchmarks_due = { since: now.toISOString(), until: nextNightly(fx.schedule, now).toISOString() };
+  if (startBenchmarks(fx, state, commit) !== "started") return false;
+  const { run } = state.benchmarks_due.measuring!;
+  const { bench } = await settle();
+  return bench?.run === run && bench.measured;
 }
 
 /** Replay the withdrawal before rendering the reserved attempt on main. */
@@ -3820,7 +3844,7 @@ export function controllerGates(layout: Layout, controller: string, log: Effects
   return { gate, buildBench: commit => bench.run(commit, ["build"], "bench-build") };
 }
 
-function production(options: { schedule: Schedule }, selection: ControllerSelection & {commit: string}, handoff: AbortSignal): Effects {
+function production(options: { schedule: Schedule }, code: string, handoff: AbortSignal): Effects {
   const layout = defaultLayout();
   mkdirSync(layout.runs, { recursive: true });
   const git = new Git(ROOT);
@@ -3841,7 +3865,7 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
     stopBenchmarkUnit: stopBenchmarkMeasurement,
     measurement: {
       unit: MEASUREMENT_UNIT,
-      code: () => selection.commit,
+      code: () => code,
       source: commit => {
         const tree = layout.measurementCode;
         if (commit !== measurementCode) {
@@ -4279,6 +4303,8 @@ export type Options = {
   answer: { id: string; answer: TaskAnswer } | null;
   /** `--recompose-revert <sha>`: a refused culprit revert the controller recomposes on newest main. */
   recompose: string | null;
+  /** `--nightly <commit>`: that commit's benchmark night, run by hand while the controller is stopped. */
+  nightly: string | null;
   /** A records unit's work (--record), or the benchmarks unit's (--benchmarks). */
   record: RecordJob | null; benchmarks: MeasureJob | null;
   schedule: Schedule; ignored: string[];
@@ -4295,7 +4321,7 @@ type JobValue = (typeof JOB_VALUES)[number];
 export function parseOptions(argv: readonly string[]): Options {
   const schedule = { ...DEFAULT_SCHEDULE };
   let once = false, status = false, json = false, benchmarks = false, part: Part | undefined;
-  let count: Options["count"] = null, upkeep: Options["upkeep"] = null, recompose: string | null = null;
+  let count: Options["count"] = null, upkeep: Options["upkeep"] = null, recompose: string | null = null, nightly: string | null = null;
   const ignored: string[] = [], values: Partial<Record<JobValue, string>> = {};
   const response: Partial<Record<'answer'|'issue'|'reason',string>> = {};
   const value = (arg: string, name: JobValue) => {
@@ -4338,6 +4364,12 @@ export function parseOptions(argv: readonly string[]): Options {
       if (recompose) throw Error("--recompose-revert was given twice");
       recompose = revert;
     }
+    else if (arg === "--nightly") {
+      const commit = argv[++index];
+      if (!commit || !/^[0-9a-f]{40}$/.test(commit)) throw Error("--nightly takes a full commit name");
+      if (nightly) throw Error("--nightly was given twice");
+      nightly = commit;
+    }
     else if (/^--record=(?:core|wide)$/.test(arg)) part = arg.slice(9) as Part;
     else if (arg === "--benchmarks") benchmarks = true;
     else if (new RegExp(`^--(?:${JOB_VALUES.join("|")})=`).test(arg)) value(arg, arg.slice(2, arg.indexOf("=")) as JobValue);
@@ -4350,7 +4382,7 @@ export function parseOptions(argv: readonly string[]): Options {
       if (!nightly || rest.length) throw new Error("--nightly-at takes one time of day");
       schedule.nightly = nightly;
     } else throw new Error(`unknown argument ${arg}; usage: service.ts [--once | --status [--json] | --count | --count-upkeep <owner> | --record=<part> --commit=<sha> --run=<dir> --pin=<nts> --outcome=<file>`
-      + ` | --benchmarks --commit=<sha> --run=<dir> --bench=<nts-bench> --history=<dir> --outcome=<file> | --answer <id> (--issue <N> | --reason <text>) | --recompose-revert <sha>] [--nightly-at=HH:MM]`);
+      + ` | --benchmarks --commit=<sha> --run=<dir> --bench=<nts-bench> --history=<dir> --outcome=<file> | --answer <id> (--issue <N> | --reason <text>) | --recompose-revert <sha> | --nightly <sha>] [--nightly-at=HH:MM]`);
   }
   let answer: Options['answer'] = null;
   if (Object.keys(response).length) {
@@ -4373,8 +4405,8 @@ export function parseOptions(argv: readonly string[]): Options {
     delete values.outcome;
   }
   if (!record && !measure && Object.keys(values).length) throw new Error(`${Object.keys(values).map(name => `--${name}`).join(", ")} are for --record or --benchmarks`);
-  if ([once, status, count, !!record || !!measure, !!answer, !!recompose].filter(Boolean).length > 1) throw new Error("--once, --status, --count, --count-upkeep, --record, --benchmarks, --answer and --recompose-revert are each a command of its own");
-  return { once, status, json, count, upkeep, answer, recompose, record, benchmarks: measure, schedule, ignored };
+  if ([once, status, count, !!record || !!measure, !!answer, !!recompose, !!nightly].filter(Boolean).length > 1) throw new Error("--once, --status, --count, --count-upkeep, --record, --benchmarks, --answer, --recompose-revert and --nightly are each a command of its own");
+  return { once, status, json, count, upkeep, answer, recompose, nightly, record, benchmarks: measure, schedule, ignored };
 }
 
 /** The command owner clears a pending nap during shutdown. Leaving the body
@@ -4421,6 +4453,14 @@ async function main(argv: readonly string[]): Promise<number> {
     return 0;
   }
   if (options.count) return dispatchCountCommand(argv, productionCountCommand(layout), options);
+  if (options.nightly) {
+    const git = new Git(ROOT), commit = git.commit(options.nightly), main = git.commit("refs/heads/main");
+    if (!commit || !main) throw Error(`no commit ${options.nightly} in ${ROOT}`);
+    mkdirSync(layout.home, { recursive: true });
+    takeLock(layout.lock);
+    const fx = production(options, main, new AbortController().signal);
+    return await nightlyAt(fx, commit, () => waitForControllerCycle(60_000)) ? 0 : 1;
+  }
   if (ROOT === layout.controller && !options.once) {
     await runSupervisor(layout, ROOT, argv, stamp);
     return 0;
@@ -4438,7 +4478,7 @@ async function main(argv: readonly string[]): Promise<number> {
     process.off("message", onHandoff);
     if (process.connected) process.disconnect?.();
   }});
-  const fx = production(options, selection, handoff.signal);
+  const fx = production(options, selection.commit, handoff.signal);
   // The independent gate unit's receipt owns status across controller restarts.
   if (left.now || left.measurement) {
     if (left.measurement) left.now = measurementDoing(left.measurement);

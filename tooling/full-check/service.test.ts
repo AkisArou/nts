@@ -32,7 +32,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, nightlyAt, parseOptions, partSteps, RECORDER_LOG, recordJob, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {UPKEEP_OWNERS, upkeepOwner, type UpkeepEffects} from "./upkeep.ts";
 import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync,type Reach} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
@@ -5631,6 +5631,9 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
   assert.equal(parseOptions(["--count"]).upkeep, null);
   assert.throws(() => parseOptions(["--count-upkeep"]), /--count-upkeep takes one owner: node-cache, cleanup, pool, count/);
   assert.throws(() => parseOptions(["--count-upkeep", "everything"]), /takes one owner/);
+  assert.equal(parseOptions(["--nightly", commit]).nightly, commit);
+  assert.throws(() => parseOptions(["--nightly", "main"]), /--nightly takes a full commit name/);
+  assert.throws(() => parseOptions(["--nightly", commit, "--once"]), /each a command of its own/);
 });
 
 test("the wide steps follow verified when idle, without waiting for a clock slot", async t => {
@@ -6452,6 +6455,47 @@ const publishTimedBenchmark: Publisher = (tree, record, log) => {
   return { status: 0, output: `${join(tree, path)}\n` };
 };
 
+test("a night by hand first publishes the night left over, then measures the commit it is given and follows its record until it lands", async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { publisher: publishTimedBenchmark });
+  const left = repo.commit({ "a.txt": "verified\n" }, "verified");
+  await cycle(at(BEFORE));
+  const night = at(NIGHT);
+  await cycle(night); await cycle(night);
+  // The controller stops, and then the benchmarks unit, after one of its two rows.
+  const { run } = readState(repo.layout.state).benchmarks_due!.measuring!;
+  const { rows: _rows, ...metadata } = timedBenchmark(left, "07", { first: 100, second: 100 });
+  const timing = { ns_per_op: 100, checksum: "4000000000000000", spread: 1 };
+  const row = { name: "first", measured: { shown: "first", results: [timing, timing, null, timing, timing, null], absences: { outcomes: {} }, node: timing },
+    failure: null, conditions: {}, spoiled: false, failed: [] };
+  writeFileSync(join(run, SESSION_JOURNAL), [{ version: 1, metadata, cases: ["first", "second"], requested: [], lanes: null }, row]
+    .map(line => JSON.stringify(line) + "\n").join(""));
+  night.units.stop(BENCH_UNIT);
+
+  const asked = repo.commit({ "a.txt": "asked for\n" }, "a commit nothing verified");
+  const published: string[] = [];
+  const hand = at(NIGHT, { bench: (_tree, folder) => {
+    const partial = timedBenchmark(asked, "08", { first: 100 });
+    const record = join(folder, partial.id + ".json");
+    writeFileSync(record, JSON.stringify(partial));
+    return { admitted: true, status: 0, record };
+  } });
+  const done = await nightlyAt(hand, asked, async () => {
+    const state = readState(repo.layout.state), publication = state.bench_publication;
+    if (state.benchmarks_due?.measuring) return measureIn(hand);
+    assert.ok(publication?.submitted, "it waits only for a measurement or a landing");
+    published.push(publication.commit);
+    hand.queue.answers.set(publication.submitted, answer("landed", "LANDED", publication.submitted));
+  });
+  assert.equal(done, true);
+  assert.deepEqual(published, [left, asked]);
+  const state = readState(repo.layout.state);
+  assert.equal(state.benchmarks_due, undefined);
+  assert.deepEqual([state.bench?.commit, state.bench_publication?.outcome], [asked, "landed"]);
+  const first = hand.submitted[0]!.commit;
+  const record = parseRun(JSON.parse(repo.git.output(["show", `${first}:${RUNS}/${metadata.id}.json`])));
+  assert.deepEqual(record.rows.map(entry => [entry.name, entry.cells.node?.status]), [["first", "OK"], ["second", "NOT_RUN"]]);
+});
+
 test("publishing a partial night uses its named record and keeps the complete table", async t => {
   const repo = repository(t), gate = fakeGate(repo), source = "a".repeat(40);
   const baseline = timedBenchmark(source, "05", { measured: 100, unreached: 100 });
@@ -6620,7 +6664,8 @@ for (const { sealed, exitStatus, tornCopy, legacy } of [
   assert.equal(record.complete, sealed);
   if (sealed) assert.equal(kept, bytes);
   else {
-    assert.deepEqual(record.rows.map(row => row.name), ["first"]);
+    assert.deepEqual(record.rows.map(row => [row.name, row.cells.node?.status]), [["first", "OK"], ["second", "NOT_RUN"]]);
+    assert.match(renderFull([record]), /after measuring 1 of 2 workloads/);
     assert.match(renderFull([record]), exitStatus === null ? /unknown exit status/ : /OOM kill, SIGTERM \(exit 143\)/);
     assert.equal(JSON.parse(kept).provenance.session.status, exitStatus);
   }
@@ -6735,7 +6780,7 @@ test(`a named benchmark stop after budget survives controller restart (${ending}
   assert.equal(state.bench?.exitStatus, exitStatus);
   if (noJournal) {
     assert.equal(state.bench?.outcome, "not-run");
-    assert.match(state.bench!.result, /session time budget exhausted while waiting for measurement admission/);
+    assert.match(state.bench!.result, /session time budget exhausted before the measurement opened its journal/);
     assert.equal(state.bench_publication, undefined);
   } else {
     assert.equal(state.bench?.outcome, "record");
@@ -7549,7 +7594,7 @@ for (const kind of ["refused", "no-record", "interrupted", "budget"] as const) t
   repo.commit({ "a.txt": "verified" }, "verified");
   await cycle(at(BEFORE));
   await cycle(at(NIGHT));
-  const failed: Bench = kind === "budget" ? () => ({ admitted: false, reason: "session time budget exhausted while waiting for measurement admission", budget: { milliseconds: 10, unreached: [] } })
+  const failed: Bench = kind === "budget" ? () => ({ admitted: false, reason: "session time budget exhausted before the measurement opened its journal", budget: { milliseconds: 10, unreached: [] } })
     : kind === "refused" ? () => ({ admitted: false, reason: "private refusal" }) : stubBench({ noRecord: true });
   const next = at(NEXT_NIGHT, { bench: failed });
   assert.equal(await cycle(next), "benchmarks");
@@ -7558,7 +7603,7 @@ for (const kind of ["refused", "no-record", "interrupted", "budget"] as const) t
   } else measureIn(next);
   await cycle(next);
   assert.equal(readState(repo.layout.state).benchmarks_overdue, true);
-  if (kind === "budget") assert.match(readState(repo.layout.state).bench!.result, /time budget exhausted while waiting/);
+  if (kind === "budget") assert.match(readState(repo.layout.state).bench!.result, /time budget exhausted before the measurement/);
   const later = at(new Date(2026, 10, 9, 3, 30));
   assert.equal(await cycle(later), "benchmarks");
   measureIn(later);
@@ -7616,7 +7661,7 @@ test("the benchmarks unit's command is the job its own tree's service.ts parses,
   const repo = repository(t), run = join(repo.root, "run"), commit = "a".repeat(40), tree = repo.layout.bench;
   const spec = benchmarksUnit(repo.layout, { commit, run }, "/node");
   const job = { commit, run, bench: join(run, "nts-bench"), history: join(repo.layout.target, "gate-costs"), outcome: join(run, BENCH_OUTCOME) };
-  assert.deepEqual(spec, { name: "nts-full-check-bench", cwd: tree, log: join(run, BENCH_UNIT_LOG), properties: ["RuntimeMaxSec=8h"],
+  assert.deepEqual(spec, { name: "nts-full-check-bench", cwd: tree, log: join(run, BENCH_UNIT_LOG), properties: ["RuntimeMaxSec=32h"],
     command: ["/node", join(tree, "tooling/full-check/service.ts"), "--benchmarks", `--commit=${commit}`, `--run=${run}`, `--bench=${job.bench}`, `--history=${job.history}`, `--outcome=${job.outcome}`] });
   assert.deepEqual(parseOptions(spec.command.slice(2)).benchmarks, job);
   assert.throws(() => parseOptions(["--benchmarks", `--commit=${commit}`]), /--benchmarks takes --commit, --run, --bench, --history and --outcome, all of them/);
