@@ -1986,6 +1986,10 @@ size_t nts_counted_releases(void);
    thing reference counting cannot: `awfy-bounce` has five counting operations
    in the whole program and allocates a hundred objects an iteration. */
 size_t nts_counted_allocations(void);
+/* The most objects live at once since the last `nts_counting_reset`, which is
+ * what a program that lets go of things late has high while every other count
+ * balances. Counted as the others are, only under `NTS_COUNT_OPERATIONS`. */
+size_t nts_counted_peak_live(void);
 /* Units the content-facts scan read (`nts_str_scan_facts`): the work a
  * consumer asking for a fact it lacks pays, which a string's kept facts
  * (`NTS_STRING_PREFIX`, `NTS_STRING_EXACT`) bound to one scan of each unit.

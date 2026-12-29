@@ -183,20 +183,89 @@ static void nts_collect_at_checkpoint(void) {
   nts_collect_cycles();
 }
 
+/* The candidate list's first capacity, and its least after a look for handled
+   ones. */
+#define NTS_REJECTED_ROOM 32u
+
+static NtsPromise **nts_rejected_room(uint32_t capacity) {
+  NtsPromise **room =
+      (NtsPromise **)nts_heap_alloc((size_t)capacity * sizeof *room, 0);
+  if (!room) {
+    fprintf(stderr, "nts: out of memory recording a rejected promise\n");
+    abort();
+  }
+  return room;
+}
+
+/* Let go of the candidates that have a handler by now, in a job of its own.
+ *
+ * A loop that catches a rejected `await` each turn makes one candidate a turn
+ * and is one checkpoint from start to end, so a list that only the checkpoint
+ * clears held every promise and reason the loop ever made: 2 GB for ten
+ * million, where node holds none.
+ *
+ * **A job, and not part of the rejection that fills the list.** Letting go of a
+ * promise can be the end of its reason, and a foreign object's release may run
+ * program code, which settling a promise never does: the compiler moves reads
+ * of the program's bindings across a settlement on that ground
+ * (`runtime::settles_private_promise`). A job is where program code runs
+ * anyway, and the order of the program's own jobs does not see one more.
+ *
+ * The list is replaced before anything is released, so a release that rejects,
+ * subscribes or checkpoints finds it whole. What stays keeps its order, which
+ * is the order of the reports. At least half of the new room is free, so a
+ * look at n candidates follows n / 2 rejections: a constant for each, and
+ * nothing on the path that attaches a handler. */
+static void nts_drop_handled_rejections(void *state) {
+  (void)state;
+  NtsPromise **held = nts_env->rejected;
+  uint32_t end = nts_env->rejected_len;
+  uint32_t kept = 0;
+  for (uint32_t at = nts_env->rejected_at; at < end; at++) {
+    kept += !held[at]->handled;
+  }
+  if (kept == end - nts_env->rejected_at) {
+    return;
+  }
+  uint32_t capacity = NTS_REJECTED_ROOM;
+  while (capacity / 2u < kept) {
+    capacity *= 2u;
+  }
+  NtsPromise **room = nts_rejected_room(capacity);
+  uint32_t handled = 0;
+  kept = 0;
+  for (uint32_t at = nts_env->rejected_at; at < end; at++) {
+    if (held[at]->handled) {
+      held[handled++] = held[at];
+    } else {
+      room[kept++] = held[at];
+    }
+  }
+  nts_env->rejected = room;
+  nts_env->rejected_at = 0;
+  nts_env->rejected_len = kept;
+  nts_env->rejected_cap = capacity;
+  for (uint32_t at = 0; at < handled; at++) {
+    nts_release((NtsHeader *)held[at]);
+  }
+  nts_heap_free(held);
+}
+
 /* A promise that rejected with nothing listening, remembered until the
    checkpoint can decide. Retained: the program may hold no other reference to
    it, and the report needs its reason. */
 static void nts_rejection_candidate(NtsPromise *promise) {
   if (nts_env->rejected_len == nts_env->rejected_cap) {
-    uint32_t want = nts_env->rejected_cap == 0 ? 4 : nts_env->rejected_cap * 2;
-    NtsPromise **grown =
-        nts_heap_resize(nts_env->rejected, (size_t)want * sizeof *grown, 0);
-    if (grown == 0) {
-      fprintf(stderr, "nts: out of memory recording a rejected promise\n");
-      abort();
+    uint32_t held = nts_env->rejected_len;
+    uint32_t capacity = held == 0 ? NTS_REJECTED_ROOM : held * 2u;
+    NtsPromise **room = nts_rejected_room(capacity);
+    if (held != 0) {
+      memcpy(room, nts_env->rejected, (size_t)held * sizeof *room);
+      nts_enqueue_microtask((NtsTask){.run = nts_drop_handled_rejections});
     }
-    nts_env->rejected = grown;
-    nts_env->rejected_cap = want;
+    nts_heap_free(nts_env->rejected);
+    nts_env->rejected = room;
+    nts_env->rejected_cap = capacity;
   }
   nts_retain((NtsHeader *)promise);
   nts_env->rejected[nts_env->rejected_len++] = promise;
@@ -222,19 +291,20 @@ static void nts_rejection_candidate(NtsPromise *promise) {
  * projection, so the shared reporter describes the original value without
  * a separate promise-side representation of its message. */
 static void nts_report_unhandled_rejections(void) {
-  uint32_t at = 0;
-  while (at < nts_env->rejected_len) {
-    NtsPromise *promise = nts_env->rejected[at++];
+  while (nts_env->rejected_at < nts_env->rejected_len) {
+    /* Out of the list before its release or its report, either of which can
+       come back here: a release may run program code that checkpoints, and an
+       embedder that survives the report finds the ones after it next time. */
+    NtsPromise *promise = nts_env->rejected[nts_env->rejected_at++];
     if (promise->state == NTS_PROMISE_REJECTED && !promise->handled) {
-      /* The list is not cleared first: `nts_uncaught` does not return, and an
-         embedder that survives it will see the same promise again only if it
-         rejects again. */
       NtsValue reason = nts_promise_reason(promise);
       nts_value_retain(reason);
+      nts_release((NtsHeader *)promise);
       nts_uncaught(reason, 0);
     }
     nts_release((NtsHeader *)promise);
   }
+  nts_env->rejected_at = 0;
   nts_env->rejected_len = 0;
 }
 

@@ -222,8 +222,10 @@ C, LLVM and the JVM, and designed for Wasm.
 ## Unhandled rejections
 
 A promise rejected with no handler is a candidate; at the end of the outermost
-checkpoint, every candidate still unhandled ends the program as an uncaught
-error. On C, LLVM and the JVM the line names the actual object's class and its
+checkpoint, the first candidate still unhandled, in the order they rejected,
+ends the program as an uncaught error. A candidate that gets a handler before
+then is released while the drain runs, so a loop that catches a rejected `await`
+each turn holds a bounded number of them. On C, LLVM and the JVM the line names the actual object's class and its
 fixed string `message` field (`nts: uncaught RangeError: boom`), or prints the
 thrown primitive value itself. The exit status is 1. On Wasm, by design, the
 reason is thrown to the JavaScript host.

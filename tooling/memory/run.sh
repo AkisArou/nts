@@ -201,15 +201,22 @@ if [ "${1-}" = --case ]; then
     # in a case that is about which path its objects die by: `typed N`.
     typed=$(read_num "$elided" typed)
     want_typed=$(grep '^typed ' "$dir/expected" | awk '{print $2}')
-    # One `typed N` at most, and N a count: anything else is refused by name
-    # rather than compared, so a typo cannot pass as "not checked".
-    typed_lines=$(grep -cE '^typed( |$)' "$dir/expected" || true)
-    if [ "$typed_lines" -gt 1 ] ||
-       { [ "$typed_lines" -eq 1 ] && ! grep -qE '^typed [0-9]+$' "$dir/expected"; }; then
-      malformed_typed=1
-    else
-      malformed_typed=""
-    fi
+    # And for the most objects live at once, in a case about *when* a program
+    # lets go of something: `peak N`. Every other column balances however late
+    # that is.
+    peak=$(read_num "$elided" peak)
+    want_peak=$(grep '^peak ' "$dir/expected" | awk '{print $2}')
+    # One `typed N` and one `peak N` at most, and N a count: anything else is
+    # refused by name rather than compared, so a typo cannot pass as "not
+    # checked".
+    malformed=""
+    for word in typed peak; do
+      lines=$(grep -cE "^$word( |\$)" "$dir/expected" || true)
+      if [ "$lines" -gt 1 ] ||
+         { [ "$lines" -eq 1 ] && ! grep -qE "^$word [0-9]+\$" "$dir/expected"; }; then
+        malformed=$word
+      fi
+    done
     ideal=$(grep '^ideal ' "$dir/expected" | awk '{print $2}')
     floor=$(grep '^allocated ' "$dir/expected" | awk '{print $2}')
 
@@ -218,7 +225,7 @@ if [ "${1-}" = --case ]; then
     [ "$answer" = "$naive_answer" ] || { note="ANSWER CHANGED: $naive_answer -> $answer"; fail=1; }
     [ "$leaked" = "0" ] || { note="LEAKED $leaked"; fail=1; }
     [ -n "$floor" ] || { note='no "allocated" line in expected'; fail=1; }
-    [ -z "$malformed_typed" ] || { note='malformed "typed" line in expected: want one "typed N"'; fail=1; }
+    [ -z "$malformed" ] || { note="malformed \"$malformed\" line in expected: want one \"$malformed N\""; fail=1; }
     # The two floors are not independent. Nothing on the frame has a count to
     # change, so an allocation floor of zero forces an operation floor of zero --
     # and six `expected` files said otherwise, because they were written when
@@ -238,6 +245,8 @@ if [ "${1-}" = --case ]; then
         over="${over:+$over, }$cand candidates against $want_cand"
       [ -n "$want_typed" ] && [ "$typed" -ne "$want_typed" ] &&
         over="${over:+$over, }$typed typed deaths against $want_typed"
+      [ -n "$want_peak" ] && [ "$peak" -ne "$want_peak" ] &&
+        over="${over:+$over, }$peak live at once against $want_peak"
       [ -n "$over" ] && { note="$over above"; fail=1; }
     fi
 
@@ -246,7 +255,7 @@ if [ "${1-}" = --case ]; then
     printf '%-20s %-4s %7s %7s %7s %6s %7s %6s %6s   %s\n' \
       "$name" "$backend" "$n" "$a" "$ideal" "$ratio" "$alloc" "$floor" "${want_cand:+$cand}" "$note"
     if [ -n "${NTS_MEMORY_COUNTS:-}" ]; then
-      echo "operations=$a naive=$n allocated=$alloc typed=$typed candidates=$cand" > "$NTS_MEMORY_COUNTS"
+      echo "operations=$a naive=$n allocated=$alloc typed=$typed candidates=$cand peak=$peak" > "$NTS_MEMORY_COUNTS"
     fi
   }
   one_case

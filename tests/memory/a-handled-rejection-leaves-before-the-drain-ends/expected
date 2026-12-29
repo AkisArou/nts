@@ -1,0 +1,14 @@
+ideal 11010
+allocated 2002
+peak 68
+because What the case is for is `peak`: a thousand turns allocate two thousand
+because objects, and no more than sixty-eight are ever live at once. The list of
+because promises that rejected with nobody listening has room for thirty-two; the
+because turn that fills it queues a job that lets the handled ones go. That is
+because thirty-three promises and as many errors, the frame and its own promise.
+because Held until the drain ends, all two thousand and two are live at once, and
+because every other column here is the same.
+because
+because Operations, eleven a turn, and allocations, a promise and an error a turn:
+because a measurement, not an argument, recorded so that a change that adds
+because counting to a rejection is seen rather than absorbed.

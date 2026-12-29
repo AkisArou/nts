@@ -137,6 +137,7 @@ struct NtsEnvironment {
   /* Deaths a generated typed release finished itself (`nts_object_reclaim`).
      Counted only with `NTS_COUNT_OPERATIONS`, like `releases`. */
   size_t typed_deaths;
+  size_t peak_live;
   /* Units the content-facts scan read (`nts_str_scan_facts`), counted the
      same way. */
   size_t fact_units;
@@ -164,10 +165,13 @@ struct NtsEnvironment {
   bool join_active;
   NtsQueue microtask_queue;
   NtsQueue tick_queue;
-  /* Promises that rejected with nothing listening, this turn. Usually empty:
-     an `await` subscribes before the operation can settle, so only a rejection
-     nobody is waiting for lands here. Checked and cleared by the checkpoint. */
+  /* Promises that rejected with nothing listening, this turn, oldest first.
+     Most get a handler before the turn ends, and those leave when the list
+     fills (`nts_drop_handled_rejections`). The checkpoint reports the rest and
+     clears it. `rejected_at` is the first one a report has not come to, and is
+     past the start only while one runs or after an embedder survived one. */
   NtsPromise **rejected;
+  uint32_t rejected_at;
   uint32_t rejected_len;
   uint32_t rejected_cap;
   NtsMap *symbol_registry;
@@ -375,6 +379,12 @@ size_t nts_counted_allocations(void) { return NTS_TOTAL(allocations); }
 static void nts_note_allocation(void) {
   nts_env->allocated++;
   nts_env->allocations++;
+#ifdef NTS_COUNT_OPERATIONS
+  size_t live = nts_env->allocated - nts_env->reclaimed;
+  if (live > nts_env->peak_live) {
+    nts_env->peak_live = live;
+  }
+#endif
 }
 
 /* Every call to `nts_retain` and `nts_release`, counted where it arrives rather
@@ -392,6 +402,7 @@ static void nts_note_allocation(void) {
 size_t nts_counted_retains(void) { return NTS_TOTAL(retains); }
 size_t nts_counted_releases(void) { return NTS_TOTAL(releases); }
 size_t nts_counted_typed_deaths(void) { return NTS_TOTAL(typed_deaths); }
+size_t nts_counted_peak_live(void) { return NTS_TOTAL(peak_live); }
 size_t nts_counted_fact_units(void) { return NTS_TOTAL(fact_units); }
 
 /* A generated typed release's arrival, counted as `nts_release` counts its
@@ -412,6 +423,7 @@ void nts_counting_reset(void) {
     e->releases = 0;
     e->allocations = 0;
     e->typed_deaths = 0;
+    e->peak_live = e->allocated - e->reclaimed;
     e->fact_units = 0;
   }
 }

@@ -801,6 +801,7 @@ public final class RuntimeRegression {
     private static void testPromises() {
         testRejectedValues();
         testPromiseAllKinds();
+        testRejectionCandidates();
         testPromiseJoin();
         final StringBuilder out = new StringBuilder();
         NtsPromise p = NtsPromise.newPromise();
@@ -844,6 +845,52 @@ public final class RuntimeRegression {
         NtsEnv.microtask(NtsEnv.current(), new NtsResumable() { public void @@RESUME@@() { out.append('M'); NtsEnv.tick(NtsEnv.current(), record(out, "t")); } });
         NtsEnv.microtask(NtsEnv.current(), record(out, "m")); NtsEnv.drain(NtsEnv.current());
         equal(out.toString(), "TMmt", "tick/microtask checkpoint ordering");
+    }
+    /**
+     * The rejection candidates while a drain runs: the handled ones leave when
+     * the array fills, and the others stay in the order they rejected.
+     */
+    private static void testRejectionCandidates() {
+        final NtsEnv env = NtsEnv.create(NtsEnv.VIRTUAL);
+        NtsEnv previous = NtsEnv.enterEnv(env);
+        try {
+            final NtsResumable nothing = new NtsResumable() { public void @@RESUME@@() {} };
+            final int[] left = {10000};
+            NtsEnv.microtask(env, new NtsResumable() {
+                public void @@RESUME@@() {
+                    if (left[0]-- == 0) { return; }
+                    NtsPromise promise = NtsPromise.newPromise();
+                    NtsPromise.reject(promise, "heard");
+                    NtsPromise.subscribe(promise, nothing);
+                    NtsEnv.microtask(env, this);
+                    check(env.rejected.length == NtsEnv.REJECTED_ROOM, "a drain holds a bounded number of handled rejections");
+                }
+            });
+            NtsEnv.drain(env);
+            check(left[0] < 0 && env.rejectedCount == 0, "the drain ends with no candidate held");
+
+            // A plain loop before anything can run: every second one is
+            // nobody's until the end, so half are kept across each look and
+            // the array has to grow.
+            NtsPromise[] unheard = new NtsPromise[500000];
+            for (int i = 0; i < 2 * unheard.length; i++) {
+                NtsPromise promise = NtsPromise.newPromise();
+                NtsPromise.reject(promise, "unheard");
+                if (i % 2 == 1) { unheard[i / 2] = promise; } else { NtsPromise.subscribe(promise, nothing); }
+            }
+            int next = 0;
+            for (int at = 0; at < env.rejectedCount; at++) {
+                if (NtsPromise.unhandled(env.rejected[at])) {
+                    check(env.rejected[at] == unheard[next++], "unhandled candidates keep their order");
+                }
+            }
+            number(next, unheard.length, "no unhandled candidate is dropped");
+            for (NtsPromise promise : unheard) { NtsPromise.subscribe(promise, nothing); }
+            NtsEnv.drain(env);
+            number(env.rejectedCount, 0, "a report clears the candidates");
+        } finally {
+            NtsEnv.leaveEnv(env, previous);
+        }
     }
     private static void testPromiseJoin() {
         NtsEnv env = NtsEnv.create(NtsEnv.VIRTUAL);

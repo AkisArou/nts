@@ -1233,6 +1233,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_count_release", None, None, Raising::NoRaise),
     ("nts_counted_allocations", None, None, Raising::NoRaise),
     ("nts_counted_fact_units", None, None, Raising::NoRaise),
+    ("nts_counted_peak_live", None, None, Raising::NoRaise),
     ("nts_counted_releases", None, None, Raising::NoRaise),
     ("nts_counted_retains", None, None, Raising::NoRaise),
     ("nts_counted_typed_deaths", None, None, Raising::NoRaise),

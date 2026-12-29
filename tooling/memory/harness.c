@@ -110,13 +110,15 @@ int main(void) {
      (`nts_object_reclaim`): which path a case's objects died by. */
   size_t typed = nts_counted_typed_deaths();
   size_t candidates = nts_cycle_candidates() - candidates_before;
+  /* The most this run had live at once, over what was live before it. */
+  size_t peak = nts_counted_peak_live() - before;
   nts_collect_cycles();
   size_t after = nts_live_count();
 
   (void)settled;
   printf("retains=%zu releases=%zu allocated=%zu candidates=%zu typed=%zu "
-         "leaked=%zd answer=%.0f\n",
-         retains, releases, allocated, candidates, typed,
+         "peak=%zu leaked=%zd answer=%.0f\n",
+         retains, releases, allocated, candidates, typed, peak,
          (ptrdiff_t)after - (ptrdiff_t)before, answer);
   return 0;
 }

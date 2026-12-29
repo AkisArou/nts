@@ -1243,6 +1243,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_counted_peak_live",
+        returns: "i64",
+        params: &[],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_counted_releases",
         returns: "i64",
         params: &[],
