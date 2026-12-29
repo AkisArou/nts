@@ -715,6 +715,59 @@ fn a_published_string_constant_keeps_its_global_and_folds_at_reads() {
 }
 
 #[test]
+fn every_folded_constant_an_export_list_names_keeps_its_global() {
+    // Each kind of `const` lowering folds, published both ways and not at all.
+    // A folded value needs storage only for readers outside the module, and an
+    // export list makes them as surely as an `export` modifier does.
+    let root = crate::scratch::ScratchDir::in_target("module-listed-constants");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        "const NUMBER = 42; const FLAG = true; const DERIVED = NUMBER * 2; const NOTHING = null;
+         const ASKED = typeof Math.hypot === \"function\";
+         const HIDDEN = 7;
+         export const MARKED = 43;
+         export { NUMBER, FLAG, DERIVED, NOTHING, ASKED };
+         export function demo(seed: number): number { return NUMBER + DERIVED + HIDDEN + MARKED + seed; }",
+    )
+    .unwrap();
+    for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
+        let prepared = prepare_config_for(&config, backend);
+        let global = |name: &str| {
+            prepared
+                .program
+                .globals
+                .iter()
+                .find(|global| global.name == name)
+        };
+        for published in ["NUMBER", "FLAG", "DERIVED", "NOTHING", "ASKED", "MARKED"] {
+            assert!(
+                global(published).is_some_and(|global| global.exported),
+                "{backend:?}: {published} keeps a published global"
+            );
+        }
+        assert!(global("HIDDEN").is_none(), "{backend:?}: HIDDEN folds away");
+        let demo = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == "demo")
+            .expect("demo compiles");
+        assert!(
+            demo.values
+                .iter()
+                .all(|value| !matches!(value.kind, hir::OpKind::GlobalGet(_))),
+            "{backend:?}: every read in the module is its number"
+        );
+    }
+}
+
+#[test]
 fn a_named_function_alias_only_needs_storage_when_consumed_as_a_value() {
     let root = crate::scratch::ScratchDir::in_target("module-alias-disposition");
     let config = root.join("tsconfig.json");

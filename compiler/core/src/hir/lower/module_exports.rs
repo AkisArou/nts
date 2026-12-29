@@ -6,7 +6,8 @@ use super::{
     module_namespace_of, namespace_of, probe_kind, representation, syntax,
 };
 
-/// Whether a variable declaration carries `export`.
+/// Whether a variable declaration carries `export` itself. An export list
+/// publishes one that does not: ask `module_bindings::published_binding`.
 ///
 /// The modifier is on the enclosing `VariableStatement` rather than on the
 /// declaration or its list, so this walks to the statement. Split out of

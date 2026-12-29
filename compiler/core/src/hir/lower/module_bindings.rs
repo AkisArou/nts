@@ -689,7 +689,8 @@ fn plan_module_binding(
     // initializer is code is storage like any other, written once by
     // `module#init`.
     //
-    // Unless it is **exported**, and then it needs both. A reader inside
+    // Unless it is **published**, by its own `export` or by an export list
+    // naming it, and then it needs both. A reader inside
     // this module still gets the number; a reader outside needs something
     // to name, and `publish_surface` publishes a *global* -- so folding an
     // exported constant away left nothing for the export table to point at
@@ -708,19 +709,19 @@ fn plan_module_binding(
     // the number and which nothing ever writes.
     if kind == nts_semantic_schema::VariableKind::Const && constant.is_some() {
         scope.constants.insert(symbol.0, value);
-        if !declaration_is_exported(probe, id) {
+        if !published_binding(probe, exported_symbols, id, symbol) {
             return EvaluationDisposition::Static;
         }
     }
     // A `const` that asks whether the target provides a runtime helper is
     // that question wherever it is read (`ModuleScope::questions`), and
-    // needs a global only to be exported, as a folded constant does.
+    // needs a global only to be published, as a folded constant does.
     if kind == nts_semantic_schema::VariableKind::Const
         && let Some(initializer) = initializer
         && probe.asks_what_is_provided(initializer)
     {
         scope.questions.insert(symbol.0, initializer);
-        if !declaration_is_exported(probe, id) {
+        if !published_binding(probe, exported_symbols, id, symbol) {
             return EvaluationDisposition::Static;
         }
     }
@@ -774,7 +775,13 @@ fn plan_module_binding(
     EvaluationDisposition::Static
 }
 
-fn published_binding(
+/// Whether readers outside the module can name a binding: its declaration
+/// carries `export`, or an export list names it (`export { X }`). The one rule
+/// for every binding whose storage folds away when nothing outside reads it.
+///
+/// `exported_symbols` holds the export lists' symbols between questions; a
+/// caller with one question passes `&mut None`.
+pub(super) fn published_binding(
     probe: &FuncBuilder<'_>,
     exported_symbols: &mut Option<FxHashSet<SymbolId>>,
     declaration: NodeId,

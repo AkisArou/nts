@@ -497,7 +497,7 @@ impl FuncBuilder<'_> {
             return None;
         };
         let name = self.name_node(declaration)?;
-        if super::module_exports::declaration_is_exported(self, declaration) {
+        if super::module_bindings::published_binding(self, &mut None, declaration, symbol) {
             return None;
         }
         for (index, node) in (0..=u32::MAX).zip(&self.snapshot.nodes) {
