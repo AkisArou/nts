@@ -3,7 +3,8 @@
 // The control converts integers.
 
 export function control(n: number): string {
-  return `${BigInt(n)} ${BigInt(-n)} ${BigInt(n * 2 ** 60)}`;
+  const whole = n | 0;
+  return `${BigInt(whole)} ${BigInt(-whole)} ${BigInt(whole * 2 ** 60)}`;
 }
 
 function converted(n: number): string {

@@ -273,7 +273,17 @@ impl FuncBuilder<'_> {
 
     /// The type `call` takes `argument` at.
     fn taken_by_the_call(&self, call: NodeId, argument: NodeId) -> Option<TypeId> {
-        let arguments = self.invocation(call)?.arguments(self);
+        let site = self.invocation(call)?;
+        // `Object`'s statics read what they are given at its own type:
+        // `Object.entries` declares a table or an array-like, and walks the
+        // properties the literal states.
+        if self
+            .builtin_global_member(site.callee)
+            .is_some_and(|(global, _)| global.name == "Object")
+        {
+            return None;
+        }
+        let arguments = site.arguments(self);
         let at = arguments.iter().position(|&node| node == argument)?;
         // What a spread supplies has no length here.
         if arguments[..at]
