@@ -1977,6 +1977,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read, argmem: readwrite)"],
     },
     Signature {
+        name: "nts_is_table",
+        returns: "zeroext i1",
+        params: &["ptr align 8 dead_on_return"],
+        attributes: &["nounwind", "willreturn", "memory(read, argmem: readwrite)"],
+    },
+    Signature {
         name: "nts_is_view_kind",
         returns: "zeroext i1",
         params: &["ptr align 8 dead_on_return", "double"],

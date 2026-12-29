@@ -1755,6 +1755,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_is_table",
+        returns: "i1",
+        params: &["[2 x i64]"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_is_view_kind",
         returns: "i1",
         params: &["[2 x i64]", "double"],

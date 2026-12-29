@@ -749,6 +749,7 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
         ),
         "nts_is_map" => (types::VALUE, "isMap", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_set" => (types::VALUE, "isSet", "(Lnts/rt/NtsValue;)Z"),
+        "nts_is_table" => (types::VALUE, "isTable", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_promise" => (types::VALUE, "isPromise", "(Lnts/rt/NtsValue;)Z"),
         "nts_view_join" => (
             types::VIEW_BASE,

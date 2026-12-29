@@ -100,6 +100,14 @@ bool nts_is_map(NtsValue value) { return nts_is_map_like(value, true); }
 
 bool nts_is_set(NtsValue value) { return nts_is_map_like(value, false); }
 
+bool nts_is_table(NtsValue value) {
+  if (!NTS_TAG_IS_MANAGED(nts_value_tag(value))) {
+    return false;
+  }
+  const NtsHeader *object = nts_value_reference(value);
+  return object && object->descriptor == &nts_desc_table;
+}
+
 bool nts_is_date(NtsValue value) {
   if (!NTS_TAG_IS_MANAGED(nts_value_tag(value))) {
     return false;

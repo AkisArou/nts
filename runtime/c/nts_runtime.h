@@ -4491,6 +4491,8 @@ NTS_READS_ONLY bool nts_is_date(NtsValue value);
 NTS_READS_ONLY bool nts_is_regexp(NtsValue value);
 NTS_READS_ONLY bool nts_is_map(NtsValue value);
 NTS_READS_ONLY bool nts_is_set(NtsValue value);
+/* A dictionary: an object the program uses as a table, not one of a layout. */
+NTS_READS_ONLY bool nts_is_table(NtsValue value);
 
 /* `value instanceof Promise`.
  *

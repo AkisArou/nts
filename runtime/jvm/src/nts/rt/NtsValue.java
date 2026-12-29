@@ -907,6 +907,11 @@ public final class NtsValue {
         return ref instanceof NtsMap && !(ref instanceof NtsDictionary);
     }
 
+    /** Whether a value is a dictionary, not an object of a layout. */
+    public static boolean isTable(NtsValue value) {
+        return value != null && value.ref instanceof NtsDictionary;
+    }
+
     /**
      * Record-key membership on an open receiver: -1 for another kind, otherwise
      * the existing dictionary lookup's 0 or 1. Presence includes an undefined

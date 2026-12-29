@@ -400,6 +400,7 @@ impl FuncBuilder<'_> {
             let wrong = assertions::disallowed(self, id, value, brand, &allowed);
             assertions::decline_when(self, id, wrong, "a value without a RegExp matcher");
         }
+        self.require_a_claimed_table(id, value, &want);
         // An unerase is where an erased value acquires a class, so this is one
         // of the places a layout has to exist and nothing else asks for one.
         // `materialize` covers a function's *signature* types, and a value read
@@ -413,6 +414,56 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         self.refuse_a_foreign_layout(id, value, &want, &origin)?;
         Ok(self.push(OpKind::unerase(value), want, origin))
+    }
+
+    /// Stop where the program claims `value` is a table or a collection and it
+    /// is not: `value as Record<string, unknown>` of an object a literal wrote,
+    /// or a guard answering `value is Record<string, unknown>` of one.
+    ///
+    /// JavaScript has one kind of object, and a table and a layout are two
+    /// here. The claim is the program's own, so nothing tested it, and a lookup
+    /// would read the object's fields as a table's storage.
+    fn require_a_claimed_table(&mut self, id: NodeId, value: ValueId, want: &HirType) {
+        let (test, named) = match want {
+            HirType::Managed(ManagedType::Table(_, _)) => ("nts_is_table", "a dictionary"),
+            HirType::Managed(ManagedType::Map(_, _)) => ("nts_is_map", "a `Map`"),
+            HirType::Managed(ManagedType::Set(_)) => ("nts_is_set", "a `Set`"),
+            _ => return,
+        };
+        if matches!(self.values[value.0 as usize].kind, OpKind::Erase { value: held, .. }
+            if self.values[held.0 as usize].ty == *want)
+        {
+            return;
+        }
+        let asserted = matches!(
+            self.kind_of(id),
+            Some(syntax::AS_EXPRESSION | syntax::TYPE_ASSERTION_EXPRESSION)
+        );
+        // Only a program's own guard narrows an open value to a dictionary;
+        // `instanceof` has tested a collection.
+        let guarded = test == "nts_is_table"
+            && self
+                .read_type(id)
+                .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+                .is_some_and(|record| {
+                    matches!(
+                        record.kind,
+                        TypeKind::Any | TypeKind::Unknown | TypeKind::NonPrimitive
+                    )
+                });
+        if !asserted && !guarded {
+            return;
+        }
+        let origin = self.origin(id);
+        let is = self.call_runtime(test, vec![value], HirType::Bool, &origin);
+        let allowed = self.absences_of(id).unwrap_or_default();
+        let wrong = assertions::disallowed(self, id, value, is, &allowed);
+        assertions::decline_when(
+            self,
+            id,
+            wrong,
+            &format!("a value read as {named}, which it is not"),
+        );
     }
 
     /// Whether every arm of this node's union type is the given class or below

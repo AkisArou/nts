@@ -1633,6 +1633,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_is_table",
+        Some(&[None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
         "nts_is_view_kind",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
         Some(HirType::Bool),
@@ -4599,6 +4605,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_is_map",
     "nts_is_promise",
     "nts_is_set",
+    "nts_is_table",
     "nts_is_view_kind",
     "nts_json_key_index",
     "nts_json_number",
