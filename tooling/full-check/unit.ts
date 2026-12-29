@@ -7,7 +7,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 //
 //   node tooling/full-check/unit.ts                  print the controller and count units
 //   node tooling/full-check/unit.ts --install        make the controller tree and link its inputs, write the units,
-//                                                    record their host variables for the landing service, reload systemd
+//                                                    record the host variables both services run with, reload systemd
 //   options: --nightly-at=03:00
 //
 // Then `systemctl --user enable --now nts-full-check` starts the controller,
@@ -224,7 +224,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       const dir = join(homedir(), ".config/systemd/user");
       mkdirSync(dir, { recursive: true });
       for (const [name, text] of files) writeFileSync(join(dir, name), text);
-      // The landing service starts with the variables these units hold.
+      // Both services run with the variables these units hold.
       recordServiceEnvironment(LANDING_HOME, unitOptions.env);
       run("systemctl", ["--user", "daemon-reload"], root);
       console.log([

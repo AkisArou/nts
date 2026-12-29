@@ -19,6 +19,7 @@ import {landingStatus,reportLandingStatus} from './status.ts';
 import {describePool,Pool,PoolRetry,type PoolOptions} from './pool.ts';
 import {TreeOwnershipUnavailable} from './tree-users.ts';
 import {hostObservations} from '../gate/host-observations.ts';
+import { recordServiceEnvironment } from "../gate/service-environment.ts";
 import {ownMemory} from '../gate/test-memory.ts';
 import { fixture } from './run-fixture.ts';
 import { runLanding, type RunOptions } from './run.ts';
@@ -248,6 +249,30 @@ test("the command refuses before it acts: usage, policy variables, the removed -
   const serve = c.run(["serve"], elsewhere);
   assert.equal(serve.status, 2);
   assert.match(serve.out, /the service runs from the shared checkout/);
+});
+
+test("the service takes the recorded host variables itself, whatever its starter holds", t => {
+  const c = cli(t), bin = join(c.s.dir, "recorded"), seen = join(bin, "seen");
+  mkdirSync(bin);
+  // An idle drain asks the user manager; only the recorded PATH reaches this one.
+  writeFileSync(join(bin, "systemctl"), `#!/bin/sh\nenv > ${JSON.stringify(seen)}\n`, { mode: 0o755 });
+  const variables = { JDK_HOME: "/recorded/jdk", ANDROID_SDK_ROOT: "/recorded/sdk", DEBUGINFOD_URLS: "https://recorded.invalid" };
+  const refused = c.run(["serve"]);
+  assert.equal(refused.status, 2, refused.out);
+  assert.match(refused.out, /refused to start: \S*\/service-environment\.json cannot be read/);
+  c.queue.submit(c.s.git(["rev-parse", "HEAD"]));
+  assert.match(c.queue.startFailure()!.message, /service-environment\.json cannot be read/, "a waiting change is told why");
+  c.queue.withdraw(c.queue.waiting()[0]!.id);
+  recordServiceEnvironment(c.landing, { ...c.env, ...variables, PATH: `${bin}:${c.env.PATH}` });
+  const starters: Record<string, string>[] = [{}, { JDK_HOME: "/agent/jdk", ANDROID_SDK_ROOT: "/agent/sdk", CC: "/agent/cc" }];
+  for (const starter of starters) {
+    rmSync(seen, { force: true });
+    const served = c.run(["serve"], c.s.root, starter);
+    assert.equal(served.status, 0, served.out);
+    const held = new Map(readFileSync(seen, "utf8").split("\n").map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+    for (const [name, value] of Object.entries(variables)) assert.equal(held.get(name), value, served.out);
+    assert.equal(held.has("CC"), false, "a host variable the record lacks is not the service's");
+  }
 });
 
 test("an answer recorded before refresh requests were counted apart still reads, with none", t => {

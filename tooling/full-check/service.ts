@@ -26,6 +26,7 @@ import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
 import { alive, lineDir, readLine } from "../gate/live-admission.ts";
 import type { Priority } from "../gate/ranks.ts";
 import { hostTool, nodeToolchain } from '../gate/toolchain.ts';
+import { adoptServiceEnvironment } from "../gate/service-environment.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
@@ -4459,12 +4460,15 @@ async function main(argv: readonly string[]): Promise<number> {
   if (options.nightly) {
     const git = new Git(ROOT), commit = git.commit(options.nightly), main = git.commit("refs/heads/main");
     if (!commit || !main) throw Error(`no commit ${options.nightly} in ${ROOT}`);
+    adoptServiceEnvironment(LANDING_HOME, process.env);
     mkdirSync(layout.home, { recursive: true });
     takeLock(layout.lock);
     const fx = production(options, main, new AbortController().signal);
     return await nightlyAt(fx, commit, () => waitForControllerCycle(60_000)) ? 0 : 1;
   }
   if (ROOT === layout.controller && !options.once) {
+    // The controller it starts, and that one's gates, inherit these.
+    adoptServiceEnvironment(LANDING_HOME, process.env);
     await runSupervisor(layout, ROOT, argv, stamp);
     return 0;
   }

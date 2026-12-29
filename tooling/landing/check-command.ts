@@ -6,6 +6,7 @@ import { assertLandingEnvironment } from "../gate/canonical-environment.ts";
 import { rankedScopeArgs } from "../gate/scopes/bound-slice.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { gateEnvironmentError } from "../gate/environment.ts";
+import { adoptServiceEnvironment } from "../gate/service-environment.ts";
 import { changedPaths, mergeBase, revParse, sharedCheckout } from "./git.ts";
 import { LANDING_HOME, Queue, submit, withdrawChange, type Result } from "./queue.ts";
 import {landingStatus,reportLandingStatus} from "./status.ts";
@@ -108,6 +109,14 @@ async function serve(root: string): Promise<number> {
     console.log(stamped);
     try { appendFileSync(join(logDir, `service-${stamped.slice(0, 10)}.log`), `${stamped}\n`); } catch { /* the journal has it */ }
   };
+  // Whatever started this process, main's code decides its variables here.
+  try { adoptServiceEnvironment(LANDING_HOME, process.env); }
+  catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    log(`refused to start: ${reason}`);
+    new Queue(LANDING_HOME).serviceRefused(reason);
+    return 2;
+  }
   const drained = await drain(machineConfig(root, ruleSelect(root, join(LANDING_HOME, "costs.json"), BUDGET), log));
   if (drained.state === "busy") { log("another service is draining the queue"); return 0; }
   if(drained.state==='held'){log('service held: a required service watch or observation failed; restart nts-landing-check');return 3;}

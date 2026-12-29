@@ -1,4 +1,3 @@
-import { recordServiceEnvironment } from "../gate/service-environment.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 // The durable landing queue and its owner lock.
 //
@@ -330,17 +329,22 @@ function observeManager(t: TestContext, query: () => ManagerAnswer, launch: (arg
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 }
 
-test("the service starts with the host variables recorded beside its queue, not the submitting shell's", t => {
+test("a service that refuses to start tells everyone who waits on it, and is not started again at once", t => {
   const dir = home(t);
-  let started: string[] = [];
-  const q = new Queue(dir);
+  let time = Date.parse("2026-12-03T00:00:00Z"), launched = 0;
+  const q = new Queue(dir, { ...liveQueueEffects, now: () => new Date(time).toISOString() });
   q.submit(sha("a"));
-  recordServiceEnvironment(dir, { PATH: "/usr/bin", HOME: "/home/u", JDK_HOME: "/recorded/jdk" });
-  observeManager(t, () => ({ stdout: "inactive" }), args => { started = args; return { status: 0 }; });
+  observeManager(t, () => ({ stdout: "inactive" }), () => { launched++; return { status: 0 }; });
   assert.deepEqual(q.reconcileService(dir), { state: "ready", message: "started nts-landing-check" });
-  const variables = started.filter(arg => arg.startsWith("--setenv="));
-  assert.ok(variables.includes("--setenv=JDK_HOME=/recorded/jdk"), variables.join(" "));
-  assert.ok(variables.includes("--setenv=PATH=/usr/bin"), variables.join(" "));
+  q.serviceRefused("record.json cannot be read");
+  assert.match(q.startFailure()!.message, /^nts-landing-check refused to start: record\.json cannot be read$/);
+  time += 59_999;
+  assert.deepEqual(q.reconcileService(dir), { state: "failed",
+    message: "nts-landing-check refused to start: record.json cannot be read; next start attempt from 2026-12-03T00:01:00.000Z" });
+  assert.equal(launched, 1);
+  time += 1;
+  assert.equal(q.reconcileService(dir)?.state, "ready");
+  assert.equal(launched, 2);
 });
 
 test("start failures back off across queue readers, cap at one minute, and reset on success", t => {

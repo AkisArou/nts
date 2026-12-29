@@ -30,7 +30,6 @@ export {LANDING_HOME} from './layout.ts';
 export { readLandedSpan } from "./queue-receipts.ts";
 import { join } from "node:path";
 import { systemdEnvironment } from "../gate/environment.ts";
-import { serviceEnvironment } from "../gate/service-environment.ts";
 import { INFRASTRUCTURE_PROBE_BOUND_MS } from "../gate/infrastructure-probe.ts";
 import { transientUnit, userManager, userManagerFailure } from "../gate/user-manager.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
@@ -579,6 +578,24 @@ export class Queue {
     return this.effects.readJson<StartReceipt>(this.path("service-start.json"));
   }
 
+  private recordStartFailure(message: string, delayMs: number): StartFailure {
+    const at = this.effects.now(), receiptPath = this.path("service-start.json");
+    const failure = { message, at, retryAt: new Date(Date.parse(at) + delayMs).toISOString(), delayMs };
+    this.effects.record(receiptPath, { version: 1, failure } satisfies StartReceipt, receiptPath);
+    return failure;
+  }
+
+  /** Record that a started service refused to run, for everyone who waits on
+   * it: its launcher only saw the unit start. The launch lock comes first, so
+   * the launcher's own receipt cannot replace this one. Only a person can
+   * mend it, so the next start waits the longest delay. */
+  serviceRefused(reason: string): void {
+    const receiptPath = this.path("service-start.json");
+    const lock = lockFileSync(this.path("service-launch.lock"), receiptPath, fileLockDeadline());
+    try { this.recordStartFailure(`${SERVICE_UNIT} refused to start: ${reason}`, MAX_START_RETRY_MS); }
+    finally { lock?.release(); }
+  }
+
   private needsService(): boolean {
     return !!this.checking() || !this.waitingRecords().next().done ||
       this.held().some(entry => this.result(entry.id)?.diskHold !== undefined);
@@ -643,11 +660,8 @@ export class Queue {
           this.effects.record(receiptPath, { version: 1, failure: null, ...(started.detached && { detached: started.detached }) } satisfies StartReceipt, receiptPath);
           return { state: "ready", message: started.message };
         }
-        const at = this.effects.now();
-        const delayMs = failure ? Math.min(MAX_START_RETRY_MS, 2 * failure.delayMs) : FIRST_START_RETRY_MS;
-        const next = { message: started.message, at, retryAt: new Date(Date.parse(at) + delayMs).toISOString(), delayMs };
-        this.effects.record(receiptPath, { version: 1, failure: next } satisfies StartReceipt, receiptPath);
-        return { state: "failed", message: describeStartFailure(next) };
+        return { state: "failed", message: describeStartFailure(this.recordStartFailure(started.message,
+          failure ? Math.min(MAX_START_RETRY_MS, 2 * failure.delayMs) : FIRST_START_RETRY_MS)) };
       } finally { lock.release(); }
     } catch (error) {
       // Reconciliation is separate from the durable queue placement.
@@ -708,7 +722,7 @@ function startService(sharedRoot: () => string, home: string, detached: StartRec
       const active = unit.stdout.trim();
       if (["active", "activating", "reloading", "refreshing", "deactivating"].includes(active)) return { state: "ready", message: active === "active" ? "running" : "starting" };
       if (active !== "inactive" && active !== "failed") return failed(`unknown systemd ActiveState ${JSON.stringify(active)}`);
-      const args = serviceArgs(sharedRoot(), serviceEnvironment(home, process.env)).slice(1);
+      const args = serviceArgs(sharedRoot()).slice(1);
       if (serviceRunning(home)) return { state: "ready", message: "running" };
       // The manager's fixed unit name also fences starts by older clients.
       const r = transientUnit(args, { timeout: INFRASTRUCTURE_PROBE_BOUND_MS });
