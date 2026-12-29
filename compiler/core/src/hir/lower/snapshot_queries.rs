@@ -90,6 +90,33 @@ pub(super) fn reads_a_name(probe: &FuncBuilder, read: NodeId) -> bool {
     probe.kind_of(read) == Some(syntax::IDENTIFIER) && !names_a_member(probe.snapshot, read)
 }
 
+/// Whether an identifier is a reference to a name no scope declares.
+///
+/// A read of one throws a `ReferenceError` and `typeof` of one is
+/// `"undefined"` ([`FuncBuilder::throw_unresolved_reference`]). Names that are
+/// not references never have a binding to find: a member's name, a label, and
+/// a type's name.
+pub(super) fn unresolved_reference(probe: &FuncBuilder, id: NodeId) -> bool {
+    if probe.kind_of(id) != Some(syntax::IDENTIFIER)
+        || probe.node(id).symbol.is_some()
+        || names_a_member(probe.snapshot, id)
+    {
+        return false;
+    }
+    !probe.node(id).parent.is_some_and(|parent| {
+        matches!(
+            probe.kind_of(parent),
+            Some(
+                syntax::LABELED_STATEMENT
+                    | syntax::BREAK_STATEMENT
+                    | syntax::CONTINUE_STATEMENT
+                    | syntax::TYPE_REFERENCE
+                    | syntax::QUALIFIED_NAME
+            )
+        )
+    })
+}
+
 /// Whether an identifier names a member rather than a binding.
 ///
 /// The names in `p.x` and `{ x: 1 }` have symbols, but evaluate no binding.

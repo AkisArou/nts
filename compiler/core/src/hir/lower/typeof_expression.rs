@@ -377,6 +377,17 @@ impl FuncBuilder<'_> {
         if let Some(result) = self.guarded_var_typeof(id, operand) {
             return Some(result);
         }
+        // `typeof` of a name no scope declares is the one read of it that
+        // does not throw: the reference is unresolvable, and `typeof` answers
+        // `"undefined"` for it before `GetValue` would.
+        if super::snapshot_queries::unresolved_reference(self, self.through_parentheses(operand)) {
+            let origin = self.origin(id);
+            return Some(Ok(self.push(
+                OpKind::ConstString("undefined".to_owned().into()),
+                HirType::Managed(ManagedType::String),
+                origin,
+            )));
+        }
         match self.literal_method_typeof(id, operand) {
             Ok(Some(kind)) => return Some(Ok(kind)),
             Err(error) => return Some(Err(error)),

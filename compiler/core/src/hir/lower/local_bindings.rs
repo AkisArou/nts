@@ -4,8 +4,8 @@ use super::absence::{Absence, absence_of_member};
 use super::snapshot_queries::binding_parents;
 use super::{
     Diagnostic, FuncBuilder, HirType, Layout, ManagedType, NodeId, OpKind, PatternScope, Place,
-    SemanticSnapshot, Settled, SymbolFlags, TypeId, ValueId, closure_type, erasable, in_a_slot,
-    is_an_unsettled_array, names_a_body, reassigned_anywhere, representation_word,
+    SemanticSnapshot, Settled, SymbolFlags, Terminator, TypeId, ValueId, closure_type, erasable,
+    in_a_slot, is_an_unsettled_array, names_a_body, reassigned_anywhere, representation_word,
     settled_declaration_type, syntax,
 };
 
@@ -914,11 +914,43 @@ impl FuncBuilder<'_> {
             _ => {}
         }
 
-        let symbol = self
-            .node(id)
-            .symbol
-            .ok_or_else(|| self.unsupported(id, "an unresolved name"))?;
+        let Some(symbol) = self.node(id).symbol else {
+            return self.throw_unresolved_reference(id);
+        };
         self.lower_named_value(id, symbol)
+    }
+
+    /// A read of a name no scope declares: the `ReferenceError` the language
+    /// raises (`GetValue` of an unresolvable reference), with node's message.
+    ///
+    /// The checker resolves every name the program and its libraries declare,
+    /// so one it leaves without a symbol is bound nowhere in the global
+    /// environment this program runs in. Strict and sloppy code agree on a
+    /// read; only `typeof` answers instead ([`unresolved_reference`]), and the
+    /// effect analysis counts the throw so a `catch` around it is kept. What
+    /// follows the throw is unreachable, and answers `undefined` only so the
+    /// expression has a value to be.
+    ///
+    /// [`unresolved_reference`]: super::snapshot_queries::unresolved_reference
+    pub(super) fn throw_unresolved_reference(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        let name = self
+            .node(id)
+            .text
+            .as_ref()
+            .and_then(|text| text.as_utf8())
+            .map(str::to_owned)
+            .ok_or_else(|| self.unsupported(id, "an unresolved name"))?;
+        self.throw_provided_error(id, "ReferenceError", &format!("{name} is not defined"))?;
+        let unreachable = self.new_block();
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: unreachable,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(unreachable);
+        let origin = self.origin(id);
+        Ok(self.push(OpKind::ConstUndefined, HirType::Erased, origin))
     }
 
     /// The symbol a shorthand property's name refers to, found by name.

@@ -1287,11 +1287,20 @@ pub(super) fn analyze(
             }
         }
     }
-    // Source assertions synthesize throws without a THROW_STATEMENT, and so
-    // do `+` of a bigint and a dereferenced getter read the checker narrowed
-    // past an absence. Keep their effect at each enclosing expression so all
-    // existing folding and synchronous-call decisions use the same licence as
-    // lowering.
+    preserve_synthesized_throws(snapshot, probe, &mut analysis);
+    analysis
+}
+
+/// Source assertions synthesize throws without a `THROW_STATEMENT`, and so do a
+/// read of a name no scope declares, `+` of a bigint and a dereferenced getter
+/// read the checker narrowed past an absence. Keep their effect at each
+/// enclosing expression so all existing folding and synchronous-call decisions
+/// use the same licence as lowering.
+fn preserve_synthesized_throws(
+    snapshot: &SemanticSnapshot,
+    probe: &FuncBuilder,
+    analysis: &mut Analysis,
+) {
     for (index, node) in snapshot.nodes.iter().enumerate() {
         let nts_semantic_schema::NodeKind::Syntax(kind) = node.kind else {
             continue;
@@ -1305,6 +1314,7 @@ pub(super) fn analyze(
                 super::assertions::can_throw(probe, at)
             }
             syntax::PREFIX_UNARY_EXPRESSION => probe.plus_of_a_bigint(at),
+            syntax::IDENTIFIER => super::snapshot_queries::unresolved_reference(probe, at),
             syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION => {
                 super::assertions::getter_read_can_throw(probe, at)
                     || super::access::can_throw(probe, at)
@@ -1315,5 +1325,4 @@ pub(super) fn analyze(
             analysis.preserve_effect(probe, at);
         }
     }
-    analysis
 }
