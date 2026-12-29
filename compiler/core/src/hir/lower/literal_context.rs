@@ -256,6 +256,17 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// Whether `literal` can be a `ty`. An object literal is no function: a
+    /// binding spells a callback interface as the closure C calls.
+    fn could_be_written_as(&self, literal: NodeId, ty: TypeId) -> bool {
+        if self.kind_of(literal) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            return true;
+        }
+        let mut members = Vec::new();
+        self.flattened(ty, &mut members);
+        !self.members_written(literal, &members).is_empty()
+    }
+
     fn destination_types(&self, id: NodeId, depth: u32) -> Option<Vec<TypeId>> {
         if depth > DEPTH {
             return None;
@@ -264,8 +275,16 @@ impl FuncBuilder<'_> {
         let typed = |node: NodeId| self.snapshot.node_types.get(&node).map(|&ty| vec![ty]);
         if self.invocation(parent).is_some() {
             let argument = self.invocation(parent)?.contextual_argument(self, id)?;
-            let signature = self.snapshot.call_targets.get(&parent)?.signature;
-            let signature = self.snapshot.signatures.get(signature.0 as usize)?;
+            // The one its arguments are converted to: a member a binding spells
+            // takes the binding's, `CStrings` where lib.dom says `BlobPart[]`.
+            if let Some(signature) = self.overriding_signature(parent)
+                && let Some(parameter) = signature.parameters.get(argument)
+                && self.could_be_written_as(id, parameter.ty)
+            {
+                return Some(vec![parameter.ty]);
+            }
+            let target = self.snapshot.call_targets.get(&parent)?.signature;
+            let signature = self.snapshot.signatures.get(target.0 as usize)?;
             return Some(vec![signature.parameters.get(argument)?.ty]);
         }
         let onward = || self.destination_types(parent, depth + 1);
