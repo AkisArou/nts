@@ -195,8 +195,9 @@ impl FuncBuilder<'_> {
     /// which is what makes the alias. Decided by the destination's checker
     /// type: an array of anything with no representation (`Object[]`,
     /// `Function[]`, `readonly String[]`, nested or absent-able), but not a
-    /// read-only view such as `Iterable<string>`, through which nothing can be
-    /// written, nor a tuple, whose shape decides its own storage.
+    /// destination that is not an array type (`Iterable<string>`,
+    /// `ArrayLike<string>`), through which nothing can be written, nor a tuple,
+    /// whose shape decides its own storage.
     pub(super) fn require_array_destination(
         &self,
         value: ValueId,
@@ -216,7 +217,8 @@ impl FuncBuilder<'_> {
         Err(self.unsupported(
             at,
             &format!(
-                "an array of {element:?} where {} is wanted, whose representation is unknown",
+                "an array of {} where {} is wanted, whose representation is unknown",
+                self.element_in_a_message(element),
                 self.describe_node(destination),
             ),
         ))
@@ -1151,8 +1153,10 @@ impl FuncBuilder<'_> {
             return format!("as an array's elements, {}", why.spell(&held, &wanted));
         }
         format!(
-            "an array of {from:?} where an array of {to:?} is wanted -- the two hold different widths, so a \
-             pointer to one is not a pointer to the other"
+            "an array of {} where an array of {} is wanted -- the two hold different widths, so a \
+             pointer to one is not a pointer to the other",
+            self.element_in_a_message(from),
+            self.element_in_a_message(to),
         )
     }
 

@@ -45,6 +45,27 @@ pub(super) fn representation_word(ty: &HirType) -> &'static str {
     }
 }
 
+/// A representation as TypeScript spells it, where it has a spelling.
+fn spelled_representation(snapshot: &SemanticSnapshot, ty: &HirType) -> Option<String> {
+    let spelled = |ty: &HirType| spelled_representation(snapshot, ty);
+    Some(match ty {
+        HirType::Bool => "boolean".to_owned(),
+        HirType::Float { bits: 64 } => "number".to_owned(),
+        HirType::BigInt => "bigint".to_owned(),
+        HirType::Erased => "unknown".to_owned(),
+        HirType::Managed(ManagedType::String) => "string".to_owned(),
+        HirType::Managed(ManagedType::Symbol) => "symbol".to_owned(),
+        HirType::Managed(ManagedType::Date) => "Date".to_owned(),
+        HirType::Managed(ManagedType::RegExp) => "RegExp".to_owned(),
+        HirType::Managed(ManagedType::Object(ty)) => named(snapshot, *ty)
+            .filter(|_| !is_anonymous_shape(snapshot, *ty))?
+            .to_owned(),
+        HirType::Managed(ManagedType::Array(element)) => format!("{}[]", spelled(element)?),
+        HirType::Managed(ManagedType::Promise(value)) => format!("Promise<{}>", spelled(value)?),
+        _ => return None,
+    })
+}
+
 /// The reference half of [`representation_word`].
 fn managed_word(managed: &ManagedType) -> &'static str {
     match managed {
@@ -1578,6 +1599,22 @@ impl FuncBuilder<'_> {
         named(self.snapshot, ty)
             .filter(|_| !is_anonymous_shape(self.snapshot, ty))
             .map_or_else(|| self.shaped_like(ty), |name| format!("`{name}`"))
+    }
+
+    /// An array's element representation, as a refusal names it: `string`,
+    /// `Point`, `number[]`. A union, an `unknown` and an `any` are all one
+    /// representation by here, so that one is named for what it is.
+    pub(super) fn element_in_a_message(&self, element: &HirType) -> String {
+        match element {
+            HirType::Erased | HirType::PossiblyUndefined(_) => "erased values".to_owned(),
+            HirType::Managed(ManagedType::Object(ty)) if !crate::hir::is_closure_type(*ty) => {
+                self.type_in_a_message(*ty)
+            }
+            _ => spelled_representation(self.snapshot, element).map_or_else(
+                || representation_word(element).to_owned(),
+                |name| format!("`{name}`"),
+            ),
+        }
     }
 
     /// What to say about a call the checker resolved to no declaration.

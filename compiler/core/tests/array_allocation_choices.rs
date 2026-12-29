@@ -22,6 +22,20 @@ fn prepared(fixture: &std::path::Path) -> hir::Prepared {
     .expect("prepared HIR verifies")
 }
 
+/// A refusal names an element as the program does, never by the compiler's own
+/// debug text (`Managed(String)`, `Float { bits: 64 }`).
+fn names_no_internal_type(diagnostics: &[nts_diagnostics::Diagnostic]) {
+    for diagnostic in diagnostics {
+        for internal in ["Managed(", "Float {", "Int {", "Erased"] {
+            assert!(
+                !diagnostic.message.contains(internal),
+                "`{internal}` in: {}",
+                diagnostic.message
+            );
+        }
+    }
+}
+
 #[test]
 fn allocating_through_a_choice_compiles_every_subject_and_control() {
     let prepared = prepared(&repo_input::project(
@@ -73,6 +87,7 @@ fn a_choice_keeps_the_erased_width_and_nullable_holes_refusals() {
             "{fixture:?} must retain its specific refusal: {:#?}",
             prepared.diagnostics
         );
+        names_no_internal_type(&prepared.diagnostics);
         assert!(
             prepared
                 .program
@@ -93,11 +108,12 @@ fn an_unrepresentable_annotation_cannot_alias_a_string_array() {
         refused.diagnostics.iter().any(|diagnostic| {
             diagnostic
                 .message
-                .contains("an array of Managed(String) where an array of `Object` is wanted")
+                .contains("an array of `string` where an array of `Object` is wanted")
         }),
         "{:#?}",
         refused.diagnostics
     );
+    names_no_internal_type(&refused.diagnostics);
     assert!(!refused.program.funcs.iter().any(|func| func.name == "work"));
 
     let control = prepared(&repo_input::project(
@@ -154,6 +170,7 @@ fn array_destination_refusals_cover_each_conversion_and_preserve_controls() {
             "{fixture:?}: {:#?}",
             subject.diagnostics,
         );
+        names_no_internal_type(&subject.diagnostics);
         for name in rejected {
             assert!(
                 !subject.program.funcs.iter().any(|func| func.name == *name),
@@ -169,4 +186,19 @@ fn array_destination_refusals_cover_each_conversion_and_preserve_controls() {
             "{fixture:?}'s control must compile"
         );
     }
+}
+
+#[test]
+fn arrays_of_two_widths_are_named_as_the_program_spells_them() {
+    let subject = prepared(&repo_input::project(
+        "tests/refusals/a-bun-covariant-array-receives-a-string",
+    ));
+    assert!(
+        subject.diagnostics.iter().any(|diagnostic| diagnostic
+            .message
+            .contains("an array of `number[]` where an array of erased values is wanted")),
+        "{:#?}",
+        subject.diagnostics
+    );
+    names_no_internal_type(&subject.diagnostics);
 }

@@ -1,4 +1,4 @@
-// expect: where an array of `Object` is wanted, whose representation is unknown
+// expect: an array of `string` where an array of `Object` is wanted, whose representation is unknown
 class Holder {
   constructor(public parts: string[]) {}
 }

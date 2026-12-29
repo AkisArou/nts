@@ -1,4 +1,4 @@
-// expect: where an array of `Object` is wanted, whose representation is unknown
+// expect: an array of `string` where an array of `Object` is wanted, whose representation is unknown
 // A name declared at an array type with no representation, written later or
 // through a default, would alias the string array it is given.
 class Holder {
