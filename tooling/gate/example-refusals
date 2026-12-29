@@ -205,3 +205,4 @@ a-closure-calling-a-throwing-generic-method-inside-a-try 2 the unspecialized `Pi
 a-closure-calling-a-throwing-generic-method-inside-a-try-control 2 the same two unspecialized bodies as the fixture it controls
 a-generic-method-calling-a-generic-pins-the-bound-for-a-structural-argument-control 1 the unspecialized `Forward#outer`, kept for its slot, has no representation for `r: T`; its pinned copy is what both exports call, and they agree
 a-forwarding-generic-stored-as-a-typed-callback 1 `outer`'s erased fallback forwards `T` as `erased`, and `call<erased>` has no method table for `r.m()`; the export calls the value-context copy and agrees (before #896 the fallback handed `erased` to the bound's copy unchecked)
+a-builtin-re-declared-beside-a-source-provided-call 1 suppressedOf constructs a builtin the module re-declares with its own type, refused by name as on main, while firstDay's source-provided Date.UTC compiles

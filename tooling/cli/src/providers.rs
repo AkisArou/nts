@@ -16,7 +16,7 @@ use nts_build::features::{
     choice_reason, describe, kind, standing,
 };
 use nts_core::hir::features::{
-    FeatureUse, ModuleEvaluation, ReachContext, ReachedFeatures, reached_features,
+    AskedNames, FeatureUse, ModuleEvaluation, ReachContext, ReachedFeatures, reached_features,
 };
 use nts_semantic_schema::{Library, NodeId, SemanticSnapshot, SymbolId};
 
@@ -452,10 +452,9 @@ fn project(
             // What the product reaches, or why that is unknown, said on its
             // own row: the other products and targets still list, and the
             // command then fails.
-            let reached = roots.clone().and_then(|(symbols, nodes)| {
-                reached_features(&snapshot, symbols, nodes, context, |_| None)
-                    .map_err(|error| format!("the reach walk failed: {error:?}"))
-            });
+            let reached = roots
+                .clone()
+                .and_then(|roots| reach_every(&snapshot, roots, context));
             let reach_error = match reached {
                 Ok(reached) => {
                     features.extend(reached_answers(
@@ -525,6 +524,23 @@ impl<'a> Selected<'a> {
 /// the walk evaluates it where a reached `import()` asks
 /// ([`ModuleEvaluation`]). An entry the program does not contain is that
 /// product's failure, as it is the build's.
+/// Every feature the product's roots reach, or why the walk could not say.
+fn reach_every(
+    snapshot: &SemanticSnapshot,
+    (symbols, nodes): (Vec<SymbolId>, Vec<NodeId>),
+    context: ReachContext,
+) -> std::result::Result<ReachedFeatures, String> {
+    reached_features(
+        snapshot,
+        symbols,
+        nodes,
+        context,
+        |_| None,
+        AskedNames::Every,
+    )
+    .map_err(|error| format!("the reach walk failed: {error:?}"))
+}
+
 fn published_roots(
     snapshot: &SemanticSnapshot,
     evaluation: &ModuleEvaluation,

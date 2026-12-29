@@ -3,7 +3,7 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 use nts_core::hir::features::{
-    FeatureId, FeatureUse, ReachContext, ReachedFeatures, reached_features,
+    AskedNames, FeatureId, FeatureUse, ReachContext, ReachedFeatures, reached_features,
 };
 use nts_frontend_ts::Frontend;
 use nts_semantic_schema::{Library, SemanticSnapshot, SymbolId};
@@ -72,6 +72,7 @@ fn reached(
             profile: nts_diagnostics::Digest([1; 16]),
         },
         available,
+        AskedNames::Every,
     )
     .unwrap()
 }

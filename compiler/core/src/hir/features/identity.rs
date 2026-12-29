@@ -8,6 +8,34 @@ use nts_semantic_schema::{
     SymbolRecord,
 };
 
+/// The global names an attribution answers for as library features.
+///
+/// A walk that wants only some features asks about only their names. Another
+/// name still resolves, since an owner or a constructor relation runs through
+/// it, but an invalid global identity of it is not the walk's to report: a
+/// program that re-declares an unasked builtin with its own type compiles as it
+/// would without the walk, and lowering refuses a use of that declaration by
+/// name, as [`global_binding`] tells it to. An asked name's error stands.
+#[derive(Debug, Clone, Copy)]
+pub enum AskedNames<'a> {
+    /// Every global name.
+    Every,
+    /// These names, and no other.
+    Only(&'a std::collections::BTreeSet<&'a str>),
+}
+
+impl AskedNames<'_> {
+    fn asks(self, record: &SymbolRecord) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Only(names) => record
+                .name
+                .public_name()
+                .is_some_and(|name| names.contains(name)),
+        }
+    }
+}
+
 /// The two independent meanings in the checker's global binding tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GlobalMeaning {
@@ -250,6 +278,7 @@ pub struct AttributionWork {
 pub struct FeatureBindings<'a> {
     symbols: &'a [SymbolRecord],
     declaration_sources: &'a [DeclarationSource],
+    asked: AskedNames<'a>,
     answers: rustc_hash::FxHashMap<Key, Answer>,
     work: AttributionWork,
 }
@@ -257,9 +286,15 @@ pub struct FeatureBindings<'a> {
 impl<'a> FeatureBindings<'a> {
     #[must_use]
     pub fn new(snapshot: &'a SemanticSnapshot) -> Self {
+        Self::asking(snapshot, AskedNames::Every)
+    }
+    /// An attribution that looks up only `asked` as library globals.
+    #[must_use]
+    pub fn asking(snapshot: &'a SemanticSnapshot, asked: AskedNames<'a>) -> Self {
         Self {
             symbols: &snapshot.symbols,
             declaration_sources: &snapshot.declaration_sources,
+            asked,
             answers: rustc_hash::FxHashMap::default(),
             work: AttributionWork::default(),
         }
@@ -360,10 +395,14 @@ impl<'a> FeatureBindings<'a> {
                 Check::Alias,
             ));
         }
-        if global_binding(self.symbols, key.symbol, key.meaning)
-            .map_err(failure)?
-            .is_some()
-        {
+        let global = match global_binding(self.symbols, key.symbol, key.meaning) {
+            Ok(global) => global,
+            // A name the walk does not ask about is none of its features, so
+            // a conflicting re-declaration of it is not this walk's to judge.
+            Err(_) if !self.asked.asks(record) => None,
+            Err(error) => return Err(failure(error)),
+        };
+        if global.is_some() {
             return Ok(Step::Done(Some(Identity::Global(key.symbol, key.meaning))));
         }
         if key.projection == Projection::Global {
