@@ -49,11 +49,11 @@ test("a report whose parts do not add up, or that lacks a part, is an error, not
   assert.throws(() => parseCensusReport("{"), /not JSON/);
 });
 
-test("--report counts a whole directory: a sample, a record's cases or another record's paths is refused before anything runs", t => {
+test("--report counts a whole directory: a record's cases or another record's paths is refused before anything runs", t => {
   const root = fileURLToPath(new URL("../..", import.meta.url));
   if (!existsSync(join(root, "third_party/test262"))) return t.skip("no test262 checkout");
   const scratch = testScratch(t, "census-report-cli"), out = join(scratch, "report.json");
-  for (const selection of [["--sample", "3"], ["--recorded", "results/test262/c/harness.tsv"], ["--paths-from", "results/test262/c/harness.tsv"], ["--suite", "typescript"]]) {
+  for (const selection of [["--recorded", "results/test262/c/harness.tsv"], ["--paths-from", "results/test262/c/harness.tsv"], ["--suite", "typescript"]]) {
     const run = spawnSync(process.execPath, ["tooling/census/conformance262.ts", "--under", "test/harness", "--report", out, ...selection], {
       cwd: root, encoding: "utf8", env: { ...fixtureEnvironment(t), NTS_BIN: process.execPath, NTS_CENSUS_DIR: join(scratch, "census") },
     });

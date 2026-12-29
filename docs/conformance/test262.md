@@ -191,7 +191,7 @@ the four, every authority names a page and section that exist, every token is
 in the pin's `features.txt`, and every token the selection uses has a row (the
 gate selects `test/language`).
 
-A sample, or a run over a record's cases, prints a pass count and no rate,
+A run over a record's or a list's cases prints a pass count and no rate,
 because its denominator is not the suite.
 
 test262 is **done** when every file of the ECMA-262 strict lane, in every
@@ -245,7 +245,7 @@ A record holds the cases that ran; a report holds the whole directory.
   and `raw` are scope, `$262` and a missing include are the harness);
 - the refused cases, by the family of their first root.
 
-`--report` refuses a sample, a record's or a list's cases, `--paths-from` and
+`--report` refuses a record's or a list's cases, `--paths-from` and
 the TypeScript suite, since a part would be counted as the whole.
 
 A report is a measurement, never a floor: nothing holds a run to it, its

@@ -7,7 +7,7 @@ import {cacheLocation} from '../gate/cache-capabilities.ts';
 // every non-pass attributed to a named cause. A conformance run.
 //
 //   node tooling/census/conformance262.ts [--under test/language] [--jobs N]
-//        [--sample N] [--rows <jsonl>] [--sites N] [--json <file>]
+//        [--rows <jsonl>] [--sites N] [--json <file>]
 //        [--record <tsv>] [--check <tsv>] [--recorded <tsv>] [--resume]
 //        [--backend c|llvm|jvm] [--paths-from <tsv> ...] [--fresh]
 //        [--suite test262|typescript] [--record-pending <tsv>] [--case <path> ...] [--repeats N]
@@ -210,7 +210,6 @@ const under = flag("--under", TYPESCRIPT ? relative(ROOT,fileURLToPath(TYPESCRIP
 // frontend is the large process, and eight of them at their ordinary ~100 MB
 // leave room for one case that climbs to the cap.
 const jobs = Number(flag("--jobs", String(Math.min(8, hostObservations().availableWidth()))));
-const sample = Number(flag("--sample", "0")) || 0;
 const rowsFile = flag("--rows", null);
 const resume = argv.includes("--resume");
 // `--fresh` uses mutable worker scratch instead of immutable case roots,
@@ -259,16 +258,16 @@ for (const [writer, file] of [["--record", recordFile], ["--record-pending", rec
 // The TypeScript writer measures the whole selection, and test262's the cases
 // its census listed: either way against its own record, with no other
 // selection, and writing no full record.
-if (recordPendingFile && (sample > 0 || pathsFrom.length > 0 || recordFile || recordedFile || flag("--check", null) || (TYPESCRIPT ? casesNamed.length > 0 : casesNamed.length === 0))) {
+if (recordPendingFile && (pathsFrom.length > 0 || recordFile || recordedFile || flag("--check", null) || (TYPESCRIPT ? casesNamed.length > 0 : casesNamed.length === 0))) {
   cannotMeasure(TYPESCRIPT
     ? "--record-pending runs the whole TypeScript selection against its own record, with no other selection or record flag"
     : "test262's --record-pending measures exactly the cases a census listed (--case <path>, repeated) against its own record, with no other selection or record flag");
 }
 // **A report is the whole directory's.** Its denominator is the selection, so
-// a sample, a record's or a list's cases, or another record's paths would
+// a record's or a list's cases, or another record's paths would
 // count a part as the whole.
-if (reportFile && (TYPESCRIPT || sample > 0 || recordedFile || recordPendingFile || pathsFrom.length > 0 || casesNamed.length > 0)) {
-  cannotMeasure("--report counts a whole test262 directory: no --suite typescript, --sample, --recorded, --record-pending, --paths-from or --case");
+if (reportFile && (TYPESCRIPT || recordedFile || recordPendingFile || pathsFrom.length > 0 || casesNamed.length > 0)) {
+  cannotMeasure("--report counts a whole test262 directory: no --suite typescript, --recorded, --record-pending, --paths-from or --case");
 }
 if (KEPT_ANSWERS && (!TYPESCRIPT || recordFile || recordPendingFile || process.env.NTS_GATE_STEP)) {
   cannotMeasure("--kept-answers checks a change on the TypeScript suite: a gate step and a record writer measure node themselves");
@@ -394,7 +393,6 @@ if (TYPESCRIPT) for (const file of pathsFrom) {
 }
 
 const chosen = populationOf(records, {
-  sample,
   backend: BACKEND,
   named:
     recordedFile !== null
@@ -407,12 +405,8 @@ const chosen = populationOf(records, {
 });
 if ("refused" in chosen) cannotMeasure(chosen.refused);
 const population = chosen.population;
-if(sample>0){
-  const selected=new Set(population.map(record=>record.path));
-  pendingPaths=pendingPaths.filter(path=>selected.has(path));
-}
 const unmeasuredPending=new Set(TYPESCRIPT&&!recordFile&&!recordPendingFile?pendingPaths:[]);
-const partial = sample > 0 || recordedFile !== null || casesNamed.length > 0;
+const partial = recordedFile !== null || casesNamed.length > 0;
 
 // --- exclusions ------------------------------------------------------------
 
@@ -455,8 +449,8 @@ const excludedBy = (record) =>
           : false,
   );
 
-// The audit runs against the *whole* selection, not the sample: a sample that
-// happens to miss a feature must not make its exclusion look stale.
+// The audit runs against the *whole* selection, not the measured cases: a run
+// over a record's cases that misses a feature must not make its exclusion look stale.
 const audit = { withoutReason: [], naming_nothing: [], unknownKind: [] };
 for (const entry of exclusions) {
   if (!entry.reason || !entry.authority) audit.withoutReason.push(entry.id);
@@ -703,7 +697,7 @@ function classify(row) {
 // `negative.error_type`; completing, or throwing anything else, is a fail.
 //
 // The set is derived from the positives *of this run* when the run is whole;
-// a sample or a recorded run reads the committed file, because its positives
+// a recorded run or a list's cases reads the committed file, because its positives
 // are too few to say what valid JavaScript draws.
 
 const EVIDENCE_FILE = fileURLToPath(new URL("./test262-evidence-codes.json",import.meta.url));
@@ -1064,7 +1058,7 @@ let recordUpdates = new Map();
 if (checkFile && TYPESCRIPT) {
   ({comparison,recordUpdates}=compareTypeScriptRun(checkFile,readFileSync(checkFile,"utf8"),typeScriptObserved,pendingPaths));
 } else if (checkFile) {
-  ({comparison,recordUpdates}=compareTest262Run(checkFile,readFileSync(checkFile,"utf8"),cases,unmeasuredPaths,sample===0&&(!partial||recordedFile!==null)));
+  ({comparison,recordUpdates}=compareTest262Run(checkFile,readFileSync(checkFile,"utf8"),cases,unmeasuredPaths,!partial||recordedFile!==null));
 }
 
 if(comparison)evidence.failures.push(...comparisonFailures(checkFile,comparison,COMPARISON_FAILURES));
@@ -1110,7 +1104,6 @@ say(`  runtime objects: ${objectTally.hit} cached, ${objectTally.miss} compiled 
 say(`  self-checks: control ${checks.control}, sabotage ${checks.sabotage}, refused ${checks.refused}, async ${checks.async}`);
 say(
   `  ${under}: ${records.length} case(s) in the selection` +
-    (sample > 0 ? `, a deterministic sample of ${population.length}` : "") +
     `; ${toAttempt.length} attempted, ${rows.size} came back, ${jobs} worker(s)`,
 );
 say();
@@ -1137,9 +1130,9 @@ if (TYPESCRIPT) {
   say();
 }
 if (partial) {
-  // A headline over a sample or over the recorded set is not conformance: the
+  // A headline over the recorded or listed cases is not conformance: the
   // denominator is not the suite. Printed as what it is, and nothing else.
-  say(`  ${recordedFile ? "recorded cases" : "sample"}: ${tally.pass} of ${population.length} pass -- ` +
+  say(`  ${recordedFile ? "recorded cases" : "listed cases"}: ${tally.pass} of ${population.length} pass -- ` +
     "not a conformance rate; the denominator is not the suite");
 if (recordedFile) {
   const at = recordedCommitOf(recordedFile);
