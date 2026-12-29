@@ -476,28 +476,23 @@ function compatibleTestPeak(cohort: readonly RustTestCharge[], targets: readonly
   return matches.length ? measuredPeak(matches.slice(-KEPT_PEAKS).map(row => row.peak)) : undefined;
 }
 
-/** Reforecast each observed workload from earlier completed rows, then round
- * the largest positive residual up to a binary byte boundary. Cold forecasts
- * have no comparable residual. */
-export function rustTestChargePad(cohort: readonly RustTestCharge[]): number {
-  let worst = 0;
-  for (const [index, row] of cohort.entries()) {
-    if (!row.train) continue;
-    const previous = compatibleTestPeak(cohort.slice(0, index), row.targets, row.width);
-    if (previous !== undefined) worst = Math.max(worst, row.peak - previous);
-  }
-  return worst ? 2 ** Math.ceil(Math.log2(worst)) : 0;
-}
-
-/** Only live admission uses joint charge. CPU allowances and cgroup runaway
- * limits continue to use the independently measured unit history. */
+/**
+ * The Rust test step's peak for live admission: what its recorded runs of
+ * the same workload held at once (`compatibleTestPeak`), the largest of the
+ * last few, as every other step's measured peak is; never below its
+ * workspace or native stage. Nothing is added to it: a start counts growth
+ * for three minutes and the eviction watch answers a later miss, and a pad
+ * of the worst past increase, rounded up to a power of two, forecast
+ * 6.2 GiB + 2 GiB for steps that held 5.2 to 6.2 GiB on 12-29. A workload
+ * never recorded uses the units' envelope. CPU allowances and cgroup runaway
+ * limits use the independently measured unit history.
+ */
 export function rustTestAdmissionPeak(history: CostHistory, targets: readonly string[],
   units: ReturnType<typeof rustTestForecast>): number | undefined {
-  const cohort = history.rustTestCharges ?? [];
-  const joint = compatibleTestPeak(cohort, targets, units.width);
+  const joint = compatibleTestPeak(history.rustTestCharges ?? [], targets, units.width);
   if (joint === undefined) return units.peak;
   const phaseFloor = units.units.filter(unit => unit.name === RUST_TEST_COMMON || unit.name === RUST_TEST_NATIVE);
-  return Math.max(joint + rustTestChargePad(cohort), ...phaseFloor.map(unit => unit.peak ?? 0));
+  return Math.max(joint, ...phaseFloor.map(unit => unit.peak ?? 0));
 }
 
 /**

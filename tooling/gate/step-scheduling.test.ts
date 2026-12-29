@@ -24,7 +24,7 @@ import {spawnTestUnit} from "./test-unit.ts";
 import {createHash, randomUUID} from "node:crypto";
 import {startFixtureSlice} from "./tooling-slice-fixture.ts";
 import {admissionPeaks,COST_HISTORY_NAME,COST_HISTORY_VERSION,HISTORIES_DIR,LEGACY_HISTORIES_DIR,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, machinePeaks, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, registerLock, stepCpu,
-  nextPeakSample, runawayBound, shareHistory, sharedHistories, snapshotCostHistory, stepForecast, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, tokenPeakObservation, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
+  nextPeakSample, runawayBound, shareHistory, sharedHistories, snapshotCostHistory, stepForecast, stepPeak, rustTestAdmissionPeak, rustTestForecast, tokenPeakObservation, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
 import {admitJob, keyForecast, keyPeak, recordJobPeak, startedEntry} from "./job-admission.ts";
 import {hostObservations} from "./host-observations.ts";
 import {spawn} from "node:child_process";
@@ -82,7 +82,7 @@ test('Rust forecasts use the common stages and the selected binaries at the curr
   assert.equal(partial.peak,undefined,'a selection with an unmeasured unit has no measured peak');
 });
 
-test("Rust admission forecasts joint charge at the chosen width and calibrates its pad from earlier rows", t => {
+test("Rust admission forecasts the joint charge its recorded runs held at the chosen width, with nothing added", t => {
   const dir = testScratch(t, "rust-charge-history");
   const file = join(dir, COST_HISTORY_NAME), v8 = join(dir, "steps-v8.json");
   const a = "core/a.rs", b = "core/b.rs", c = "core/c.rs", d = "core/d.rs";
@@ -95,8 +95,6 @@ test("Rust admission forecasts joint charge at the chosen width and calibrates i
     { run: "wider", targets, width: 3, peak: 12 * GiB, forecast: null, train: true },
     { run: "failed", targets, width: 2, peak: 20 * GiB, forecast: 10 * GiB, train: false },
   ];
-  assert.equal(rustTestChargePad(rows.slice(0, 2)), 0);
-  assert.equal(rustTestChargePad(rows), 512 * MiB);
   const units = Object.fromEntries([...targets, d, "workspace", "native"].map(name => [name, { cpu: [1], peaks: [name.endsWith(".rs") ? 8 * GiB : GiB] }]));
   const legacy = JSON.stringify({ version: 8, cpu_measure: STEP_CPU_MEASURE, steps: {}, jobs: {}, rustTests: { units, widths: {} } });
   writeFileSync(v8, legacy);
@@ -105,14 +103,14 @@ test("Rust admission forecasts joint charge at the chosen width and calibrates i
   const before = readCostHistory(file);
   assert.equal(before.rustTestArchiveSeeded, undefined);
   assert.deepEqual(before.rustTestCharges, [live]);
-  assert.equal(rustTestChargePad(before.rustTestCharges!), 0);
   assert.equal(writeCostHistory(file, { seedRustTestCharges: rows }), undefined);
   const history = readCostHistory(file);
   assert.equal(history.rustTestArchiveSeeded, true);
   const estimate = (selection: string[], width: number) => rustTestAdmissionPeak(history, selection, rustTestForecast(history, selection, width));
-  assert.equal(estimate(targets, 2), 9_985_741_760 + 512 * MiB, "use the prior concurrent step peak");
-  assert.equal(estimate([a, b], 2), 10_174_080_024 + 512 * MiB, "prefer the exact workload");
-  assert.equal(estimate([a, c], 2), 9_985_741_760 + 512 * MiB, "use a covering workload at the same width");
+  // The 12-29 landing cohort's shape: a 2 GiB pad of the worst past increase stood on every forecast; none is added now.
+  assert.equal(estimate(targets, 2), 9_985_741_760, "use the prior concurrent step peak, with nothing added");
+  assert.equal(estimate([a, b], 2), 10_174_080_024, "prefer the exact workload");
+  assert.equal(estimate([a, c], 2), 9_985_741_760, "use a covering workload at the same width");
   assert.equal(estimate([a, d], 2), 16 * GiB, "unseen inventory uses the old envelope");
   assert.equal(estimate(targets, 1), 8 * GiB, "an unmeasured width uses the old envelope");
   assert.equal(rustTestForecast(history, targets, 2).peak, 16 * GiB, "the runaway bound retains the kernel peak envelope");

@@ -388,9 +388,8 @@ Two of its causes were wrong, not the window:
   last eight runs. A narrowed step now keeps its peaks under its own key,
   `tooling-reached`, in its tree's history, so a landing's is forecast from
   the landing's reached runs and a core's from the full check's. The Rust
-  `tests` step already has a forecast of its own, by its selected targets;
-  in the last five landings it forecast 13.5 GB for 6.0 to 6.7 GB held,
-  which is left for its own change.
+  `tests` step already has a forecast of its own, by its selected targets,
+  and is taken up in Step 7.
 
 **Where memory goes.** GiB-minutes (a step's or job's peak times its wall)
 over the 24 hours to 08:31Z, top ten. Agents' jobs are logged only from
@@ -415,3 +414,49 @@ memory-time: those two are where using less would help most.
 The evidence is kept in
 `~/.cache/nts-scratch/keep/nts-scratch/1864-young.tar.zst`
 (SHA-256 `9466316bcfa61e32944cff72747a90acbc51af8fd74ee884cba2d497971579bf`).
+
+## Step 7: the Rust `tests` step's forecast is what its runs held, with no pad (12-29)
+
+**Correction to Step 6.** Its "13.5 GB for 6.0 to 6.7 GB held" mixed two
+kinds of forecast. 13.5 GB (12.5 GiB) was the units' envelope, which a
+landing used once after its replay width fell from 8 to 4, while no run at
+width 4 had been recorded. A width-8 landing forecast 14.0 GB and held
+10.3 GiB. The forecasts admission otherwise used at width 4 were 6.6 to
+8.8 GB.
+
+**Where the excess comes from.** Admission forecasts the step from the
+whole-step charges its tree recorded for the same workload: the same replay
+width, and the exact targets or a selection that covers them. It takes the
+largest of the last five, as every step's measured peak is. The recorded
+charges are right: they are the step's own cgroup peak, the figure it
+held. Onto that peak admission added a pad, the worst increase of any
+recorded run over its own forecast, rounded up to a power of two. On 12-29
+that was 2 GiB on every forecast. The pad came in on 12-02 (#1299), when
+the line reserved memory for a landing. The line keeps nothing now: a start
+counts three minutes of growth, and the eviction watch answers a later
+miss.
+
+The landing of 2081be0dee6b (09:50Z, width 4) shows it. Its `tests` start
+forecast 8.22 GiB, 6.22 GiB recorded plus the 2 GiB pad, and published
+7.7 GiB still to come. The step then held 6.03 GiB over 912 s. The two
+agents' builds evicted at 09:51Z had started before that step, at
+09:49:53Z and 09:50:21Z. The forecast decided neither eviction: the step's
+real growth took available memory from 5.6 to 3.9 GiB, and the watch
+evicted below the floor with pressure at 8.7 to 9.1%.
+
+**Replay.** Every recorded whole-step charge on the machine, each forecast
+from the rows before it, compared with what the run then held:
+
+| Forecast | Forecasts | Below what was held | Largest shortfall | Mean over-forecast |
+|---|---:|---:|---:|---:|
+| With the pad (today) | 68 | 8 | 0.97 GiB | 0.88 GiB |
+| Without the pad | 68 | 16 | 0.97 GiB | 0.33 GiB |
+
+The pad did not prevent the largest shortfall. The eight it did prevent
+were 0.05 to 0.54 GiB. Every shortfall without it fits inside the 4 GiB
+start floor. So the forecast is now the recorded peak itself. A
+workload never recorded still uses the units' envelope, once.
+
+The evidence is kept in
+`~/.cache/nts-scratch/keep/nts-scratch/1864-tests-pad.tar.zst`
+(SHA-256 `9b5aa30b48ea074f8d290bd8994020f46f7e1c5f59beca05fe048c8f4a555612`).

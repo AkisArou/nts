@@ -7050,3 +7050,16 @@ are 45% of a record. Rejected: keeping the evidence beside the record in Git,
 which every checkout pays for; and shortening reasons. The existing records
 are unchanged.
 [Workflow](../../workflow.md#decisions)
+## The Rust test step's admission forecast is what its runs held (12-29)
+
+For #1866 the coordinator, under the owner's approval of direct workflow
+changes, removed the pad from the Rust `tests` step's admission forecast.
+The forecast is the largest of the last five recorded whole-step charges of
+the same workload, as for every step. The pad added the worst past
+increase rounded up to a power of two, 2 GiB on 12-29, to forecasts of 6.2
+GiB for steps that held 5.2 to 6.2 GiB. It dated from 12-02 (#1299), when
+the line reserved memory for a landing. Replayed over the 68 recorded runs,
+it cut shortfalls from 16 to 8. It did not prevent the largest, 0.97 GiB,
+and none was beyond the 4 GiB start floor. It over-forecast by
+0.88 GiB on average against 0.33 GiB without it.
+[Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)

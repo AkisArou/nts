@@ -2290,10 +2290,8 @@ the tooling strict checker owns the source's type checking.
 - **Rust test admission uses concurrent step charge.** The runner uses the
   maximum sampled charge of recent completed runs at the same replay width.
   It prefers the exact target set and can use a prior selection that includes
-  every requested target. The last twenty observations calibrate the pad
-  from the largest shortfall when forecasting each completed run from its
-  predecessors, rounded up to a binary byte boundary. Workspace and native
-  stage measurements floor the estimate. A selection without compatible
+  every requested target. Nothing is added to that peak. Workspace and
+  native stage measurements floor the estimate. A selection without compatible
   observations uses the per-unit envelope. The landing owner seeds the
   history from canonical completed test receipts bound to the exact checked
   revision and accepted attempt in the landing's answer. This import is
@@ -4163,6 +4161,14 @@ death; an absent timestamp remains explicit after forced termination.
   stop. A narrowed step keeps its peaks
   under its own key in its tree's history, never a whole run's
   ([log](records/notebooks/decisions-log.md#a-landings-gate-step-never-waits-for-its-own-run-and-a-narrowed-step-has-its-own-forecast-12-29)).
+
+- **The Rust test step's admission forecast is what its runs held** (12-29).
+  It is the largest recorded joint charge of the same workload, with no pad
+  on top. The pad of the worst past increase, rounded up to a power of
+  two, added 2 GiB to every forecast. It dated from when the line reserved
+  memory for a landing, and the start floor covers each shortfall it would
+  have prevented
+  ([log](records/notebooks/decisions-log.md#the-rust-test-steps-admission-forecast-is-what-its-runs-held-12-29)).
 
 - **A core runs the tooling tests its range reaches, and every file once a
   day** (12-29). The core's tooling step held up to 16.6 GiB and 2.6
