@@ -25,6 +25,33 @@ export function completedOutcome(nts:string,node:string){
   return {run:"build" as const,category:nts===node?"agrees" as const:"wrong-answer" as const,nts,node};
 }
 
+const CASCADE = new Set(["NTS1003", "NTS1005"]);
+export type Root = { code: string; raw: string };
+
+/**
+ * NTS and TS roots with their message as printed -- verbatim, because a hand-back needs the expect line.
+ *
+ * A call to an interface no class implements is refused as a cascade with no
+ * root before it: the missing body is the reason. It is the root of a program
+ * that has no other and whose evaluation lost a statement to it, or the refusal
+ * would read as a program that ran. Where evaluation is whole, what was refused
+ * is a function nothing calls, such as the general form of one whose copies per
+ * argument class are the ones called, and the run decides.
+ */
+export function rawRoots(said: string): Root[] {
+  const raw: Root[] = [];
+  const bodiless: Root[] = [];
+  for (const line of said.split("\n")) {
+    const m = /^.*?:\d+:\d+:\s+(NTS\d{4})\s+(.*)$/.exec(line.trim()) ?? /^(?:\S+ )?(TS\d{4,5})\s+(.*)$/.exec(line.trim());
+    const [, code, message] = m ?? [];
+    if (code === undefined || message === undefined) continue;
+    const root = { code, raw: message.replace(/ is not supported by this lowering yet$/, "") };
+    if (!CASCADE.has(code)) raw.push(root);
+    else if (root.raw.includes("no class in this program implements it")) bodiless.push(root);
+  }
+  return raw.length > 0 || !said.includes("the rest of the module's evaluation still runs") ? raw : bodiless;
+}
+
 /** The record a measurement writes. */
 export function outcomeRecord(now, measuredWith: string) {
   return {

@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { acceptedChange, improves } from "./outcome-transition.ts";
-import { judge, outcomeInventory, outcomeRecord } from "./outcomes-verdict.ts";
+import { judge, outcomeInventory, outcomeRecord, rawRoots } from "./outcomes-verdict.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 
 test("a fixture with no record is pending, and a record whose program is gone is stale", t => {
@@ -66,4 +66,22 @@ test("a recorded wrong answer that aborts now is improved, with no hand record",
   assert.ok(verdict.ok && improves(verdict), verdict.why);
   assert.equal(judge(outcomeRecord({ run: "check", category: "aborted", nts: aborted.aborts[0], node: null, check: aborted }, "a".repeat(16)),
     { run: "check", category: "wrong-answer", nts: "disagrees", node: null, check: wrong }).word, "REGRESSED", "and back is a regression");
+});
+
+test("a call no class answers is the root only where the evaluation lost a statement to it", () => {
+  const refused = (at: string, name: string, method: string) =>
+    `/f/src/main.ts:${at}: NTS1003 \`${name}\` cannot be compiled because it calls \`${method}\`, and no class in this program implements it, so its method has no body to declare`;
+  const written = "wrote program.c, main.c, nts_runtime.c to /f/out";
+  // tests/outcomes/an-override-called-through-an-interface-returning-unknown-under-counting:
+  // the general form of a function whose copies per argument class are called.
+  const general = refused("51:3", "attach", "Source#on");
+  assert.deepEqual(rawRoots([general, written].join("\n")), []);
+  // tests/outcomes/an-untyped-rest-passed-where-an-array-is-wanted.
+  const lost = [refused("24:7", "Closure0#call", "Iterable<14>#@symbol23"),
+    "/f/src/main.ts:24:1: NTS1003 the initializer of `f` was not compiled because it calls `Closure0#call`, which was refused above; the rest of the module's evaluation still runs",
+    "/f/src/main.ts:25:1: NTS1003 this module-scope statement was dropped because it reads `f`, which a module statement evaluation skips would have assigned; the rest of the module's evaluation still runs, so the program this builds does less than its source says"];
+  assert.deepEqual(rawRoots([...lost, written].join("\n")).map(root => root.code), ["NTS1003"]);
+  // Any other refusal is the root by itself, whatever was refused after it.
+  const other = "/f/src/main.ts:3:1: NTS1001 a generator is not supported by this lowering yet";
+  assert.deepEqual(rawRoots([other, general].join("\n")), [{ code: "NTS1001", raw: "a generator" }]);
 });

@@ -177,7 +177,7 @@ import { compileSync, compileActive, serialRun, closeMemoryRun } from "../census
 import { OUTCOMES as FIXTURES, OUTCOME_ORACLE_PRELOADS, outcomeSourceAssets, materialise as materialiseIn, nativeOutput, outcomeFixtures, runMode } from "./outcomes-project.ts";
 import { acceptedChange } from "./outcome-transition.ts";
 import { compilerExternalStop, compilerStop, compilerStopped } from "./compile-diagnostics.ts";
-import { completedOutcome, judge, outcomeInventory, outcomeRecord, RECORD } from "./outcomes-verdict.ts";
+import { completedOutcome, judge, outcomeInventory, outcomeRecord, rawRoots, RECORD } from "./outcomes-verdict.ts";
 import { provenanceOf } from "./pin.ts";
 import { acceptedLine, pendingLine } from "../records/pending.ts";
 import { beforeTerminalDiagnostic, nativeDecline, outputPrefixes } from "./output-prefix.ts";
@@ -279,7 +279,6 @@ const env = () => ({
   ...process.env,
   NTS_CHECKERS: "1",
 });
-const CASCADE = new Set(["NTS1003", "NTS1005"]);
 const rootLine = (d) => `${d.code} ${d.raw}`;
 
 /** Everything the build run observed, reduced to one category and one detail. */
@@ -366,26 +365,6 @@ async function buildAndRun(emit, out, options) {
       nativeDecline: nativeDecline(ran.stderr ?? "") };
   }
   return { category: "completed", nts: `exit ${ran.status}${uncaught ? `; ${uncaught}` : ""}` };
-}
-
-/**
- * NTS and TS roots with their message as printed -- verbatim, because a hand-back needs the expect line.
- *
- * A call to an interface no class implements is refused as a cascade with no
- * root before it: the missing body is the reason. It is the root of a program
- * that has no other, or the refusal would read as a program that ran.
- */
-function rawRoots(said) {
-  const raw = [];
-  const bodiless = [];
-  for (const line of said.split("\n")) {
-    const m = /^.*?:\d+:\d+:\s+(NTS\d{4})\s+(.*)$/.exec(line.trim()) ?? /^(?:\S+ )?(TS\d{4,5})\s+(.*)$/.exec(line.trim());
-    if (!m) continue;
-    const root = { code: m[1], raw: m[2].replace(/ is not supported by this lowering yet$/, "") };
-    if (!CASCADE.has(m[1])) raw.push(root);
-    else if (root.raw.includes("no class in this program implements it")) bodiless.push(root);
-  }
-  return raw.length > 0 ? raw : bodiless;
 }
 
 /**
