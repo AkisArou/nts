@@ -868,7 +868,12 @@ they cannot poison the reusable baseline for unchanged artifacts.
   cannot publish one. The survey disables systemd's start rate limit so a
   burst of failed starts still reaches its skip reporter. Its optional working
   directory lets the reporter start when the controller checkout is unavailable.
-  The timer also requests `nts-full-check-count-maintenance.service`.
+  Before it counts, the survey trims Node's compile cache to its bound
+  (`tooling/full-check/node-cache-retention.ts`), in a unit of its own and
+  outside the machine line: test processes write it by gigabytes an hour, so
+  its bound cannot wait for memory. A failed trim is red in the survey.
+  The timer also requests `nts-full-check-count-maintenance.service`, which
+  removes aged folders, keeps the worktree pool and runs the full count.
   That service starts as `Type=exec` with no start timeout and waits at
   full-check rank. Further timer ticks coalesce with the service while it
   waits or works. The controller tree lock is held while loading code and

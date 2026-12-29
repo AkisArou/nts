@@ -1,7 +1,8 @@
-// The admitted count maintenance (docs/workflow.md, "After landing: the
-// full check"). The owners look after Node's compile cache, the folders that
-// have aged out (cleanup.ts), the worktree pool, and the count. Each runs in a
-// unit of its own with its own bound, cheap bounded owners first, so one
+// The hourly upkeep (docs/workflow.md, "After landing: the full check"). The
+// survey trims Node's compile cache itself: tests fill it by gigabytes an
+// hour, so its bound never waits in the machine line. The admitted count
+// maintenance looks after the folders that have aged out (cleanup.ts), the
+// worktree pool, and the count. Each owner runs in a unit of its own with its own bound, cheap bounded owners first, so one
 // owner's hang or failure never starves the others and the journal names the
 // owner a bound stopped. A unit's bound stops its whole cgroup, children
 // included.
@@ -13,14 +14,18 @@ import type { NodeCacheRetention } from "./node-cache-retention.ts";
 
 export const UPKEEP_OWNERS = ["node-cache", "cleanup", "pool"] as const;
 export type UpkeepOwner = (typeof UPKEEP_OWNERS)[number];
-export const MAINTENANCE_OWNERS = [...UPKEEP_OWNERS, "count"] as const;
-export type MaintenanceOwner = (typeof MAINTENANCE_OWNERS)[number];
+/** What the hourly survey runs itself, outside the machine line. */
+export const SURVEY_OWNERS = ["node-cache"] as const;
+/** What the maintenance runs once the machine line admits it. */
+export const MAINTENANCE_OWNERS = ["cleanup", "pool", "count"] as const;
+export type MaintenanceOwner = UpkeepOwner | "count";
 const COUNT_BOUND_S = 30 * 60;
 /** Each owner's bound, in seconds. */
 export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-cache": 120, cleanup: 900, pool: 240 };
 export const UPKEEP_UNIT_PREFIX = "nts-full-check-upkeep";
 
-export const isUpkeepOwner = (value: string): value is MaintenanceOwner => (MAINTENANCE_OWNERS as readonly string[]).includes(value);
+export const ALL_OWNERS: readonly MaintenanceOwner[] = [...SURVEY_OWNERS, ...MAINTENANCE_OWNERS];
+export const isUpkeepOwner = (value: string): value is MaintenanceOwner => (ALL_OWNERS as readonly string[]).includes(value);
 
 export type UpkeepEffects = {
   log: (line: string) => void;

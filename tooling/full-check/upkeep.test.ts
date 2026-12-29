@@ -48,7 +48,7 @@ test("admitted maintenance bounds the full count separately from pool upkeep", a
     ran.push([owner, bound]);
     return owner === "pool" ? { state: "INSTRUMENT", why: "pool control failed" } : { state: "PASS" };
   }, () => {}, () => 0, MAINTENANCE_OWNERS), { message: "pool pool control failed" });
-  assert.deepEqual(ran, [["node-cache", 120], ["cleanup", 900], ["pool", 240], ["count", 1800]]);
+  assert.deepEqual(ran, [["cleanup", 900], ["pool", 240], ["count", 1800]]);
 });
 
 function ownedPrefix(t: TestContext): string {

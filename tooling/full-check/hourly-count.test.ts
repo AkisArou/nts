@@ -23,7 +23,7 @@ function commandFromUnit(text: string): string[] {
   return [flag];
 }
 
-function fixture(t: TestContext, held = false, fault?: "count" | "survey") {
+function fixture(t: TestContext, held = false, fault?: "count" | "survey" | "node-cache") {
   const root = testScratch(t, "hourly-count"), cache = join(root, "cache"), paths = layout(cache), clock = join(root, "clock");
   const healthy = join(cache, "nts-landing");
   mkdirSync(healthy, { recursive: true });
@@ -58,7 +58,7 @@ function fixture(t: TestContext, held = false, fault?: "count" | "survey") {
   const oldUnitStop = new AbortController();
   const ready = Promise.withResolvers<void>();
   const children = new Map<string, Promise<number>>();
-  const state = { admits: 0, releases: 0, dispatches: 0, requests: 0, unlocks: 0, scopeClosed: 0, cleanups: 0 };
+  const state = { admits: 0, releases: 0, dispatches: 0, requests: 0, unlocks: 0, scopeClosed: 0, cleanups: 0, cacheTrims: 0 };
   const measured = "/private/count-maintenance.slice";
   const fx: CountCommandEffects = {
     root: paths.controller, layout: paths, env, now, log,
@@ -73,7 +73,11 @@ function fixture(t: TestContext, held = false, fault?: "count" | "survey") {
     upkeep: () => ({
       log,
       prunePool: () => [],
-      pruneNodeCache: () => ({root, state: "missing", removed: 0, removedBytes: 0, kept: 0, keptBytes: 0, changed: 0, skipped: 0, errors: []}),
+      pruneNodeCache: () => {
+        state.cacheTrims++;
+        if (fault === "node-cache") throw Error("retention lock unavailable");
+        return {root, state: "missing", removed: 0, removedBytes: 0, kept: 0, keptBytes: 0, changed: 0, skipped: 0, errors: []};
+      },
       cleanup: () => { state.cleanups++; return { lines: [], removed: [], complete: true }; },
     }),
     owners: {
@@ -160,7 +164,7 @@ for (const held of [true, false]) test(held
     // Let the old command complete its bounded upkeep and actually enter the line.
     if (!f.separate) await f.ready;
     f.advance(31 * 60_000);
-    if (!f.separate) await activation;
+    await activation;
     assert.ok(f.lines.some(line => /^count: (?:(?:PASS|FAIL|INSTRUMENT) -- \d+ red line\(s\)|SKIP -- .+)/.test(line)),
       "the first hourly activation must publish a verdict or a named skip while the line is held");
     for (let hour = 1; hour <= 7; hour++) {
@@ -176,13 +180,14 @@ for (const held of [true, false]) test(held
     assert.equal(f.state.admits, 0);
     assert.equal(f.state.dispatches, 0);
     assert.equal(f.state.cleanups, 0);
+    assert.equal(f.state.cacheTrims, 8, "every hour trims Node's compile cache while the maintenance waits in the line");
     assert.equal(readCount(f.paths.count), null);
     f.releaseLine();
     f.advance(7 * HOUR + 1);
   }
   assert.equal(await activation, 0);
   assert.equal(await f.job(), 0);
-  assert.deepEqual(f.state, { admits: 1, releases: 1, dispatches: 1, requests: 1, unlocks: 1, scopeClosed: 1, cleanups: 1 });
+  assert.deepEqual(f.state, { admits: 1, releases: 1, dispatches: 1, requests: 1, unlocks: 1, scopeClosed: 1, cleanups: 1, cacheTrims: held ? 8 : 1 });
   assert.equal(readCount(f.paths.lightCount)?.verdict, held ? "FAIL" : "PASS");
   assert.equal(readCount(f.paths.count)?.verdict, "PASS");
   assert.ok(f.lines.includes("maintenance: PASS"));
@@ -207,6 +212,15 @@ test("an unavailable generated survey publishes a named skip", async t => {
   assert.equal(await f.tick(), 0);
   assert.ok(f.lines.includes("count: SKIP -- accepted main plan unavailable"));
   assert.equal(readCount(f.paths.lightCount)?.verdict, "SKIP");
+  assert.equal(await f.job(), 0);
+});
+
+test("a failed trim of Node's compile cache is red in the hourly survey", async t => {
+  const f = fixture(t, false, "node-cache");
+  assert.equal(await f.tick(), 0);
+  const report = readCount(f.paths.lightCount);
+  assert.equal(report?.verdict, "FAIL");
+  assert.match(report!.lines.join("\n"), /^upkeep: node-cache exited 1$/m);
   assert.equal(await f.job(), 0);
 });
 

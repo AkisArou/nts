@@ -1,6 +1,6 @@
 import { coverageText, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {runCleanup} from './cleanup.ts';
-import {isUpkeepOwner,runUpkeepOwners,MAINTENANCE_OWNERS,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type MaintenanceOwner,type UpkeepUnitOptions} from './upkeep.ts';
+import {ALL_OWNERS,isUpkeepOwner,runUpkeepOwners,MAINTENANCE_OWNERS,SURVEY_OWNERS,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type MaintenanceOwner,type UpkeepUnitOptions} from './upkeep.ts';
 import {runCountMaintenance,runLightCount} from './hourly-count.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 // The full-check controller owns scheduling and state. Its independent units
@@ -4027,12 +4027,20 @@ export async function dispatchCountCommand(argv: readonly string[], fx: CountCom
     const selected = fx.followController(argv);
     if (selected !== null) return selected;
   }
-  if (options.count === "survey") runLightCount(layout, fx.now, at => {
-    const input = fx.surveyInput(+at);
-    const measurement = liveMeasurement(layout.runs, currentWork(readState(layout.state))?.commit);
-    const wait = measurement?.progress.disk;
-    return countSurvey({ ...input, diskWait: measurement && wait ? { run: measurement.run, wait } : undefined });
-  }, fx.log);
+  if (options.count === "survey") {
+    const failed = await runBoundedUpkeep(fx, SURVEY_OWNERS).then(() => null, (error: unknown) => (error as Error).message);
+    runLightCount(layout, fx.now, at => {
+      const input = fx.surveyInput(+at);
+      const measurement = liveMeasurement(layout.runs, currentWork(readState(layout.state))?.commit);
+      const wait = measurement?.progress.disk;
+      const result = countSurvey({ ...input, diskWait: measurement && wait ? { run: measurement.run, wait } : undefined });
+      if (failed !== null) {
+        result.red.push(`upkeep: ${failed}`);
+        result.verdict = "FAIL";
+      }
+      return result;
+    }, fx.log);
+  }
   else if (options.count === "maintenance") await runBoundedUpkeep(fx, MAINTENANCE_OWNERS);
   else if (options.count === "legacy")
     await runHourlyCount(fx.full(), () => runBoundedUpkeep(fx, UPKEEP_OWNERS), () => admitHourlyCount(fx.env, fx.log, fx.admit));
@@ -4354,7 +4362,7 @@ export function parseOptions(argv: readonly string[]): Options {
       count = COUNT_COMMANDS.get(arg)!;
       if (count === "upkeep") {
         const owner = argv[++index];
-        if (!owner || !isUpkeepOwner(owner)) throw Error(`--count-upkeep takes one owner: ${MAINTENANCE_OWNERS.join(", ")}`);
+        if (!owner || !isUpkeepOwner(owner)) throw Error(`--count-upkeep takes one owner: ${ALL_OWNERS.join(", ")}`);
         upkeep = { owner };
       }
     }
