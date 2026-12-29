@@ -1398,7 +1398,7 @@
         "tooling/conformance/node-transcription.test.mjs": 5,
         "tooling/conformance/node-work-list.test.ts": 11,
         "tooling/conformance/node-work-list.ts": 7,
-        "tooling/conformance/outcomes-check.ts": 58,
+        "tooling/conformance/outcomes-check.ts": 55,
         "tooling/conformance/outcomes-harness.ts": 3,
         "tooling/conformance/outcomes-verdict.test.ts": 5,
         "tooling/conformance/outcomes-verdict.ts": 5,
@@ -1479,7 +1479,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:3861413a3f9ac732419a4f4fca0d226124428a3425a6a62d38e061f52437ef74"
+      "source": "sha256:710f44b01f5fe149b98d988305694c7c3757842a7628c114e8b5d1df9943b656"
     }
   }
 }
