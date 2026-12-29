@@ -48,6 +48,7 @@ android	android	jvm	host:loop	-	-	unavailable: host:loop: @nts/runtime (the prof
 android	android	jvm	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 android	android	-	node:*	-	-	denied: This host does not provide the node module family.	-	-
@@ -100,6 +101,7 @@ chromium	linux	c	host:loop	-	-	unavailable: host:loop: @nts/runtime (not for thi
 chromium	linux	c	web:clearInterval	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	web:clearTimeout	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	web:console	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	web:queueMicrotask	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	web:setInterval	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	web:setTimeout	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 1	-	experimental
@@ -151,6 +153,7 @@ chromium	linux	llvm	host:loop	-	-	unavailable: host:loop: @nts/runtime (not for 
 chromium	linux	llvm	web:clearInterval	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	web:clearTimeout	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	web:console	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	web:queueMicrotask	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	web:setInterval	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	web:setTimeout	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	-	node:*	-	-	denied: This host does not provide the node module family.	-	-
@@ -203,6 +206,7 @@ gtk	linux	c	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"glib"}	exp
 gtk	linux	c	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	web:console	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -254,6 +258,7 @@ gtk	linux	llvm	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"glib"}	
 gtk	linux	llvm	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -305,6 +310,7 @@ jvm	jvm	jvm	host:loop	-	-	unavailable: host:loop: @nts/runtime (the profile neit
 jvm	jvm	jvm	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	-	node:*	-	-	denied: This host does not provide the node module family.	-	-
@@ -357,6 +363,7 @@ macos	macos	c	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"core-fou
 macos	macos	c	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	web:console	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -408,6 +415,7 @@ macos	macos	llvm	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"core-
 macos	macos	llvm	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -459,6 +467,7 @@ native	linux	c	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"libuv"}
 native	linux	c	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	web:console	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -510,6 +519,7 @@ native	linux	llvm	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"libu
 native	linux	llvm	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -561,6 +571,7 @@ node-addon	linux	c	host:loop	-	-	unavailable: host:loop: @nts/runtime (the profi
 node-addon	linux	c	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	web:console	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -612,6 +623,7 @@ node-addon	linux	llvm	host:loop	-	-	unavailable: host:loop: @nts/runtime (the pr
 node-addon	linux	llvm	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 wasm-js	wasm	-	-	-	-	unavailable: no backend is built for this profile	-	-
@@ -667,6 +679,7 @@ windows	windows	c	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"win3
 windows	windows	c	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	web:console	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
@@ -718,5 +731,6 @@ windows	windows	llvm	host:loop	@nts/runtime	binding c:nts_loop	pin	{"adapter":"w
 windows	windows	llvm	web:clearInterval	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	web:clearTimeout	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	web:console	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	web:queueMicrotask	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	web:setInterval	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	web:setTimeout	@nts/compiler	compiler	preference 0	-	experimental

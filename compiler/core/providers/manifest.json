@@ -391,6 +391,7 @@
           "assign",
           "create",
           "entries",
+          "fromEntries",
           "hasOwn",
           "is",
           "keys",
@@ -452,16 +453,23 @@
       },
       "es:Set": {
         "compiler": true,
-        "limits": "keys/values/entries only as recognised iterable walks; forEach requires an inline callback.",
+        "limits": "keys/values/entries only as recognised iterable walks; forEach requires an inline callback; the set operations take a Set or a Map.",
         "members": [
           "prototype.add",
           "prototype.clear",
           "prototype.delete",
+          "prototype.difference",
           "prototype.entries",
           "prototype.forEach",
           "prototype.has",
+          "prototype.intersection",
+          "prototype.isDisjointFrom",
+          "prototype.isSubsetOf",
+          "prototype.isSupersetOf",
           "prototype.keys",
           "prototype.size",
+          "prototype.symmetricDifference",
+          "prototype.union",
           "prototype.values"
         ],
         "uses": [
