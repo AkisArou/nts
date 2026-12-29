@@ -936,6 +936,8 @@
         "tooling/gate/landing-inventory-output.ts",
         "tooling/gate/landing-protection.test.ts",
         "tooling/gate/landing-protection.ts",
+        "tooling/gate/lean-process.test.ts",
+        "tooling/gate/lean-process.ts",
         "tooling/gate/live-admission.test.ts",
         "tooling/gate/live-admission.ts",
         "tooling/gate/measurement-admission.ts",
@@ -1602,7 +1604,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:ddc18330f95b218634ca048f110857502b7c52e8cb5a985701102d076f3443ab"
+      "source": "sha256:a32cdad11c07bf9a372699edd4fc8df416583bc62d170dca75e5eb54091f054d"
     }
   }
 }
