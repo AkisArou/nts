@@ -1845,6 +1845,12 @@ fn is_constant(func: &Func, value: ValueId) -> bool {
 }
 
 /// A value of the wanted type, converting if it is not already.
+///
+/// From a `double` to an integer it is exact, as every `Convert` is: an
+/// integer is wanted only where this pass gave a parameter, a field, a result
+/// or an operand that type, which it does when every value reaching it is
+/// proved integral and in range. A number that is only in range is truncated
+/// by `UnOp::Trunc` instead.
 fn convert(
     func: &mut Func,
     ops: &mut Vec<ValueId>,

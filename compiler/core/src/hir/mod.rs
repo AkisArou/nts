@@ -1790,6 +1790,11 @@ pub enum OpKind {
     /// and in the integer's range, and not a `-0` whose sign anything reads. So
     /// a backend may hold either side as the other. What drops a fraction is
     /// [`UnOp::Trunc`].
+    ///
+    /// Nothing proves that of an argument converted to the integer a C
+    /// signature declares (`specialize`'s `native_arguments` and
+    /// `runtime_arguments`): there it is C's own conversion, and its one use is
+    /// the call, which reads an integer.
     Convert(ValueId),
     /// Preserve object identity through a non-prefix interface field view.
     /// Source lowering licenses this through complete accessor families; it

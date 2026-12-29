@@ -480,11 +480,12 @@ fn eligible(
         defined.extend(block.params.iter().copied());
         for &value in &block.ops {
             defined.insert(value);
-            let kind = &func.value(value).kind;
+            let op = func.value(value);
+            let kind = &op.kind;
             if stays_in_its_function(kind) {
                 return None;
             }
-            if !free(kind) {
+            if !free(op) {
                 work += 1;
             }
             used.extend(operands_of(kind));
@@ -553,9 +554,9 @@ fn stays_in_its_function(kind: &OpKind) -> bool {
 
 /// An operation that is no work of its own: a constant, or a value
 /// repackaged. A region of these and one call is only its throw.
-fn free(kind: &OpKind) -> bool {
+fn free(op: &super::Op) -> bool {
     matches!(
-        kind,
+        op.kind,
         OpKind::ConstInt(_)
             | OpKind::ConstFloat(_)
             | OpKind::ConstBool(_)
@@ -568,6 +569,17 @@ fn free(kind: &OpKind) -> bool {
             | OpKind::Erase { .. }
             | OpKind::Unerase { .. }
             | OpKind::Convert(_)
+    ) || matches!(
+        // A number in range read as an integer is the same repackaging,
+        // whether or not it had a fraction to drop.
+        (&op.kind, &op.ty),
+        (
+            OpKind::Unary {
+                op: super::UnOp::Trunc,
+                ..
+            },
+            HirType::Int { .. }
+        )
     )
 }
 

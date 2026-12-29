@@ -363,6 +363,7 @@ fn direct(func: &mut Func, candidates: &[Candidate]) {
         let origin = func.value(c.sink).origin.clone();
         let mut convert = |value| {
             let id = ValueId(u32::try_from(func.values.len()).expect("bounded arithmetic values"));
+            // Exact: `int32` proved each operand integral and in range.
             func.values.push(Op {
                 kind: OpKind::Convert(value),
                 ty: I32,

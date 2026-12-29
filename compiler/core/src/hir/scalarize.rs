@@ -649,6 +649,8 @@ impl Taking<'_> {
             Stored::Argument(at) if func.values[args[at].0 as usize].ty == ty => {
                 return Self::held(func, kept, args[at]);
             }
+            // Exact where the field is an integer: it is one only where every
+            // value stored in it is proved integral and in range.
             Stored::Argument(at) => self.value(func, OpKind::Convert(args[at]), ty),
             Stored::Constant(kind, written) => self.value(func, kind, written),
         };
