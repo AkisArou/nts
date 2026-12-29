@@ -78,7 +78,6 @@ if [ "$1" = --call ]; then
     node --input-type=module -e 'import {createProgramOracleResults} from ${JSON.stringify(new URL("../differential/oracle-result-publisher.ts",import.meta.url).href)};import {programOracleDirectory} from ${JSON.stringify(new URL("../differential/oracle-result-scope.ts",import.meta.url).href)};import {oracleRecipeIdentity} from ${JSON.stringify(new URL("../differential/oracle-runtime.ts",import.meta.url).href)};import {join} from "node:path";createProgramOracleResults(join(programOracleDirectory(),"results"),oracleRecipeIdentity()).publish();' || exit $?
   fi
   echo "$step $NTS_TEST_PROFILE $NTS_BIN $CARGO_INCREMENTAL" >> "$controls/calls"
-  [ "$step" = doctests ] && echo "$NTS_DOCTEST_CRATES" > "$controls/doctest-crates"
   case $control in
     pass) echo "  $step: every case as recorded"; exit 0 ;;
     target-dir) printf '%s' "$CARGO_TARGET_DIR" > "$controls/target-dir"; exit 0 ;;
@@ -109,23 +108,11 @@ exec node "$(dirname "$0")/run.mjs" "$@"
   declareOwnMembers(memory,[process.pid]);
   const {slice}=fixtureToolingSlice(t);
   const build = join(own, "build.sh");
-  writeFileSync(build, `#!/bin/sh\n[ "$(cat ${JSON.stringify(join(controls, "build"))} 2>/dev/null)" = fail ] && { echo "error[E0308]: mismatched types"; exit 101; }\nif [ "$1" != --no-compiler ]; then\nmkdir -p "$CARGO_TARGET_DIR/${PROFILE}" && echo "nts $CARGO_INCREMENTAL" > "$CARGO_TARGET_DIR/${PROFILE}/nts" && chmod +x "$CARGO_TARGET_DIR/${PROFILE}/nts"\nfi\necho "   Compiling nts-core"\n`);
+  writeFileSync(build, `#!/bin/sh\n[ "$(cat ${JSON.stringify(join(controls, "build"))} 2>/dev/null)" = fail ] && { echo "error[E0308]: mismatched types"; exit 101; }\nmkdir -p "$CARGO_TARGET_DIR/${PROFILE}" && echo "nts $CARGO_INCREMENTAL" > "$CARGO_TARGET_DIR/${PROFILE}/nts" && chmod +x "$CARGO_TARGET_DIR/${PROFILE}/nts"\necho "   Compiling nts-core"\n`);
   chmodSync(build, 0o755);
-  writeFileSync(build,readFileSync(build,'utf8')+`
-if [ "\${NTS_BUILD_DOCTESTS:-0}" = 1 ]; then
-node --input-type=module - <<'JS'
-import {realpathSync} from 'node:fs';
-import {testInvocation} from './tooling/gate/test-profile.ts';
-import {durableRecord} from './tooling/gate/durable-record.ts';
-const invocation=testInvocation('doctests-build');
-durableRecord(process.env.NTS_DOCTEST_PREPARATION,{version:2,status:0,buildFinished:true,artifacts:[{}],buildNamespace:realpathSync(invocation.targetDirectory),
-invocation:{cwd:invocation.cwd,profileDirectory:invocation.profileDirectory,args:invocation.args}});
-JS
-fi
-`);
   const control = (step: string, what: string) => writeFileSync(join(controls, step), what);
   const options = (steps: string[], extra: Partial<RunOptions> = {}): RunOptions => ({
-    tree, target, run, commit, steps, build: [build,...(steps.includes('build')?[]:['--no-compiler'])], env: { ...fixtureEnvironment(t), HOME: home },
+    tree, target, run, commit, steps, build: [build], env: { ...fixtureEnvironment(t), HOME: home },
     ...extra, owned: { ...(extra.owned ?? { NTS_GATE_SLOTS: "4", ...memory, NTS_TOOLING_SLICE: slice }), ...cache?.owned },
   });
   return { own, tree, target, run, controls, control, options, memory, slice, cache, calls: () => { try { return readFileSync(join(controls, "calls"), "utf8").trim().split("\n"); } catch { return []; } } };

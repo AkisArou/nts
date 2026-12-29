@@ -2,237 +2,19 @@ import {gitArguments} from './git-arguments/main.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {chmodSync,mkdirSync,readFileSync,rmSync,writeFileSync,statSync,symlinkSync,utimesSync} from 'node:fs';
+import {chmodSync,mkdirSync,rmSync,writeFileSync,statSync,symlinkSync,utimesSync} from 'node:fs';
 import {captureToolchain} from '../differential/oracle-toolchain.ts';
 import {join,relative} from 'node:path';
 import {createRequire} from 'node:module';
 import {test} from 'node:test';
 import {OracleFilesystem,validateHostObservations} from '../differential/oracle-filesystem.ts';
 import {projectInputs,projectInputOwner} from './project-inputs.ts';
-import {projectInputBatch} from './project-input-batch.ts';
 import {testScratch} from './test-scratch.ts';
-import {spawnTest} from './test-wait.ts';
-import {moduleGraph,closeModuleGraphOwners,type InputSnapshot} from './module-closure.ts';
-import {captureReaderObservations,readerObservationCapture,projectObservationCapture,validateReaderBatchObservations,validateReaderSourceObservations,readerObservationDependency,readerObservationIndex} from './reader-observations.ts';
+import {moduleGraph,closeModuleGraphOwners} from './module-closure.ts';
+import {captureReaderObservations,readerObservationCapture,projectObservationCapture,validateReaderBatchObservations,validateReaderSourceObservations} from './reader-observations.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
-import {fixtureInput,projectCatalogue,projectConfig,projectMembers} from './reader-inputs/main.ts';
-import {generatedJavaScript} from './generated-javascript.ts';
-import {ProgressBound} from './step-bound.ts';
-import {readStepInstrument} from './step-result.ts';
+import {projectConfig} from './reader-inputs/main.ts';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-
-function portableProjectSnapshot(snapshot:InputSnapshot):string{
-  const generated=new Map<string,string>();
-  for(const {capability}of snapshot.observations)if(capability?.kind==='generated-project')
-    generated.set(capability.root, '<generated for '+capability.directory+'>');
-  return JSON.stringify(snapshot,(_key,value:unknown)=>{
-    if(typeof value==='string')for(const [root,name]of generated)
-      if(value===root||value.startsWith(root+'/'))return name+value.slice(root.length);
-    return value;
-  });
-}
-
-test('one and multiple project lanes retain the same explicit, generated and optional inputs in reader order',t=>{
-  const scratch=testScratch(t,'project-input-population'),root=join(scratch,'source'),temporaryParent=join(scratch,'projects');
-  const put=(path:string,body:string)=>writeFileSync(join(root,path),body);
-  for(const path of ['cases/explicit','cases/generated','cases/no-member','extras/present','extras/absent'])
-    mkdirSync(join(root,path),{recursive:true});
-  put('base.json','{"compilerOptions":{"types":[]}}');
-  put('cases/explicit/tsconfig.json','{"extends":"../../base.json","files":["case.ts"]}');
-  put('cases/explicit/case.ts','export const x = 1;');
-  put('cases/generated/case.ts','export const y = 2;');
-  put('cases/no-member/tsconfig.json','{"files":[]}');
-  put('extras/present/tsconfig.json','{"extends":"../../base.json","files":["input.ts"]}');
-  put('extras/present/input.ts','export const z = 3;');
-  const url=(path:string)=>pathToFileURL(join(root,path));
-  const members=projectMembers(url('cases/'),'','compiled-program',{member:'case.ts',defaultConfig:'../base.json',include:'directory'});
-  const optional=projectMembers(url('extras/'),'','compiled-program',{optional:true});
-  const repeated=projectConfig(url('cases/explicit/tsconfig.json'),'compiled-program');
-  const snapshots=(slots?:number)=>{
-    const batch=slots===undefined?undefined:projectInputBatch({source:root,dependencyCatalog:null,temporaryParent},slots);
-    const graph=moduleGraph({sourceRoot:root,generatedTemporaryParent:temporaryParent,...(batch?{projectInputs:batch}:{})});
-    try{return graph.withDescriptions(describe=>[describe([members,optional]),describe([repeated,members])]);}
-    finally{graph.close();batch?.close();}
-  };
-  const serial=snapshots();
-  assert.deepEqual(serial[0]?.projectMatches.map(match=>match.request.path),
-    ['cases/explicit/tsconfig.json','extras/present/tsconfig.json','base.json']);
-  assert.ok(serial[0]?.optionalFiles.some(row=>row.path==='cases/no-member/case.ts'&&!row.present));
-  assert.ok(serial[0]?.placingFiles.includes('cases/generated/case.ts'));
-  const expected=serial.map(portableProjectSnapshot);
-  assert.deepEqual(snapshots(1).map(portableProjectSnapshot),expected);
-  assert.deepEqual(snapshots(8).map(portableProjectSnapshot),expected);
-});
-
-test('project failures in different lanes are reported in population order',t=>{
-  const scratch=testScratch(t,'project-input-failures'),root=join(scratch,'source'),temporaryParent=join(scratch,'projects');
-  const put=(path:string,body:string)=>writeFileSync(join(root,path),body);
-  for(const name of ['first','second'])mkdirSync(join(root,'cases',name),{recursive:true});
-  put('cases/first/tsconfig.json','{"include":["none.ts"]}');
-  put('cases/second/tsconfig.json','{"compilerOptions":{"module":"invalid"},"files":["case.ts"]}');
-  put('cases/second/case.ts','export {};');
-  const catalogue=projectCatalogue(pathToFileURL(join(root,'projects.tsv')),'./cases/','compiled-program');
-  const reported=(slots:number)=>{
-    const batch=projectInputBatch({source:root,dependencyCatalog:null,temporaryParent},slots);
-    const graph=moduleGraph({sourceRoot:root,generatedTemporaryParent:temporaryParent,projectInputs:batch});
-    try{graph.withDescriptions(describe=>describe([catalogue]));}
-    catch(error){return String(error);}
-    finally{graph.close();batch.close();}
-    assert.fail('both projects fail');
-  };
-  for(const order of [['first','second'],['second','first']]){
-    put('projects.tsv',order.map(name=>name+'\t-\t-\t-\t-\n').join(''));
-    const serial=reported(1);
-    assert.ok(serial.includes('/cases/'+order[0]+'/tsconfig.json'),serial);
-    assert.equal(reported(2),serial);
-  }
-});
-
-test('one project lane authenticates the native executable once for three Programs',t=>{
-  const root=testScratch(t,'project-input-lane-installation');
-  const entry=new URL('./project-input-batch.ts',import.meta.url);
-  const record=readFileSync(new URL('../differential/oracle-toolchain.json',import.meta.url),'utf8');
-  const {nativePackage,executable}=JSON.parse(record).platforms[process.platform+'-'+process.arch];
-  const sdk=createRequire(createRequire(entry).resolve('typescript/package.json'));
-  const compiler=join(sdk.resolve(nativePackage+'/package.json'),'..',executable);
-  const names=['first','second','third'];
-  for(const name of names){
-    writeFileSync(join(root,`${name}.json`),JSON.stringify({compilerOptions:{types:[]},files:[`${name}.ts`]}));
-    writeFileSync(join(root,`${name}.ts`),'export {};');
-  }
-  const probe=join(root,'probe.mjs');
-  writeFileSync(probe,generatedJavaScript(`
-import assert from 'node:assert/strict';
-import {Hash} from 'node:crypto';
-import {once} from 'node:events';
-import fs from 'node:fs';
-import {syncBuiltinESMExports} from 'node:module';
-import {join} from 'node:path';
-import {deserialize} from 'node:v8';
-import {isMainThread,Worker} from 'node:worker_threads';
-if (isMainThread) {
-  const source=process.cwd();
-  const jobs=${JSON.stringify(names)}.map(name=>({
-    question:{request:{kind:'config',path:name+'.json'},compiled:false},file:join(source,name+'.bin')
-  }));
-  const lane=new Worker(new URL(import.meta.url),{workerData:{
-    projectInputLane:true,source,temporaryParent:source,dependencyCatalog:null,jobs
-  }});
-  const [status]=await once(lane,'exit');
-  assert.equal(status,0);
-  for (const {question,file} of jobs) {
-    const answer=deserialize(fs.readFileSync(file));
-    assert.deepEqual(answer.value?.roots,[question.request.path.replace('.json','.ts')],answer.failure?.message);
-  }
-} else {
-  const executableBytes=new WeakSet(),executableHashes=new WeakMap();
-  let reads=0,hashes=0;
-  const read=fs.readFileSync,update=Hash.prototype.update,digest=Hash.prototype.digest;
-  fs.readFileSync=(path,...options)=>{
-    const bytes=read(path,...options);
-    if(path===${JSON.stringify(compiler)}){reads++;executableBytes.add(bytes);}
-    return bytes;
-  };
-  // Count standalone executable digests. The package digest also includes these bytes.
-  Hash.prototype.update=function(bytes,...options){
-    executableHashes.set(this,!executableHashes.has(this)&&executableBytes.has(bytes));
-    return update.call(this,bytes,...options);
-  };
-  Hash.prototype.digest=function(...options){
-    if(executableHashes.get(this))hashes++;
-    return digest.call(this,...options);
-  };
-  syncBuiltinESMExports();
-  await import(${JSON.stringify(entry.href)});
-  console.log(JSON.stringify({reads,hashes}));
-}
-`));
-  const result=spawnTest(process.execPath,[probe],{cwd:root,env:fixtureEnvironment(t),encoding:'utf8'});
-  assert.equal(result.status,0,result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout),{reads:1,hashes:1});
-});
-
-test('a progressing batch can finish after six wall minutes within the step budget',t=>{
-  const root=testScratch(t,'project-input-batch-progress'),entry=new URL('./project-input-batch.ts',import.meta.url);
-  const elapsed=360_000,clock=new ProgressBound({execution_s:5400,cpu_s:2*5400},0);
-  clock.observe(0,undefined,{usageUsec:0,waitingUsec:0});
-  clock.observe(elapsed/2,undefined,{usageUsec:10_000_000,waitingUsec:170_000_000});
-  const finished=clock.observe(elapsed,undefined,{usageUsec:20_000_000,waitingUsec:340_000_000});
-  assert.equal(finished.used_s,20);
-  assert.equal(finished.expired,undefined);
-
-  for(const name of ['first','second']){
-    writeFileSync(join(root,`${name}.json`),JSON.stringify({compilerOptions:{types:[]},files:[`${name}.ts`]}));
-    writeFileSync(join(root,`${name}.ts`),'export {};');
-  }
-  const probe=join(root,'probe.mjs');
-  writeFileSync(probe,generatedJavaScript(`
-import assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
-import {syncBuiltinESMExports} from 'node:module';
-const actual=childProcess.spawnSync;
-childProcess.spawnSync=(command,args,options)=>{
-  if(args[0]!==${JSON.stringify(fileURLToPath(entry))})return actual(command,args,options);
-  // Run the real lanes to completion. Model the elapsed wall time at the
-  // process boundary so the test needs neither CPU contention nor a sleep.
-  const {timeout,...untimed}=options;
-  const reply=actual(command,args,untimed);
-  if(reply.status===0&&timeout>0&&timeout<${elapsed})
-    return {...reply,status:null,signal:'SIGKILL',error:Object.assign(Error('batch exceeded the spawn timer'),{code:'ETIMEDOUT'})};
-  return reply;
-};
-syncBuiltinESMExports();
-const {projectInputBatch}=await import(${JSON.stringify(entry.href)});
-const batch=projectInputBatch({source:process.cwd(),dependencyCatalog:null,temporaryParent:process.cwd()},2);
-const names=['first','second'];
-const questions=names.map(name=>({request:{kind:'config',path:name+'.json'},compiled:false}));
-try {
-  batch.prepare(questions);
-  assert.deepEqual(questions.map(question=>batch.read(question,()=>assert.fail('a lane owes this reply')).roots),
-    names.map(name=>[name+'.ts']));
-} finally { batch.close(); }
-`));
-  const result=spawnTest(process.execPath,[probe],{cwd:root,env:fixtureEnvironment(t),encoding:'utf8'});
-  assert.equal(result.status,0,result.stderr);
-});
-
-test('ENOSPC writing a project lane reply reaches the step receipt with its errno',t=>{
-  const root=testScratch(t,'project-input-reply-disk'),entry=new URL('./project-input-batch.ts',import.meta.url);
-  copyModuleClosure([fixtureInput(entry,{dataNamespaces:{}})],root);
-  const batch=join(root,'tooling/gate/project-input-batch.ts');
-  const before=readFileSync(batch,'utf8'),write='writeFileSync(file, serialize(answer),';
-  assert.ok(before.includes(write));
-  writeFileSync(batch,before.replace(write,`if (file.endsWith('/0.bin')) {
-      throw Object.assign(Error('could not write '+file), {code:'ENOSPC', errno:-28, syscall:'write', path:file});
-    }
-    ${write}`));
-
-  const probe=join(root,'probe.mjs'),receipt=join(root,'step-result.json');
-  writeFileSync(probe,generatedJavaScript(`
-import {projectInputBatch} from './tooling/gate/project-input-batch.ts';
-import {runAsCommand} from './tooling/differential/command-entry/main.ts';
-runAsCommand(import.meta.url, () => {
-  const batch=projectInputBatch({source:process.cwd(),dependencyCatalog:null,temporaryParent:process.cwd()},2);
-  try {
-    batch.prepare(['a.json','b.json'].map(path=>({request:{kind:'config',path},compiled:true})));
-  } catch (error) {
-    if (error instanceof AggregateError) {
-      const {code,errno,syscall,path}=error.errors[0];
-      console.log(JSON.stringify({code,errno,syscall,path}));
-    }
-    throw error;
-  } finally { batch.close(); }
-});
-`));
-  const env={...fixtureEnvironment(t),NTS_GATE_STEP:'rust-inputs',NTS_GATE_STEP_ATTEMPT:'reply-write',NTS_GATE_STEP_RESULT:receipt};
-  const result=spawnTest(process.execPath,[probe],{cwd:root,env,encoding:'utf8'});
-  assert.equal(result.status,1,result.stderr);
-  const instrument=readStepInstrument(receipt,'rust-inputs','reply-write');
-  assert.equal(instrument?.kind,'disk-full',result.stderr);
-  const {path,...error}=JSON.parse(result.stdout);
-  assert.deepEqual(error,{code:'ENOSPC',errno:-28,syscall:'write'});
-  assert.match(path,/project-input-batch-[^/]+\/0\.bin$/);
-});
 
 test('matching never narrows the same directory ordinary traversal in either acquisition order',t=>{
   const root=testScratch(t,'project-directory-promotion');mkdirSync(join(root,'src'));
@@ -246,7 +28,6 @@ test('matching never narrows the same directory ordinary traversal in either acq
     assert.ok(rows.some(row=>row.observation.kind==='entries'&&row.observationOnly),'matching retains its raw observation role');
     assert.ok(rows.some(row=>row.observation.kind==='runtimeEntries'&&!row.observationOnly),'ordinary traversal retains selection authority');
     assert.ok(rows.some(row=>row.observation.kind==='runtimeKind'&&!row.observationOnly),'shared metadata retains ordinary authority');
-    assert.ok(readerObservationIndex(root,rows,snapshot.files).affected([{path:'src/new.md',added:true}]).size>0);
   }}finally{owner.close();}
 });
 
@@ -283,11 +64,9 @@ for (const files of [[], ['main.ts']]) {
       }
       assert.ok(before.files.includes('ref/input.ts'));
       assert.ok(before.files.includes('ref/deep/source.ts'));
-      const affected = readerObservationIndex(root, before.observations, before.files);
       const outside = before.observations.find(row => row.observation.kind === 'runtimeEntries' &&
         row.observation.path === join(root, 'outside'));
       assert.ok(outside && !outside.observationOnly);
-      assert.ok(affected.affected([{ path: 'outside/added.txt', added: true }]).has(outside));
 
       if (files.length) {
         const inputs = projectInputs([{ kind: 'config', path: 'tsconfig.json' }], root);
@@ -295,7 +74,6 @@ for (const files of [[], ['main.ts']]) {
         const failed = before.observations.find(row => row.observation.kind === 'fileExists' &&
           row.observation.path === join(root, 'ref/missing.ts') && row.observation.value === false);
         assert.ok(failed && !failed.observationOnly);
-        assert.ok(affected.affected([{ path: 'ref/missing.ts', added: true }]).has(failed));
       }
 
       for (const path of ['ref/input-new.ts', 'ref/input-excluded.ts', 'ref/other.ts', 'ref/missing.ts'])
@@ -305,7 +83,6 @@ for (const files of [[], ['main.ts']]) {
       assert.equal(after.files.includes('ref/missing.ts'), files.length > 0);
       for (const path of ['ref/input-excluded.ts', 'ref/other.ts']) {
         assert.ok(!after.files.includes(path), path);
-        assert.equal(affected.affected([{ path, added: true }]).size, 0, path);
       }
     } finally { graph.close(); }
   });
@@ -340,11 +117,9 @@ test('compiled Programs retain the emitter nearest-config probes while type chec
   const config=pathToFileURL(join(root,'tsconfig.json')),owner=moduleGraph({sourceRoot:root});
   try{
     const filesystem=new OracleFilesystem();assert.equal(filesystem.projectFor(join(root,'src/main.ts')),join(root,'tsconfig.json'));
-    const checked=owner.describe([projectConfig(config,'type-check')]),compiled=owner.describe([projectConfig(config,'compiled-program')]);
+    const compiled=owner.describe([projectConfig(config,'compiled-program')]);
     const path=join(root,'src/tsconfig.json'),probe=compiled.observations.filter(row=>row.observation.kind==='fileExists'&&row.observation.path===path);
     assert.equal(probe.length,1);assert.equal(probe[0]!.observation.value,false);assert.equal(probe[0]!.observationOnly,undefined);
-    assert.equal(readerObservationIndex(root,checked.observations,checked.files).affected([{path:'src/tsconfig.json',added:true}]).size,0);
-    assert.ok(readerObservationIndex(root,compiled.observations,compiled.files).affected([{path:'src/tsconfig.json',added:true}]).has(probe[0]!));
     writeFileSync(path,'{"compilerOptions":{"types":[]},"files":["main.ts"]}');
     assert.equal(new OracleFilesystem().projectFor(join(root,'src/main.ts')),path);
     assert.throws(()=>validateReaderSourceObservations({...compiled,observations:probe},root),/fileExists changed: .*src\/tsconfig.json/);
@@ -474,7 +249,6 @@ test('declared real Programs retain ancestor package absences as host provenance
       const hostSnapshot={...result,observations:host};validateReaderSourceObservations(hostSnapshot,root);
       assert.ok(host.every(row=>row.protocol==='project'&&row.environment!.programs.some(program=>program.request.path===path)),path);
       assert.ok(host.some(row=>row.environment!.programs.some(program=>program.imports.some(usage=>path.startsWith('tests/')?usage.specifier==='@nts/scalars':usage.specifier.startsWith('shared/')))),path);
-      assert.ok(host.every(row=>readerObservationDependency(root,row)===undefined),'host facts do not enter selector reach');
       const ambient=structuredClone(hostSnapshot);for(const row of ambient.observations)delete row.environment;
       assert.throws(()=>validateReaderSourceObservations(ambient,root),/reader observation needs an external capability/);
     }
@@ -582,16 +356,16 @@ test('compiled project imports use the pinned resolver rather than literal host 
   assert.ok(actual.observations.some(row=>row.kind==='file'&&row.path===join(root,'outside/value.ts')));
   {
     const entry=projectConfig(pathToFileURL(join(root,'tsconfig.json')),'compiled-program');
-    const graph=moduleGraph({sourceRoot:root,nodeMajor:26});
+    const graph=moduleGraph({sourceRoot:root});
     try{
       const snapshot=graph.describe([entry]);
       assert.ok(snapshot.moduleFiles.includes('src/provider.ts'));assert.ok(snapshot.moduleFiles.includes('outside/value.ts'));
-      assert.deepEqual(snapshot.hostFiles,[]);assert.ok(snapshot.observations.every(row=>row.protocol==='project'));
+      assert.ok(snapshot.observations.every(row=>row.protocol==='project'));
     }finally{graph.close();}
   }
 });
 
-test('different compiler projects retain both resolutions and host promotion in either order',t=>{
+test('different compiler projects retain both resolutions in either order',t=>{
   const root=testScratch(t,'project-resolution-contexts');
   writeFileSync(join(root,'package.json'),'{"type":"module"}');writeFileSync(join(root,'main.ts'),"export {value} from '@value';");
   for(const name of ['first','second']){
@@ -600,11 +374,10 @@ test('different compiler projects retain both resolutions and host promotion in 
   }
   const first=projectConfig(pathToFileURL(join(root,'first.json')),'compiled-program'),second=projectConfig(pathToFileURL(join(root,'second.json')),'compiled-program');
   for(const entries of [[first,second,'main.ts'],['main.ts',second,first],[second,first]]){
-    const graph=moduleGraph({sourceRoot:root,nodeMajor:26});
+    const graph=moduleGraph({sourceRoot:root});
     try{
       const snapshot=graph.describe(entries);
       assert.ok(snapshot.moduleFiles.includes('first.ts'));assert.ok(snapshot.moduleFiles.includes('second.ts'));
-      assert.deepEqual(snapshot.hostFiles,entries.includes('main.ts')?['main.ts']:[]);
       assert.ok(snapshot.observations.some(row=>row.observation.kind==='file'&&row.observation.path===join(root,'first.ts')));
       assert.ok(snapshot.observations.some(row=>row.observation.kind==='file'&&row.observation.path===join(root,'second.ts')));
     }finally{graph.close();}
@@ -657,7 +430,7 @@ test('installed SDK facts retain exact authenticated membership and no repositor
   const graph=moduleGraph({sourceRoot:root});
   try{
     const snapshot=graph.describe([projectConfig(pathToFileURL(join(root,'tsconfig.json')),'compiled-program')]),row=snapshot.observations.find(row=>row.capability&&row.observation.kind==='file');
-    assert.ok(row?.capability);assert.equal(readerObservationDependency(root,row),undefined);
+    assert.ok(row?.capability);
     assert.ok(!snapshot.ownedFiles.some(path=>path.includes('node_modules')));
     validateReaderSourceObservations(snapshot,root);
     const changed=structuredClone(snapshot),mutation=changed.observations.find(item=>item.capability)!;
@@ -746,7 +519,7 @@ test('a closed canonical graph refuses traversal and closes its lazy project own
   const root=testScratch(t,'closed-project-graph');writeFileSync(join(root,'entry.ts'),'export {};');
   writeFileSync(join(root,'tsconfig.json'),' {"compilerOptions":{"types":[]},"files":["entry.ts"]}');writeFileSync(join(root,'package.json'),'{}');
   const graph=moduleGraph({sourceRoot:root});graph.describe([projectConfig(pathToFileURL(join(root,'tsconfig.json')),'compiled-program')]);graph.close();graph.close();
-  assert.throws(()=>graph.describe(['entry.ts']),/module graph is closed/);assert.throws(()=>graph.membershipIndex(),/module graph is closed/);
+  assert.throws(()=>graph.describe(['entry.ts']),/module graph is closed/);
 });
 
 

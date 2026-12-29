@@ -30,11 +30,8 @@ export function observedRun(root = "/observed") {
       const env = request.owned;
       assert.equal(env.NTS_TEST_PROFILE, PROFILE);
       assert.equal(env.CARGO_INCREMENTAL, "1");
-      if (!request.command.includes("--no-compiler")) {
-        files.mkdirSync(join(target, PROFILE), { recursive: true });
-        files.writeFileSync(env.NTS_BIN!, "nts 1\n");
-      }
-      if (env.NTS_BUILD_DOCTESTS === "1") files.writeFileSync(env.NTS_DOCTEST_PREPARATION!, "completed preparation");
+      files.mkdirSync(join(target, PROFILE), { recursive: true });
+      files.writeFileSync(env.NTS_BIN!, "nts 1\n");
       const timeOutput = request.command.indexOf("-o");
       assert.ok(timeOutput >= 0, "the build uses the timing owner");
       files.writeFileSync(request.command[timeOutput + 1]!, "0.125 0.10 0.025 1000\n");

@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {beforeEach,test} from 'node:test';
 import {acceptedRevisionData,acceptedRevision,type AcceptedRevision} from './accepted-revision-data.ts';
-import {gateSteps,owed,TREE_CHECKS} from './owed.mjs';
-import {selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
 import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
 
 beforeEach(t=>rejectLiveTestEffects(t));
@@ -130,7 +128,3 @@ test('accepted revision listing names main entries under its declared paths, nev
   });
 });
 
-test('accepted main plan and record edits owe only their declared tree checks',()=>{
-  for(const path of stockSelectorFacts.acceptedDocumentation)
-    assert.deepEqual(gateSteps(owed([{path,added:true}],undefined,selectorFixture())),TREE_CHECKS,path);
-});

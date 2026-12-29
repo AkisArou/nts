@@ -26,7 +26,7 @@ import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
 import { alive, lineDir, readLine } from "../gate/live-admission.ts";
 import type { Priority } from "../gate/ranks.ts";
 import { hostTool, nodeToolchain } from '../gate/toolchain.ts';
-import { CENSUS_RETIREMENTS_TRAILER, sharedCheckout } from "../landing/git.ts";
+import { sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
 import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Job, type Outcome, type Seen, type Units, type UnitSpec, type WaitedUnitSpec } from "./background.ts";
@@ -34,7 +34,8 @@ import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasu
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, type CountInput, type CountResult, type Stoppable } from "./count.ts";
 import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
-import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
+import { changeSteps, readTree, type Tree } from '../gate/change-steps.ts';
+import { STEPS } from '../gate/step-table.mjs';
 import {isToolingTest} from "../gate/tooling-discovery.ts";
 import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, RevertExecutionError, revertedBy, revertsIn, type RevertSpan } from "./git.ts";
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
@@ -45,7 +46,6 @@ import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQu
 import { describeStartFailure, LANDING_HOME, Queue, readLandedSpan, type StartFailure } from "../landing/queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
 import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
-import { FULL_GATE_RECORD } from "../gate/full-gate-census.ts";
 import { appliedIn, countsText, DELTA_FILE, parseDelta } from "../records/delta.ts";
 import { listedIn, type Listed } from "../records/pending.ts";
 import { RECORDER_IDLE_SECONDS, RECORDS_CHECKPOINT_ENV } from "../records/recorder-command.ts";
@@ -87,7 +87,7 @@ export type Effects = {
   reaches: (base: string, tip: string, steps: string[]) => boolean;
   /** What each of `commits` (first parents after `base`, up to `tip`) reaches by its own change (rangeReachEach). */
   reachEach: (base: string, tip: string, commits: string[]) => Reach[];
-  /** The tooling test files the changes from `base` to `tip` reach by the landing's selection (rangeToolingReach): none, some, or "all"; throws when the selection fails. */
+  /** The tooling test files the changes from `base` to `tip` reach by the landing's table (rangeToolingReach): none, some, or "all"; throws when git cannot answer. */
   toolingReach: (base: string, tip: string) => string[] | "all";
   /** The units the full check's independent work runs in. */
   units: Units;
@@ -370,7 +370,7 @@ function culpritRetryDue(fx: Effects, state: State, part: Part, now: Date) {
   return red;
 }
 
-/** The steps a part runs at a commit, from that commit's own all.sh and owed.mjs. */
+/** The steps a part runs at a commit, from that commit's own all.sh and step table. */
 export function partSteps(part: Part, lists: { all: string[]; wide: string[] }): string[] {
   const wide = new Set(lists.wide);
   return part === "core" ? lists.all.filter(step => !wide.has(step)) : lists.all.filter(step => wide.has(step));
@@ -560,20 +560,6 @@ function toolingCoverageText(coverage: ToolingCoverage): string {
 async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["owner"], at: string,
   work: Omit<MeasurementRequest, "id" | "version" | "controller">,
   { probePart, reserveWideTurn }: { probePart?: Part; reserveWideTurn?: () => void } = {}): Promise<Measurement> {
-  if (work.steps.includes("gate-inputs")) {
-    const reverts = fx.queue.censusReverts?.() ?? [];
-    if (reverts.length) {
-      // A carried retirement has not yet reconciled the census with the revert.
-      const recorded = fx.git.run(["log", "-1", "--invert-grep", "--grep=^" + CENSUS_RETIREMENTS_TRAILER + "$",
-        "--format=%H", work.commit, "--", FULL_GATE_RECORD]);
-      const pending = reverts.filter(({ tip }) => fx.git.isAncestor(tip, work.commit) && (!recorded || !fx.git.isAncestor(tip, recorded)));
-      if (pending.length) {
-        const inverses = [...work.options.censusReverts ?? [], ...pending.map(item => item.range ?? item.culprit)];
-        work = { ...work, options: { ...work.options, censusReverts: [...new Map(inverses.map(inverse =>
-          [typeof inverse === "string" ? inverse : `${inverse.parent}..${inverse.tip}`, inverse])).values()] } };
-      }
-    }
-  }
   const what = typeof owner === "string" ? owner : "probe";
   const worker = fx.measurement;
   const saveWideTurn = () => {
@@ -908,15 +894,6 @@ function beginSearch(fx: Effects, part: Part, red: RunRecord): Searching {
   return {part, commit: red.commit, run: red.run, probes: {}, start: fx.git.commit("refs/heads/main") ?? red.commit};
 }
 
-function carriedCensus(git: Git, commit: string, message: string): boolean {
-  if (!message.split("\n").includes(CENSUS_RETIREMENTS_TRAILER)) return false;
-  // Only the authenticated records route can land a change to the census.
-  const parent = git.firstParent(commit);
-  const inventory = (rev: string) => git.run(["ls-tree", "--format=%(objectname)", rev, "--", FULL_GATE_RECORD]);
-  const before = parent && inventory(parent), after = inventory(commit);
-  return Boolean(before && after && before !== after);
-}
-
 /**
  * The search and what follows it; returns what it made of the red. `asked`:
  * the range reaches this red run's searches have selected, kept across its
@@ -1204,16 +1181,6 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     }
     case "culprit": {
       if (!evidence) return outcome("held: the culprit has no newest-main probe", runs);
-      if (result.failed.includes("gate-inputs")) {
-        const message = fx.git.run(["log", "-1", "--format=%B", result.commit]);
-        const measured = message.match(/^Records-measured-at: ([0-9a-f]{40,64})$/m)?.[1];
-        if (measured && carriedCensus(fx.git, result.commit, message)) {
-          const reason = `census reintroduction raced a retirement record; culprit is a source commit after ${short(measured)}`;
-          fx.log(`culprit search held: ${reason}`);
-          taskOnce(fx, state, `- ${reason} (${red.run}).`);
-          return outcome(`held: ${reason}`, runs);
-        }
-      }
       const finding: Finding = {
         part, culprit: result.commit, subject: fx.git.subject(result.commit), steps: result.failed,
         run: result.range && result.range.tip !== red.commit ? evidence.run : red.run,
@@ -1310,11 +1277,11 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
 
 /** An open selector task keeps its first receipt and identity across later proofs. */
 function reportSelectionMiss(fx: Effects, state: State, { culprit, part, steps }: Finding, run: string): void {
-  const intro = "- Selection missed a reach: the owed rules say ";
+  const intro = "- Selection missed a reach: the step table says ";
   const affected = " reaches none of ";
   const proof = `, and the full check's ${part} culprit search proved it turned them red (`;
   const sortedSteps = [...steps].sort().join(", ");
-  const line = `${intro}${culprit}${affected}${sortedSteps}${proof}${run}). Declare the reader that reaches them.`;
+  const line = `${intro}${culprit}${affected}${sortedSteps}${proof}${run}). Widen its row in tooling/gate/change-steps.ts.`;
   const open = state.tasks.some(t => {
     if (t.answer || !t.line.startsWith(intro)) return false;
     const [sha, rest] = t.line.slice(intro.length).split(affected, 2);
@@ -2231,8 +2198,7 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
       if (tipCheckDue(fx, state)) throw new SearchYield(`wide culprit search at ${short(state.searching!.commit)} yields at its probe boundary: main has moved past its last tip check, which comes first`);
     }
     const options = { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
-      ...(files?.length ? { tooling: files } : {}), ...(blockers?.length ? { blockers } : {}), ...countProbe,
-      ...(composed.inverses.length && present.includes("gate-inputs") ? { censusReverts: composed.inverses } : {}) };
+      ...(files?.length ? { tooling: files } : {}), ...(blockers?.length ? { blockers } : {}), ...countProbe };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
       lastGreen: state[part].last_green, options }, { probePart: part });
     return subjects(finishProbe(fx, state, owner, present, options, m));
@@ -3787,51 +3753,33 @@ export function recordPending(tree: string, pin: string, run: string, part: Part
   return { status: r.status ?? 1, output: tail(log) };
 }
 
-/** The tooling test files a range reaches, as the landing selects them: none when it reaches no `tooling`, "all" when its rules name no files. */
-export function rangeToolingReach(git: Git, base: string, tip: string, select: typeof selectRange = selectRange): string[] | "all" {
-  const reach = selectionReach(select(git.cwd, `${base}..${tip}`));
+const changed = (git: Git, base: string, tip: string) => git.output(["diff", "--name-only", "--no-renames", "-z", base, tip]).split("\0").filter(Boolean);
+
+/** What a change to `paths` can affect, by the landing's table (change-steps.ts). */
+export function pathsReach(paths: readonly string[], tree: Tree): NonNullable<Reach> {
+  const { reach, tooling } = changeSteps(paths, tree), none = tooling?.length === 0;
+  const reached = reach.filter(step => step !== "tooling" || !none).sort();
+  return { reached, catalogue: STEPS.map(step => step.name), ...(reached.includes("tooling") ? { tooling } : {}) };
+}
+
+/** The tooling test files a range reaches: none when it reaches no `tooling`, "all" when it is the whole suite. */
+export function rangeToolingReach(git: Git, base: string, tip: string): string[] | "all" {
+  const reach = pathsReach(changed(git, base, tip), readTree(git.cwd, tip));
   return !reach.reached.includes("tooling") ? [] : reach.tooling ?? "all";
 }
 
-/** Every step the rules reach: what they name, or every step when one owes the full gate. */
-function owedReach(rules: readonly { steps: readonly string[]; full?: boolean }[], catalogue: readonly string[]): string[] {
-  return rules.some(rule => rule.full) ? [...catalogue] : [...new Set(rules.flatMap(rule => rule.steps))];
-}
-
-/** Both endpoint policies and their wide reach govern a probe's reuse. */
-export function rangeReaches(git: Git, base: string, tip: string, steps: string[], select: typeof selectRange = selectRange): boolean {
+/** Whether a range can affect any of `steps`, which governs a probe's reuse; a range that is not forward can. */
+export function rangeReaches(git: Git, base: string, tip: string, steps: string[]): boolean {
   if (!git.isAncestor(base, tip)) return true;
-  return reachesAny(selectionReach(select(git.cwd, `${base}..${tip}`)), steps);
+  return reachesAny(pathsReach(changed(git, base, tip), readTree(git.cwd, tip)), steps);
 }
 
-/**
- * What a selection reaches: the steps both endpoints owe and their wide
- * reach, of the catalogue both know, and the tooling test files they owe.
- * The files are known only when every endpoint that reaches `tooling`, by its
- * owed steps or its wide reach, names them; otherwise it is the whole suite.
- */
-export function selectionReach(range: Pick<RangeSelection, "checks" | "views">): NonNullable<Reach> {
-  const catalogue = [...new Set(range.views.flatMap(view => view.catalogue))];
-  const reached = new Set([
-    ...(range.checks.steps === "all" ? catalogue : range.checks.steps),
-    ...owedReach(range.views.flatMap(view => view.rules), catalogue),
-  ]);
-  // Losing a reader can unplace another path anywhere in the tracked tree.
-  if (catalogue.includes("gate-inputs")) reached.add("gate-inputs");
-  if (!reached.has("tooling")) return { reached: [...reached].sort(), catalogue };
-  const owes = (checks: RangeSelection["checks"]) => checks.steps === "all" || checks.steps.includes("tooling");
-  const files = range.views.map(view => !owes(view.checks) && !owedReach(view.rules, view.catalogue).includes("tooling") ? []
-    : view.checks.tooling ? view.checks.tooling.split("\n") : null);
-  const named = files.some(one => one === null) || owes(range.checks) && !range.checks.tooling ? [] : [...new Set(files.flat() as string[])].sort();
-  return { reached: [...reached].sort(), catalogue, tooling: named.length ? named : null };
-}
-
-/** Each commit's own reach over a range, both endpoints' rules asked once (selectEach); null where it is unknown. */
-export function rangeReachEach(git: Git, base: string, tip: string, commits: string[], select: typeof selectEach = selectEach): Reach[] {
-  const each = select(git.cwd, base, tip, commits);
+/** Each commit's own reach over a range, with the imports of the range's tip. */
+export function rangeReachEach(git: Git, tip: string, commits: string[]): Reach[] {
+  const tree = readTree(git.cwd, tip);
   return commits.map(commit => {
-    const range = each.get(commit);
-    return !range || "unknown" in range ? null : selectionReach(range);
+    const parent = git.firstParent(commit);
+    return parent ? pathsReach(changed(git, parent, commit), tree) : null;
   });
 }
 
@@ -3858,7 +3806,7 @@ function production(options: { schedule: Schedule }, code: string, handoff: Abor
     memoryWaiter: () => wideMemoryWaiter(readLine(lineDir(), alive)),
     restartTarget: () => handoff.aborted ? String(handoff.reason) : null,
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),
-    reachEach: (base, tip, commits) => rangeReachEach(git, base, tip, commits),
+    reachEach: (_base, tip, commits) => rangeReachEach(git, tip, commits),
     toolingReach: (base, tip) => rangeToolingReach(git, base, tip),
     // The measurement worker gets its own rank. All units exclude the measurement pair.
     units: systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank)),

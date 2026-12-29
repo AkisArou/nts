@@ -141,7 +141,7 @@ test('missing identity',()=>new Promise(()=>createServer().listen(0,'127.0.0.1',
     const collector=join(staged,'tooling/gate/tooling-test-worker.ts');
     let worker=readFileSync(collector,'utf8');
     const invocation="await runTooling(request.files,\n      {idleMs:request.idleMs,execArgv:[...(request.execArgv??[]),'--import',bootstrap],resultEnv})";
-    const runAnchor="else result=request.selectorSelfTest==='only'?await selectorSelfTest():"+invocation+';';
+    const runAnchor="else result="+invocation+';';
     assert.equal(worker.split(runAnchor).length,2,'one collector invocation boundary');
     worker=worker.replace("import {runAsCommand}","import {runAsCommand,registerCommandCloser}")
       .replace('import {runTooling,','import {runTooling,TOOLING_IDLE_GUARD_MS,');

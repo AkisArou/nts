@@ -13,7 +13,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import { toolingTimesReport } from "../gate/tooling-test-runner.ts";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { cachedCensusRevert, candidateDiskCapacity, measurementArguments, measurementUnit, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, readUnmeasuredSubjects, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
+import { candidateDiskCapacity, measurementArguments, measurementUnit, candidateLedger, censusFailureIdentity, interopFailureIdentity, interopUnmeasuredSubjects, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, readUnmeasuredSubjects, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, withBlockerSubjects, type Gate, type MeasurementRequest } from "./measure.ts";
 import { aimedAt, type Probe } from "./culprit.ts";
 import { assertReclaimHost,MACHINE_DISK_RECLAIM,MeasurementBound,measurementFailure,measuring,readMeasurementProgress,runLineWait,runResumeWait,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine,gateRunEntry, leaveLine, LINE_ENV, readLine, startedGrowth, STARTED_VERSION, writeStarted, type AdmissionObservation, type StartedJob } from "../gate/live-admission.ts";
@@ -50,21 +50,8 @@ import {fixtureToolingSlice} from "../gate/tooling-slice-fixture.ts";
 import {startTestUnit,testUserManager} from "../gate/test-unit.ts";
 import {waitFor} from "../gate/test-wait.ts";
 import {layout} from "./layout.ts";
-import {failureIdentityFrame,framedFailureEvidence} from "../gate/failure-identity.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
-
-test("census revert observations survive runs and belong to one culprit", t => {
-  const { root } = observeFilesystem(t);
-  const retired = { files: ["unplaced/a.data"] };
-  assert.deepEqual(cachedCensusRevert(root, COMMIT, () => retired), retired);
-  assert.deepEqual(cachedCensusRevert(root, COMMIT, () => assert.fail("remeasured the same culprit")), retired);
-  const earlier = "b".repeat(40);
-  const unavailable = { files: [], unavailable: "parent predates the census writer" };
-  assert.throws(() => cachedCensusRevert(root, earlier, () => { throw Error("interrupted"); }), /interrupted/);
-  assert.deepEqual(cachedCensusRevert(root, earlier, () => unavailable), unavailable);
-  assert.deepEqual(cachedCensusRevert(root, earlier, () => assert.fail("remeasured the pre-protocol culprit")), unavailable);
-});
 
 test("measurement adoption requires the exact request and a complete matching verdict", t => {
   const { root } = observeFilesystem(t);
@@ -116,7 +103,7 @@ test("an interrupted worker writes a v1 hold for fallback and is adopted at run 
   const { root } = observeFilesystem(t), units = stubUnits();
   const now = new Date("2026-11-29T08:00:00Z");
   const active = newMeasurement("nts-test-measurement", root, now, {
-    controller: "a".repeat(40), commit: COMMIT, steps: ["doctests"], label: "core", options: { rank: "full-check" },
+    controller: "a".repeat(40), commit: COMMIT, steps: ["dex"], label: "core", options: { rank: "full-check" },
   });
   const { job, request } = active;
   const reason = "measurement scope ended by signal SIGTERM";
@@ -125,7 +112,7 @@ test("an interrupted worker writes a v1 hold for fallback and is adopted at run 
   const receipt = JSON.parse(readFileSync(job.outcome, "utf8"));
   const recorded = {
     ...interrupted, interrupted: true, verdict: "held",
-    steps: { doctests: "HELD" }, reasons: { doctests: `interrupted: ${reason}` },
+    steps: { dex: "HELD" }, reasons: { dex: `interrupted: ${reason}` },
   };
   assert.deepEqual(receipt, { version: 1, at: receipt.at, status: 0, request, measurement: recorded });
   assert.deepEqual(measurementResult(active, units, now), interrupted);
@@ -134,7 +121,7 @@ test("an interrupted worker writes a v1 hold for fallback and is adopted at run 
     writeOutcome(job.outcome, { status: 0, request, measurement: { ...recorded, ...malformed } });
     const result = measurementResult(active, units, now)!;
     assert.equal(result.verdict, "held");
-    assert.ok(result.reasons.doctests!.includes(`malformed outcome ${job.outcome}: invalid interruption`));
+    assert.ok(result.reasons.dex!.includes(`malformed outcome ${job.outcome}: invalid interruption`));
   }
 });
 
@@ -301,10 +288,10 @@ const wait={everyMs:25,report:()=>{}};
 const clippy=new DiskCapacity({env:{...${JSON.stringify(clippyObservations)},NTS_DISK_CAPACITY:process.env.NTS_DISK_CAPACITY}})
   .admit(join(process.env.CARGO_TARGET_DIR,"clippy"),"Clippy build",wait);
 await waitFor("the parent observing the Clippy wait",()=>existsSync(${JSON.stringify(startRust)}));
-await new DiskCapacity().admit(process.env.CARGO_TARGET_DIR,"rust-inputs Rust test build",wait);
+await new DiskCapacity().admit(process.env.CARGO_TARGET_DIR,"dex Rust test build",wait);
 await clippy;
 durableRecord(join(process.env.NTS_GATE_RUN_DIR,"summary.json"),{
-  identities:{commit:${JSON.stringify(commit)}},environment:{canonical:true},steps:[{name:"clippy",verdict:"PASS"},{name:"rust-inputs",verdict:"PASS"}],
+  identities:{commit:${JSON.stringify(commit)}},environment:{canonical:true},steps:[{name:"clippy",verdict:"PASS"},{name:"dex",verdict:"PASS"}],
 });
 `));
   const driver=join(repo.dir,"driver.mjs");
@@ -313,7 +300,7 @@ import {pinnedGate} from ${JSON.stringify(new URL("./measure.ts",import.meta.url
 const paths=${JSON.stringify(paths)};
 const gate=pinnedGate(paths,paths.tree,console.log,{owned:${JSON.stringify({...owned,NTS_TOOLING_SLICE:slice})},
   nodeInstallations:${JSON.stringify(installations)},pin:()=>${JSON.stringify(pin)}});
-const result=gate.run(${JSON.stringify(commit)},["clippy","rust-inputs"],"wide-probe");
+const result=gate.run(${JSON.stringify(commit)},["clippy","dex"],"wide-probe");
 if(result.verdict!=="green") throw Error(JSON.stringify(result));
 `));
   const child=startTestUnit(["--pipe","--wait","--collect","--unit="+unit,"--",process.execPath,driver],{env,cwd:repo.root});
@@ -335,7 +322,7 @@ if(result.verdict!=="green") throw Error(JSON.stringify(result));
     const candidateEnv={...env,NTS_DISK_CAPACITY:diskCapability};
     const waits=()=>existsSync(diskCapability)?new DiskCapacity({env:candidateEnv,pool:null}).diskWaits():[];
     const clippy=()=>waits().find(wait=>wait.what==="Clippy build");
-    const rust=()=>waits().find(wait=>wait.what==="rust-inputs Rust test build");
+    const rust=()=>waits().find(wait=>wait.what==="dex Rust test build");
     const diskLines=()=>readFileSync(log,"utf8").split("\n").filter(line=>line.startsWith("full check disk wait:"));
     const current=()=>liveMeasurement(paths.runs,commit);
     await waitFor("the supervisor receipt to include the Clippy wait ID",()=>{
@@ -362,7 +349,7 @@ if(result.verdict!=="green") throw Error(JSON.stringify(result));
       assert.ok(rust());
     }
     assert.equal(current()?.progress.disk?.id,rootWait,"the oldest wait still owns status");
-    const rustEvidence=/rust-inputs Rust test build waits for disk: 19\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:3; since 2026-12-21T01:33:00\.000Z/;
+    const rustEvidence=/dex Rust test build waits for disk: 19\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:3; since 2026-12-21T01:33:00\.000Z/;
     const observedLines=diskLines();
     t.diagnostic(observedLines.join("\n"));
     assert.equal(observedLines.length,2,"both wait IDs have a first observation while Clippy still owns status");
@@ -1573,11 +1560,11 @@ test("a run's tooling failure identity is read from its runner's raw log", t => 
   assert.deepEqual(readFailureIdentities(run, ["tooling"]), { tooling: ["tooling/x.test.ts"] });
 });
 
-test("the rust-inputs identity reader requires a complete frame from the step", t => {
+test("a framed identity reader requires a complete frame from the step", t => {
   const {root:run}=observeFilesystem(t);
-  const step="rust-inputs", log=join(run,step+".log");
+  const step="rc", log=join(run,step+".log");
   const diagnostic="    test a_case ... FAILED\n  1 failed\n";
-  const frame='nts failure identity {"version":1,"step":"rust-inputs","count":2,"rows":[["target","src/lib.rs"],["path","runtime/data"]]}\n';
+  const frame='nts failure identity {"version":1,"step":"rc","count":2,"rows":[["target","src/lib.rs"],["path","runtime/data"]]}\n';
   writeFileSync(log,diagnostic+frame);
   assert.deepEqual(readFailureIdentities(run,[step]),{
     [step]:['["path","runtime/data"]','["target","src/lib.rs"]'],
@@ -1587,21 +1574,6 @@ test("the rust-inputs identity reader requires a complete frame from the step", 
     writeFileSync(log,output);
     assert.deepEqual(readFailureIdentities(run,[step]),{});
   }
-});
-
-test("the rust-inputs frame keeps replay failures separate from unavailable coverage paths", t => {
-  const {root:run}=observeFilesystem(t);
-  const step="rust-inputs", log=join(run,step+".log");
-  const frame=failureIdentityFrame(step,[["target","src/lib.rs"]],["path"]);
-  writeFileSync(log,frame);
-  writeFileSync(join(run,"format.log"),failureIdentityFrame("format",[["path","runtime/a.c"]]));
-  assert.deepEqual(readFailureIdentities(run,[step,"format"]),{
-    [step]:['["target","src/lib.rs"]'],format:['["path","runtime/a.c"]'],
-  });
-  assert.deepEqual(readUnmeasuredSubjects(run,[step,"format"]),{[step]:['["path"]']});
-  const unknown=frame.replace('"unmeasuredKinds":["path"]','"unmeasuredKinds":["unexpected"]');
-  assert.throws(()=>framedFailureEvidence(step,unknown),/rust-inputs failure identity: unknown unmeasured kind "unexpected"/);
-  assert.throws(()=>framedFailureEvidence(step,failureIdentityFrame(step,[["path","runtime/data"]],["path"])),/rows reported for unmeasured kind path/);
 });
 
 test("the interop step's failure identity is its FAILED projects, counted by the step's own total", t => {

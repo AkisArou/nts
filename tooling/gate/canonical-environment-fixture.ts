@@ -19,7 +19,7 @@ const packet:HostObservationFixture={
   load:[0,0,0],width:{logical:8,available:8},cpu:{kind:'fixed',default:{usageUsec:0,userUsec:0,systemUsec:0}},
   selfCpu:{kind:'fixed',value:{userUsec:0,systemUsec:0}},allocated:{kind:'fixed',defaultBytes:0},
   resident:{kind:'fixed',defaultBytes:0},scopePeak:{kind:'fixed',bytes:0,resettable:true},clock:{kind:'fixed',now:0},
-  wallClock:{kind:'fixed',now:0},loopDelay:{kind:'fixed',value:{count:0,maxMs:null,p99Ms:null}},
+  wallClock:{kind:'fixed',now:0},
   pressure:{kind:'fixed',ownGroup:'/fixture',machine:pressure,default:pressure},
   processUsers:{kind:'proc',root:'/virtual/proc'},unitUsers:{kind:'fixed',units:[]},
 };

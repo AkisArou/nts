@@ -81,11 +81,11 @@ test("a job named like a check mode still reaches the queue's wake through check
   }
 });
 
-test("control: a real --dry-run still dispatches to the worker proof, and wakes nothing", t => {
+test("control: a --dry-run without a commit is a usage error, and wakes nothing", t => {
   const manager = ownManager(t);
-  const proof = spawnSync(process.execPath, [CHECK, "--dry-run"], { cwd: TREE, env: manager.env, encoding: "utf8" });
-  assert.equal(proof.status, 2, proof.stdout + proof.stderr);
-  assert.match(proof.stdout, /^landing: usage: check\.ts <commit> --dry-run$/m);
+  const asked = spawnSync(process.execPath, [CHECK, "--dry-run"], { cwd: TREE, env: manager.env, encoding: "utf8" });
+  assert.equal(asked.status, 2, asked.stdout + asked.stderr);
+  assert.match(asked.stdout + asked.stderr, /usage: check\.ts <commit> \[--dry-run/);
   assert.equal(existsSync(join(manager.landing, RELEASE_WAKE_FILE)), false);
   assert.deepEqual(manager.starts(), []);
 });

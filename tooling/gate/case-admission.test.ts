@@ -2,7 +2,7 @@ import { spawnTestUnit, testUserManager } from "./test-unit.ts";
 import {userManagerExit} from './user-manager.ts';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {fixture} from '../landing/run-fixture.ts';
@@ -26,7 +26,9 @@ function runFixture(t:TestContext,{payload,live=true}:{payload:string;live?:bool
     clock:{kind:'fixed',now:0},
     resident:live?{kind:'live'}:{kind:'fixed',defaultBytes:0},scopePeak:{kind:'live'}});
   const table=join(gate,'step-table.mjs');
-  writeFileSync(table,readFileSync(table,'utf8').replace('export const STEPS = [','const ORIGINAL = [')+'\nexport const STEPS=ORIGINAL.map(row=>row.name==="integrity"?{name:"integrity",slots:2,min:1,elastic:true,bound:60}:row);\n');
+  renameSync(table,join(gate,'step-table-real.mjs'));
+  writeFileSync(table,"import {STEPS as REAL} from './step-table-real.mjs';\nexport * from './step-table-real.mjs';\n"
+    +'export const STEPS=REAL.map(row=>row.name==="integrity"?{name:"integrity",slots:2,min:1,elastic:true,bound:60}:row);\n');
   const all=join(gate,'all.sh'),source=readFileSync(all,'utf8');
   const listed=source.slice(source.indexOf("cat <<'NAMES'"),source.indexOf('NAMES\nexit 0')+5);
   writeFileSync(all,'#!/bin/sh\nif [ "$1" = --list ]; then\n'+listed+'\nexit 0\nfi\nexec node '+JSON.stringify(join(gate,'payload.mjs'))+'\n');

@@ -13,13 +13,11 @@ import {RECORDS,recordPath,scopedProgramRecordRevert} from '../differential/orac
 import { oracleOwnerFixActive, oracleOwnerFixes } from "../records/oracle-owner-fix.ts";
 import { issuesNamed, withFixes } from "../tasks/links.ts";
 import { issueOfBranch } from '../tasks/branch.ts';
-import { FULL_GATE_RECORD, retireFullGatePaths } from "../gate/full-gate-census.ts";
 import { chooseJdk } from "../gate/jdk.ts";
 import { TOOLING_DIAGNOSTICS } from "../gate/tooling-type-records.ts";
-import { inventoryDigest } from "../gate/landing-inventory-output.ts";
 
-export const INVENTORY_PATHS = { "gate-inputs": FULL_GATE_RECORD, "tooling-types": TOOLING_DIAGNOSTICS } as const;
-export const inventories = Object.values(INVENTORY_PATHS);
+export const INVENTORY_PATHS = { "tooling-types": TOOLING_DIAGNOSTICS } as const;
+export const inventories: readonly string[] = Object.values(INVENTORY_PATHS);
 
 export type GitResult = { status: number; stdout: string; stderr: string };
 export type Git = { root: string; env?: NodeJS.ProcessEnv;
@@ -61,6 +59,7 @@ export function isAncestor(git: Git, ancestor: string, of: string): boolean {
   if (r.status !== 0 && r.status !== 1) throw new GitError(`git merge-base --is-ancestor: ${r.stderr || `exit ${r.status}`}`);
   return r.status === 0;
 }
+export function mergeBase(git: Git, a: string, b: string): string { return checked(git, ["merge-base", a, b]); }
 export function hasCommit(git: Git, sha: string): boolean {
   return run(git, ["cat-file", "-e", `${sha}^{commit}`]).status === 0;
 }
@@ -129,14 +128,8 @@ export function fullCheckOwns(git: Git, kind: "records" | "reverts", owner: stri
   return ref.status === 0 && ref.stdout.trim() === submitted;
 }
 
-export function inventorySourceKey(git: Git, commit: string): string {
-  const entries = checkedOutput(git, ["ls-tree", "-r", "-z", commit]).split("\0");
-  return inventoryDigest(entries.filter(entry => !inventories.includes(entry.slice(entry.indexOf("\t") + 1))).join("\0"));
-}
-
-export const CENSUS_RETIREMENTS_TRAILER = "Full-gate-retirements-only: yes";
 export type Rebased = { tip: string; replayed: number; skipped: number; leftPending?:string[]; allOracleEditsDropped?:true; inventoriesDropped?:true;
-  pendingTypeNomination?:true; censusNotes?:string[]; missingOwnerFixes?: Record<string,number> } | { conflict: string; files: string[]; reason?: string };
+  pendingTypeNomination?:true; missingOwnerFixes?: Record<string,number> } | { conflict: string; files: string[]; reason?: string };
 
 /** Read the measured revision from the full-check records trailer. */
 function recordsMeasuredAt(git:Git,commit:string,trailers:string):string|null{
@@ -148,58 +141,39 @@ function recordsMeasuredAt(git:Git,commit:string,trailers:string):string|null{
 
 /** Remove generated inventories and stale oracle edits before replay.
  * The private index never becomes a checkout's index or changes its files. */
-function filterSubmission(git:Git,commit:string,base:string,message:string):{commit:string|null;leftPending:string[];inventoriesDropped?:true;pendingTypeNomination?:true;censusNote?:string;missingOwnerFixes?:Record<string,number>}{
+function filterSubmission(git:Git,commit:string,base:string,message:string):{commit:string|null;leftPending:string[];inventoriesDropped?:true;pendingTypeNomination?:true;missingOwnerFixes?:Record<string,number>}{
   const trailers=checked(git,['interpret-trailers','--parse'],git.root,undefined,message);
   const measured=recordsMeasuredAt(git,commit,trailers);
   const parent=revParse(git,`${commit}^`);
-  const changed=changedPaths(git,parent,commit),generated=changed.filter(path=>inventories.includes(path));
+  const discard=changedPaths(git,parent,commit).filter(path=>inventories.includes(path));
   const owned=measured!==null&&fullCheckOwns(git,"records",measured,commit);
-  const census=owned&&generated.includes(FULL_GATE_RECORD)?censusReplay(git,measured,base,commit,parent,changed):undefined;
-  const discard=generated.filter(path=>path!==FULL_GATE_RECORD||!census?.keep);
   const paths=measured===null?[]:checked(git,['diff','--name-only','--no-renames','--diff-filter=AMT','-z',parent,commit,'--',RECORDS]).split('\0').filter(Boolean);
   const shards=paths.flatMap(path=>{
     const fixture=path.startsWith(`${RECORDS}/`)?path.slice(RECORDS.length+1,-'.json'.length):'';
     try{return recordPath(fixture)===path?[{path,fixture}]:[];}catch{return [];}
   });
   const stale=measured!==null&&shards.length?staleOracleEdits(git,shards,measured,base,trailers):[];
-  if(!stale.length&&!discard.length&&census?.replacement===undefined)return {commit,leftPending:[]};
+  if(!stale.length&&!discard.length)return {commit,leftPending:[]};
   return privateIndex(git,'landing-replay-',env=>{
     checked(git,['read-tree',commit],git.root,env);
     if(discard.length||stale.length)
       checked(git,['--literal-pathspecs','restore',`--source=${parent}`,'--staged','--',...discard,...stale.map(one=>one.path)],git.root,env);
-    if(census?.replacement!==undefined)stageInventory(git,env,FULL_GATE_RECORD,census.replacement);
     const tree=checked(git,['write-tree'],git.root,env);
     const leftPending=stale.map(one=>one.fixture);
     const fixes=stale.flatMap(({fixture,issue})=>issue===undefined?[]:[[fixture,issue] as const]);
     const pending={leftPending,...(fixes.length?{missingOwnerFixes:Object.fromEntries(fixes)}:{})};
     if(tree===treeOf(git,parent)){
       if(owned&&discard.includes(TOOLING_DIAGNOSTICS))
-        return {commit:null,...pending,pendingTypeNomination:true,censusNote:census?.note};
-      return {commit:null,...pending,censusNote:census?.note,...(discard.length||census?.replacement!==undefined?{inventoriesDropped:true}:{})};
+        return {commit:null,...pending,pendingTypeNomination:true};
+      return {commit:null,...pending,...(discard.length?{inventoriesDropped:true}:{})};
     }
     const notes=stale.map(({fixture,issue})=>{
       const reason=issue===undefined?`sources changed since ${measured!.slice(0,12)}`:`owner fix for #${issue} no longer qualifies`;
       return `Oracle-left-pending: ${fixture} (${reason} at landing base ${base.slice(0,12)})`;
     });
-    if(census?.replacement!==undefined)notes.push(CENSUS_RETIREMENTS_TRAILER);
     const filtered=copyCommit(git,commit,tree,parent,notes.length?`${message}\n${notes.join('\n')}\n`:message+'\n',env);
-    return {commit:filtered,...pending,censusNote:census?.note};
+    return {commit:filtered,...pending};
   });
-}
-
-function censusReplay(git: Git, measured: string, base: string, commit: string, parent: string, changed: readonly string[]) {
-  const prior = committedInventory(git, measured, FULL_GATE_RECORD);
-  const label = `full-gate inventory measured at ${measured.slice(0, 12)}`;
-  if (!isAncestor(git, measured, base) || prior !== committedInventory(git, base, FULL_GATE_RECORD) ||
-      prior !== committedInventory(git, parent, FULL_GATE_RECORD))
-    return { keep: false, note: `${label}: accepted baseline changed; left pending` };
-  // Coapplied records can change the census inputs, including the set of tracked paths.
-  if (changed.every(path => inventories.includes(path)) && inventorySourceKey(git, measured) === inventorySourceKey(git, base))
-    return { keep: true };
-  const replacement = retireFullGatePaths(prior, committedInventory(git, commit, FULL_GATE_RECORD));
-  return { keep: true, replacement, note: replacement === prior
-    ? `${label}: source changed and no fallback retirements remain; refresh left pending`
-    : `${label}: carrying fallback retirements; policy refresh left pending` };
 }
 
 function staleOracleEdits(git:Git,shards:{path:string;fixture:string}[],measured:string,base:string,trailers:string) {
@@ -236,7 +210,6 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
   let tip = onto;
   const leftPending:string[]=[];
   const missingOwnerFixes:Record<string,number>={};
-  const censusNotes:string[]=[];
   let dropped=0,inventoriesDropped=false,pendingTypeNomination=false;
   for (const commit of pending) {
     const message = commitMessage(git, commit).trimEnd();
@@ -248,7 +221,6 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
     const filtered=filterSubmission(git,commit,tip,message);
     leftPending.push(...filtered.leftPending);
     Object.assign(missingOwnerFixes,filtered.missingOwnerFixes);
-    if(filtered.censusNote)censusNotes.push(filtered.censusNote);
     if(filtered.pendingTypeNomination)pendingTypeNomination=true;
     if(filtered.commit===null){dropped++;inventoriesDropped||=filtered.inventoriesDropped===true;continue;}
     if(revParse(git,`${filtered.commit}^`)===tip){tip=filtered.commit;continue;}
@@ -269,7 +241,6 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
     ...(leftPending.length&&dropped===marks.length&&!inventoriesDropped?{allOracleEditsDropped:true}:{}),
     ...(inventoriesDropped?{inventoriesDropped:true}:{}),
     ...(pendingTypeNomination?{pendingTypeNomination:true}:{}),
-    ...(censusNotes.length?{censusNotes}:{}),
   };
 }
 
@@ -308,14 +279,13 @@ export function landingReplay(git: Git, base: string, sha: string, branch: strin
     const reason = issue === undefined ? "oracle sources changed" : `owner fix for #${issue} no longer qualifies`;
     report(`left pending: ${fixture}: ${reason} at landing base ${short(base)}; its recorded rows were dropped`);
   }
-  for (const note of rebased.censusNotes ?? []) report(note);
   if (rebased.pendingTypeNomination && treeOf(git, rebased.tip) === treeOf(git, base)) return { state: 'check', tip: base };
   if (rebased.leftPending?.length && (rebased.tip === base || treeOf(git, rebased.tip) === treeOf(git, base))) {
     const reason = rebased.allOracleEditsDropped ? 'all records were dropped' : 'nothing left after replay';
     return { state: 'withdrawn', message: `withdrawn: ${reason}; left pending: ${rebased.leftPending.join(', ')}` };
   }
   if (rebased.inventoriesDropped && treeOf(git, rebased.tip) === treeOf(git, base))
-    return { state: 'withdrawn', message: `withdrawn: nothing left after replay; ${rebased.censusNotes?.join('; ') || 'submitted inventory edits were discarded'}` };
+    return { state: 'withdrawn', message: `withdrawn: nothing left after replay; submitted inventory edits were discarded` };
   if (isAncestor(git, rebased.tip, base)) {
     return { state: 'already', message: `${short(sha)} is on main already` };
   }

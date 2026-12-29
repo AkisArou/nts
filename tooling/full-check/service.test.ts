@@ -49,8 +49,7 @@ import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, scopedRevertPaths, type Gh} from "./revert.ts";
 import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part, type State} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName, UNIT_SLICE, unitText} from "./unit.ts";
-import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
-import {CENSUS_RETIREMENTS_TRAILER, rebaseOnto} from "../landing/git.ts";
+import {rebaseOnto} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
 import {assertNoObservedProcessUsers} from "../landing/tree-users.ts";
 import {treeProcessFixture} from "../landing/tree-users-fixture.ts";
@@ -344,17 +343,17 @@ test("a restarted culprit search adopts its exact fresh probe without measuring 
  * say), and `recheckHangs` leaves the recheck at main2 running for a second
  * restart. Two red wide steps, as two of 12-04's seven.
  */
-const MOVED_STEPS = ["integrity", "rust-inputs"];
+const MOVED_STEPS = ["integrity", "dex"];
 async function restartedWideSearch(t: TestContext, options: { heldAtStart?: boolean; main2?: Record<string, string | null>; owed?: Reach | "throw"; live?: boolean; recheckHangs?: boolean } = {}) {
   const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z");
   const gate = fakeGate(repo, { wide: MOVED_STEPS, all: ["build", "tests", ...MOVED_STEPS] });
   const first = repo.commit({ "a.txt": "first" }, "first");
   assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
   const parent = repo.commit({ "a.txt": "one" }, "one");
-  const culprit = repo.commit({ "RED/integrity": "", "RED/rust-inputs": "" }, "breaks two wide steps\n\nFixes #101");
+  const culprit = repo.commit({ "RED/integrity": "", "RED/dex": "" }, "breaks two wide steps\n\nFixes #101");
   repo.commit({ "a.txt": "three" }, "three");
   const red = repo.commit({ "a.txt": "four" }, "four");
-  const main1 = repo.commit({ "b.txt": "main1", ...options.heldAtStart ? { "HELD/rust-inputs": "" } : {} }, "main1");
+  const main1 = repo.commit({ "b.txt": "main1", ...options.heldAtStart ? { "HELD/dex": "" } : {} }, "main1");
   let main2 = "";
   const reachEach: Effects["reachEach"] = (_base, _tip, commits) => {
     if (options.owed === "throw" && commits.includes(main2)) throw Error("fixture: no owed rule for c.txt");
@@ -429,7 +428,7 @@ test("a wide probe running across a controller restart is adopted, and its culpr
   assert.equal(saved.wide.last_run?.search?.result, `culprit ${f.culprit.slice(0, 12)}`);
   assert.deepEqual(saved.culprits.map(row => [row.commit, row.steps]), [[f.culprit, MOVED_STEPS]]);
   const { message, comment } = movedAudit(f);
-  const none = `${f.main2.slice(0, 12)} reaches none of integrity, rust-inputs: the owed rules reach no step.`;
+  const none = `${f.main2.slice(0, 12)} reaches none of integrity, dex: the owed rules reach no step.`;
   assert.ok(message.includes(none), message);
   assert.ok(comment.includes(`- ${none}`), comment);
   assert.doesNotMatch(message, /checked again/);
@@ -439,12 +438,12 @@ test("an adopted starting probe with a step unmeasured decides the search as the
   const live = await restartedWideSearch(t, { heldAtStart: true, live: true });
   const restarted = await restartedWideSearch(t, { heldAtStart: true });
   for (const f of [live, restarted]) {
-    // rust-inputs waits for the next run (#1380); integrity, measured red beside it, is attributed.
+    // dex waits for the next run (#1380); integrity, measured red beside it, is attributed.
     const saved = readState(f.repo.layout.state);
     assert.equal(saved.wide.last_run?.search?.result, `culprit ${f.culprit.slice(0, 12)}`, f.fx.lines.join("\n"));
     assert.deepEqual(saved.culprits.map(row => [row.commit, row.steps]), [[f.culprit, ["integrity"]]]);
-    assert.ok(f.fx.lines.some(line => line.includes(`newest main ${f.main1.slice(0, 12)} could not be measured: no verdict for rust-inputs; rust-inputs waits for the next run`)), f.fx.lines.join("\n"));
-    assert.ok(!f.fx.lines.some(line => /rust-inputs.*fixed forward|green when measured again: .*rust-inputs/.test(line)), "rust-inputs is neither fixed nor flaky");
+    assert.ok(f.fx.lines.some(line => line.includes(`newest main ${f.main1.slice(0, 12)} could not be measured: no verdict for dex; dex waits for the next run`)), f.fx.lines.join("\n"));
+    assert.ok(!f.fx.lines.some(line => /dex.*fixed forward|green when measured again: .*dex/.test(line)), "dex is neither fixed nor flaky");
     assert.deepEqual(f.probes[0], { commit: f.main1, steps: MOVED_STEPS });
     assert.ok(f.probes.slice(1).every(row => row.commit !== f.main2 && row.steps.join() === "integrity"), "only integrity is searched, and nothing at main2");
   }
@@ -460,7 +459,7 @@ for (const arm of ["red", "green", "unknown reach", "restart during the recheck"
   const rechecked = arm === "unknown reach" ? MOVED_STEPS : ["integrity"];
   assert.deepEqual(f.probes.filter(row => row.commit === f.main2), [{ commit: f.main2, steps: rechecked }], "one recheck, of the reached steps only");
   const saved = readState(f.repo.layout.state);
-  const standing = arm === "green" ? ["rust-inputs"] : MOVED_STEPS;
+  const standing = arm === "green" ? ["dex"] : MOVED_STEPS;
   assert.deepEqual(saved.culprits.map(row => [row.commit, row.steps]), [[f.culprit, standing]]);
   const { message, comment } = movedAudit(f);
   const recheck = /The failed steps those landings may reach, ([^,]+(?:, [^,]+)?), were checked again at \w+ \(probe `?(\S+?)`?\): (.*)\./.exec(message);
@@ -505,15 +504,15 @@ async function searchAcrossRestarts(repo: Repository, gate: FakeGate, units: Stu
 }
 
 test("a search whose probes are INSTRUMENT for one step probes each commit once across restarts and ends as a range it never reverts", async t => {
-  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z"), steps = ["rust-inputs"];
+  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z"), steps = ["dex"];
   const gate = fakeGate(repo, { wide: steps, all: ["build", "tests", ...steps] });
   const first = repo.commit({ "a.txt": "first" }, "first");
   assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
   // c1..c12: the step's instrument cannot measure c3..c8 (it breaks at c3, c9 mends it); c5 turns it red.
   const c: string[] = [];
   for (let i = 1; i <= 12; i++) c.push(repo.commit({ "a.txt": `c${i}`,
-    ...i === 3 ? { "HELD/rust-inputs": "" } : {}, ...i === 9 ? { "HELD/rust-inputs": null } : {},
-    ...i === 5 ? { "RED/rust-inputs": "" } : {} }, `c${i}${i === 5 ? "\n\nFixes #101" : ""}`));
+    ...i === 3 ? { "HELD/dex": "" } : {}, ...i === 9 ? { "HELD/dex": null } : {},
+    ...i === 5 ? { "RED/dex": "" } : {} }, `c${i}${i === 5 ? "\n\nFixes #101" : ""}`));
   const tip = c[11]!, redRun = join(repo.root, "red wide run");
   const state = readState(repo.layout.state);
   state.nightly = now.toISOString();
@@ -528,9 +527,9 @@ test("a search whose probes are INSTRUMENT for one step probes each commit once 
   assert.deepEqual(probed.map(sha => `c${c.indexOf(sha) + 1}`), ["c12", "c6", "c3", "c9", "c1", "c7", "c2", "c8"]);
   const saved = readState(repo.layout.state), range = c.slice(2, 9).map(sha => sha.slice(0, 12)).join(" ");
   assert.equal(saved.searching, undefined, f.lines.join("\n"));
-  assert.equal(saved.wide.last_run?.search?.result, `ambiguous: ${range}; unmeasured: rust-inputs: INSTRUMENT: held`);
-  assert.ok(saved.tasks.some(row => row.line.includes(`${c.slice(2, 9).map(sha => sha.slice(0, 12)).join(", ")} turned rust-inputs red`) &&
-    row.line.includes("4 of them could not be measured (rust-inputs: INSTRUMENT: held)")), JSON.stringify(saved.tasks));
+  assert.equal(saved.wide.last_run?.search?.result, `ambiguous: ${range}; unmeasured: dex: INSTRUMENT: held`);
+  assert.ok(saved.tasks.some(row => row.line.includes(`${c.slice(2, 9).map(sha => sha.slice(0, 12)).join(", ")} turned dex red`) &&
+    row.line.includes("4 of them could not be measured (dex: INSTRUMENT: held)")), JSON.stringify(saved.tasks));
   // A range is a finding for a person: nothing is reverted, submitted or reopened.
   assert.deepEqual(saved.culprits, []);
   assert.deepEqual(f.submitted, []);
@@ -539,12 +538,12 @@ test("a search whose probes are INSTRUMENT for one step probes each commit once 
 });
 
 test("a saved skip replays only under the contract it was measured under", async t => {
-  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z"), steps = ["rust-inputs"];
+  const repo = repository(t), units = stubUnits(), now = new Date("2026-11-06T12:00:00Z"), steps = ["dex"];
   const gate = fakeGate(repo, { wide: steps, all: ["build", "tests", ...steps] });
   const first = repo.commit({ "a.txt": "first" }, "first");
   assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
-  const held = repo.commit({ "HELD/rust-inputs": "" }, "the instrument cannot measure this");
-  const tip = repo.commit({ "HELD/rust-inputs": null, "RED/rust-inputs": "" }, "red\n\nFixes #101");
+  const held = repo.commit({ "HELD/dex": "" }, "the instrument cannot measure this");
+  const tip = repo.commit({ "HELD/dex": null, "RED/dex": "" }, "red\n\nFixes #101");
   const redRun = join(repo.root, "red wide run");
   for (const contract of ["same", "other"] as const) {
     gate.measured.length = 0;
@@ -559,7 +558,7 @@ test("a saved skip replays only under the contract it was measured under", async
     const measuredUnder = JSON.stringify([held, [], null, steps, null, contract === "same" ? null : ["tooling/a.test.ts"]]);
     state.searching = { part: "wide", commit: tip, run: redRun, start: tip, probes: {
       [`${JSON.stringify([tip, [], steps, true, null])}:1`]: { base: tip, reverts: [], steps, verdict: "red", failed: steps, run: start.run },
-      [slot]: { base: held, reverts: [], steps, verdict: "skip", failed: [], run: skip.run, reason: "rust-inputs: INSTRUMENT: held", contract: measuredUnder },
+      [slot]: { base: held, reverts: [], steps, verdict: "skip", failed: [], run: skip.run, reason: "dex: INSTRUMENT: held", contract: measuredUnder },
     } };
     writeState(repo.layout.state, state);
     gate.measured.length = 0;
@@ -572,7 +571,7 @@ test("a saved skip replays only under the contract it was measured under", async
 });
 
 /**
- * A wide search pinned at main1 for two red steps (#1603): rust-inputs, and
+ * A wide search pinned at main1 for two red steps (#1603): dex, and
  * integrity, which the same culprit broke. While it searches, `fix` lands as
  * main2, and the owed rules say main2 reaches the `reached` steps. The controller
  * restarts around every probe, the tip probe at main2 included.
@@ -583,7 +582,7 @@ async function tipCheckedSearch(t: TestContext, fix: Record<string, string | nul
   const first = repo.commit({ "a.txt": "first" }, "first");
   assert.equal(await cycle(measuredInline(harness(repo, gate), first)), "core");
   const parent = repo.commit({ "a.txt": "one" }, "one");
-  const culprit = repo.commit({ "RED/integrity": "", "RED/rust-inputs": "" }, "breaks two wide steps\n\nFixes #101");
+  const culprit = repo.commit({ "RED/integrity": "", "RED/dex": "" }, "breaks two wide steps\n\nFixes #101");
   repo.commit({ "a.txt": "three" }, "three");
   const main1 = repo.commit({ "a.txt": "four" }, "four");
   let main2 = "";
@@ -605,8 +604,8 @@ async function tipCheckedSearch(t: TestContext, fix: Record<string, string | nul
 }
 
 test("a step green at a newer tip leaves the wide search, and the search goes on for the others with its receipts", async t => {
-  const s = await tipCheckedSearch(t, { "RED/rust-inputs": null }, ["rust-inputs"]);
-  assert.deepEqual(s.probes.filter(row => row.commit === s.main2), [{ commit: s.main2, steps: ["rust-inputs"] }],
+  const s = await tipCheckedSearch(t, { "RED/dex": null }, ["dex"]);
+  assert.deepEqual(s.probes.filter(row => row.commit === s.main2), [{ commit: s.main2, steps: ["dex"] }],
     "one tip probe, of the step main2 reaches, adopted across the restart in it");
   assert.deepEqual(s.probes.filter(row => row.commit === s.main1), [{ commit: s.main1, steps: MOVED_STEPS }], "the start is measured once");
   const after = s.probes.slice(s.probes.findIndex(row => row.commit === s.main2) + 1);
@@ -614,18 +613,18 @@ test("a step green at a newer tip leaves the wide search, and the search goes on
   const saved = readState(s.repo.layout.state);
   const tipRun = saved.wide.green_boundaries?.find(row => row.commit === s.main2)?.run;
   assert.ok(tipRun, JSON.stringify(saved.wide.green_boundaries));
-  assert.ok(s.f.lines.includes(`rust-inputs fixed forward at ${s.main2.slice(0, 12)} (probe ${tipRun}). The next core checks main again`), s.f.lines.join("\n"));
-  assert.ok(s.f.lines.includes(`tip check at ${s.main2.slice(0, 12)} (probe ${tipRun}): rust-inputs green`), s.f.lines.join("\n"));
-  assert.equal(saved.wide.last_run?.search?.result, `culprit ${s.culprit.slice(0, 12)}; rust-inputs fixed forward at ${s.main2.slice(0, 12)} (probe ${tipRun})`);
+  assert.ok(s.f.lines.includes(`dex fixed forward at ${s.main2.slice(0, 12)} (probe ${tipRun}). The next core checks main again`), s.f.lines.join("\n"));
+  assert.ok(s.f.lines.includes(`tip check at ${s.main2.slice(0, 12)} (probe ${tipRun}): dex green`), s.f.lines.join("\n"));
+  assert.equal(saved.wide.last_run?.search?.result, `culprit ${s.culprit.slice(0, 12)}; dex fixed forward at ${s.main2.slice(0, 12)} (probe ${tipRun})`);
   assert.deepEqual(saved.culprits.map(row => [row.commit, row.steps]), [[s.culprit, ["integrity"]]]);
-  // A fix forward is a boundary for searches, never a green wide run: the next wide run measures rust-inputs as always.
+  // A fix forward is a boundary for searches, never a green wide run: the next wide run measures dex as always.
   assert.deepEqual(saved.wide.last_green, s.before.last_green);
   assert.deepEqual({ ...saved.wide.last_run, search: undefined }, { ...s.before.last_run, search: undefined });
   assert.deepEqual(partSteps("wide", { all: ["build", "tests", ...MOVED_STEPS], wide: MOVED_STEPS }), MOVED_STEPS);
 });
 
 test("every red step green at a newer tip ends the wide search with no culprit", async t => {
-  const s = await tipCheckedSearch(t, { "RED/rust-inputs": null, "RED/integrity": null }, MOVED_STEPS);
+  const s = await tipCheckedSearch(t, { "RED/dex": null, "RED/integrity": null }, MOVED_STEPS);
   const saved = readState(s.repo.layout.state);
   assert.equal(saved.searching, undefined);
   assert.deepEqual(s.probes.filter(row => row.commit === s.main2), [{ commit: s.main2, steps: MOVED_STEPS }]);
@@ -639,7 +638,7 @@ test("every red step green at a newer tip ends the wide search with no culprit",
 
 for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an interrupted probe is remeasured and retained through ${mode}`, async t => {
   const ordinary = mode === "ordinary";
-  const repo = repository(t), steps = ["gate-inputs"], gate = fakeGate(repo, { all: ["build", ...steps], wide: [] });
+  const repo = repository(t), steps = ["format"], gate = fakeGate(repo, { all: ["build", ...steps], wide: [] });
   const units = stubUnits(), queue = stubQueue();
   const options = { units, queue, reachEach: (_base: string, _tip: string, commits: string[]) =>
     commits.map(commit => commit === main ? { catalogue: steps, reached: [] } : null) };
@@ -647,10 +646,10 @@ for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an inter
   const good = repo.commit({ "src.txt": "green" }, "green");
   assert.equal(await cycle(harness(repo, gate, options)), "core");
   const parent = ordinary ? repo.commit({ "src.txt": "still green" }, "green parent") : good;
-  const culprit = repo.commit({ "RED/gate-inputs": "broken", "LOG/gate-inputs": "compiler/sample.ts newly owes the full gate: unplaced input\n" }, "breaks the census\n\nFixes #101");
+  const culprit = repo.commit({ "RED/format": "broken", "LOG/format": failureIdentityFrame("format", [["path", "compiler/sample.ts"]]) }, "breaks the format\n\nFixes #101");
   const red = ordinary ? repo.commit({ "src.txt": "still red" }, "red core tip") : culprit;
   const measured = gate.run(red, ["build", ...steps], "core");
-  assert.deepEqual(measured.failures, { "gate-inputs": ["compiler/sample.ts"] });
+  assert.deepEqual(measured.failures, { format: ['["path","compiler/sample.ts"]'] });
   const state = readState(repo.layout.state), old = detached(harness(repo, gate, options), red);
   state.core.last_run = { commit: red, run: measured.run, at: old.now().toISOString(), verdict: "red", failed: steps };
   state.searching = { part: "core", commit: red, run: measured.run, start: red, probes: {} };
@@ -694,7 +693,7 @@ for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an inter
     if (label === "core-probe" && commit === parent && options?.reuseLanding === false) {
       parentState = readState(repo.layout.state);
       if (mode === "held parent") {
-        return { commit, run: observed.run, verdict: "held", steps: { "gate-inputs": "HELD" }, reasons: { "gate-inputs": "fixture parent hold" } };
+        return { commit, run: observed.run, verdict: "held", steps: { "format": "HELD" }, reasons: { "format": "fixture parent hold" } };
       }
     }
     return observed;
@@ -1571,7 +1570,7 @@ test('disk-full core results hold without a culprit and retry normally after own
   const host=suppliedHost({disk:()=>({freeBytes,freeInodes:100,mount:"/"})});
   const capacity=new DiskCapacity({env:{[DISK_CAPACITY]:join(repo.root,'disk-capacity.json')},host,pool:null});
   const ordinary=gate.run.bind(gate);
-  gate.steps=()=>({all:['tests','doctests'],wide:[]});
+  gate.steps=()=>({all:['tests','dex'],wide:[]});
   gate.run=(...args)=>{
     const measurement=ordinary(...args);
     assert(measurement.verdict !== "interrupted");
@@ -1992,85 +1991,6 @@ function redHistory(repo: Repository) {
   return { a, b, c, d };
 }
 
-for (const raced of [true, false]) test(raced
-  ? "a census reintroduction before the retirement record holds instead of reverting records"
-  : "a census reintroduction after the retirement record reverts the source change", async t => {
-  const repo = repository(t), gate = fakeGate(repo, { all: ["gate-inputs"], wide: [] });
-  const check = gate.run.bind(gate);
-  const path = "unplaced.data";
-  const record = (files: string[]) => JSON.stringify({ version: 2, files, policy: [] }) + "\n";
-  gate.run = (...args) => {
-    const [commit] = args;
-    const ran = check(...args);
-    assert(ran.verdict !== "interrupted");
-    const baseline = parseFullGateRecord(JSON.parse(repo.git.output(["show", `${commit}:${FULL_GATE_RECORD}`])));
-    const tracked = repo.git.try(["show", `${commit}:${path}`]).status === 0;
-    const census = collectFullGateCensus(tracked ? [path] : [], () => ({ full: true, reasons: ["fixture"] }), []);
-    const problems = fullGateProblems(baseline, census);
-    if (!problems.length) return ran;
-    writeFileSync(join(ran.run, "gate-inputs.log"), problems.join("\n") + "\n");
-    // The real summary reader reads the identity from the log the step wrote.
-    return { ...ran, steps: { "gate-inputs": "FAIL" }, reasons: { "gate-inputs": problems[0]! }, verdict: "red",
-      failures: readFailureIdentities(ran.run, ["gate-inputs"]) };
-  };
-  repo.commit({ [FULL_GATE_RECORD]: record([path]), [path]: "before\n" }, "accepted fallback");
-  const measured = repo.commit({ [path]: null }, "retire fallback");
-  const fx = harness(repo, gate);
-  assert.equal(await cycle(fx), "core");
-  const reintroduce = () => repo.commit({ [path]: "returned\n" }, "reintroduce fallback");
-  if (raced) {
-    const restored = reintroduce();
-    assert.equal(await cycle(fx), "core");
-    assert.equal(verified(repo), restored, "the old baseline still allows the path");
-  }
-  const title = `record census\n\nRecords-measured-at: ${measured}`;
-  const records = repo.commit({ [FULL_GATE_RECORD]: record([]) }, raced ? `${title}\n${CENSUS_RETIREMENTS_TRAILER}` : title);
-  repo.git.run(["update-ref", `refs/full-check/records/${measured.slice(0, 12)}`, records]);
-  const red = raced ? records : reintroduce();
-  assert.equal(await cycle(fx), "core");
-  const state = readState(repo.layout.state);
-  assert.equal(state.core.last_run?.verdict, "red");
-  if (raced) {
-    assert.equal(state.core.last_run.search?.result,
-      `held: census reintroduction raced a retirement record; culprit is a source commit after ${measured.slice(0, 12)}`);
-    assert.deepEqual(state.culprits, []);
-    assert.deepEqual(fx.submitted, []);
-  } else {
-    assert.deepEqual(state.culprits.map(culprit => culprit.commit), [red]);
-    assert.equal(fx.submitted[0]?.first, true);
-  }
-});
-
-test("an unmapped test262 records regression holds without restoring unrelated census retirements", async t => {
-  const repo = repository(t);
-  const step = "test262-cases", record = "results/test262/c/language.tsv";
-  const gate = fakeGate(repo, { all: [step, "gate-inputs"], wide: [] });
-  const check = gate.run.bind(gate);
-  gate.run = (...args) => {
-    const ran = check(...args);
-    assert(ran.verdict !== "interrupted");
-    const [commit, steps] = args;
-    if (!steps.includes(step) || !repo.git.output(["show", `${commit}:${record}`]).includes("regressed")) return ran;
-    return { ...ran, steps: { ...ran.steps, [step]: "FAIL" }, reasons: { [step]: "recorded row regressed" }, verdict: "red" };
-  };
-  const initialCensus = JSON.stringify({ version: 2, files: ["retired.data"], policy: [] }) + "\n";
-  const good = repo.commit({ [record]: "passing\n", [FULL_GATE_RECORD]: initialCensus }, "accepted records");
-  const fx = harness(repo, gate);
-  assert.equal(await cycle(fx), "core");
-  const records = repo.commit({
-    [record]: "regressed\n", [FULL_GATE_RECORD]: JSON.stringify({ version: 2, files: [], policy: [] }) + "\n",
-  }, `record test262 and carry census retirements\n\nRecords-measured-at: ${good}\n${CENSUS_RETIREMENTS_TRAILER}`);
-  repo.git.run(["update-ref", `refs/full-check/records/${good.slice(0, 12)}`, records]);
-
-  assert.equal(await cycle(fx), "core");
-  const state = readState(repo.layout.state);
-  assert.deepEqual(state.core.last_run?.failed, [step]);
-  assert.deepEqual(state.culprits.map(culprit => culprit.commit), [records]);
-  assert.match(state.culprits[0]!.reason!, /records revert held: test262-cases: no fixture oracle mapping for this step.*test262-cases\.log/);
-  assert.deepEqual(fx.submitted, []);
-  assert.equal(repo.git.output(["show", `refs/heads/main:${FULL_GATE_RECORD}`]), JSON.stringify({ version: 2, files: [], policy: [] }) + "\n");
-});
-
 test("a red core is searched, and the first red commit's revert is made on main and submitted first", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo);
@@ -2178,79 +2098,27 @@ test("a fix forward landing during bisection prevents the revert", async t => {
   assert.deepEqual(readState(repo.layout.state).culprits, []);
 });
 
-test("probe carry uses both endpoint rules and wide reach; unknown or non-forward reach cannot narrow", t => {
-  const repo = repository(t);
-  const base = repo.commit({ "src.txt": "base" }, "base");
-  const tip = repo.commit({ "src.txt": "tip" }, "tip");
-  const select = (rules: { name: string; steps: string[]; full?: boolean }[]) => (root: string, range: string) => {
-    assert.equal(root, repo.git.cwd);
-    assert.equal(range, base + ".." + tip);
-    return { base, tip, checks: { steps: ["build"], interop: null }, views: [base,tip].map(revision => ({
-      revision, catalogue: ["build","tests","dex"], checks: { steps: ["build"], interop: null },
-      rules: rules.map(rule => ({ ...rule, paths: ["input"], arms: [] })),
-    })) };
-  };
-  assert.equal(rangeReaches(repo.git,base,tip,["tests"],select([{name:"docs",steps:["build"]}])),false);
-  assert.equal(rangeReaches(repo.git,base,tip,["tests"],select([{name:"reader",steps:["tests"]}])),true);
-  assert.equal(rangeReaches(repo.git,base,tip,["dex"],select([{name:"wide reader",steps:["dex"]}])),true);
-  assert.equal(rangeReaches(repo.git,base,tip,["dex"],select([{name:"policy",steps:[],full:true}])),true);
-  assert.equal(rangeReaches(repo.git,base,tip,["unknown"],select([])),true);
-  assert.equal(rangeReaches(repo.git,tip,base,["tests"],()=>{throw Error("non-forward history must not be selected");}),true);
+test("a range reaches a step by the landing's table, and one that is not forward or a step the table lacks is never carried", t => {
+  const repo = diskRepository(t);
+  const base = repo.commit({ "src.txt": "base" }, "base"), docs = repo.commit({ "docs/a.md": "a" }, "docs");
+  const code = repo.commit({ "compiler/a.rs": "a" }, "code"), unplaced = repo.commit({ "new-folder/a": "a" }, "unplaced");
+  assert.equal(rangeReaches(repo.git, base, docs, ["tests"]), false);
+  assert.equal(rangeReaches(repo.git, base, docs, ["unknown"]), true);
+  assert.equal(rangeReaches(repo.git, base, code, ["tests"]), true);
+  assert.equal(rangeReaches(repo.git, base, code, ["dex"]), true, "wide steps are reached too");
+  assert.equal(rangeReaches(repo.git, code, unplaced, ["dex"]), true);
+  assert.equal(rangeReaches(repo.git, code, docs, ["tests"]), true, "not forward");
 });
 
-test("each commit's reach uses both endpoint rules and wide reach, and an unanswered commit is unknown", t => {
-  const repo = repository(t);
-  const base = repo.commit({ "src.txt": "base" }, "base");
-  const docs = repo.commit({ "docs.md": "d" }, "docs"), reader = repo.commit({ "r.txt": "r" }, "reader"), wide = repo.commit({ "w.txt": "w" }, "wide"),
-    policy = repo.commit({ "p.txt": "p" }, "policy"), unanswered = repo.commit({ "u.txt": "u" }, "unanswered");
-  const rules: Record<string, { name: string; steps: string[]; full?: boolean }[]> = {
-    [docs]: [{ name: "docs", steps: ["build"] }], [reader]: [{ name: "reader", steps: ["tests"] }],
-    [wide]: [{ name: "wide reader", steps: ["dex"] }], [policy]: [{ name: "policy", steps: [], full: true }],
-  };
-  const commits = [docs, reader, wide, policy, unanswered];
-  let calls = 0;
-  const select = ((root: string, from: string, to: string, asked: readonly string[]) => {
-    calls++;
-    assert.equal(root, repo.git.cwd); assert.deepEqual([from, to, asked], [base, unanswered, commits]);
-    return new Map(asked.map(commit => [commit, commit === unanswered ? { unknown: "cannot judge" } : { checks: { steps: ["build"], interop: null }, views: [base, unanswered].map(revision => ({
-      revision, catalogue: ["build", "tests", "dex"], checks: { steps: ["build"], interop: null },
-      rules: rules[commit]!.map(rule => ({ ...rule, paths: ["input"], arms: [] })),
-    })) }]));
-  }) as unknown as Parameters<typeof rangeReachEach>[4];
-  const reach = rangeReachEach(repo.git, base, unanswered, commits, select);
-  assert.equal(calls, 1, "one selection for the whole range");
-  const asks = (steps: string[]) => reach.map(one => reachesAny(one, steps));
-  assert.deepEqual(asks(["tests"]), [false, true, false, true, true], "a docs commit is dropped; a reader, a full policy and an unknown commit are kept");
-  assert.deepEqual(asks(["dex"]), [false, false, true, true, true], "wide reach is kept");
-  assert.deepEqual(asks(["new-step"]), [true, true, true, true, true], "a step outside the catalogue is kept");
-  assert.equal(reach[4], null);
-});
-
-test("each commit's tooling reach names the test files both endpoints owe, or the whole suite when either cannot", t => {
-  const repo = repository(t);
-  const base = repo.commit({ "src.txt": "base" }, "base");
-  const narrow = repo.commit({ "n.txt": "n" }, "narrow"), whole = repo.commit({ "w.txt": "w" }, "whole"),
-    wide = repo.commit({ "x.txt": "x" }, "wide only"), other = repo.commit({ "o.txt": "o" }, "other step");
-  const commits = [narrow, whole, wide, other];
-  const views: Record<string, [string | null, string | null]> = {
-    [narrow]: ["tooling/a.test.ts", "tooling/a.test.ts\ntooling/b.test.ts"], [whole]: ["tooling/a.test.ts", null],
-  };
-  const select = ((_root: string, _from: string, _to: string, asked: readonly string[]) => new Map(asked.map(commit => {
-    const view = (revision: string, index: number) => commit === wide
-      ? { revision, catalogue: ["build", "tooling"], checks: { steps: ["build"], interop: null, tooling: null }, rules: [{ name: "wide reader", steps: ["tooling"], paths: ["input"], arms: [] }] }
-      : commit === other
-        ? { revision, catalogue: ["build", "tooling"], checks: { steps: ["build"], interop: null }, rules: [{ name: "build", steps: ["build"], paths: ["input"], arms: [] }] }
-        : { revision, catalogue: ["build", "tooling"], checks: { steps: ["tooling"], interop: null, tooling: views[commit]![index] }, rules: [{ name: "tests", steps: ["tooling"], paths: ["input"], arms: [] }] };
-    const both = [base, other].map(view);
-    const tooling = both.every(one => one.checks.tooling) ? [...new Set(both.flatMap(one => one.checks.tooling!.split("\n")))].sort().join("\n") : null;
-    return [commit, { checks: { steps: commit === wide || commit === other ? ["build"] : ["tooling"], interop: null, tooling }, views: both }];
-  }))) as unknown as Parameters<typeof rangeReachEach>[4];
-  const reach = rangeReachEach(repo.git, base, other, commits, select);
-  assert.deepEqual(reach.map(one => one?.tooling), [["tooling/a.test.ts", "tooling/b.test.ts"], null, null, undefined],
-    "both endpoints' files; one endpoint's whole suite; wide reach without a scope; no tooling reach");
-  const asks = (files: string[]) => reach.map(one => reachesAny(one, ["tooling"], files));
-  assert.deepEqual(asks(["tooling/b.test.ts"]), [true, true, true, false]);
-  assert.deepEqual(asks(["tooling/z.test.ts"]), [false, true, true, false], "a narrow reach that misses the red files is dropped");
+test("each commit reaches by its own change, and names the tooling test files it owes", t => {
+  const repo = diskRepository(t);
+  repo.commit({ "tooling/bench/a.test.ts": "", "tooling/tasks/b.test.ts": "" }, "base");
+  const docs = repo.commit({ "docs/a.md": "a" }, "docs"), bench = repo.commit({ "tooling/bench/a.ts": "a" }, "bench");
+  const gate = repo.commit({ "tooling/gate/a.ts": "a" }, "gate");
+  const reach = rangeReachEach(repo.git, gate, [docs, bench, gate]);
+  assert.deepEqual(reach.map(one => reachesAny(one, ["tooling"], ["tooling/bench/a.test.ts"])), [false, true, true]);
+  assert.deepEqual(reach.map(one => reachesAny(one, ["tooling"], ["tooling/tasks/b.test.ts"])), [false, false, true]);
+  assert.deepEqual(reach.map(one => one?.tooling), [undefined, ["tooling/bench/a.test.ts"], null]);
 });
 
 test("one culprit does not hide another: a reverted culprit is taken out of the commits before its revert", async t => {
@@ -3479,7 +3347,7 @@ for (const format of ["owned", "legacy"] as const) {
 
 for (const stop of ["held", "interrupted"] as const) {
   test(`wide step recovery uses the latest completed result after a ${stop} attempt`, async t => {
-    const repo = repository(t), other = "rust-inputs", wide = [...wideCulpritSteps, other];
+    const repo = repository(t), other = "dex", wide = [...wideCulpritSteps, other];
     const gate = fakeGate(repo, { all: ["build", ...wide], wide });
     const queue = stubQueue();
     queue.busy = () => null;
@@ -3534,7 +3402,7 @@ for (const stop of ["held", "interrupted"] as const) {
 for (const outcome of ["skipped", "ok"] as const) {
   for (const route of ["standing", "legacy", "owned"] as const) {
     test(`wide step recovery uses interop project evidence for a ${route} culprit (${outcome})`, async t => {
-      const repo = repository(t), other = "rust-inputs", wide = ["interop", other];
+      const repo = repository(t), other = "dex", wide = ["interop", other];
       const gate = fakeGate(repo, { all: ["build", ...wide], wide });
       const good = repo.commit({ "src.txt": "green" }, "last green wide");
       const project = "winui-hello", target = JSON.stringify(["failed", project]);
@@ -3706,7 +3574,7 @@ for (const route of ["standing", "legacy"] as const) {
 
 for (const boundary of ["full green", "full interop on red", "partial green", "partial red", "partial green with another regression"] as const) {
   test(`wide step recovery searches an identity-less interop failure after ${boundary}`, async t => {
-    const repo = repository(t), other = "rust-inputs", wide = ["interop", other];
+    const repo = repository(t), other = "dex", wide = ["interop", other];
     const gate = fakeGate(repo, { all: ["build", ...wide], wide });
     const fx = harness(repo, gate, { idle: true });
     const good = repo.commit({ "src.txt": "green" }, "last green wide");
@@ -8602,10 +8470,10 @@ for (const handoff of [false, true]) test(`a held fix-forward check uses the com
 });
 
 test("a flaky confirmation reports only the steps measured again on the original tip", async t => {
-  const repo = repository(t), gate = fakeGate(repo, { all: ["tests", "gate-inputs"], wide: [] }), fx = harness(repo, gate);
+  const repo = repository(t), gate = fakeGate(repo, { all: ["tests", "clippy"], wide: [] }), fx = harness(repo, gate);
   repo.commit({ "src.txt": "good" }, "good");
   await cycle(fx);
-  const red = repo.commit({ "RED/tests": "broken", "RED/gate-inputs": "broken" }, "both steps go red");
+  const red = repo.commit({ "RED/tests": "broken", "RED/clippy": "broken" }, "both steps go red");
   let latest = "";
   const run = gate.run.bind(gate);
   gate.run = (commit, steps, label, ...rest) => {
@@ -8614,7 +8482,7 @@ test("a flaky confirmation reports only the steps measured again on the original
       latest = repo.commit({ "RED/tests": null }, "fix tests forward");
     }
     if (commit === red && label === "core-probe") {
-      return { commit, run: observed.run, verdict: "green", steps: { "gate-inputs": "PASS" }, reasons: {} };
+      return { commit, run: observed.run, verdict: "green", steps: { "clippy": "PASS" }, reasons: {} };
     }
     return observed;
   };
@@ -8622,9 +8490,9 @@ test("a flaky confirmation reports only the steps measured again on the original
   assert.equal(await cycle(fx), "core");
   const state = readState(repo.layout.state);
   assert.deepEqual(gate.measured.filter(p => p.label === "core-probe").map(p => [p.commit, p.steps]),
-    [[latest, ["tests", "gate-inputs"]], [red, ["gate-inputs"]]]);
+    [[latest, ["tests", "clippy"]], [red, ["clippy"]]]);
   assert.match(state.core.last_run?.search?.result ?? "", /^flaky; tests fixed forward at /);
-  assert.deepEqual(state.tasks.map(task => task.line.split(" went red once")[0]), ["- gate-inputs"]);
+  assert.deepEqual(state.tasks.map(task => task.line.split(" went red once")[0]), ["- clippy"]);
   assert.deepEqual(fx.submitted, []);
 });
 

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { artifactFiles, artifactShadow, canonicalJson, fileDigest, jdkIdentity, toolIdentity } from "./artifact-shadow.ts";
+import { artifactFiles, artifactKey, canonicalJson, fileDigest, jdkIdentity, publish, toolIdentity, type Inputs } from "./artifact-identity.ts";
 import { artifactResult, completeVerifier, REUSE, verifierEnvironment, verifierExecution, type VerifierResult } from "./artifact-reuse.ts";
 import { vmToolFlags } from "../jvm/vm-flags.ts";
 
@@ -17,10 +17,15 @@ function fixture(t: { after: (fn: () => void) => void }) {
   const root = mkdtempSync(join(tmpdir(), "nts-verifier-reuse-")); t.after(() => rmSync(root, { recursive: true, force: true }));
   const costs = join(root, "costs"), cache = join(root, "cache"); mkdirSync(costs);
   const file = join(root, "A.class"); writeFileSync(file, "class");
-  const env = { NTS_GATE_SHADOW_DIR: cache, NTS_GATE_CASE_COSTS_DIR: costs, NTS_GATE_STEP: "jvm-verifies", NTS_GATE_RUN_DIR: join(root, "first-run") };
+  const env = { NTS_GATE_REUSE_DIR: cache, NTS_GATE_CASE_COSTS_DIR: costs, NTS_GATE_STEP: "jvm-verifies", NTS_GATE_RUN_DIR: join(root, "first-run") };
   return { root, env, costs, cache, file, inputs: () => ({ files: [{ name: "A.class", path: file }] }) };
 }
 const accept = (v: unknown): v is VerifierResult => completeVerifier(v, 1);
+const store = (cache: string, inputs: () => Inputs, result: unknown) => {
+  const key = artifactKey("jvm-verifies", inputs());
+  publish(join(cache, "jvm-verifies", `${key}.json`), { version: 1, key, run: "earlier-run", result,
+    result_sha256: createHash("sha256").update(canonicalJson(result)).digest("hex") });
+};
 const entry = (cache: string) => join(cache, "jvm-verifies", readdirSync(join(cache, "jvm-verifies"))[0]);
 
 test("off policy executes on every hit; explicit reuse logs key/source and never invokes the tool", async t => {
@@ -34,7 +39,7 @@ test("off policy executes on every hit; explicit reuse logs key/source and never
   assert.equal(calls, 2); assert.match(logs[0], /key=[a-f0-9]{64} source_run=.*first-run/);
   const rows = readdirSync(costs).filter(f => f.startsWith("reuse-")).map(f => JSON.parse(readFileSync(join(costs, f), "utf8")));
   assert.equal(rows.filter(r => r.status === "reused").length, 1);
-  assert.equal(rows.find(r => r.matching_hit_cpu_s !== null)?.matching_hit_cpu_s, .75);
+  assert.deepEqual(rows.filter(r => r.status === "fresh").map(r => r.tool_cpu_s), [.75, .75]);
 });
 
 test("the default execution path follows the checked-in per-kind policy", async t => {
@@ -56,7 +61,7 @@ test("an incomplete verifier observation cannot establish a baseline",async t=>{
 test("a poisoned baseline is replaced by complete evidence and the next run reuses it",async t=>{
   const {env,inputs,cache}=fixture(t);
   const incomplete={...ok,status:null,error:"worker command failed before bounded entry",stdout:"",stderr:"no scope bus"};
-  artifactShadow("jvm-verifies",inputs,env,undefined,"legacy observation")(incomplete);
+  store(cache,inputs,incomplete);
   let calls=0;
   const fresh=async()=>{calls++;return {result:ok,cpu_s:.5};};
   assert.deepEqual(await artifactResult("jvm-verifies",inputs,fresh,accept,"project",{env}),ok);
@@ -67,7 +72,7 @@ test("a poisoned baseline is replaced by complete evidence and the next run reus
 
 test("a future baseline is not pruned or overwritten by an older reader",async t=>{
   const {env,inputs,cache}=fixture(t);
-  artifactShadow("jvm-verifies",inputs,env)(ok);
+  store(cache,inputs,ok);
   const path=entry(cache),future=JSON.stringify({...JSON.parse(readFileSync(path,"utf8")),version:2});
   writeFileSync(path,future);
   let calls=0;
@@ -99,6 +104,33 @@ test("input mutation at cache acceptance invalidates the hit", async t => {
   await artifactResult("jvm-verifies", inputs, fresh, accept, "project", { env });
   await artifactResult("jvm-verifies", inputs, fresh, (v): v is VerifierResult => { writeFileSync(file, "new class"); return accept(v); }, "project", { env, enabled: true });
   assert.equal(calls, 2);
+});
+
+test("input mutation during the fresh run stores nothing under the old key", async t => {
+  const { env, inputs, file, cache } = fixture(t);
+  await artifactResult("jvm-verifies", inputs, async () => { writeFileSync(file, "new class"); return { result: ok, cpu_s: 0 }; }, accept, "project", { env });
+  assert.equal(existsSync(join(cache, "jvm-verifies")), false);
+});
+
+test("a missing input or an unwritable cache runs fresh and keeps its result", async t => {
+  const { root, env, inputs } = fixture(t);
+  const fresh = async () => ({ result: ok, cpu_s: 0 });
+  const absent = () => ({ files: [{ name: "absent", path: join(root, "absent") }] });
+  assert.deepEqual(await artifactResult("jvm-verifies", absent, fresh, accept, "project", { env }), ok);
+  writeFileSync(join(root, "file"), "");
+  assert.deepEqual(await artifactResult("jvm-verifies", inputs, fresh, accept, "project", { env: { ...env, NTS_GATE_REUSE_DIR: join(root, "file") } }), ok);
+});
+
+test("a key follows names, bytes and values, never the directory the files are in", t => {
+  const { root } = fixture(t), at = (name: string, bytes: string) => {
+    const directory = join(root, name); mkdirSync(directory); writeFileSync(join(directory, "B.class"), bytes); return directory;
+  };
+  const one = at("one", "b"), same = at("same", "b"), other = at("other", "c");
+  const key = (directory: string, values: unknown = { flags: ["verify"] }) => artifactKey("jvm-verifies", { files: artifactFiles(directory), values });
+  assert.equal(key(one), key(same));
+  assert.notEqual(key(one), key(other));
+  assert.notEqual(key(one), key(one, { flags: ["other"] }));
+  assert.throws(() => artifactKey("jvm-verifies", { files: [...artifactFiles(one), ...artifactFiles(same)] }), /duplicate/);
 });
 
 test("cached verifier facts still expose INVALID findings for today's policy", async t => {
@@ -145,7 +177,7 @@ test("real JDK verification reuses complete output and measures only the verifie
 });
 
 test("different caller environments produce identical emitted bytes, verifier facts and keys", async t => {
-  const { root, env } = fixture(t);
+  const { root } = fixture(t);
   const bin = process.env.NTS_BIN ?? join(ROOT, "target/nts-dev/nts");
   const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin/java") : "/usr/bin/java";
   const driver = join(ROOT, "tooling/conformance/JvmVerify.java");
@@ -172,15 +204,15 @@ test("different caller environments produce identical emitted bytes, verifier fa
     // Separate caller processes matter: computing both keys in this process
     // would fail to detect a helper accidentally reading process.env.
     const probe = `
-      import { artifactFiles, artifactShadow, toolIdentity } from ${JSON.stringify(new URL("./artifact-shadow.ts", import.meta.url).href)};
+      import { artifactFiles, artifactKey, toolIdentity } from ${JSON.stringify(new URL("./artifact-identity.ts", import.meta.url).href)};
       import { verifierEnvironment } from ${JSON.stringify(new URL("./artifact-reuse.ts", import.meta.url).href)};
-      const [java, out, driver, metadata] = process.argv.slice(1);
+      const [java, out, driver] = process.argv.slice(1);
       const canonical = verifierEnvironment(java);
-      const key = artifactShadow("jvm-verifies", () => ({ files: [...artifactFiles(out), { name: "driver", path: driver }],
-        values: { flags: ${JSON.stringify(flags)}, tool: toolIdentity(java, canonical) } }), JSON.parse(metadata)).key;
+      const key = artifactKey("jvm-verifies", { files: [...artifactFiles(out), { name: "driver", path: driver }],
+        values: { flags: ${JSON.stringify(flags)}, tool: toolIdentity(java, canonical) } });
       console.log(JSON.stringify({ key, canonical }));
     `;
-    const measuredKey = await run(process.execPath, ["--input-type=module", "-e", probe, java, out, driver, JSON.stringify(env)], parent);
+    const measuredKey = await run(process.execPath, ["--input-type=module", "-e", probe, java, out, driver], parent);
     assert.equal(measuredKey.status, 0, measuredKey.stderr);
     const { key, canonical: keyedEnvironment } = JSON.parse(measuredKey.stdout);
     assert.deepEqual(keyedEnvironment, canonical);

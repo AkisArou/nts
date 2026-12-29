@@ -25,7 +25,7 @@ test("a landing runs the steps the change owes, build first, and leaves the rest
   const s = select(["clippy", "build", "tests"], ["examples", "jvm"]);
   assert.deepEqual(landingSteps(s), ["build", "clippy", "tests"]);
   assert.deepEqual(deferredSteps(s), ["examples", "jvm"]);
-  assert.match(describeSelection(s, new Set()), /left to the full check: examples jvm\n/);
+  assert.match(describeSelection(s), /left to the full check: examples jvm\n/);
   // An estimate over the ten minutes is said, and moves no step.
   const long = select(["build", "tests"], [], { cost: fromHistory({ tests: measured(9600) }) });
   assert.equal(long.fits, false);

@@ -275,7 +275,7 @@ export async function acquireRevision(root:string,repo:string,revision:string,en
   }finally{rmSync(scratch,{recursive:true,force:true});}
 }
 
-/** Prepare all preflight endpoints before a selector or the gate reads them. */
+/** Prepare all preflight endpoints before the gate reads them. */
 export async function acquireSubmission(root:string,tree:string,sha:string,env=process.env):Promise<void> {
   try {
     if(!hasDependencies(tree))return;

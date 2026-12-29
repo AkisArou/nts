@@ -204,9 +204,6 @@
   "tooling/gate/all.sh": {
     "kernel": 1
   },
-  "tooling/gate/artifact-shadow.ts": {
-    "clock": 1
-  },
   "tooling/gate/case-costs.ts": {
     "clock": 2
   },
@@ -236,16 +233,6 @@
   "tooling/gate/measurement-admission.ts": {
     "clock": 5,
     "kernel": 1
-  },
-  "tooling/gate/owed-range.test.ts": {
-    "kernel": 2
-  },
-  "tooling/gate/owed-range.ts": {
-    "kernel": 1,
-    "clock": 1
-  },
-  "tooling/gate/owed.mjs": {
-    "environment": 1
   },
   "tooling/gate/pinned.sh": {
     "kernel": 1

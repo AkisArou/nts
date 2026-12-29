@@ -25,8 +25,8 @@ test('known TODO probe', {todo: 'upstream limitation'}, () => assert.fail('known
 test('named skipped probe', {skip: 'device absent'}, () => assert.fail('must not run'));
 ${failure ? "test('real failure beyond the TODOs', () => assert.fail(Array.from({length: 80}, (_, i) => 'diagnostic line ' + i).join('\\n') + '\\nFINAL_ASSERTION_SENTINEL'));" : ""}
 `);
-  // Run the real Node reporter on a small fixture, and stub only the unrelated
-  // owed self-test. No nested gate runner or shared source tree is executed.
+  // Run the real Node reporter on a small fixture, and refuse any other
+  // command. No nested gate runner or shared source tree is executed.
   writeFileSync(join(root, "bin/node"), `#!${process.execPath}
 const {spawnSync}=require('node:child_process');
 const expected=JSON.parse(process.env.TEST_TOOLING_COMMAND),actual=process.argv.slice(2);
@@ -34,7 +34,7 @@ if(JSON.stringify(actual)===JSON.stringify(expected)){
  const code="import {runScopedTooling} from "+JSON.stringify(process.env.TEST_RUNNER)+";process.exitCode=(await runScopedTooling([process.env.TEST_FIXTURE],{fixture:true})).status";
  const result=spawnSync(process.execPath,['--input-type=module','-e',code],{stdio:'inherit'});
  process.exitCode=result.status??1;
-}else if(!actual.includes('tooling/gate/owed.mjs')){
+}else{
  console.error('tooling collector contract mismatch: '+JSON.stringify({expected,actual}));process.exitCode=99;
 }
 `, { mode: 0o755 });

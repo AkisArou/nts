@@ -2,28 +2,29 @@
 // flags and its valued options. A valued option takes the next token as its
 // value whatever that token looks like (or `--name=value`), so a value such as
 // `--what --dry-run` is never read as a mode. Every dispatch reads this
-// parse; none searches the raw arguments (on 2026-12-13 a job label of
-// `--dry-run` would have turned a release wake into a worker proof).
+// parse; none searches the raw arguments.
 
 /** The options that take a value. */
-export const VALUED_OPTIONS: ReadonlySet<string> = new Set(["--branch", "--note", "--costs", "--step", "--pid", "--what"]);
+export const VALUED_OPTIONS: ReadonlySet<string> = new Set(["--branch", "--note", "--step", "--pid", "--what"]);
 
 /**
  * What each subcommand takes besides its positionals. Any other flag or
  * option is refused before the subcommand acts: `withdraw <id> --dry-run`
- * must not withdraw, nor `retry <id> --owed-tests` requeue, as if the mode
- * were not there.
+ * must not withdraw as if the mode were not there.
  */
 export const SUBCOMMAND_GRAMMAR: Readonly<Record<string, { flags: readonly string[]; options: readonly string[] }>> = {
   status: { flags: ["--json"], options: [] },
   serve: { flags: [], options: [] },
   withdraw: { flags: [], options: [] },
   retry: { flags: [], options: [] },
-  rerun: { flags: ["--trace-rust-inputs"], options: ["--step"] },
+  rerun: { flags: [], options: ["--step"] },
   "wake-release": { flags: [], options: ["--pid", "--what"] },
 };
 
-/** The subcommands; any other first positional is a commit to land or prove. */
+/** What a commit takes: an unknown mode refuses, so that asking for one never queues the change. */
+const COMMIT_GRAMMAR = { flags: ["--dry-run", "--no-wait", "--here", "--alone"], options: ["--branch", "--note"] };
+
+/** The subcommands; any other first positional is a commit. */
 export const SUBCOMMANDS: ReadonlySet<string> = new Set(Object.keys(SUBCOMMAND_GRAMMAR));
 
 export type CheckArguments = {
@@ -55,16 +56,9 @@ export function parseCheckArguments(argv: readonly string[]): CheckArguments {
   return { subcommand: first !== undefined && SUBCOMMANDS.has(first) ? first : null, positionals, flags, options, missing };
 }
 
-/** The flags, then the options, a subcommand was given and does not take; empty for a commit. */
+/** The flags, then the options, given to a subcommand or a commit that does not take them. */
 export function foreignArguments(parsed: CheckArguments): string[] {
-  if (parsed.subcommand === null) return [];
-  const grammar = SUBCOMMAND_GRAMMAR[parsed.subcommand]!;
+  const grammar = parsed.subcommand === null ? COMMIT_GRAMMAR : SUBCOMMAND_GRAMMAR[parsed.subcommand]!;
   return [...[...parsed.flags].filter(flag => !grammar.flags.includes(flag)),
     ...[...parsed.options.keys()].filter(option => !grammar.options.includes(option))];
-}
-
-/** The worker proof a command line asks for: a commit with `--dry-run` or `--owed-tests`, else null. */
-export function proofMode(parsed: CheckArguments): "--dry-run" | "--owed-tests" | null {
-  if (parsed.subcommand !== null) return null;
-  return parsed.flags.has("--owed-tests") ? "--owed-tests" : parsed.flags.has("--dry-run") ? "--dry-run" : null;
 }

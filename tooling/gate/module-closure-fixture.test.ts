@@ -7,7 +7,7 @@ import {dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
 import {copyFixtureProject, copyModuleClosure, moduleClosure, refuseInstallationReach, FIXTURE_INPUT_MANIFEST} from "./module-closure-fixture.ts";
 import {installedCatalogFixture} from './installed-catalog-fixture.ts';
-import {moduleGraph} from './module-closure.ts';
+import {moduleGraph,type InputSnapshot} from './module-closure.ts';
 import {spawnTest} from "./test-wait.ts";
 import {testScratch} from "./test-scratch.ts";
 
@@ -467,8 +467,11 @@ test("a named URL directory declares its tracked files with either spelling and 
     assert.equal(result.status, 0, result.stderr);
   }
   f.write("assets/untracked.txt", "not a source-tree input");
-  const directories: import("./module-closure.ts").DirectoryDeclaration[] = [];
-  assert.deepEqual(moduleClosure(["entry.ts"], {sourceRoot: f.source, directory: row => directories.push(row)}), ["assets/data.txt", "assets/worker.ts", "entry.ts", "shared.ts"]);
+  const graph = moduleGraph({sourceRoot: f.source});
+  let snapshot: InputSnapshot;
+  try { snapshot = graph.describe(["entry.ts"]); } finally { graph.close(); }
+  const { files, directories } = snapshot;
+  assert.deepEqual(files, ["assets/data.txt", "assets/worker.ts", "entry.ts", "shared.ts"]);
   assert.ok(directories.length > 0);
   for (const row of directories) assert.deepEqual(row, {reader: "entry.ts", directory: "assets", files: ["assets/data.txt", "assets/worker.ts"],kind:'module'});
 });
@@ -660,21 +663,6 @@ test('an explicit project config uses the same parser without nearest-entry disc
 });
 
 
-test('exact byte reports survive either module promotion order',t=>{
-  const {source,write}=fixture(t);
-  write('tooling/gate/reader-inputs/main.ts','export const fileInput=(url:URL)=>url;');
-  write('text.ts',"import {fileInput} from './tooling/gate/reader-inputs/main.ts';const data=fileInput(new URL('./both.ts',import.meta.url));");
-  write('module.ts',"import './both.ts';");write('both.ts',"import './nested.ts';");write('nested.ts','');
-  for(const entries of [['text.ts','module.ts'],['module.ts','text.ts']]){
-    const reports:{reader:string;path:string}[]=[];
-    const graph=moduleGraph({sourceRoot:source,byteInput:row=>reports.push(row)});
-    try{const snapshot=graph.describe(entries);assert.ok(snapshot.moduleFiles.includes('both.ts'));assert.ok(snapshot.moduleFiles.includes('nested.ts'));}
-    finally{graph.close();}
-    assert.deepEqual(reports,[{reader:'text.ts',path:'both.ts'}]);
-  }
-});
-
-
 test('inspection membership stages immutable code and metadata without placing either',t=>{
   const f=dataFixture(t);
   f.write('tooling/gate/reader-inputs/main.ts','export const dataDirectory=url=>url;export const inspectionDirectory=url=>url;');
@@ -727,8 +715,8 @@ test('inspection never suppresses real module, file, data or project placement i
 
 function metadataFixture(t:TestContext){
   const f=fixture(t);
-  f.write('tooling/gate/reader-inputs/main.ts','export const optionalFile=url=>url;export const directoryMembership=url=>url;export const fileInput=url=>url;export const dataDirectory=url=>url;');
-  f.write('entry.ts',"import {optionalFile,directoryMembership} from './tooling/gate/reader-inputs/main.ts';optionalFile(new URL('./present.ts',import.meta.url));optionalFile(new URL('./absent.json',import.meta.url));directoryMembership(new URL('./',import.meta.url));");
+  f.write('tooling/gate/reader-inputs/main.ts','export const optionalFile=url=>url;export const directoryCandidates=url=>url;export const fileInput=url=>url;export const dataDirectory=url=>url;');
+  f.write('entry.ts',"import {optionalFile,directoryCandidates} from './tooling/gate/reader-inputs/main.ts';optionalFile(new URL('./present.ts',import.meta.url));optionalFile(new URL('./absent.json',import.meta.url));directoryCandidates(new URL('./',import.meta.url),[]);");
   f.write('present.ts',"import './not-a-host-module.ts';\n");
   return f;
 }
@@ -770,7 +758,7 @@ test('optional source candidates reject links, directories and outside ancestors
 
 test('membership alone creates no bytes and refuses missing, extra and wrong-type children',t=>{
   const f=metadataFixture(t);
-  f.write('names.ts',"import {directoryMembership} from './tooling/gate/reader-inputs/main.ts';directoryMembership(new URL('./data/',import.meta.url));");
+  f.write('names.ts',"import {directoryCandidates} from './tooling/gate/reader-inputs/main.ts';directoryCandidates(new URL('./data/',import.meta.url),[]);");
   f.write('bytes.ts',"import {fileInput} from './tooling/gate/reader-inputs/main.ts';fileInput(new URL('./data/case.txt',import.meta.url));");
   f.write('data/case.txt','production');mkdirSync(join(f.destination,'data'),{recursive:true});
   assert.throws(()=>copyModuleClosure(['names.ts'],f.destination,{sourceRoot:f.source}),/membership is missing a child: data\/case.txt/);
@@ -789,8 +777,9 @@ test('membership alone creates no bytes and refuses missing, extra and wrong-typ
 
 test('metadata retains private namespace provenance without borrowing a grant or replacing immutable candidates',t=>{
   const f=metadataFixture(t);
-  f.write('data-reader.ts',"import {dataDirectory,directoryMembership} from './tooling/gate/reader-inputs/main.ts';dataDirectory(new URL('./data/',import.meta.url));directoryMembership(new URL('./data/',import.meta.url));");
-  f.write('names.ts',"import {directoryMembership} from './tooling/gate/reader-inputs/main.ts';directoryMembership(new URL('./data/',import.meta.url));");
+  f.write('data-reader.ts',"import {dataDirectory} from './tooling/gate/reader-inputs/main.ts';dataDirectory(new URL('./data/',import.meta.url));");
+  f.write('both-readers.ts',"import './data-reader.ts';import './names.ts';");
+  f.write('names.ts',"import {directoryCandidates} from './tooling/gate/reader-inputs/main.ts';directoryCandidates(new URL('./data/',import.meta.url),[]);");
   f.write('bytes.ts',"import {optionalFile} from './tooling/gate/reader-inputs/main.ts';optionalFile(new URL('./data/prod.txt',import.meta.url));");
   f.write('negative.ts',"import {optionalFile} from './tooling/gate/reader-inputs/main.ts';optionalFile(new URL('./data/missing.json',import.meta.url));");
   f.write('data/prod.txt','production');
@@ -798,15 +787,16 @@ test('metadata retains private namespace provenance without borrowing a grant or
     const ran=spawnTest('git',gitArguments(args),{cwd:f.source,encoding:'utf8'});assert.equal(ran.status,0,ran.stderr);
   }
   const entry=fixtureInput(pathToFileURL(join(f.source,'data-reader.ts')),{dataNamespaces:{data:'private sample'}});
+  const both=fixtureInput(pathToFileURL(join(f.source,'both-readers.ts')),{dataNamespaces:{data:'private sample'}});
   const graph=moduleGraph({sourceRoot:f.source});
   try{
-    const privateSnapshot=graph.describe([entry]);
-    assert.deepEqual(privateSnapshot.memberships[0]?.context,{entry:'data-reader.ts',dataNamespaces:{data:'private sample'}});
+    const privateSnapshot=graph.describe([both]);
+    assert.deepEqual(privateSnapshot.memberships[0]?.context,{entry:'both-readers.ts',dataNamespaces:{data:'private sample'}});
     assert.ok(!privateSnapshot.files.includes('data/prod.txt'));
-    for(const entries of [[entry,'data-reader.ts'],['data-reader.ts',entry]]){
+    for(const entries of [[both,'both-readers.ts'],['both-readers.ts',both]]){
       const snapshot=graph.describe(entries);
       assert.ok(snapshot.files.includes('data/prod.txt'));assert.ok(snapshot.placingFiles.includes('data/prod.txt'));
-      assert.deepEqual(new Set(snapshot.memberships.map(row=>row.context.entry)),new Set(['<entry>','data-reader.ts']));
+      assert.deepEqual(new Set(snapshot.memberships.map(row=>row.context.entry)),new Set(['<entry>','both-readers.ts']));
     }
     const invalid=fixtureInput(pathToFileURL(join(f.source,'names.ts')),{dataNamespaces:{data:'borrowed'}});
     assert.throws(()=>graph.describe(['data-reader.ts',invalid]),/fixture data namespace is not a declared data input: data \(names.ts\)/);
@@ -838,8 +828,8 @@ test('membership and optional reach never suppress a later actual module edge in
 
 test('root membership keeps unknown source children and the copier explicitly owns its data manifest',t=>{
   const f=fixture(t);
-  f.write('tooling/gate/reader-inputs/main.ts','export const directoryMembership=url=>url;export const dataDirectory=url=>url;');
-  f.write('entry.ts',"import {dataDirectory,directoryMembership} from './tooling/gate/reader-inputs/main.ts';dataDirectory(new URL('./data/',import.meta.url));directoryMembership(new URL('./',import.meta.url));");
+  f.write('tooling/gate/reader-inputs/main.ts','export const directoryCandidates=url=>url;export const dataDirectory=url=>url;');
+  f.write('entry.ts',"import {dataDirectory,directoryCandidates} from './tooling/gate/reader-inputs/main.ts';dataDirectory(new URL('./data/',import.meta.url));directoryCandidates(new URL('./',import.meta.url),[]);");
   f.write('data/case.txt','production');
   for(const args of [['init','--quiet','--initial-branch=main'],['add','.']]){
     const ran=spawnTest('git',gitArguments(args),{cwd:f.source,encoding:'utf8'});assert.equal(ran.status,0,ran.stderr);
@@ -864,7 +854,7 @@ test('metadata-only paths cannot escape through dangling source or destination p
   assert.equal(existsSync(join(outside,'not-created')),false);
   mkdirSync(join(f.source,'nest/data'),{recursive:true});mkdirSync(join(outside,'data'));
   f.write('negative.ts',"import {optionalFile} from './tooling/gate/reader-inputs/main.ts';optionalFile(new URL('./nest/absent.json',import.meta.url));");
-  f.write('names.ts',"import {directoryMembership} from './tooling/gate/reader-inputs/main.ts';directoryMembership(new URL('./nest/data/',import.meta.url));");
+  f.write('names.ts',"import {directoryCandidates} from './tooling/gate/reader-inputs/main.ts';directoryCandidates(new URL('./nest/data/',import.meta.url),[]);");
   symlinkSync(outside,join(f.destination,'nest'));
   assert.throws(()=>copyModuleClosure(['negative.ts'],f.destination,{sourceRoot:f.source}),/fixture optional file ancestor is not an owned directory: .*nest/);
   assert.throws(()=>copyModuleClosure(['names.ts'],f.destination,{sourceRoot:f.source}),/fixture membership ancestor is not an owned directory: .*nest/);
@@ -873,7 +863,7 @@ test('metadata-only paths cannot escape through dangling source or destination p
 
 test('membership refuses unsupported socket children instead of certifying a common other type',t=>{
   const f=metadataFixture(t);
-  f.write('names.ts',"import {directoryMembership} from './tooling/gate/reader-inputs/main.ts';directoryMembership(new URL('./data/',import.meta.url));");
+  f.write('names.ts',"import {directoryCandidates} from './tooling/gate/reader-inputs/main.ts';directoryCandidates(new URL('./data/',import.meta.url),[]);");
   mkdirSync(join(f.source,'data'));
   // A child owns this cwd so a relative bind stays below Unix socket address
   // limits even under the canonical run's long scratch root.
@@ -1053,17 +1043,13 @@ test('every route that declares a Program reaching an installed package names th
   assert.equal(existsSync(join(f.destination,'node_modules')),false,'the installation stays with its own catalog');
 });
 
-test('an unmet installed-package reach is a selection obligation, a materializing refusal, and nothing to an unasked graph',t=>{
+test('an unmet installed-package reach is a materializing refusal, and nothing to an unasked graph',t=>{
   const f=installedReachFixture(t);
-  const describe=(unavailableInputs?:'conservative'|'refuse')=>{const graph=moduleGraph({sourceRoot:f.root,dependencyCatalog:null,...(unavailableInputs?{unavailableInputs}:{})});
+  const describe=(dependencyCatalog:typeof f.trust|null,unavailableInputs?:'refuse')=>{const graph=moduleGraph({sourceRoot:f.root,dependencyCatalog,...(unavailableInputs?{unavailableInputs}:{})});
     try{return graph.describe(['nested.ts']);}finally{graph.close();}};
-  assert.deepEqual(describe('conservative').unavailableInputs,[{kind:'installed-package-reach',reader:'child.ts',context:{entry:'child.ts',dataNamespaces:{}},
-    project:'tsconfig.json',package:'fixture-package@1.0.0',reason:'installation catalog is missing'}]);
-  assert.throws(()=>describe('refuse'),{name:'InstalledPackageReachUnavailable',message:/declared Program tsconfig\.json \(child\.ts\) reaches installed package fixture-package@1\.0\.0; installation catalog is missing$/});
-  const unasked=describe();
-  assert.equal(unasked.unavailableInputs,undefined);assert.ok(unasked.files.includes('main.ts'));
-  const current=moduleGraph({sourceRoot:f.root,dependencyCatalog:f.trust,unavailableInputs:'conservative'});
-  try{assert.equal(current.describe(['nested.ts']).unavailableInputs,undefined,'a current catalog owes nothing');}finally{current.close();}
+  assert.throws(()=>describe(null,'refuse'),{name:'InstalledPackageReachUnavailable',message:/declared Program tsconfig\.json \(child\.ts\) reaches installed package fixture-package@1\.0\.0; installation catalog is missing$/});
+  assert.ok(describe(null).files.includes('main.ts'));
+  assert.ok(describe(f.trust,'refuse').files.includes('main.ts'),'a current catalog owes nothing');
 });
 
 test('closures with no installed-package reach stage unchanged without a catalog',t=>{
@@ -1071,8 +1057,8 @@ test('closures with no installed-package reach stage unchanged without a catalog
   f.put('local/tsconfig.json','{"compilerOptions":{"types":[]},"files":["local.ts"]}');f.put('local/local.ts','export const local=1;');
   f.put('local/reader.ts',"import {projectConfig} from '../tooling/gate/reader-inputs/main.ts';projectConfig(new URL('./tsconfig.json',import.meta.url),'compiled-program');");
   f.put('plain.ts',"import './local/local.ts';");
-  const graph=moduleGraph({sourceRoot:f.root,dependencyCatalog:null,unavailableInputs:'conservative'});
-  try{assert.equal(graph.describe(['local/reader.ts','plain.ts']).unavailableInputs,undefined);}finally{graph.close();}
+  const graph=moduleGraph({sourceRoot:f.root,dependencyCatalog:null,unavailableInputs:'refuse'});
+  try{assert.ok(graph.describe(['local/reader.ts','plain.ts']).files.includes('local/local.ts'));}finally{graph.close();}
   const files=copyModuleClosure(['local/reader.ts','plain.ts'],f.destination,{sourceRoot:f.root,dependencyCatalog:null});
   assert.deepEqual(files,['local/local.ts','local/reader.ts','local/tsconfig.json','package.json','plain.ts','tooling/gate/reader-inputs/main.ts']);
   for(const file of files)assert.deepEqual(readFileSync(join(f.destination,file)),readFileSync(join(f.root,file)));

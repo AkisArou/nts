@@ -28,7 +28,7 @@ function observedGraph(extraExecutable:string[]=[]):InputSnapshot{
   const stagingFiles=[...moduleFiles,'tsconfig.base.json','tooling/conformance/tsconfig.json',
     'tooling/conformance/checking-record-family.ts','runtime/node/input.ts','runtime/web-platform/input.ts','tests/compile-time/input.ts'];
   const files=[...stagingFiles,'runtime/node/inspection.ts','tests/programs/inspection.ts','benchmarks/cases/inspection.ts'];
-  return {files,moduleFiles,stagingFiles,ownedFiles:files,hostFiles:moduleFiles,placingFiles:moduleFiles,
+  return {files,moduleFiles,stagingFiles,ownedFiles:files,placingFiles:moduleFiles,
     directories:[],optionalFiles:[],memberships:[],observations:[],projectMatches:[]};
 }
 

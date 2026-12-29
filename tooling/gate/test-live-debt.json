@@ -121,15 +121,9 @@
   "tooling/gate/measurement.test.ts": {
     "deadline": 1
   },
-  "tooling/gate/owed-range.test.ts": {
-    "deadline": 4
-  },
   "tooling/gate/ranks.test.ts": {
     "live-observation": 3,
     "date": 1
-  },
-  "tooling/gate/run-diagnostics.test.ts": {
-    "live-observation": 2
   },
   "tooling/gate/run-temporary-lifetime.test.ts": {
     "deadline": 1,
@@ -142,9 +136,6 @@
     "date": 2
   },
   "tooling/gate/scopes/departed-drain.test.ts": {
-    "live-observation": 1
-  },
-  "tooling/gate/scopes/departure.test.ts": {
     "live-observation": 1
   },
   "tooling/gate/scopes/step-scope.ts": {
@@ -175,9 +166,6 @@
     "date": 1
   },
   "tooling/landing/run-withdrawal.test.ts": {
-    "live-observation": 1
-  },
-  "tooling/landing/selection-memory.test.ts": {
     "live-observation": 1
   },
   "tooling/landing/verdict-fixture.ts": {

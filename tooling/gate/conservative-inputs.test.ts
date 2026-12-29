@@ -5,7 +5,6 @@ import {test} from 'node:test';
 import {moduleGraph} from './module-closure.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {validateReaderSourceObservations} from './reader-observations.ts';
-import {runtimeRepositoryClaims} from './rust-input-claims.ts';
 import {testScratch} from './test-scratch.ts';
 
 function fixture(t:Parameters<typeof testScratch>[0],path='./types/'){
@@ -40,19 +39,8 @@ test('absent and empty conservative roots never fabricate destination metadata',
   rmSync(join(f.source,'missing'),{recursive:true});assert.throws(()=>copyModuleClosure(['reader.rs'],destination,{sourceRoot:f.source,declarations:f.declarations}),/not portable/);
 });
 
-test('conservative authority stays explicit, operation-aware and inside its owned source root',t=>{
+test('a conservative root refuses a link out of its owned source root',t=>{
   const f=fixture(t);mkdirSync(join(f.source,'types'));writeFileSync(join(f.source,'types/a.d.ts'),'owned');
-  const snapshot=f.describe(),claims=runtimeRepositoryClaims(f.source,snapshot),identity=(path:string)=>({state:'resolved' as const,path:join(f.source,path)});
-  const content={kind:'content' as const,following:'follow' as const};
-  const answer=claims.match(content,identity('types/a.d.ts'));assert.equal(answer.kind,'claimed');
-  assert.ok(answer.kind==='claimed'&&answer.claims.some(row=>row.role==='conservative-directory'&&row.via==='types'));
-  for(const requirement of [{kind:'metadata' as const,query:'stat' as const,following:'follow' as const},{kind:'enumeration' as const,following:'descriptor' as const}])
-    assert.equal(claims.match(requirement,identity('types')).kind,'claimed');
-  assert.equal(claims.match(content,{state:'missing',path:join(f.source,'types/absent'),component:join(f.source,'types/absent'),kind:null}).kind,'claimed');
-  assert.equal(claims.match(content,identity('types/unowned-new-file')).kind,'uncovered');
-  assert.equal(claims.match(content,identity('outside')).kind,'uncovered');
-  assert.equal(claims.match({kind:'unknown',reason:'unknown flags'},identity('types/a.d.ts')).kind,'uncovered');
-  assert.equal(claims.match({kind:'mutation',role:'open',following:'follow',readsContent:true},identity('types/a.d.ts')).kind,'uncovered');
   const foreign=join(f.base,'foreign');writeFileSync(foreign,'foreign');symlinkSync(foreign,join(f.source,'types/link'));
   assert.throws(()=>f.describe(),/refuses symbolic or unsupported/);
 });

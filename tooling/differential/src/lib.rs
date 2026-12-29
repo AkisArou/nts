@@ -43,7 +43,6 @@ use nts_core::hir::facts::Facts;
 use nts_core::hir::{self, HirType};
 use nts_frontend_ts::Frontend;
 
-mod artifact_shadow;
 mod call_activity;
 pub mod case_costs;
 pub mod check_report;
@@ -3056,8 +3055,6 @@ fn run_jvm(
     timeouts: &mut usize,
 ) -> Result<Run> {
     let built = build_jvm(dir, program, sources, testable)?;
-    // The shadow observes this per-call run; a whole program has no such run.
-    let shadow = artifact_shadow::jvm(dir, &built.emitted, &built.jar, &built.cases);
     let execution = case_costs::span("program.total");
     let expected = results(testable);
     let total = expected.len();
@@ -3073,7 +3070,6 @@ fn run_jvm(
         })
     });
     drop(execution);
-    artifact_shadow::finish_jvm(shadow, &run, refused, aborts, *timeouts);
     run
 }
 
@@ -3083,8 +3079,6 @@ fn run_jvm(
 struct JvmBuild {
     classpath: String,
     cases: Utf8PathBuf,
-    emitted: nts_codegen_jvm::Emitted,
-    jar: Utf8PathBuf,
 }
 
 impl JvmBuild {
@@ -3214,8 +3208,6 @@ fn build_jvm(
     Ok(JvmBuild {
         classpath: format!("{dir}:{jar}"),
         cases: cases_path,
-        emitted,
-        jar,
     })
 }
 
@@ -3302,7 +3294,7 @@ fn jvm_heap_flag() -> String {
     format!("-Xmx{MEMORY_MB}m")
 }
 
-/// [`bounded_jvm`]'s flags, which the artifact shadow records as they are.
+/// [`bounded_jvm`]'s flags.
 pub(crate) fn bounded_jvm_flags() -> Vec<String> {
     [
         jvm_heap_flag(),
@@ -3531,7 +3523,6 @@ fn run_node_cases(
     dir: &Utf8Path,
     entry: &Utf8Path,
     cases: &[DriverCase<'_>],
-    sources: &[nts_diagnostics::SourceFile],
     coverage: &oracle_coverage::Coverage,
     emitted: &oracle_emit::Prepared,
 ) -> Result<Run> {
@@ -3542,7 +3533,6 @@ fn run_node_cases(
         dir,
         entry,
         &driver_cases(&format!("file://{absolute}"), cases, Engine::Node),
-        Some(sources),
         coverage,
         emitted,
     )
@@ -3609,16 +3599,12 @@ fn execute_node_driver(
     dir: &Utf8Path,
     entry: &Utf8Path,
     driver_text: &str,
-    sources: Option<&[nts_diagnostics::SourceFile]>,
     coverage: &oracle_coverage::Coverage,
     emitted: &oracle_emit::Prepared,
 ) -> Result<(Run, Option<u64>)> {
-    // The shadow reads the driver the launch writes.
     let launch = NodeLaunch::new(dir, driver_text, emitted)?;
-    let shadow = sources.and_then(|sources| artifact_shadow::oracle(dir, sources, emitted));
     let results_path = launch.results.clone();
     let mut status = serde_json::Value::Null;
-    let mut completion = serde_json::Value::Null;
     let mut resident_peak_bytes = None;
     let result = launch
         .run(entry)
@@ -3642,13 +3628,6 @@ fn execute_node_driver(
             return Err(oracle_coverage::BudgetExceeded { budget: status["budget"].clone(), recorded: coverage.budget.is_some() }.into());
         }
         let measured = oracle_coverage::measured_rows(rows, done, &status, coverage);
-        completion = serde_json::json!({"required":coverage.count,"delivered":delivered,
-            "done":done,"case_key":coverage.key,"measured":measured.is_ok()});
-        if measured.is_err() {
-            completion["raw_results"] = std::fs::read_to_string(&results_path).ok().into();
-            completion["stderr"] = String::from_utf8_lossy(&output.stderr).into_owned().into();
-            completion["stdout"] = String::from_utf8_lossy(&output.stdout).into_owned().into();
-        }
         case_costs::event(serde_json::json!({"event":"oracle.result","required":coverage.count,
             "delivered":delivered,"done":done,"case_key":coverage.key,"status":status,"provisional":true,"snapshot_finalization":"pending","measured":false,"rows_complete":measured.is_ok()}));
         Ok(Run {
@@ -3660,7 +3639,6 @@ fn execute_node_driver(
             incomplete: Vec::new(),
         })
     });
-    artifact_shadow::finish_oracle(shadow, &result, &status, &completion);
     result.map(|run| (run, resident_peak_bytes))
 }
 
@@ -3727,7 +3705,6 @@ pub fn execute_oracle_plan(
         directory,
         entry,
         text("driver")?,
-        None,
         &coverage,
         &prepared,
     ) {

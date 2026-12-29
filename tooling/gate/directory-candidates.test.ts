@@ -5,7 +5,7 @@ import {pathToFileURL} from 'node:url';
 import {test} from 'node:test';
 import {moduleGraph} from './module-closure.ts';
 import {directoryCandidates,type DirectoryCandidate} from './reader-inputs/main.ts';
-import {readerObservationIndex,readerObservationDependency,validateReaderSourceObservations} from './reader-observations.ts';
+import {validateReaderSourceObservations} from './reader-observations.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {testScratch} from './test-scratch.ts';
 
@@ -28,10 +28,6 @@ test('shallow directory candidates keep optional bytes separate from followed me
   assert.ok(snapshot.observations.some(row=>row.observation.kind==='directoryExists'&&row.observation.path===join(f.source,'cases/note.txt')&&row.observation.value===false));
   assert.ok(!snapshot.observations.some(row=>row.observation.path.startsWith(join(f.source,'cases/note.txt')+'/')));
   assert.ok(!snapshot.observations.some(row=>row.observation.kind==='file'||row.observation.kind==='stat'));
-  const tracked=['reader.rs','cases/note.txt','cases/one/meta.json','cases/one/ref.cpp'];
-  const index=readerObservationIndex(f.source,snapshot.observations,tracked);
-  assert.equal(index.affected([{path:'cases/one/ref.cpp',sameMode:true}]).size,0);
-  assert.ok(snapshot.observations.every(row=>!readerObservationDependency(f.source,row)?.bytes));
   validateReaderSourceObservations(snapshot,f.source);
 });
 
@@ -49,9 +45,6 @@ test('path existence distinguishes a directory, absence and dangling or retarget
   writeFileSync(join(f.source,'cases/target'),'target');rmSync(ref);symlinkSync('../target',ref);
   assert.throws(()=>validateReaderSourceObservations(dangling,f.source),/readlink changed|fileExists changed/);
   const linked=f.describe();validateReaderSourceObservations(linked,f.source);
-  const index=readerObservationIndex(f.source,linked.observations,['reader.rs','cases/one/ref.cpp','cases/target']);
-  assert.ok(index.affected([{path:'cases/target',deleted:true}]).size>0);
-  assert.equal(index.affected([{path:'cases/target',sameMode:true}]).size,0);
 });
 
 test('an empty candidate list retains the actual followed directory filter without child bytes',t=>{

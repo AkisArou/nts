@@ -4,7 +4,7 @@
 //   node tooling/census/full.ts <commit>   # any commit on main
 //   node tooling/census/full.ts <commit> --candidate  # explicit pre-landing wide validation
 //
-// A landing runs the core (`WIDE` in tooling/gate/owed.mjs says which steps it
+// A landing runs the core (`wide` in tooling/gate/step-table.mjs says which steps it
 // leaves out and why). This runs the rest -- integrity, the profile, addons,
 // interop, counting, memory, the device and the others -- with `pinned.sh`, at
 // one commit, in a tree and target of their own (`~/.cache/nts-full`), never
@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 
 import { fullPlan, fullEnvironment } from "./full-plan.ts";
 
-import { WIDE } from "../gate/owed.mjs";
+import { WIDE } from "../gate/step-table.mjs";
 import { gateEnvironmentError } from "../gate/environment.ts";
 import { exitAfterOutput } from "../differential/command-entry/main.ts";
 

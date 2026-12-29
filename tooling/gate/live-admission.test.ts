@@ -2105,7 +2105,7 @@ test("a disk wait beside other work in its job pauses nothing: the job's growth 
   writeStarted(l.dir, gate);
   t.after(() => leaveStarted(l.dir, gate.id));
   const inGate = diskPauseHook({ ...l.env, [JOB_ENV]: gate.id }, l.host, line => said.push(line))!;
-  await inGate.refused({ what: "the doctests Rust test build", since: new Date(2000).toISOString() });
+  await inGate.refused({ what: "the frontend Rust test build", since: new Date(2000).toISOString() });
   assert.deepEqual(readDiskPauses(l.dir, gate.id), []);
   assert.match(said.at(-1)!, /gate run landing keeps its growth counted .* a gate run's growth is its steps'/);
 });

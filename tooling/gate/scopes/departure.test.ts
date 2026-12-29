@@ -28,7 +28,6 @@ import {treeRunLockPath} from '../tree-run-lock.ts';
 import {USER_MANAGER_PROBE_MS} from '../user-manager.ts';
 
 type Summary={verdict:string;interrupted:string|null;scope_cleanup:{state:string;reason?:string};
-  diagnostics:{state:string;workersPressure:{observedAt:string;departedAt:string|null}};
   steps:{verdict:string;instrument?:{kind:string}}[]};
 
 function startDepartureUnit(name:string,command:string[],options:{cwd:string;env:NodeJS.ProcessEnv;stdin?:'pipe'}){
@@ -77,7 +76,7 @@ for(const arm of ['normal','standalone','cancel','admitted','unanswered'] as con
   let source=stage(readFileSync(entry,'utf8'),'#!/usr/bin/env node\n',records);
   source=stage(source,startup,generatedJavaScript(`
 if(!setupFailure&&scopes){
- departureRecord('ready.json',{slice:scopes.slice,group:scopes.group,pressure:diagnostics.report().workersPressure,
+ departureRecord('ready.json',{slice:scopes.slice,group:scopes.group,
    inheritedContext:process.env[${JSON.stringify(ENVIRONMENT_CONTEXT)}]!==undefined});
  ${activeStep?'':'await departureWait("leave-startup");'}
 }
@@ -126,7 +125,7 @@ ${listed.stdout.trim()}
 NAMES
 else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
 `);
-  const owned={...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}}),
+  const owned={...gateFixtureMemory(join(own,'observations'),repo),
     NTS_GATE_STEPS:'old-paths',NTS_GATE_SLOTS:'1',CARGO_TARGET_DIR:join(own,'target')};
   // Give the standalone runner a private observation packet while letting
   // run.mjs create its canonical context locally after process startup.
@@ -168,8 +167,7 @@ else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
   assert.deepEqual(placement.stdout.trim().split('\n').sort(),[
     `CPUWeight=${CPU_WEIGHT.agent}`,'KillMode=control-group',`OOMScoreAdjust=${OOM_SCORE.agent}`,`Slice=${RANK_SLICES.agent}`,
   ]);
-  const ready=read('ready.json') as {slice:string;group:string;pressure:{departedAt:string|null};inheritedContext:boolean};
-  assert.ok(ready.pressure);assert.equal(ready.pressure.departedAt,null);
+  const ready=read('ready.json') as {slice:string;group:string;inheritedContext:boolean};
   if(standalone){
     assert.equal(ready.inheritedContext,false);
     const file=receiptFile();assert.ok(file,'run temporary receipt exists before the gate starts its first step');
@@ -202,12 +200,8 @@ else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
   const exit=await closed,summary=JSON.parse(readFileSync(summaryPath,'utf8')) as Summary;
   assert.equal(existsSync(lock),false);
   assert.equal(summary.scope_cleanup.state,activeStep?'error':'complete',summary.scope_cleanup.reason??'gate reported incomplete scope cleanup');
-  assert.equal(summary.diagnostics.state,activeStep?'incomplete':'complete');
-  const finalDiagnostic=JSON.parse(readFileSync(join(run,'diagnostics.jsonl'),'utf8').trimEnd().split('\n').at(-1)!) as {kind:string};
-  assert.equal(finalDiagnostic.kind,'run-diagnostics-complete','the terminal diagnostics record precedes the report');
   if(finishes){
     assert.equal(exit.code,0);assert.equal(summary.verdict,'green');assert.equal(summary.interrupted,null);
-    assert.equal(summary.diagnostics.workersPressure.departedAt,null);
   }else{
     assert.equal(exit.code,143);assert.equal(summary.interrupted,'signal SIGTERM');
     assert.notEqual(summary.verdict,'green');assert.ok(summary.steps.every(step=>step.verdict!=='PASS'));
@@ -221,12 +215,9 @@ else ${activeStep?`exec "${process.execPath}" "${stoppedStep}"`:'exit 0'}; fi
       assert.ok(fault.reason.includes(`no reply within ${USER_MANAGER_PROBE_MS} ms`));
     }else{
       assert.deepEqual(read('cancellation.json'),{replyPublished:true});
-      assert.ok(summary.diagnostics.workersPressure.departedAt);
-      assert.ok(summary.diagnostics.workersPressure.observedAt<=summary.diagnostics.workersPressure.departedAt);
     }
   }
-  t.diagnostic(JSON.stringify({arm,exit,verdict:summary.verdict,interrupted:summary.interrupted,cleanup:summary.scope_cleanup,
-    diagnostics:summary.diagnostics.state,workersPressure:summary.diagnostics.workersPressure}));
+  t.diagnostic(JSON.stringify({arm,exit,verdict:summary.verdict,interrupted:summary.interrupted,cleanup:summary.scope_cleanup}));
   }finally{
     // Drain before testScratch/fixtureEnvironment's teardown hooks can remove
     // files still used by the runner or its temporary backstop's ExecStopPost.
@@ -272,7 +263,7 @@ await import('./departure-records.mjs');
 await new Promise(resolve=>{
  const keep=departureWatch(${JSON.stringify(own)},()=>{});
  process.once('SIGTERM',()=>{departureRecord('reply-held',{reply:{}});keep.close();resolve();});
- departureRecord('ready.json',{group:'owned-group',pressure:{departedAt:null}});
+ departureRecord('ready.json',{group:'owned-group'});
 });
 `));
  const {unit,child,ended,stopped}=startDepartureUnit('departure-publication',
@@ -290,7 +281,7 @@ await new Promise(resolve=>{
    child.stdin!.write('x');
    await waitFor('complete departure publication '+name,()=>existsSync(target),{stopped});
    const value=JSON.parse(readFileSync(target,'utf8'));
-   assert.deepEqual(value,index===0?{group:'owned-group',pressure:{departedAt:null}}:{reply:{}});
+   assert.deepEqual(value,index===0?{group:'owned-group'}:{reply:{}});
    if(index===0)ctl('kill');
   }
   const result=await ended;assert.deepEqual([result.status,result.signal],[0,null],result.stderr);

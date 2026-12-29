@@ -13,7 +13,7 @@ const commit = "a".repeat(40), tree = "b".repeat(40);
 function fixture(t: Parameters<typeof testScratch>[0]) {
   const home = testScratch(t, "landing-verdict"), run = join(home, "run"), contract = fixtureContract();
   mkdirSync(run);
-  const steps = ["build", "tests", "doctests", "interop"];
+  const steps = ["build", "tests", "tooling", "interop"];
   for (const name of steps) writeFileSync(join(run, name + ".log"), name === "tests" ? "pending: new-case is not recorded in results/examples.tsv yet\n" : "");
   const selection: Selection = {
     deferred: [{ step: "examples", why: "after landing" }],
@@ -24,7 +24,7 @@ function fixture(t: Parameters<typeof testScratch>[0]) {
   const ran: Ran = { state: "green", message: "green", run, steps: steps.map(name => ({ name, verdict: "PASS", cpu: 2, wall: 1 })),
     pending: [], refresh: [], wall_s: 2, contract };
   const input = { commit, tree, submission: "c".repeat(40), landing: "fixture-landing", base: "d".repeat(40),
-    selected: { selection, interop: "narrow-project", doctests: "narrow-crate" }, ran };
+    selected: { selection, tooling: { files: ["tooling/a.test.ts"], deferred: [] } }, ran };
   return { home, run, contract, input };
 }
 
@@ -35,22 +35,11 @@ test("receipts preserve actual checked-tip evidence after logs and queue state d
   assert.deepEqual(receipt.steps.find(step => step.outcome.name === "tests")?.notices,
     ["pending: new-case is not recorded in results/examples.tsv yet"]);
   rmSync(f.run, { recursive: true });
-  const result = readLandingVerdict(f.home, commit, tree, f.contract, ["build", "tests", "doctests", "interop", "examples"]);
-  assert.deepEqual(result.reused.map(step => step.outcome.name), ["build", "tests"]);
-  assert.deepEqual(result.execute, ["doctests", "interop", "examples"]);
+  const result = readLandingVerdict(f.home, commit, tree, f.contract, ["build", "tests", "tooling", "interop", "examples"]);
+  assert.deepEqual(result.reused.map(step => step.outcome.name), ["build", "tests", "interop"]);
+  assert.deepEqual(result.execute, ["tooling", "examples"]);
   assert.equal(result.reason, undefined);
   assert.equal(readLandingVerdict(f.home, f.input.submission, tree, f.contract, ["tests"]).receipt, undefined);
-});
-
-test('portable receipts retain detached endpoint record decisions without changing step reuse',t=>{
-  const f=fixture(t),rustRecords=[{revision:commit,decision:{record:'stale-live' as const,reason:'source key changed; canonical live projection',blob:null}}];
-  const receipt=writeLandingVerdict(f.home,{...f.input,selected:{...f.input.selected,rustRecords}})!;
-  rustRecords[0]!.decision.reason='caller mutation';
-  assert.equal(receipt.rustRecords![0]!.decision.reason,'source key changed; canonical live projection');
-  const result=readLandingVerdict(f.home,commit,tree,f.contract,['build','tests']);
-  assert.deepEqual(result.receipt!.rustRecords,receipt.rustRecords);assert.deepEqual(result.execute,[]);
-  writeFileSync(verdictPath(f.home,commit),JSON.stringify({...receipt,rustRecords:[{revision:commit,decision:{record:'trusted',reason:'forged',blob:null}}]}));
-  assert.deepEqual(readLandingVerdict(f.home,commit,tree,f.contract,['tests']).execute,['tests']);
 });
 
 test("missing, malformed and incompatible receipts execute every requested step", t => {
@@ -86,7 +75,6 @@ test("missing, malformed and incompatible receipts execute every requested step"
 
 test("a whole step's accepted skip and platform findings remain visible", t => {
   const f = fixture(t);
-  f.input.selected.interop = "";
   f.input.ran.steps.find(step => step.name === "interop")!.verdict = "SKIPPED";
   f.input.ran.steps.find(step => step.name === "interop")!.accepted = true;
   writeFileSync(join(f.run, "interop.log"), "SKIP windows-toolchain\n");

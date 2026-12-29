@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { createRequire } from "node:module";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CaseBudgetError, completedStep, DIAGNOSTIC_ONLY_PREFIX, firstLocatedDiagnostic, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument, stepVerdictText } from "./step-result.ts";
+import { CaseBudgetError, completedStep, DIAGNOSTIC_ONLY_PREFIX, firstLocatedDiagnostic, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishToolingFailure, readStepInstrument, stepVerdictText } from "./step-result.ts";
 import { memoryDisposition, caseBudgetMessage } from "../census/worker-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 import { UserBusUnreachableError } from "./user-manager.ts";
@@ -123,8 +123,8 @@ if(process.argv[2]==='metadata'){
   const staged = join(root, entry);
   const source = readFileSync(staged, "utf8");
   const oldFilter = 'firstOut.split("\\n").filter(line => /^(error|NOT MEASURED|warning: unused|test .* FAILED|failures:|---- |test result:)/.test(line)).slice(0, 60).join("\\n")';
-  assert.ok(source.includes("cargoFailureReport(firstOut, true)"));
-  writeFileSync(staged, source.replace("cargoFailureReport(firstOut, true)", oldFilter));
+  assert.ok(source.includes("cargoFailureReport(firstOut)"));
+  writeFileSync(staged, source.replace("cargoFailureReport(firstOut)", oldFilter));
   const control = run(messages);
   assert.doesNotMatch(control.log, /fixture_missing|No space left on device/);
   assert.ok(control.log.split("\n").every(line => !line.startsWith(DIAGNOSTIC_ONLY_PREFIX)));
@@ -278,22 +278,13 @@ test("instrument records bind the step and attempt, and intermediate workers can
   assert.throws(() => readStepInstrument(path, "outcomes", "one"));
 });
 
-test("a selector infrastructure error is typed while a policy error stays an ordinary failure",t=>{
-  const directory=testScratch(t,"step-result-selector");
-  const path=join(directory,"result.json"),env={NTS_GATE_STEP_RESULT:path,NTS_GATE_STEP:"tooling",NTS_GATE_STEP_ATTEMPT:"one"};
-  publishSelectorFailure(new Error("broken rule self-check"),env);assert.equal(readStepInstrument(path,"tooling","one"),undefined);
-  const error=Object.assign(new Error("cargo metadata --no-deps --offline: missing toolchain"),{code:"NTS_SELECTION_INFRASTRUCTURE"});
-  publishSelectorFailure(error,env);const result=readStepInstrument(path,"tooling","one")!;
-  assert.equal(result.verdict,"INSTRUMENT");assert.equal(result.kind,"selector-setup");assert.match(result.reason,/cargo metadata/);
-});
-
-
-test("the real selector preload publishes its infrastructure error before the command exits",t=>{
+test("the real preload publishes an uncaught pressure error before the command exits",t=>{
   const directory=testScratch(t,"step-result-preload");
   const path=join(directory,"result.json");
-  const result=spawnTest(process.execPath,["--import",new URL("./step-result.ts",import.meta.url).href,"--input-type=module","-e",`throw Object.assign(new Error('cargo metadata setup control'),{code:'NTS_SELECTION_INFRASTRUCTURE'});`],{encoding:"utf8",env:{...fixtureEnvironment(t),NTS_GATE_STEP_RESULT:path,NTS_GATE_STEP:"tooling",NTS_GATE_STEP_ATTEMPT:"preload"}});
-  assert.notEqual(result.status,0);assert.match(result.stderr,/cargo metadata setup control/);
-  assert.equal(readStepInstrument(path,"tooling","preload")?.kind,"selector-setup");
+  const module=new URL("./step-result.ts",import.meta.url).href;
+  const result=spawnTest(process.execPath,["--import",module,"--input-type=module","-e",`throw new (await import(${JSON.stringify(module)})).PressureError('pressure control');`],{encoding:"utf8",env:{...fixtureEnvironment(t),NTS_GATE_STEP_RESULT:path,NTS_GATE_STEP:"tooling",NTS_GATE_STEP_ATTEMPT:"preload"}});
+  assert.notEqual(result.status,0);assert.match(result.stderr,/pressure control/);
+  assert.equal(readStepInstrument(path,"tooling","preload")?.kind,"memory-pressure");
 });
 
 

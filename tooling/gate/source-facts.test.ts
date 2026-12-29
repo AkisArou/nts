@@ -7,9 +7,9 @@ import {OracleFilesystem} from '../differential/oracle-filesystem.ts';
 
 const {API}=createRequire(import.meta.url)('typescript/sync') as typeof import('typescript/sync');
 
-test('owned installation and Cargo populations share the factory table and retain root URLs',()=>{
+test('owned installation populations share the factory table and retain root URLs',()=>{
   const api=new API();
-  try{for(const [factory,kind]of [['installationInputs','installation-inputs'],['cargoInputs','cargo-inputs'],['dependencySourceInputs','dependency-source-inputs'],['installationStatusInputs','installation-status-inputs']]){
+  try{for(const [factory,kind]of [['installationInputs','installation-inputs'],['dependencySourceInputs','dependency-source-inputs'],['installationStatusInputs','installation-status-inputs']]){
     const source=`import {${factory} as own} from './reader-inputs/main.ts';own(new URL('../..',import.meta.url));`;
     const lease=api.createSourceFile('tooling/gate/reader.ts',source);
     try{assert.deepEqual(new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations().assets,[{kind,path:'../..'}]);}finally{lease.dispose();}
@@ -17,21 +17,6 @@ test('owned installation and Cargo populations share the factory table and retai
     const foreign=api.createSourceFile('tooling/gate/reader.ts',wrong);
     try{assert.deepEqual(new SourceFacts('tooling/gate/reader.ts',wrong,foreign.sourceFile).moduleDeclarations().assets,[{kind:'module',path:'./source/'}]);}finally{foreign.dispose();}
   }}finally{api.close();}
-});
-
-test('generated project declarations retain literal include recipes through lexical factory bindings',()=>{
-  const api=new API();
-  try{
-    for(const include of ['directory','typescript-tree']){
-      const source="import {generatedProject as generated} from './reader-inputs/main.ts';generated(new URL('./base.json',import.meta.url),'./case/',"+JSON.stringify(include)+",'compiled-program');";
-      const lease=api.createSourceFile('tooling/gate/reader.ts',source);
-      try{assert.deepEqual(new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations().assets,[{kind:'generated-project',role:'compiled-program',path:'./base.json',directory:'./case/',include}]);}finally{lease.dispose();}
-    }
-    for(const argumentsText of ["new URL('./base.json',import.meta.url),'./case/'","new URL('./base.json',import.meta.url),directory,'directory'","new URL('./base.json',import.meta.url),'./case/','unknown'","new URL('./',import.meta.url),'./case/','directory'"]){
-      const source="import {generatedProject} from './reader-inputs/main.ts';generatedProject("+argumentsText+",'compiled-program');",lease=api.createSourceFile('tooling/gate/reader.ts',source);
-      try{assert.throws(()=>new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations(),/generated[Pp]roject|generated project/);}finally{lease.dispose();}
-    }
-  }finally{api.close();}
 });
 
 test('runtime edges exclude erased clauses and retain named type side effects and mixed imports',()=>{
@@ -177,28 +162,25 @@ function shadow(bytes:Function){bytes(new URL('./parameter.ts',import.meta.url))
   }finally{lease.dispose();api.close();}
 });
 
-test('optional files and membership keep lexical ownership, with explicit root membership only',()=>{
-  const api=new API(),source=`import {optionalFile as candidate,directoryMembership as names} from './reader-inputs/main.ts';
+test('optional files keep lexical ownership',()=>{
+  const api=new API(),source=`import {optionalFile as candidate} from './reader-inputs/main.ts';
 import * as input from './reader-inputs/main.ts';
-import {directoryMembership as lookalike} from './lookalike.ts';
+import {optionalFile as lookalike} from './lookalike.ts';
 const alias=candidate;
 candidate(new URL('./candidate.json',import.meta.url));alias(new URL('./alias.json',import.meta.url));
 input.optionalFile(new URL('./namespace.json',import.meta.url));
-names(new URL('./',import.meta.url));input.directoryMembership(new URL('../..',import.meta.url));
 new URL('./',import.meta.url);lookalike(new URL('./',import.meta.url));
-function shadow(names:Function){names(new URL('./',import.meta.url));}
 function other(candidate:Function){candidate(new URL('./ordinary.json',import.meta.url));}`;
   const lease=api.createSourceFile('tooling/gate/reader.ts',source);
   try{
     assert.deepEqual(new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations().assets,
-      [...['candidate','alias','namespace'].map(name=>({path:'./'+name+'.json',kind:'optional-file'})),
-        {path:'./',kind:'membership'},{path:'../..',kind:'membership'},{path:'./ordinary.json',kind:'module'}]);
+      [...['candidate','alias','namespace'].map(name=>({path:'./'+name+'.json',kind:'optional-file'})),{path:'./ordinary.json',kind:'module'}]);
   }finally{lease.dispose();api.close();}
 });
 
 test('invalid metadata factory arguments cannot turn a root anchor into a module population',()=>{
   const api=new API();
-  try{for(const [factory,path]of [['directoryMembership','./'],['optionalFile','./candidate.json']]){
+  try{for(const [factory,path]of [['conservativeDirectory','./'],['optionalFile','./candidate.json']]){
     const source=`import {${factory}} from './reader-inputs/main.ts';${factory}(new URL('${path}',import.meta.url),{});`;
     const lease=api.createSourceFile('tooling/gate/reader.ts',source);
     try{assert.throws(()=>new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations(),/needs exactly one URL input/);}
@@ -298,12 +280,12 @@ test('explicit config and mixed data roles are literal declarations of the same 
 test('project collection factories use literal lexical selections and preserve root arity refusals',()=>{
   const api=new API();
   try{
-    const source="import {projectCatalogue as catalogue,projectMembers as members} from './reader-inputs/main.ts';catalogue(new URL('./projects.tsv',import.meta.url),'./cases/','compiled-program');members(new URL('./',import.meta.url),'chosen-','compiled-program');members(new URL('./projects/',import.meta.url),'','compiled-program',{optional:true});members(new URL('./cases/',import.meta.url),'','compiled-program',{member:'case.ts',defaultConfig:'../../tsconfig.fixtures.json',include:'directory'});";
+    const source="import {projectMembers as members} from './reader-inputs/main.ts';members(new URL('./',import.meta.url),'chosen-','compiled-program');members(new URL('./projects/',import.meta.url),'','compiled-program',{optional:true});members(new URL('./cases/',import.meta.url),'','compiled-program',{member:'case.ts',defaultConfig:'../../tsconfig.fixtures.json',include:'directory'});";
     const lease=api.createSourceFile('tooling/gate/reader.ts',source);
     try{assert.deepEqual(new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations().assets,
-      [{kind:'project-catalogue',role:'compiled-program',path:'./projects.tsv',directory:'./cases/'},{kind:'project-members',role:'compiled-program',path:'./',prefix:'chosen-'},{kind:'project-members',role:'compiled-program',path:'./projects/',prefix:'',optional:true},{kind:'project-members',role:'compiled-program',path:'./cases/',prefix:'',member:'case.ts',defaultConfig:'../../tsconfig.fixtures.json',include:'directory'}]);}finally{lease.dispose();}
-    for(const call of ["projectMembers(new URL('./',import.meta.url),'compiled-program')","projectMembers(new URL('./',import.meta.url),prefix,'compiled-program')","projectMembers(new URL('./',import.meta.url),'../escape','compiled-program')","projectCatalogue(new URL('./projects.tsv',import.meta.url),directory,'compiled-program')","projectMembers(new URL('./',import.meta.url),'','compiled-program',options)","projectMembers(new URL('./',import.meta.url),'','compiled-program',{optional:false})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{optional:true,extra:true})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{member:'case.ts',defaultConfig:config,include:'directory'})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{member:'../case.ts',defaultConfig:'./base.json',include:'directory'})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{member:'case.ts',defaultConfig:'./base.json',include:'other'})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{optional:true,member:'case.ts',defaultConfig:'./base.json',include:'directory'})"]){
-      const text="import {projectCatalogue,projectMembers} from './reader-inputs/main.ts';"+call;
+      [{kind:'project-members',role:'compiled-program',path:'./',prefix:'chosen-'},{kind:'project-members',role:'compiled-program',path:'./projects/',prefix:'',optional:true},{kind:'project-members',role:'compiled-program',path:'./cases/',prefix:'',member:'case.ts',defaultConfig:'../../tsconfig.fixtures.json',include:'directory'}]);}finally{lease.dispose();}
+    for(const call of ["projectMembers(new URL('./',import.meta.url),'compiled-program')","projectMembers(new URL('./',import.meta.url),prefix,'compiled-program')","projectMembers(new URL('./',import.meta.url),'../escape','compiled-program')","projectMembers(new URL('./',import.meta.url),'','compiled-program',options)","projectMembers(new URL('./',import.meta.url),'','compiled-program',{optional:false})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{optional:true,extra:true})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{member:'case.ts',defaultConfig:config,include:'directory'})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{member:'../case.ts',defaultConfig:'./base.json',include:'directory'})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{member:'case.ts',defaultConfig:'./base.json',include:'other'})","projectMembers(new URL('./',import.meta.url),'','compiled-program',{optional:true,member:'case.ts',defaultConfig:'./base.json',include:'directory'})"]){
+      const text="import {projectMembers} from './reader-inputs/main.ts';"+call;
       const lease=api.createSourceFile('tooling/gate/reader.ts',text);
       try{assert.throws(()=>new SourceFacts('tooling/gate/reader.ts',text,lease.sourceFile).moduleDeclarations(),/literal/);}finally{lease.dispose();}
     }
@@ -327,17 +309,6 @@ test('shallow directory candidate factories require complete literal rows even a
   }finally{api.close();}
 });
 
-test('optional module entries retain literal lexical factory ownership and arity',()=>{
-  const api=new API();
-  try{
-    const parse=(source:string)=>{const lease=api.createSourceFile('tooling/gate/reader.ts',source);try{return new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations().assets;}finally{lease.dispose();}};
-    assert.deepEqual(parse("import {optionalModule as entry} from './reader-inputs/main.ts';entry(new URL('./driver.mjs',import.meta.url));"),[{kind:'optional-module',path:'./driver.mjs'}]);
-    assert.deepEqual(parse("function entry(url:URL){return url;}entry(new URL('./driver.mjs',import.meta.url));"),[{kind:'module',path:'./driver.mjs'}]);
-    for(const call of ["entry(new URL('./',import.meta.url))","entry(new URL('./driver.mjs',import.meta.url),{})"])
-      assert.throws(()=>parse("import {optionalModule as entry} from './reader-inputs/main.ts';"+call),/needs/);
-  }finally{api.close();}
-});
-
 test('conservative directory factories retain explicit root ownership and refuse invalid arity',()=>{
   const api=new API();
   try{
@@ -347,31 +318,12 @@ test('conservative directory factories retain explicit root ownership and refuse
   }finally{api.close();}
 });
 
-test('ordered project alternatives are literal declarations of the same reader owner',()=>{
-  const api=new API();
-  try{
-    const source="import {projectChoice as choose} from './reader-inputs/main.ts';choose(new URL('./first.json',import.meta.url),['../fallback.json'],'compiled-program');";
-    const lease=api.createSourceFile('tooling/gate/reader.ts',source);
-    try{assert.deepEqual(new SourceFacts('tooling/gate/reader.ts',source,lease.sourceFile).moduleDeclarations().assets,
-      [{kind:'project-choice',role:'compiled-program',path:'./first.json',alternatives:['../fallback.json']}]);}finally{lease.dispose();}
-    for(const values of ['choices','[...choices]','[choice]',"['file:///outside.json']"]){
-      const text="import {projectChoice} from './reader-inputs/main.ts';projectChoice(new URL('./first.json',import.meta.url),"+values+",'compiled-program');";
-      const lease=api.createSourceFile('tooling/gate/reader.ts',text);
-      try{assert.throws(()=>new SourceFacts('tooling/gate/reader.ts',text,lease.sourceFile).moduleDeclarations(),/literal/);}finally{lease.dispose();}
-    }
-  }finally{api.close();}
-});
-
-
 test('every project factory requires its literal execution role without a default',()=>{
   const api=new API();
   try{
     for(const [factory,args]of [
       ['projectConfig',"new URL('./tsconfig.json',import.meta.url)"],
-      ['projectChoice',"new URL('./tsconfig.json',import.meta.url),[]"],
-      ['projectCatalogue',"new URL('./cases.tsv',import.meta.url),'./cases/'"],
       ['projectMembers',"new URL('./cases/',import.meta.url),''"],
-      ['generatedProject',"new URL('./base.json',import.meta.url),'./case/','directory'"],
     ])for(const suffix of ['',',undefined',",'unowned-role'"]){
       const source=`import {${factory}} from './reader-inputs/main.ts';${factory}(${args}${suffix});`;
       const lease=api.createSourceFile('tooling/gate/reader.ts',source);

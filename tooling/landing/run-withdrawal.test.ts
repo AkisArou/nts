@@ -83,7 +83,7 @@ test('withdrawal reaches a running gate and requires its scope drain before the 
     abort.abort(new WithdrawalRequested('running-gate'));
     const ran=await pending;assert.equal(ran.state,'cancelled',ran.message);
     const summary=JSON.parse(readFileSync(join(f.run,'summary.json'),'utf8'));
-    assert.equal(summary.scope_cleanup.state,'complete');assert.equal(summary.diagnostics.state,'complete');
+    assert.equal(summary.scope_cleanup.state,'complete');
     assert.equal(existsSync(join(f.tree,'target/gate-scope-owner.json')),false);
     assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   }finally{abort.abort(new WithdrawalRequested('cleanup'));await pending;}

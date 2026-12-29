@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 import type {Node,CallExpression,NewExpression,VariableDeclaration,ImportDeclaration,BindingName} from 'typescript/ast';
 import {shellCommands,type ShellCommands} from './shell-commands.ts';
 import {posix} from 'node:path';
-import {fixtureNamespaces,moduleMemberName,projectCatalogue,projectRole,relativeProjectInput,projectMemberPrefix,projectMemberOptions,directoryCandidates,type DirectoryCandidate,type ModuleDeclarations,type ReaderInput,type DataNamespaces,type InputKind} from './reader-inputs/main.ts';
+import {fixtureNamespaces,moduleMemberName,projectRole,projectMemberPrefix,projectMemberOptions,directoryCandidates,type DirectoryCandidate,type ModuleDeclarations,type ReaderInput,type DataNamespaces,type InputKind} from './reader-inputs/main.ts';
 
 const INPUT_OWNER='tooling/gate/reader-inputs/main.ts';
 const READER_FACTORIES:Readonly<Record<string,{owner:string;kind:InputKind}>>={
@@ -14,18 +14,12 @@ const READER_FACTORIES:Readonly<Record<string,{owner:string;kind:InputKind}>>={
   conservativeDirectory:{owner:INPUT_OWNER,kind:'conservative'},
   fileInput:{owner:INPUT_OWNER,kind:'file'},
   optionalFile:{owner:INPUT_OWNER,kind:'optional-file'},
-  optionalModule:{owner:INPUT_OWNER,kind:'optional-module'},
-  directoryMembership:{owner:INPUT_OWNER,kind:'membership'},
   directoryCandidates:{owner:INPUT_OWNER,kind:'directory-candidates'},
   projectConfig:{owner:INPUT_OWNER,kind:'project-config'},
-  projectChoice:{owner:INPUT_OWNER,kind:'project-choice'},
-  projectCatalogue:{owner:INPUT_OWNER,kind:'project-catalogue'},
   projectMembers:{owner:INPUT_OWNER,kind:'project-members'},
-  generatedProject:{owner:INPUT_OWNER,kind:'generated-project'},
   fixtureInput:{owner:INPUT_OWNER,kind:'fixture'},
   moduleMembers:{owner:INPUT_OWNER,kind:'members'},
   installationInputs:{owner:INPUT_OWNER,kind:'installation-inputs'},
-  cargoInputs:{owner:INPUT_OWNER,kind:'cargo-inputs'},
   dependencySourceInputs:{owner:INPUT_OWNER,kind:'dependency-source-inputs'},
   installationStatusInputs:{owner:INPUT_OWNER,kind:'installation-status-inputs'},
   acceptedRevisionData:{owner:'tooling/gate/accepted-revision-data.ts',kind:'accepted-revision'},
@@ -63,7 +57,7 @@ export class SourceFacts {
   private readonly callOrders:number[]=[];
   private readonly lines=[0];
   private ambientAliases:Map<string,string>|undefined;
-  private moduleEdges:{all:string[];host:string[];local:string[]}|undefined;
+  private moduleEdges:{runtime:string[];local:string[]}|undefined;
 
   readerFactory(expression:Node):{name:string;kind:InputKind}|undefined{
     const match=/^(\.{1,2}\/.*)\.([A-Za-z_]\w*)$/.exec(this.name(expression));
@@ -209,9 +203,9 @@ export class SourceFacts {
     }
     return name(node);
   }
-  private moduleImports():{all:string[];host:string[];local:string[]}{
+  private moduleImports():{runtime:string[];local:string[]}{
     if(this.moduleEdges)return this.moduleEdges;
-    const ast=this.ast,all:string[]=[],host:string[]=[],local:string[]=[];
+    const ast=this.ast,runtime:string[]=[],local:string[]=[];
     for(const node of [...this.imports,...this.ofKind(ast.SyntaxKind.ExportDeclaration),...this.ofKind(ast.SyntaxKind.ImportEqualsDeclaration),...this.calls]){
       const specifier=ast.isImportDeclaration(node)||ast.isExportDeclaration(node)?node.moduleSpecifier
         :ast.isImportEqualsDeclaration(node)&&ast.isExternalModuleReference(node.moduleReference)?node.moduleReference.expression
@@ -220,16 +214,16 @@ export class SourceFacts {
       local.push(specifier.text);
       const typeOnly=ast.isImportDeclaration(node)?node.importClause?.phaseModifier===ast.SyntaxKind.TypeKeyword
         :(ast.isExportDeclaration(node)||ast.isImportEqualsDeclaration(node))&&node.isTypeOnly;
-      if(!typeOnly){all.push(specifier.text);host.push(specifier.text);}
+      if(!typeOnly)runtime.push(specifier.text);
     }
     for(const node of this.ofKind(ast.SyntaxKind.ImportType))if(ast.isImportTypeNode(node)&&ast.isLiteralTypeNode(node.argument)&&ast.isStringLiteralLikeNode(node.argument.literal)){
       const specifier=node.argument.literal.text;if(/^\.\.?\//.test(specifier))local.push(specifier);
     }
-    return this.moduleEdges={all,host,local};
+    return this.moduleEdges={runtime,local};
   }
   /** Clause-level type imports are erased. Named type specifiers retain the
    * side-effect import produced by Node's verbatim module stripping. */
-  hostModuleImports():string[]{return [...this.moduleImports().host];}
+  hostModuleImports():string[]{return [...this.moduleImports().runtime];}
   /** Relative source edges needed to reproduce a fixture's local type inputs.
    * Package resolution and runtime reader assets keep their separate owners. */
   localTypeImports():string[]{
@@ -240,7 +234,7 @@ export class SourceFacts {
     return [...new Set(local)];
   }
   moduleDeclarations():ModuleDeclarations{
-    const ast=this.ast,imports=[...this.moduleImports().all],assets:ReaderInput[]=[];
+    const ast=this.ast,imports=[...this.moduleImports().runtime],assets:ReaderInput[]=[];
     const fixtureGrants=(node:Node|undefined):DataNamespaces=>{
       const fail=():never=>{throw Error('fixtureInput needs literal dataNamespaces owners: '+this.file);};
       if(!node||!ast.isObjectLiteralExpression(node)||node.properties.length!==1)return fail();
@@ -264,10 +258,9 @@ export class SourceFacts {
         const parent=this.parents.get(node);
         const factory=parent&&ast.isCallExpression(parent)&&parent.arguments[0]===node?this.readerFactory(parent.expression):undefined;
         const owner=!!factory;
-        if(owner&&['generatedProject','optionalModule'].includes(factory!.name)&&!literal.text.split('/').some(segment=>segment!==''&&segment!=='.'&&segment!=='..'))throw Error(factory!.name+' needs a file URL: '+this.file);
         if(!literal.text.split('/').some(segment=>segment!==''&&segment!=='.'&&segment!=='..')
-          &&!(owner&&['directoryMembership','projectMembers','directoryCandidates','conservativeDirectory','installationInputs','cargoInputs','dependencySourceInputs','installationStatusInputs'].includes(factory!.name)))continue;
-        if(owner&&['optionalFile','optionalModule','directoryMembership','conservativeDirectory','acceptedRevisionData','installationInputs','cargoInputs','dependencySourceInputs','installationStatusInputs'].includes(factory!.name)
+          &&!(owner&&['projectMembers','directoryCandidates','conservativeDirectory','installationInputs','dependencySourceInputs','installationStatusInputs'].includes(factory!.name)))continue;
+        if(owner&&['optionalFile','conservativeDirectory','acceptedRevisionData','installationInputs','dependencySourceInputs','installationStatusInputs'].includes(factory!.name)
           &&(!parent||!ast.isCallExpression(parent)||parent.arguments.length!==1))
           throw Error(factory!.name+' needs exactly one URL input: '+this.file);
         const role=(index:number)=>{
@@ -295,40 +288,23 @@ export class SourceFacts {
         }else if(owner&&factory!.name==='fixtureInput'){
           if(!parent||!ast.isCallExpression(parent)||parent.arguments.length!==2)throw Error('fixtureInput needs an entry and namespace owners: '+this.file);
           assets.push({path:literal.text,kind:'fixture',dataNamespaces:fixtureGrants(parent.arguments[1])});
-        }else if(owner&&factory!.name==='projectChoice'){
-          const alternatives=parent&&ast.isCallExpression(parent)&&parent.arguments.length===3?parent.arguments[1]:undefined;
-          if(!alternatives||!ast.isArrayLiteralExpression(alternatives)||alternatives.elements.some(node=>!ast.isStringLiteral(node)))
-            throw Error('projectChoice needs one URL and literal relative alternatives: '+this.file);
-          assets.push({path:literal.text,kind:'project-choice',role:role(2),alternatives:alternatives.elements.map(node=>relativeProjectInput((node as import('typescript/ast').StringLiteral).text))});
-        }else if(owner&&factory!.name==='generatedProject'){
-          if(!parent||!ast.isCallExpression(parent)||parent.arguments.length!==4||!parent.arguments[1]||!parent.arguments[2]
-            ||!ast.isStringLiteral(parent.arguments[1])||!ast.isStringLiteral(parent.arguments[2]))throw Error('generatedProject needs a config URL, literal directory and include recipe: '+this.file);
-          const include=parent.arguments[2].text;if(include!=='directory'&&include!=='typescript-tree')throw Error('unsupported generated project include recipe: '+this.file);
-          assets.push({path:literal.text,kind:'generated-project',role:role(3),directory:relativeProjectInput(parent.arguments[1].text),include});
-        }else if(owner&&['projectCatalogue','projectMembers'].includes(factory!.name)){
+        }else if(owner&&factory!.name==='projectMembers'){
           if(!parent||!ast.isCallExpression(parent)||![3,4].includes(parent.arguments.length)||!parent.arguments[1]||!ast.isStringLiteral(parent.arguments[1]))
-            throw Error(factory!.name+' needs one URL and a literal selection: '+this.file);
-          const selection=parent.arguments[1].text;
-          if(factory!.name==='projectMembers'){
-            let options:Record<string,unknown>|undefined;
-            if(parent.arguments.length===4){
-              const supplied=parent.arguments[3];
-              if(!supplied||!ast.isObjectLiteralExpression(supplied))throw Error('projectMembers options must be literal: '+this.file);
-              options={};
-              for(const property of supplied.properties){
-                if(!ast.isPropertyAssignment(property)||!(ast.isIdentifier(property.name)||ast.isStringLiteral(property.name))
-                  ||Object.hasOwn(options,property.name.text))throw Error('projectMembers options must be unique literal properties: '+this.file);
-                const value=property.initializer;
-                if(!ast.isStringLiteral(value)&&value.kind!==ast.SyntaxKind.TrueKeyword)throw Error('projectMembers options must be literal: '+this.file);
-                options[property.name.text]=ast.isStringLiteral(value)?value.text:true;
-              }
+            throw Error('projectMembers needs one URL and a literal selection: '+this.file);
+          let options:Record<string,unknown>|undefined;
+          if(parent.arguments.length===4){
+            const supplied=parent.arguments[3];
+            if(!supplied||!ast.isObjectLiteralExpression(supplied))throw Error('projectMembers options must be literal: '+this.file);
+            options={};
+            for(const property of supplied.properties){
+              if(!ast.isPropertyAssignment(property)||!(ast.isIdentifier(property.name)||ast.isStringLiteral(property.name))
+                ||Object.hasOwn(options,property.name.text))throw Error('projectMembers options must be unique literal properties: '+this.file);
+              const value=property.initializer;
+              if(!ast.isStringLiteral(value)&&value.kind!==ast.SyntaxKind.TrueKeyword)throw Error('projectMembers options must be literal: '+this.file);
+              options[property.name.text]=ast.isStringLiteral(value)?value.text:true;
             }
-            assets.push({path:literal.text,kind:'project-members',role:role(2),prefix:projectMemberPrefix(selection),...projectMemberOptions(options)});
-          }else{
-            if(parent.arguments.length!==3)throw Error('projectCatalogue needs a URL, selection and literal role: '+this.file);
-            projectCatalogue(new URL('file:///catalogue.tsv'),selection,role(2));
-            assets.push({path:literal.text,kind:'project-catalogue',role:role(2),directory:selection});
           }
+          assets.push({path:literal.text,kind:'project-members',role:role(2),prefix:projectMemberPrefix(parent.arguments[1].text),...projectMemberOptions(options)});
         }else if(owner&&factory!.name==='moduleMembers'){
           if(!parent||!ast.isCallExpression(parent)||![2,3].includes(parent.arguments.length)||!parent.arguments[1]||!ast.isStringLiteral(parent.arguments[1]))
             throw Error('moduleMembers needs a directory and literal member name: '+this.file);

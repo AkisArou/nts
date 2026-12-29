@@ -210,7 +210,6 @@ export async function summarizeCosts(root: string, events: Observation[], steps:
   let checks: Check[] = [];
   try { checks = await readChecks(root, errors); } catch (e) { errors.push(`reading case costs: ${(e as Error).message}`); }
   const aggregates: Record<string, unknown>[] = [];
-  const shadows: Record<string, unknown>[] = [];
   const reuse: Record<string, unknown>[] = [];
   try {
     for (const name of readdirSync(root).filter(n => /^aggregate-\d+-\d+\.jsonl$/.test(n))) {
@@ -223,17 +222,6 @@ export async function summarizeCosts(root: string, events: Observation[], steps:
       }
     }
   } catch (e) { errors.push(`reading aggregate costs: ${(e as Error).message}`); }
-  try {
-    for (const name of readdirSync(root).filter(n => /^shadow-\d+-\d+\.jsonl$/.test(n))) {
-      for (const line of readFileSync(join(root, name), "utf8").split("\n").filter(Boolean)) {
-        try {
-          const row = JSON.parse(line);
-          if (row.event === "artifact.shadow" && typeof row.step === "string") shadows.push(row);
-          else errors.push(`invalid shadow observation: ${name}`);
-        } catch { errors.push(`partial JSON: ${name}`); }
-      }
-    }
-  } catch (e) { errors.push(`reading artifact shadows: ${(e as Error).message}`); }
   try {
     for (const name of readdirSync(root).filter(n => /^reuse-\d+-\d+\.jsonl$/.test(n))) {
       for (const line of readFileSync(join(root, name), "utf8").split("\n").filter(Boolean)) {
@@ -277,8 +265,6 @@ export async function summarizeCosts(root: string, events: Observation[], steps:
       cgroup: row.cgroup, scope_budget_bytes: peakRss(row.scope_budget_bytes), peak_bytes: peakRss(row.peak_bytes),
     }));
     const peaks = scopes.flatMap(row => row.peak_bytes === null ? [] : [row.peak_bytes]);
-    const shadowRows = shadows.filter(row => row.step === step.name);
-    const shadowKinds = [...new Set(shadowRows.map(row => String(row.kind)))];
     const reuseRows = reuse.filter(row => row.step === step.name);
     const cpuValues = (field: string) => reuseRows.flatMap(row => typeof row[field] === "number" && Number.isFinite(row[field]) && (row[field] as number) >= 0 ? [row[field] as number] : []);
     byStep[step.name] = {
@@ -286,19 +272,8 @@ export async function summarizeCosts(root: string, events: Observation[], steps:
         step.cpu_measure==='cgroup-v2-scope-v1'?step.cpu:undefined,tokens.filter(token=>token.grant!==undefined).map(token=>token.project))}:{}),
       artifact_reuse: { fresh_runs: reuseRows.filter(row => row.status === "fresh").length,
         skipped_runs: reuseRows.filter(row => row.status === "reused").length,
-        tool_cpu_s: distribution(cpuValues("tool_cpu_s")), matching_hit_cpu_s: distribution(cpuValues("matching_hit_cpu_s")),
+        tool_cpu_s: distribution(cpuValues("tool_cpu_s")),
         unknown_cpu_runs: reuseRows.filter(row => row.status === "fresh" && row.tool_cpu_s === null).length },
-      artifact_shadow: { observations: shadowRows.length, skipped_runs: reuseRows.filter(row => row.status === "reused").length, eligible_for_skipping: reuseRows.some(row => row.enabled === true),
-        mismatch_evidence: shadowRows.flatMap(row => typeof row.evidence === "string" ? [row.evidence] : []),
-        kinds: Object.fromEntries(shadowKinds.map(kind => {
-          const rows = shadowRows.filter(row => row.kind === kind);
-          return [kind, { observations: rows.length,
-            misses: rows.filter(row => row.status === "miss").length,
-            matching_hits: rows.filter(row => row.status === "hit-match").length,
-            mismatching_hits: rows.filter(row => row.status === "hit-mismatch").length,
-            unavailable: rows.filter(row => row.status === "unavailable").length,
-            cross_run_hits: rows.filter(row => String(row.status).startsWith("hit-") && row.run && row.baseline_run && row.run !== row.baseline_run).length }];
-        })) },
       aggregate_memory: { reserved_step_bytes: step.memory?.reserved_bytes ?? null,
         scopes, max_scope_peak_bytes: peaks.length ? Math.max(...peaks) : null,
         measured_scopes: peaks.length, unknown_scopes: scopes.length - peaks.length },
@@ -333,7 +308,7 @@ export async function summarizeCosts(root: string, events: Observation[], steps:
       "RSS distributions count measured completed checks only; sums of per-check peaks are not simultaneous resident memory.",
       "Aggregate memory.peak is read before removing each real step's resident-worker cgroup; it includes that group's descendants, not its outside orchestrator.",
       "max_scope_peak_bytes is the maximum over observed scopes, not the sum of concurrent scopes; missing scopes and peaks remain unknown.",
-      "Artifact shadows compare fresh runs; artifact_reuse separately records explicitly enabled skips and tool-only CPU (GNU time, 0.01 s resolution). Unknown CPU is not zero.",
+      "artifact_reuse records explicitly enabled skips and tool-only CPU (GNU time, 0.01 s resolution). Unknown CPU is not zero.",
       "Complete describes telemetry, never program agreement; missing telemetry never changes a gate verdict."], steps: byStep };
 }
 

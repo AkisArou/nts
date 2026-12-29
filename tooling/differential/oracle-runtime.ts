@@ -80,10 +80,6 @@ export function oracleRecipeIdentity():OracleIdentity{
 
 
 export type OracleManifest={preloads?:string[];runtimeAssets?:Record<string,string>;runtimeIndex?:OracleSnapshotReference;imports:OwnerImportRoute[];dependencies?:{semanticSha256:string;nodeVersion:string};declarations?:string;observations:HostObservation[];sources:Record<string,string>;version:3;status:'complete';identity:OracleIdentity;project:string|null;entry:string;roots:string[]|null;groups:EmitGroup[];inputs:Record<string,string>;outputs:Record<string,string>};
-/** Allocation/authentication references are derived from the semantic proof.
- * Raw snapshot authentication still binds the complete manifest, including these. */
-export const ORACLE_MANIFEST_DERIVED_FIELDS=['runtimeIndex'] as const satisfies readonly (keyof OracleManifest)[];
-
 export type SourceAssetRule={root:string;depth:number;name:string};
 /** The most specific declared source prefix selects one exact companion file. */
 export function sourceAssetPath(source:string,rules:readonly SourceAssetRule[]):string|null{

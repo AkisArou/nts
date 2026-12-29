@@ -156,10 +156,6 @@ fn process_channel(path: &std::path::Path, capability: &str, step: &str) -> Opti
     }
 }
 
-pub(crate) fn project_context() -> Option<String> {
-    CONTEXT.with_borrow(|context| context.as_ref().map(|value| value.project.clone()))
-}
-
 #[derive(Debug)]
 struct Context {
     file: ProcessFile,

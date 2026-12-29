@@ -108,7 +108,7 @@ export function pinnedModuleChanges(git: Git, measured: string, entry: string) {
     if (main === checked) return undefined;
     if (!reads) {
       if (git.run(["rev-parse", "HEAD"]) !== measured) throw Error(`records tooling tree is no longer at ${measured}`);
-      const graph = moduleGraph({ sourceRoot: git.cwd, corpusProjects: "declared" });
+      const graph = moduleGraph({ sourceRoot: git.cwd, declaredCorpus: true });
       try {
         const { files, directories, optionalFiles, projectMatches } = graph.describe([entry]);
         projects = projectMatches;

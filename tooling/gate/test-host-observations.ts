@@ -14,8 +14,8 @@ export type OwnMemory = Record<(typeof HOST_OBSERVATION_ENVIRONMENT)[number],str
  * Called again, it changes the reading at once, as a reader polling it sees
  * it: whole, never half written.
  */
-export function ownMemory(dir: string, { availableKiB = 64_000_000, totalKiB = Math.max(availableKiB, 64_000_000), disk, allocated, resident, clock, cpu, selfCpu, scopePeak, pressure, loopDelay, wallClock, processUsers, unitUsers, protection, memberScopes }:
-  {availableKiB?:number;totalKiB?:number;disk?:HostObservationFixture['disk'];allocated?:HostObservationFixture['allocated'];resident?:HostObservationFixture['resident'];clock?:HostObservationFixture['clock'];cpu?:HostObservationFixture['cpu'];selfCpu?:HostObservationFixture['selfCpu'];scopePeak?:HostObservationFixture['scopePeak'];pressure?:HostObservationFixture['pressure']|{kind:'live'};loopDelay?:HostObservationFixture['loopDelay'];wallClock?:HostObservationFixture['wallClock'];processUsers?:HostObservationFixture['processUsers'];unitUsers?:HostObservationFixture['unitUsers'];protection?:HostObservationFixture['protection'];memberScopes?:string[]} = {}): OwnMemory {
+export function ownMemory(dir: string, { availableKiB = 64_000_000, totalKiB = Math.max(availableKiB, 64_000_000), disk, allocated, resident, clock, cpu, selfCpu, scopePeak, pressure, wallClock, processUsers, unitUsers, protection, memberScopes }:
+  {availableKiB?:number;totalKiB?:number;disk?:HostObservationFixture['disk'];allocated?:HostObservationFixture['allocated'];resident?:HostObservationFixture['resident'];clock?:HostObservationFixture['clock'];cpu?:HostObservationFixture['cpu'];selfCpu?:HostObservationFixture['selfCpu'];scopePeak?:HostObservationFixture['scopePeak'];pressure?:HostObservationFixture['pressure']|{kind:'live'};wallClock?:HostObservationFixture['wallClock'];processUsers?:HostObservationFixture['processUsers'];unitUsers?:HostObservationFixture['unitUsers'];protection?:HostObservationFixture['protection'];memberScopes?:string[]} = {}): OwnMemory {
   mkdirSync(dir, { recursive: true });
   const meminfo = join(dir, "meminfo"), vmstat = join(dir, "vmstat");
   writeFileSync(`${meminfo}.next`, `MemTotal:       ${totalKiB} kB\nMemFree:        ${availableKiB} kB\nMemAvailable:   ${availableKiB} kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n`);
@@ -38,7 +38,6 @@ export function ownMemory(dir: string, { availableKiB = 64_000_000, totalKiB = M
     scopePeak:scopePeak??previous?.scopePeak??{kind:'fixed',bytes:0,resettable:true},
     // Live pressure is the fixture's own cgroups'; the machine's stays owned.
     pressure:pressure?.kind==='live'?{machine:emptyPressure('machine'),...pressure}:pressure??previous?.pressure??{kind:'fixed',ownGroup:'/fixture-runner',machine:emptyPressure('machine'),default:emptyPressure('cgroup')},
-    loopDelay:loopDelay??previous?.loopDelay??{kind:'fixed',value:{count:0,maxMs:null,p99Ms:null}},
     wallClock:wallClock??previous?.wallClock??{kind:'fixed',now:0},
     processUsers:processes,
     unitUsers:unitUsers??previous?.unitUsers??{kind:'fixed',units:[]},

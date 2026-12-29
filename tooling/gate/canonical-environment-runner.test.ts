@@ -334,11 +334,6 @@ if(env.NTS_GATE_STEP==='services-smoke'){
   assert.ok(planned);
   assert.equal(actual.status,0,actual.stdout+actual.stderr);
   assert.equal(summary.environment.canonical,true);assert.equal(summary.environment.host.JAVA_HOME,planned.report.host.JAVA_HOME);
-  assert.equal(summary.diagnostics.state,'complete');assert.equal(summary.diagnostics.sourceRun,directory);
-  assert.deepEqual(summary.diagnostics.loopDelay,{count:0,maxMs:null,p99Ms:null});
-  assert.equal(summary.diagnostics.pressureExposure.machine.stallUsec.cpu.some,0);
-  assert.ok(readFileSync(join(directory,'diagnostics.jsonl'),'utf8').includes('run-diagnostics-complete'));
-  assert.ok(summary.steps.every((row:{diagnostics?:{sourceRun:string;loopDelay:{count:number}}})=>row.diagnostics?.sourceRun===directory&&row.diagnostics.loopDelay.count===0));
 
   assert.equal(summary.steps[0].verdict,'PASS');
   assert.equal(summary.steps[0].exit,0);

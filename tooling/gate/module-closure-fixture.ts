@@ -181,7 +181,7 @@ function fixtureMetadata(snapshot:InputSnapshot,destination:string,grants:Readon
  * promotes a shared path in the graph, before this projection is taken. */
 export function fixtureStagingSnapshot(snapshot:InputSnapshot):InputSnapshot{
   const staged=new Set(snapshot.stagingFiles);
-  return {...snapshot,files:[...snapshot.stagingFiles],...(snapshot.runtimeFiles?{runtimeFiles:snapshot.runtimeFiles.filter(file=>staged.has(file))}:{}),ownedFiles:snapshot.ownedFiles.filter(file=>staged.has(file)),
+  return {...snapshot,files:[...snapshot.stagingFiles],ownedFiles:snapshot.ownedFiles.filter(file=>staged.has(file)),
     optionalFiles:snapshot.optionalFiles.filter(row=>!row.inspectionOnly)};
 }
 

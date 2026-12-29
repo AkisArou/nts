@@ -4,19 +4,16 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {join} from 'node:path';
-import {historyKey,narrowedSteps,rustTestSelection,wholeSteps} from './narrowed-steps.ts';
+import {historyKey,narrowedSteps,wholeSteps} from './narrowed-steps.ts';
 import {COST_HISTORY_NAME,readCostHistory,readPreviousStepCpu,rustTestForecast,stepForecast,writeCostHistory} from './step-scheduling.ts';
 import {readFileSync,writeFileSync} from 'node:fs';
 import {testScratch} from './test-scratch.ts';
 import {STEP_CPU_MEASURE} from './step-time.ts';
 
 test('the landing\'s scopes name the steps it narrowed',()=>{
-  assert.deepEqual([...narrowedSteps({NTS_RUST_TARGETS:'compiler/core/src/lib.rs',NTS_TOOLING_FILES:'tooling/a.test.ts'})].sort(),['tests','tooling']);
+  assert.deepEqual([...narrowedSteps({NTS_TOOLING_FILES:'tooling/a.test.ts'})],['tooling']);
   assert.deepEqual(wholeSteps(['build','tests','tooling'],{}),['build','tests','tooling']);
-  assert.deepEqual(wholeSteps(['build','tests','tooling'],{NTS_RUST_TARGETS:'compiler/core/src/lib.rs'}),['build','tooling']);
   assert.deepEqual(wholeSteps(['tests','tooling'],{NTS_TOOLING_DEFERRED:'tooling/a.test.ts'}),['tests']);
-  assert.deepEqual(rustTestSelection({NTS_RUST_TARGETS:'core/b.rs\ncore/a.rs\ncore/b.rs'},()=>assert.fail('narrow route discovered all targets')),['core/a.rs','core/b.rs']);
-  assert.deepEqual(rustTestSelection({},()=>['core/b.rs','core/a.rs']),['core/a.rs','core/b.rs']);
 });
 
 test('unlabelled tests and tooling rows cannot come back through migration or summary bootstrap',t=>{

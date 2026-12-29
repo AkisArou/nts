@@ -7,12 +7,7 @@
     "sha256": "08e2849dff7bece4a19fba289a2f9f309d15ede0ccc568d701c2ca6a6ae2226b"
   },
   "files": [
-    {"path":"tooling/gate/owed.test.mjs","seconds":321.6},
-    {"path":"tooling/gate/owed-range.test.ts","seconds":183},
-    {"path":"tooling/gate/owed.mjs","seconds":150.9},
     {"path":"tooling/gate/change-paths.test.ts","seconds":125.1},
-    {"path":"tooling/gate/oracle-record-owed.test.ts","seconds":124.1},
-    {"path":"tooling/gate/precise-changes.test.ts","seconds":118.8},
     {
       "path": "tooling/differential/oracle-runner-canary.test.ts",
       "seconds": 91.9,

@@ -1,8 +1,6 @@
 // A child that writes what its owner removes once the owner's drain ends: the
 // owner's signal reaches it, and the drain waits for it to close, within a
-// bound. tests.mjs owns its traced Cargo build and its Rust test replays (each
-// file observer writes its capture), an observer's owner owns its image
-// reader, and rust-inputs owns tests.mjs (which writes the trace).
+// bound. tests.mjs owns its Cargo build and its Rust test replays.
 import type {ChildProcess} from 'node:child_process';
 
 /** How long a producer told to stop has to drain before it is killed. */

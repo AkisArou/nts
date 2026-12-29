@@ -6,7 +6,7 @@ import {projectInputOwner} from './project-inputs.ts';
 import {prepareGeneratedProject,generatedProjectFact} from './generated-project.ts';
 import {testScratch} from './test-scratch.ts';
 import {moduleGraph} from './module-closure.ts';
-import {readerObservationDependency,validateReaderSourceObservations} from './reader-observations.ts';
+import {validateReaderSourceObservations} from './reader-observations.ts';
 import type {GeneratedInclude} from './reader-inputs/main.ts';
 
 const under=(root:string,path:string)=>{const value=relative(root,path);return value!=='..'&&!value.startsWith('../')&&!isAbsolute(value);};
@@ -46,7 +46,7 @@ test('generated project graph preserves missing supplied selection and immutable
   const generated=describe();assert.ok(generated.files.includes('case/main.ts'));assert.ok(generated.files.includes('case/other.ts'));
   assert.ok(generated.optionalFiles.some(row=>row.path==='case/tsconfig.json'&&!row.present));
   const privateFacts=generated.observations.filter(row=>row.capability?.kind==='generated-project');assert.equal(privateFacts.length,3);
-  assert.ok(privateFacts.every(row=>readerObservationDependency(root,row)===undefined));validateReaderSourceObservations(generated,root);
+  validateReaderSourceObservations(generated,root);
   writeFileSync(join(root,'case/tsconfig.json'),'{"compilerOptions":{"types":[]},"files":["other.ts"]}');
   const supplied=describe();assert.ok(supplied.files.includes('case/other.ts'));assert.ok(!supplied.files.includes('case/main.ts'));
   assert.ok(!supplied.files.includes('base.json'));

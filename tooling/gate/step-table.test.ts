@@ -4,7 +4,7 @@ import { spawnTestUnit } from "./test-unit.ts";
 //
 //   node --test tooling/gate/step-table.test.ts
 import assert from "node:assert/strict";
-import {existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync, rmSync} from "node:fs";
+import {existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync, rmSync} from "node:fs";
 import {join} from "node:path";
 import {randomUUID} from "node:crypto";
 
@@ -19,8 +19,6 @@ import {spawnTest} from "./test-wait.ts";
 import {newTestScratch} from "./test-scratch.ts";
 import {ownMemory} from "./test-memory.ts";
 import {toolingSliceArgs} from "./tooling-slice.ts";
-import {testInvocation} from "./test-profile.ts";
-import {gateFixtureMemory,writeGateFixtureScript} from "./fixed-members-fixture.ts";
 
 test('the shell and runner catalogues contain exactly the same complete step set',()=>{
   const listed=spawnTest('sh',[fileURLToPath(new URL('./all.sh',import.meta.url)),'--list'],{encoding:'utf8'});
@@ -84,38 +82,4 @@ export const STEPS = rows.map(row => {
   assert.equal(refused.status, 2, refused.stdout + refused.stderr);
   assert.match(refused.stderr, /run\.mjs: steps wait for one another: (clippy -> tests -> clippy|tests -> clippy -> tests)/);
   assert.equal(existsSync(started), false, "no step started");
-});
-
-test("a failed build step does not cancel doctests: they run on their own preparation, after the build and never beside it", t => {
-  const own = newTestScratch("step-table-doctests");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
-  const root = join(own, "repo"), gate = join(root, "tooling/gate"), run = join(own, "home/.cache/gate-run"), target = join(own, "target"), order = join(own, "order");
-  const source = fileURLToPath(new URL("./", import.meta.url));
-  mkdirSync(gate, { recursive: true });mkdirSync(target, { recursive: true });
-  copyModuleClosure(["tooling/gate/run.mjs"],root);
-  symlinkSync(join(source, "times.tsv"), join(gate, "times.tsv"));
-  const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
-  assert.equal(listed.status, 0, listed.stderr);
-  // Each step appends its name; the build fails, as a compile error in the compiler would.
-  writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh\nif [ "$1" = --list ]; then\ncat <<'NAMES'\n${listed.stdout.trim()}\nNAMES\nelse\n  echo "$NTS_GATE_STEP" >> ${JSON.stringify(order)}\n  [ "$NTS_GATE_STEP" = build ] && exit 1\n  exit 0\nfi\n`);
-  // The admitted preparation already succeeded: its receipt, as build.ts publishes it.
-  const receipt = join(own, "doctest-build.json"), expected = testInvocation("doctests-build", [], { CARGO_TARGET_DIR: target }, root);
-  writeFileSync(receipt, JSON.stringify({ version: 2, status: 0, buildFinished: true, artifacts: [join(target, "nts-dev/deps/libfixture.rlib")],
-    buildNamespace: realpathSync(target), invocation: { cwd: expected.cwd, profileDirectory: expected.profileDirectory, args: expected.args } }));
-  const planned = gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") }, { run, owned: { NTS_GATE_STEPS: "build doctests",
-    CARGO_TARGET_DIR: target, NTS_DOCTEST_PREPARATION: receipt, ...gateFixtureMemory(join(own, "memory"), root) } });
-  const unit = `nts-test-step-table-doctests-${randomUUID()}`;
-  const ran = spawnTestUnit([...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
-    "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", 
-    `--working-directory=${root}`, ...Object.entries(planned.env).filter(([,value]) => value !== undefined).map(([name,value]) => `--setenv=${name}=${value}`),
-    process.execPath, join(gate, "run.mjs")]);
-  const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string; started_at: string; wall: number }[] };
-  assert.deepEqual(summary.steps.map(row => row.name + " " + row.verdict).sort(), ["build FAIL", "doctests PASS"], ran.stdout + ran.stderr);
-  assert.deepEqual(readFileSync(order, "utf8").trim().split("\n").sort(), ["build", "doctests"]);
-  // Doctests follow the build (`after`), which every step driving `nts`
-  // waits for, and both hold the cargo lock: the later one started only after
-  // the earlier one's exit, by the runner's own start instants and walls.
-  const [first, second] = [...summary.steps].sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
-  assert.equal(first!.name, "build", `doctests started first, at ${second!.started_at}`);
-  assert.ok(Date.parse(second!.started_at) >= Date.parse(first!.started_at) + Math.round(first!.wall * 1000),
-    `${second!.name} started at ${second!.started_at}, while ${first!.name} (started ${first!.started_at}, ${first!.wall} s) still ran`);
 });

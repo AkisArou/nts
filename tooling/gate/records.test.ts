@@ -1,5 +1,3 @@
-import {RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
-import {RUST_SELECTOR_RECORD} from './rust-selector-record.ts';
 import {fixtureInput} from './reader-inputs/main.ts';
 import {gitArguments} from "./git-arguments/main.ts";
 import {copyModuleClosure} from './module-closure-fixture.ts';
@@ -46,10 +44,8 @@ test("the real records step validates benchmark evidence and its rendered table"
     const compilerInputs=[...CENSUS_PRODUCER_INPUTS,C_WARNINGS_INPUT].map(url=>relative(source,fileURLToPath(url))).filter(path=>path.startsWith('compiler/')).sort();
     const stagedCompiler=existsSync(join(root,'compiler'))?readdirSync(join(root,'compiler'),{withFileTypes:true,recursive:true}).filter(entry=>entry.isFile()).map(entry=>relative(root,join(entry.parentPath,entry.name))).sort():[];
     assert.deepEqual(stagedCompiler,compilerInputs,'only the production-declared compiler inputs are staged under compiler/');
-    // The copied CLI includes selector assets and the census store, but this
-    // benchmark-only repository declares no Rust harness and no memory group.
-    // Its private mutation retains those genuine negatives.
-    for(const path of [RUST_RUNTIME_DECLARATIONS,RUST_SELECTOR_RECORD])rmSync(join(root,path),{force:true});
+    // The copied CLI includes the census store, but this benchmark-only
+    // repository declares no memory group.
     rmSync(join(root,CENSUS_STORE),{recursive:true,force:true});
     assert.deepEqual(memoryPrograms(root),[],'the fixture declares an empty census population');
     assert.deepEqual(readdirSync(join(root,'docs/records')),[],'the record-number control starts with no production records');

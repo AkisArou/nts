@@ -68,13 +68,13 @@ for (const refuses of [false, true]) for (const inherited of [false,true]) {
   });
 }
 
-for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as const) for(const docs of typeof outcome==='string'?[false]:[false,true])test(`pinned Cargo owns admission until ${outcome}, before the gate${docs?' including doctest preparation':''}`, async t => {
+for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as const) test(`pinned Cargo owns admission until ${outcome}, before the gate`, async t => {
   const status=typeof outcome==='string'?2:outcome;
   const cargoStatus=typeof outcome==='string'?0:outcome;
   const directory = testScratch(t, "pinned-admission"), root = join(directory, "repo"), tree = join(directory, "tree");
   const target = join(directory, "target"), bin = join(directory, "bin");
   mkdirSync(join(root, "tooling/gate"), {recursive:true});mkdirSync(bin);
-  copyModuleClosure(["tooling/gate/canonical-environment.ts", "tooling/gate/admit.ts", "tooling/inputs/linker.ts", "tooling/gate/build.ts","tooling/gate/doctest-preparation-receipt.ts","tooling/gate/affinity/main.ts","tooling/gate/worktree-index.ts"], root);
+  copyModuleClosure(["tooling/gate/canonical-environment.ts", "tooling/gate/admit.ts", "tooling/inputs/linker.ts", "tooling/gate/build.ts","tooling/gate/affinity/main.ts","tooling/gate/worktree-index.ts"], root);
   writeFileSync(join(root,'Cargo.toml'),'[workspace]\n'+readFileSync(TEST_PROFILE_MANIFEST,'utf8').split(/(?=^\[)/m).find(part=>part.startsWith('[profile.nts-dev]')));
   writeFileSync(join(root,'Cargo.lock'),'# fixture lockfile\n');
   writeFileSync(join(root, "tooling/gate/pinned.sh"), script);
@@ -95,23 +95,12 @@ for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as co
   const assert=await import('node:assert/strict'),fs=await import('node:fs');
   const {readStarted}=await import(${JSON.stringify(memory)});
   ${fixtureCargoEvidence}
-  const library=fixtureTarget('private','lib');
   const binaries=['nts','nts-bench'].map(name=>fixtureTarget(name,'bin'));
-  if(process.argv[2]==='metadata'){fixtureMetadata([library,...binaries]);return;}
+  if(process.argv[2]==='metadata'){fixtureMetadata(binaries);return;}
   const id=process.env.NTS_MACHINE_JOB,line=process.env.NTS_MEMORY_LEDGER;
   assert.ok(id,'Cargo preparation runs inside no started job');
   const entry=readStarted(line).find(row=>row.id===id);assert.ok(entry,'Cargo preparation job is not registered');
   assert.equal(process.env.CARGO_TARGET_DIR,${JSON.stringify(target)});
-  if(process.argv.includes('--doc')){
-    assert.equal(${docs},true,'unselected doctests were prepared');
-    assert.deepEqual(process.argv.slice(-2),['--','--list']);
-    fs.mkdirSync(${JSON.stringify(join(target,'nts-dev/deps'))},{recursive:true});
-    const file=${JSON.stringify(join(target,'nts-dev/deps/private'))};
-    fs.writeFileSync(file,'fixture artifact');
-    fixtureArtifact(library,file);
-    console.log(JSON.stringify({reason:'build-finished',success:true}));
-    console.log('DOCTEST prerequisites prepared under '+id);return;
-  }
   assert.ok(process.argv.includes('--message-format=json-render-diagnostics'));
   fs.writeSync(1,'BUILD '+JSON.stringify({id,owner:entry.owner.pid,cargo:process.pid})+'\\n');
   const release=Buffer.alloc(1);assert.equal(fs.readSync(0,release,0,1,null),1);
@@ -142,12 +131,11 @@ import {readStarted} from './tooling/gate/live-admission.ts';
 assert.equal(process.env.NTS_MACHINE_JOB,undefined,'the build job leaked into gate entry');
 assert.deepEqual(readStarted(process.env.NTS_MEMORY_LEDGER),[],'a live build job survives gate entry');
 console.log('GATE after build owner exited');
-${docs?`const {assertDoctestPreparation}=await import('./tooling/gate/doctest-preparation-receipt.ts');assertDoctestPreparation({CARGO_TARGET_DIR:process.env.CARGO_TARGET_DIR,NTS_DOCTEST_PREPARATION:${JSON.stringify(join(directory,'run/doctest-build.json'))}});`:''}
 JS
 `);
   git("init","-q");git("add",".");git("commit","-qm","candidate");const candidate=git("rev-parse","HEAD");
   const planned = gateEnvironment(env, {run:join(directory,"run"),owned:{...owned,NTS_GATE_TREE:tree,NTS_GATE_TARGET:target,PATH:bin+":"+env.PATH}});
-  const child=spawn("sh",[join(root,"tooling/gate/pinned.sh"),candidate,docs?'doctests':"compile-time"],{cwd:root,env:planned.env,stdio:["pipe","pipe","pipe"]});
+  const child=spawn("sh",[join(root,"tooling/gate/pinned.sh"),candidate,"compile-time"],{cwd:root,env:planned.env,stdio:["pipe","pipe","pipe"]});
   let stdout="",stderr="",closed=false;child.stdout.on("data",part=>stdout+=part);child.stderr.on("data",part=>stderr+=part);
   const done=new Promise<{status:number|null;signal:NodeJS.Signals|null}>((resolve,reject)=>{
     child.once("error",reject);child.once("close",(status,signal)=>{closed=true;resolve({status,signal});});
@@ -167,6 +155,5 @@ JS
     assert.equal(readStarted(owned.NTS_MEMORY_LEDGER).find(entry=>entry.id===row.id),undefined,'the preparation job is gone before the route returns');
     if(status===0)assert.match(stdout,/GATE after build owner exited/);
     if(outcome==='missing receipt')assert.match(stderr,/Cargo reported no executable for nts-bench/);
-    assert.equal(stdout.includes('DOCTEST prerequisites prepared under'),docs&&status===0,stdout+stderr);
   }finally{child.stdin.end();if(!closed)await done;}
 });

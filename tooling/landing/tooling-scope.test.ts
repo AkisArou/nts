@@ -5,7 +5,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assertLandingEnvironment } from "../gate/canonical-environment.ts";
-import { unionChecks } from "../gate/checks.ts";
 import { deferredSteps, describeSelection, landingSelection, machineBudget, readToolingSlow, toolingScope } from "./selection.ts";
 
 const select = (tooling: ReturnType<typeof toolingScope>, toolingShare?: number) => landingSelection({
@@ -22,7 +21,7 @@ test("a narrowed scope runs its files and defers the slow ones both lists name",
   const slow = selection.deferred.find(row => row.why === "slow tests");
   assert.deepEqual(slow?.files, ["tooling/slow.test.ts"], "the deferral names the slow files the change reached");
   assert.ok(deferredSteps(selection).includes("tooling"), "the full check is told the landing left tooling files to it");
-  assert.match(describeSelection(selection, new Set()), /slow tests left to the full check: tooling\/slow\.test\.ts/);
+  assert.match(describeSelection(selection), /slow tests left to the full check: tooling\/slow\.test\.ts/);
   assert.ok(selection.landing.find(step => step.step === "tooling")!.cost.cpu < 10, "the estimate scales with the share it runs");
 });
 
@@ -53,10 +52,3 @@ test("the tooling scope reaches a landing only from its code: a shell that sets 
   assert.doesNotThrow(() => assertLandingEnvironment({}));
 });
 
-test("endpoint scopes union by line, and either endpoint's whole suite is the whole suite", () => {
-  const a = { steps: ["tooling"], interop: null, tooling: "tooling/new folder/a.test.ts\ntooling/b.test.ts" };
-  const b = { steps: ["tooling"], interop: null, tooling: "tooling/c.test.ts\ntooling/b.test.ts" };
-  assert.equal(unionChecks(a, b).tooling, "tooling/b.test.ts\ntooling/c.test.ts\ntooling/new folder/a.test.ts");
-  assert.equal(unionChecks(a, { ...b, tooling: null }).tooling, null);
-  assert.equal(unionChecks(a, { steps: ["old-paths"], interop: null }).tooling, a.tooling, "an endpoint that owes no tooling leaves the other's scope");
-});

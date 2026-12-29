@@ -222,7 +222,6 @@ format() {
 tests() {
   node "$root/tooling/gate/tests.mjs" --native-tail
 }
-step "doctests" node tooling/gate/doctests.ts
 step "audit" node tooling/census/audit.ts --metadata-only
 step "unicode-freshness" node tooling/unicode-cases/url-hosts.ts --check
 step "jvm-members" node tooling/jvm/members.ts --check
@@ -1587,8 +1586,7 @@ test262_census_jvm() {
 # runner with node as the oracle: tooling/census/suites/typescript.ts), held
 # to its record on each backend: TypeScript's runtime-bearing features and
 # the typed paths, which test262's untyped JavaScript never reaches. One step
-# per backend, as test262's are: the three run side by side, and a change
-# owes only the backends it reaches (owed.mjs).
+# per backend, as test262's are: the three run side by side.
 program_oracles() {
   node tooling/differential/program-oracles.ts --jobs "${NTS_GATE_STEP_SLOTS:-2}"
 }
@@ -1677,9 +1675,6 @@ integrity() {
   out=$(node tooling/conformance/integrity.ts)
   status=$?
   printf '%s\n' "$out" | awk '!/^$/'
-  # The discovery table assigns this complete source population to the wide
-  # integrity step. Landing's selector tests retain a one-crate control.
-  node tooling/gate/tooling-runner.ts --step integrity || status=1
   return $status
 }
 
@@ -1804,7 +1799,6 @@ build() {
   node tooling/gate/build.ts --profile release
 }
 step "build"   build
-step "cargo-watch-parity" node tooling/gate/cargo-watch-parity.ts
 step "clippy"  lint
 # Every interop project, built the way its README says and then run.
 #
@@ -1876,13 +1870,9 @@ interop() {
   fi
   printf '%s, pid %s, since %s\n' "$root" "$$" "$(date +%H:%M:%S)" > "$interop_lock.who"
   local_lanes=${NTS_INTEROP_LOCAL_LANES:-${NTS_GATE_JOBS:-6}}
-  # **Only the projects the range owes**, when owed.mjs could name them
-  # (NTS_INTEROP_PROJECTS, which the landing check passes on): a JVM backend change owes
-  # the projects built on the JVM, a change inside one project that project.
-  # Unset, every project, as before. A range that touches nothing narrower
-  # than the compiler owes them all, so the floor below still holds there.
+  # Every project, or the ones NTS_INTEROP_PROJECTS names.
   selected=${NTS_INTEROP_PROJECTS:-}
-  owed_project() {
+  selected_project() {
     [ -z "$selected" ] && return 0
     case " $selected " in *" $1 "*) return 0 ;; esac
     return 1
@@ -1894,7 +1884,7 @@ interop() {
         return 1
       fi
     done
-    echo "  the projects this range owes: $selected"
+    echo "  only the projects NTS_INTEROP_PROJECTS names: $selected"
   fi
   # Use the run's temporary directory for the lane state. The leased project
   # and build paths are stable so nts build can reuse its object cache.
@@ -1911,7 +1901,7 @@ interop() {
   locals=""
   for script in tests/interop/*/build.sh; do
     project=$(basename "$(dirname "$script")")
-    owed_project "$project" || continue
+    selected_project "$project" || continue
     case $project in
       macos-*|ios-*) printf '%s\n' "$script" >> "$lanes/apple.list" ;;
       windows-*|winui-*) printf '%s\n' "$script" >> "$lanes/windows.list" ;;
@@ -1976,7 +1966,7 @@ interop() {
   failed=0
   for script in tests/interop/*/build.sh; do
     project=$(basename "$(dirname "$script")")
-    owed_project "$project" || continue
+    selected_project "$project" || continue
     output=$(cat "$lanes/$project.out" 2>/dev/null)
     case $(cat "$lanes/$project.status" 2>/dev/null) in
       ok)
@@ -2118,8 +2108,7 @@ step "integrity" integrity
 step "definitions" definitions
 step "compile-time" compile_time
 step "compile-time-rc" compile_time_rc
-# Every tooling/**/*.test.{ts,mjs}, except exact entries assigned to another
-# step in tooling-test-exclusions.json. Discovery checks its coverage against
+# Every tooling/**/*.test.{ts,mjs}. Discovery checks its coverage against
 # an independent inventory before the existing scoped test runner starts.
 # A landing narrows it to the files its change reaches (NTS_TOOLING_FILES)
 # and leaves the slow list to the full check (NTS_TOOLING_DEFERRED), which
@@ -2151,11 +2140,7 @@ step "tooling" tooling_tests
 # or a reader that cannot read the state the running services write. Reading
 # that state is the point: the candidate is rebased on main, so its readers
 # are the next ones to read it. Selection is not run here: the landing
-# itself selects the candidate's steps with the candidate's own selector
-# before any step starts, so a change whose selector cannot select is held
-# there. The dry run this step ran before asked a selector endpoint at main
-# and took minutes; on 2026-11-28 it wedged past its 300 s bound and held
-# four landings that passed every real step.
+# selects the candidate's steps before any step starts.
 services_smoke() {
   node --input-type=module -e "await import('./tooling/full-check/service.ts');await import('./tooling/landing/service.ts')" &&
     node tooling/landing/check.ts status --json > /dev/null &&
@@ -2165,7 +2150,6 @@ step "services-smoke" services_smoke
 step "test-host" node tooling/gate/test-host-audit.ts
 step "test-timing" node tooling/gate/test-timing.ts
 step "tooling-types" node tooling/gate/tooling-types.ts
-step "gate-inputs" node tooling/gate/owed.mjs --full-census
 step "integrity-runtime" integrity_runtime
 step "assembles" assembles
 # HIR and identical cached C do not prove the generated C compiles. The addon
@@ -2210,15 +2194,6 @@ step "jvm-verifies" jvm_verifies
 # `tooling/primitives/check.py <log>`.
 step "primitives" tooling/primitives/check.py
 step "tests"   tests
-step "rust-runtime-structure" node tooling/gate/rust-runtime-structure.ts
-# Every crate in the Cargo graph has a rule in owed.mjs: one without makes
-# every crate that links it owe the full gate, which the selector's own tests
-# and gate-inputs see only after landing.
-step "crate-rules" node tooling/gate/crate-rules.ts
-# The same tests under the file observer: a change to every tracked file one
-# opens must owe the tests (tooling/gate/rust-input-coverage.ts), since the
-# landing check owes the tests only for what selection reaches.
-step "rust-inputs" node tooling/gate/rust-inputs.ts
 step "corpus"  corpus
 # Check source/driver freshness before landing without a compiler or workload.
 step "benchmark-identities" node tooling/bench/build-records.ts --check-identities

@@ -22,7 +22,7 @@ import {cargoArtifactVerifier,compilerArtifact,type CompilerArtifact} from './ca
 export const TEST_PROFILE='nts-dev';
 export const TEST_INCREMENTAL='1';
 export const TEST_PROFILE_MANIFEST=fileURLToPath(new URL('../../Cargo.toml',import.meta.url));
-export const TEST_ROUTES=['workspace','inner','frontend','doctests','doctests-build'] as const;
+export const TEST_ROUTES=['workspace','inner','frontend'] as const;
 export type TestRoute=typeof TEST_ROUTES[number];
 export type TestInvocation={route:TestRoute;args:string[];env:NodeJS.ProcessEnv;cwd:string;profileDirectory:string;targetDirectory:string};
 function fail(why:string):never {throw new ToolingInstrumentError('tooling-setup','Rust test profile: '+why);}
@@ -58,22 +58,11 @@ export function testInvocation(route:TestRoute,selection:readonly string[]=[],en
   if(!TEST_ROUTES.includes(route))fail('unknown route '+String(route));
   if(environment.CARGO_INCREMENTAL!==undefined&&environment.CARGO_INCREMENTAL!==TEST_INCREMENTAL)fail(route+' requires CARGO_INCREMENTAL='+TEST_INCREMENTAL);
   const env:NodeJS.ProcessEnv={...environment,CARGO_INCREMENTAL:TEST_INCREMENTAL,NTS_CHECKERS:'1'};
-  // Doc examples compile against libraries and never run the compiler, so the
-  // doctests step needs no build (step-table.mjs). Withholding the compiler
-  // keeps that true: an example that reached for it fails by name instead of
-  // running a binary left by an earlier commit.
-  if(route==='doctests'||route==='doctests-build'){delete env.NTS_BIN;delete env.NTS_SUITE_BIN;}
   let chosen:string[];
   if(route==='workspace')chosen=['--workspace',...selection];
   else if(route==='frontend'){
     if(selection.length)fail('frontend route takes no arguments');
     chosen=['-p','nts-frontend-ts','--test','integration','--jobs','4','--','native_invariants::','--ignored','--test-threads=1'];
-  }else if(route==='doctests'||route==='doctests-build'){
-    if(selection.length)fail('doctests selects crates through NTS_DOCTEST_CRATES');
-    const crates=(env.NTS_DOCTEST_CRATES??'').trim().split(/\s+/).filter(Boolean);
-    if(crates.some(name=>!/^[A-Za-z0-9_-]+$/.test(name)))fail('invalid NTS_DOCTEST_CRATES');
-    chosen=['--doc',...(crates.length?[...new Set(crates)].flatMap(name=>['-p',name]):['--workspace'])];
-    if(route==='doctests-build')chosen.push('--','--list');
   }else chosen=[...selection];
   const args=['test','--profile',TEST_PROFILE,'--no-fail-fast','--message-format=json',...chosen];
   const targetAt=args.indexOf('--target'),target=targetAt<0?env.CARGO_BUILD_TARGET:args[targetAt+1];
@@ -87,7 +76,7 @@ export function testInvocation(route:TestRoute,selection:readonly string[]=[],en
  * binary that their own Cargo invocation builds before replay.
  */
 export function workspaceTestStep(name:string):boolean {
-  return name==='tests'||name==='rust-inputs';
+  return name==='tests';
 }
 export function workspaceTestCompiler(steps:readonly {readonly name:string;readonly nts?:boolean}[],env:NodeJS.ProcessEnv,cwd:string,experiments:readonly {name:string}[],target=env.CARGO_TARGET_DIR):string|undefined {
   if(experiments.some(entry=>entry.name==='NTS_BIN')||steps.some(step=>step.name==='build'||step.nts)||!steps.some(step=>workspaceTestStep(step.name)))return undefined;
@@ -159,7 +148,7 @@ export function readWorkspaceTestPin(run:string,step:string,compiler:string):Wor
   }catch(error){fail('workspace test compiler receipt for '+step+' at '+receipt+': '+String(error));}
 }
 
-/** Every compiler artifact, including a doctest's input library, belongs below
+/** Every compiler artifact, including an input library, belongs below
  * the selected profile. A false test flag cannot hide a wrong-profile file. */
 export function assertTestArtifact(invocation:TestInvocation,value:unknown):boolean {
   if(!value||typeof value!=='object')return false;
@@ -174,7 +163,7 @@ export function assertTestArtifact(invocation:TestInvocation,value:unknown):bool
   return true;
 }
 
-export async function runTestProfile(route:TestRoute,selection:readonly string[]=[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd(),evidence?:{artifacts?:string;requireFresh?:boolean;replayCompiler?:boolean}):Promise<number> {
+export async function runTestProfile(route:TestRoute,selection:readonly string[]=[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd(),evidence?:{artifacts?:string;replayCompiler?:boolean}):Promise<number> {
   if(evidence?.artifacts&&!isAbsolute(evidence.artifacts))fail('artifact evidence needs an absolute path');
   const invocation=testInvocation(route,selection,env,cwd);
   assertPreparedInnerTests(invocation);
@@ -188,7 +177,6 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   // Validate the exact values handed to spawn, not a separate policy projection.
   assertTestInvocation(invocation);
   await new DiskCapacity({env:invocation.env}).admit(resolve(invocation.profileDirectory,'..'),'the '+route+' Rust test build');
-  const verifyFresh=evidence?.requireFresh?cargoArtifactVerifier(invocation):undefined;
   const child=spawn(process.execPath,[CARGO_OWNER,...invocation.args],{cwd,env:invocation.env,detached:true,stdio:['inherit','pipe','inherit']});
   let group:ReturnType<typeof ownedProcessGroup>;
   let pending='',buildFinished=false,buildSucceeded=false,problem:unknown;
@@ -206,13 +194,7 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
     if(buildFinished){process.stdout.write(text+'\n');return;}
     const artifact=compilerArtifact(text);
     if(artifact){
-      try{
-        if(verifyFresh){
-          verifyFresh(artifact);assertTestArtifact(invocation,artifact);
-          if(!artifact.fresh)fail('doctests compiled an artifact instead of reusing its build preparation');
-        }
-        artifactRows.push(artifact);
-      }catch(error){if(!problem){problem=error;stop();}}
+      artifactRows.push(artifact);
       return;
     }
     let value:unknown;
@@ -241,10 +223,8 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   if(status===0){
     if(!artifactRows.length)fail(route+' produced no compiler-artifact evidence');
     if(!buildSucceeded)fail(route+' produced no successful build-finished evidence');
-    if(!verifyFresh){
-      const verify=cargoArtifactVerifier(invocation);
-      for(const row of artifactRows){verify(row);assertTestArtifact(invocation,row);}
-    }
+    const verify=cargoArtifactVerifier(invocation);
+    for(const row of artifactRows){verify(row);assertTestArtifact(invocation,row);}
     if(route==='workspace'&&selection.every(arg=>['--no-run','--locked','--offline','--frozen'].includes(arg)))
       completeBuild(cwd,TEST_PROFILE,invocation.profileDirectory);
   }
@@ -252,7 +232,6 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   if(evidence?.artifacts)durableRecord(evidence.artifacts,{version:2,status,buildFinished,artifacts:status===0?artifactRows:[],buildScripts,workspaceCompiler,
     invocation:{cwd:invocation.cwd,profileDirectory:invocation.profileDirectory,args:invocation.args},
     buildNamespace:status===0?realpathSync(invocation.targetDirectory):invocation.targetDirectory});
-  if(evidence?.requireFresh&&status===0)console.log('doctests: reused '+artifactRows.length+' fresh Cargo artifacts; compiled 0');
   return status;
   }finally{unregister();}
 }

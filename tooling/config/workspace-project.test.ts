@@ -3,8 +3,6 @@ import {dirname,join,relative,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {beforeEach,test} from 'node:test';
 import {fileInput,moduleMembers,projectConfig,type InputEntry} from '../gate/reader-inputs/main.ts';
-import {owed} from '../gate/owed.mjs';
-import {selectorFixture,stockSelectorFacts} from '../gate/selector-observations-fixture.ts';
 import {withWorkspaceProject} from './workspace-project.ts';
 import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 import {commentsOnly} from '../gate/comment-changes.ts';
@@ -102,12 +100,3 @@ test('the scratch build preserves actual compiler diagnostics and binding refusa
   assert.deepEqual(sourceFiles(),before);
 });
 
-test('editing the audit external program inputs owes config through its reader rule',()=>{
-  const observations=selectorFixture(stockSelectorFacts.workspace,path=>path.startsWith('runtime/'));
-  for(const path of Object.keys(stockSelectorFacts.workspace)){
-    const before='declare const previousInput: unique symbol;\n';
-    const rules=owed([{path,before,after:before+'declare const changedExternalInput: unique symbol;\n',sameMode:true}],undefined,observations);
-    assert.ok(rules.find(row=>row.name==='an input to what a gate step runs')?.steps.some((step:string)=>step==='config'),
-      path+' changes the reader obligation');
-  }
-});

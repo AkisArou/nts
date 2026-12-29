@@ -1,17 +1,16 @@
 // Syntax adapters produce these same rows for module code and other readers.
 // A data directory is an explicit input, separate from module-owned bytes.
-export type InputKind='module'|'data'|'accepted-revision'|'inspection'|'conservative'|'file'|'optional-file'|'optional-module'|'membership'|'directory-candidates'|'project-config'|'project-choice'|'project-catalogue'|'project-members'|'generated-project'|'fixture'|'members'|'installation-inputs'|'cargo-inputs'|'dependency-source-inputs'|'installation-status-inputs';
+export type InputKind='module'|'data'|'accepted-revision'|'inspection'|'conservative'|'file'|'optional-file'|'membership'|'directory-candidates'|'project-config'|'project-members'|'generated-project'|'fixture'|'members'|'installation-inputs'|'dependency-source-inputs'|'installation-status-inputs';
 /** Source suffixes the module visitor parses as executable code. Imported
  * JSON remains immutable input data, with no executable producer role. */
 export const executableModuleSource=(path:string)=>/\.[cm]?[jt]sx?$/.test(path);
-export const READER_PROTOCOLS=['project','node26','filesystem'] as const;
-export type ReaderProtocol=typeof READER_PROTOCOLS[number];
+export type ReaderProtocol='project'|'filesystem';
 export type DirectoryCandidate={name:string;kind:'optional-file'|'path-exists'|'file-exists'|'directory-exists'};
 export type ProjectRole='type-check'|'compiled-program';
 export function projectRole(value:unknown):ProjectRole{if(value!=='type-check'&&value!=='compiled-program')throw Error('project input needs an explicit type-check or compiled-program role');return value;}
 export type GeneratedInclude='directory'|'typescript-tree';
 export type DataNamespaces=Readonly<Record<string,string>>;
-export type ReaderInput={path:string;kind:InputKind;dataNamespaces?:DataNamespaces;member?:string;data?:true;directory?:string;prefix?:string;alternatives?:readonly string[];optional?:true;defaultConfig?:string;include?:GeneratedInclude;role?:ProjectRole;candidates?:readonly DirectoryCandidate[]};
+export type ReaderInput={path:string;kind:InputKind;dataNamespaces?:DataNamespaces;member?:string;data?:true;directory?:string;prefix?:string;optional?:true;defaultConfig?:string;include?:GeneratedInclude;role?:ProjectRole;candidates?:readonly DirectoryCandidate[]};
 export type ModuleDeclarations={imports:string[];assets:ReaderInput[]};
 export type DirectoryDeclaration={reader:string;directory:string;files:readonly string[];kind:'module'|'data'|'inspection'|'conservative';context?:ReaderContext;
   member?:string;
@@ -57,40 +56,25 @@ export type OptionalFile=URL&{readonly [OPTIONAL_FILE]:true};
  * It never supplies executable placement or a substitutable data namespace. */
 export function optionalFile(url:URL):OptionalFile{return url as OptionalFile;}
 
-declare const DIRECTORY_MEMBERSHIP:unique symbol;
-export type DirectoryMembership=URL&{readonly [DIRECTORY_MEMBERSHIP]:true};
-/** Only immediate child names and types, including untracked children. This
- * declares no child bytes, executable placement or private data grant. */
-export function directoryMembership(url:URL):DirectoryMembership{return url as DirectoryMembership;}
-
 export type ProjectConfig={readonly kind:'project-config';readonly role:ProjectRole;readonly url:URL};
-export type ProjectChoice={readonly kind:'project-choice';readonly role:ProjectRole;readonly url:URL;readonly alternatives:readonly string[]};
-export type ProjectCatalogue={readonly kind:'project-catalogue';readonly role:ProjectRole;readonly url:URL;readonly directory:string};
 export type ProjectMemberOptions={readonly optional?:true;readonly member?:string;readonly defaultConfig?:string;readonly include?:GeneratedInclude};
 export type ProjectMembers={readonly kind:'project-members';readonly role:ProjectRole;readonly url:URL;readonly prefix:string}&ProjectMemberOptions;
-export type GeneratedProject={readonly kind:'generated-project';readonly role:ProjectRole;readonly url:URL;readonly directory:string;readonly include:GeneratedInclude};
 export type DirectoryCandidates={readonly kind:'directory-candidates';readonly url:URL;readonly candidates:readonly DirectoryCandidate[]};
-export type OptionalModule={readonly kind:'optional-module';readonly url:URL};
 export type FixtureInput={readonly kind:'fixture';readonly url:URL;readonly dataNamespaces:DataNamespaces};
 export type ModuleMembers={readonly kind:'members';readonly url:URL;readonly member:string;readonly data?:true};
 export type FileEntry={readonly kind:'file';readonly url:FileInput};
 export type InstallationInputs={readonly kind:'installation-inputs';readonly url:URL};
-export type CargoInputs={readonly kind:'cargo-inputs';readonly url:URL};
 export type DependencySourceInputs={readonly kind:'dependency-source-inputs';readonly url:URL};
 export type InstallationStatusInputs={readonly kind:'installation-status-inputs';readonly url:URL};
-export type InputEntry=string|ProjectConfig|ProjectChoice|ProjectCatalogue|ProjectMembers|GeneratedProject|DirectoryCandidates|OptionalModule|FixtureInput|ModuleMembers|FileEntry|InstallationInputs|CargoInputs|DependencySourceInputs|InstallationStatusInputs;
-/** These populations come from their existing installation and Cargo owners.
+export type InputEntry=string|ProjectConfig|ProjectMembers|DirectoryCandidates|FixtureInput|ModuleMembers|FileEntry|InstallationInputs|DependencySourceInputs|InstallationStatusInputs;
+/** These populations come from their existing installation owner.
  * The URL names the repository, never an installation discovery route. */
 export function installationInputs(url:URL):InstallationInputs{return {kind:'installation-inputs',url};}
-export function cargoInputs(url:URL):CargoInputs{return {kind:'cargo-inputs',url};}
 /** The pre-install candidate superset is a race-guard observation. Actual
  * recipe members acquire selection through their module/data roles. Neither
  * fence descriptor supplies executable placement. */
 export function dependencySourceInputs(url:URL):DependencySourceInputs{return {kind:'dependency-source-inputs',url};}
 export function installationStatusInputs(url:URL):InstallationStatusInputs{return {kind:'installation-status-inputs',url};}
-/** A chooser may execute this exact optional entry. Absence stays structural;
- * presence enters its real closure under the enclosing host/context role. */
-export function optionalModule(url:URL):OptionalModule{return {kind:'optional-module',url};}
 /** Shallow enumeration selects followed directories. Each literal child
  * candidate retains its own byte or metadata role, never module placement. */
 export function directoryCandidates(url:URL,candidates:readonly DirectoryCandidate[]):DirectoryCandidates{
@@ -107,28 +91,11 @@ export function directoryCandidates(url:URL,candidates:readonly DirectoryCandida
 }
 /** A compiler command that names its config selects that file directly. */
 export function projectConfig(url:URL,role:ProjectRole):ProjectConfig{return {kind:'project-config',url,role:projectRole(role)};}
-/** A chooser first honors case/tsconfig.json; otherwise this exact extends
- * and include recipe is parsed at an owned private ConfigDir. */
-export function generatedProject(url:URL,directory:string,include:GeneratedInclude,role:ProjectRole):GeneratedProject{
-  if(include!=='directory'&&include!=='typescript-tree')throw Error('unsupported generated project include recipe');
-  return {kind:'generated-project',url,role:projectRole(role),directory:relativeProjectInput(directory),include};
-}
-/** Five-column TSV catalogues name a project directory in their first field.
- * The directory is relative to the catalogue URL; selected configs keep the
- * ordinary compiled-project contract rather than host-module ownership. */
+/** A project a descriptor names stays relative to the descriptor's URL. */
 export function relativeProjectInput(value:unknown):string{
   if(typeof value!=='string'||!value||/^(?:\/|[a-z][a-z0-9+.-]*:)/i.test(value)||/[\\\x00-\x1f?#]/.test(value))
     throw Error('project selection must be a literal relative input');
   return value;
-}
-export function projectCatalogue(url:URL,directory:string,role:ProjectRole):ProjectCatalogue{
-  return {kind:'project-catalogue',url,role:projectRole(role),directory:relativeProjectInput(directory)};
-}
-/** Candidates are ordered. Only checked absence facts and the first present
- * project's actual closure are inputs; later candidates are not inspected. */
-export function projectChoice(url:URL,alternatives:readonly string[],role:ProjectRole):ProjectChoice{
-  if(!Array.isArray(alternatives))throw Error('project alternatives must be a literal array');
-  return {kind:'project-choice',url,role:projectRole(role),alternatives:alternatives.map(relativeProjectInput)};
 }
 /** An actual shallow enumerator selects names by one literal prefix. The
  * directory membership remains distinct from each selected compiler project. */
@@ -169,7 +136,7 @@ export function fixtureNamespaces(value:DataNamespaces):DataNamespaces{
   return Object.freeze(result);
 }
 
-/** The selector and copier consume the same entry and the same private data
+/** The graph and the copier consume the same entry and the same private data
  * grants. Source modules remain immutable production inputs in either context. */
 export function fixtureInput(url:URL,options:{dataNamespaces:DataNamespaces}):FixtureInput{
   return {kind:'fixture',url,dataNamespaces:fixtureNamespaces(options.dataNamespaces)};

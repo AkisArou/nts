@@ -8,8 +8,6 @@ import {gitArguments} from './git-arguments/main.ts';
 import {infrastructureProbe,type InfrastructureProbe} from './infrastructure-probe.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
-import {preciseChange} from './precise-changes.ts';
-import {gateSteps,owed} from './owed.mjs';
 
 test('blob sizes beyond the safe integer range remain conservatively oversized',()=>{
   const change={path:'large.json',added:false,deleted:false},commands:string[]=[];
@@ -26,7 +24,7 @@ test('blob sizes beyond the safe integer range remain conservatively oversized',
   assert.deepEqual(commands,['ls-tree','ls-tree','cat-file','cat-file']);
 });
 
-test('a staged 40 MiB tracked record selects conservatively and retains its records check',t=>{
+test('the bytes of a staged 40 MiB tracked record are never read',t=>{
   const repo=testScratch(t,'change-paths'),env=fixtureEnvironment(t);
   const git=(...args:string[])=>execFileSync('git',gitArguments(args),{cwd:repo,env,encoding:'utf8'}).trim();
   const path='results/benchmarks/runs/large.json',file=join(repo,path);
@@ -49,8 +47,6 @@ test('a staged 40 MiB tracked record selects conservatively and retains its reco
   const rows=contentChanges(repo,parseNameStatus(git('diff','--cached','--name-status')),base,staged,probe);
   assert.deepEqual(rows,[expected]);
   assert.deepEqual(contentChanges(repo,[change],base,null,probe),[expected]);
-  assert.equal(preciseChange(rows[0]!),null);
-  assert.ok(gateSteps(owed(rows)).includes('records'),'the records step owns record immutability');
   git('commit','-qm','large candidate');
   assert.deepEqual(committedChanges(repo,base,'HEAD',probe),[expected]);
   const large=git('rev-parse','HEAD');

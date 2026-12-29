@@ -3,7 +3,6 @@ import {run} from 'node:test';
 import {spec} from 'node:test/reporters';
 import {finished} from 'node:stream/promises';
 import {resolve,relative} from 'node:path';
-import {fileURLToPath} from 'node:url';
 import {hostObservations} from './host-observations.ts';
 import {publishHung,publishToolingFailure,PressureError,ToolingInstrumentError,type InstrumentResult} from './step-result.ts';
 import {CommandLiveness} from './command-liveness.ts';
@@ -91,24 +90,17 @@ export function toolingTimesReport(times:ToolingTimes,root?:string):string[] {
   for(const row of times.files.filter(row=>row.startedMs===null||row.wallMs===null))lines.push(`tooling file  unfinished  ${name(row.file)}`);
   return lines;
 }
-export const TOOLING_SELF_TEST_FILE=fileURLToPath(new URL('./owed.mjs',import.meta.url));
-export type ToolingRequest={files:string[];idleMs?:number;execArgv?:string[];complete:string;nonce:string;selectorSelfTest?:'include'|'only';singleProcess?:true};
-export function toolingEntryFiles(request:ToolingRequest):string[]{
-  const files=request.files.map(file=>resolve(file));
-  return request.selectorSelfTest==='include'&&!files.includes(TOOLING_SELF_TEST_FILE)?[...files,TOOLING_SELF_TEST_FILE]:files;
-}
+export type ToolingRequest={files:string[];idleMs?:number;execArgv?:string[];complete:string;nonce:string;singleProcess?:true};
 export function readToolingRequest(value:unknown):ToolingRequest {
   if(typeof value!=="object"||value===null)throw new ToolingInstrumentError("tooling-setup","invalid tooling worker request");
   const row=value as Record<string,unknown>;
   const strings=(list:unknown):list is string[]=>Array.isArray(list)&&list.every(item=>typeof item==="string"&&item.length>0);
   if(!strings(row.files)||!row.files.length||typeof row.complete!=="string"||!row.complete||typeof row.nonce!=="string"||!row.nonce
       ||(row.execArgv!==undefined&&!strings(row.execArgv))
-      ||(row.selectorSelfTest!==undefined&&row.selectorSelfTest!=='include'&&row.selectorSelfTest!=='only')
-      ||(row.singleProcess!==undefined&&(row.singleProcess!==true||row.files.length!==1||row.selectorSelfTest!==undefined))
-      ||(row.selectorSelfTest==='only'&&(row.files.length!==1||resolve(row.files[0]!)!==TOOLING_SELF_TEST_FILE))
+      ||(row.singleProcess!==undefined&&(row.singleProcess!==true||row.files.length!==1))
       ||(row.idleMs!==undefined&&(typeof row.idleMs!=="number"||!Number.isSafeInteger(row.idleMs)||row.idleMs<=0)))
     throw new ToolingInstrumentError("tooling-setup","invalid tooling worker request fields");
-  return {files:row.files,complete:row.complete,nonce:row.nonce,...(row.singleProcess===true?{singleProcess:true}:{}),...(row.selectorSelfTest===undefined?{}:{selectorSelfTest:row.selectorSelfTest as 'include'|'only'}),...(row.idleMs===undefined?{}:{idleMs:row.idleMs as number}),...(row.execArgv===undefined?{}:{execArgv:row.execArgv as string[]})};
+  return {files:row.files,complete:row.complete,nonce:row.nonce,...(row.singleProcess===true?{singleProcess:true}:{}),...(row.idleMs===undefined?{}:{idleMs:row.idleMs as number}),...(row.execArgv===undefined?{}:{execArgv:row.execArgv as string[]})};
 }
 
 /** The enclosing scope is already a fresh process for exactly this file.

@@ -128,16 +128,14 @@ test("the real tooling-types gate rejects a forged baseline and publishes the em
   assert.equal(readFileSync(join(f.tree, TOOLING_DIAGNOSTICS), "utf8"), record(9));
 });
 
-test('a compiler or doctest preparation below the floor waits for statfs, then runs',t=>{
-  for(const steps of [['build','tests'],['doctests']]){
+test('a compiler build below the floor waits for statfs, then runs',t=>{
   const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:39*2**30,freeInodes:100}});
-  const result=inUnit(t,f,steps,undefined,{},readmit(f,60*2**30));
+  const result=inUnit(t,f,['build','tests'],undefined,{},readmit(f,60*2**30));
   assert.equal(result.state,'green',result.message);
-  assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),steps.includes('build')?['build PASS','tests PASS']:['doctests PASS']);
-  const log=readFileSync(join(f.run,(steps.includes('build')?'build':'doctest-preparation')+'.log'),'utf8');
+  assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),['build PASS','tests PASS']);
+  const log=readFileSync(join(f.run,'build.log'),'utf8');
   assert.match(log,/disk: landing build of [0-9a-f]{12} waits for disk: 39\.0 GiB free, below the 40\.0 GiB floor/);
   assert.match(log,/admitted after \d+ s/);
-  }
 });
 
 for(const mode of ['prepared','corrupt','interrupted'] as const)test('a mixed landing handles its '+mode+' compiler handoff',t=>{
@@ -195,7 +193,7 @@ for(const mode of ['prepared','corrupt','interrupted'] as const)test('a mixed la
     `;
     hooks.close='ended=true;await withdraw;';
   }
-  const toolingFile=mode==='prepared'?'tooling/gate/benchmark-shadow.test.ts':'tooling/gate/run-producers.test.ts';
+  const toolingFile=mode==='prepared'?'tooling/gate/artifact-reuse.test.ts':'tooling/gate/run-producers.test.ts';
   const result=inUnit(t,f,steps,undefined,{tooling:{files:[toolingFile],deferred:[]}},hooks);
   const [bundle]=readdirSync(cache).filter(name=>/^[a-f0-9]{64}$/.test(name));
   assert.ok(bundle);
@@ -235,19 +233,19 @@ for(const mode of ['prepared','corrupt','interrupted'] as const)test('a mixed la
  * observation, as other trees' builds did between the landing's admission and
  * its build's command on 2026-11-21 (#951).
  */
-function buildOwner(t:TestContext,f:ReturnType<typeof fixture>,freeBytes:number,{target='"$CARGO_TARGET_DIR"',cargo}:{target?:string;cargo?:string}={}):{commit:string;build:string[]}{
+function buildOwner(t:TestContext,f:ReturnType<typeof fixture>,freeBytes:number,cargo:string):{commit:string;build:string[]}{
   copyModuleClosure(['tooling/gate/build.ts'],f.tree);
   for(const args of [['add','.'],['commit','-qm','private build owner']]){
     const wrote=spawnTest('git',gitArguments(args),{cwd:f.tree,env:fixtureEnvironment(t),encoding:'utf8'});assert.equal(wrote.status,0,wrote.stderr);
   }
   const head=spawnTest('git',gitArguments(['rev-parse','HEAD']),{cwd:f.tree,env:fixtureEnvironment(t),encoding:'utf8'});assert.equal(head.status,0,head.stderr);
   const script=join(f.own,'build-owner.sh'),memory=JSON.stringify(join(f.own,'memory'));
-  // With a fixture `cargo` first on PATH the owner compiles through it; without one it only admits (--no-compiler).
+  // The owner compiles through a fixture `cargo` first on PATH.
   const bin=join(f.own,'cargo-bin');
-  if(cargo!==undefined){mkdirSync(bin,{recursive:true});writeFileSync(join(bin,'cargo'),'#!/bin/sh\n'+cargo);chmodSync(join(bin,'cargo'),0o755);}
+  mkdirSync(bin,{recursive:true});writeFileSync(join(bin,'cargo'),'#!/bin/sh\n'+cargo);chmodSync(join(bin,'cargo'),0o755);
   writeFileSync(script,`#!/bin/sh
 ${JSON.stringify(process.execPath)} --input-type=module -e 'import {ownMemory} from ${JSON.stringify(new URL('../gate/test-memory.ts',import.meta.url).href)};ownMemory(${memory},{disk:{freeBytes:${freeBytes},freeInodes:100}});' || exit 1
-${cargo===undefined?'':`PATH=${JSON.stringify(bin)}:"$PATH" `}CARGO_TARGET_DIR=${target} exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(f.tree,'tooling/gate/build.ts'))} --profile nts-dev${cargo===undefined?' --no-compiler':''}
+PATH=${JSON.stringify(bin)}:"$PATH" exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(f.tree,'tooling/gate/build.ts'))} --profile nts-dev
 `);
   chmodSync(script,0o755);
   return {commit:head.stdout.trim(),build:[script]};
@@ -255,12 +253,12 @@ ${cargo===undefined?'':`PATH=${JSON.stringify(bin)}:"$PATH" `}CARGO_TARGET_DIR=$
 
 test('the build owner waits for statfs when the disk moves below the floor after the landing admitted it',t=>{
   const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:60*2**30,freeInodes:100}});
-  const {commit,build}=buildOwner(t,f,39*2**30);
+  const {commit,build}=buildOwner(t,f,39*2**30,'echo "cargo started" >&2\nexit 101\n');
   const result=inUnit(t,f,['build'],commit,{build},readmit(f,60*2**30));
   const log=readFileSync(join(f.run,'build.log'),'utf8');
-  assert.equal(result.state,'green',result.message+'\n'+log);
-  assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),['build PASS']);
-  assert.match(log,/the nts-dev build waits for disk: 39\.0 GiB free/);
+  // Cargo starts once the wait ends; the fixture's own refusal is then the verdict.
+  assert.match(log,/the nts-dev build waits for disk: 39\.0 GiB free[\s\S]*cargo started/);
+  assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict+' '+row.reason),['build FAIL exit 101']);
 });
 
 /** The successful retry stands in for Cargo and supplies the real replay pin receipt. */
@@ -326,7 +324,7 @@ test('a step whose own output says ENOSPC runs again once; printing it and faili
 test('a compile error in the real build owner publishes no instrument and refuses the change',t=>{
   // The landing's build now carries the step-result protocol: a compile error must stay the change's own failure.
   const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:60*2**30,freeInodes:100}});
-  const {commit,build}=buildOwner(t,f,60*2**30,{cargo:'echo "error[E0308]: mismatched types" >&2\nexit 101\n'});
+  const {commit,build}=buildOwner(t,f,60*2**30,'echo "error[E0308]: mismatched types" >&2\nexit 101\n');
   const result=inUnit(t,f,['build','tests'],commit,{build});
   const log=readFileSync(join(f.run,'build.log'),'utf8');
   assert.equal(result.state,'red',result.message+'\n'+log);assert.match(log,/error\[E0308\]/);

@@ -94,7 +94,6 @@ test('a tests-only gate run uses the workspace test compiler with no caller over
   assert.equal(picked,fresh);
   assert.equal(readFileSync(picked,'utf8'),'fresh workspace test compiler');
   assert.deepEqual(standalonePolicy(env,{}),[]);
-  assert.equal(workspaceTestCompiler([{name:'rust-inputs'}],env,root,[]),fresh);
   assert.throws(()=>workspaceTestCompiler(tests,{...env,CARGO_INCREMENTAL:'0'},root,[]),/Rust test profile: workspace requires CARGO_INCREMENTAL=1/);
   const alias=join(root,'build-alias');symlinkSync(target,alias);
   assert.equal(workspaceTestCompiler(tests,{NTS_BIN:join(alias,'nts-dev','nts')},root,[]),fresh);
@@ -241,19 +240,6 @@ test('an inner run accepts its complete seal and requires the executable in its 
   assert.throws(()=>assertPreparedInnerTests({...invocation,env:{...env,NTS_BIN:join(root,'other-nts')}}),/inner NTS_BIN must name the compiler built by node tooling\/gate\/inner\.ts --no-agree/);
   rmSync(compiler);
   assert.throws(()=>assertPreparedInnerTests(invocation),/inner NTS_BIN is unavailable/);
-});
-
-test('doctest routes withhold the compiler, so no doc example can run a stale build; inner keeps it',()=>{
-  const env={NTS_BIN:'/built/nts',NTS_SUITE_BIN:'/built/nts-suite',NTS_DOCTEST_CRATES:'nts-core'};
-  for(const route of ['doctests','doctests-build'] as const){
-    const invocation=testInvocation(route,[],env);
-    assert.equal(invocation.env.NTS_BIN,undefined,route);
-    assert.equal(invocation.env.NTS_SUITE_BIN,undefined,route);
-    assert.equal(invocation.env.NTS_DOCTEST_CRATES,'nts-core',route);
-  }
-  assert.equal(env.NTS_BIN,'/built/nts','the caller environment is not mutated');
-  assert.equal(testInvocation('inner',['--no-run'],env).env.NTS_BIN,'/built/nts');
-  assert.equal(testInvocation('workspace',[],env).env.NTS_SUITE_BIN,'/built/nts-suite');
 });
 
 test('compile-only inner builds do not need runtime preparation and a test filter cannot pretend to be no-run',()=>{

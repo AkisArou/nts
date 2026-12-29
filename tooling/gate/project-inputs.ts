@@ -1,4 +1,4 @@
-// Project discovery and parsed config inputs have one owner for selectors and staging.
+// Project discovery and parsed config inputs have one owner for graphs and staging.
 import {createRequire} from 'node:module';
 import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {captureToolchain,toolchainFact,toolchainDescriptor,type Capture,type InstalledTypeScript} from '../differential/oracle-toolchain.ts';
@@ -10,7 +10,7 @@ import {projectAncestorAbsence,projectOwnerAncestorAbsence,type ProjectEnvironme
 import {projectDependencies,type InstalledProjectDependency} from './project-dependencies.ts';
 import type {DependencyCatalogTrust} from '../inputs/dependency-catalog.ts';
 import {readerObservationCapture,type CapturedReaderObservation} from './reader-observations.ts';
-import {inCorpusRegion,CorpusRegionEscape,type CorpusProjects} from './corpus-region.ts';
+import {inCorpusRegion,CorpusRegionEscape} from './corpus-region.ts';
 
 export type ProjectInputs={configs:string[];roots:string[];modules:{path:string;imports:string[]}[];observations:HostObservation[];installedObservations:{observation:HostObservation;capability:InstalledTypeScript}[];
   /** Detached transaction outputs. Readers attach their own provenance;
@@ -54,10 +54,9 @@ function wildcardTypeRoots(options:import('typescript/sync').RawCompilerOptions,
 }
 /** One graph owns one lazy SDK process. Every read still constructs a fresh
  * Program and filesystem transaction; no result or observation is cached.
- * `corpus` is a selector's policy for compiled-program reads
- * (tooling/gate/corpus-region.ts): 'declared' parses each config and builds
- * no Program, 'checked' builds it; both refuse a read outside the region. */
-export function projectInputOwner(source:string,installed?:()=>Capture,generatedTemporaryParent?:string,dependencyCatalog:DependencyCatalogTrust|null=null,corpus?:CorpusProjects){
+ * `declaredCorpus` parses each compiled-program config and builds no Program,
+ * refusing a read outside the corpus region (corpus-region.ts). */
+export function projectInputOwner(source:string,installed?:()=>Capture,generatedTemporaryParent?:string,dependencyCatalog:DependencyCatalogTrust|null=null,declaredCorpus=false){
   const require=createRequire(import.meta.url);
   let api:import('typescript/sync').API|undefined,closed=false;
   let active:ProjectTransaction|undefined;
@@ -91,11 +90,10 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
       },
     }});
   }
-  /** `checked`: a declared owner reads this compiled request checked anyway. */
-  return {read(entries:readonly ProjectRequest[],compiled=false,checked=false,regionPolicy=corpus):ProjectInputs{
+  return {read(entries:readonly ProjectRequest[],compiled=false):ProjectInputs{
     if(closed)throw Error('project input owner is closed');
     if(active)throw Error('project input owner already has an active transaction');
-    const policy=!compiled?undefined:checked&&regionPolicy?'checked':regionPolicy;
+    const declared=compiled&&declaredCorpus;
     const subject=entries.length===1?(entries[0]!.kind==='generated'?entries[0]!.directory:entries[0]!.path):entries.map(entry=>entry.path).join(', ');
     /** A corpus read outside the region refuses the change, by path. */
     const region=(path:string,how:string):void=>{
@@ -127,7 +125,7 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
         transaction.configEntries=entries;
         let parsed:ReturnType<typeof api.parseConfigFile>;
         try{parsed=api.parseConfigFile(project);}finally{transaction.configEntries=null;}
-        if(policy){
+        if(declared){
           for(const file of parsed.fileNames)region(file,'includes');
           for(const reference of parsed.projectReferences??[])region(reference.path,'references');
           const options=parsed.options as {baseUrl?:unknown;typeRoots?:unknown;rootDir?:unknown;rootDirs?:unknown;paths?:unknown};
@@ -218,7 +216,7 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
         const {parsed,references}=acquireConfig(project);
         const generated=transaction.generated.find(row=>row.config===project);
         matches.push(projectMatch(source,generated?request:{kind:'config',path:owned(project)},parsed.fileNames));
-        if(policy==='declared')for(const file of parsed.fileNames)roots.add(owned(file));
+        if(declared)for(const file of parsed.fileNames)roots.add(owned(file));
         else compile(parsed,parsed.fileNames,project,request);
         for(const reference of references)add(reference,request);
       }
@@ -252,7 +250,7 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
       // Every read inside the source tree, the configs' own and the Program's,
       // lies in the region. Reads outside it (the toolchain, a generated
       // config's private directory, ancestor absences) have their own owners.
-      if(policy){
+      if(declared){
         for(const config of configs)region(resolve(source,config),'reads');
         for(const [module,edges]of modules){region(resolve(source,module),'reads');for(const edge of edges)region(resolve(source,edge),'imports');}
         for(const observation of filesystem.captured()){
@@ -303,7 +301,7 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
         ?{reason:dependencies.reason,packages:[...reached].map(([name,file])=>({package:name,file}))}:undefined;
       return {configs:[...configs],roots:[...roots],modules:[...modules].map(([path,imports])=>({path,imports:[...imports]})),observations,installedObservations,generatedObservations,hostObservations,dependencyObservations,pinObservations:pinFilesystem.captured(),matches,
         readerInputs:reader.finish(),pinInputs:pinInputs.finish(),matchingEntries,
-        ...(installationReach?{installationReach}:{}),...(policy==='declared'?{declared:true as const}:{})};
+        ...(installationReach?{installationReach}:{}),...(declared?{declared:true as const}:{})};
     }catch(error){failure={error};throw error;}
     finally{active=undefined;const failures:unknown[]=[];for(const generated of transaction.generated)try{generated.close();}catch(error){failures.push(error);}if(failures.length)throw new AggregateError(failure?[failure.error,...failures]:failures,'generated project cleanup failed',failure?{cause:failure.error}:undefined);}
   },close(){

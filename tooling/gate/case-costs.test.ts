@@ -321,31 +321,13 @@ test("aggregate peaks use supplied observations and retained scopes retire on de
   assert.equal(((await summarizeCosts(dir,[],[step])).steps.examples as any).aggregate_memory.unknown_scopes,1);
 });
 
-test("artifact shadow counts distinguish cross-run matches, mismatches, misses and unavailable keys", async t => {
+test("reuse summary counts actual skips and tool-only CPU without inventing unknown costs", async t => {
   const dir = fixture(t);
   const rows = [
-    { status: "miss", run: "run-a" },
-    { status: "hit-match", run: "run-b", baseline_run: "run-a" },
-    { status: "hit-match", run: "run-b", baseline_run: "run-b" },
-    { status: "hit-mismatch", run: "run-b", baseline_run: "run-a" },
-    { status: "unavailable", run: "run-b" },
-  ];
-  writeFileSync(join(dir, "shadow-1-0.jsonl"), rows.map(row => JSON.stringify({ event: "artifact.shadow", kind: "assemble", step: "examples", ...row })).join("\n") + "\n");
-  const result = (await summarizeCosts(dir, [], [step]));
-  assert.deepEqual((result.steps.examples as any).artifact_shadow, {
-    observations: 5, skipped_runs: 0, eligible_for_skipping: false, mismatch_evidence: [], kinds: { assemble: {
-      observations: 5, misses: 1, matching_hits: 2, mismatching_hits: 1, unavailable: 1, cross_run_hits: 2,
-    } },
-  });
-});
-
-test("reuse summary counts actual skips and matching tool-only CPU without inventing unknown costs", async t => {
-  const dir = fixture(t);
-  const rows = [
-    { status: "fresh", enabled: false, tool_cpu_s: .5, matching_hit_cpu_s: .5 },
-    { status: "fresh", enabled: false, tool_cpu_s: .7, matching_hit_cpu_s: null },
-    { status: "fresh", enabled: false, tool_cpu_s: null, matching_hit_cpu_s: null },
-    { status: "reused", enabled: true, tool_cpu_s: null, matching_hit_cpu_s: null },
+    { status: "fresh", enabled: false, tool_cpu_s: .5 },
+    { status: "fresh", enabled: false, tool_cpu_s: .7 },
+    { status: "fresh", enabled: false, tool_cpu_s: null },
+    { status: "reused", enabled: true, tool_cpu_s: null },
   ];
   writeFileSync(join(dir, "reuse-1-0.jsonl"), rows.map(row => JSON.stringify({ event: "artifact.reuse", kind: "jvm-verifies", step: "examples", ...row })).join("\n") + "\n");
   const result = (await summarizeCosts(dir, [], [step])).steps.examples as any;
@@ -353,9 +335,7 @@ test("reuse summary counts actual skips and matching tool-only CPU without inven
   assert.equal(result.artifact_reuse.fresh_runs, 3);
   assert.equal(result.artifact_reuse.tool_cpu_s.n, 2);
   assert.equal(result.artifact_reuse.tool_cpu_s.sum, 1.2);
-  assert.equal(result.artifact_reuse.matching_hit_cpu_s.sum, .5);
   assert.equal(result.artifact_reuse.unknown_cpu_runs, 1);
-  assert.equal(result.artifact_shadow.skipped_runs, 1);
 });
 
 

@@ -2,9 +2,7 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
 /**
  * The Chromium runtime's verification, as one command: everything that says
- * it still agrees with V8, on both backends. tooling/gate/owed.mjs settles
- * its files -- they owe no gate step of their own -- on the strength
- * of this run.
+ * it still agrees with V8, on both backends. No gate step runs it.
  *
  *   node tooling/chromium/verify.ts [--profile baseline|perf]
  *

@@ -27,7 +27,6 @@ pub(super) struct Oracle<'a> {
     reference: std::cell::RefCell<Option<super::oracle_emit::ProgramReference>>,
     shared: bool,
     pub(super) compiled: &'a [super::Testable],
-    pub(super) sources: &'a [nts_diagnostics::SourceFile],
     pub(super) coverage: &'a super::oracle_coverage::Coverage,
 }
 
@@ -68,7 +67,6 @@ impl<'a> Oracle<'a> {
             entry: &check.entry,
             project: tsconfig,
             compiled,
-            sources: &check.snapshot.sources,
             coverage,
             prepared: std::cell::RefCell::new(prepared),
             reference: std::cell::RefCell::new(None),
@@ -125,7 +123,6 @@ impl<'a> Oracle<'a> {
             self.dir,
             self.entry,
             &super::interleaved(testable),
-            self.sources,
             self.coverage,
             prepared
                 .as_ref()
@@ -196,7 +193,6 @@ impl<'a> Oracle<'a> {
                 self.dir,
                 self.entry,
                 selected,
-                self.sources,
                 &coverage,
                 prepared.as_ref().context("missing oracle window image")?,
             )

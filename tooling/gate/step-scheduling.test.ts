@@ -328,12 +328,22 @@ test("a step's usable width counts the frontend cap, so a capped step is not ran
   assert.deepEqual(orderStepStarts(["other", "frontend"], name => work[name]! / usableWidth(steps[name]!, budget)), ["frontend", "other"]);
 });
 
+/** A Cargo workspace whose one test target is core's library: the target the fixtures' histories measured. */
+function coreOnlyWorkspace(root: string): void {
+  const crate = join(root, "compiler/core");
+  mkdirSync(join(crate, "src"), { recursive: true });
+  writeFileSync(join(root, "Cargo.toml"), '[workspace]\nresolver = "3"\nmembers = ["compiler/core"]\n');
+  writeFileSync(join(crate, "Cargo.toml"), '[package]\nname = "nts-core"\nversion = "0.0.0"\nedition = "2024"\n');
+  writeFileSync(join(crate, "src/lib.rs"), "");
+}
+
 test("measured CPU work starts TypeScript at full width against a competing fixed grant", t => {
   const own = newTestScratch("step-scheduling-run");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
   const root = join(own, "repo"), gate = join(root, "tooling/gate"), target = join(own, "target"), run = join(own, "gate-run");
   mkdirSync(gate, { recursive: true }); mkdirSync(join(target, "gate-costs"), { recursive: true });
   const source = fileURLToPath(new URL("./", import.meta.url));
   copyModuleClosure(["tooling/gate/run.mjs"],root);
+  coreOnlyWorkspace(root);
   const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const baseline = fixtureBaseline("tests\t900\t10000\t8\ntypescript-c\t1\t1\t8\ntypescript-oracles\t1\t1\t8\n");
   writeFileSync(join(gate, "times.tsv"), baseline);
@@ -363,7 +373,7 @@ fi
   // Publishing the fixture's empty reference must never reuse an outer
   // TypeScript producer's capture directory.
   const planned = gateEnvironment(hostEnvironment(process.env), { run, oracleRoot:root, owned: { ...cache.owned,
-    NTS_GATE_STEPS: "tests typescript-c", NTS_GATE_SLOTS: "12", NTS_RUST_TARGETS:"compiler/core/src/lib.rs",
+    NTS_GATE_STEPS: "tests typescript-c", NTS_GATE_SLOTS: "12",
     ...memory, CARGO_TARGET_DIR: target, NTS_BIN: compiler,
   } });
   assert.equal(JSON.parse(planned.env.NTS_ORACLE_DEPENDENCIES!).directory,join(run,"tmp/oracle-dependencies"));
@@ -401,6 +411,7 @@ test("a fail-fast run starts its quick checks before its long steps, and a lint'
   mkdirSync(gate, { recursive: true }); mkdirSync(join(target, "gate-costs"), { recursive: true });
   const source = fileURLToPath(new URL("./", import.meta.url));
   copyModuleClosure(["tooling/gate/run.mjs"],root);
+  coreOnlyWorkspace(root);
   const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   writeFileSync(join(gate, "times.tsv"), fixtureBaseline("tests\t900\t10000\t8\nclippy\t20\t30\t4\nrustfmt\t5\t5\t1\n"));
   const memory = gateFixtureMemory(join(own, "memory"), root, {
@@ -425,7 +436,7 @@ fi
 `);
   const compiler = join(own, "nts"); writeFileSync(compiler, "controlled compiler identity\n");
   const planned = gateEnvironment(hostEnvironment(process.env), { run, oracleRoot:root, owned: { ...cache.owned,
-    NTS_GATE_STEPS: "tests clippy rustfmt", NTS_GATE_SLOTS: "12", NTS_GATE_FAIL_FAST: "1", NTS_RUST_TARGETS:"compiler/core/src/lib.rs",
+    NTS_GATE_STEPS: "tests clippy rustfmt", NTS_GATE_SLOTS: "12", NTS_GATE_FAIL_FAST: "1",
     ...memory, CARGO_TARGET_DIR: target, NTS_BIN: compiler,
   } });
   const actual = spawnTest(process.execPath, [join(gate, "run.mjs")], { cwd: root, env: planned.env, encoding: "utf8" });
@@ -492,7 +503,7 @@ type MemoryFixture = {
   /** A private runner acknowledges this actual charge through the fixture's FIFO. */
   acknowledgeCharge?: number;
   /** Fail only the staged terminal owner, after the actual cleanup request. */
-  lateCleanup?:'broker'|'diagnostics';
+  lateCleanup?:boolean;
   reportOrder?:'before'|'after';
 };
 
@@ -525,11 +536,7 @@ function memoryRun(t: { after: (fn: () => void | Promise<void>) => void }, { ste
       if(lateCleanup){
         const report="registerCommandCloser('gate run report '+RUN_DIR,{",resources="registerCommandCloser('gate run resources '+RUN_DIR,{",end='mkdirSync(RUN_DIR, { recursive: true });';
         assert.ok(source.includes(report)&&source.includes(resources)&&source.includes(end),'cleanup control follows the actual registered owners');
-        if(lateCleanup==='broker')source=source.replace(report,"const realBrokerClose=tok.close;tok.close=()=>{realBrokerClose();throw Error('late broker cleanup control');};\n"+report);
-        else{
-          const diagnostics='try{diagnostics?.close();}';assert.ok(source.includes(diagnostics));
-          source=source.replace(diagnostics,"try{diagnostics?.close();throw Error('late diagnostics cleanup control');}");
-        }
+        source=source.replace(report,"const realBrokerClose=tok.close;tok.close=()=>{realBrokerClose();throw Error('late broker cleanup control');};\n"+report);
         if(reportOrder==='before'){
           const first=source.indexOf(report),second=source.indexOf(resources),last=source.indexOf(end,second);
           source=source.slice(0,first)+source.slice(second,last)+source.slice(first,second)+source.slice(last);
@@ -606,8 +613,8 @@ test('an observed run uses the ordinary measured peak and leaves ordinary histor
   assert.deepEqual(readFileSync(source),before,'even observer-inflated samples cannot change the ordinary history');
 });
 
-for(const lateCleanup of ['broker','diagnostics'] as const)test(`a late ${lateCleanup} cleanup failure is in the published summary before the tree lock ends`,t=>{
-  const fixture:MemoryFixture={steps:'clippy',rows:{clippy:{slots:1,peak:1,bound:60}},times:'clippy\t1\t1\t1\n',payload:':',availableKiB:24*2**20,lateCleanup};
+test('a late broker cleanup failure is in the published summary before the tree lock ends',t=>{
+  const fixture:MemoryFixture={steps:'clippy',rows:{clippy:{slots:1,peak:1,bound:60}},times:'clippy\t1\t1\t1\n',payload:':',availableKiB:24*2**20,lateCleanup:true};
   const before=memoryRun(t,{...fixture,reportOrder:'before'});
   assert.equal(before.result.status,2,before.output);assert.equal(before.step('clippy').verdict,'PASS',before.output);
   assert.equal(before.summary.verdict,'green','publishing before cleanup hides its failure');
@@ -615,7 +622,7 @@ for(const lateCleanup of ['broker','diagnostics'] as const)test(`a late ${lateCl
   const after=memoryRun(t,{...fixture,reportOrder:'after'});
   assert.equal(after.result.status,2,after.output);assert.equal(after.step('clippy').verdict,'PASS',after.output);
   assert.equal(after.summary.verdict,'red');
-  assert.equal(after.summary.scope_cleanup.state,'error');assert.match(after.summary.scope_cleanup.reason!,new RegExp('late '+lateCleanup+' cleanup control'));
+  assert.equal(after.summary.scope_cleanup.state,'error');assert.match(after.summary.scope_cleanup.reason!,/late broker cleanup control/);
   assert.deepEqual(lineView(after.line),{waiting:[],started:[]},'the error does not bypass leaving the line and the register');
 });
 

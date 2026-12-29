@@ -6,11 +6,12 @@ import { assertLandingEnvironment } from "../gate/canonical-environment.ts";
 import { rankedScopeArgs } from "../gate/scopes/bound-slice.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { gateEnvironmentError } from "../gate/environment.ts";
-import { revParse, sharedCheckout } from "./git.ts";
+import { changedPaths, mergeBase, revParse, sharedCheckout } from "./git.ts";
 import { LANDING_HOME, Queue, submit, withdrawChange, type Result } from "./queue.ts";
 import {landingStatus,reportLandingStatus} from "./status.ts";
 import {Pool,POOL_HOME,isPoolTree} from "./pool.ts";
 import { ruleSelect } from "./rules.ts";
+import { describeSelection } from "./selection.ts";
 import { drain, landingBudget, machineConfig } from "./service.ts";
 import { registerCommandCloser } from "../differential/command-entry/main.ts";
 import { GateResource } from '../gate/gate-resource.ts';
@@ -67,12 +68,12 @@ async function rankRerun(): Promise<number | undefined> {
  * in this pool tree at its HEAD, as the landing ran it (rerun.ts). It answers
  * the caller only: nothing is queued, answered or landed.
  */
-async function rerun(root: string, id: string, step: string, traceRustInputs: boolean): Promise<number> {
+async function rerun(root: string, id: string, step: string): Promise<number> {
   const tree = toplevel();
   if (!tree || !isPoolTree(tree)) { say(`rerun runs in a task's pool tree; ${tree || process.cwd()} is not one`); return 2; }
   const ranked = await rankRerun();
   if (ranked !== undefined) return ranked;
-  return inOwnTree(tree, "rerun", signal => rerunIn(root, tree, id, step, traceRustInputs, signal));
+  return inOwnTree(tree, "rerun", signal => rerunIn(root, tree, id, step, signal));
 }
 
 async function wait(root: string, id: string): Promise<number> {
@@ -115,18 +116,25 @@ async function serve(root: string): Promise<number> {
   return 0;
 }
 
-const USAGE = "usage: check.ts <commit> [--dry-run | --owed-tests | --no-wait] [--alone] [--branch <name>] | rerun <id> --step <name> [--trace-rust-inputs] | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
+/** `<commit> --dry-run`: the steps landing it would run and their estimate, from the table alone. Nothing runs. */
+function dryRun(root: string, sha: string): number {
+  const git = { root }, main = revParse(git, "refs/heads/main");
+  const from = mergeBase(git, main, sha), paths = changedPaths(git, from, sha);
+  const { selection, tooling } = ruleSelect(root, join(LANDING_HOME, "costs.json"), BUDGET)(from, sha, paths);
+  say(`${sha.slice(0, 12)} changes ${paths.length} path(s) since ${from.slice(0, 12)}`);
+  console.log(describeSelection(selection, tooling));
+  return 0;
+}
+
+const USAGE = "usage: check.ts <commit> [--dry-run | --no-wait] [--alone] [--branch <name>] | rerun <id> --step <name> | status [--json] | withdraw <id|commit> | retry <id> | serve | wake-release --pid <pid> --what <job>";
 
 export async function main(argv: string[]): Promise<number> {
   const parsed = parseCheckArguments(argv), [first, second] = parsed.positionals;
   const flag = (name: string) => parsed.flags.has(name), option = (name: string) => parsed.options.get(name);
   if (parsed.missing.length) { say(`${parsed.missing.join(", ")} needs a value`); return 2; }
-  if(flag('--trace-rust-inputs')&&first!=='rerun'){
-    say('--trace-rust-inputs is an observation of rerun, never a queued verdict policy');return 2;
-  }
   // Before the subcommand acts: a mode or option it does not take is a mistake, never ignored.
   const foreign = foreignArguments(parsed);
-  if (foreign.length) { say(`${parsed.subcommand} does not take ${foreign.join(", ")}`); console.error(USAGE); return 2; }
+  if (foreign.length) { say(`${parsed.subcommand ?? "a commit"} does not take ${foreign.join(", ")}`); console.error(USAGE); return 2; }
   let root: string;
   try { root = sharedCheckout(); } catch (error) { say((error as Error).message); return 2; }
   if (first === "status") return reportLandingStatus(landingStatus(root,LANDING_HOME,hostObservations().wallNow()),flag("--json")?{json:true}:{pool:new Pool(POOL_HOME,{root})});
@@ -145,7 +153,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (first === "rerun" && second && option("--step")) {
     try { assertLandingEnvironment(); } catch (error) { say((error as Error).message); return 2; }
-    return rerun(root, second, option("--step")!, flag("--trace-rust-inputs"));
+    return rerun(root, second, option("--step")!);
   }
   if (flag("--here")) { say("--here is gone: queue the change (`check.ts <commit>`), and diagnose a refused one with `check.ts rerun <id> --step <name>`"); return 2; }
   if (!first || parsed.subcommand !== null) { console.error(USAGE); return 2; }
@@ -155,6 +163,7 @@ export async function main(argv: string[]): Promise<number> {
   try {
     sha = revParse({ root: tree ?? root }, first);
   } catch (error) { say((error as Error).message); return 2; }
+  if (flag("--dry-run")) return dryRun(root, sha);
   // The steps every change with Rust in reach owes need the JVM and the SDK: say so before queueing.
   const missing = gateEnvironmentError(root, ["tests", "tooling"], null);
   if (missing) { say(missing); return 2; }

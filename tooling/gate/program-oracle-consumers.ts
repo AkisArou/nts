@@ -3,7 +3,7 @@
 // exactly when its row in the step table needs that producer, so the table's
 // `needs` column is the only list. The runner hands these steps the producer's
 // reference and schedules the producer before them (run.mjs); the landing
-// selection adds the producer to any change that owes one of them (owed.mjs).
+// selection adds the producer to any change that owes one of them (change-steps.ts).
 //
 // It reads whichever table it is given, so a test's stand-in table keeps its
 // own consumers.

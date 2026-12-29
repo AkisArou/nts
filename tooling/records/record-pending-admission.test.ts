@@ -31,21 +31,14 @@ test("every recorder family declares who admits its commands", () => {
     dex: ["tooling/android/dex-record.ts", "records-dex"],
     "compile-times": ["tooling/gate/compile-counter-calibrate.ts", "command", COMPILE_ARMS.nogc.table],
     "type-checks": ["tooling/gate/tooling-types.ts", "records-type-checks"],
-    "rust-selector": ["tooling/gate/rust-selector-write.ts", "records-rust-selector"],
-    "full-gate": [null, "no-command"],
     "memory-census": ["tooling/records/memory-census.ts", "command"],
-  } as const satisfies Record<keyof typeof RECORD_FAMILIES, readonly [string | null, string, string?]>;
+  } as const satisfies Record<keyof typeof RECORD_FAMILIES, readonly [string, string, string?]>;
   assert.deepEqual(Object.keys(RECORD_FAMILIES), Object.keys(routes));
   for (const kind of Object.keys(routes) as (keyof typeof routes)[]) {
     const [script, owner, record = "pending"] = routes[kind];
     const runs = recorderRuns(kind, [{ kind, name: "test/one", record }]);
     const { admission } = RECORD_FAMILIES[kind];
-    assert.deepEqual(admission, owner === "command" || owner === "no-command" ? owner : { key: owner }, kind);
-    if (script === null) {
-      assert.deepEqual(runs, [], kind);
-      assert.throws(() => recorderCommand(kind, ["unexpected.ts"], admission), new RegExp(kind));
-      continue;
-    }
+    assert.deepEqual(admission, owner === "command" ? owner : { key: owner }, kind);
     assert.deepEqual(runs.map(args => args[0]), [script], kind);
     const [, argv] = recorderCommand(kind, runs[0]!, admission);
     if (owner === "command") assert.match(argv[0]!, /\/case-bound\.ts$/, kind);

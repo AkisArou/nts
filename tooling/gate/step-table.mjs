@@ -23,6 +23,9 @@
 //          takes seconds: one never measured is costed at seconds. It uses no
 //          oracle: a run of only treeOnly steps captures no oracle
 //          dependencies, and an oracle entry inside one fails by its name
+//   wide   the step guards whole programs (addons, the runtime's integrity,
+//          the device), so no landing runs it: the full check's wide run
+//          does (census/full.ts), and searches a red over the landings since
 //   capabilities  environment requirements, read before a landing/full run takes the lock
 //   bound  seconds the step may run before it is stopped and held, for a step
 //          whose recorded cost cannot derive one (step-bound.ts): no committed
@@ -53,8 +56,7 @@ import { statedBoundProblem } from "./step-bound.ts";
 export const STEPS = [
   // Its history is the last build's, which a warm cache makes seconds; a cold
   // release build of the workspace took about forty minutes beside a gate.
-  { name: "build", slots: 8, min: 4, lock: "cargo", buildsIn: "target", bound: 7200, doc: "compiler and selected doctest prerequisites build" },
-  { name: "cargo-watch-parity", slots: 8, min: 4, lock: "cargo", buildsIn: "target", after: ["build"], bound: 600, doc: "Rust compile selection agrees with Cargo's watches and dep-info" },
+  { name: "build", slots: 8, min: 4, lock: "cargo", buildsIn: "target", bound: 7200, doc: "compiler builds" },
   // Its own target directory (see stepEnv), so it neither waits for nor blocks
   // `build` and `tests` on cargo's build-directory lock.
   { name: "clippy", slots: 6, min: 4, lock: "clippy", buildsIn: "target", doc: "lint clean" },
@@ -67,15 +69,6 @@ export const STEPS = [
   { name: "audit", slots: 1, treeOnly: true, doc: "classification reasons, authorities and suite entries" },
   { name: "unicode-freshness", slots: 1, treeOnly: true, doc: "URL-host cases match the offline pinned Unicode source and Node oracle" },
   { name: "jvm-members", slots: 1, treeOnly: true, doc: "JVM catalogue outputs are fresh and reserved names have one owner" },
-  // No `needs` on build: its libraries come from the admitted doctest
-  // preparation before step scopes (doctest-preparation.ts, build.ts
-  // --no-compiler), never from the build step, and no doc example runs the
-  // compiler (its routes carry no NTS_BIN, test-profile.ts). So owed doctests
-  // do not bring the compiler build, and a failed build does not cancel them.
-  // `after` keeps the critical path: both take the cargo lock, and doctests'
-  // longer history would otherwise start it first and hold back the build
-  // every step that drives `nts` waits for.
-  { name: "doctests", slots: 4, min: 1, lock: "cargo", buildsIn: "target", after: ["build"], bound: 3600, doc: "touched crates' doc examples compile and pass" },
   { name: "test262", slots: 1, after: ["build"], doc: "test262 pin, inventory, features audit" },
   // The conformance steps are elastic: the resident pool starts all its
   // workers, and each case holds one token from dispatch to answer
@@ -95,9 +88,9 @@ export const STEPS = [
   // held to its records, listing each case that runs now for the full check.
   // Their bounds derive from CPU history or times.tsv, including the whole
   // concurrent run's CPU share, through step-bound.ts rather than a fixed hour.
-  { name: "test262-census-c", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every test262 directory, whole, on C: recorded rows hold, and what runs now is listed" },
-  { name: "test262-census-llvm", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every test262 directory, whole, on LLVM: recorded rows hold, and what runs now is listed" },
-  { name: "test262-census-jvm", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every test262 directory, whole, on the JVM: recorded rows hold, and what runs now is listed",
+  { name: "test262-census-c", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every test262 directory, whole, on C: recorded rows hold, and what runs now is listed" },
+  { name: "test262-census-llvm", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every test262 directory, whole, on LLVM: recorded rows hold, and what runs now is listed" },
+  { name: "test262-census-jvm", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every test262 directory, whole, on the JVM: recorded rows hold, and what runs now is listed",
     capabilities: ["jvm"],
   },
   // The TypeScript records on one backend each (all.sh's typescript_backend).
@@ -109,16 +102,16 @@ export const STEPS = [
   },
   { name: "outcomes", needs: ["program-oracles"], slots: 1, nts: true, fe: true, doc: "pinned defects still do what they did" },
   { name: "expect-ir", slots: 1, nts: true, fe: true, doc: "representation facts in the corpora hold" },
-  { name: "integrity", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "listings and full-population selector obligations are consistent" },
+  { name: "integrity", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "listings are consistent" },
   // Reads integrity-runtime's `hir --prepared` listings when both are in the
   // run (NTS_DEFINITIONS_FROM), rather than lowering the corpus again.
-  { name: "definitions", elastic: true, slots: 4, min: 2, nts: true, fe: true, after: ["integrity-runtime"], doc: "no runtime module emits fewer functions" },
+  { name: "definitions", wide: true, elastic: true, slots: 4, min: 2, nts: true, fe: true, after: ["integrity-runtime"], doc: "no runtime module emits fewer functions" },
   // Reads the CPU time integrity-runtime measured on that same lowering
   // (NTS_COMPILE_TIMES_FROM); lowers the modules itself when it runs alone.
-  { name: "compile-time", elastic: true, slots: 8, min: 2, nts: true, fe: true, after: ["integrity-runtime"], doc: "NoGC preparation stays within its calibrated instruction budget" },
+  { name: "compile-time", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, after: ["integrity-runtime"], doc: "NoGC preparation stays within its calibrated instruction budget" },
   // No committed baseline: one measured run took 1,352 CPU seconds over 18 minutes.
-  { name: "compile-time-rc", elastic: true, slots: 4, min: 2, nts: true, fe: true, after: ["build"], bound: 3600, doc: "RC preparation stays within its calibrated instruction budget" },
-  { name: "integrity-runtime", elastic: true, slots: 12, min: 4, nts: true, fe: true, doc: "listing rules over the runtime corpus" },
+  { name: "compile-time-rc", wide: true, elastic: true, slots: 4, min: 2, nts: true, fe: true, after: ["build"], bound: 3600, doc: "RC preparation stays within its calibrated instruction budget" },
+  { name: "integrity-runtime", wide: true, elastic: true, slots: 12, min: 4, nts: true, fe: true, doc: "listing rules over the runtime corpus" },
   { name: "assembles", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "runtime LLVM IR assembles" },
   { name: "c-compiles", elastic: true, slots: 8, min: 2, nts: true, fe: true, after: ["profile"], doc: "every runtime program's emitted C compiles" },
   { name: "types", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "snapshot type tables consistent" },
@@ -127,7 +120,6 @@ export const STEPS = [
     capabilities: ["jvm"],
   },
   { name: "tooling-types", slots: 1, treeOnly: true, doc: "every tooling module is strictly checked; legacy diagnostics may only fall" },
-  { name: "gate-inputs", slots: 1, treeOnly: true, doc: "the inventory of full-gate inputs may only fall" },
   { name: "test-host", slots: 1, treeOnly: true, doc: "test dependencies obey host observation ownership" },
   { name: "test-timing", slots: 1, treeOnly: true, doc: "every timer or clock in a test or fixture module is an exact reviewed site" },
   // No committed baseline: the by-hand run (#1136) took 4.9 min wall and
@@ -139,14 +131,6 @@ export const STEPS = [
   { name: "tooling", elastic: true, slots: 15, min: 1, doc: "the gate's own tools pass their tests", capabilities: ["jvm", "android"] },
   { name: "primitives", slots: 1, treeOnly: true, doc: "docs/primitives.md names exist" },
   { name: "tests", slots: 8, min: 4, lock: "cargo", buildsIn: "target", after: ["build"], doc: "cargo test --workspace",
-    capabilities: ["jvm"],
-  },
-  { name: "rust-runtime-structure", slots: 1, treeOnly: true, doc: "every structurally reached Rust source has a runtime reader declaration" },
-  { name: "crate-rules", slots: 1, treeOnly: true, doc: "every crate in the Cargo graph has a rule in owed.mjs" },
-  // The same tests under the file observer: wide, so its bound is its own.
-  // Its capture's first claim, before any run of it is measured: it held
-  // 4.8 GiB at 1e421fac88 with its validation reports beside it (#761 record).
-  { name: "rust-inputs", slots: 8, min: 4, lock: "cargo", buildsIn: "target", after: ["build"], bound: 5400, ownTemporary: true, doc: "a change to every tracked file a Rust test opens owes the tests",
     capabilities: ["jvm"],
   },
   { name: "corpus", slots: 8, min: 4, nts: true, fe: true, doc: "invalid HIR 0, uncompilable C 0, unverifiable class 0",
@@ -162,25 +146,25 @@ export const STEPS = [
   { name: "native-counts", bound: 5400, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every benchmark row's nts C and nts LLVM instruction counts stay inside their band of verified's" },
   { name: "example-refusals", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "per-example refusal counts match the table" },
   { name: "config", slots: 1, treeOnly: true, doc: "nts.config.ts files coherent" },
-  { name: "react-sources", slots: 1, doc: "vendored React sources match the manifest" },
+  { name: "react-sources", wide: true, slots: 1, doc: "vendored React sources match the manifest" },
   // Measured offline inventory: 0.03 s wall, 64 MiB peak RSS (2026-10-24).
   { name: "licenses", slots: 1, treeOnly: true, doc: "compiler dependency license texts match the locked closure" },
   // Native frontend capture checks; they share the ordinary cargo target and lock.
   { name: "frontend-tsrs", slots: 4, min: 4, lock: "cargo", buildsIn: "target", doc: "native source inventory, attributions, Clippy and adapter tests pass" },
-  { name: "profile", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "runtime/node emits without a panic, under the refusal ceiling" },
-  { name: "sweep", slots: 1, nts: true, fe: true, doc: "the value-kind cross-product agrees on C" },
+  { name: "profile", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "runtime/node emits without a panic, under the refusal ceiling" },
+  { name: "sweep", wide: true, slots: 1, nts: true, fe: true, doc: "the value-kind cross-product agrees on C" },
   { name: "llvm", needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every example agrees with node on LLVM" },
   { name: "llvm-rc", needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every example agrees with node on LLVM under RC" },
   { name: "jvm", needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every example agrees with node on the JVM",
     capabilities: ["jvm"],
   },
-  { name: "dex", elastic: true, slots: 8, min: 2, nts: true, fe: true, host: "an Android SDK with build-tools", doc: "d8 accepts emitted classes",
+  { name: "dex", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, host: "an Android SDK with build-tools", doc: "d8 accepts emitted classes",
     capabilities: ["android", "jvm"],
   },
-  { name: "on-device", slots: 1, nts: true, fe: true, host: "an Android device on adb", doc: "bench cases agree on java and dalvikvm",
+  { name: "on-device", wide: true, slots: 1, nts: true, fe: true, host: "an Android device on adb", doc: "bench cases agree on java and dalvikvm",
     capabilities: ["android", "jvm"],
   },
-  { name: "bench-agree", needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "bench cases agree with node",
+  { name: "bench-agree", wide: true, needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "bench cases agree with node",
     capabilities: ["jvm"],
   },
   { name: "launch-agree", needs: ["program-oracles"], bound: 3600, elastic: true, slots: 3, min: 1, nts: true, fe: true, doc: "every launch row's whole program agrees with node on C, LLVM and the JVM",
@@ -193,11 +177,11 @@ export const STEPS = [
   { name: "memory", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "RC: no leak, same answer, counts at floors" },
   // After `profile` when both run: build.sh reuses its `emit-c --napi` output
   // (NTS_ADDON_EMITTED) when profile emitted the module cleanly with this binary.
-  { name: "addons", elastic: true, slots: 8, min: 2, nts: true, fe: true, after: ["profile"], doc: "node modules build, load and publish" },
+  { name: "addons", wide: true, elastic: true, slots: 8, min: 2, nts: true, fe: true, after: ["profile"], doc: "node modules build, load and publish" },
   { name: "blockers", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "blocker fixtures still refuse as they say",
     capabilities: ["jvm"],
   },
-  { name: "divergence", slots: 1, nts: true, fe: true, after: ["addons"], doc: "node divergence instruments" },
+  { name: "divergence", wide: true, slots: 1, nts: true, fe: true, after: ["addons"], doc: "node divergence instruments" },
   // Favoured: every other step runs at `nice +5` beside it. Two of its projects
   // race a timer against a callback, and contention is what makes that race
   // lose (see the comment above its step line in all.sh); it ran alone, last,
@@ -209,8 +193,11 @@ export const STEPS = [
   // burst of ten or more cores. At twelve lanes the step's CPU time was 13,429
   // s against 5,137 at three (2026-10-07) -- the same work, inflated by
   // contention -- and it ended the run.
-  { name: "interop", elastic: true, slots: 6, min: 3, nts: true, fe: true, favoured: true, doc: "interop projects build and run" },
+  { name: "interop", wide: true, elastic: true, slots: 6, min: 3, nts: true, fe: true, favoured: true, doc: "interop projects build and run" },
 ];
+
+/** The steps only the full check's wide run and nightly run. */
+export const WIDE = new Set(STEPS.filter((step) => /** @type {{wide?: boolean}} */ (step).wide).map((step) => step.name));
 
 /** A selected compiler consumer needs the build alongside its declared prerequisites.
  * @param {{readonly needs?: readonly string[], readonly nts?: boolean}|undefined} step */

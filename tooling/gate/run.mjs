@@ -88,15 +88,11 @@ import {FAIL_FAST_STOP} from './fail-fast.ts';
 //   NTS_GATE_STEP_MEMORY_BYTES what its tools size their workers by: the step's
 //                         runaway bound, never below one census worker's own
 //                         cap
-//   NTS_GATE_STEP_FORECAST_BYTES the peak the line admitted the step with: the
-//                         tree's own, else the machine's largest (unset when
-//                         no history measured the step)
 //   NTS_GATE_COSTS_DIR    the run's history and cost files (<target>/gate-costs,
 //                         unless the launcher's code owns another, as a test does)
 
 import {gateBinaryPinRoot, gateBinarySources, NATIVE_COUNTS_STEP, PREPARED_COMPILER,
   pinBinaries as leaseBinaries, verifyPreparedCompiler} from "./binary-pins.ts";
-import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {CgroupDeparted,HostObservationError,sampleCgroup} from "./host-observations.ts";
 import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
@@ -104,10 +100,10 @@ import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
 import {admitLive,attachNested,gateRunEntry,gateRunWaiting,gib,JOB_ENV,leaveStarted,lineDir,newJobId,parentClaim,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
-import {historyKey,narrowedSteps,rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
+import {historyKey,narrowedSteps,wholeSteps} from "./narrowed-steps.ts";
 import {stepsGrowth, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
-import {cargoRuntimeTargets} from './cargo-inputs.ts';
+import {rustTestTargets} from './rust-test-targets.ts';
 import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
 import {collectorArguments, toolingNeedsCompiler} from './tooling-discovery.ts';
 import {STEP_SUCCESSORS} from "./step-successors.ts";
@@ -147,7 +143,6 @@ import {typeScriptOracleHandoff} from '../census/typescript-oracle-results.ts';
 import {programOracleHandoff} from '../differential/oracle-results.ts';
 import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
-import {prepareGateDoctests} from './doctest-preparation.ts';
 import {TreeAuditError,TreeWriteAudit,knownWriteLines,sanctionedOutputs,sharedWriteLines,stepWriteLines,stepWriteReason} from './tree-writes.ts';
 import {startTreeWalker} from './tree-walker.ts';
 
@@ -196,7 +191,6 @@ when every requested step passed.
 
   --help, -h   this text
   --steps      the step names, one per line, with what each checks
-  --tree-only  the steps that read only the tree and take seconds, one per line
   --capabilities  JSON environment capabilities declared by each step
 
 Environment (see the header of tooling/gate/run.mjs for the rest):
@@ -218,9 +212,6 @@ for (const a of args) {
     exitCommand(0);
   } else if (a === "--capabilities") {
     process.stdout.write(JSON.stringify(Object.fromEntries(STEPS.map(s => [s.name, s.capabilities ?? []]))) + "\n");
-    exitCommand(0);
-  } else if (a === "--tree-only") {
-    for (const s of STEPS.filter((s) => s.treeOnly)) process.stdout.write(`${s.name}\n`);
     exitCommand(0);
   } else if (a.startsWith("-")) {
     process.stderr.write(`run.mjs: unknown option ${a}; nothing ran\n\n${USAGE}`);
@@ -519,11 +510,6 @@ function stepEnv(step, slots, scope, startupDirectory) {
   e.NTS_SUITE_BIN = pinned.suite ?? suiteBin;
   e.NTS_CHECKERS = "1";
   e.CARGO_TARGET_DIR = target;
-  if(plan.includes('doctests'))e.NTS_DOCTEST_PREPARATION=env.NTS_DOCTEST_PREPARATION??join(RUN_DIR,'doctest-build.json');
-  if(step.name==='build'){
-    // Compilation belongs to admitted preparation, before step scopes.
-    e.NTS_BUILD_DOCTESTS='0';
-  }
   // clippy checks the same tree in a profile nothing else builds, so its
   // artefacts live apart and it runs beside the release build and `cargo test`
   // instead of queueing on their lock. What it lints is unchanged.
@@ -532,10 +518,8 @@ function stepEnv(step, slots, scope, startupDirectory) {
   delete e.NTS_GATE_CASE_COSTS_DIR;
   if (caseCosts?.available) e.NTS_GATE_CASE_COSTS_DIR = caseCosts.root;
   if(checkStream)Object.assign(e,checkStream.environment(step.name,()=>host.cgroupMembers(scope.group)));
-  if (caseCosts?.available && ["assembles", "jvm-verifies", "dex", "bench-agree", "examples", "rc", "llvm", "llvm-rc", "jvm"].includes(step.name)) {
-    e.NTS_GATE_SHADOW_DIR ??= join(homedir(), ".cache/nts-gate/artifact-shadow/v1");
-    e.NTS_GATE_SHADOW_HELPER = join(HERE, "artifact-shadow.ts");
-  } else delete e.NTS_GATE_SHADOW_DIR;
+  if (step.name === "jvm-verifies") e.NTS_GATE_REUSE_DIR ??= join(homedir(), ".cache/nts-gate/artifact-reuse/v1");
+  else delete e.NTS_GATE_REUSE_DIR;
   e.NTS_GATE_CASE_BINARY_SHA = identities.nts?.sha256;
   // An elastic step's workers ask for tokens; any other step already holds
   // its slots, so whatever token-aware tool it runs must not ask again.
@@ -550,11 +534,6 @@ function stepEnv(step, slots, scope, startupDirectory) {
   // What its tools size their workers by. Separately capped supervisor and
   // worker subtrees share the step's retained accounting root.
   e.NTS_GATE_STEP_MEMORY_BYTES = String(stepBudget(step, slots));
-  // The peak it is admitted with, the tree's own or borrowed: a tool that
-  // grows within the step stays inside it (rust-input-coverage-pool.ts).
-  const admitted = admissionForecast(step, slots).peak;
-  if (admitted === undefined) delete e.NTS_GATE_STEP_FORECAST_BYTES;
-  else e.NTS_GATE_STEP_FORECAST_BYTES = String(admitted);
   if (step.elastic && tokenAddr) e.NTS_GATE_TOKENS = tokenAddr;
   else e.NTS_GATE_TOKEN_HELD = "1";
   const s = String(slots);
@@ -589,12 +568,8 @@ function stepEnv(step, slots, scope, startupDirectory) {
   return oracleStepEnvironment(e,step.name,!step.treeOnly);
 }
 
-/** @type {RunDiagnostics|undefined} */
-let diagnostics;
 /** The run's step lifecycle, published for the full check's run bound (run-lifecycle.ts). @type {RunLifecycleFeed|undefined} */
 let lifecycle;
-/** @type {string|undefined} */
-let diagnosticsFailure;
 /** What the steps wrote inside the checked tree (tree-writes.ts); listed before the first step starts. @type {TreeWriteAudit|undefined} */
 let treeAudit;
 /** The thread the audit's listings run on (tree-walker.ts). @type {import('./tree-walker.ts').TreeWalker|undefined} */
@@ -1469,7 +1444,6 @@ async function start(step, slots, rider = false, signal) {
     finish(step.name, "INSTRUMENT", `step scope setup failed: ${error.message}`, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT" } });
     report(step.name); stop(`step scope setup failed: ${error.message}`); return;
   }
-  try{diagnostics?.beginStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);await scope.drain();stop(`host observation: ${error}`);return;}
   // The limits above it as it starts: a kill it suffers with none of them reached is the machine's (killCause).
   const ancestorsAtStart = ancestorOoms(host, scope.group);
   // The bound samples the step's slice: what it ran, and how long it was
@@ -1649,8 +1623,6 @@ async function start(step, slots, rider = false, signal) {
     // Nothing of the step can write its temporary now.
     try { if (drained) releaseDisk(step.name); }
     catch (error) {if(isCommandExit(error))throw error; cleanupError ??= `step temporary cleanup failed: ${errorText(error)}`; stop(cleanupError); }
-    let stepDiagnostics;
-    try{stepDiagnostics=diagnostics?.endStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);cleanupError=`step host observation failed: ${error}`;stop(cleanupError);}
     running.delete(step.name);
     markTimeline(step.name, "end");
     publishToCome(true);
@@ -1708,7 +1680,7 @@ async function start(step, slots, rider = false, signal) {
       kill_cause: events === null ? null : killCause(events, ancestorsAtStart, ancestorOoms(host, scope.group)) };
     if (memory.killed > 0) memoryRecord.steps_killed++;
     const extra = { exit: code, signal, wall, cpu, user, sys, cpu_measure:measurement?.cpu_measure,gnu_time:gnuTime,maxrss_kb: maxrss, slots, log, started_at: new Date(started).toISOString(), scope: drained, scope_entry: entered,
-      diagnostics:stepDiagnostics, memory, memory_peak_bytes: scope.memoryPeakBytes, ...(diskSummaries.has(step.name) ? { disk: diskSummaries.get(step.name) } : {}), bound_s: bound.seconds, bound_basis: bound.basis,
+      memory, memory_peak_bytes: scope.memoryPeakBytes, ...(diskSummaries.has(step.name) ? { disk: diskSummaries.get(step.name) } : {}), bound_s: bound.seconds, bound_basis: bound.basis,
       bound_cpu_s: cpuBound,
       bound_clock: { execution_s: execution, startup_s: boundState.startup_s, admission_wait_s: boundState.waited_s, cpu_s: boundState.cpu_s, cpu_lost_s: boundState.cpu_lost_s,
         stalled_s: boundState.stalled_s, ...(STEP_CEILING === undefined ? {} : { wall_ceiling_s: STEP_CEILING }) } };
@@ -1883,7 +1855,7 @@ function done(){
  * @param {unknown[]} failures
  */
 function runIsGreen(failures=[]) {
-  return !failures.length&&!interrupted&&!diagnosticsFailure&&scopeCleanup.state==='complete'&&(treeAudit?.clean??true)&&
+  return !failures.length&&!interrupted&&scopeCleanup.state==='complete'&&(treeAudit?.clean??true)&&
     (!TIME_STRICT||!slower().some(s=>results.get(s.name)?.verdict==='PASS'))&&
     plan.every(name=>{const row=results.get(name);return row?.verdict==='PASS'||row?.verdict==='SKIPPED'&&skipPolicy(name,row.reason)!==undefined;});
 }
@@ -1965,7 +1937,6 @@ async function writeSummary() {
   ));
   const summary = {
     schema: 1,
-    diagnostics:diagnostics?.report()??{version:1,state:"incomplete",error:diagnosticsFailure??"host observations did not start"},
     cpu_measure:STEP_CPU_MEASURE,
     environment: normalized.report,
     temporary,
@@ -2157,7 +2128,7 @@ testCompiler = preparedCompiler === undefined
 ntsBin = testCompiler ?? resolve(env.NTS_BIN ?? join(target, "release/nts"));
 suiteBin = resolve(env.NTS_SUITE_BIN ?? join(dirname(ntsBin), "nts-suite"));
 if(plan.includes('tests')){
-  try{rustTests=rustTestSelection(env,()=>cargoRuntimeTargets(ROOT).filter(row=>row.unitTests).map(row=>row.source));}
+  try{rustTests=rustTestTargets(ROOT,env);}
   catch(error){if(isCommandExit(error))throw error;process.stderr.write('tests scheduling: target inventory unavailable; using the safety allowance and the unmeasured bound: '+String(error)+'\n');}
 }
 takeTreeLock();
@@ -2188,7 +2159,6 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
         managerCleanup.abort(fenceFailure);
         scopeCleanup={state:'error',reason:errorText(fenceFailure)};
         tok.cancel();stop(why);
-        diagnostics?.interrupt(fenceFailure);
         return;
       }
     }
@@ -2208,7 +2178,6 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
       try{await checkStream.close();}catch(error){if(isCommandExit(error))throw error;caseCosts?.errors.push(`check telemetry close: ${String(error)}`);}
       caseCosts?.errors.push(...checkStream.errors);
     }
-    try{diagnostics?.close();}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);failures.push(error);}
     try{if(resolutionSession)await closeNodeResolutionSession(resolutionSession);}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{await resolutionClosed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     // The gate run's peak and its cache-inclusive cgroup memory.peak are
@@ -2259,13 +2228,6 @@ if(adoptedTemporary){
   appendFileSync(join(RUN_DIR,'temporary.log'),line);process.stderr.write(line);
 }
 lifecycle = new RunLifecycleFeed(RUN_DIR);
-try{
-  diagnostics=new RunDiagnostics({host,sourceRun:RUN_DIR,startedAt:host.wallNow(),
-    emit:row=>appendFileSync(join(RUN_DIR,'diagnostics.jsonl'),JSON.stringify(row)+'\n'),
-    log:line=>process.stderr.write(line+'\n'),
-    failed:error=>{diagnosticsFailure=String(error);stop(`host observation: ${error}`);}});
-  diagnostics.start();
-}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);}
 caseCosts = new CaseCosts(RUN_DIR);
 try{checkStream=new CheckStream(caseCosts.root,normalized.temporary.path);await checkStream.ready;}
 catch(error){if(isCommandExit(error))throw error;caseCosts.errors.push(`check telemetry unavailable: ${String(error)}`);}
@@ -2274,7 +2236,6 @@ caseCosts.preparePhases(plan,env);
 identities.commit = git("rev-parse", "HEAD");
 const dirty = git("status", "--porcelain", "--untracked-files=no");
 identities.dirty = dirty === null ? null : dirty.split("\n").filter(Boolean).length;
-let doctestSetupFailure;
 let countSetupFailure;
 let preparedCompilerFailure;
 if (preparedCompiler !== undefined) {
@@ -2298,12 +2259,6 @@ if(countCommit!==undefined){
     countSetupFailure=`native counts held: expected a clean checkout of ${countCommit}, found ${identities.commit ?? 'no commit'} with ${identities.dirty ?? 'unknown'} tracked edits`;
   else if(!harness || !recipe)countSetupFailure='native counts held: the controller build recipe has no identity';
   else identities[countMode === '--count-seed' ? 'count_seed' : 'count_probe']={commit:countCommit,harness,build_recipe_sha256:recipe};
-}
-if(!preparedCompilerFailure&&plan.includes('doctests')){
-  try{
-    const receipt=await prepareGateDoctests(plan,env,RUN_DIR,target,ROOT,startupAbort.signal);
-    assignOwnedValues(env,{NTS_DOCTEST_PREPARATION:receipt});
-  }catch(error){if(isCommandExit(error))throw error;doctestSetupFailure=String(error);}
 }
 // The workspace test step pins its compiler after Cargo refreshes it.
 if (!countSetupFailure && !plan.includes("build") && !testCompiler && preparedCompiler === undefined) identify();
@@ -2333,13 +2288,9 @@ function settings() {
 // The run's scopes and its registration come before anything of it runs:
 // every step's slice is under the run's own, and the run's entry in the
 // machine's line is measured as that slice. Without either, no step can run.
-let setupFailure=preparedCompilerFailure??countSetupFailure??doctestSetupFailure, dependencySealFailure;
+let setupFailure=preparedCompilerFailure??countSetupFailure, dependencySealFailure;
 try { if(!setupFailure&&!stopping)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json"), manager:manager.slice, managerCleanup:managerCleanup.signal }); }
 catch (error) {if(isCommandExit(error))throw error; setupFailure = `step scope setup failed: ${error.message}`; }
-if(diagnosticsFailure)setupFailure=`host observation setup failed: ${diagnosticsFailure}`;
-if(!setupFailure&&scopes){
-  try{diagnostics?.attachWorkers(scopes.pressureEndpoint());}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);setupFailure=`host observation setup failed: ${error}`;}
-}
 if (!setupFailure) {
   try {
     registerRun();

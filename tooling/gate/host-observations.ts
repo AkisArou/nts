@@ -3,11 +3,10 @@
 import {closeSync,existsSync,openSync,readFileSync,readSync,readdirSync,realpathSync,statSync,statfsSync,writeSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {durableRecord} from './durable-record.ts';
-import {monitorEventLoopDelay} from 'node:perf_hooks';
 import {HostObservationError} from './host-observation-error.ts';
 export {HostObservationError} from './host-observation-error.ts';
-import {PRESSURE_RESOURCES,loopDelay,parsePressure,pressureReading,type PressureReading,type LoopDelay,type LoopDelayMeter} from './host-pressure.ts';
-export type {PressureReading,LoopDelay,LoopDelayMeter} from './host-pressure.ts';
+import {PRESSURE_RESOURCES,parsePressure,pressureReading,type PressureReading} from './host-pressure.ts';
+export type {PressureReading} from './host-pressure.ts';
 import {availableParallelism,cpus,loadavg} from 'node:os';
 import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
@@ -206,7 +205,6 @@ export type HostObservationFixture = {
    * while the machine's pressure is always the fixture's own reading: no
    * fixture's decision reads the host's PSI (#1144). */
   pressure:{kind:'live';machine:PressureReading}|{kind:'fixed';ownGroup:string;machine:PressureReading;default:PressureReading;cgroups?:Record<string,PressureReading>};
-  loopDelay:{kind:'live'}|{kind:'fixed';value:LoopDelay};
   processUsers:{kind:'proc';root:string}|{kind:'live';pids:number[]};
   unitUsers:UnitOwnershipObservation;
   /** Each cgroup's memory.low, a machine fact the landing service writes on
@@ -254,7 +252,6 @@ export interface HostObservations {
   machinePressure():PressureReading;
   cgroupPressure(group:string):PressureReading;
   cgroupCpuSample(group:string,inode?:string):CgroupCpuSample;
-  loopDelay():LoopDelayMeter;
   /** Same-UID processes holding `roots`. The observing process is left out
    * unless `includeSelf`; `ownPin`'s own pin process holds nothing. */
   processUsers(roots:readonly string[],scope?:TreeProcessScope,options?:ProcessUsersOptions):TreeProcessObservation;
@@ -283,15 +280,6 @@ function livePressure(cgroups:CgroupObservations,group?:string,inode?:string):Pr
   };
   if(group!==undefined)return cgroups.observe(group,'pressure',read);
   try{return read();}catch(error){throw new HostObservationError(`host observation pressure ${root} failed: ${String(error)}`,{cause:error});}
-}
-function liveLoopDelay():LoopDelayMeter{
-  const histogram=monitorEventLoopDelay({resolution:20});histogram.enable();let closed=false;
-  const opened=()=>{if(closed)throw new HostObservationError('host observation loopDelay meter is closed');};
-  return {
-    read:()=>{opened();return loopDelay({count:histogram.count,maxMs:histogram.count?histogram.max/1e6:null,p99Ms:histogram.count?histogram.percentile(99)/1e6:null});},
-    reset:()=>{opened();histogram.reset();},
-    close:()=>{if(!closed){closed=true;histogram.disable();}},
-  };
 }
 
 function number(value:unknown,name:string):number {
@@ -494,8 +482,6 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
         checkedGroup(value.pressure.ownGroup);pressureReading(value.pressure.machine,'pressure.machine');pressureReading(value.pressure.default,'pressure.default');
       }else if(value.pressure?.kind==='live')pressureReading(value.pressure.machine,'pressure.machine');
       else throw new HostObservationError('host observation pressure is missing or invalid');
-      if(value.loopDelay?.kind==='fixed')loopDelay(value.loopDelay.value);
-      else if(value.loopDelay?.kind!=='live')throw new HostObservationError('host observation loopDelay is missing or invalid');
       if(value.processUsers?.kind==='proc'){
         if(typeof value.processUsers.root!=='string'||!isAbsolute(value.processUsers.root))throw new HostObservationError('host observation processUsers.root is missing or invalid');
       }else if(value.processUsers?.kind==='live'){
@@ -682,11 +668,6 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       cgroupPressure:group=>pressureOf(read(),group),
       // One read: the counters and the clock of one version of the file.
       cgroupCpuSample:(group,inode)=>{const value=read(),cpu=cpuOf(value,group,inode),pressure=pressureOf(value,group,inode);return {cpu,pressure,atMs:nowOf(value)};},
-      loopDelay:()=>{
-        const initial=read().loopDelay;if(initial.kind==='live')return liveLoopDelay();let closed=false;
-        const opened=()=>{if(closed)throw new HostObservationError('host observation loopDelay meter is closed');};
-        return {read:()=>{opened();const value=read().loopDelay;if(value.kind!=='fixed')throw new HostObservationError('host observation loopDelay meter changed kind');return loopDelay(value.value);},reset:()=>{opened();},close:()=>{closed=true;}};
-      },
     };
   }
   if(env[FIXTURE_ENVIRONMENT]!==undefined)throw new HostObservationError('fixture host observation capability missing: '+HOST_OBSERVATIONS);
@@ -723,7 +704,6 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
     machinePressure:()=>livePressure(cgroups),
     cgroupPressure:group=>livePressure(cgroups,group),
     cgroupCpuSample:(group,inode)=>{const cpu=liveCgroupCpu(group,cgroups,inode),pressure=livePressure(cgroups,group,inode);return {cpu,pressure,atMs:performance.now()};},
-    loopDelay:liveLoopDelay,
   };
 }
 

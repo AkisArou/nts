@@ -13,12 +13,9 @@ import {clippyTarget} from "./build-targets.ts";
 // # Why
 //
 // AGENTS.md asks for the gate's commands before a landing: `cargo fmt`, clippy
-// over the workspace, the Rust runtime structure check, the gate's own
-// `tests` step over the Rust test targets
-// the landing owes (every one, for any code change), with one checker per
-// process, and `agree.mjs`. The landing's own table answers, never a crate
-// list of inner's: one missed tooling/cli's harness for a runtime/c change,
-// and two landings went red in it (#1417).
+// over the workspace, the gate's own `tests` step (every Rust test target)
+// with one checker per process, and `agree.mjs`. The landing's own table
+// (change-steps.ts) says whether the change owes the tests.
 // Release settings with one code generation unit and thin LTO made the tests
 // alone take 30 to 45 minutes beside a gate (2026-10-22), which then built
 // them again. Every route now runs the same tests in the `nts-dev` profile
@@ -29,18 +26,13 @@ import {clippyTarget} from "./build-targets.ts";
 //
 // # What it runs, in order, stopping at the first red, and at a stop
 //
-// 1. The landing's `rust-runtime-structure` check on the working tree.
-// 2. `cargo fmt --check`, and `clang-format --dry-run -Werror` on any
+// 1. `cargo fmt --check`, and `clang-format --dry-run -Werror` on any
 //    runtime C the change edited.
-// 3. `cargo clippy --workspace --all-targets -- -D warnings`.
-// 4. Build this tree's `nts-dev` compiler, including with `--no-agree`.
-// 5. The gate's `tests` step (tests.mjs, through `all.sh --call tests`) with
-//    NTS_RUST_TARGETS from the landing's selection (inner-selection.ts) and
-//    this tree's `nts-dev` compiler. The selection starts after the audit and
-//    runs beside fmt, clippy and the build; a selection that fails or runs
-//    past SELECTION_BOUND_MS runs every target, never fewer, and a change the
-//    selection owes no `tests` step runs none, as at its landing.
-// 6. `agree.mjs` on c, llvm and jvm, main's pinned compiler before and
+// 2. `cargo clippy --workspace --all-targets -- -D warnings`.
+// 3. Build this tree's `nts-dev` compiler, including with `--no-agree`.
+// 4. The gate's `tests` step (tests.mjs, through `all.sh --call tests`) with
+//    this tree's `nts-dev` compiler, unless the table owes the change none.
+// 5. `agree.mjs` on c, llvm and jvm, main's pinned compiler before and
 //    this tree's `nts-dev` build after -- and with `NTS_RC=1` on c and llvm
 //    when the change reaches the compiler or a runtime, since reference
 //    counting is decided in core.
@@ -56,9 +48,9 @@ import {clippyTarget} from "./build-targets.ts";
 // starts no phase or admission after it, passes the same signal to the
 // running phase (an admission still waiting withdraws its request), and the
 // loop exits by that signal (143 for SIGTERM, 130 for SIGINT) once the phase
-// has drained. `--keep-going` still requires a passing audit and build.
+// has drained. `--keep-going` still requires a passing build.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { availableParallelism,constants,homedir } from "node:os";
 import {gateEnvironment,sealOracleRun} from "./canonical-environment.ts";
 import {finishRunTemporary} from "./run-temporary.ts";
@@ -69,7 +61,7 @@ import {randomUUID} from 'node:crypto';
 import {assignOwnedValues} from './environment-values.ts';
 import {testInvocation} from './test-profile.ts';
 import {readStepInstrument,ToolingInstrumentError} from './step-result.ts';
-import {owedRustTargets,rustTargetsValue} from './rust-target-reach.ts';
+import {changeSteps,readTree} from './change-steps.ts';
 import {PhaseSequence,type PhaseResult} from './phase-sequence.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {ownUnit} from './scopes/bound-slice.ts';
@@ -77,34 +69,6 @@ import {userManager,userManagerFailure,UserBusUnreachableError,type UserManagerC
 
 const ROOT = realpathSync(join(fileURLToPath(import.meta.url), "../../.."));
 let launchEnvironment:NodeJS.ProcessEnv=process.env;
-/** How long the selection may run, admission wait included, before the
- * tests run every target instead. */
-export const SELECTION_BOUND_MS = 30 * 60_000;
-
-/** The Rust tests the tests phase runs: the selection's targets, or every
- * target with the reason when the selection did not answer. */
-export type RustTests = { targets: string[] | "all" | null; failure?: string };
-
-/**
- * A selection's answer file, read strictly: a missing, malformed or empty
- * answer is a failed selection, which runs every target. `null` (no `tests`
- * step owed) comes only from an answer the selection wrote.
- */
-export function readSelection(read: () => string): RustTests {
-  let answer: { targets?: unknown };
-  try { answer = JSON.parse(read()) as { targets?: unknown }; }
-  catch (error) { return { targets: "all", failure: `no answer: ${String(error)}` }; }
-  const targets = answer?.targets;
-  if (targets === null || targets === "all") return { targets };
-  // One target per entry: a blank or multi-line entry would vanish or split in NTS_RUST_TARGETS.
-  if (!Array.isArray(targets) || targets.length === 0 || targets.some(target => typeof target !== "string" || !target || target.includes("\n"))) {
-    return { targets: "all", failure: `an answer that names no targets: ${JSON.stringify(targets)}` };
-  }
-  try { owedRustTargets(targets.join("\n")); }
-  catch (error) { return { targets: "all", failure: String(error) }; }
-  return { targets: targets as string[] };
-}
-
 /**
  * The runtime C a change edited that the gate's format step checks: the files
  * at `runtime/c`'s top level and in its `tests/`. A vendored tree below it
@@ -171,7 +135,7 @@ function phaseEnvironment(env: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return child;
 }
 
-type RunChild = (command: string, args: readonly string[], env?: NodeJS.ProcessEnv, capture?: boolean, cancel?: AbortSignal) => Promise<PhaseResult>;
+type RunChild = (command: string, args: readonly string[], env?: NodeJS.ProcessEnv, capture?: boolean) => Promise<PhaseResult>;
 
 function text(command: string, args: readonly string[]): string {
   const result = spawnSync(command, args, { cwd: ROOT, encoding: "utf8" });
@@ -182,9 +146,7 @@ function text(command: string, args: readonly string[]): string {
 }
 
 const ADMIT = fileURLToPath(new URL("./admit.ts", import.meta.url));
-const SELECTOR = fileURLToPath(new URL("./inner-selection.ts", import.meta.url));
 const CLIPPY_OWNER = fileURLToPath(new URL("./clippy.ts", import.meta.url));
-const RUST_RUNTIME_STRUCTURE = fileURLToPath(new URL("./rust-runtime-structure.ts", import.meta.url));
 
 /** A heavy phase: its key in the tree's history, what it is, and its slice's MemoryMax. */
 type Phase = { key: string; what: string; memoryMax: string };
@@ -194,13 +156,13 @@ type Phase = { key: string; what: string; memoryMax: string };
  * niced, off CPUs 4-5, in the slice admit.ts gives it, capped at that
  * MemoryMax and at an agent's CPU rank.
  */
-async function heavy(runChild: RunChild, phase: Phase, command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}, cancel?: AbortSignal): Promise<number> {
+async function heavy(runChild: RunChild, phase: Phase, command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}): Promise<number> {
   const invocation=command==="cargo"?[process.execPath,CARGO_OWNER,...args]:[command,...args];
   const bounded = ["nice", "-n", "19", "taskset", "-c", cpusOffMeasurement(), ...invocation];
   const receipt=join(launchEnvironment.TMPDIR!,'inner-'+randomUUID()+'.json'),attempt=randomUUID();
   const child={...env,NTS_GATE_STEP:phase.key,NTS_GATE_STEP_ATTEMPT:attempt,NTS_GATE_STEP_RESULT:receipt};
   const status=statusOf(await runChild(process.execPath, [ADMIT, "--key", phase.key,
-    "--memory-max", phase.memoryMax, "--what", `inner loop: ${phase.what}`, "--", ...bounded], child, false, cancel));
+    "--memory-max", phase.memoryMax, "--what", `inner loop: ${phase.what}`, "--", ...bounded], child));
   const instrument=readStepInstrument(receipt,phase.key,attempt);
   if(instrument)console.error(`inner loop: ${phase.what}: ${instrument.kind}: ${instrument.reason}`);
   return status;
@@ -213,32 +175,11 @@ function changedPaths(base: string): string[] {
   return [...new Set(`${committed}\n${working}\n${untracked}`.split("\n").filter(Boolean))].sort();
 }
 
-/**
- * The landing's Rust test selection for this tree's work, as a phase beside
- * the others: admitted under `inner-selection`, cancelled by `cancel` or past
- * SELECTION_BOUND_MS. Anything but a written answer runs every target.
- */
-async function selectRustTests(runChild: RunChild, base: string, cancel: AbortController): Promise<RustTests> {
-  const answer = join(launchEnvironment.TMPDIR!, `inner-selection-${randomUUID()}.json`);
-  let late = false;
-  const timer = setTimeout(() => { late = true; cancel.abort(); }, SELECTION_BOUND_MS);
-  try {
-    const status = await heavy(runChild, { key: "inner-selection", what: "the Rust test selection", memoryMax: "8G" },
-      process.execPath, [SELECTOR, base, answer], {}, cancel.signal);
-    if (late) return { targets: "all", failure: `it ran past ${SELECTION_BOUND_MS / 60_000} minutes` };
-    if (status !== 0) return { targets: "all", failure: `it exited ${status}` };
-    return readSelection(() => readFileSync(answer, "utf8"));
-  } catch (error) { return { targets: "all", failure: String(error) }; }
-  finally { clearTimeout(timer); }
-}
-
 type Step = { name: string; status: number; seconds: number; stopped?: boolean };
 
 const USAGE = `node tooling/gate/inner.ts [--base <rev>] [--no-agree] [--keep-going]
 
-Run the landing's Rust runtime structure check on the working tree, then fmt,
-clippy, the gate's tests step over the Rust test targets the landing's selection owes,
-and agree.mjs on four backends against <rev>'s pinned compiler (main).`;
+Run fmt, clippy, the gate's tests step when the change owes it, and agree.mjs on four backends against <rev>'s pinned compiler (main).`;
 
 async function main(argv: readonly string[],capacity:DiskCapacity): Promise<number> {
   const known = new Set(["--base", "--no-agree", "--keep-going", "--help"]);
@@ -269,14 +210,12 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
   const phases = new PhaseSequence("inner loop");
   let observedStop: number | undefined;
   const stopped = () => phases.stopped ? constants.signals[phases.stopped] : observedStop;
-  const runChild: RunChild = async (command, args, env = {}, capture = false, cancel) => {
+  const runChild: RunChild = async (command, args, env = {}, capture = false) => {
     // A stop already reconciled starts nothing, whichever phase asks: the
-    // sequence's own check sees only the stops inner's handler has taken,
-    // and a phase that resumes after a wait (the tests, after the selection
-    // the unit's stop drained) would otherwise start its admission.
+    // sequence's own check sees only the stops inner's handler has taken.
     if (stopped()) return { started: false, status: null, signal: null, stdout: "", stderr: "" };
     const invocation = command === "cargo" ? [process.execPath, CARGO_OWNER, ...args] : [command, ...args];
-    const result = await phases.run(invocation[0]!, invocation.slice(1), { cwd: ROOT, env: phaseEnvironment(env), capture, ...(cancel ? { cancel } : {}) });
+    const result = await phases.run(invocation[0]!, invocation.slice(1), { cwd: ROOT, env: phaseEnvironment(env), capture });
     // The unit may have stopped this group before inner's signal handler
     // runs. The group has drained. Reconcile before using even a clean exit
     // to start another child, including the admission after a pin.
@@ -284,8 +223,6 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
     return result;
   };
   const run = async (command: string, args: readonly string[]) => statusOf(await runChild(command, args));
-  const selectionCancel = new AbortController();
-  let selection: Promise<RustTests> | undefined;
   try {
     // main's pinned compiler, once, for every agree run: pin.ts can build it,
     // in the run's own environment, as every phase runs.
@@ -309,13 +246,9 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
     };
     const agreeRuns: [string, string][] = [["c", "0"], ["llvm", "0"], ["jvm", "0"]];
     if (reachesCounting(changed)) agreeRuns.push(["c", "1"], ["llvm", "1"]);
-    // Both the audit and the build must pass before later phases can run.
+    // The build must pass before later phases can run.
     const plan: { name: string; halts?: boolean; body: () => Promise<number> }[] = [
-      { name: "rust-runtime-structure", halts: true, body: () => run(process.execPath, [RUST_RUNTIME_STRUCTURE, "--working-tree"]) },
-      { name: "fmt", body: () => {
-        selection = selectRustTests(runChild, base, selectionCancel);
-        return run("cargo", ["fmt", "--check"]);
-      } },
+      { name: "fmt", body: () => run("cargo", ["fmt", "--check"]) },
       ...(runtimeC.length === 0 ? [] : [{ name: "clang-format", body: () => run("clang-format", ["--style=file", "--dry-run", "-Werror", ...runtimeC]) }]),
       { name: "clippy", body: () => heavy(runChild, { key: "inner-clippy", what: "clippy", memoryMax: "14G" }, process.execPath, [CLIPPY_OWNER,"--cache"],{CARGO_TARGET_DIR:clippyTarget(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,"target"))}) },
       { name: "build", halts: true, body: async () => {
@@ -323,18 +256,13 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
         catch (error) { if (phases.stopped) return 1; throw error; }
         return heavy(runChild, { key: "inner-build", what: "the compiler", memoryMax: "14G" }, "cargo", ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
       } },
-      // The landing's tests step, as the landing runs it: the targets its
-      // selection owes, every binary run even past a failure, its peak the
-      // replay's eight binaries at once (the cli, jvm and c harnesses hold
+      // As the landing runs it: every binary, even past a failure. Its peak is
+      // the replay's eight binaries at once (the cli, jvm and c harnesses hold
       // 2-3.4 GiB each).
       { name: "tests", body: async () => {
-        const owed = await selection!;
-        if (stopped()) return 1;
-        if (owed.failure) console.log(`inner loop: the Rust test selection failed (${owed.failure}); running every Rust test target`);
-        if (owed.targets === null) { console.log("the landing's selection owes no Rust tests for this change"); return 0; }
-        console.log(owed.targets === "all" ? "Rust test targets: every one" : `Rust test targets: ${owed.targets.length}, the landing's: ${owed.targets.join(" ")}`);
+        if (!changeSteps(changed, readTree(ROOT, "HEAD")).steps.includes("tests")) { console.log("this change owes no Rust tests"); return 0; }
         return heavy(runChild, { key: "inner-tests", what: "the tests", memoryMax: "24G" }, "sh", ["tooling/gate/all.sh", "--call", "tests"],
-          { NTS_CHECKERS: "1", NTS_BIN: after, NTS_RUST_TARGETS: rustTargetsValue(owed.targets) });
+          { NTS_CHECKERS: "1", NTS_BIN: after });
       } },
       // Native vendor integrity and complete reachable graphs over the corpus.
       ...(!nativeFrontend ? [] : [{ name: "frontend-tsrs", body: () => heavy(runChild, { key: "inner-frontend-tsrs", what: "native frontend checks", memoryMax: "16G" },
@@ -369,9 +297,6 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
     console.log(red ? "red: fix it before queueing" : "green: queue it with node tooling/landing/check.ts <commit>");
     return red ? 1 : 0;
   } finally {
-    // A loop that ended before its tests no longer needs the selection.
-    selectionCancel.abort();
-    await selection?.catch(() => undefined);
     phases.end();
   }
 }

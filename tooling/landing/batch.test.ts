@@ -15,7 +15,6 @@ import { failedStep, firstRedPrefix, rerunSteps, rerunVerdict, type Rerun } from
 import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, inventoryCommit, INVENTORY_PATHS, isAncestor, landingReplay, pushedMain, pushMain, revParse, RUNTIME_JAR, treeOf } from "./git.ts";
 import { liveQueueEffects, Queue, readLandedSpan, type Entry, type Result } from "./queue.ts";
 import type { Ran, RunOptions, StepResult } from "./run.ts";
-import { testReservation } from "./run-observations-fixture.ts";
 import { scratchRepo } from "./scratch-repo.ts";
 import type { Selection } from "./selection.ts";
 import { drain, prepareTree, TOGETHER, type Config, type Selected, type ServiceEffects } from "./service.ts";
@@ -26,7 +25,7 @@ const START = Date.UTC(2026, 0, 1);
 const STEPS = ["build", "tests", "rustfmt"];
 /** The parts of a selection the service reads. */
 const selection = (steps: readonly string[]) => ({ landing: steps.map(step => ({ step })), deferred: [], estimate: { seconds: 10 } }) as unknown as Selection;
-const choice = (steps: readonly string[]): Selected => ({ selection: selection(steps), kind: "other", interop: null, doctests: null });
+const choice = (steps: readonly string[]): Selected => ({ selection: selection(steps), kind: "other" });
 
 type Check = { commit: string; steps: string[]; files: string[] };
 
@@ -63,7 +62,6 @@ function service(t: TestContext) {
       capacity: { paced: () => assert.fail("the fixture supplies the disk") },
     },
     select(_base, tip, paths) { selects.push({ tip, paths }); return choice(STEPS); },
-    holdSelection: async tip => testReservation(`selection-${tip}`),
     prepare: tip => prepareTree(repo.root, tree, tip, repo.env),
     async runSteps(options) { return check(options); },
     watchWithdrawals(queue, failed) { const watch = createWithdrawalWatch(queue, failed); watches.push(watch); return watch; },

@@ -2,7 +2,8 @@ import { appendFileSync, existsSync, readFileSync, realpathSync, rmSync } from "
 import { createHash, randomUUID } from "node:crypto";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { artifactShadow, canonicalJson, type Inputs } from "./artifact-shadow.ts";
+import { artifactKey, canonicalJson, publish, type Inputs } from "./artifact-identity.ts";
+import { ToolingInstrumentError } from "./step-result.ts";
 import { REUSE } from "./artifact-reuse-policy.ts";
 import { GateResource } from "./gate-resource.ts";
 export { REUSE } from "./artifact-reuse-policy.ts";
@@ -57,23 +58,25 @@ export function completeVerifier(value: unknown, classes: number): value is Veri
   return Number(summary[2]) === classes && Number(summary[1]) + failed === classes;
 }
 
-/** Cache failures always fall back to fresh execution. Only this kind has a
- * reuse path; no environment variable can enable it in the production gate. */
+/** Cache failures always fall back to fresh execution, and a broken
+ * instrument is never one of them. Only this kind has a reuse path; no
+ * environment variable can enable it in the production gate. */
 export async function artifactResult<T>(kind: Kind, inputs: () => Inputs, fresh: () => Promise<{ result: T; cpu_s: number | null }>,
   accept: (value: unknown) => value is T, context: string, options: { env?: NodeJS.ProcessEnv; enabled?: boolean; log?: (line: string) => void } = {}): Promise<T> {
-  const env = options.env ?? process.env, enabled = options.enabled ?? REUSE[kind];
-  const observe = artifactShadow(kind, inputs, env, undefined, context);
-  let source: string | null = null, reused: T | undefined;
-  type Baseline={version:1;key:string;result:T;result_sha256:string;run:string};
-  const complete=(entry:unknown):entry is Baseline=>{
-    if(!entry||typeof entry!=="object"||!("version" in entry)||entry.version!==1
-      ||!("key" in entry)||entry.key!==observe.key||!("result" in entry)
-      ||!("result_sha256" in entry)||!("run" in entry)||typeof entry.run!=="string"||!entry.run
-      ||Object.hasOwn(entry,"comparison_result")||!accept(entry.result))return false;
-    return entry.result_sha256===createHash("sha256").update(canonicalJson(entry.result)).digest("hex");
+  const env = options.env ?? process.env, enabled = options.enabled ?? REUSE[kind], root = env.NTS_GATE_REUSE_DIR;
+  const keyNow = (): string | null => {
+    try { return root ? artifactKey(kind, inputs()) : null; }
+    catch (error) { if (error instanceof ToolingInstrumentError) throw error; return null; }
   };
-  try { if (observe.key && env.NTS_GATE_SHADOW_DIR) {
-    const path=join(env.NTS_GATE_SHADOW_DIR,kind,`${observe.key}.json`);
+  const key = keyNow(), path = root && key ? join(root, kind, `${key}.json`) : null;
+  const sha256 = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+  type Baseline={version:1;key:string;result:T;result_sha256:string;run:string};
+  const complete=(entry:unknown):entry is Baseline=>!!entry&&typeof entry==="object"
+    &&"version" in entry&&entry.version===1&&"key" in entry&&entry.key===key
+    &&"run" in entry&&typeof entry.run==="string"&&!!entry.run
+    &&"result" in entry&&accept(entry.result)&&"result_sha256" in entry&&entry.result_sha256===sha256(entry.result);
+  let source: string | null = null, reused: T | undefined;
+  try { if (root && path) {
     const read=():unknown=>{
       try{return JSON.parse(readFileSync(path,"utf8"));}
       catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return undefined;return null;}
@@ -83,32 +86,35 @@ export async function artifactResult<T>(kind: Kind, inputs: () => Inputs, fresh:
     if(entry!==undefined&&!future(entry)&&!complete(entry)){
       // Only invalid baselines are mutable. Re-read under the repair lock so
       // concurrent readers cannot delete another reader's complete replacement.
-      const lock=GateResource.tryAcquire(join(env.NTS_GATE_SHADOW_DIR,"locks",kind,observe.key));
+      const lock=GateResource.tryAcquire(join(root,"locks",kind,key!));
       if(lock)try{
         entry=read();
         if(entry!==undefined&&!future(entry)&&!complete(entry)){rmSync(path,{force:true});entry=undefined;}
       }finally{lock.close();}
     }
-    if(enabled&&complete(entry)&&artifactShadow(kind,inputs,env).key===observe.key){source=entry.run;reused=entry.result;}
-  } } catch { /* A cache read or repair failure still requires fresh execution. */ }
-  const record = (status: string, cpu: number | null, shadow?: string) => {
+    if(enabled&&complete(entry)&&keyNow()===key){source=entry.run;reused=entry.result;}
+  } } catch(error) { if(error instanceof ToolingInstrumentError)throw error; /* A cache read or repair failure still requires fresh execution. */ }
+  const record = (status: string, cpu: number | null) => {
     try {
       if (env.NTS_GATE_CASE_COSTS_DIR && env.NTS_GATE_STEP) appendFileSync(join(env.NTS_GATE_CASE_COSTS_DIR, `reuse-${process.pid}-${counter++}.jsonl`), JSON.stringify({
-        event: "artifact.reuse", kind, step: env.NTS_GATE_STEP, context, key: observe.key,
-        run: env.NTS_GATE_RUN_DIR ?? null, baseline_run: source, status, enabled,
-        tool_cpu_s: cpu, matching_hit_cpu_s: shadow === "hit-match" ? cpu : null,
+        event: "artifact.reuse", kind, step: env.NTS_GATE_STEP, context, key,
+        run: env.NTS_GATE_RUN_DIR ?? null, baseline_run: source, status, enabled, tool_cpu_s: cpu,
       }) + "\n");
     } catch { /* Cost recording cannot change the result. */ }
   };
   if (reused !== undefined) {
-    (options.log ?? console.log)(`  cache reuse ${kind}: key=${observe.key} source_run=${source}`);
+    (options.log ?? console.log)(`  cache reuse ${kind}: key=${key} source_run=${source}`);
     record("reused", null);
     return reused;
   }
   const measured = await fresh();
-  // Infrastructure failures and partial verifier protocols cannot establish
-  // a baseline. The same completeness rule governs admission and later reads.
-  const shadow = accept(measured.result) ? observe(measured.result) : null;
-  record("fresh", measured.cpu_s, shadow?.status);
+  // Infrastructure failures and partial verifier protocols cannot establish a
+  // baseline, nor can a run whose inputs changed under it. The same
+  // completeness rule governs admission and later reads.
+  if (path && env.NTS_GATE_RUN_DIR && accept(measured.result) && keyNow() === key) {
+    try { publish(path, { version: 1, key, run: env.NTS_GATE_RUN_DIR, context, result: measured.result, result_sha256: sha256(measured.result) }); }
+    catch { /* An unwritable cache costs a later run, never this result. */ }
+  }
+  record("fresh", measured.cpu_s);
   return measured.result;
 }

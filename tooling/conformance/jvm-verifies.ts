@@ -112,7 +112,7 @@ import { materialise, outcomeFixtures, OUTCOMES, runMode } from "./outcomes-proj
 import { describe, provenanceOf } from "./pin.ts";
 import { longestFirst, recordCosts } from "../gate/costs.mjs";
 import { withToken } from "../gate/tokens.mjs";
-import { artifactFiles, fileDigest, toolIdentity } from "../gate/artifact-shadow.ts";
+import { artifactFiles, fileDigest, toolIdentity } from "../gate/artifact-identity.ts";
 import { artifactResult, completeVerifier, verifierEnvironment, verifierExecution } from "../gate/artifact-reuse.ts";
 import { createFailureRun, retainRecentFailures } from "./jvm-failure-retention.ts";
 import {createVerifierDriver,type DriverProcessResult} from "./jvm-verifier-driver.ts";

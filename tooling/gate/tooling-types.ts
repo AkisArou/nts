@@ -25,7 +25,7 @@ if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.u
     if(!landing&&!args.includes('--initialize')&&!existsSync(join(ROOT,TOOLING_DIAGNOSTICS)))throw Error('tooling diagnostic record is missing');
     const baseline=landing?.baseline['tooling-types'];
     if(landing&&baseline===undefined)throw Error('landing tooling diagnostic baseline is missing');
-    const root=ROOT,result=checkTypeProjects(root),previous=baseline===undefined?readTypeRecord(root):parseDiagnosticRecord(JSON.parse(baseline)),changes=checkTypeInventory(result,previous,landing?.pendingTypes,landing?.observe);
+    const root=ROOT,result=checkTypeProjects(root),previous=baseline===undefined?readTypeRecord(root):parseDiagnosticRecord(JSON.parse(baseline)),changes=checkTypeInventory(result,previous,landing?.pendingTypes);
     if(changes.problems.length){console.error(changes.problems.join('\n'));
       for(const [name,row]of Object.entries(result.projects))for(const diagnostic of row.diagnostics){
         const file=diagnostic.fileName?relative(root,diagnostic.fileName).split(sep).join('/'):undefined;

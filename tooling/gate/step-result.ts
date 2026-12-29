@@ -2,7 +2,6 @@
 import { readFileSync } from "node:fs";
 import {ToolingInstrumentError,diskFull,publishToolingFailure,publishInstrumentResult,type InstrumentResult} from '../differential/command-entry/instrument.ts';
 export {ToolingInstrumentError,DiskFullError,diskFull,textOnlyDiskFull,publishToolingFailure,type InstrumentResult} from '../differential/command-entry/instrument.ts';
-export type {StepDiagnostics,DiagnosticsSummary} from './run-diagnostics.ts';
 type Disposition={verdict:InstrumentResult["verdict"];disposition:"retry"|"operator-hold"|"verdict"};
 export const INSTRUMENT_DISPOSITIONS={
   "memory-pressure":{verdict:"INSTRUMENT",disposition:"retry"},
@@ -23,7 +22,6 @@ export const INSTRUMENT_DISPOSITIONS={
   "tooling-cleanup":{verdict:"INSTRUMENT",disposition:"operator-hold"},
   // The runner stopped a step at its bound (step-bound.ts): it never finished.
   "step-bound":{verdict:"INSTRUMENT",disposition:"operator-hold"},
-  "selector-setup":{verdict:"INSTRUMENT",disposition:"operator-hold"},
   "case-budget":{verdict:"FAIL",disposition:"verdict"},
   "completed-regression":{verdict:"FAIL",disposition:"verdict"},
 } as const satisfies Record<InstrumentResult["kind"],Disposition>;
@@ -49,9 +47,6 @@ export function publishHung(reason:string,env:NodeJS.ProcessEnv=process.env,comp
 }
 export function publishRunaway(reason:string,env:NodeJS.ProcessEnv=process.env,completedFailures=0):void {
   publishStepInstrument("runaway",reason,env,completedFailures);
-}
-export function publishSelectorFailure(error:unknown,env:NodeJS.ProcessEnv=process.env):void {
-  if(error instanceof Error&&"code" in error&&error.code==="NTS_SELECTION_INFRASTRUCTURE")publishStepInstrument("selector-setup",error.message,env);
 }
 export class PressureError extends Error {
   constructor(reason: string) { super(reason); this.name = "PressureError"; }
@@ -159,5 +154,5 @@ export function failedParentCapture(error:unknown):StepCompletion{
 // pool workers cannot publish, since their parent may recover by replaying.
 process.on("uncaughtExceptionMonitor", error => {
   if(error instanceof ToolingInstrumentError)publishToolingFailure(error);
-  else {publishSelectorFailure(error);publishPressure(error);}
+  else publishPressure(error);
 });

@@ -1,5 +1,5 @@
 // The oracle's two literal inventory blocks are the source for both Cargo's
-// embedded bytes and the selector's compile inputs. See oracle-recipe-paths.rs.
+// embedded bytes and the compiler's source identity. See oracle-recipe-paths.rs.
 export function oracleRecipePaths(source:string,path:string):string[]{
   const lines=source.split(/\r?\n/).map(line=>line.trim());
   const files=new Set<string>();

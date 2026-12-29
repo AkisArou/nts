@@ -5,7 +5,7 @@ import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import {testScratch} from "../gate/test-scratch.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
-import {artifactFiles,toolIdentity} from "../gate/artifact-shadow.ts";
+import {artifactFiles,toolIdentity} from "../gate/artifact-identity.ts";
 import {artifactResult,completeVerifier,verifierEnvironment,type VerifierResult} from "../gate/artifact-reuse.ts";
 import {infrastructureProbe} from "../gate/infrastructure-probe.ts";
 import {vmToolFlags} from "../jvm/vm-flags.ts";
@@ -57,7 +57,7 @@ test("real compiled and source-launched drivers return identical verifier facts,
   const facts=({status,signal,stdout,stderr}:typeof before)=>({status,signal,stdout,stderr});
   assert.deepEqual(facts(after),facts(before));assert.equal(after.stdout,"VERIFIED 1 OF 1\n");
   const costs=join(root,"costs");mkdirSync(costs);
-  const cacheEnv={...parent,NTS_GATE_SHADOW_DIR:join(root,"cache"),NTS_GATE_CASE_COSTS_DIR:costs,NTS_GATE_STEP:"jvm-verifies",NTS_GATE_RUN_DIR:root};
+  const cacheEnv={...parent,NTS_GATE_REUSE_DIR:join(root,"cache"),NTS_GATE_CASE_COSTS_DIR:costs,NTS_GATE_STEP:"jvm-verifies",NTS_GATE_RUN_DIR:root};
   let calls=0,identity=driver.identity;
   const inputs=()=>({files:[...artifactFiles(out),...artifactFiles(driver.directory,"verifier-driver")],values:{driver:identity}});
   const fresh=async()=>{calls++;return {result:{status:0,signal:null,error:null,stdout:after.stdout,stderr:after.stderr},cpu_s:null};};

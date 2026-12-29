@@ -13,8 +13,8 @@ import {withStateWrite} from '../gate/state-file.ts';
 //      and the landing ends before it. A change from issue N's branch that
 //      does not name the issue says "Fixes #N" (tooling/tasks/links.ts), so
 //      the issue closes when main reaches it;
-//   2. select the landing steps of the whole stack (selection.ts over
-//      owed-range.ts's answer);
+//   2. select the landing steps of the whole stack (rules.ts over
+//      the step table, gate/change-steps.ts);
 //   3. run them once in the landing tree (run.ts). Red refuses the change at
 //      fault with the failing steps and the run's directory (attribution.ts
 //      finds it among several), and the others go back to their places: a
@@ -51,29 +51,25 @@ import {landingLayout} from './layout.ts';
 import { RunLifetime, cancelReason, certifyDrain, recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions, type StepResult } from "./run.ts";
 import { certifyCandidateGroups, recordedCommandAsync } from "./candidate-environment.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
-import { closeSelection, holdSelection } from "./selection-memory.ts";
-import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import { PRIORITY_ENV } from "../gate/ranks.ts";
 import { FIXED_AMBIENT, hostEnvironment } from "../gate/host-environment.ts";
 import { landingProtection, lineDir } from "../gate/live-admission.ts";
 import { ensureRankSlices } from "../gate/rank-slices.ts";
-import { DOCTEST_PREPARATION, landingCpuMeasure, costKey, deferredSteps, landingSteps, machineBudget, readLandingCosts, type ChangeKind, type Selection } from "./selection.ts";
+import { landingCpuMeasure, costKey, deferredSteps, landingSteps, machineBudget, readLandingCosts, type ChangeKind, type Selection } from "./selection.ts";
 import { durableBytes, durableRecord } from "../gate/durable-record.ts";
-import { selectionInfrastructure } from "../gate/owed-range.ts";
 import { linkTree } from "../inputs/linker.ts";
 import { writeLandingVerdict } from "./verdict.ts";
-import {reportRustRecordDecisions} from '../gate/rust-selector-decision.ts';
-import {reportAbsent} from '../gate/candidate-workspace.ts';
 import {DiskCapacity,type DiskReading,type PacedDisk} from '../gate/disk-capacity.ts';
 import {setTimeout as pause} from 'node:timers/promises';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {hostObservations} from '../gate/host-observations.ts';
+import { SelectionUnavailable } from '../gate/change-steps.ts';
 import {workspaceTestStep} from '../gate/test-profile.ts';
 import { parseDiagnosticRecord } from "../gate/tooling-type-records.ts";
 import type { InventoryPolicy } from "../gate/landing-inventory-output.ts";
 import { runAsCommand } from "../differential/command-entry/main.ts";
 import { assertInventoryPublication, keepCheckedDiagnostics, observeToolingTypes, ownedCulprit, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
-import type { RevertRange } from "../full-check/git.ts";
 
 export const KEEP_DAYS = 3;
 /** The most changes one landing checks together. */
@@ -84,13 +80,9 @@ const inventoryRunPrefix = "inventory-revert-";
 const observerGroups = (run: string) => join(run, "candidate-groups");
 class InventoryObservationInterrupted extends Error {}
 
-export type Selected = { selection: Selection; kind: ChangeKind; interop: string | null; doctests: string | null;rustRecords?:import('../gate/rust-selector-decision.ts').RustRecordDecisionAtRevision[];
+export type Selected = { selection: Selection; kind: ChangeKind;
   /** The tooling step's files and slow-list deferrals (selection.ts); absent, the whole suite. */
-  tooling?: import('./selection.ts').ToolingScope;
-  /** The Rust test targets the tests step runs, by root source; absent, every target. */
-  rust?: string[];
-  /** What the base's rules owe that the candidate's Cargo workspace no longer has (candidate-workspace.ts). */
-  absent?: import('../gate/candidate-workspace.ts').AbsentFromCandidate };
+  tooling?: import('./selection.ts').ToolingScope };
 export type Config = {
   home: string; root: string; remote: string | null; tree: string; target: string;
   pool: Pick<Pool, "release" | "migratePresence" | "cleanupLocalBranch"> & { capacity: Pick<DiskCapacity, "paced"> } | null;
@@ -100,8 +92,6 @@ export type Config = {
   together?: number;
   /** What a check of `tip` on `base` runs for the paths its changes touch. */
   select: (base: string, tip: string, paths: string[]) => Selected;
-  /** Starts a selection in the machine's line at the landing's rank, before `select` (selection-memory.ts). */
-  holdSelection: (tip: string, signal?: AbortSignal) => Promise<JobAdmission>;
   prepare: (tip: string) => void;
   runSteps: (options: RunOptions) => Promise<Ran>;
   watchWithdrawals:typeof createWithdrawalWatch;
@@ -499,7 +489,7 @@ async function land(config: Config, queue: Queue, cancellation: LandingWithdrawa
       }
       return answered(answerEach(queue, members, stop));
     }
-    const { selected, steps, run, ran, culprit, censusRevertRange, legacyTypes } = checked;
+    const { selected, steps, run, ran, legacyTypes } = checked;
     const facts = { run, landing: steps, deferred: deferredSteps(selected.selection),
       ...(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? { deferred_tests: selected.tooling.deferred } : {}), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh };
     if(ran.state==='cancelled')return answered(settleWithdrawals(config,queue,{...facts,message:'withdrawn: its owned commands, scopes and reservation have drained'}));
@@ -517,10 +507,6 @@ async function land(config: Config, queue: Queue, cancellation: LandingWithdrawa
     const published = inventoryPublication?.tip ?? tip;
     if (inventoryPublication && !pathsOf(members).length && published === tip)
       return answered(answerEach(queue, members, { state: "withdrawn", ...facts, message: "withdrawn: nothing left after replay; no inventory rows regenerated" }));
-    if (inventoryPublication && culprit) {
-      inventoryPublication.censusRevert = culprit;
-      if (censusRevertRange) inventoryPublication.censusRevertRange = censusRevertRange;
-    }
     // The published tip is the last change's: so is the evidence for its tree.
     try {
       const receipt = effects.verdict(config.home, {
@@ -543,7 +529,7 @@ async function land(config: Config, queue: Queue, cancellation: LandingWithdrawa
   return answered(answerEach(queue, queue.members(), { state: "held", message: "main moved under three checks of it in a row" }));
 }
 
-type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran; culprit?: string; censusRevertRange?: RevertRange; legacyTypes: boolean; inventoryPolicy?: InventoryPolicy };
+type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran; legacyTypes: boolean; inventoryPolicy: InventoryPolicy | undefined };
 /** Why a landing stopped before a verdict, for each of its changes. */
 type Stop = Pick<Result, "state" | "message" | "run" | "diskHold">;
 type Cancellation = { signal: AbortSignal; waitForRetry: () => Promise<void>; hold: (reason: string) => void };
@@ -565,7 +551,7 @@ async function findFault(config: Config, queue: Queue, { base, members }: Stack,
   const check = async (tip: string, paths: string[], what: string): Promise<{ verdict: Rerun; ran?: Ran; selected?: Selected }> => {
     let run = ran.run;
     try {
-      const selected = await selecting(config, tip, cancellation.signal, () => config.select(base, tip, paths)), steps = landingSteps(selected.selection);
+      const selected = config.select(base, tip, paths), steps = landingSteps(selected.selection);
       if (!steps.includes(step)) { config.log(`${what} owes no ${step}`); return { verdict: "green" }; }
       run = join(config.home, "runs", `culprit-${short(tip)}-${effects.wallNow()}`);
       queue.update({ run });
@@ -676,7 +662,7 @@ export async function observeInventories(config: Config, queue: Queue, entry: En
     };
     let before: string, after: string;
     try { before = await observe(parent); after = await observe(tip); }
-    finally { await closeSelection(hold); }
+    finally { hold.release(); await hold.closed; }
     const measured = audit();
     durableRecord(path, measured);
     return { before, after, audit: measured };
@@ -691,21 +677,12 @@ export async function observeInventories(config: Config, queue: Queue, entry: En
   }
 }
 
-/** Work that evaluates the rules, admitted at the landing's rank and ended before the steps it chooses start (selection-memory.ts). */
-async function selecting<T>(config: Config, tip: string, signal: AbortSignal, work: () => T): Promise<T> {
-  const hold = await config.holdSelection(tip, signal);
-  try { return work(); }
-  finally { await closeSelection(hold); }
-}
-
 /** Run `steps` in the landing tree, prepared at `tip`, as `selected` narrows them. */
 function runChecks(config: Config, queue: Queue, { base, tip, run, steps, selected, inventoryPolicy, cancellation }:
   { base: string; tip: string; run: string; steps: string[]; selected: Selected; inventoryPolicy: InventoryPolicy | undefined; cancellation: Cancellation }): Promise<Ran> {
-  return config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, acceptedBase: base, steps, interop: selected.interop, doctests: selected.doctests,
+  return config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, acceptedBase: base, steps,
     rustTestReceipts: () => queue.results(),
     ...(selected.tooling ? { tooling: selected.tooling } : {}),
-    ...(selected.rust ? { rust: selected.rust } : {}),
-    rustRecords:selected.rustRecords,
     inventoryPolicy,
     ceiling: landingCeiling(selected.selection.estimate.seconds),
     env: config.env,signal:cancellation.signal,drainRetry:cancellation.waitForRetry,
@@ -721,10 +698,8 @@ async function landingPolicy(policy: typeof prepareInventoryPolicy, g: Git, base
 }
 
 /**
- * Select the stack's landing steps and run them, inside the selection's own
- * reservation at the landing's rank, which it hands on to the run it chose
- * (selection-memory.ts): nothing is admitted between the selection and its
- * build. A stop when the landing ends before a verdict.
+ * Select the stack's landing steps and run them. A stop when the landing ends
+ * before a verdict.
  */
 async function selectAndRun(config: Config, queue: Queue, { base, tip, members }: Stack, cancellation: Cancellation, disk: PacedDisk): Promise<Checked | { stop: Stop }> {
   const effects = effectsOf(config), beganAt = effects.wallNow(), lead = members[0]!;
@@ -732,7 +707,6 @@ async function selectAndRun(config: Config, queue: Queue, { base, tip, members }
   let inventoryPolicy: InventoryPolicy | undefined;
   let observations: Awaited<ReturnType<typeof observeInventories>>["audit"] | undefined;
   let culprit: string | undefined;
-  let censusRevertRange: RevertRange | undefined;
   let legacyTypes = false;
   try {
     const inventories = effects.inventories;
@@ -744,7 +718,6 @@ async function selectAndRun(config: Config, queue: Queue, { base, tip, members }
       inventoryPolicy = await landingPolicy(inventories.policy, g, base, members, async (parent, end) => {
         const measured = await observeInventories(config, queue, lead, base, parent, culprit ?? end, cancellation, end);
         observations = measured.audit;
-        censusRevertRange = { parent, tip: end };
         return measured;
       }, config.home);
     }
@@ -755,53 +728,41 @@ async function selectAndRun(config: Config, queue: Queue, { base, tip, members }
     return { stop: { state: "held", run, message: `held: ${(error as Error).message}` } };
   }
   queue.setStatus({ state: "checking", id: lead.id, sha: lead.sha, message: `selecting ${short(tip)}'s steps on main ${short(base)}` });
-  let selectionHold: JobAdmission;
-  try { selectionHold = await config.holdSelection(tip, cancellation.signal); }
+  let selected: Selected;
+  try { selected = config.select(base, tip, pathsOf(members)); }
   catch (error) {
-    if (cancellation.signal.aborted) return { stop: { state: "withdrawn", message: "withdrawn while its selection waited for memory" } };
-    throw error;
+    const message = `the rules could not select ${short(tip)}'s steps: ${(error as Error).message}`;
+    return { stop: { state: error instanceof SelectionUnavailable ? "held" : "refused", message } };
   }
-  try {
-    let selected: Selected;
-    try { selected = config.select(base, tip, pathsOf(members)); }
-    catch (error) {
-      const message = `the rules could not select ${short(tip)}'s steps: ${(error as Error).message}`;
-      return { stop: { state: selectionInfrastructure(error) ? "held" : "refused", message } };
+  const selectedAt = effects.wallNow();
+  const steps = landingSteps(selected.selection);
+  const run = join(config.home, "runs", `${short(tip)}-${selectedAt}`);
+  if (observations) durableRecord(join(run, inventoryObservations), observations);
+  queue.update({ run, selected_at: new Date(selectedAt).toISOString() });
+  queue.setStatus({ state: "checking", id: lead.id, sha: lead.sha, run, message: `${steps.join(" ")} on ${short(tip)}, ~${Math.round(selected.selection.estimate.seconds)} s` });
+  config.log(`${members.map(member => short(member.sha)).join(" ")} as ${short(tip)} on main ${short(base)}: ${steps.join(" ") || "nothing to run"}; deferred ${deferredSteps(selected.selection).join(" ") || "none"}`
+    +(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? `; slow tests left to the full check: ${selected.tooling.deferred.join(" ")}` : ""));
+  let ran: Ran;
+  if (!steps.length) ran = { state: "green", message: "nothing to run", run, steps: [], pending: [], refresh: [], wall_s: 0 };
+  else {
+    if(withdrawRequested())return { stop: {state:'withdrawn',run,message:'withdrawn before the landing tree was prepared'} };
+    // A selection that builds waits for its target's disk beside the queue.
+    if(steps.includes('build')||steps.some(workspaceTestStep)){
+      const {reading}=disk.read();
+      if(!reading.admitted)return { stop: {state:'held',run,message:`held for disk: ${describeReading(reading)}; its build returns at its original arrival once statfs admits`,
+        diskHold:{target:resolve(config.target),freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,mount:reading.mount}} };
     }
-    // The selection's work is done: its peak goes to its history before the steps it chose start.
-    await closeSelection(selectionHold);
-    const selectedAt = effects.wallNow();
-    const steps = landingSteps(selected.selection);
-    reportRustRecordDecisions(selected.rustRecords,config.log);
-    reportAbsent(selected.absent,line=>config.log(`${short(tip)}: ${line}`));
-    const run = join(config.home, "runs", `${short(tip)}-${selectedAt}`);
-    if (observations) durableRecord(join(run, inventoryObservations), observations);
-    queue.update({ run, selected_at: new Date(selectedAt).toISOString() });
-    queue.setStatus({ state: "checking", id: lead.id, sha: lead.sha, run, message: `${steps.join(" ")} on ${short(tip)}, ~${Math.round(selected.selection.estimate.seconds)} s` });
-    config.log(`${members.map(member => short(member.sha)).join(" ")} as ${short(tip)} on main ${short(base)}: ${steps.join(" ") || "nothing to run"}; deferred ${deferredSteps(selected.selection).join(" ") || "none"}`
-      +(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? `; slow tests left to the full check: ${selected.tooling.deferred.join(" ")}` : ""));
-    let ran: Ran;
-    if (!steps.length) ran = { state: "green", message: "nothing to run", run, steps: [], pending: [], refresh: [], wall_s: 0 };
-    else {
-      if(withdrawRequested())return { stop: {state:'withdrawn',run,message:'withdrawn before the landing tree was prepared'} };
-      // A selection that builds waits for its target's disk beside the queue.
-      if(steps.includes('build')||steps.includes('doctests')||steps.some(workspaceTestStep)){
-        const {reading}=disk.read();
-        if(!reading.admitted)return { stop: {state:'held',run,message:`held for disk: ${describeReading(reading)}; its build returns at its original arrival once statfs admits`,
-          diskHold:{target:resolve(config.target),freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,mount:reading.mount}} };
-      }
-      try { config.prepare(tip); }
-      catch (error) { return { stop: { state: "held", run, message: `the landing tree could not be prepared at ${short(tip)}: ${(error as Error).message}` } }; }
-      ran = await runChecks(config, queue, { base, tip, run, steps, selected, inventoryPolicy: legacyTypes ? undefined : inventoryPolicy, cancellation });
-      // What the steps cost is for the next estimate; it never decides this one.
-      try { effects.recordCosts(config.home, ran, selected.kind); } catch (error) { config.log(`costs not recorded: ${String(error)}`); }
-    }
-    if (observations) {
-      const total = (effects.wallNow() - beganAt) / 1000;
-      config.log(`revert landing ${short(tip)}: ${total.toFixed(1)} s including ${observations.wall_s.toFixed(1)} s for tooling-types observations${total > LANDING_BUDGET_SECONDS ? `; exceeded the ${LANDING_BUDGET_SECONDS} s landing budget` : ""}`);
-    }
-    return { selected, steps, run, ran, culprit, censusRevertRange, legacyTypes, inventoryPolicy };
-  } finally { await closeSelection(selectionHold); }
+    try { config.prepare(tip); }
+    catch (error) { return { stop: { state: "held", run, message: `the landing tree could not be prepared at ${short(tip)}: ${(error as Error).message}` } }; }
+    ran = await runChecks(config, queue, { base, tip, run, steps, selected, inventoryPolicy: legacyTypes ? undefined : inventoryPolicy, cancellation });
+    // What the steps cost is for the next estimate; it never decides this one.
+    try { effects.recordCosts(config.home, ran, selected.kind); } catch (error) { config.log(`costs not recorded: ${String(error)}`); }
+  }
+  if (observations) {
+    const total = (effects.wallNow() - beganAt) / 1000;
+    config.log(`revert landing ${short(tip)}: ${total.toFixed(1)} s including ${observations.wall_s.toFixed(1)} s for tooling-types observations${total > LANDING_BUDGET_SECONDS ? `; exceeded the ${LANDING_BUDGET_SECONDS} s landing budget` : ""}`);
+  }
+  return { selected, steps, run, ran, legacyTypes, inventoryPolicy };
 }
 
 /** After main moved to the landing's tip: push it once, then finish each change by itself. */
@@ -815,7 +776,6 @@ const pushLanded = (config: Config): Pushed => config.remote ? effectsOf(config)
 function finishLanding(config: Config, queue: Queue, entry: Entry, base: string, tip: string, selection: Selection | null, ran: Ran | null, note: string | null,
   batch?: string[], pushed = pushLanded(config)): Result {
   const g = git(config);
-  const { censusRevert, censusRevertRange } = queue.checking()?.inventoryPublication ?? {};
   // Main has moved: what follows tidies up, and its failures are reported, never a reason to un-land.
   let pool: ReturnType<Pool["release"]> | null = null;
   try { pool = entry.branch && config.pool ? config.pool.release(entry.branch, entry.sha) : null; }
@@ -839,8 +799,6 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
     ...kept, ran?.pending.length ? `${ran.pending.length} record row(s) pending, written after landing` : "",
     ran?.refresh.length ? `${ran.refresh.length} native refresh request(s), answered by the full check after landing` : ""].filter(Boolean);
   return queue.answer(entry, { state: "landed", message: parts.join("; "), base, tip, commits, pushed: pushed.ok, branch, pool: pool?.tree?.path ?? null, ...(batch ? { batch } : {}),
-    ...(censusRevert ? { censusRevert } : {}),
-    ...(censusRevertRange ? { censusRevertRange } : {}),
     ...(ran ? { run: ran.run, wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh } : {}),
     ...(selection ? { landing: landingSteps(selection), deferred: deferredSteps(selection), estimate_s: Math.round(selection.estimate.seconds) } : {}) });
 }
@@ -851,14 +809,13 @@ type LandingCosts = ReturnType<typeof readLandingCosts>;
 export function updateLandingCosts(current: LandingCosts, ran: Ran, kind: ChangeKind) {
   const steps = Object.fromEntries([...current].map(([key,row])=>[key,{...row,cpu_measure:landingCpuMeasure(key)}]));
   // A scoped step ran only part of its work. The estimate scales the full step's cost.
-  const narrowed = new Set([...(ran.scopes?.tooling?.files ? ["tooling"] : []), ...(ran.scopes?.rust?.length ? ["tests"] : [])]);
+  const narrowed = new Set(ran.scopes?.tooling?.files ? ["tooling"] : []);
   const record = (name: string, { verdict, cpu, cpu_measure, wall }: Pick<StepResult, "verdict" | "cpu" | "cpu_measure" | "wall">) => {
     if (verdict !== "PASS" || cpu_measure !== landingCpuMeasure(name) || !(typeof cpu === "number" && Number.isFinite(cpu) && cpu >= 0)) return;
     steps[costKey(name, kind)] = { cpu, cpu_measure, ...(typeof wall === "number" && wall > 0 ? { wall } : {}) };
   };
   for (const step of ran.steps) {
     if (!narrowed.has(step.name)) record(step.name, step);
-    if (step.name === "doctests" && step.preparation) record(DOCTEST_PREPARATION, step.preparation);
   }
   return { version: 2, steps: Object.fromEntries(Object.entries(steps).sort(([a], [b]) => a < b ? -1 : 1)) };
 }
@@ -906,7 +863,7 @@ export function machineConfig(root: string, select: Config["select"], log: Confi
   const {home,tree,target}=landingLayout();
   return {
     home, root, remote: "origin", tree, target, pool: pool(), together: TOGETHER,
-    select, holdSelection: (tip, signal) => holdSelection("service", tip, target, { ...(signal ? { signal } : {}), report: log }),
+    select,
     prepare: tip => prepareTree(root, tree, tip), runSteps: runLanding,watchWithdrawals:createWithdrawalWatch, log, restartAfter: ownCode,
     retain: () => { retainTarget(target, { host: hostObservations(process.env), log }); },
   };

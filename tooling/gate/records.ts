@@ -10,7 +10,6 @@ import {dataDirectory,fileInput} from './reader-inputs/main.ts';
 import {durableRecord} from './durable-record.ts';
 import {KNOWN_DUPLICATE_RECORDS,recordNumbers} from './record-numbers.ts';
 import {checkMemoryCensuses,censusCompiler} from '../records/memory-census.ts';
-import {checkRustSelectorRecord} from './rust-selector-write.ts';
 import {checkCompileTimeRecords} from './compile-counter.ts';
 
 const SOURCE=fileURLToPath(new URL('../..',import.meta.url));
@@ -102,7 +101,6 @@ export function checkRecords(root:string,report:(message:string)=>void,env:NodeJ
   report(oracleIdentityScope());
   if(problems.length)throw Error(problems.join("\n"));
   for(const fixture of pendingFixtures(root))report(pendingLine(fixture,recordPath(fixture)));
-  checkRustSelectorRecord(root,report);
   checkMemoryCensuses(root,report,{compiler:censusCompiler(root,env.NTS_BIN)});
   // A publication's precondition, held at landing: the recorder must never meet an unpaired record.
   for(const [arm,pending] of Object.entries(checkCompileTimeRecords(root)))report(`compile-time ${arm} record: rows and calibration entries paired and proved; ${pending.length} module(s) pending, for the full check to calibrate`);

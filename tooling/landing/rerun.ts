@@ -8,8 +8,8 @@
 //
 //   - the step, which must be one the landing ran, with the compiler's build
 //     first when the landing built one;
-//   - the narrowing the rules chose (landing.json's `scopes`: the interop
-//     projects, doc-test crates and tooling test files), and the landing's ceiling;
+//   - the narrowing the rules chose (landing.json's `scopes`: the doc-test
+//     crates and tooling test files), and the landing's ceiling;
 //   - the host capabilities the landing's runner recorded (summary.json's
 //     `environment.host`: JAVA_HOME, ANDROID_HOME, PATH, ...), never the
 //     caller's shell, so a unit that dropped them cannot drop them here. Only
@@ -25,7 +25,6 @@ import { assertLandingEnvironment } from "../gate/canonical-environment.ts";
 import { HOST_CAPABILITIES } from "../gate/host-environment.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
-import { COST_HISTORY_NAME, historyFile, snapshotCostHistory } from "../gate/step-scheduling.ts";
 import { LANDING_HOME } from "./layout.ts";
 import { Queue, type Result } from "./queue.ts";
 import { runLanding, type Ran } from "./run.ts";
@@ -44,7 +43,6 @@ export type RerunPlan = {
   result: Result; recorded: Ran;
   /** The steps to run: the step, after the compiler's build when the landing built one. */
   steps: string[];
-  interop: string | null; doctests: string | null;
   /** The launcher environment: the landing's recorded host capabilities, or the caller's when its runner recorded none. */
   env: Record<string, string>; source: "recorded" | "caller";
   commit: string; tip: string | null; base: string | null;
@@ -107,7 +105,7 @@ export function planRerun(request: { home: string; id: string; step: string; git
   const commit = revParse(request.git, request.head);
   const tip = result.tip ?? null;
   return {
-    result, recorded, steps, interop: recorded.scopes?.interop ?? null, doctests: recorded.scopes?.doctests ?? null, env, source, commit, tip,
+    result, recorded, steps, env, source, commit, tip,
     base: result.base ?? null, reproduces: tip !== null && treeOf(request.git, commit) === treeOf(request.git, tip),
   };
 }
@@ -122,7 +120,7 @@ export function describeRerun(plan: RerunPlan, step: string): string {
 }
 
 /** The rerun itself, in `tree`, under its resource lock the caller holds. Tests supply the runner, the landing home and owned controls. */
-export async function rerunIn(root: string, tree: string, id: string, step: string, traceRustInputs: boolean, signal: AbortSignal,
+export async function rerunIn(root: string, tree: string, id: string, step: string, signal: AbortSignal,
   options: { runSteps?: typeof runLanding; home?: string; owned?: Record<string, string>; caller?: NodeJS.ProcessEnv } = {}): Promise<number> {
   const home = options.home ?? LANDING_HOME, caller = options.caller ?? process.env;
   const refusal = ownTreeRefusal("rerun", root, tree, caller);
@@ -130,20 +128,18 @@ export async function rerunIn(root: string, tree: string, id: string, step: stri
   let plan: ReturnType<typeof planRerun>;
   try { plan = planRerun({ home, id, step, git: { root }, head: revParse({ root: tree }, "HEAD"), caller }); }
   catch (error) { say(`rerun: ${(error as Error).message}`); return 2; }
-  const missing = environmentRefusal(tree, plan.steps, plan.interop, plan.env);
+  const missing = environmentRefusal(tree, plan.steps, null, plan.env);
   if (missing) { say(missing.message); return missing.status; }
   prune(join(home, "runs"), KEEP_DAYS);
   const run = join(home, "runs", `rerun-${id}-${step}-${hostObservations({ ...caller, ...options.owned }).wallNow()}`);
-  if (traceRustInputs) snapshotCostHistory(historyFile({ CARGO_TARGET_DIR: join(tree, "target") }, tree), join(run, "observation-costs", COST_HISTORY_NAME));
   say(`${describeRerun(plan, step)}; runs ${plan.steps.join(" ")}; logs ${run}`);
   const ran = await (options.runSteps ?? runLanding)({
-    tree, target: join(tree, "target"), run, commit: plan.commit, acceptedBase: plan.base ?? undefined, steps: plan.steps, interop: plan.interop, doctests: plan.doctests,
+    tree, target: join(tree, "target"), run, commit: plan.commit, acceptedBase: plan.base ?? undefined, steps: plan.steps,
     inventoryPolicy: rerunInventoryPolicy(plan.result.run!),
     ...(plan.recorded.scopes?.tooling ? { tooling: plan.recorded.scopes.tooling } : {}),
-    ...(plan.recorded.scopes?.rust ? { rust: plan.recorded.scopes.rust } : {}),
     priority: "agent", signal, env: plan.env,
     ...(plan.result.estimate_s !== undefined ? { ceiling: landingCeiling(plan.result.estimate_s) } : {}),
-    owned: { ...(traceRustInputs ? { NTS_RUST_INPUT_TRACE: join(run, "rust-inputs"), NTS_GATE_COSTS_DIR: join(run, "observation-costs") } : {}), ...options.owned },
+    ...(options.owned ? { owned: options.owned } : {}),
     hold: reason => say(`held: ${reason}`),
   });
   for (const s of ran.steps) console.log(`  ${s.verdict.padEnd(10)} ${s.name.padEnd(24)} ${s.wall !== undefined ? `${Math.round(s.wall)} s` : ""}${s.cpu !== undefined ? ` (cpu ${Math.round(s.cpu)} s)` : ""}${s.reason ? `  ${s.reason}` : ""}${s.log ? `  log ${s.log}` : ""}`);

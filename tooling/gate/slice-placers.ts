@@ -19,7 +19,6 @@ const PLACERS: Record<string, string> = {
   "tooling/gate/admit.ts": "a job's scope in the slice it started with startBoundSlice",
   "tooling/gate/affinity.ts": "a cpuset scope bound and ordered to its launcher",
   "tooling/gate/affinity/main.ts": "launches the bound cpuset scope from affinity.ts, carrying the gate lock descriptor",
-  "tooling/gate/tooling-load.ts": "a scope in the slice it started with startBoundSlice",
   "tooling/gate/tooling-runner.ts": "a scope in the slice it started with startBoundSlice",
   "tooling/gate/scopes/step-scope.ts": "the supervisor's scope in the slice it started with startBoundSlice",
   "tooling/gate/rust-test-measurement.ts": "a scope in the slice it started with startBoundSlice, bound to its launcher",
@@ -28,7 +27,6 @@ const PLACERS: Record<string, string> = {
   "tooling/full-check/background.ts": "a controller-owned background unit, in the enclosing tooling slice when supplied or the full-check rank hierarchy",
   "tooling/full-check/bench-session.ts": "a session bound and ordered to its measurement owner",
   "tooling/landing/check-command.ts": "rerun uses rankedScopeArgs to bind the new scope to the launcher",
-  "tooling/landing/worker-proof.ts": "the proof uses rankedScopeArgs to bind the new scope to the launcher",
   "tooling/landing/queue.ts": "the landing's rank slice",
   "tooling/gate/run-temporary-lifetime.ts": "the run temporary backstop joins its owner unit's own slice through requirePlacement('join'), so that slice's stop waits for its ExecStopPost (#1586)",
   "tooling/gate/run-temporary-placement.ts": "reads exact systemd unit placement; places nothing",
@@ -43,7 +41,7 @@ const placement = /--slice(?:=|\b(?!\d))|\bSlice=|["']Slice["']|\b(?:scopeArgs|r
 // Review each raw start's actual argument vector. Repeating a route here
 // allows that many starts. A new start in a reviewed file still needs review.
 type Route = 'worker'|'worker-command'|'binding'|'cpuset'|'slice'|'slice-with-owner'
-  |'slice-properties'|'backstop'|'fixture'|'accounting'|'forward-args'|'proof'
+  |'slice-properties'|'backstop'|'fixture'|'accounting'|'forward-args'
   |'ranked'|'step-supervisor'|'step-command'|'admit-job'|'optional-worker';
 const RAW_STARTS:Readonly<Record<string,readonly Route[]>>={
   'tooling/census/worker-memory.ts':['slice-properties','worker','worker'],
@@ -68,11 +66,9 @@ const RAW_STARTS:Readonly<Record<string,readonly Route[]>>={
   'tooling/gate/scopes/step-scope.ts':['step-supervisor'],
   'tooling/gate/test-unit.ts':['accounting','fixture'],
   'tooling/gate/token-command.ts':['worker'],
-  'tooling/gate/tooling-load.ts':['slice-with-owner'],
   'tooling/gate/tooling-runner.ts':['slice'],
   'tooling/gate/user-manager.ts':['forward-args','forward-args','forward-args','forward-args'],
   'tooling/landing/check-command.ts':['ranked'],
-  'tooling/landing/dry-run.ts':['proof'],
 };
 const shellStart=/(?:^|[\n;&|])\s*(?:exec\s+)?systemd-run\s+--user/g;
 const systemdRun=/(?:^|\/)systemd-run$/;
@@ -264,7 +260,6 @@ function consumes(facts:SourceFacts,launch:Launch,route:Route):boolean{
     case 'fixture':return argumentText==='launch.args';
     case 'accounting':return optionNames.includes('BindsTo')&&optionNames.includes('After');
     case 'forward-args':return optionNames[0]==='--user'&&spread.some(expression=>facts.code(expression)==='args');
-    case 'proof':return argumentText==='args'&&facts.binding(argument!)?.kind==='parameter';
     case 'ranked':return spread.some(expression=>forwardsRankedScope(facts,expression));
     case 'step-supervisor':return Boolean(sliceArgument&&facts.code(sliceArgument)==='this.supervisorSlice'&&constructor&&
       facts.callsWithin(constructor).some(call=>fromOwner(facts,call,'startBoundSlice',placementOwner)&&

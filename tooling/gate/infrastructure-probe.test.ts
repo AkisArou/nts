@@ -7,7 +7,8 @@ import {ToolingInstrumentError,readStepInstrument} from './step-result.ts';
 import {testScratch} from './test-scratch.ts';
 import {gateCapabilities} from './environment.ts';
 import {commentsOnly} from './comment-changes.ts';
-import {toolIdentity,artifactShadow} from './artifact-shadow.ts';
+import {toolIdentity} from './artifact-identity.ts';
+import {artifactResult} from './artifact-reuse.ts';
 
 const result=(change:Partial<ProbeResult>={}):ProbeResult=>({pid:71,output:['','',''],stdout:'answer',stderr:'',status:0,signal:null,...change});
 const timeout=()=>result({error:Object.assign(Error('controlled timeout'),{code:'ETIMEDOUT'})});
@@ -74,14 +75,16 @@ test('a lexer answer may retain the ordinary gate, while its broken instrument c
   named(()=>commentsOnly('x.c','// before\n','// after\n',infrastructureProbes(timeout)),'C comment tokens');
 });
 
-test('tool location and version use the owner and a failed identity is not a missing shadow observation',t=>{
+test('tool location and version use the owner and a failed identity is never a cache miss',async t=>{
   const root=testScratch(t,'probe-tool'),tool=join(root,'declared-tool');writeFileSync(tool,'owned bytes '+root);
   const calls:string[]=[];
   const probe=infrastructureProbes(command=>{calls.push(command);return result({stdout:command==='sh'?tool+'\n':'fixture version\n'});});
   named(()=>toolIdentity(tool,{},infrastructureProbes(timeout)),'identify tool');
   const identity=toolIdentity('declared-tool',{},probe) as {version:string};assert.equal(identity.version,'fixture version\n');assert.deepEqual(calls,['sh',tool]);
-  const bad=infrastructureProbes(timeout),env={NTS_GATE_SHADOW_DIR:root,NTS_GATE_CASE_COSTS_DIR:root,NTS_GATE_STEP:'tooling'};
-  named(()=>artifactShadow('probe',()=>({files:[],values:toolIdentity('absent-tool',{},bad)}),env),'locate tool');
+  const bad=infrastructureProbes(timeout);
+  await assert.rejects(artifactResult('jvm-verifies',()=>({files:[],values:toolIdentity('absent-tool',{},bad)}),
+    async()=>assert.fail('a broken instrument reached the tool'),(_value):_value is never=>false,'project',{env:{NTS_GATE_REUSE_DIR:root}}),
+    (error:unknown)=>error instanceof ToolingInstrumentError&&error.message.includes('locate tool'));
 });
 
 test('the wedged-probe guard stops a child that ignores SIGTERM',()=>{

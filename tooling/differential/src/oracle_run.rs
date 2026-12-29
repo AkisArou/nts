@@ -9,8 +9,8 @@ pub(super) struct Finished {
     pub(super) output: Output,
     pub(super) status: Value,
     /// The most the oracle's own resident scope held: a measurement, kept
-    /// beside the status, never in it, so no answer, identity or shadow
-    /// differs between two runs of one oracle by it.
+    /// beside the status, never in it, so no answer or identity differs
+    /// between two runs of one oracle by it.
     pub(super) resident_peak_bytes: Option<u64>,
 }
 

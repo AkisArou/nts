@@ -7,11 +7,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { API } from "typescript/sync";
 import { composeReverts, Git as FullCheckGit, LANDING_SPAN } from "../full-check/git.ts";
-import { collectFullGateCensus, fullGateRetirements, restoreFullGateAllowances, runFullGateCensus } from "../gate/full-gate-census.ts";
-import { fullGateFamily } from "../gate/full-gate-record-family.ts";
 import { emitInventory, INVENTORY_STEPS, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
-import { parseDelta } from "../records/delta.ts";
-import { createRecorder } from "../records/recorder-core.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { copyModuleClosure } from "../gate/module-closure-fixture.ts";
 import { SourceFacts } from "../gate/source-facts.ts";
@@ -38,23 +34,17 @@ const COMMAND_ENTRY = new URL("../differential/command-entry/main.ts", import.me
 const QUEUE = new URL("./queue.ts", import.meta.url);
 const WITHDRAWAL_WATCH = new URL("./withdrawal-watch.ts", import.meta.url);
 
-const fallback = INVENTORY_PATHS["gate-inputs"], diagnostics = INVENTORY_PATHS["tooling-types"];
+const diagnostics = INVENTORY_PATHS["tooling-types"];
 const a = "unplaced/a.data", b = "unplaced/b.data";
 const first = "tooling/a.ts", second = "tooling/b.ts", kept = "tooling/keep.ts";
 const marker = "tooling/gate/landing-inventory-output.ts";
 const broken = 'export const value: number = "wrong";\n';
 const configBase = { kind: "file", url: fileInput(new URL("../../tsconfig.base.json", import.meta.url)) } as const;
 
-function fallbackRecord(files: string[]): string {
-  return JSON.stringify({ version: 2, files, policy: [] }, null, 2) + "\n";
-}
-
 function fixture(t: TestContext, writers = true, extra: Record<string, string> = {}, production = false) {
   const repo = scratchRepo(t, "landing-inventories"), git = { root: repo.root, env: repo.env };
   const [baseConfig] = copyModuleClosure([configBase], repo.root);
   repo.git(["add", "--", baseConfig!]);
-  const fullCensus = () => collectFullGateCensus(repo.git(["ls-files", "unplaced"]).split("\n").filter(Boolean),
-    () => ({ full: true, reasons: ["fixture has no reader"] }), []);
   const types = () => checkTypeProjects(repo.root, TYPE_PROJECTS.filter(project => existsSync(join(repo.root, typeProjectName(project)))));
   repo.commit({
     [a]: "a\n", [b]: "b\n", [first]: broken, [second]: broken, [kept]: "export const kept = 1;\n",
@@ -63,7 +53,7 @@ function fixture(t: TestContext, writers = true, extra: Record<string, string> =
       rootDir: "..", types: [], allowJs: true, checkJs: true, noCheck: false, composite: false, incremental: false,
       declaration: false, declarationMap: false, emitDeclarationOnly: false, noEmit: true,
     }, include: ["**/*.ts"] }),
-    [fallback]: fallbackRecord([a, b]), [diagnostics]: serializeDiagnosticRecord({ version: 2, projects: {} }),
+    [diagnostics]: serializeDiagnosticRecord({ version: 2, projects: {} }),
     ...extra,
   }, "inventory fixture");
   writeTypeProjectRecord(join(repo.root, diagnostics), types(), { version: 2, projects: {} }, true);
@@ -72,7 +62,7 @@ function fixture(t: TestContext, writers = true, extra: Record<string, string> =
   const tree = join(repo.dir, "landing-tree");
   const measure = (policy: InventoryPolicy, run: string) => {
     const env = { ...repo.env, NTS_GATE_RUN_DIR: run };
-    const type = checkTypeInventory(types(), parseDiagnosticRecord(JSON.parse(policy.baseline["tooling-types"]!)), policy.pendingTypes, policy.observe);
+    const type = checkTypeInventory(types(), parseDiagnosticRecord(JSON.parse(policy.baseline["tooling-types"]!)), policy.pendingTypes);
     if (policy.emit && type.body !== undefined) emitInventory("tooling-types", type.body, env);
     return type.problems;
   };
@@ -114,7 +104,7 @@ function fixture(t: TestContext, writers = true, extra: Record<string, string> =
     repo.git(["switch", "-q", "--detach", replay.tip]);
     return { problems: measure(policy, run), candidate: replay.tip, observed, measurements, allowance: policy.baseline["tooling-types"]! };
   };
-  return { repo, git, types, fullCensus, base, seed, start, check, measure };
+  return { repo, git, types, base, seed, start, check, measure };
 }
 
 function green(run: string): Ran {
@@ -122,20 +112,19 @@ function green(run: string): Ran {
     steps: INVENTORY_STEPS.map(name => ({ name, verdict: "PASS" })) };
 }
 
-test("two same-base retirements land and measured retirements survive other records and a later landing", async t => {
-  const { repo, git, base, seed, start, check, types, fullCensus } = fixture(t);
+test("two same-base retirements land over each other's hand-written records", async t => {
+  const { repo, git, base, seed, start, check, types } = fixture(t);
   const handRecord = (keep: string) => {
     const row = parseDiagnosticRecord(JSON.parse(seed)).projects[TOOLING_PROJECT]!;
     return JSON.stringify({ version: 2, projects: { [TOOLING_PROJECT]: { ...row, modules: [keep], counts: { [keep]: 1 } } } });
   };
-  const one = start(base, "one", { [a]: null, [first]: null, [fallback]: JSON.stringify({ version: 2, files: [b], policy: [] }), [diagnostics]: handRecord(second) });
-  const two = start(base, "two", { [b]: null, [second]: null, [fallback]: JSON.stringify({ version: 2, files: [a], policy: [] }), [diagnostics]: handRecord(first) });
-  assert.deepEqual(conflictedFiles(git, two, one).sort(), [fallback, diagnostics].sort());
+  const one = start(base, "one", { [a]: null, [first]: null, [diagnostics]: handRecord(second) });
+  const two = start(base, "two", { [b]: null, [second]: null, [diagnostics]: handRecord(first) });
+  assert.deepEqual(conflictedFiles(git, two, one), [diagnostics]);
   let main = base;
   for (const [index, submission] of [one, two].entries()) {
     const run = join(repo.dir, "run-" + index), checked = await check(main, submission, run);
     assert.deepEqual(checked.problems, []);
-    assert.equal(committedInventory(git, checked.candidate, fallback), committedInventory(git, main, fallback));
     assert.equal(committedInventory(git, checked.candidate, diagnostics), committedInventory(git, main, diagnostics));
     const publication = publishInventories(git, checked.candidate, green(run));
     assert.deepEqual(commitParents(git, publication.tip), [checked.candidate]);
@@ -143,53 +132,14 @@ test("two same-base retirements land and measured retirements survive other reco
     main = publication.tip;
   }
   repo.git(["switch", "-q", "main"]);
-  assert.equal(committedInventory(git, main, fallback), fallbackRecord([a, b]));
-  const censusRun = join(repo.dir, "core-run"), deltaFile = join(censusRun, "delta.json");
-  runFullGateCensus(repo.root, fullCensus, { output: body => emitInventory("gate-inputs", body, { ...repo.env, NTS_GATE_RUN_DIR: censusRun }) });
-  writeFileSync(join(censusRun, "summary.json"), JSON.stringify({ verdict: "green", identities: { commit: main },
-    environment: { canonical: true }, steps: [{ name: "gate-inputs", verdict: "PASS" }] }));
-  const recorder = createRecorder({ census: { family: fullGateFamily, steps: ["gate-inputs"], part: "core" } }, undefined, { recordingRun: censusRun });
-  const accepted = new Map([["census", [{ kind: "census", name: "full-gate inventory", record: fallback }]]]);
-  assert.equal(recorder.recordPending(repo.root, ["census"], undefined, () => {}, accepted, deltaFile), 0);
-  const delta = parseDelta(readFileSync(deltaFile, "utf8"));
-  assert.equal(delta.rows[0]?.after, fallbackRecord([]));
-  writeFileSync(join(repo.root, fallback), fallbackRecord([a, b]));
-  repo.git(["switch", "-q", "--detach", main]);
-  assert.deepEqual(await recorder.applyDelta(repo.root, delta, { say: () => {} }), { applied: 1, already: 0, skipped: 0 });
-  const submission = repo.commit({ [fallback]: readFileSync(join(repo.root, fallback), "utf8") }, `record census\n\nRecords-measured-at: ${main}\n`);
-  assert.equal(landingReplay(git, main, submission, null, () => {}).state, "withdrawn");
-  repo.git(["update-ref", "refs/full-check/records/" + main.slice(0, 12), submission]);
-  assert.deepEqual(landingReplay(git, main, submission, null, () => {}), { state: "check", tip: submission });
-  const stale = start(main, "moved-source", { "README.md": "changed census input\n" });
-  assert.deepEqual(await recorder.applyDelta(repo.root, delta, { say: () => {} }), { applied: 1, already: 0, skipped: 0 });
-  writeFileSync(join(repo.root, fallback), fallbackRecord([a,b]));
-  const mixed = start(main, "mixed-records", { [fallback]: JSON.stringify({ version: 2, files: ["restored"], policy: [
-    { path: "new-policy", reasons: ["new reader"] },
-  ] }), "results/independent.json": "{}\n" }, `record census and another row\n\nRecords-measured-at: ${main}\n`);
-  repo.git(["update-ref", "refs/full-check/records/" + main.slice(0, 12), mixed]);
-  const notes: string[] = [], rebased = landingReplay(git, stale, mixed, null, line => notes.push(line));
-  assert.equal(rebased.state, "check", JSON.stringify(rebased));
-  if (rebased.state !== "check") throw Error("mixed records did not replay");
-  assert.equal(committedInventory(git, rebased.tip, fallback), fallbackRecord([]), "only retirements carry forward");
-  assert.equal(committedInventory(git, rebased.tip, "results/independent.json"), "{}\n");
-  assert.match(notes.join("\n"), /policy refresh left pending/);
-  const changedBaseline = start(stale, "changed-baseline", { [fallback]: fallbackRecord([b]) });
-  const outdated = landingReplay(git, changedBaseline, mixed, null, line => notes.push(line));
-  assert.match(notes.at(-1)!, /full-gate inventory .*accepted baseline changed/);
-  assert.equal(outdated.state, "check", "the independent row remains");
-  repo.git(["update-ref", "refs/full-check/records/" + main.slice(0, 12), submission]);
-  repo.git(["switch", "-q", "--detach", submission]);
-  assert.equal(advanceMain(git, main, submission).ok, true);
-  assert.equal(committedInventory(git, submission, fallback), fallbackRecord([]));
   assert.deepEqual(parseDiagnosticRecord(JSON.parse(committedInventory(git, main, diagnostics))).projects[TOOLING_PROJECT]?.modules, [marker, kept]);
-  runFullGateCensus(repo.root, fullCensus, { record: true });
   const previous = parseDiagnosticRecord(JSON.parse(committedInventory(git, main, diagnostics)));
   writeTypeProjectRecord(join(repo.root, diagnostics), types(), previous);
-  assert.equal(repo.git(["status", "--porcelain"]), "", "the standalone writers reproduce both blobs byte-for-byte");
+  assert.equal(repo.git(["status", "--porcelain"]), "", "the standalone writer reproduces the blob byte-for-byte");
 });
 
-test("the dry run and landing refuse a diagnostic rise, and the core refuses a new fallback path", async t => {
-  const { repo, git, base, seed, start, check, measure, fullCensus } = fixture(t);
+test("the dry run and landing refuse a diagnostic rise", async t => {
+  const { repo, git, base, seed, start, check, measure } = fixture(t);
   const attempted = parseDiagnosticRecord(JSON.parse(seed));
   attempted.projects[TOOLING_PROJECT]!.counts[first] = 2;
   const submission = start(base, "diagnostic-rise", { [first]: broken + 'export const extra: number = "wrong";\n', [diagnostics]: serializeDiagnosticRecord(attempted) });
@@ -200,22 +150,16 @@ test("the dry run and landing refuse a diagnostic rise, and the core refuses a n
   assert.equal(repo.git(["status", "--porcelain"]), "");
   assert.deepEqual((await check(base, submission, landed)).problems, dryProblems);
   assert.equal(repo.git(["rev-parse", "main"]), base);
-  const fallbackRise = start(base, "fallback-rise", { "unplaced/new.data": "new\n", [fallback]: fallbackRecord([a, b, "unplaced/new.data"]) });
-  const candidate = await check(base, fallbackRise, join(repo.dir, "fallback-landing"));
-  assert.deepEqual(candidate.problems, []);
-  assert.match(runFullGateCensus(repo.root, fullCensus).problems.join("\n"), /unplaced\/new\.data newly owes the full gate/);
 });
 
 test("an owned revert of the middle commit restores just its measured allowances", async t => {
-  const { repo, git, base, start, check, fullCensus } = fixture(t);
+  const { repo, git, base, start, check } = fixture(t);
   const parent = start(base, "batch", { [b]: null, [second]: null }, "retire b");
   const culprit = repo.commit({ [a]: null, [first]: null }, "retire a");
   const submission = repo.commit({ "README.md": "batch tip\n" }, "finish batch");
   const run = join(repo.dir, "retirement-run"), retired = await check(base, submission, run);
   assert.deepEqual(retired.problems, []);
-  const retiredTip = publishInventories(git, retired.candidate, green(run)).tip;
-  repo.git(["switch", "-q", "--detach", retiredTip]);
-  const tip = repo.commit({ [fallback]: fallbackRecord([]) }, "the core published the retired census");
+  const tip = publishInventories(git, retired.candidate, green(run)).tip;
   assert.equal(advanceMain(git, base, tip).ok, true);
   const message = `Revert "retire a"\n\nThis reverts commit ${culprit}.\n`;
   const unowned = start(tip, "hand-typed", { [a]: "a\n", [first]: broken }, message);
@@ -226,10 +170,6 @@ test("an owned revert of the middle commit restores just its measured allowances
   const ref = "refs/full-check/reverts/" + culprit.slice(0, 12);
   repo.git(["update-ref", ref, unrelated]);
   assert.deepEqual((await check(tip, unrelated, join(repo.dir, "unrelated-run"), "full-check", true)).problems, []);
-  const baseline = restoreFullGateAllowances(fallbackRecord([]), fullGateRetirements(fallbackRecord([a]), fallbackRecord([])));
-  const unwanted = runFullGateCensus(repo.root, fullCensus, { baseline }).problems;
-  assert.equal(unwanted.length, 1);
-  assert.match(unwanted[0]!, /unplaced\/b\.data newly owes/);
   repo.git(["switch", "-q", "-c", "controller-revert", tip]);
   repo.git(["revert", "--no-edit", culprit]);
   const owned = repo.git(["rev-parse", "HEAD"]);
@@ -239,8 +179,6 @@ test("an owned revert of the middle commit restores just its measured allowances
   assert.deepEqual(restored.observed, [parent, culprit]);
   const publication = publishInventories(git, restored.candidate, green(restoredRun));
   assert.equal(advanceMain(git, tip, publication.tip).ok, true);
-  assert.equal(committedInventory(git, publication.tip, fallback), fallbackRecord([]));
-  assert.deepEqual(runFullGateCensus(repo.root, fullCensus, { baseline }).problems, []);
   assert.deepEqual(parseDiagnosticRecord(JSON.parse(committedInventory(git, publication.tip, diagnostics))).projects[TOOLING_PROJECT]?.counts, { [first]: 1 });
 });
 
@@ -673,7 +611,7 @@ test("the service retains a checked withdrawal while its alternate waiting row i
       const config: Config = {
         root: repo.root, home, tree: join(home, "tree"), target: join(home, "target"),
         remote: null, pool: null, env: ownMemoryEnv(home, repo.env),
-        select: unexpected, holdSelection: unexpected, prepare: unexpected, runSteps: unexpected,
+        select: unexpected, prepare: unexpected, runSteps: unexpected,
         watchWithdrawals: createWithdrawalWatch, log: line => logs.push(line),
         effects: {
           git: {

@@ -98,7 +98,7 @@ export const KEY = /^[a-z][a-z0-9-]*$/;
 /** The tree these tools are in: the default root of every history. */
 export const TOOLING_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
-/** A removed step's checks, moved to the steps that now run them (owed.mjs). */
+/** A removed step's checks, moved to the steps that now run them (step-successors.ts). */
 export type StepSuccessors = Readonly<Record<string, { readonly steps: readonly string[] }>>;
 
 /** What a memory peak was measured over: a fixed step or one token of an elastic step. */
@@ -374,7 +374,7 @@ export function stepForecast(history: CostHistory, step: string, shape: StepShap
 const RUNAWAY_BLOCK = 2 ** 30;
 /** How many times its forecast a step's runaway bound is: a tool sizing its
  * workers by NTS_GATE_STEP_MEMORY_BYTES keeps within the forecast at this
- * fraction of it (rust-input-coverage-pool.ts). */
+ * fraction of it. */
 export const RUNAWAY_FACTOR = 2;
 
 /**

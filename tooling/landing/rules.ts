@@ -38,6 +38,6 @@ export function ruleSelect(root: string, costs: string, budget: Budget): (base: 
       steps, reach, rows: ROWS, budget, cost: costLookup(readLandingCosts(costs), baseline, kind, ROWS, budget),
       ...(tooling ? { tooling, toolingShare: (tooling.files?.length ?? tree.tests.length) / Math.max(1, tree.tests.length) } : {}),
     });
-    return { selection, kind, interop: null, doctests: null, ...(tooling ? { tooling } : {}) };
+    return { selection, kind, ...(tooling ? { tooling } : {}) };
   };
 }

@@ -13,6 +13,7 @@ export type StepRow = {
   host?: string;
   favoured?: boolean;
   treeOnly?: boolean;
+  wide?: boolean;
   capabilities?: readonly string[];
   bound?: number;
   ownTemporary?: true;
@@ -20,6 +21,7 @@ export type StepRow = {
   doc: string;
 };
 export const STEPS: readonly StepRow[];
+export const WIDE: ReadonlySet<string>;
 export function stepPrerequisites(step: Readonly<Pick<StepRow, "needs" | "nts">> | undefined): readonly string[];
 /** What is wrong with the table, or null. */
 export function stepTableProblem(steps?: readonly StepRow[]): string | null;

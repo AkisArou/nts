@@ -27,21 +27,17 @@ import {CENSUS_HELD_STATUS,CENSUS_INCOMPLETE_STATUS} from '../census/recorded-ru
 import {refusalCeilingIdentity} from "../census/profile-refusal-pairs.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { LANDING_HOME } from "../landing/queue.ts";
-import { committedInventory, hasInventoryWriters, INVENTORY_PATHS, treeOf } from "../landing/git.ts";
-import { FULL_GATE_RECORD, fullGateRetirements, parseFullGateRecord, restoreFullGateAllowances } from "../gate/full-gate-census.ts";
-import { checkedInventoryOutput, INVENTORY_POLICY, INVENTORY_POLICY_STEPS, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
+import { treeOf } from "../landing/git.ts";
 import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
-import { inventoryPolicyPath } from "../landing/inventories.ts";
 import type { VerdictStore } from "../landing/verdict.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
 import { PRIORITIES, RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { versionedRecord } from "../gate/state-file.ts";
-import { assertStateVersion } from "../gate/state-version.ts";
-import { framedFailureEvidence } from "../gate/failure-identity.ts";
+import { framedFailureIdentity } from "../gate/failure-identity.ts";
 import { isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
 import { newJob, readOutcome, writeOutcome, type Job, type Outcome, type Units, type UnitSpec } from "./background.ts";
-import { Git, type RevertRange } from "./git.ts";
+import { Git } from "./git.ts";
 import { layout as defaultLayout } from "./layout.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
 import { BLOCKERS_RAW_LOG, blockerFailures } from "../conformance/blocker-evidence.ts";
@@ -315,16 +311,14 @@ export function interopUnmeasuredSubjects(text: string): string[] {
 }
 
 /**
- * Per subject step, the identity rows the run did not measure. A rust-inputs
- * kind-only row marks a whole class of unmeasured subjects. A search aimed
+ * Per subject step, the identity rows the run did not measure. A search aimed
  * at one of these cannot take the step's verdict as proof of it.
  */
 export function readUnmeasuredSubjects(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const unmeasured: Record<string, string[]> = {};
   if (!run) return unmeasured;
   for (const step of steps) {
-    const rows = step === "interop" ? interopUnmeasuredSubjects(logOf(run, step, read))
-      : step === "rust-inputs" ? readFailureFrame(run, step, read)?.unmeasuredKinds.map(kind => JSON.stringify([kind])) ?? [] : [];
+    const rows = step === "interop" ? interopUnmeasuredSubjects(logOf(run, step, read)) : [];
     if (rows.length) unmeasured[step] = rows;
   }
   return unmeasured;
@@ -337,26 +331,17 @@ export function readUnmeasuredSubjects(run: string, steps: readonly string[], re
  * it (culprit.ts `aim`). Other steps may carry detail that a commit between
  * the culprit and the tip may change; those steps bisect on the step's verdict.
  */
-export const SUBJECT_IDENTITY_STEPS: ReadonlySet<string> = new Set(["interop", "tooling", "gate-inputs", "rust-inputs"]);
+export const SUBJECT_IDENTITY_STEPS: ReadonlySet<string> = new Set(["interop", "tooling"]);
 
-const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat", "example-refusals", "benches", "rust-inputs",
+const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat", "example-refusals", "benches",
   "rc", "llvm-rc", "examples", "llvm", "jvm"]);
-
-function readFailureFrame(run: string, step: string, read: RunText) {
-  try { return framedFailureEvidence(step, logOf(run, step, read)); }
-  catch (error) {
-    console.error(`${run}: ${String(error)}`);
-    return undefined;
-  }
-}
 
 export function readFailureIdentities(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const failures: Record<string, string[]> = {};
   for (const step of steps) {
-    const identity = FRAMED_FAILURE_STEPS.has(step) ? readFailureFrame(run, step, read)?.rows
+    const identity = FRAMED_FAILURE_STEPS.has(step) ? framedFailureIdentity(step, logOf(run, step, read))
       : step === "tooling" ? readToolingIdentity(run, read)
       : step === "interop" ? interopFailureIdentity(logOf(run, step, read))
-      : step === "gate-inputs" ? [...new Set([...logOf(run, step, read).matchAll(/^(.+) newly owes the full gate: /gm)].map(row => row[1]!))].sort()
       : (step === "profile" ? profileFailureIdentity : censusFailureIdentity)(logOf(run, step, read));
     if (identity?.length) failures[step] = identity;
   }
@@ -471,7 +456,7 @@ function combineProbe(candidate: Measurement, counts: Measurement, requested: re
 }
 
 export type Gate = {
-  /** Every step the commit's all.sh defines, and the wide ones its owed.mjs names. */
+  /** Every step the commit's all.sh defines, and the wide ones its step table names. */
   steps(commit: string): { all: string[]; wide: string[] };
   /**
    * Run `steps` at `commit`; `label` names the run's folder. `rank` is the
@@ -493,7 +478,7 @@ export type Gate = {
  * The controller declares the protocol for this step even if the base is missing.
  */
 export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; blockers?: readonly string[]; countBase?: string;
-  countController?: string; countSnapshot?: string; countApprovals?: string; censusReverts?: readonly (string | RevertRange)[] };
+  countController?: string; countSnapshot?: string; countApprovals?: string };
 type CountMode = { kind: "seed" } | { kind: "probe"; snapshot: string };
 
 /** The rank every full-check run has unless its controller names another, and every candidate knows. */
@@ -700,29 +685,6 @@ export function fullCheckBound(lastGreen: RunRecord | undefined, steps: readonly
   };
 }
 
-type CensusRevertDelta = { files: string[]; unavailable?: string };
-
-/** Completed observations of an immutable history outlive measurement runs. */
-export function cachedCensusRevert(home: string, inverse: string | RevertRange, observe: () => CensusRevertDelta): CensusRevertDelta {
-  const endpoints = typeof inverse === "string" ? [inverse] : [inverse.parent, inverse.tip];
-  if (!endpoints.every(sha => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha))) throw Error(`invalid census revert endpoints: ${endpoints.join(" ")}`);
-  const culprit = endpoints.join("-");
-  const file = join(home, "census-reverts", culprit + ".json");
-  try {
-    const seen = JSON.parse(readFileSync(file, "utf8")) as CensusRevertDelta & { version: number; culprit: string };
-    assertStateVersion(seen, 1, file);
-    if (seen.version !== 1 || seen.culprit !== culprit || (seen.unavailable !== undefined && typeof seen.unavailable !== "string"))
-      throw Error(`invalid census revert observation: ${file}`);
-    const { files } = parseFullGateRecord({ version: 1, files: seen.files });
-    return { files, ...(seen.unavailable ? { unavailable: seen.unavailable } : {}) };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  const seen = observe();
-  versionedRecord(file, 1, { version: 1, culprit, ...seen });
-  return seen;
-}
-
 /** The production gate: pinned.sh from the controller's tree, measuring in the full check's. */
 export function pinnedGate(layout: Layout, controller: string, log: (line: string) => void, options:{
   nodeInstallations?:string;env?:NodeJS.ProcessEnv;owned?:Readonly<Record<string,string>>;landingHome?:string;
@@ -736,22 +698,9 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
   const pinned = join(controller, "tooling/gate/pinned.sh");
   const host=()=>options.host??hostObservations({...options.env??process.env,...options.owned});
   const pin=options.pin??nodePin;
-  const source = { root: controller, env: options.env };
   const git = new Git(controller, options.env);
-  const policyForCandidate = (commit: string, steps: readonly string[], policy: InventoryPolicy): InventoryPolicy => {
-    if (!steps.includes("tooling-types") || !hasInventoryWriters(source, commit)) return policy;
-    const reader = "tooling/gate/landing-inventory-output.ts";
-    const scoped = git.try(["grep", "-qF", "export const INVENTORY_POLICY_STEPS =", commit, "--", reader]);
-    if (scoped.status === 0) return policy;
-    if (scoped.status !== 1) throw Error(`could not identify the inventory policy reader at ${commit}: ${scoped.stderr.trim()}`);
-    // Historical readers treat a census policy as a gate-wide grant. Give those
-    // readers the same diagnostic record they would have read at this commit.
-    // Remove this once all supported culprit replay bases support policy scopes.
-    const types = committedInventory(source, commit, INVENTORY_PATHS["tooling-types"]);
-    return { ...policy, baseline: { ...policy.baseline, "tooling-types": types } };
-  };
   /** `label` names the run's kind: its peak is kept under that kind's key (measure-command.ts's runKey). */
-  const launch = (commit: string, run: string, label: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countMode?: CountMode, inventory?: InventoryPolicy) => {
+  const launch = (commit: string, run: string, label: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countMode?: CountMode) => {
     mkdirSync(run, { recursive: true });
     const selected = nodeToolchain(pin(controller, commit), options.env ?? process.env, options.nodeInstallations);
     // Hold pinned.sh's existing tree lock through setup, candidate import and
@@ -856,12 +805,6 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const countEnvironment = steps.includes(NATIVE_COUNTS) ? {
         NTS_COUNT_PROTOCOL: NATIVE_COUNT_PROTOCOL, ...(countBase ? { NTS_COUNT_BASE: countBase } : {}),
       } : {};
-      const inventoryEnvironment: Record<string, string> = {};
-      if (inventory) {
-        const policy = inventoryPolicyPath(run);
-        versionedRecord(policy, 1, { version: 1, ...policyForCandidate(commit, steps, inventory) });
-        inventoryEnvironment[INVENTORY_POLICY] = policy;
-      }
       const measure = fileURLToPath(new URL("./measure-command.ts", import.meta.url));
       // Reclamation is a deletion capability: only one the caller names, never one inferred from absence.
       const reclaim = options.diskReclaim ?? null;
@@ -888,7 +831,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       };
       return candidateCommand(selected.node, {
         tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
-          ...countEnvironment, ...inventoryEnvironment, [ACCEPTED_BASE]: commit }, standalone: true,
+          ...countEnvironment, [ACCEPTED_BASE]: commit }, standalone: true,
         command: ['sh', pinned, '--environment-ready', ...countArguments, commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label), `--history=${history}`,
@@ -904,7 +847,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       finally { if (out !== undefined) closeSync(out); lock.close(); }
     }
   };
-  const measure = (commit: string, steps: readonly string[], label: string, lastGreen?: RunRecord, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, inventory?: InventoryPolicy, ownedRun?: { path: string; snapshot?: string }): Measurement => {
+  const measure = (commit: string, steps: readonly string[], label: string, lastGreen?: RunRecord, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, ownedRun?: { path: string; snapshot?: string }): Measurement => {
     if (!steps.length) throw new Error("no steps to run: an empty NTS_GATE_STEPS is every step");
     const run = ownedRun?.path ?? join(layout.runs, measurementRunName(label, commit, stamp()));
     log(`measuring ${steps.join(" ")} at ${commit.slice(0, 12)}; logs ${run}`);
@@ -914,7 +857,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const bounds = fullCheckBound(lastGreen, steps, existsSync(file) ? readFileSync(file, "utf8") : "", host().machineWidth());
       const countMode: CountMode | undefined = ownedRun?.snapshot ? { kind: "probe", snapshot: ownedRun.snapshot }
         : label === "count-seed" && steps.length === 1 && steps[0] === NATIVE_COUNTS && countBase === "seed" ? { kind: "seed" } : undefined;
-      result = launch(commit, run, label, steps, bounds, false, rank, tooling, countBase, countMode, inventory);
+      result = launch(commit, run, label, steps, bounds, false, rank, tooling, countBase, countMode);
     }
     catch(error) {
       const reason=String(error);log(reason);
@@ -922,33 +865,6 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     }
     if (result.error) log(`the measured gate did not start: ${result.error.message}`);
     return readMeasuredRun(run, commit, steps, result);
-  };
-  const censusPolicy = (commit: string, inverses: readonly (string | RevertRange)[], rank: Priority): InventoryPolicy => {
-    const observe = (revision: string) => {
-      const baseline = committedInventory(source, revision, FULL_GATE_RECORD);
-      const seen = measure(revision, ["gate-inputs"], "inventory-revert", undefined, rank, undefined, undefined,
-        { [INVENTORY_POLICY_STEPS]: ["gate-inputs"], baseline: { "gate-inputs": baseline }, emit: true, observe: true });
-      if (seen.verdict !== "green") throw Error(`could not observe gate-inputs at ${revision}: ${seen.reason ?? seen.reasons["gate-inputs"] ?? seen.verdict}; logs ${seen.run}`);
-      try { return checkedInventoryOutput(seen.run, "gate-inputs").body; }
-      catch (error) { throw Error(`no read-only census at ${revision}: ${String(error)}; logs ${seen.run}`); }
-    };
-    let baseline = committedInventory(source, commit, FULL_GATE_RECORD);
-    const unavailable: string[] = [];
-    for (const inverse of inverses) {
-      const delta = cachedCensusRevert(layout.home, inverse, () => {
-        const tip = typeof inverse === "string" ? inverse : inverse.tip;
-        const parent = typeof inverse === "string" ? git.commit(`${tip}^1`) : inverse.parent;
-        if (!parent) throw Error(`cannot observe the census before ${tip}: it has no parent`);
-        const obsolete = [parent, tip].find(revision => !hasInventoryWriters(source, revision));
-        return obsolete ? { files: [], unavailable: `${obsolete.slice(0,12)} predates the census writer and grants no fallback allowance` }
-          : { files: fullGateRetirements(observe(parent), observe(tip)) };
-      });
-      if (delta.unavailable) unavailable.push(delta.unavailable);
-      if (delta.files.length) baseline = restoreFullGateAllowances(baseline, delta.files);
-    }
-    const unavailableRevert = unavailable.join("; ");
-    if (unavailableRevert) log(unavailableRevert);
-    return { [INVENTORY_POLICY_STEPS]: ["gate-inputs"], baseline: { "gate-inputs": baseline }, emit: true, ...(unavailableRevert ? { unavailableRevert } : {}) };
   };
   return {
     // The commit's own lists, read in the tree pinned.sh sets up for it
@@ -961,8 +877,9 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const result=withCargoConfigurationSync([layout.tree,join(setup,'tmp')],selected.env,()=>{
       const list = spawnSync("sh", ["tooling/gate/all.sh", "--list"], { cwd: layout.tree, env:selected.env, encoding: "utf8" });
       if (list.status !== 0) throw new Error(`all.sh --list at ${commit.slice(0, 12)}: ${list.stderr.trim()}`);
-      const wide = spawnSync(selected.node, ["--input-type=module", "-e", 'const { WIDE } = await import("./tooling/gate/owed.mjs"); process.stdout.write(JSON.stringify([...WIDE]))'], { cwd: layout.tree, env:selected.env, encoding: "utf8" });
-      if (wide.status !== 0) throw new Error(`owed.mjs's WIDE at ${commit.slice(0, 12)}: ${wide.stderr.trim()}`);
+      // A culprit probe can test a commit whose owed.mjs still named the wide steps.
+      const wide = spawnSync(selected.node, ["--input-type=module", "-e", 'const { WIDE } = { ...await import("./tooling/gate/owed.mjs").catch(() => ({})), ...await import("./tooling/gate/step-table.mjs") }; process.stdout.write(JSON.stringify([...WIDE]))'], { cwd: layout.tree, env:selected.env, encoding: "utf8" });
+      if (wide.status !== 0) throw new Error(`step-table.mjs's WIDE at ${commit.slice(0, 12)}: ${wide.stderr.trim()}`);
       return { all: list.stdout.split("\n").filter(Boolean), wide: JSON.parse(wide.stdout) as string[] };
       });
       rmSync(setup, { recursive: true, force: true });
@@ -973,25 +890,9 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const plan = probeInstruments(steps, reuse?.countController);
       const countRun = plan.counts.length ? join(layout.runs, `${label}-${commit.slice(0, 12)}-${stamp()}-counts`) : undefined;
       const evidenceRun = countRun ? join(countRun, "evidence") : join(layout.runs, `${label}-evidence-${commit.slice(0, 12)}-${stamp()}`);
-      let inventory: InventoryPolicy | undefined;
-      if (steps.includes("gate-inputs") && reuse?.censusReverts?.length) {
-        try { inventory = censusPolicy(commit, reuse.censusReverts, rank); }
-        catch (error) {
-          const reason = String(error);
-          log(reason);
-          return heldMeasurement(commit, evidenceRun, steps, reason);
-        }
-      }
-      const measureAt = (execute: readonly string[], previous?: RunRecord) => {
-        const ran = measure(commit, execute, label, previous, rank, reuse?.tooling, reuse?.countBase, inventory,
+      const measureAt = (execute: readonly string[], previous?: RunRecord) =>
+        measure(commit, execute, label, previous, rank, reuse?.tooling, reuse?.countBase,
           countRun ? { path: join(countRun, MIXED_PROBE_CANDIDATE) } : undefined);
-        if (ran.verdict !== "interrupted" && inventory?.unavailableRevert && ran.steps["gate-inputs"] === "FAIL") {
-          ran.steps["gate-inputs"] = "HELD";
-          ran.reasons["gate-inputs"] = inventory.unavailableRevert;
-          if (!ran.reason) ran.verdict = verdictOf(ran.steps);
-        }
-        return ran;
-      };
       const measureCandidate = (requested: readonly string[]) => {
         if (!reuse?.reuseLanding) return measureAt(requested, lastGreen);
         let contract: VerdictContract, tree: string;
@@ -1016,7 +917,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         return heldMeasurement(commit, evidenceRun, steps, "culprit count probes need their pinned controller revision and a verified comparison base");
       const candidate = plan.candidate.length ? measureCandidate(plan.candidate) : undefined;
       if (candidate?.verdict === "interrupted") return candidate;
-      const counts = measure(commit, plan.counts, label, lastGreen, rank, undefined, reuse.countBase, undefined,
+      const counts = measure(commit, plan.counts, label, lastGreen, rank, undefined, reuse.countBase,
         { path: countRun, snapshot: reuse.countSnapshot });
       return candidate ? combineProbe(candidate, counts, steps) : counts;
     },

@@ -37,7 +37,6 @@ import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { revParse, sharedCheckout } from "./git.ts";
 import { holder, processIdentity } from "./lock.ts";
 import type { InventoryPublication } from "./inventories.ts";
-import type { RevertRange } from "../full-check/git.ts";
 
 export type Entry = {
   version: 1; id: string; sha: string;
@@ -101,9 +100,6 @@ export type Result = {
   base?: string; tip?: string; commits?: string[]; run?: string;
   /** Every change the same check answered for, by id, when there was more than one. */
   batch?: string[];
-  /** The authenticated culprit that this landing reverted. */
-  censusRevert?: string;
-  censusRevertRange?: RevertRange;
   /** The check ran without the landing's kernel protection, and why (Checking.unprotected). */
   unprotected?: string;
   landing?: string[]; deferred?: string[]; estimate_s?: number; wall_s?: number;

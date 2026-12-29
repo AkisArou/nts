@@ -133,7 +133,7 @@ test("a candidate that cannot be measured is skipped, and a culprit hidden among
 
 test("a run of unmeasurable commits costs a logarithmic number of probes, each probed once", () => {
   // 1009 candidates whose step cannot be measured at 428..600 (an instrument
-  // broken at one commit and mended at a later one), as the 12-14 rust-inputs search.
+  // broken at one commit and mended at a later one), as the 12-14 dex search.
   const n = 1009, unmeasurable = (i: number) => i >= 428 && i <= 600;
   for (const first of [50, 427, 450, 600, 601, 900]) {
     const probed: number[] = [];
@@ -304,16 +304,16 @@ test("a failed step without its targeted identity cannot look fixed alongside an
   assert.ok(result.kind === "culprit" && !result.fixed?.includes("tests") && !result.flaky.includes("tests"), "tests is neither fixed nor flaky");
 });
 
-// The 12-04 wide run: rust-inputs had no verdict (INSTRUMENT) at newest main
+// The 12-04 wide run: dex had no verdict (INSTRUMENT) at newest main
 // beside measured reds, and held the search for all of them (#1380).
 for (const moved of [false, true]) test(`a step newest main left unmeasured waits while the measured red step is attributed${moved ? " on a newer main" : ""}`, () => {
-  const m = model(10, { 3: ["rust-inputs"], 5: ["interop"] }), steps = ["rust-inputs", "interop"];
+  const m = model(10, { 3: ["dex"], 5: ["interop"] }), steps = ["dex", "interop"];
   const input = { ...m.input(steps), candidates: m.candidates.slice(0, moved ? 8 : 10), targets: { interop: ["interop: case-a"] } };
   const start = m.candidates[9]!;
   const result = search(input, (base, reverts, requested, fresh) => {
     const p = m.measure(base, reverts, requested, fresh);
-    if (base !== start || !requested.includes("rust-inputs")) return p;
-    return { ...p, failed: ["interop"], unmeasured: ["rust-inputs"], failures: { interop: p.failures!.interop! } };
+    if (base !== start || !requested.includes("dex")) return p;
+    return { ...p, failed: ["interop"], unmeasured: ["dex"], failures: { interop: p.failures!.interop! } };
   }, { commit: () => start, reaches: () => true });
   assert.equal(result.kind, "culprit", result.kind === "held" ? result.reason : result.kind);
   if (result.kind !== "culprit") return;
@@ -322,29 +322,29 @@ for (const moved of [false, true]) test(`a step newest main left unmeasured wait
   assert.deepEqual(result.failures, { interop: ["interop: case-a"] }, "the proof carries the identity the search is aimed at");
   assert.deepEqual(result.probes.slice(-2).map(p => [p.base, p.steps, p.verdict]), [[m.candidates[5], ["interop"], "red"], [m.candidates[4], ["interop"], "green"]]);
   assert.deepEqual(m.calls.slice(-2).map(call => call.fresh), [true, true], "red at the culprit and green at its parent, both fresh");
-  assert.match(result.note ?? "", /newest main c9f+ could not be measured: no verdict for rust-inputs; rust-inputs waits for the next run/);
+  assert.match(result.note ?? "", /newest main c9f+ could not be measured: no verdict for dex; dex waits for the next run/);
   // Waiting means measured again: it is neither cleared nor recorded green, so the next run still targets it.
-  assert.ok(!result.fixed?.includes("rust-inputs") && !result.flaky.includes("rust-inputs"));
-  assert.ok(result.probes.every(p => !p.steps.includes("rust-inputs") || p.base === start && p.verdict === "red" && !p.failed.includes("rust-inputs")));
+  assert.ok(!result.fixed?.includes("dex") && !result.flaky.includes("dex"));
+  assert.ok(result.probes.every(p => !p.steps.includes("dex") || p.base === start && p.verdict === "red" && !p.failed.includes("dex")));
   assert.equal(result.range?.tip, start);
 });
 
 for (const repeats of [true, false]) test(`a changed identity outranks missing aimed detail when the original red ${repeats ? "repeats" : "clears"}`, () => {
-  const steps = ["tests", "gate-inputs"];
+  const steps = ["tests", "clippy"];
   const m = model(8, repeats ? { 2: steps } : {}), red = m.candidates.at(-1)!, latest = "f".repeat(40);
-  const failures = { tests: ["tests: standing", "tests: aimed"], "gate-inputs": ["old/path.ts"] };
+  const failures = { tests: ["tests: standing", "tests: aimed"], "clippy": ["old/path.ts"] };
   const aimed = aim(steps, failures, [{ commit: "standing", steps: ["tests"], failures: { tests: ["tests: standing"] } }], SUBJECT_IDENTITY_STEPS);
   const result = search({ ...m.input(aimed.steps), failures, targets: aimed.targets }, (base, reverts, requested, fresh) => {
     assert.equal(fresh, true);
     if (base === latest) return { base, reverts, steps: requested, verdict: "red", failed: requested,
-      failures: { "gate-inputs": ["new/path.ts"] }, run: "newest" };
+      failures: { "clippy": ["new/path.ts"] }, run: "newest" };
     const p = m.measure(base, reverts, requested, fresh);
     return p.verdict === "red" ? { ...p, failures } : p;
   }, { commit: () => latest, reaches: () => true, range: () => { throw Error("the changed identity cannot extend the range"); } });
   assert.deepEqual(result.probes.map(p => [p.base, p.steps]), [[latest, steps], [red, steps]]);
   if (repeats) {
     assert.equal(result.kind, "held");
-    assert.match(result.reason, /changed the failure identity for gate-inputs: old .*old\/path\.ts.*current .*new\/path\.ts/);
+    assert.match(result.reason, /changed the failure identity for clippy: old .*old\/path\.ts.*current .*new\/path\.ts/);
   } else {
     assert.equal(result.kind, "flaky");
     assert.deepEqual(result.steps, steps);
@@ -1090,76 +1090,6 @@ test("an interop search bisects on the projects that fail at the red tip, not on
   const p = result.probes.find(probe => probe.base === "c5");
   assert.ok(p, "the search measured c5, where only P's ts-from-java fails");
   assert.equal(p.verdict, "green", "a failure of another project is not the tip's red");
-});
-
-test("a rust-inputs search aims at its red subjects and extends through a matching newer red", () => {
-  const step="rust-inputs";
-  const candidates=["first-red","old-red","culprit","tip"];
-  const newest="newest";
-  const histories=[
-    {old:["target","src/older.rs"],current:["target","src/lib.rs"]},
-    {old:["test","src/lib.rs","case::older"],current:["test","src/lib.rs","case::current"]},
-  ] as const;
-  for(const {old,current} of histories){
-    const failuresAt=(base:string)=>{
-      const row=base==="first-red"||base==="old-red"?old:base===GOOD?undefined:current;
-      return readFailureIdentities("fixture",[step],()=>row?failureIdentityFrame(step,[row]):"");
-    };
-    const failures=failuresAt("tip");
-    const aimed=aim([step],failures,[],SUBJECT_IDENTITY_STEPS);
-    assert.deepEqual(aimed.targets,{[step]:[JSON.stringify(current)]});
-    const result=search({good:GOOD,candidates,steps:aimed.steps,targets:aimed.targets,failures,pending:[],reverted:new Map()},
-      (base,reverts,steps)=>{
-        const red=base!==GOOD;
-        return {base,reverts,steps,run:base,verdict:red?"red":"green",failed:red?steps:[],failures:failuresAt(base)};
-      },{commit:()=>newest,reaches:()=>true});
-    assert.equal(result.kind,"culprit");
-    assert.equal(result.commit,"culprit");
-    assert.deepEqual(result.failures,failures);
-    assert.equal(result.probes.find(probe=>probe.base==="old-red")?.verdict,"green");
-    assert.deepEqual(result.range,{tip:newest,candidates:5});
-  }
-});
-
-test("a rust-inputs replay can prove a harness while its coverage path remains unmeasured", () => {
-  const step="rust-inputs", harness=["target","src/lib.rs"] as const, path=["path","runtime/data"] as const;
-  const harnessRow=JSON.stringify(harness), pathRow=JSON.stringify(path);
-  const partial=failureIdentityFrame(step,[harness],["path"]);
-  const full=failureIdentityFrame(step,[harness,path]);
-  const steps=[step], candidates=["older-green","culprit","tip"], latest="newest";
-  function observation(base:string, reverts:string[], requested:string[], log:string):Probe {
-    const read=()=>log;
-    return {base,reverts,steps:requested,run:base,verdict:log?"red":"green",failed:log?requested:[],
-      failures:readFailureIdentities("fixture",requested,read),unmeasuredSubjects:readUnmeasuredSubjects("fixture",requested,read)};
-  }
-  const historical=observation("culprit",[],steps,partial);
-  const pathTargets={[step]:[pathRow]};
-  assert.equal(aimedAt(historical,pathTargets).verdict,"skip");
-  assert.match(aimedAt(historical,pathTargets).reason??"",/did not measure \["path","runtime\/data"\]/);
-  assert.equal(aimedAt(observation("culprit",[],steps,failureIdentityFrame(step,[harness])),pathTargets).verdict,"green");
-  const main={commit:()=>latest,reaches:()=>true};
-  const failures=readFailureIdentities("fixture",steps,()=>full);
-  const targets=aim(steps,failures,[],SUBJECT_IDENTITY_STEPS).targets;
-  const input={good:GOOD,candidates,steps,targets,failures,pending:[],reverted:new Map<string,string>()};
-  const measure=(newestLog:string):Measure=>(base,reverts,requested)=>observation(base,reverts,requested,
-    base==="culprit"?partial:base==="tip"?full:base===latest?newestLog:"");
-  const extended=search(input,measure(full),main);
-  assert.equal(extended.kind,"culprit");
-  assert.equal(extended.commit,"culprit");
-  assert.deepEqual(extended.range,{tip:latest,candidates:4});
-  assert.deepEqual(extended.failures,{[step]:[harnessRow]});
-  assert.match(extended.note??"",/culprit: rust-inputs did not measure \["path","runtime\/data"\]/);
-
-  const incompleteNewest=search(input,measure(partial),main);
-  assert.equal(incompleteNewest.kind,"culprit");
-  assert.deepEqual(incompleteNewest.range,{tip:"tip",candidates:3});
-  assert.match(incompleteNewest.note??"",/did not measure rust-inputs subjects \["path","runtime\/data"\]: range not extended/);
-
-  const replayFailures=historical.failures!;
-  const replayOnly=search({...input,failures:replayFailures,targets:replayFailures},measure(partial),main);
-  assert.equal(replayOnly.kind,"culprit");
-  assert.deepEqual(replayOnly.range,{tip:latest,candidates:4});
-  assert.match(replayOnly.proof.red.reason??"",/did not measure coverage paths/);
 });
 
 test("counterfactual: main's interop reader, or an identity the search is not aimed at, names P, whose failure the tip does not have", () => {

@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Git as FullCheckGit, matchesLandedRevertSpan, recordedRevertSpan, type RevertRange } from "../full-check/git.ts";
+import { Git as FullCheckGit, matchesLandedRevertSpan, recordedRevertSpan } from "../full-check/git.ts";
 import { checkedInventoryOutput, inventoryDigest, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
 import { TYPE_PROJECTS, typeProjectName } from "../gate/tooling-type-projects.ts";
 import { parseDiagnosticRecord, serializeDiagnosticRecord } from "../gate/tooling-type-records.ts";
@@ -76,7 +76,7 @@ export async function prepareInventoryPolicy(git: Git, base: string, entry: Entr
   return policy;
 }
 
-export type InventoryPublication = { candidate: string; tip: string; digest: string; censusRevert?: string; censusRevertRange?: RevertRange };
+export type InventoryPublication = { candidate: string; tip: string; digest: string };
 
 /** Also used on restart before a previously advanced tip is pushed. */
 export function assertInventoryPublication(git: Git, { candidate, tip, digest }: InventoryPublication): void {

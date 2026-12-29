@@ -5,10 +5,6 @@ export const PRESSURE_RESOURCES=['cpu','memory','io'] as const;
 export type PressureLine={avg10:number;totalUsec:number};
 export type Pressure={some:PressureLine;full:PressureLine};
 export type PressureReading={identity:string;resources:Record<(typeof PRESSURE_RESOURCES)[number],Pressure>};
-/** An acquired scope owner binds the complete read to its retained identity. */
-export type OwnedPressureEndpoint=Readonly<{group:string;read():PressureReading;departed():boolean}>;
-export type LoopDelay={count:number;maxMs:number|null;p99Ms:number|null};
-export type LoopDelayMeter={read():LoopDelay;reset():void;close():void};
 
 export function parsePressure(text:string,name:string):Pressure{
   const read=(kind:'some'|'full'):PressureLine=>{
@@ -45,13 +41,4 @@ export function pressureReading(value:unknown,name:string):PressureReading{
     resources[resource]=lines;
   }
   return {identity:row.identity,resources};
-}
-
-export function loopDelay(value:unknown):LoopDelay{
-  const row=value as Partial<LoopDelay>|undefined;
-  if(!row||!Number.isSafeInteger(row.count)||row.count!<0
-    ||(row.count===0?(row.maxMs!==null||row.p99Ms!==null):
-      (typeof row.maxMs!=='number'||!Number.isFinite(row.maxMs)||row.maxMs<0||typeof row.p99Ms!=='number'||!Number.isFinite(row.p99Ms)||row.p99Ms<0||row.p99Ms>row.maxMs)))
-    throw new HostObservationError('host observation loopDelay is missing or invalid');
-  return {count:row.count!,maxMs:row.maxMs!,p99Ms:row.p99Ms!};
 }

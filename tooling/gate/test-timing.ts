@@ -6,10 +6,10 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { REVIEWED_TEST_TIMING, type ReviewedTiming } from "./test-timing-reviewed.ts";
-import { isTestCode, LINTED_TREE } from "./test-code.ts";
 
 export type TimingSite = { file: string; line: number; source: string };
-export { isTestCode };
+/** A test file (`*.test.ts`, `*.test.mjs`) or a shared fixture module (`*-fixture.ts`, `*-fixture.mjs`), by its name. */
+export const isTestCode = (name: string): boolean => /\.test\.(?:ts|mjs)$|-fixture\.(?:ts|mjs)$/.test(name);
 const timing = /\bsetTimeout\b|\bsetInterval\b|\bAtomics\s*\.\s*wait\b|\bsleep\b|\b(?:Date|performance)\s*\.\s*now\s*\(|\btimeout\s*:|\bRuntimeMax(?:Sec|USec)\s*=|\bcpuAllowance\s*:/;
 
 export function timingSites(file: string, source: string): TimingSite[] {
@@ -38,7 +38,7 @@ export function auditTestTiming(root: string): { files: number; sites: TimingSit
       else if (entry.isFile() && isTestCode(entry.name)) files.push(path);
     }
   }
-  walk(join(root, LINTED_TREE));
+  walk(join(root, "tooling"));
   const sites = files.sort().flatMap(path => timingSites(relative(root, path), readFileSync(path, "utf8")));
   return { files: files.length, sites, problems: timingProblems(sites) };
 }

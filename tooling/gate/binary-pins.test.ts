@@ -46,9 +46,7 @@ function fixture(t:TestContext){
 test('the nightly build selection builds nts-bench and the pin includes its digest',async t=>{
   const f=fixture(t),suite=join(f.cache,'nts-suite'),bench=join(f.cache,'nts-bench');
   const effects:NonNullable<Parameters<typeof build>[3]>={
-    remove:()=>assert.fail('no doctest receipt for these plans'),
-    admit:async()=>assert.fail('no doctest build to admit'),
-    runTests:async()=>assert.fail('no doctest prerequisites for these plans'),
+    admit:async()=>assert.fail('a release build waits for no disk of its own'),
     verifySources:(cwd,artifacts)=>{
       assert.equal(cwd,f.cache);
       assert.equal(artifacts[0]?.executable,bench);
@@ -63,7 +61,7 @@ test('the nightly build selection builds nts-bench and the pin includes its dige
     },
   };
   assert.equal(existsSync(bench),false);
-  assert.equal(await build(['--profile','release','--gate'],{NTS_GATE_STEPS:'build'},f.cache,effects),0);
+  assert.equal(await build(['--profile','release'],{},f.cache,effects),0);
   const pin=pinBinaries({
     root:f.root,hash:f.hash,run:join(f.cache,'run'),binaries:gateBinarySources(f.source,suite),
     now:()=>0,wallNow:()=>100_000,

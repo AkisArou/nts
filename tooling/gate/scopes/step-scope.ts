@@ -12,8 +12,7 @@ import { requireOwnUnit, startBoundSlice, stepWorkersSlice } from "./bound-slice
 import type { Priority } from "../ranks.ts";
 import { claimRunOwner, reapRunOwner, type RunOwner, type RootIdentity } from "./run-owner.ts";
 
-import {CgroupDeparted,HostObservationError,hostObservations,isCgroupDeparture,type HostObservations,type CgroupCpu,type PressureReading} from '../host-observations.ts';
-import type {OwnedPressureEndpoint} from '../host-pressure.ts';
+import {hostObservations,isCgroupDeparture,type HostObservations,type CgroupCpu} from '../host-observations.ts';
 import {STEP_CPU_MEASURE} from '../step-time.ts';
 import {readLimits} from './memory-limits.ts';
 import {USER_MANAGER_PROBE_MS} from '../user-manager.ts';
@@ -392,14 +391,6 @@ export class GateScopes {
   private observation():OwnedCgroupObservation{
     return observeOwnedCgroup('gate root',this.identity,{identity:()=>cgroupIdentity(this.group),populated:()=>populated(this.group),manager:()=>this.manager(this.slice)});
   }
-  /** Only an acquired root whose manager and path both prove departure may
-   * retire a diagnostic endpoint. Missing live roots remain failed reads. */
-  departed=():boolean=>this.observation().state==='departed';
-  pressureEndpoint():OwnedPressureEndpoint{
-    if(this.closed)throw Error('gate scopes are closed');
-    return Object.freeze({group:this.group,departed:this.departed,
-      read:()=>readOwnedRootPressure(this.identity,()=>cgroupIdentity(this.group),()=>this.host.cgroupPressure(this.group))});
-  }
   close(): void {
     if(this.closed)return;
     this.managerCleanup?.throwIfAborted();
@@ -412,18 +403,6 @@ export class GateScopes {
     if (this.temporary) rmSync(this.directory, { recursive: true, force: true });
     this.closed=true;
   }
-}
-
-/** The endpoint read itself, including the first one, must remain inside the
- * acquired lifetime. A read followed by removal is not a new terminal point. */
-export function readOwnedRootPressure(acquired:RootIdentity,identity:()=>RootIdentity|undefined,read:()=>PressureReading):PressureReading{
-  const verify=()=>{
-    const observed=identity();
-    if(!observed)throw new CgroupDeparted(acquired.group,Error('owned root absent around pressure read'));
-    if(observed.group!==acquired.group||observed.device!==acquired.device||observed.inode!==acquired.inode)
-      throw new HostObservationError('gate root identity changed during pressure read');
-  };
-  verify();const value=read();verify();return value;
 }
 
 /** The identity of a cgroup that exists now: the only way to acquire one, so

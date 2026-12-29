@@ -176,9 +176,9 @@ prepare_compiler() {
 # Seeds and count probes build the measured sources with the controller's
 # release recipe. Other steps use the candidate's preparation recipe.
 if [ -n "$count_mode" ]; then
-  prepare_compiler node "$pinned_launcher/tooling/gate/build.ts" --profile release --gate
+  prepare_compiler node "$pinned_launcher/tooling/gate/build.ts" --profile release
 elif [ -f "$tree/tooling/gate/build.ts" ]; then
-  prepare_compiler node "$tree/tooling/gate/build.ts" --profile release --gate "$@"
+  prepare_compiler node "$tree/tooling/gate/build.ts" --profile release
 else
   prepare_compiler node "$pinned_launcher/tooling/gate/cargo.ts" build --release -q
 fi

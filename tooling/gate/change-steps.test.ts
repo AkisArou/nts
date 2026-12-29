@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { changeSteps, readTree, ROWS, type Tree } from "./change-steps.ts";
+import { changeSteps, readTree, ROWS, SelectionUnavailable, type Tree } from "./change-steps.ts";
 import { gitArguments } from "./git-arguments/main.ts";
 import { STEPS } from "./step-table.mjs";
 import { testScratch } from "./test-scratch.ts";
@@ -118,5 +118,5 @@ test("the tree's imports, crates and Rust-named files are read from the commit",
   assert.deepEqual([...seen.rustNamed].sort(), ["tooling/a/run.sh", "tooling/a/text.txt"]);
   assert.deepEqual(changeSteps(["tooling/b/x.ts", "tooling/a/one.ts"], seen).tooling, ["tooling/a/two.test.ts"]);
   assert.deepEqual([...seen.importers.get("compiler/data.json")!], ["tooling/a/two.ts"]);
-  assert.throws(() => readTree(root, "0".repeat(40)), { code: "NTS_SELECTION_INFRASTRUCTURE", message: /git ls-tree/ }, "a git failure holds the change; it never refuses it");
+  assert.throws(() => readTree(root, "0".repeat(40)), error => error instanceof SelectionUnavailable && /git ls-tree/.test(error.message), "a git failure holds the change; it never refuses it");
 });

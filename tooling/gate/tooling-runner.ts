@@ -21,10 +21,10 @@ import {hostObservations} from './host-observations.ts';
 export const TOOLING_COLLECTOR_COMMAND=Object.freeze(["tooling/gate/tooling-runner.ts","--collect"] as const);
 
 export * from './tooling-test-runner.ts';
-import {readToolingRequest,readToolingCompletion,toolingTimesReport,toolingFileResults,TOOLING_IDLE_GUARD_MS,TOOLING_SELF_TEST_FILE,type ToolingResult,type ToolingEntryReply} from './tooling-test-runner.ts';
+import {readToolingRequest,readToolingCompletion,toolingTimesReport,TOOLING_IDLE_GUARD_MS,type ToolingResult} from './tooling-test-runner.ts';
 
 /** The outside supervisor remains alive to stop the whole slice after a file abort. */
-export async function runScopedTooling(files:string[],options:{idleMs?:number;execArgv?:string[];selectorSelfTest?:'only';fixture?:boolean;memoryMax?:number;output?:NodeJS.WritableStream;onScope?:(slice:string,unit:string,stopped:()=>string|undefined)=>void|Promise<void>}={}):Promise<ToolingResult&{slice:string}> {
+export async function runScopedTooling(files:string[],options:{idleMs?:number;execArgv?:string[];fixture?:boolean;memoryMax?:number;output?:NodeJS.WritableStream;onScope?:(slice:string,unit:string,stopped:()=>string|undefined)=>void|Promise<void>}={}):Promise<ToolingResult&{slice:string}> {
   if(options.memoryMax!==undefined&&(!Number.isSafeInteger(options.memoryMax)||options.memoryMax<1))
     throw new ToolingInstrumentError('tooling-setup','tooling file memory bound must be a positive byte count');
   const boundary=supervisorWorkerBoundary();
@@ -34,8 +34,8 @@ export async function runScopedTooling(files:string[],options:{idleMs?:number;ex
   const owner=requireOwnUnit();
   const temporary=process.env.TMPDIR??join(homedir(),".cache/nts-tooling");mkdirSync(temporary,{recursive:true});
   const directory=mkdtempSync(join(temporary,"tooling-report-")),complete=join(directory,"complete.json"),nonce=randomUUID();
-  const singleProcess=files.length===1&&!options.selectorSelfTest;
-  const request=readToolingRequest({files:files.map(file=>resolve(file)),idleMs:options.idleMs,execArgv:options.execArgv,selectorSelfTest:options.selectorSelfTest,complete,nonce,
+  const singleProcess=files.length===1;
+  const request=readToolingRequest({files:files.map(file=>resolve(file)),idleMs:options.idleMs,execArgv:options.execArgv,complete,nonce,
     ...(singleProcess?{singleProcess:true}:{})});
   // A by-hand run is its launcher's rank (NTS_MEMORY_PRIORITY); inside a run it is nested and shares that run's.
   const rank=priorityOf(process.env);
@@ -130,27 +130,12 @@ function reportTimes(result:ToolingResult,root:string):number {
 /** A broker-backed command is already the outside supervisor. Keep the
  * common pool directly on the step's dynamic worker boundary; wrapping the
  * whole suite in a file scope would introduce a static aggregate ceiling. */
-async function runToolingEntries(files:string[],selectorSelfTest=false):Promise<ToolingResult>{
-  if(!process.env.NTS_GATE_TOKENS||process.env.NTS_GATE_TOKEN_HELD){
-    if(!selectorSelfTest)return runScopedTooling(files);
-    const tests=files.filter(file=>resolve(file)!==TOOLING_SELF_TEST_FILE);
-    const clock=hostObservations().now,started=clock(),replies:ToolingEntryReply[]=[],names=[...(tests.length?['@tooling-tests']:[]),TOOLING_SELF_TEST_FILE];
-    let failure:unknown;
-    for(const path of names)try{
-      const result=await runScopedTooling(path==='@tooling-tests'?tests:[path],path==='@tooling-tests'?{}:{selectorSelfTest:'only'});
-      replies.push({path,bucket:'tooling',result});
-    }catch(error){
-      // A file the user manager did not answer for carries that kind, as the pool's replies do.
-      if(error instanceof ToolingInstrumentError&&error.kind==='user-manager')
-        replies.push({path,bucket:'infrastructure-error',why:String(error),instrument:{version:1,verdict:'INSTRUMENT',kind:'user-manager',step:'tooling-file',attempt:'scoped',reason:error.message}});
-      else{replies.push({path,bucket:'infrastructure-error',why:String(error)});failure??=error;}
-    }
-    return toolingFileResults(names,replies,{version:1,wallMs:clock()-started,concurrency:1,files:replies.flatMap(row=>row.result?.times?.files??[])},{},failure);
-  }
+async function runToolingEntries(files:string[]):Promise<ToolingResult>{
+  if(!process.env.NTS_GATE_TOKENS||process.env.NTS_GATE_TOKEN_HELD)return runScopedTooling(files);
   const {runToolingFiles}=await import('./tooling-file-admission.ts');
   const temporary=process.env.TMPDIR??join(homedir(),'.cache/nts-tooling');mkdirSync(temporary,{recursive:true});
   const directory=mkdtempSync(join(temporary,'tooling-files-'));
-  const request=readToolingRequest({files,selectorSelfTest:selectorSelfTest?'include':undefined,complete:join(directory,'complete.json'),nonce:randomUUID()});
+  const request=readToolingRequest({files,complete:join(directory,'complete.json'),nonce:randomUUID()});
   const resultEnv={NTS_GATE_STEP_RESULT:process.env.NTS_GATE_STEP_RESULT,NTS_GATE_STEP:process.env.NTS_GATE_STEP,NTS_GATE_STEP_ATTEMPT:process.env.NTS_GATE_STEP_ATTEMPT};
   assignOwnedValues(process.env,{NTS_GATE_STEP_RESULT:undefined,NTS_GATE_STEP_ATTEMPT:undefined});
   try{
@@ -167,24 +152,16 @@ runAsCommand(import.meta.url,async()=>{
       const {runToolingWorker}=await import('./tooling-test-worker.ts');
       await runToolingWorker(readToolingRequest(JSON.parse(args[1])));
     } else if(args[0]===TOOLING_COLLECTOR_COMMAND[1]) {
-      const {collectorArguments,discoverToolingTests,toolingCollection,TOOLING_SELF_TEST_ENTRY}=await import("./tooling-discovery.ts");
+      const {collectorArguments,discoverToolingTests,toolingCollection}=await import("./tooling-discovery.ts");
       const {listed,deferred}=collectorArguments(args.slice(1),process.env);
       const root=resolve(fileURLToPath(new URL("../..",import.meta.url))),selection=discoverToolingTests(root);
-      process.stdout.write(`tooling tests: ${selection.files.length} collected, ${selection.exclusions.length} explicitly assigned to another step, ${selection.inventoryCount} inventoried\n`);
-      for(const row of selection.exclusions)process.stdout.write(`  ${row.path}: ${row.step} (${row.reason})\n`);
+      process.stdout.write(`tooling tests: ${selection.files.length} collected, ${selection.inventoryCount} inventoried\n`);
       const plan=toolingCollection(selection,listed,deferred,path=>existsSync(resolve(root,path)));
       if(listed.length)process.stdout.write(`tooling tests: ${plan.run.length+plan.deferred.length} listed by the change's reach\n`);
       for(const path of plan.deferred)process.stdout.write(`  deferred to the full check (slow list): ${path}\n`);
       for(const path of plan.deleted)process.stdout.write(`  deleted by this change, not run: ${path}\n`);
       if(!plan.run.length){process.stdout.write('tooling tests: nothing left to run here\n');return;}
-      const selfTest=plan.run.includes(TOOLING_SELF_TEST_ENTRY),files=plan.run.filter(path=>path!==TOOLING_SELF_TEST_ENTRY);
-      process.exitCode=reportTimes(await runToolingEntries((files.length?files:[TOOLING_SELF_TEST_ENTRY]).map(file=>resolve(root,file)),selfTest),root);
-    } else if(args[0]==='--step') {
-      if(args.length!==2||!args[1])throw new ToolingInstrumentError('tooling-setup','the tooling step runner needs exactly one step name');
-      const {toolingTestsForStep}=await import('./tooling-discovery.ts');
-      const root=resolve(fileURLToPath(new URL('../..',import.meta.url))),files=toolingTestsForStep(root,args[1]);
-      process.stdout.write(`tooling tests for ${args[1]}: ${files.length} assigned by the exclusions table\n`);
-      process.exitCode=reportTimes(await runToolingEntries(files.map(file=>resolve(root,file))),root);
+      process.exitCode=reportTimes(await runToolingEntries(plan.run.map(file=>resolve(root,file))),root);
     } else {
       if(!args.length)throw new ToolingInstrumentError("tooling-setup","tooling runner needs explicit test files");
       process.exitCode=reportTimes(await runToolingEntries(args),process.cwd());

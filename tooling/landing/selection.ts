@@ -125,10 +125,8 @@ export function landingSteps(selection: Pick<Selection, "landing">): string[] {
 // (tooling/gate/times.tsv), then the default.
 // ---------------------------------------------------------------------------
 
-export const DOCTEST_PREPARATION = "doctest-preparation";
-
 /** The steps whose cost depends on whether the change recompiles Rust. */
-export const COMPILES = new Set(["build", "clippy", "tests", "doctests", DOCTEST_PREPARATION]);
+export const COMPILES = new Set(["build", "clippy", "tests"]);
 export type ChangeKind = "rust" | "other";
 type Measured = { cpu: number; wall?: number };
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -159,7 +157,7 @@ export function costKey(step: string, kind: ChangeKind): string {
 /** The compatible CPU baseline; wall-only readers use readStepBaseline. */
 export function landingCpuMeasure(key: string): string {
   const name = key.split(":")[0];
-  return name === "build" || name === DOCTEST_PREPARATION ? GNU_CPU_MEASURE : STEP_CPU_MEASURE;
+  return name === "build" ? GNU_CPU_MEASURE : STEP_CPU_MEASURE;
 }
 export function readBaseline(text: string): Map<string, Measured> {
   return new Map([...readStepBaseline(text)].filter(([name,row])=>row.cpu_measure===landingCpuMeasure(name)).map(([name,row])=>[name,{cpu:row.cpu,...(positive(row.wall)?{wall:row.wall}:{})}]));
@@ -177,7 +175,7 @@ export function costLookup(own: ReadonlyMap<string, Measured>, baseline: Readonl
     if (mine) return { ...mine, measured: true, source: "landing" };
     const base = baseline.get(step);
     if (base) return { ...base, measured: true, source: "baseline" };
-    const row = rows.get(step === DOCTEST_PREPARATION ? "build" : step);
+    const row = rows.get(step);
     return { cpu: row?.treeOnly ? 5 : 60 * usableWidth(row ?? {}, budget), measured: false, source: "default" };
   };
 }
@@ -193,11 +191,10 @@ export function machineBudget(cores: number, seconds = 600): Budget {
 // ---------------------------------------------------------------------------
 const minutes = (seconds: number) => seconds >= 60 ? `${(seconds / 60).toFixed(1)} min` : `${Math.round(seconds)} s`;
 
-/** `runs`: the steps a dry run runs now (dry-run.ts); every other row is an estimate. */
-export function describeSelection(selection: Selection, runs: ReadonlySet<string>, tooling?: ToolingScope): string {
+export function describeSelection(selection: Selection, tooling?: ToolingScope): string {
   const { estimate: e, budget } = selection, lines = [`landing steps (${selection.landing.length}):`];
   for (const step of [...selection.landing].sort((a, b) => b.seconds - a.seconds || (a.step < b.step ? -1 : 1)))
-    lines.push(`  ${step.step.padEnd(26)} ~${minutes(step.seconds).padEnd(8)} ${step.cost.measured ? `cpu ${Math.round(step.cost.cpu)} s (${step.cost.source})` : "not measured"}${runs.has(step.step) ? "; runs now" : ""}`);
+    lines.push(`  ${step.step.padEnd(26)} ~${minutes(step.seconds).padEnd(8)} ${step.cost.measured ? `cpu ${Math.round(step.cost.cpu)} s (${step.cost.source})` : "not measured"}`);
   if (tooling && landingSteps(selection).includes("tooling"))
     lines.push(tooling.files === null ? "tooling tests: every file" : `tooling tests (${tooling.files.length}):`, ...(tooling.files ?? []).map(file => `  ${file}`));
   lines.push(`left to the full check: ${selection.deferred.filter(d => d.why === "after landing").map(d => d.step).join(" ") || "none"}`);

@@ -11,7 +11,6 @@ import {dependencySealIdentity,dependencyCaptureIdentity,DEPENDENCY_CAPABILITY_F
 import {oracleLegacyMainQueries} from './oracle-runtime.ts';
 import {assertOracleProducerSource} from './oracle-workspace-fixture.ts';
 import {observed,requiredObservation} from './oracle-test-observations.ts';
-import {compileRuntimeRepositoryClaims} from '../gate/rust-input-claims.ts';
 import type {DependencyEntry} from '../inputs/dependency-inventory.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {fixtureEnvironment,testEnvironmentHandoff} from '../gate/test-environment.ts';
@@ -119,10 +118,6 @@ test('workspace execution stays live while the image binds metadata and declared
   for(const value of [19,23]){
     if(value===23){f.change(VALUE,'export const value=23;');f.commit();}
     assert.equal(await f.cold(initial),ready);assert.deepEqual(f.required(ready),imageBytes);
-    const files=['src/main.ts',VALUE];
-    const claims=compileRuntimeRepositoryClaims(ROOT,{files,ownedFiles:files,moduleFiles:[],hostFiles:[],placingFiles:[],stagingFiles:[],directories:[],optionalFiles:[],memberships:[],projectMatches:[],observations:[]});
-    assert.equal(claims.match({kind:'content',following:'follow'},{state:'resolved',path:join(ROOT,VALUE)}).kind,'claimed');
-    assert.notEqual(claims.match({kind:'content',following:'follow'},{state:'resolved',path:join(ROOT,UNREAD)}).kind,'claimed');
     assert.equal(f.io.repository.read(ROOT,VALUE).toString(),'export const value='+value+';');
   }
   f.change(UNREAD,'export const unread=97;');f.commit();

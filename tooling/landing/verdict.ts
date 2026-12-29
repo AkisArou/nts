@@ -11,7 +11,6 @@ import { unrunPlatforms, type UnrunPlatform } from "../gate/verdict-policy.ts";
 import { isListedLine } from "../records/pending.ts";
 import type { Selection } from "./selection.ts";
 import type { Ran, StepResult } from "./run.ts";
-import {readRustRecordDecisions,type RustRecordDecisionAtRevision} from '../gate/rust-selector-decision.ts';
 
 export type CheckedStep = {
   outcome: StepResult;
@@ -34,7 +33,6 @@ export type LandingVerdict = {
   contract: VerdictContract;
   steps: CheckedStep[];
   deferred: Selection["deferred"];
-  rustRecords?:RustRecordDecisionAtRevision[];
 };
 
 const objectId = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
@@ -59,7 +57,7 @@ const liveVerdictStore: VerdictStore = {
 /** An absent contract is the compatibility path for older candidate gates. */
 export function writeLandingVerdict(home: string, input: {
   commit: string; tree: string; submission: string; landing: string; base: string;
-  selected: { selection: Selection; interop: string | null; doctests: string | null;rustRecords?:readonly RustRecordDecisionAtRevision[]; tooling?: import('./selection.ts').ToolingScope };
+  selected: { selection: Selection; tooling?: import('./selection.ts').ToolingScope };
   ran: Ran;
   toolingInventoryChanged?: boolean;
 }, store = liveVerdictStore): LandingVerdict | undefined {
@@ -83,9 +81,7 @@ export function writeLandingVerdict(home: string, input: {
       try { blockerFixtures = blockerFixtureEvidence(store.read(join(dirname(logPath), BLOCKERS_RAW_LOG), "utf8")); }
       catch { /* Older runners need not have written fixture evidence. */ }
     }
-    const narrowed = outcome.name === "interop" && !!selected.interop ||
-      outcome.name === "doctests" && !!selected.doctests ||
-      outcome.name === "tooling" && !!selected.tooling && (selected.tooling.files !== null || selected.tooling.deferred.length > 0);
+    const narrowed = outcome.name === "tooling" && !!selected.tooling && (selected.tooling.files !== null || selected.tooling.deferred.length > 0);
     return {
       outcome:{...outcome,...(outcome.cpu!==undefined?{cpu_measure:outcome.cpu_measure??GNU_CPU_MEASURE}:{})}, coverage: narrowed ? "selected" : "full",
       notices: [...new Set(log.split("\n").filter(isListedLine).map(line => line.trim()))],
@@ -97,7 +93,6 @@ export function writeLandingVerdict(home: string, input: {
     version: 1, commit: input.commit, tree: input.tree, submission: input.submission,
     landing: input.landing, base: input.base, at: store.timestamp(), run: ran.run,
     profile: "nts-dev", binaries: ran.binaries ?? {}, contract: ran.contract, steps, deferred: selected.selection.deferred,
-    ...(selected.rustRecords?{rustRecords:readRustRecordDecisions(selected.rustRecords)}:{}),
   };
   store.record(verdictPath(home,input.commit),1,receipt,join(home,"verdicts"));
   return receipt;
@@ -106,7 +101,6 @@ export function writeLandingVerdict(home: string, input: {
 function checkedReceipt(value: unknown): value is LandingVerdict {
   if (!value || typeof value !== "object") return false;
   const receipt = value as LandingVerdict;
-  try{if(receipt.rustRecords!==undefined)readRustRecordDecisions(receipt.rustRecords);}catch{return false;}
   return receipt.version === 1 && objectId(receipt.commit) && objectId(receipt.tree) &&
     objectId(receipt.submission) && objectId(receipt.base) && typeof receipt.landing === "string" &&
     typeof receipt.run === "string" && typeof receipt.at === "string" &&

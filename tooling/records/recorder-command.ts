@@ -13,12 +13,11 @@ export const RECORDER_IDLE_SECONDS = 30 * 60;
 export const RECORDS_CHECKPOINT_ENV = 'NTS_FULL_CHECK_RECORDS';
 const CASE_BOUND = fileURLToPath(new URL("../gate/case-bound.ts", import.meta.url));
 const ADMIT = fileURLToPath(new URL("../gate/admit.ts", import.meta.url));
-export type RecorderAdmission = 'command' | 'no-command' | { key: string };
+export type RecorderAdmission = 'command' | { key: string };
 export type RecorderCommandTable = Readonly<Record<string, RecordTable[string] & { admission: RecorderAdmission }>>;
 
 /** Enter the line before starting the supervisor when the command has no admission of its own. */
 export function recorderCommand(kind: string, args: readonly string[], admission: RecorderAdmission): [string, string[]] {
-  if (admission === 'no-command') throw Error(`${kind}: a recorder command needs an admission owner`);
   const bounded = [CASE_BOUND, "--cpu", String(RECORDER_CPU_SECONDS), "--idle", String(RECORDER_IDLE_SECONDS), "--", process.execPath, ...args];
   if (admission === 'command') return [process.execPath, bounded];
   return [process.execPath, [ADMIT, "--key", admission.key, "--what", `record ${kind}: ${args[0]}`, "--", process.execPath, ...bounded]];

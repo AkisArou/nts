@@ -1,23 +1,15 @@
 import {GNU_CPU_MEASURE,type GnuTime} from '../gate/step-time.ts';
-import type {StepDiagnostics} from '../gate/step-result.ts';
 // Run a change's landing steps in a tree: the gate's own steps, through its own
 // runner, in the landing check's profile.
 //
 // **The compiler builds first, in the incremental `nts-dev` profile**, as
 // pinned.sh builds before the gate: the steps drive it (NTS_BIN), and a warm
-// tree rebuilds only the crates a change reaches. `tests` and `doctests`
-// build in the same profile (NTS_TEST_PROFILE), so their crates are the ones
-// the compiler was built from. Then every other landing step runs in one
+// tree rebuilds only the crates a change reaches. `tests` builds in
+// the same profile (NTS_TEST_PROFILE), so its crates are the ones the compiler
+// was built from. Then every other landing step runs in one
 // `sh tooling/gate/all.sh` under the canonical environment
 // (canonical-environment.ts), with the run's slots, memory reservation and
 // summary.json the runner keeps.
-//
-// **Doctests need no compiler.** Their examples compile against libraries and
-// never run `nts` (the step table states no build dependency for them, and
-// their routes carry no NTS_BIN), so a change that owes doctests but not the
-// build, such as a comment edit in a crate with doc examples, prepares only
-// their libraries (`--no-compiler`) in the same admitted preparation, and its
-// doctest row keeps that preparation's evidence.
 //
 // **Memory is the machine's line's to admit** (tooling/gate/live-admission.ts),
 // at the rank the caller names (NTS_MEMORY_PRIORITY): the service's runs at
@@ -90,7 +82,6 @@ import { durableRecord } from "../gate/durable-record.ts";
 import { INVENTORY_POLICY, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
 import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
 import { inventoryPolicyPath } from "./inventories.ts";
-import {readRustRecordDecisions,type RustRecordDecisionAtRevision} from '../gate/rust-selector-decision.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {fileURLToPath} from 'node:url';
 import {WithdrawalRequested} from './withdrawal-watch.ts';
@@ -117,29 +108,21 @@ export type StepResult = {
     /** A disk-full known only from the step's own output, and the verdict it failed with (step-result.ts's diskFullFromOutput). */
     evidence?: "output"; failed?: { verdict: "FAIL"; reason: string } };
   binaries?: BinaryIdentities;
-  diagnostics?:StepDiagnostics;
-  preparation?:Pick<StepResult,'verdict'|'cpu'|'cpu_measure'|'wall'|'log'|'attempt'>;
 };
 export type Ran = { state: "green" | "red" | "held" | "cancelled"; message: string; run: string; steps: StepResult[]; pending: string[]; refresh: string[]; wall_s: number;
-  /** The narrowing the rules chose, so `check.ts rerun` runs a step as the landing did. */
-  /** `tooling`: the tooling step's files and the slow tests left to the full check, when it ran narrowed.
-   * `rust`: the Rust test targets the `tests` step ran, by root source, when it ran narrowed. */
-  scopes?: { interop: string | null; doctests: string | null; tooling?: import('./selection.ts').ToolingScope; rust?: string[] };
-  rustRecords?:RustRecordDecisionAtRevision[];
+  /** The narrowing the rules chose, so `check.ts rerun` runs a step as the landing did.
+   * `tooling`: the tooling step's files and the slow tests left to the full check, when it ran narrowed. */
+  scopes?: { tooling?: import('./selection.ts').ToolingScope };
   contract?: VerdictContract; binaries?: BinaryIdentities };
 export type RunOptions = {
   tree: string; target: string; run: string; commit: string;
   /** The accepted base captured when the landing selected this candidate. */
   acceptedBase?: string;
   inventoryPolicy?: InventoryPolicy;
-  rustRecords?:readonly RustRecordDecisionAtRevision[];
   /** The landing steps, as all.sh names them; `build` is the compiler's build. */
   steps: readonly string[];
-  interop?: string | null; doctests?: string | null;
   /** The tooling step's files and slow-list deferrals (selection.ts). */
   tooling?: import('./selection.ts').ToolingScope;
-  /** The Rust test targets the `tests` step runs, by root source; absent, every target. */
-  rust?: readonly string[];
   /** The service's authoritative answers, read only to bootstrap Rust charge history. */
   rustTestReceipts?: () => readonly Result[];
   /** The launcher's environment: only its host capabilities reach a step. */
@@ -346,9 +329,6 @@ function measuredWholeLanding(steps: readonly string[], ran: Ran): boolean {
   const rows = new Map(ran.steps.map(row => [row.name, row]));
   return steps.every(name => {
     const row = rows.get(name);
-    // For a doctests-only preparation failure the row names doctests, but
-    // the selected gate step itself never ran.
-    if (name === "doctests" && !rows.has("build") && row?.preparation?.verdict !== "PASS") return false;
     return row?.verdict === "PASS" || row?.verdict === "FAIL" || (row?.verdict === "SKIPPED" && row.accepted === true);
   });
 }
@@ -394,7 +374,6 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
   const {mkdirSync,existsSync,readFileSync,appendFileSync,writeFileSync}=effects.files;
   const started = clock.wallNow();
   const { tree, target, run } = options;
-  const rustRecords=options.rustRecords===undefined?undefined:readRustRecordDecisions(options.rustRecords);
   mkdirSync(run, { recursive: true });
   if (options.inventoryPolicy) durableRecord(inventoryPolicyPath(run), options.inventoryPolicy);
   const results: StepResult[] = [];
@@ -402,10 +381,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
   let probeContract: (() => Promise<VerdictContract | undefined>) | undefined;
   const finish = (state: Ran["state"], message: string): Ran => {
     const ran: Ran = { state, message, run, steps: results, ...recordLines(run,effects.files), wall_s: (clock.wallNow() - started) / 1000,
-      scopes: { interop: options.interop ?? null, doctests: options.doctests ?? null,
-        ...(options.tooling && options.steps.includes("tooling") ? { tooling: options.tooling } : {}),
-        ...(options.rust?.length && options.steps.includes("tests") ? { rust: [...options.rust] } : {}) },
-      ...(rustRecords?{rustRecords}:{}),
+      scopes: options.tooling && options.steps.includes("tooling") ? { tooling: options.tooling } : {},
       };
     return ran;
   };
@@ -418,18 +394,14 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
     const owned = {
       NTS_GATE_RUN_DIR: run, CARGO_TARGET_DIR: target, CARGO_INCREMENTAL: "1", NTS_TEST_PROFILE: PROFILE,
       NTS_BIN: join(target, PROFILE, "nts"), NTS_SUITE_BIN: join(target, PROFILE, "nts-suite"), NTS_CHECKERS: "1",
-      ...(options.steps.includes('doctests')?{NTS_BUILD_DOCTESTS:'1',NTS_DOCTEST_PREPARATION:join(run,'doctest-build.json')}:{}),
       ...STANDING_GATE_POLICY,
       // The first red step ends the landing: the rest are cancelled, not waited for.
       // A dry run's tree checks run to the end instead, so one run names every red one.
       ...(options.failFast === false ? {} : { NTS_GATE_FAIL_FAST: "1" }),
       NTS_MEMORY_PRIORITY: runRank(options),
-      // The scopes the rules narrowed a step to: the touched crates' doc tests, the interop projects a change reaches.
-      ...(options.doctests && options.steps.includes("doctests") ? { NTS_DOCTEST_CRATES: options.doctests } : {}),
-      ...(options.interop && options.steps.includes("interop") ? { NTS_INTEROP_PROJECTS: options.interop } : {}),
+      // The tooling tests a change reaches.
       ...(options.tooling?.files?.length && options.steps.includes("tooling") ? { NTS_TOOLING_FILES: options.tooling.files.join("\n") } : {}),
       ...(options.tooling?.deferred.length && options.steps.includes("tooling") ? { NTS_TOOLING_DEFERRED: options.tooling.deferred.join("\n") } : {}),
-      ...(options.rust?.length && options.steps.includes("tests") ? { NTS_RUST_TARGETS: options.rust.join("\n") } : {}),
       // A stuck step holds the queue for minutes, not the hour the full check allows.
       ...(options.ceiling !== undefined ? { NTS_GATE_STEP_CEILING_S: String(options.ceiling) } : {}),
       ...options.owned,
@@ -467,7 +439,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
     contract = await probeContract();
     const rest = options.steps.filter(step => step !== "build");
     let environment: string | null;
-    try { environment = rest.length ? effects.environment(tree, rest, options.interop ?? null, launcher) : null; }
+    try { environment = rest.length ? effects.environment(tree, rest, null, launcher) : null; }
     catch (error) { return finish("held", `the tree's gate could not say what its steps need: ${(error as Error).message}`); }
     if (environment) return finish("held", `environment: ${environment}`);
 
@@ -475,8 +447,6 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
     // which ends before the gate run starts; the build runs inside it.
     let hold: JobAdmission | undefined,drain:Promise<void>|undefined,primary:{error:unknown}|undefined;
     let compilerPin: BinaryPin | undefined;
-    const preparationName=options.steps.includes('build')?'build':'doctests';
-    let doctestPreparation:StepResult['preparation'];
     const closeBuildHold=()=>drain??=(async()=>{
       const errors:unknown[]=[];
       try{hold?.release();}catch(error){errors.push(error);}
@@ -485,8 +455,8 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
       if(errors.length)throw new AggregateError(errors,'landing build admission failed to drain');
     })();
     try {
-      if (options.steps.includes("build")||options.steps.includes('doctests')) {
-        const log = preparationLog(options,1);
+      if (options.steps.includes("build")) {
+        const log = buildLog(options,1);
         try {
           hold = await effects.reserve({ key: "landing-build", what: `landing build of ${options.commit.slice(0, 12)}` },
             { env: { ...launcher, ...owned },signal:options.signal, report: line => appendFileSync(log, `${line}\n`) });
@@ -495,9 +465,9 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
           options.signal?.throwIfAborted();
           appendFileSync(log, `${String(error)}\n`);
           const reason = `the machine's line did not admit it: ${(error as Error).message}`;
-          results.push({ name: preparationName, verdict: "INSTRUMENT", reason, log });
-          for (const step of rest.filter(step=>step!==preparationName)) results.push({ name: step, verdict: "NOT RUN", needs: preparationName, reason: `needs ${preparationName} preparation, which is INSTRUMENT` });
-          return finish("held", `${preparationName}: ${reason}`);
+          results.push({ name: "build", verdict: "INSTRUMENT", reason, log });
+          for (const step of rest) results.push({ name: step, verdict: "NOT RUN", needs: "build", reason: "needs build, which is INSTRUMENT" });
+          return finish("held", `build: ${reason}`);
         }
         let diskFullRetried = false, managerRetried = false;
         for (let attempt = 1; ; attempt++) {
@@ -505,22 +475,20 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
           const built = await buildCompiler(options, effects, selected.node, launcher, { ...owned, ...hold.env }, attempt);
           if (built.verdict === "INSTRUMENT" && built.instrument?.kind === "disk-full") {
             if (diskFullRetried) Object.assign(built, secondDiskFull(built));
-            else { diskFullRetried = true; await readmitDisk(options, effects, launcher, owned, [preparationName]); continue; }
+            else { diskFullRetried = true; await readmitDisk(options, effects, launcher, owned, ["build"]); continue; }
           } else if (built.verdict === "INSTRUMENT" && built.instrument?.kind === "user-manager") {
             if (managerRetried) built.reason = `the user manager did not answer twice: ${built.reason ?? "user-manager"}`;
             else {
               managerRetried = true;
-              const silent = await managerAnswers(options, effects, [preparationName]);
+              const silent = await managerAnswers(options, effects, ["build"]);
               if (!silent) continue;
               built.reason = `${built.reason ?? "user-manager"}; ${silent}`;
             }
           } else if (built.verdict === "INSTRUMENT" && (!built.instrument||instrumentPolicy(built.instrument.kind)?.disposition==='retry') && attempt < (options.attempts ?? 3)) continue;
-          if(built.verdict==='PASS'&&preparationName==='doctests'){
-            const {name:_name,binaries:_binaries,...evidence}=built;doctestPreparation=evidence;
-          }else results.push(built);
+          results.push(built);
           if (built.verdict === "PASS") break;
-          for (const step of rest.filter(step=>step!==preparationName)) results.push({ name: step, verdict: "NOT RUN", needs: preparationName, reason: `needs ${preparationName} preparation, which is ${built.verdict}` });
-          return built.verdict === "FAIL" ? finish("red", `${preparationName} FAIL; log ${built.log}`) : finish("held", `${preparationName}: ${built.reason}`);
+          for (const step of rest) results.push({ name: step, verdict: "NOT RUN", needs: "build", reason: `needs build, which is ${built.verdict}` });
+          return built.verdict === "FAIL" ? finish("red", `build FAIL; log ${built.log}`) : finish("held", `build: ${built.reason}`);
         }
       }
       // The build's job ends here: the gate run's steps start in the line themselves.
@@ -552,10 +520,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
           return finish("held", reason);
         }
       }
-      const ran=await finishSteps(options, effects, selected.node, launcher, stepOwned, rest, results, finish);
-      const doctests=results.find(row=>row.name==='doctests');
-      if(doctests&&doctestPreparation)doctests.preparation=doctestPreparation;
-      return ran;
+      return await finishSteps(options, effects, selected.node, launcher, stepOwned, rest, results, finish);
     } catch(error){primary={error};throw error;}
     finally {
       try{try{compilerPin?.release();}finally{await closeBuildHold();}}
@@ -662,9 +627,9 @@ async function finishSteps(options: RunOptions, effects: LandingRunEffects, node
 async function buildCompiler(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, attempt: number): Promise<StepResult> {
   try{
     await effects.disk({...launcher,...owned}).admit(options.target,`landing build of ${options.commit.slice(0,12)}`,
-      {signal:options.signal,report:line=>effects.files.appendFileSync(preparationLog(options,attempt),line+'\n')});
+      {signal:options.signal,report:line=>effects.files.appendFileSync(buildLog(options,attempt),line+'\n')});
     return await buildCompilerAdmitted(options,effects,node,launcher,owned,attempt);
-  }catch(error){options.signal?.throwIfAborted();return {name:options.steps.includes('build')?'build':'doctests',verdict:'INSTRUMENT',reason:String(error),log:preparationLog(options,attempt)};}
+  }catch(error){options.signal?.throwIfAborted();return {name:'build',verdict:'INSTRUMENT',reason:String(error),log:buildLog(options,attempt)};}
 }
 /** A step disk-full again after its one retry: held by name when an errno
  * said so; when only its output did, the verdict it failed with. */
@@ -689,18 +654,16 @@ async function managerAnswers(options: RunOptions, effects: LandingRunEffects, s
   try { await effects.userManagerAnswers({ signal: options.signal }); return; }
   catch (error) { options.signal?.throwIfAborted(); return `before running again: ${error instanceof Error ? error.message : String(error)}`; }
 }
-function preparationLog(options:RunOptions,attempt:number):string{
-  const name=options.steps.includes('build')?'build':'doctest-preparation';
-  return join(options.run,`${name}${attempt===1?'':'-'+attempt}.log`);
+function buildLog(options:RunOptions,attempt:number):string{
+  return join(options.run,`build${attempt===1?'':'-'+attempt}.log`);
 }
 async function buildCompilerAdmitted(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, attempt: number): Promise<StepResult> {
   const {existsSync,rmSync,appendFileSync,readFileSync}=effects.files;
-  const compilerSelected=options.steps.includes('build'),name=compilerSelected?'build':'doctests';
-  const log = preparationLog(options,attempt), time = `${log}.time`, instrumentFile = `${log}.instrument.json`;
+  const name='build';
+  const log = buildLog(options,attempt), time = `${log}.time`, instrumentFile = `${log}.instrument.json`;
   // The run's slots, as the gate sizes itself: the steps after it get the same.
   const slots = machineBudget(effects.machineWidth()).slots;
-  const command = options.build ?? [node, join(options.tree,relative(fileURLToPath(SOURCE_ROOT),fileURLToPath(BUILD_OWNER))), "--profile", PROFILE,
-    ...(options.steps.includes('build')?[]:['--no-compiler'])];
+  const command = options.build ?? [node, join(options.tree,relative(fileURLToPath(SOURCE_ROOT),fileURLToPath(BUILD_OWNER))), "--profile", PROFILE];
   const timed = existsSync("/usr/bin/time") ? ["/usr/bin/time", "-f", "%e %U %S %M", "-o", time, ...command] : [...command];
   const launch = effects.command(timed[0]!, timed.slice(1), { rank: runRank(options), env: launcher });
   // The gate runner's step-result protocol (run.mjs): the build owner publishes
@@ -731,13 +694,13 @@ async function buildCompilerAdmitted(options: RunOptions, effects: LandingRunEff
     const failed = { verdict: "FAIL" as const, reason: `exit ${r.status}` }, full = diskFullFromOutput(`${r.stdout ?? ""}${r.stderr ?? ""}`, failed);
     return full ? { name, verdict: full.verdict, reason: full.reason, ...measured, instrument: full } : { name, ...failed, ...measured };
   }
-  const binaries = compilerSelected?Object.fromEntries(["nts", "nts-suite"].map(name => {
+  const binaries = Object.fromEntries(["nts", "nts-suite"].map(name => {
     let hash: string | null = null;
     try { hash = createHash("sha256").update(readFileSync(join(options.target, PROFILE, name))).digest("hex"); }
     catch { /* A fixture's build may provide only one executable. */ }
     return [name, hash];
-  })):undefined;
-  return { name, verdict: "PASS", ...measured, ...(binaries?{binaries}:{}) };
+  }));
+  return { name, verdict: "PASS", ...measured, binaries };
 }
 
 /**
@@ -763,7 +726,7 @@ export function gateInterruption(summary: Pick<Summary, "interrupted" | "fail_fa
 }
 
 type Summary = { identities?: { commit?: string | null; nts?: { sha256?: string | null }; nts_suite?: { sha256?: string | null } };
-  interrupted?: unknown; fail_fast?: boolean; fail_fast_step?: unknown; report_failure?: unknown; environment?: { canonical?: boolean }; steps?: StepResult[];scope_cleanup?:{state:string};diagnostics?:{state:string} };
+  interrupted?: unknown; fail_fast?: boolean; fail_fast_step?: unknown; report_failure?: unknown; environment?: { canonical?: boolean }; steps?: StepResult[];scope_cleanup?:{state:string} };
 
 type ArchivedTests = StepResult & {
   exit?: unknown; signal?: unknown; slots?: number;

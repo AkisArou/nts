@@ -18,8 +18,7 @@ import { Queue, withdrawChange, type QueueEffects, type Result } from "./queue.t
 import { createWithdrawalWatch, WithdrawalWatch } from "./withdrawal-watch.ts";
 import { recordLines, recoverLandingCancellation, type Ran, type RunOptions } from "./run.ts";
 import { missingCall, observedRun, testReservation } from "./run-observations-fixture.ts";
-import { selectionJob } from "./selection-memory.ts";
-import { landingCpuMeasure, landingSelection, readLandingCosts, type Selection } from "./selection.ts";
+import { landingCpuMeasure, landingSelection, type Selection } from "./selection.ts";
 import { describeLandingStatus, statusText } from "./status.ts";
 import { drain, machineConfig, ownCode, prune, updateLandingCosts, type Config, type ServiceEffects } from "./service.ts";
 import { readLandingVerdict, verdictPath, writeLandingVerdict, type LandingVerdict, type VerdictStore } from "./verdict.ts";
@@ -31,7 +30,7 @@ function selection(steps: string[]): Selection {
 /** The landing protection the fixture's line log holds. */
 const PROTECTION = 16 * 2 ** 30;
 
-const choice = (steps:string[])=>({selection:selection(steps),kind:"other" as const,interop:null,doctests:null});
+const choice = (steps:string[])=>({selection:selection(steps),kind:"other" as const});
 
 function observedService(overrides: Partial<Config> = {}) {
   const fixture = observedPool(2, {}, "/observed-service");
@@ -105,7 +104,6 @@ function observedService(overrides: Partial<Config> = {}) {
   };
   const release=pool.release.bind(pool);
   pool.release=(...args)=>{trace.push("release tree");return release(...args);};
-  const reservations=new Map<string,{what:string;priority:string;held:ReturnType<typeof testReservation>}>();
   // The landing protections the service set on the rank slices, in order (its one writer).
   const slices:number[]=[];
   const runSteps = async (options:RunOptions):Promise<Ran>=>{
@@ -119,12 +117,6 @@ function observedService(overrides: Partial<Config> = {}) {
   const config:Config={
     home,root:s.root,remote:"origin",tree,target,pool,effects,env:{},
     select:()=>choice(["build","tests","rustfmt"]),
-    holdSelection:async tip=>{
-      const id="selection-"+tip, job=selectionJob("service",tip,target,{});
-      const held=testReservation(id,{release:()=>{reservations.delete(id);}});
-      reservations.set(id,{what:job.request.what,priority:job.env.NTS_MEMORY_PRIORITY!,held});
-      return held;
-    },
     prepare:tip=>{trace.push("prepare");s.checkout(tree,tip,null,true);}, runSteps,
     watchWithdrawals:(queue,onFailure)=>new WithdrawalWatch(queue,onFailure,(_path,changed)=>{
       emitChanged=changed;
@@ -141,7 +133,7 @@ function observedService(overrides: Partial<Config> = {}) {
   };
   const submit=(branch:string,sha:string,first=false)=>queue.submit(sha,{branch,first});
   return {
-    fixture,s,pool,files,host,config,effects,queue,logs,checked,trace,task,submit,reservations,slices,store,runSteps,
+    fixture,s,pool,files,host,config,effects,queue,logs,checked,trace,task,submit,slices,store,runSteps,
     main:s.main,origin:()=>s.remote.get("refs/heads/main"),
     status:(at=now)=>describeLandingStatus(queue,locked?42:null,at,name=>name.startsWith("refs/remotes/")?s.remote.get("refs/heads/main")!:revParse(git,name)),
     watchFault:(error:Error)=>watcher!.emit("error",error),
@@ -315,32 +307,6 @@ test("the idle service reports an unverified protection release", async t => {
   assert.ok(statusText(f.status()).includes(failure));
 });
 
-test("the service's selection starts at the landing's rank and ends before the run it chose; a selection that stops a change ends it too", async t => {
-  const open: number[] = [];
-  const f=service(t);
-  const green=f.config.runSteps;
-  f.config.runSteps=async options=>{
-    open.push(f.reservations.size);
-    return green(options);
-  };
-  const a = f.task("fix/a", { "src/a.txt": "a\n" });
-  f.submit("fix/a", a.sha);
-  const landed = await drain(f.config);
-  assert.deepEqual(landed.answered.map(r => r.state), ["landed"]);
-  const tip = f.queue.result(landed.answered[0]!.id)!.tip!;
-  assert.deepEqual(open, [0], `the selection of ${tip.slice(0, 12)} ended before its run started`);
-  assert.equal(f.reservations.size,0);
-  // A selection that refuses, holds or owes nothing ends too.
-  for (const select of [() => { throw new Error("broken rules"); }, () => ({ selection: selection([]), kind: "other" as const, interop: null, doctests: null })]) {
-    const g = service(t, { select });
-    const b = g.task("fix/b", { "src/b.txt": "b\n" });
-    g.submit("fix/b", b.sha);
-    const drained = await drain(g.config);
-    assert.equal(drained.answered.length, 1);
-    assert.equal(g.reservations.size,0,drained.answered[0]!.message);
-  }
-});
-
 test("a landing whose records are all current reports their refresh requests apart, and no pending row", async t => {
   const refresh = "refresh requested: memory-census: tree-teardown in results/memory-census/tree-teardown.json";
   // The run's step log lists the census's refresh request; the landing classifies it as run.ts does.
@@ -449,7 +415,6 @@ test('a disk-held entry lets a no-build landing pass and returns at its original
       assert.equal(f.queue.result(eb.id)?.state,'landed');
       assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(built,0,'no build starts below the floor');
       assert.equal(f.queue.checking(),null,'the held entry owns no running check');
-      assert.equal(f.reservations.size,0);
       const status=f.status();
       assert.equal(status.service.state,'held');assert.equal(status.checking,null);
       assert.equal(status.service.message,`waiting for disk: ${ea.id}: 39.0 GiB free on /, below its 40.0 GiB floor; automatic retry at original arrival; nothing is held`);
@@ -501,7 +466,7 @@ test('a tests-only landing waits for disk before prepare and lets a docs landing
   f.fixture.observe({freeBytes:39*GB,freeInodes:100});
   const first=f.submit('fix/runtime-input',rust.sha),second=f.submit('fix/disk-notes',docs.sha);
   f.config.select=(_base,_tip,paths)=>paths.includes(input)
-    ? {...choice(['tests']),rust:['tooling/bench/tests/integration.rs']} : choice(['old-paths']);
+    ? choice(['tests']) : choice(['old-paths']);
   const prepare=f.config.prepare,run=f.config.runSteps;
   const prepared:boolean[]=[],executed:string[][]=[];
   f.config.prepare=tip=>{prepared.push(f.s.snapshot(tip).files.has(input));prepare(tip);};
@@ -511,7 +476,6 @@ test('a tests-only landing waits for disk before prepare and lets a docs landing
     assert.deepEqual(executed,[['old-paths']]);
     assert.ok(f.queue.result(first.id)?.diskHold);
     assert.equal(f.queue.result(second.id)?.state,'landed');
-    assert.equal(f.reservations.size,0);
     f.fixture.observe({freeBytes:40*GB,freeInodes:100});
   };
   const result=await drain(f.config);
@@ -977,28 +941,6 @@ test("a second service finds the first draining and leaves", async t => {
   f.submit("fix/a", a.sha);
   await drain(f.config);
   assert.equal(inner, "busy");
-});
-
-test("doctest preparation is recorded independently of execution, by kind and basis", () => {
-  for (const kind of ["rust", "other"] as const) {
-    const ran: Ran = { state: "red", message: "", run: "", pending: [], refresh: [], wall_s: 1, steps: [
-      { name: "doctests", verdict: "FAIL", cpu: 999, cpu_measure: STEP_CPU_MEASURE,
-        preparation: { verdict: "PASS", cpu: 80, cpu_measure: GNU_CPU_MEASURE, wall: 20 } },
-    ] };
-    const saved = updateLandingCosts(new Map(), ran, kind);
-    assert.deepEqual(saved.steps, {
-      [`doctest-preparation:${kind}`]: { cpu: 80, cpu_measure: GNU_CPU_MEASURE, wall: 20 },
-    });
-    const current = readLandingCosts("/observed/costs.json", assert.fail, () => JSON.stringify(saved));
-    for (const preparation of [
-      { verdict: "FAIL" as const, cpu: 900, cpu_measure: GNU_CPU_MEASURE, wall: 100 },
-      { verdict: "PASS" as const, cpu: 900, cpu_measure: STEP_CPU_MEASURE, wall: 100 },
-      { verdict: "PASS" as const, cpu: -1, cpu_measure: GNU_CPU_MEASURE, wall: 100 },
-    ]) {
-      ran.steps[0]!.preparation = preparation;
-      assert.deepEqual(updateLandingCosts(current, ran, kind), saved);
-    }
-  }
 });
 
 test("the costs of passing steps are kept by kind of change, and old runs are pruned", t => {

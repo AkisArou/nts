@@ -9,11 +9,9 @@ import {oracleFamily} from '../differential/oracle-record-family.ts';
 import {compileTimesFamily} from '../gate/compile-times-record-family.ts';
 import {typeChecksFamily} from '../gate/type-checks-record-family.ts';
 import {memoryCensusFamily} from './memory-census-record-family.ts';
-import {rustSelectorFamily} from '../gate/rust-selector-record-family.ts';
-import {fullGateFamily} from '../gate/full-gate-record-family.ts';
 import {fileURLToPath} from 'node:url';
 import {relative,resolve} from 'node:path';
-import {WIDE} from '../gate/owed.mjs';
+import {WIDE} from '../gate/step-table.mjs';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {createRecorderCommand,recorderRequest,RECORDS_CHECKPOINT_ENV,type RecorderAdmission,type RecorderCommandTable} from './recorder-command.ts';
 import {createRecorder} from './recorder-core.ts';
@@ -34,8 +32,6 @@ export const RECORD_FAMILIES={
 "dex":member(dexFamily,["dex"],{key:'records-dex'}),
 "compile-times":member(compileTimesFamily,["compile-time", "compile-time-rc"],'command'),
 "type-checks":member(typeChecksFamily,["tooling-types"],{key:'records-type-checks'}),
-"rust-selector":member(rustSelectorFamily,["records"],{key:'records-rust-selector'}),
-"full-gate":member(fullGateFamily,["gate-inputs"],'no-command'),
 "memory-census":member(memoryCensusFamily,["records"],'command'),
 } satisfies RecorderCommandTable;
 export type Kind=keyof typeof RECORD_FAMILIES;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdirSync, writeFileSync} from "node:fs";
+import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {test} from "node:test";
 import {fileURLToPath, pathToFileURL} from "node:url";
@@ -44,6 +44,9 @@ test("the 0cd07c4 probe admits oracle capture beside five attached workers with 
   }
   const freeBytes = 62_130_425_856; // The incident's df -B1 reading.
   const owned = ownMemory(join(repo.dir, "machine"), { disk: { freeBytes, freeInodes: 2 ** 20 } });
+  // The historical reader also requires the event-loop observation packets carried then.
+  const packet = JSON.parse(readFileSync(owned.NTS_HOST_OBSERVATIONS, "utf8")) as object;
+  writeFileSync(owned.NTS_HOST_OBSERVATIONS, JSON.stringify({ ...packet, loopDelay: { kind: "fixed", value: { count: 0, maxMs: null, p99Ms: null } } }));
   const control = join(repo.dir, "pool-capacity.json");
   writeFileSync(control, JSON.stringify({ version: 1, pool: { dir: pool, root: repo.root } }));
   const run = join(repo.dir, "run");

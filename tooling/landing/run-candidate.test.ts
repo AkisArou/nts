@@ -38,7 +38,6 @@ function observationDescriptor():HostObservationFixture {
     resident:{kind:"fixed",defaultBytes:0},cpu:{kind:"fixed",default:{usageUsec:0,userUsec:0,systemUsec:0}},
     selfCpu:{kind:"fixed",value:{userUsec:0,systemUsec:0}},scopePeak:{kind:"fixed",bytes:0,resettable:true},
     pressure:{kind:"fixed",ownGroup:"/candidate",machine:pressure,default:pressure},
-    loopDelay:{kind:"fixed",value:{count:0,maxMs:null,p99Ms:null}},
     clock:{kind:"fixed",now:0},wallClock:{kind:"fixed",now:0},width:{logical:32,available:30},load:[0,0,0],
     processUsers:{kind:"proc",root:"/observed/proc"},unitUsers:{kind:"fixed",units:[]},
   };
@@ -275,11 +274,9 @@ test("a landing launches the candidate's pinned Node and forwards it to the buil
 test("missing and wrong-version candidate Node installations hold without a launcher fallback",async t=>{
   for(const present of [false,true])await t.test(present?"wrong version":"not installed",async()=>{
     const f=candidateFixture();f.setToolchain(present?"98.0.0":undefined);f.throughRun();
-    const rustRecords=[{revision:"a".repeat(40),decision:{record:"absent-live" as const,reason:"unverified-record: no accepted blob",blob:null}}];
-    const ran=await f.run.execute(["rustfmt"],{env:f.base,nodeInstallations:"/observed-installations",rustRecords});
+    const ran=await f.run.execute(["rustfmt"],{env:f.base,nodeInstallations:"/observed-installations"});
     assert.equal(ran.state,"held");assert.match(ran.message,/pinned Node 99\.1\.0/);
     assert.match(ran.message,/asdf install nodejs 99\.1\.0/);assert.deepEqual(f.launches,[]);
-    assert.deepEqual(JSON.parse(f.run.files.readFileSync(join(f.run.run,"landing.json"),"utf8")).rustRecords,rustRecords);
   });
 });
 

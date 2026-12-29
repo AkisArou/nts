@@ -7,7 +7,7 @@ import {runMemoryWorkers} from '../census/worker-pool.ts';
 import {isCommandExit} from '../differential/command-entry/main.ts';
 import {tokenClient} from './tokens.mjs';
 import {ToolingInstrumentError} from './step-result.ts';
-import {toolingFileResults,toolingEntryFiles,type ToolingFileTime,type ToolingTimes,type ToolingResult,type ToolingRequest} from './tooling-test-runner.ts';
+import {toolingFileResults,type ToolingFileTime,type ToolingTimes,type ToolingResult,type ToolingRequest} from './tooling-test-runner.ts';
 export {toolingFileResults} from './tooling-test-runner.ts';
 import type {ToolingFileReply} from './tooling-file-worker.ts';
 import {hostObservations} from './host-observations.ts';
@@ -30,7 +30,7 @@ export function toolingFileDispatch(files:readonly string[],step:string,root=ROO
 export async function runToolingFiles(request:ToolingRequest,options:{resultEnv:NodeJS.ProcessEnv}):Promise<ToolingResult>{
   const where=process.env.NTS_GATE_TOKENS,step=process.env.NTS_GATE_STEP;
   if(!where||!step||process.env.NTS_GATE_TOKEN_HELD)throw new ToolingInstrumentError('tooling-setup','tooling file admission requires the enclosing gate broker');
-  const host=hostObservations(),files=toolingEntryFiles(request),jobs=Math.max(host.availableWidth()-1,1),client=tokenClient(where,step);
+  const host=hostObservations(),files=request.files.map(file=>resolve(file)),jobs=Math.max(host.availableWidth()-1,1),client=tokenClient(where,step);
   const ordered=toolingFileDispatch(files,step);
   const started=host.now(),replies:ToolingFileReply[]=[],times=new Map<string,ToolingFileTime>();
   let poolFailure:unknown;

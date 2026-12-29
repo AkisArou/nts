@@ -16,8 +16,8 @@ import { gitArguments } from "./git-arguments/main.ts";
 import { STEPS, stepPrerequisites } from "./step-table.mjs";
 import { COMPILER_TOOLING_TESTS, isToolingTest, toolingNeedsCompiler } from "./tooling-discovery.ts";
 
-/** Every change: the checks that only read the tree, seconds each. `gate-inputs` takes minutes, and runs after landing. */
-const TREE = STEPS.filter(step => step.treeOnly && step.name !== "gate-inputs").map(step => step.name);
+/** Every change: the checks that only read the tree, seconds each. */
+const TREE = STEPS.filter(step => step.treeOnly).map(step => step.name);
 const CODE = ["build", "clippy", "tests", "test262", "provider-resolution-census"];
 const TOOLING = ["tooling", "services-smoke"];
 
@@ -34,7 +34,7 @@ export type Row = {
 };
 
 /** Expectations the compiler's own steps are held to, kept beside the tools that read them. */
-const EXPECTATIONS = String.raw`(?:conformance\/(?:[^/]+\.known|audit-incidental|compiled-axis\.floor|missing-exports|unclaimed-reviewed)|gate\/(?:definitions|example-refusals|gjs-c-expectations\.json|rust-runtime-(?:inputs|path-debt)\.json|times\.tsv)|records\/native-count-acceptances\.json)$`;
+const EXPECTATIONS = String.raw`(?:conformance\/(?:[^/]+\.known|audit-incidental|compiled-axis\.floor|missing-exports|unclaimed-reviewed)|gate\/(?:definitions|example-refusals|gjs-c-expectations\.json|times\.tsv)|records\/native-count-acceptances\.json)$`;
 
 export const ROWS: readonly Row[] = [
   { name: "docs", paths: /^(?:docs|licenses)\/|^[^/]+\.md$|^(?:LICENSE|NOTICE|\.ignore)$/, after: "nothing" },
@@ -138,7 +138,7 @@ export function changeSteps(paths: readonly string[], tree: Tree): ChangeSteps {
 const REFERENCE = String.raw`["'](?:\.{1,2}/|tooling/)[^"'\n\s]*(?=["'])`;
 
 /** Git could not be read: the change is held and selected again, never refused. */
-export class SelectionUnavailable extends Error { readonly code = "NTS_SELECTION_INFRASTRUCTURE"; }
+export class SelectionUnavailable extends Error {}
 
 /** The changed tree at `revision`, from two git reads: nothing is checked out. */
 export function readTree(root: string, revision: string): Tree {
