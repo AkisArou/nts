@@ -6,7 +6,8 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // (service.ts, background.ts) and so are not installed.
 //
 //   node tooling/full-check/unit.ts                  print the controller and count units
-//   node tooling/full-check/unit.ts --install        make the controller tree and link its inputs, write the units, reload systemd
+//   node tooling/full-check/unit.ts --install        make the controller tree and link its inputs, write the units,
+//                                                    record their host variables for the landing service, reload systemd
 //   options: --nightly-at=03:00
 //
 // Then `systemctl --user enable --now nts-full-check` starts the controller,
@@ -25,8 +26,10 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
 import { CPU_WEIGHT, oomScoreProperty, RANK_SLICES, type OomHolder, type Priority } from "../gate/ranks.ts";
+import { recordServiceEnvironment } from "../gate/service-environment.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
+import { LANDING_HOME } from "../landing/layout.ts";
 import { linkInputs } from "../landing/pool.ts";
 import { DEFAULT_SCHEDULE, parseTimes, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, type Layout, type Part } from "./state.ts";
@@ -221,6 +224,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       const dir = join(homedir(), ".config/systemd/user");
       mkdirSync(dir, { recursive: true });
       for (const [name, text] of files) writeFileSync(join(dir, name), text);
+      // The landing service starts with the variables these units hold.
+      recordServiceEnvironment(LANDING_HOME, unitOptions.env);
       run("systemctl", ["--user", "daemon-reload"], root);
       console.log([
         `wrote ${files.map(([name]) => join(dir, name)).join(", ")}`,

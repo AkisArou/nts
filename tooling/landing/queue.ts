@@ -30,6 +30,7 @@ export {LANDING_HOME} from './layout.ts';
 export { readLandedSpan } from "./queue-receipts.ts";
 import { join } from "node:path";
 import { systemdEnvironment } from "../gate/environment.ts";
+import { serviceEnvironment } from "../gate/service-environment.ts";
 import { INFRASTRUCTURE_PROBE_BOUND_MS } from "../gate/infrastructure-probe.ts";
 import { transientUnit, userManager, userManagerFailure } from "../gate/user-manager.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
@@ -707,7 +708,7 @@ function startService(sharedRoot: () => string, home: string, detached: StartRec
       const active = unit.stdout.trim();
       if (["active", "activating", "reloading", "refreshing", "deactivating"].includes(active)) return { state: "ready", message: active === "active" ? "running" : "starting" };
       if (active !== "inactive" && active !== "failed") return failed(`unknown systemd ActiveState ${JSON.stringify(active)}`);
-      const args = serviceArgs(sharedRoot()).slice(1);
+      const args = serviceArgs(sharedRoot(), serviceEnvironment(home, process.env)).slice(1);
       if (serviceRunning(home)) return { state: "ready", message: "running" };
       // The manager's fixed unit name also fences starts by older clients.
       const r = transientUnit(args, { timeout: INFRASTRUCTURE_PROBE_BOUND_MS });

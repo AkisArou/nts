@@ -44,8 +44,13 @@ test("oracle contracts retain input and producer identities across independent c
   });
   report.host.NTS_ORACLE_TYPESCRIPT = "/core/tree/node_modules/typescript";
   assert.deepEqual(verdictContract(report, facts), first);
-  report.host.NTS_ORACLE_DEPENDENCIES = JSON.stringify({ ...capability, producerSha256: "changed" });
-  assert.notEqual(verdictContract(report, facts).identity, first.identity);
+  // A landing captures its oracle before the inventory commit it publishes, the core at that commit.
+  report.host.NTS_ORACLE_DEPENDENCIES = JSON.stringify({ ...capability, sourceRevision: "b".repeat(40) });
+  assert.deepEqual(verdictContract(report, facts), first, "the receipt's own commit and tree name the revision");
+  for (const name of ["lockfileSha256", "helperSha256", "producerSha256"]) {
+    report.host.NTS_ORACLE_DEPENDENCIES = JSON.stringify({ ...capability, [name]: "changed" });
+    assert.notEqual(verdictContract(report, facts).identity, first.identity, name);
+  }
 });
 
 test("canonical policy, runtime, tools and inputs determine the contract", () => {

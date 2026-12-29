@@ -615,7 +615,11 @@ they cannot poison the reusable baseline for unchanged artifacts.
   checked green by the landing service, it takes that landing's complete
   step verdicts under the same canonical environment contract and executes
   the remaining core steps. A missing or incompatible receipt executes the
-  complete core.
+  complete core. Both services start with the same host variables, so their
+  contracts agree: `unit.ts --install` records them in
+  `~/.cache/nts-landing/service-environment.json`, and the landing service
+  starts with that record whichever shell submits. Install again after a host
+  variable changes.
 - **A core measured in parts.** Steps of one core can run on several machines
   and still move `verified`. Each machine runs its part through the full
   check's own gate (`pinnedGate`), at the same paths. Its run folder is then

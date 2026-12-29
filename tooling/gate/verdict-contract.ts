@@ -73,8 +73,11 @@ export function verdictContract(report: EnvironmentReport, facts: Pick<VerdictCo
     for (const name of ["sourceRevision", "lockfileSha256", "helperSha256", "producerSha256"]) {
       if (typeof capability[name] !== "string" || !capability[name]) throw Error("landing verdict contract lacks oracle " + name);
     }
+    // The digests identify what an oracle runs from. The revision only names the
+    // commit it was captured at, which the receipt's own commit and tree hold: a
+    // landing captures before its inventory commit, and the core after it.
     host.NTS_ORACLE_DEPENDENCIES = Object.fromEntries(
-      ["version", "sourceRevision", "lockfileSha256", "helperSha256", "producerSha256"].map(name => [name, capability[name]]),
+      ["version", "lockfileSha256", "helperSha256", "producerSha256"].map(name => [name, capability[name]]),
     );
   }
   // The package bytes are identified below, independently of pnpm's local links.
