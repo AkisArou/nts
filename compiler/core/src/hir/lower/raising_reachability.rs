@@ -306,6 +306,7 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || probe.array_constructor_may_raise(at)
         || probe.data_view_property_can_raise(at)
         || probe.untyped_json_parse_can_raise(at)
+        || probe.view_method_can_raise(at)
         || an_operator_that_can_raise(probe, at)
         || super::string_lengths::an_operator_can_exceed_length(probe, at)
         || super::string_lengths::a_call_can_exceed_length(probe, at)

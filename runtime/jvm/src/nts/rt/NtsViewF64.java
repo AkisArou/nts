@@ -139,9 +139,20 @@ public class NtsViewF64 extends NtsView {
     @Override void sortElements(int count) {
         byte[] b = buffer.bytes;
         double[] elements = new double[count];
-        for (int i = 0, a = offset; i < count; i++, a += 8) { elements[i] = load(b, a); }
-        java.util.Arrays.sort(elements);
-        for (int i = 0, a = offset; i < count; i++, a += 8) { store(b, a, elements[i]); }
+        int numeric = 0;
+        int nan = 0;
+        for (int i = 0, a = offset; i < count; i++, a += 8) {
+            double value = load(b, a);
+            if (Double.isNaN(value)) {
+                System.arraycopy(b, a, b, offset + nan++ * 8, 8);
+            } else {
+                elements[numeric++] = value;
+            }
+        }
+        // Move the original NaN bits to the end before writing the numbers.
+        System.arraycopy(b, offset, b, offset + numeric * 8, nan * 8);
+        java.util.Arrays.sort(elements, 0, numeric);
+        for (int i = 0, a = offset; i < numeric; i++, a += 8) { store(b, a, elements[i]); }
     }
 
     @Override void writeAt(int index, double value) { setAt(this, index, value); }

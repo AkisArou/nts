@@ -150,6 +150,13 @@ public abstract class NtsView extends NtsAnyView {
             throw new NtsRefusal("a RangeError: " + taken + " elements at " + at
                 + " is past the end of a " + count(view) + " element view");
         }
+        if (view.getClass() == source.getClass()
+                || (view instanceof NtsViewF32 && source instanceof NtsViewF32)
+                || (view instanceof NtsViewF64 && source instanceof NtsViewF64)) {
+            System.arraycopy(source.buffer.bytes, source.offset, view.buffer.bytes,
+                view.offset + (at << view.shift), taken << view.shift);
+            return;
+        }
         if (view.buffer == source.buffer) {
             double[] snapshot = new double[taken];
             for (int i = 0; i < taken; i++) { snapshot[i] = source.readAt(i); }
@@ -274,6 +281,13 @@ public abstract class NtsView extends NtsAnyView {
     public static double length(NtsView view) { return count(view); }
 
     public static double byteLength(NtsView view) { return (long) count(view) * view.width(); }
+
+    /** A zero-length window can still be a valid receiver. */
+    public static boolean outOfBounds(NtsView view) {
+        if (view == null || view.buffer.bytes == null) { return true; }
+        int remaining = view.buffer.length - view.offset;
+        return remaining < 0 || (view.declared >= 0 && view.declared > (remaining >> view.shift));
+    }
 
     /**
      * How many elements the view has *now*.

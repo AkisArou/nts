@@ -153,9 +153,20 @@ public class NtsViewF32 extends NtsView {
     @Override void sortElements(int count) {
         byte[] b = buffer.bytes;
         float[] elements = new float[count];
-        for (int i = 0, a = offset; i < count; i++, a += 4) { elements[i] = load(b, a); }
-        java.util.Arrays.sort(elements);
-        for (int i = 0, a = offset; i < count; i++, a += 4) { store(b, a, elements[i]); }
+        int numeric = 0;
+        int nan = 0;
+        for (int i = 0, a = offset; i < count; i++, a += 4) {
+            float value = load(b, a);
+            if (Float.isNaN(value)) {
+                System.arraycopy(b, a, b, offset + nan++ * 4, 4);
+            } else {
+                elements[numeric++] = value;
+            }
+        }
+        // Move the original NaN bits to the end before writing the numbers.
+        System.arraycopy(b, offset, b, offset + numeric * 4, nan * 4);
+        java.util.Arrays.sort(elements, 0, numeric);
+        for (int i = 0, a = offset; i < numeric; i++, a += 4) { store(b, a, elements[i]); }
     }
 
     @Override void writeAt(int index, double value) { setAt(this, index, value); }

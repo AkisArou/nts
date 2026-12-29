@@ -1,12 +1,12 @@
 //! Collect class ancestry and inherited dispatch and storage facts.
 
 use super::{
-    ClosureInfo, FuncBuilder, Layout, LoweringSnapshot, MemberKey, MemberKind, NodeId, NodeKind,
-    Program, SemanticSnapshot, TypeId, TypeKind, access_families, collect_anonymous_objects,
-    collect_interfaces, collect_stored_members, declares_a_class, generator_indices,
-    hierarchy_class_name, infer_implements, instance_type_of, instantiation_suffix,
-    literal_methods, member_dispatch_key, needs_closure_slots, nominal_or_stand_in,
-    provided_error_identities, syntax, template_instances, widest_closure,
+    ClosureInfo, FuncBuilder, HirType, Layout, LoweringSnapshot, ManagedType, MemberKey,
+    MemberKind, NodeId, NodeKind, Program, SemanticSnapshot, TypeId, TypeKind, access_families,
+    collect_anonymous_objects, collect_interfaces, collect_stored_members, declares_a_class,
+    generator_indices, hierarchy_class_name, infer_implements, instance_type_of,
+    instantiation_suffix, literal_methods, member_dispatch_key, needs_closure_slots,
+    nominal_or_stand_in, provided_error_identities, syntax, template_instances, widest_closure,
 };
 
 /// The class hierarchy, as far as method dispatch needs it.
@@ -21,6 +21,8 @@ use super::{
 pub(super) struct Hierarchy {
     /// A class's superclass, by instance type.
     pub(super) base: rustc_hash::FxHashMap<TypeId, TypeId>,
+    /// View classes whose constructor or `Symbol.species` runs source code.
+    pub(super) view_species: rustc_hash::FxHashMap<HirType, Vec<TypeId>>,
     /// Checker and synthesized identities for the runtime-provided errors.
     /// Their declarations in lib.d.ts do not express the nominal ancestry.
     pub(super) provided_errors: rustc_hash::FxHashMap<TypeId, usize>,
@@ -1306,6 +1308,7 @@ pub(super) fn collect_hierarchy(
             continue;
         };
         note_objc_state(snapshot, &probe, id, declared, &mut hierarchy);
+        let custom_species = super::view_methods::has_written_species(&probe, id);
         // A generic class's facts belong to each *instantiation*, because that
         // is the type a `new` and a method call name. The declaration's own type
         // is never constructed and never laid out.
@@ -1321,6 +1324,11 @@ pub(super) fn collect_hierarchy(
             );
 
         for ty in types {
+            if custom_species
+                && let Some(view @ HirType::Managed(ManagedType::View(_))) = probe.represent(ty)
+            {
+                hierarchy.view_species.entry(view).or_default().push(ty);
+            }
             let name = hierarchy_class_name(&probe, snapshot, qualified, id, ty);
             {
                 // Qualified for an instantiation, by the same construction

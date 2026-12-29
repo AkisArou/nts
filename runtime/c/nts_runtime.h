@@ -2348,6 +2348,8 @@ void nts_view_put(NtsView *view, double index, double value);
 NTS_READS_ONLY double nts_view_length(const NtsView *view);
 NTS_READS_ONLY double nts_view_byte_length(const NtsView *view);
 NTS_READS_ONLY double nts_view_byte_offset(const NtsView *view);
+/* Method entry distinguishes a valid empty view from an invalid receiver. */
+NTS_READS_ONLY bool nts_view_out_of_bounds(const NtsView *view);
 /* The buffer, RETAINED. Every runtime helper that hands back a managed
  * reference hands back an owned one -- `nts_array_at_ref` is the pattern --
  * because the caller releases what it is given. A borrowed return frees the

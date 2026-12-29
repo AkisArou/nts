@@ -89,6 +89,17 @@ export function defaultOrder(seed: number): string {
   return `${floats.join()} ${doubles.join()} ${signs} ${unsigned.join()} ${bytes.join()} ${signed.join()}`;
 }
 
+// A second view observes the bits of equal NaNs and the sign of each zero.
+export function defaultOrderBits(): string {
+  const bits = new Uint32Array([0x7f800001, 0xffc00032, 0, 0x80000000, 0x7fc00033, 0x3f800000]);
+  const floats = new Float32Array(bits.buffer);
+  const sorted = new Uint32Array(floats.toSorted().buffer).join();
+  floats.sort();
+  const inPlace = bits.join();
+  floats.reverse();
+  return `${sorted} / ${inPlace} / ${bits.join()}`;
+}
+
 function scrambled(length: number, seed: number): number[] {
   const values: number[] = [];
   let state = seed + 1;

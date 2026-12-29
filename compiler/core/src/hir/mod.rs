@@ -9607,7 +9607,12 @@ fn prepare_early(
     // First, before anything expensive. Everything that survives here gets
     // analyzed interprocedurally, specialized, proven and emitted, and a
     // function nothing can call should pay for none of that.
-    let pruned = reachable::prune(&mut program, options.roots);
+    let mut pruned = reachable::prune(&mut program, options.roots);
+    if views::fold_method_validation(&mut program) {
+        fold::decided_branches(&mut program);
+        dce::prune_unreachable_blocks(&mut program);
+        pruned += reachable::prune(&mut program, options.roots);
+    }
 
     unerase::type_scalar_arrays(&mut program);
     let devirtualized = devirtualize_closures(&mut program);

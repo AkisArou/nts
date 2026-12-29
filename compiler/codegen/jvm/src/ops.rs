@@ -1663,6 +1663,11 @@ pub fn view_external(name: &str, class: &str) -> Option<(&'static str, &'static 
             "byteOffset",
             format!("(L{};)D", types::VIEW_BASE),
         ),
+        "nts_view_out_of_bounds" => (
+            types::VIEW_BASE,
+            "outOfBounds",
+            format!("(L{};)Z", types::VIEW_BASE),
+        ),
         "nts_view_buffer" => (
             types::VIEW_BASE,
             "buffer",

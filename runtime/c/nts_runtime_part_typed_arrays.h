@@ -310,6 +310,16 @@ void nts_view_put(NtsView *view, double index, double value) {
   }
 }
 
+bool nts_view_out_of_bounds(const NtsView *view) {
+  if (!view || !view->buffer || !view->buffer->bytes) {
+    return true;
+  }
+  size_t bytes = view->buffer->length;
+  return view->byte_offset > bytes ||
+         (!view->tracking &&
+          view->length_ * (size_t)view->width > bytes - view->byte_offset);
+}
+
 double nts_view_length(const NtsView *view) {
   if (!view || !view->buffer || !view->buffer->bytes) {
     return 0;
@@ -454,8 +464,8 @@ NtsView *nts_view_slice(const NtsView *view, double from, double to) {
  * are sorted, and each becomes its element again. A signed integer's key is its
  * bits with the sign flipped. A float's is that too for a positive one, and all
  * its bits flipped for a negative one, so a larger magnitude sorts lower: this
- * puts `-0` before `+0`. A NaN has one key, above infinity's, whatever its sign
- * and payload.
+ * puts `-0` before `+0`. NaNs go after the sortable keys, in their original
+ * order and with their original bits. Another view can read those bits.
  *
  * The keys are sorted a byte at a time from the lowest, each pass stable, in
  * time proportional to the count. A byte every key agrees on is no pass. Each
@@ -471,6 +481,10 @@ typedef enum NtsSortOrder {
 } NtsSortOrder;
 
 #define NTS_DEFINE_KEY_SORT(suffix, type, infinity)                            \
+  static inline bool nts_sort_nan_##suffix(type bits) {                        \
+    const type sign = (type)((type)1 << (sizeof(type) * 8u - 1u));             \
+    return (type)(bits & (type)~sign) > (type)(infinity);                      \
+  }                                                                            \
   static inline type nts_sort_key_##suffix(type bits, NtsSortOrder order) {    \
     const type sign = (type)((type)1 << (sizeof(type) * 8u - 1u));             \
     if (order == NTS_SORT_UNSIGNED) {                                          \
@@ -478,9 +492,6 @@ typedef enum NtsSortOrder {
     }                                                                          \
     if (order == NTS_SORT_SIGNED) {                                            \
       return (type)(bits ^ sign);                                              \
-    }                                                                          \
-    if ((type)(bits & (type)~sign) > (type)(infinity)) {                       \
-      return (type) ~(type)0;                                                  \
     }                                                                          \
     return (bits & sign) ? (type)~bits : (type)(bits ^ sign);                  \
   }                                                                            \
@@ -549,18 +560,31 @@ typedef enum NtsSortOrder {
       }                                                                        \
       keys = block;                                                            \
     }                                                                          \
+    size_t numeric = 0u;                                                       \
+    size_t nan_start = count;                                                  \
     for (size_t at = 0; at < count; at++) {                                    \
       type bits;                                                               \
       memcpy(&bits, bytes + at * sizeof(type), sizeof(type));                  \
-      keys[at] = nts_sort_key_##suffix(bits, order);                           \
+      if (order == NTS_SORT_FLOATING && nts_sort_nan_##suffix(bits)) {          \
+        keys[--nan_start] = bits;                                              \
+      } else {                                                                 \
+        keys[numeric++] = nts_sort_key_##suffix(bits, order);                 \
+      }                                                                        \
     }                                                                          \
+    type *sorted = keys;                                                       \
     if (block) {                                                               \
-      keys = nts_sort_radix_##suffix(block, block + count, count);             \
+      if (numeric > 1u) {                                                      \
+        sorted = nts_sort_radix_##suffix(block, block + count, numeric);      \
+      }                                                                        \
     } else {                                                                   \
-      nts_sort_insertion_##suffix(keys, count);                                \
+      nts_sort_insertion_##suffix(keys, numeric);                              \
     }                                                                          \
-    for (size_t at = 0; at < count; at++) {                                    \
-      type bits = nts_sort_element_##suffix(keys[at], order);                  \
+    for (size_t at = 0; at < numeric; at++) {                                  \
+      type bits = nts_sort_element_##suffix(sorted[at], order);                \
+      memcpy(bytes + at * sizeof(type), &bits, sizeof(type));                  \
+    }                                                                          \
+    for (size_t at = numeric, source = count; at < count; at++) {              \
+      type bits = keys[--source];                                              \
       memcpy(bytes + at * sizeof(type), &bits, sizeof(type));                  \
     }                                                                          \
     if (block) {                                                               \

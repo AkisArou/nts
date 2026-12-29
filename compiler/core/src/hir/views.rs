@@ -39,9 +39,102 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Callee, Func, HirType, ManagedType, OpKind, Program, ValueId, operands_of,
+    Callee, Func, HirType, ManagedType, OpKind, Program, TypeId, ValueId, operands_of,
     operands_of_terminator,
 };
+
+pub(super) const OUT_OF_BOUNDS: &str = "nts_view_out_of_bounds";
+
+/// A constructed view starts in bounds. Method entry only has to test that
+/// again where a reachable operation can move a buffer or the host can supply
+/// one. Retain the test when the program can get a view after any such move.
+pub(super) fn fold_method_validation(program: &mut Program) -> bool {
+    let checks = |kind: &OpKind| calls_runtime(kind, OUT_OF_BOUNDS);
+    if !program
+        .funcs
+        .iter()
+        .any(|func| func.values.iter().any(|value| checks(&value.kind)))
+        || can_have_invalid_view(program)
+    {
+        return false;
+    }
+    for value in program.funcs.iter_mut().flat_map(|func| &mut func.values) {
+        if checks(&value.kind) {
+            value.kind = OpKind::ConstBool(false);
+        }
+    }
+    true
+}
+
+fn calls_runtime(kind: &OpKind, helper: &str) -> bool {
+    matches!(kind, OpKind::Call { callee: Callee::External(name), .. } if name == helper)
+}
+
+fn can_have_invalid_view(program: &Program) -> bool {
+    let outside = super::reachable::array_layout_entries(program);
+    let mut visited = FxHashSet::default();
+    for func in &program.funcs {
+        if outside.contains(func.name.as_str())
+            && func
+                .params
+                .iter()
+                .map(|param| &param.ty)
+                .chain(std::iter::once(&func.return_type))
+                .any(|ty| can_hold_buffer(program, ty, &mut visited))
+        {
+            return true;
+        }
+        for &at in func.blocks.iter().flat_map(|block| &block.ops) {
+            let value = func.value(at);
+            let OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } = &value.kind
+            else {
+                continue;
+            };
+            if matches!(
+                name.as_str(),
+                "nts_buffer_new_resizable" | "nts_buffer_transfer" | "nts_buffer_resize"
+            ) || (program.foreign.contains_key(name)
+                && std::iter::once(&value.ty)
+                    .chain(args.iter().map(|&arg| &func.value(arg).ty))
+                    .any(|ty| can_hold_buffer(program, ty, &mut visited)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn can_hold_buffer(program: &Program, ty: &HirType, visited: &mut FxHashSet<TypeId>) -> bool {
+    match ty {
+        HirType::Erased
+        | HirType::Managed(
+            ManagedType::Buffer
+            | ManagedType::View(_)
+            | ManagedType::AnyView
+            | ManagedType::DataView,
+        ) => true,
+        HirType::Managed(
+            ManagedType::Array(held) | ManagedType::Promise(held) | ManagedType::Set(held),
+        ) => can_hold_buffer(program, held, visited),
+        HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
+            can_hold_buffer(program, key, visited) || can_hold_buffer(program, value, visited)
+        }
+        HirType::Managed(ManagedType::Object(class)) if visited.insert(*class) => {
+            program.layout(*class).is_some_and(|layout| {
+                layout
+                    .fields
+                    .iter()
+                    .any(|field| can_hold_buffer(program, &field.ty, visited))
+            })
+        }
+        _ => false,
+    }
+}
 
 /// Helpers that take a view and touch only its elements or its own geometry.
 const ELEMENTWISE: &[&str] = &[
@@ -57,6 +150,7 @@ const ELEMENTWISE: &[&str] = &[
     "nts_view_subarray",
     "nts_view_like",
     "nts_view_sort",
+    OUT_OF_BOUNDS,
 ];
 
 /// Helpers that take an `ArrayBuffer` and read only what it is, never its bytes.

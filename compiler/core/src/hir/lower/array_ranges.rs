@@ -68,6 +68,7 @@ impl FuncBuilder<'_> {
             }
             None => None,
         };
+        self.validate_view(id, view, name)?;
         Ok(self.search_range(id, op, (view, &HirType::NUMBER), (needle, from)))
     }
 

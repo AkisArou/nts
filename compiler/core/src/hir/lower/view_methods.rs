@@ -10,12 +10,77 @@
 
 use super::iteration_callbacks::{Iteration, iteration_method};
 use super::{
-    Absent, ArrayFill, BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
-    Origin, Place, Terminator, ValueId,
+    Absent, ArrayFill, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
+    OpKind, Origin, Place, PropertyKey, Terminator, ValueId, syntax,
 };
 use crate::hir::array_helpers::ArrayOp;
 
+pub(super) fn has_written_species(probe: &FuncBuilder<'_>, class: NodeId) -> bool {
+    probe.children(class).into_iter().any(|member| {
+        probe.kind_of(member) == Some(syntax::CONSTRUCTOR)
+            || (super::is_static_member(probe.snapshot, member)
+                && probe.member_key(member).is_some_and(|key| {
+                    probe
+                        .snapshot
+                        .key_is_well_known(&key, nts_semantic_schema::WellKnownSymbol::Species)
+                }))
+    })
+}
+
 impl FuncBuilder<'_> {
+    pub(super) fn view_method_can_raise(&self, id: NodeId) -> bool {
+        let Some(site) = self.call_site(id) else {
+            return false;
+        };
+        let Some(PropertyKey::Name(name)) = self.access_key(site.callee, "") else {
+            return false;
+        };
+        (iteration_method(&name).is_some()
+            || matches!(
+                name.as_str(),
+                "at" | "with"
+                    | "reverse"
+                    | "toReversed"
+                    | "sort"
+                    | "toSorted"
+                    | "indexOf"
+                    | "lastIndexOf"
+                    | "includes"
+            ))
+            && self.children(site.callee).first().is_some_and(|receiver| {
+                matches!(
+                    self.type_of(*receiver),
+                    Some(HirType::Managed(ManagedType::View(_)))
+                )
+            })
+    }
+
+    pub(super) fn validate_view(
+        &mut self,
+        id: NodeId,
+        view: ValueId,
+        method: &str,
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(id);
+        let invalid = self.call_runtime(
+            crate::hir::views::OUT_OF_BOUNDS,
+            vec![view],
+            HirType::Bool,
+            &origin,
+        );
+        let (method, invalidity) = match method {
+            "reduce" => ("reduce", "a detached ArrayBuffer"),
+            "findLastIndex" => ("findIndexLast", "a detached or out-of-bounds ArrayBuffer"),
+            _ => (method, "a detached or out-of-bounds ArrayBuffer"),
+        };
+        self.refuse_when(
+            id,
+            invalid,
+            "TypeError",
+            &format!("Cannot perform %TypedArray%.prototype.{method} on {invalidity}"),
+        )
+    }
+
     /// The element a typed array holds, where its elements are numbers.
     pub(super) fn view_element(&self, value: ValueId) -> Option<HirType> {
         match &self.values[value.0 as usize].ty {
@@ -45,6 +110,7 @@ impl FuncBuilder<'_> {
                 Some(node) => Some(self.lower_seed(id, node)?),
                 None => None,
             };
+            self.validate_view(id, receiver, name)?;
             return self
                 .lower_iteration(id, receiver, &element, callback, walked, seed)
                 .map(Some);
@@ -69,11 +135,16 @@ impl FuncBuilder<'_> {
 
     /// `view[at]` as the number it is.
     pub(super) fn view_read(&mut self, view: ValueId, at: ValueId, origin: &Origin) -> ValueId {
+        let read = self.view_slot(view, at, origin);
+        self.element_as_number(read, origin)
+    }
+
+    fn view_slot(&mut self, view: ValueId, at: ValueId, origin: &Origin) -> ValueId {
         let element = match &self.values[view.0 as usize].ty {
             HirType::Managed(ManagedType::View(element)) => (**element).clone(),
             other => unreachable!("a typed array's element read of {other:?}"),
         };
-        let read = self.push(
+        self.push(
             OpKind::ArrayGet {
                 array: view,
                 index: at,
@@ -81,8 +152,7 @@ impl FuncBuilder<'_> {
             },
             element,
             origin.clone(),
-        );
-        self.element_as_number(read, origin)
+        )
     }
 
     /// An element read at its own width, as the number JavaScript sees.
@@ -208,14 +278,8 @@ impl FuncBuilder<'_> {
     }
 
     /// `at` and `with` count a negative index from the end.
-    fn view_position(
-        &mut self,
-        id: NodeId,
-        view: ValueId,
-        argument: Option<&NodeId>,
-    ) -> Result<ValueId, Diagnostic> {
+    fn view_position(&mut self, id: NodeId, view: ValueId, index: ValueId) -> ValueId {
         let origin = self.origin(id);
-        let index = self.view_index_argument(id, argument)?;
         let index = self.whole_index(index, &origin);
         let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
         let zero = self.range_number(0.0, &origin);
@@ -230,7 +294,7 @@ impl FuncBuilder<'_> {
             args: vec![from_the_end],
         });
         self.switch_to(settled);
-        Ok(position)
+        position
     }
 
     fn lower_view_at(
@@ -240,7 +304,9 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
-        let at = self.view_position(id, view, arguments.first())?;
+        let index = self.view_index_argument(id, arguments.first())?;
+        self.validate_view(id, view, "at")?;
+        let at = self.view_position(id, view, index);
         Ok(self.view_read_or_undefined(view, at, &origin))
     }
 
@@ -257,9 +323,11 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, "a `with` without an index and a value"));
         };
         let origin = self.origin(id);
-        let at = self.view_position(id, view, Some(index))?;
+        let index = self.view_index_argument(id, Some(index))?;
         let value = self.lower_expression(*value)?;
         let value = self.coerce(value, &HirType::NUMBER, id)?;
+        self.validate_view(id, view, "with")?;
+        let at = self.view_position(id, view, index);
         let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
         let zero = self.range_number(0.0, &origin);
         for outside in [
@@ -291,6 +359,7 @@ impl FuncBuilder<'_> {
         if !arguments.is_empty() {
             return Err(self.unsupported(id, "a `reverse` with arguments"));
         }
+        self.validate_view(id, view, "reverse")?;
         let origin = self.origin(id);
         let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
         let zero = self.range_number(0.0, &origin);
@@ -301,12 +370,23 @@ impl FuncBuilder<'_> {
         let done = self.new_block();
         let (header, at) = self.enter_range(zero, (BinOp::Lt, middle), (done, Vec::new()), &origin);
         let across = self.range_arithmetic(BinOp::Sub, last, at, &origin);
+        // Move each slot at its own width. Widening a Float32 NaN to a
+        // number and back can change its bits, observable through a byte view.
         let (low, high) = (
-            self.view_read(view, at, &origin),
-            self.view_read(view, across, &origin),
+            self.view_slot(view, at, &origin),
+            self.view_slot(view, across, &origin),
         );
         for (index, value) in [(at, high), (across, low)] {
-            self.write_place(id, &Place::Element { array: view, index }, value)?;
+            self.push(
+                OpKind::ArraySet {
+                    array: view,
+                    index,
+                    value,
+                    checked: true,
+                },
+                HirType::Void,
+                origin.clone(),
+            );
         }
         let next = self.new_block();
         self.terminate(Terminator::Jump {
@@ -325,12 +405,21 @@ impl FuncBuilder<'_> {
         element: &HirType,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
+        if !arguments.is_empty() {
+            return Err(self.unsupported(id, "a `toReversed` with arguments"));
+        }
+        self.validate_view(id, view, "toReversed")?;
         let origin = self.origin(id);
         let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
-        let zero = self.range_number(0.0, &origin);
         let copy = self.fresh_view(id, element, length)?;
-        self.copy_view(copy, view, zero, &origin);
-        self.lower_view_reverse(id, copy, arguments)
+        let one = self.range_number(1.0, &origin);
+        let last = self.range_arithmetic(BinOp::Sub, length, one, &origin);
+        self.each_index(length, &origin, |lower, index| {
+            let from = lower.range_arithmetic(BinOp::Sub, last, index, &origin);
+            let value = lower.view_read(view, from, &origin);
+            lower.write_place(id, &Place::Element { array: copy, index }, value)
+        })?;
+        Ok(copy)
     }
 
     /// `sort` and `toSorted`. With no comparator the order is the elements'
@@ -349,6 +438,7 @@ impl FuncBuilder<'_> {
             .and_then(|callee| self.children(*callee).last().copied())
             .ok_or_else(|| self.unsupported(id, &format!("a `{name}` with no receiver")))?;
         let origin = self.origin(id);
+        self.validate_view(id, view, name)?;
         let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
         if arguments.is_empty() {
             let target = if name == "toSorted" {
@@ -365,12 +455,18 @@ impl FuncBuilder<'_> {
         let numbers = self.view_as_numbers(view, length, &origin);
         let ty = self.values[numbers.0 as usize].ty.clone();
         let sorted = self.lower_sort(id, (member, "sort"), (numbers, &ty, false), arguments)?;
-        let target = if name == "toSorted" {
-            self.fresh_view(id, element, length)?
+        let (target, stored) = if name == "toSorted" {
+            (self.fresh_view(id, element, length)?, length)
         } else {
-            view
+            // A comparator can shrink or detach the buffer. Only the slots
+            // still present take a write from the sorted snapshot.
+            let current = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
+            (
+                view,
+                self.range_arithmetic(BinOp::Min, length, current, &origin),
+            )
         };
-        self.copy_into_view(id, sorted, length, (target, None))?;
+        self.copy_into_view(id, sorted, stored, (target, None))?;
         Ok(target)
     }
 
@@ -419,6 +515,23 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
         let ty = self.values[view.0 as usize].ty.clone();
+        if let Some(classes) = self.hierarchy.view_species.get(&ty).cloned() {
+            let value = self.erased_from(view, id, &origin);
+            let custom_species = self.push(
+                OpKind::InstanceOf {
+                    value,
+                    classes,
+                    test: ClassTest::Class,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            self.stop_when(
+                id,
+                custom_species,
+                "a typed array method that calls a custom species constructor",
+            );
+        }
         let made = self.call_runtime("nts_view_like", vec![view, count], ty, &origin);
         self.guard_allocated_view(id, made)?;
         Ok(made)

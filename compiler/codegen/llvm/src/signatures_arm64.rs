@@ -3843,6 +3843,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_view_out_of_bounds",
+        returns: "zeroext i1",
+        params: &["ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_view_put",
         returns: "void",
         params: &["ptr", "double", "double"],
