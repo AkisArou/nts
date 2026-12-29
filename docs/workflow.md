@@ -2591,6 +2591,13 @@ the tooling strict checker owns the source's type checking.
   basis they were recorded on; a sample's width no longer divides it.
   Historical writers retain their own namespace. A malformed v8, v9 or v10
   history is refused by name and its bytes are retained.
+- **A narrowed step keeps its own key** (`historyKey` in
+  `narrowed-steps.ts`). A `tooling` step that runs only the test files its
+  run's change reaches keeps its peaks, and is forecast, under
+  `tooling-reached`, beside the whole step's `tooling`, which it never reads
+  or changes. Each tree's history is its own, so a landing's reached step is
+  forecast from the landing's reached runs and a core's from the full
+  check's; the Rust `tests` step is forecast from its selected targets.
 - **A step is forecast whole at the width it starts with**
   (`stepForecast`). A fixed step's forecast is its measured peak. An elastic
   step's workers all start at once, so most of what it holds does not grow
@@ -3004,7 +3011,13 @@ the tooling strict checker owns the source's type checking.
   - The line is one file per waiter, ordered by rank and then arrival; a dead
     waiter's file is dropped. The head starts when MemAvailable less the
     growth still to come from started jobs at its rank or higher, a
-    landing's included, meets the start floor. Memory pressure holds no
+    landing's included, meets the start floor. A landing's gate step leaves
+    out its own run's growth, which is its run's steps, itself included, so
+    it never waits for its own landing's forecast; a wrong start there is
+    paid by evicting lower ranks' jobs. Every other rank's step counts its
+    own run's growth: that run has nothing the eviction watch can stop, and
+    its steps starting together on too little room would be ended by the
+    kernel. Memory pressure holds no
     start: with memory available it comes from reclaim and refaults spread
     over the machine's work, not from a shortage. One rule holds for every rank: a job waits only
     while memory is short now, and nothing is kept for a landing, running or
@@ -4651,6 +4664,14 @@ death; an absent timestamp remains explicit after forced termination.
   up to 15.7 GiB, and a twice-evicted job waiting for its 19.5 GiB forecast
   held 13 jobs behind it for up to 22 minutes with 10.8 GiB free
   ([log](records/notebooks/decisions-log.md#pressure-alone-neither-holds-a-start-nor-evicts-and-no-job-waits-for-its-whole-forecast-12-29)).
+
+- **A landing's gate step never waits for its own run, and a narrowed step
+  has its own forecast** (12-29). A landing's gate step leaves out its own
+  run's growth, which is its run's steps, itself included; every other
+  rank's step counts it, since its run has nothing the eviction watch can
+  stop. A narrowed step keeps its peaks
+  under its own key in its tree's history, never a whole run's
+  ([log](records/notebooks/decisions-log.md#a-landings-gate-step-never-waits-for-its-own-run-and-a-narrowed-step-has-its-own-forecast-12-29)).
 
 - **A core runs the tooling tests its range reaches, and every file once a
   day** (12-29). The core's tooling step held up to 16.6 GiB and 2.6

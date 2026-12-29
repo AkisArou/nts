@@ -138,7 +138,7 @@ export const YOUNG_MS = 3 * 60_000;
  * (eviction.ts). live-admission.test.ts holds a digest of the deciding code
  * per version and fails with "bump the rule" when the code moves without it.
  */
-export const LINE_RULE_VERSION = 2;
+export const LINE_RULE_VERSION = 3;
 const WAIT_REPORT_MS = 300_000;
 const LOCK_RETRY_MS = 20;
 export const WAITERS_DIR = "waiters";
@@ -184,6 +184,8 @@ export const newJobId = (dir: string): string => `${randomUUID()}.${lineIdentity
  */
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string; resumes?: string;
   placed?: { pid: number }; entered?: number;
+  /** A gate step's run: the started entry whose growth a landing's start leaves out (`countedGrowth`). */
+  run?: string;
   /** The rule its copy decides by (`LINE_RULE_VERSION`); absent from a copy that predates it. */
   rule?: number };
 
@@ -266,10 +268,16 @@ export function parseBytes(text: string): number {
 
 /**
  * The started jobs' growth a start at `rank` counts: theirs at its rank or
- * higher, a landing's included, with the largest first.
+ * higher, a landing's included, with the largest first. A landing's gate
+ * step leaves out its own run's (`run`): that growth is the run's own steps,
+ * this one's included, and a wrong start there is paid by evicting the lower
+ * ranks' jobs. Every other rank's step counts its own run's growth: its run
+ * has nothing of its own the watch can evict, so its steps starting together
+ * on too little room would be ended by the kernel.
  */
-export function countedGrowth(rank: Priority, growth: readonly AdmittedGrowth[]): AdmittedGrowth[] {
-  return growth.filter(job => job.bytes > 0 && rankIndex(job.rank) <= rankIndex(rank))
+export function countedGrowth(rank: Priority, growth: readonly AdmittedGrowth[], run?: string): AdmittedGrowth[] {
+  const own = rank === "landing" ? run : undefined;
+  return growth.filter(job => job.bytes > 0 && rankIndex(job.rank) <= rankIndex(rank) && job.id !== own)
     .sort((a, b) => b.bytes - a.bytes || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
@@ -281,7 +289,7 @@ export function decideStart(self: Waiter, waiters: readonly Waiter[], observatio
   const line = waiters.filter(waiter => waiter.id !== self.id).sort(waiterOrder);
   // A waiter of an older rule decides its own start by that rule and holds nobody of a newer one.
   const before = line.filter(waiter => waiterOrder(waiter, self) < 0 && (waiter.rule ?? 0) >= (self.rule ?? 0));
-  const counted = countedGrowth(self.rank, observation.growth);
+  const counted = countedGrowth(self.rank, observation.growth, self.run);
   const growthBytes = counted.reduce((sum, job) => sum + job.bytes, 0), largestGrowth = counted[0] ?? null;
   const roomBytes = observation.availableBytes - growthBytes;
   // Every job starts at the start floor: none waits for its whole forecast, however often it was evicted.
@@ -356,7 +364,7 @@ function validWaiter(value: unknown): value is Waiter {
   return typeof w === "object" && w !== null && typeof w.id === "string" && (PRIORITIES as readonly string[]).includes(w.rank)
     && Number.isSafeInteger(w.arrived) && Number.isSafeInteger(w.pid) && w.pid > 0 && typeof w.boot === "string" && typeof w.start === "string" && typeof w.what === "string"
     && (w.resumes === undefined || typeof w.resumes === "string") && (w.placed === undefined || validPlace({ arrived: w.arrived, id: w.id, pid: w.placed.pid }))
-    && (w.entered === undefined || Number.isSafeInteger(w.entered)) && (w.rule === undefined || Number.isSafeInteger(w.rule));
+    && (w.entered === undefined || Number.isSafeInteger(w.entered)) && (w.rule === undefined || Number.isSafeInteger(w.rule)) && (w.run === undefined || typeof w.run === "string");
 }
 
 const validPlace = (place: unknown): place is LinePlace => {
@@ -1228,6 +1236,8 @@ export type LiveAdmissionOptions = {
   resumes?: { id: string; place: LinePlace };
   /** The start's id: the started entry its commit writes. A fresh one when absent. */
   id?: string;
+  /** A gate step's run: its started entry, whose growth this start leaves out (`Waiter.run`). */
+  run?: string;
   /** The arrival of an earlier place in line, kept by a job that waits again (admit.ts's OOM retry and eviction). */
   arrived?: number;
   /** What the starting job is forecast to hold at most, and the other trees' histories that forecast came from: its start record says both. */
@@ -1270,7 +1280,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const isAlive = options.alive ?? alive;
   // A kept place is written where every reader orders by it (`Waiter`); this process stays the waiter's liveness.
   const kept = options.resumes?.place, now = host.wallNow();
-  const waiter: Waiter = { id: kept?.id ?? options.id ?? randomUUID(), rank, arrived: kept?.arrived ?? options.arrived ?? now, pid: self.pid, boot: self.boot, start: self.start, what, rule: LINE_RULE_VERSION,
+  const waiter: Waiter = { id: kept?.id ?? options.id ?? randomUUID(), rank, arrived: kept?.arrived ?? options.arrived ?? now, pid: self.pid, boot: self.boot, start: self.start, what, rule: LINE_RULE_VERSION, ...(options.run ? { run: options.run } : {}),
     ...(options.resumes === undefined ? {} : { resumes: options.resumes.id, placed: { pid: kept!.pid } }),
     ...(kept !== undefined || options.arrived !== undefined ? { entered: now } : {}) };
   const observe = options.observe ?? (() => liveObservation(host, dir));
@@ -1361,7 +1371,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
       if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
       appendLog(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
         waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, growth_bytes: decision.growthBytes,
-        growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
+        growth: countedGrowth(rank, observation.growth, waiter.run).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
           ...(job.chargeBytes === undefined ? {} : { charge_bytes: job.chargeBytes }), ...(job.mostBytes === undefined ? {} : { most_bytes: job.mostBytes }),
           ...(job.part ? { part: job.part } : {}), ...(job.decided ? { decided: job.decided } : {}) })),
         available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10,

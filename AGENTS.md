@@ -446,6 +446,8 @@ An oracle test's supplied canonical environment is already sealed with
   one start floor; memory pressure holds no start. That room is available memory,
   less the growth still to come of the jobs of its rank or higher, a
   landing's included, that started in the last three minutes (`YOUNG_MS`);
+  a landing's gate step leaves out its own run, and every other rank's
+  counts its own;
   an older job's growth shows in available memory, and a machine that runs
   short evicts one instead (below). The start is decided again under the
   line's lock and registered before the job leaves the line, so two heavy

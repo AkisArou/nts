@@ -31,7 +31,7 @@ import {spawn} from "node:child_process";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {ownMemory, type OwnMemory} from "./test-memory.ts";
 import {oomRank,OOM_SCORE} from "./ranks.ts";
-import {LINE_DIR, lineDir, lineView, LOG_DIR, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
+import {LINE_DIR, lineDir, lineView, LOG_DIR, type LogRecord, type StartedJob} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
 const fixtureBaseline=(text:string)=>text.split('\n').map(line=>line&&!line.startsWith('#')&&line.split('\t').length===4?line+'\t'+STEP_CPU_MEASURE:line).join('\n');
@@ -457,12 +457,12 @@ import { waitFor } from ${JSON.stringify(new URL("./test-wait.ts", import.meta.u
 import { lineView } from ${JSON.stringify(new URL("./live-admission.ts", import.meta.url).href)};
 const [path, receipt] = process.argv.slice(2);
 if (receipt) {
-  const name = "records of gate run " + process.env.NTS_GATE_RUN_DIR;
-  await waitFor("records on the fixture admission line", () => {
-    const { waiting, started } = lineView(path);
-    const waiter = waiting.find(row => row.what === name);
-    if (!waiter) return false;
-    durableRecord(receipt, { waiter, started });
+  // Run by a step: the line's register while it runs, its own run's entry in it.
+  const name = "gate run " + process.env.NTS_GATE_RUN_DIR;
+  await waitFor("the run's entry on the fixture admission line", () => {
+    const { started } = lineView(path);
+    if (!started.some(row => row.what === name)) return false;
+    durableRecord(receipt, { started });
     return true;
   });
 } else await new Promise(resolve => {
@@ -619,37 +619,34 @@ for(const lateCleanup of ['broker','diagnostics'] as const)test(`a late ${lateCl
   assert.deepEqual(lineView(after.line),{waiting:[],started:[]},'the error does not bypass leaving the line and the register');
 });
 
-test("a step whose start the run's own growth still to come holds waits in the line until it ends", t => {
+test("a step never waits for its own run's growth still to come: it starts beside the step that run is growing for", t => {
   // 8.5 GiB available and the 4 GiB start floor: format, measured at 5 GiB,
-  // starts with nothing to come beside it; then its 5 GiB still to come
-  // leaves 3.5 GiB of room, below the floor, so records waits in the line
-  // until format has ended and its growth with it.
+  // starts with nothing to come beside it. Its 5 GiB still to come would leave
+  // 3.5 GiB of room, below the floor, but that growth is records' own run's,
+  // so records starts at once, while format still runs (12-29 08:09Z, a
+  // landing's tests step waiting for its own landing).
   const { own, run, result, summary, output, line } = memoryRun(t, {
     steps: "format records", priority: "landing", availableKiB: 8.5 * 2 ** 20,
     rows: { format: { slots: 1, peak: 5, bound: 60 }, records: { slots: 1, peak: 1, bound: 60 } },
     times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
     payload: `
 case $1 in
-  # Keep format running until records waits in the run's line.
-  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/line" "$2/records-wait.json" ;;
+  # Keep format running until records has run.
+  format) exec node "$(dirname "$0")/until.mjs" "$2/records-ran" ;;
+  records) : > "$2/records-ran" ;;
 esac
 ` });
   assert.equal(result.status, 0, output);
   assert.equal(summary.verdict, "green");
-  assert.match(output, /memory: records of gate run .* waits \(landing\): .* still to come for 1 started job, most for gate run .* below the 4\.0 GiB start floor/);
-  const held = JSON.parse(readFileSync(join(own, "records-wait.json"), "utf8")) as { waiter: Waiter; started: StartedJob[] };
-  assert.equal(held.waiter.what, `records of gate run ${run}`);
-  assert.deepEqual(held.started.map(job => [job.id, job.what, job.rank]), [[summary.memory.job, `gate run ${run}`, "landing"]]);
-  assert.ok((held.started[0]?.toCome ?? 0) > 4.5 * GiB, "format's forecast holds this records waiter");
+  assert.ok(existsSync(join(own, "records-ran")), "records ran while format waited for it");
+  assert.doesNotMatch(output, /memory: records of gate run .* waits/);
   const logs = join(line, LOG_DIR);
   const starts = readdirSync(logs).sort().flatMap(name => readFileSync(join(logs, name), "utf8").trim().split("\n"))
     .map(row => JSON.parse(row) as LogRecord).filter(row => row.kind === "start");
-  assert.deepEqual(starts.map(start => [start.what, start.growth_bytes]), [[`format of gate run ${run}`, 0], [held.waiter.what, 0]],
-    "format starts on its own and records starts only after format's growth is gone");
-  assert.equal(starts[1]?.id, held.waiter.id, "the admitted records start is the waiter observed during format");
+  assert.deepEqual(starts.map(start => [start.what, start.growth_bytes, start.growth]), [[`format of gate run ${run}`, 0, []], [`records of gate run ${run}`, 0, []]],
+    "records counts none of its own run's growth, format's 5 GiB included");
   assert.deepEqual(lineView(line), { waiting: [], started: [] }, "the run left the line and the register");
 });
-
 test("a step's charged peak is measured for its next run, and a step never measured is named", t => {
   // format holds 300 MiB: a child it started holds them as its main process
   // ends, and the run samples what still runs then. records was never measured here.
@@ -1162,9 +1159,10 @@ if (warning) { console.error(warning); process.exit(1); }
 
 test("a step its tree never measured starts with another tree's peak in the run's growth, named, and its runaway bound stays its own", t => {
   // records never measured format: another tree in the line measured it at 5
-  // GiB. With 8.5 GiB available, format starts beside nothing; its borrowed 5
-  // GiB still to come then holds records below the floor until it ends. Its
-  // runaway bound is still the unmeasured share: a borrowed peak sizes no MemoryMax.
+  // GiB. With 8.5 GiB available, format starts beside nothing, and the run's
+  // entry carries its borrowed 5 GiB still to come, naming the history; its
+  // own step records starts beside it all the same. Its runaway bound is
+  // still the unmeasured share: a borrowed peak sizes no MemoryMax.
   let other = "";
   const { own, run, result, summary, step, output, line, history, canonical } = memoryRun(t, {
     steps: "format records", priority: "landing", availableKiB: 8.5 * 2 ** 20,
@@ -1172,22 +1170,23 @@ test("a step its tree never measured starts with another tree's peak in the run'
     times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
     payload: `
 case $1 in
-  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/line" "$2/records-wait.json" ;;
+  format) exec node "$(dirname "$0")/until.mjs" "$2/records-ran" ;;
+  records) node "$(dirname "$0")/until.mjs" "$2/memory/line" "$2/records-wait.json" && : > "$2/records-ran" ;;
 esac
 `,
     before: (fixture, memory) => { other = treeHistory(fixture, "other", { steps: [{ name: "format", memory: { unit: "step", peak: 5 * GiB } }] }, memory.NTS_MEMORY_LEDGER); },
   });
   assert.equal(result.status, 0, output);
   assert.equal(summary.verdict, "green");
-  const held = JSON.parse(readFileSync(join(own, "records-wait.json"), "utf8")) as { waiter: Waiter; started: StartedJob[] };
-  assert.equal(held.waiter.what, `records of gate run ${run}`);
-  assert.ok((held.started[0]?.toCome ?? 0) > 4.5 * GiB, "format's borrowed forecast holds records");
-  assert.deepEqual(held.started[0]?.borrowed, { format: [other] }, "the run's entry names the history format's peak came from");
+  const held = JSON.parse(readFileSync(join(own, "records-wait.json"), "utf8")) as { started: StartedJob[] };
+  const entry = held.started.find(job => job.what === `gate run ${run}`);
+  assert.ok((entry?.toCome ?? 0) > 4.5 * GiB, "format's borrowed forecast is in the run's growth while records runs");
+  assert.deepEqual(entry?.borrowed?.format, [other], "the run's entry names the history format's peak came from");
   const starts = readdirSync(join(line, LOG_DIR)).sort().flatMap(name => readFileSync(join(line, LOG_DIR, name), "utf8").trim().split("\n"))
     .map(row => JSON.parse(row) as LogRecord).filter(row => row.kind === "start");
   assert.deepEqual(starts.map(start => [start.what, start.forecast]), [
     [`format of gate run ${run}`, { peak_bytes: 5 * GiB, borrowed: [other] }],
-    [held.waiter.what, { peak_bytes: GiB, borrowed: [] }],
+    [`records of gate run ${run}`, { peak_bytes: GiB, borrowed: [] }],
   ], "each start's record says its forecast and where it came from");
   assert.deepEqual([step("format").memory.measured_peak_bytes, step("format").memory.bound_bytes], [null, 15 * GiB], "the tree's own history sizes its runaway bound");
   if (canonical) assert.ok(sharedHistories(line).some(row => row.file === history), "the run named its history in its line once written");

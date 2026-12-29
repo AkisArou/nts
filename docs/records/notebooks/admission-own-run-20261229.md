@@ -355,3 +355,63 @@ short of memory, but on 12-29 it reached the 5% bound with several GiB free:
 The evidence, with today's line log and both samplers, is kept in
 `~/.cache/nts-scratch/keep/nts-scratch/1864-pressure.tar.zst`
 (SHA-256 `7bb94953c48db2ea0770a2a4d4384cbd67ff161eec2dc66c693119c49651e0c6`).
+
+## Step 6: a gate step never waits for its own run, and a narrowed step has its own forecast (12-29)
+
+**The three-minute forecast is about right.** For the 55 starts from 07:30Z
+that counted more than 1 GiB of young growth, the growth counted was
+196 GiB in all and available memory fell 185 GiB over the next three
+minutes (fall over counted: median 0.83, p10 0.39, p90 3.6; the fall also
+holds the job just started and everything else). For 15 landing runs the
+growth first published came to 130 GiB and their charge rose 126 GiB within
+150 s. So the forecast stays.
+
+**It held most of the waiting.** Of the waiting from 07:30Z, with the
+samplers' readings, 3,138 of 3,299 agent seconds and 212 of 260 landing-step
+seconds had at least the start floor available and pressure under its bound:
+the young growth held them, by itself or through the head ahead of them.
+Two of its causes were wrong, not the window:
+
+- **A landing's step waited for its own landing.** At 08:09Z the landing's
+  gate run, 47 s old, published 12.9 GiB still to come with 14.4 GiB
+  available; that growth is its own steps', so its own `tests` step waited
+  for itself. A gate step's waiter now names its run, and a landing's start
+  leaves that run's growth out (`Waiter.run`, `countedGrowth`); another
+  run's step and every other rank still count it, and so does every other
+  rank's step its own run's, since that run has nothing the eviction watch
+  can stop.
+- **A narrowed step had no forecast of its own.** A landing's `tooling` runs
+  only the test files its change reaches, and a narrowed run kept no
+  history, so the landing's tree never measured `tooling` and borrowed the
+  full check's whole runs: 0.74 GB per token at 24 tokens, 17.8 GB. The
+  landings' reached `tooling` held 3.4 to 9.5 GB at 5 to 23 tokens in the
+  last eight runs. A narrowed step now keeps its peaks under its own key,
+  `tooling-reached`, in its tree's history, so a landing's is forecast from
+  the landing's reached runs and a core's from the full check's. The Rust
+  `tests` step already has a forecast of its own, by its selected targets;
+  in the last five landings it forecast 13.5 GB for 6.0 to 6.7 GB held,
+  which is left for its own change.
+
+**Where memory goes.** GiB-minutes (a step's or job's peak times its wall)
+over the 24 hours to 08:31Z, top ten. Agents' jobs are logged only from
+05:19Z, so their rows cover about three hours and rank low by that alone.
+
+| GiB-min | Share | Key |
+|---:|---:|---|
+| 2,658 | 17.1% | `tests` (landing) |
+| 2,595 | 16.7% | `tooling` (landing) |
+| 1,503 | 9.6% | `tooling` (full check) |
+| 994 | 6.4% | `integrity` (full check) |
+| 957 | 6.1% | `build-release` (agent, from 05:19Z) |
+| 546 | 3.5% | `native-counts` (full check) |
+| 428 | 2.7% | `program-oracles` (full check) |
+| 426 | 2.7% | `interop` (full check) |
+| 421 | 2.7% | `benches` (full check) |
+| 389 | 2.5% | `release-build` (agent, from 05:19Z) |
+
+The landing's `tests` and `tooling` steps take a third of the day's
+memory-time: those two are where using less would help most.
+
+The evidence is kept in
+`~/.cache/nts-scratch/keep/nts-scratch/1864-young.tar.zst`
+(SHA-256 `9466316bcfa61e32944cff72747a90acbc51af8fd74ee884cba2d497971579bf`).

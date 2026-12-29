@@ -1,11 +1,11 @@
-// A narrowed landing step leaves its step's scheduling history unchanged.
+// A narrowed step keeps its peaks under its own key and leaves its whole step's history unchanged.
 //
 //   node tooling/gate/tooling-runner.ts tooling/gate/narrowed-steps.test.ts
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {join} from 'node:path';
-import {narrowedSteps,rustTestSelection,wholeSteps} from './narrowed-steps.ts';
-import {COST_HISTORY_NAME,readCostHistory,readPreviousStepCpu,rustTestForecast,writeCostHistory} from './step-scheduling.ts';
+import {historyKey,narrowedSteps,rustTestSelection,wholeSteps} from './narrowed-steps.ts';
+import {COST_HISTORY_NAME,readCostHistory,readPreviousStepCpu,rustTestForecast,stepForecast,writeCostHistory} from './step-scheduling.ts';
 import {readFileSync,writeFileSync} from 'node:fs';
 import {testScratch} from './test-scratch.ts';
 import {STEP_CPU_MEASURE} from './step-time.ts';
@@ -34,4 +34,19 @@ test('unlabelled tests and tooling rows cannot come back through migration or su
   assert.deepEqual([...migrated.steps.keys()],['format']);
   assert.equal(migrated.jobs.get('build')?.observations[0]?.peak,500);
   assert.deepEqual(rustTestForecast(migrated,['core/a.rs'],8).missing,['workspace','core/a.rs','native']);
+});
+
+test('a narrowed tooling step is kept and forecast under its own key, beside the whole step\'s, which it never reads or changes',t=>{
+  // 12-29 08:08Z: a landing's reached tooling (9.2 GB at 20 tokens) was forecast from the full check's whole runs, 17.8 GB at 24.
+  const file=join(testScratch(t,'narrowed-key'),COST_HISTORY_NAME),narrowed=narrowedSteps({NTS_TOOLING_FILES:'tooling/a.test.ts'}),whole=narrowedSteps({});
+  assert.equal(historyKey('tooling',narrowed),'tooling-reached');
+  assert.equal(historyKey('tooling',whole),'tooling',"control: a whole run's tooling keeps the step's own key");
+  assert.equal(historyKey('format',narrowed),'format');
+  const token=(peak:number,tokens:number)=>({unit:'token' as const,peak,tokens});
+  assert.equal(writeCostHistory(file,{steps:[{name:historyKey('tooling',whole),verdict:'PASS',cpu:9000,memory:token(740e6,24)}]}),undefined);
+  assert.equal(writeCostHistory(file,{steps:[{name:historyKey('tooling',narrowed),verdict:'PASS',cpu:600,memory:token(460e6,20)}]}),undefined);
+  const history=readCostHistory(file),shape={unit:'token' as const,width:24};
+  assert.deepEqual([...history.steps.keys()].sort(),['tooling','tooling-reached']);
+  assert.equal(stepForecast(history,historyKey('tooling',narrowed),shape),460e6*24,'the reached runs alone forecast a narrowed step');
+  assert.equal(stepForecast(history,historyKey('tooling',whole),shape),740e6*24,'the whole runs alone forecast a whole step');
 });

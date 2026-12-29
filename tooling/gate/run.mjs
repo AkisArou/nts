@@ -104,7 +104,7 @@ import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {ownUserManagerPeer} from "./user-manager.ts";
 import {admitLive,attachNested,gateRunEntry,gateRunWaiting,gib,JOB_ENV,leaveStarted,lineDir,newJobId,parentClaim,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
-import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
+import {historyKey,narrowedSteps,rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
 import {stepsGrowth, historyFile, inheritedStepWork, machinePeaks, orderStepStarts, readCostHistory, readPreviousStepCpu, runawayBound as runawayLimit, rustTestAdmissionPeak, rustTestForecast, shareHistory, nextPeakSample, tokenPeakObservation, stepCpu, stepForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
@@ -407,6 +407,8 @@ const estimate = (name) => BASE.get(name)?.wall ?? 60;
 // committed timing-verdict baseline, and the peaks that size its memory.
 const COSTS_DIR = resolve(env.NTS_GATE_COSTS_DIR ?? join(target, "gate-costs"));
 const HISTORY_FILE = historyFile({NTS_GATE_COSTS_DIR:COSTS_DIR},ROOT);
+// The steps this run narrowed, whose peaks are kept and forecast under their own key.
+const NARROWED = narrowedSteps(env);
 const HISTORY = readCostHistory(HISTORY_FILE);
 if (HISTORY.invalidHistory) usage(HISTORY.invalidHistory);
 const CPU_HISTORY = new Map([...readPreviousStepCpu(join(dirname(RUN_DIR), "latest", "summary.json")), ...stepCpu(HISTORY)]);
@@ -1194,7 +1196,7 @@ const shapeOf = (step) => step.elastic ? { unit: "token", width: width(step.name
 /** @param {typeof STEPS[number]} step @param {number} [slots] */
 function forecast(step, slots = width(step.name)) {
   if (step.name === "tests" && rustTests) return testForecast(slots).peak;
-  return stepForecast(HISTORY, step.name, shapeOf(step));
+  return stepForecast(HISTORY, historyKey(step.name, NARROWED), shapeOf(step));
 }
 // What the line's growth still to come is forecast from: this tree's peaks,
 // else the largest any history the line names has measured (step-scheduling.ts's
@@ -1219,7 +1221,7 @@ function admissionForecast(step, slots = width(step.name)) {
     }
     return /** @type {StepForecast} */ (testAdmissionPeaks.get(slots));
   }
-  const found = view.step(step.name, shapeOf(step));
+  const found = view.step(historyKey(step.name, NARROWED), shapeOf(step));
   return found === undefined ? { peak: undefined, borrowed: [] } : { peak: found.peak, borrowed: found.borrowed };
 }
 // A step's MemoryMax (see "Memory"): only a runaway reaches it.
@@ -1338,6 +1340,7 @@ function admitStart(step, slots, rider) {
   const startAdmission = launcherJob !== undefined
     ? Promise.resolve({ waitedMs: 0 })
     : admitLive({ rank: PRIORITY, what: `${step.name} of gate run ${RUN_DIR}`, dir: runJob?.dir ?? lineDir(env), host, signal: controller.signal, commit,
+    ...(runJob ? { run: runJob.id } : {}),
     forecast: { peakBytes: peak ?? null, borrowed },
     report: (line) => process.stdout.write(`  ${line}\n`) });
   startAdmission.then(async started => {
@@ -2059,9 +2062,10 @@ function recordRunHistory() {
     }
   }
   if (normalized.report.canonical) {
-    const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).filter(name=>name!=='tests').map(name => {
+    // A narrowed step's peaks go under its own key (`historyKey`).
+    const warning = writeCostHistory(HISTORY_FILE, { steps: plan.filter(name=>name!=='tests').map(name => {
       const r = results.get(name);
-      return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name) };
+      return { name: historyKey(name, NARROWED), verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name) };
     }),rustTests:rustMeasured&&(rust?.verdict==='PASS'||rust?.verdict==='FAIL')?rust.test_units?.observed:undefined, rustTestCharge }, CPU_HISTORY)
       ?? shareHistory(lineDir(env), HISTORY_FILE);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);

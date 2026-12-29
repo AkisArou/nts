@@ -6989,3 +6989,19 @@ jobs behind it, the longest 22 minutes, with 10.8 GiB free. It now starts
 by the same rule as every job and is not evicted again; a kernel kill of it
 is recorded as any other.
 [Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
+
+## A landing's gate step never waits for its own run, and a narrowed step has its own forecast (12-29)
+
+For #1864 the coordinator, under the owner's approval of direct workflow
+changes, kept the three-minute forecast, which matched what arrived on 12-29
+(196 GiB counted, 185 GiB fell), and removed two causes of waiting behind
+it. A landing's gate step leaves out its own run's growth: at 08:09Z a
+landing's `tests` step waited for its own landing's 12.9 GiB with 14.4 GiB
+available. Only at the landing rank: there a wrong start is paid by
+evicting agents' jobs, while a core's or an agent's run has nothing the
+watch can evict, and its whole tooling (up to 17.8 GB) and Rust tests could
+start in one second on 10 GiB of room and be ended by the kernel. A narrowed step keeps its peaks under its own key
+(`tooling-reached`) in its tree's history: the landing's reached `tooling`,
+which held up to 9.5 GB, had been forecast from the full check's whole
+runs at 17.8 GB.
+[Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)

@@ -65,7 +65,7 @@ const machine = (fields: Partial<AdmissionObservation> = {}): AdmissionObservati
  * eviction (`ruleDigest`): a change to that code is a new version, so a
  * reader of the new rule skips the old copies' waiters (`LINE_RULE_VERSION`).
  */
-const RULE_DIGESTS: Readonly<Record<number, string>> = { 1: "97bc0a29cda07c22", 2: "7d612a7088ff4283" };
+const RULE_DIGESTS: Readonly<Record<number, string>> = { 1: "97bc0a29cda07c22", 2: "7d612a7088ff4283", 3: "0a7b9d5da8409963" };
 
 /** The deciding functions' text, whitespace folded (type annotations strip to blanks), and the constants they read. */
 function ruleDigest(): string {
@@ -115,7 +115,33 @@ test("memory pressure holds no start: at its bound with room a landing's step an
   }
 });
 
-test("a landing's young growth holds every rank's start, its own steps' too, and nothing more is kept for a landing", () => {
+test("a landing's gate step never waits for its own run's growth; another run's step, every other rank and every other rank's own run count it", () => {
+  // 12-29 08:09Z: the landing's gate run, 47 s old, published 12.9 GiB still to come (its tooling step 12.1 GiB)
+  // with 14.4 GiB available; its own tests step and every agent waited.
+  const run: AdmittedGrowth = { id: "run", what: "gate run 3b3f3d6ad02b-1798531651158", rank: "landing", bytes: Math.round(12.9 * GiB) };
+  const young = machine({ availableBytes: Math.round(14.4 * GiB), growth: [run] });
+  const own = decideStart({ ...waiter("tests", "landing", 1), run: run.id }, [], young);
+  assert.deepEqual([own.start, own.growthBytes, own.roomBytes], [true, 0, young.availableBytes], "its own step counts none of its run's growth");
+  // Controls: the same step of another run, and an agent, count it and wait.
+  for (const self of [{ ...waiter("tests", "landing", 1), run: "another run" }, waiter("build", "agent", 1)]) {
+    const held = decideStart(self, [], young);
+    assert.deepEqual([held.start, held.growthBytes], [false, run.bytes], self.id);
+    assert.match(held.reason!, /12\.9 GiB still to come for 1 started job, most for gate run 3b3f3d6ad02b/);
+  }
+  // Its own run's growth is left out, not every landing's: a second run's young growth still holds it.
+  const other: AdmittedGrowth = { ...run, id: "other", what: "gate run other" };
+  assert.equal(decideStart({ ...waiter("tests", "landing", 1), run: run.id }, [], machine({ ...young, growth: [run, other] })).start, false);
+  // Controls: an agent's or a full check's gate run has nothing the watch can evict, so its own step counts its own run's growth
+  // (its whole tooling and the Rust tests would otherwise start together on 10 GiB of room) and waits.
+  for (const rank of ["agent", "full-check", "culprit-search"] as const) {
+    const ownRun: AdmittedGrowth = { ...run, rank, what: `gate run of ${rank} rank` };
+    const held = decideStart({ ...waiter("tests", rank, 1), run: ownRun.id }, [], machine({ ...young, growth: [ownRun] }));
+    assert.deepEqual([held.start, held.growthBytes], [false, run.bytes], rank);
+    assert.match(held.reason!, new RegExp(`12\\.9 GiB still to come for 1 started job, most for gate run of ${rank} rank`));
+  }
+});
+
+test("a landing's young growth holds every rank's start, another run's steps' too, and nothing more is kept for a landing", () => {
   // The 12-29 05:20 landing of 6cea46cdb29e: its gate run published 27.1 GiB
   // still to come for tests and tooling while 20.9 GiB were available.
   const run: AdmittedGrowth = { id: "run", what: "gate run 6cea46cdb29e-1798521480755", rank: "landing", bytes: Math.round(27.1 * GiB) };
