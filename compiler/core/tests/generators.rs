@@ -364,13 +364,11 @@ fn a_walk_of_any_length_allocates_once() {
     assert_eq!(inside, 0, "and the resumption allocates nothing at all");
 }
 
-/// The four things a generator is refused for, each by name.
+/// The things a generator is refused for, each by name.
 ///
-/// The fourth is **iterator closing** and it is the one that was a wrong answer
-/// rather than a missing one: a `for...of` left by `break` calls `gen.return()`
-/// on the way out, which runs the generator's `finally`. A generator whose
-/// `finally` incremented a counter disagreed with node on **26 of 29 cases**
-/// before this was refused.
+/// **Iterator closing is no longer one** (#1857): a `for...of` left early
+/// resumes the generator at its `yield` with a return completion, so its
+/// `finally` runs. See `a-generator-left-early-is-closed`.
 ///
 /// Every one of them is a wrong answer rather than a missing convenience, which
 /// is why they are refusals and not approximations:
@@ -415,8 +413,6 @@ fn what_a_generator_is_refused_for() {
     for wanted in [
         "the value of a `yield` is not supported by this lowering yet",
         "a `yield` of nothing is not supported by this lowering yet",
-        "a `finally` that spans a `yield`, which is iterator closing is not supported by \
-         this lowering yet",
     ] {
         assert!(
             said.contains(&wanted),
