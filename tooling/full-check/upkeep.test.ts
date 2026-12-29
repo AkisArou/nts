@@ -11,7 +11,8 @@ import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 import { testUserManager } from "../gate/test-unit.ts";
-import { systemdUnits } from "./background.ts";
+import { TEST_HANG_MS } from "../gate/test-wait.ts";
+import { systemdUnits, type Units } from "./background.ts";
 import { lowPriority } from "./unit.ts";
 import { MAINTENANCE_OWNERS, runUpkeepOwners, UPKEEP_BOUNDS_S, UPKEEP_OWNERS, upkeepUnit, type MaintenanceOwner, type OwnerRun, type UpkeepOwner } from "./upkeep.ts";
 
@@ -65,17 +66,21 @@ function ownedPrefix(t: TestContext): string {
 // either writes its outcome as its last act, or blocks with a child of its
 // own. The child holds the write end of a FIFO the test reads, and stays
 // alive on a listening socket of its own, whatever becomes of its parent.
+// The blocked owner tells systemd it is ready once that child runs.
 const OUTCOME = new URL("./background.ts", import.meta.url).href;
 const CHILD = "const fs=require('node:fs');const fd=fs.openSync(process.argv[1],'w');fs.writeSync(fd,'alive\\n');"
   // An abstract socket: a run's scratch path can pass the 108-byte socket path limit.
   + "require('node:net').createServer().listen('\\0'+process.argv[2],()=>process.stdout.write('ready\\n'));";
 const work = (blocks: boolean, fifo: string, socketName: string) => generatedJavaScript(`
-const {spawn}=require("node:child_process");
+const {spawn,spawnSync}=require("node:child_process");
 const outcome=process.argv.find(arg=>arg.startsWith("--outcome=")).slice(10);
 console.log("cleanup: reading summaries");
 if(${blocks}){
   const child=spawn(process.execPath,["-e",${JSON.stringify(CHILD)},${JSON.stringify(fifo)},${JSON.stringify(socketName)}],{stdio:["ignore","pipe","inherit"]});
-  child.stdout.once("data",()=>console.log("cleanup: a child of its own runs"));
+  child.stdout.once("data",()=>{
+    console.log("cleanup: a child of its own runs");
+    if(spawnSync("systemd-notify",["--ready"],{stdio:"inherit"}).status!==0)process.exit(1);
+  });
 }else import(${JSON.stringify(OUTCOME)}).then(({writeOutcome})=>writeOutcome(outcome,{status:0}));`);
 
 test("an owner blocked past its bound is stopped with its whole cgroup and named, and the owners after it still run", async t => {
@@ -85,7 +90,12 @@ test("an owner blocked past its bound is stopped with its whole cgroup and named
   // Opened before the owner starts, so the child's open for writing never waits.
   const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
   t.after(() => closeSync(reader));
-  const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));
+  const real = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));
+  // systemd counts RuntimeMaxSec from a notify unit's readiness, so the bound
+  // starts at the event this control needs, however slowly the machine gets there.
+  const readiness = ["Type=notify", "NotifyAccess=all", `TimeoutStartSec=${TEST_HANG_MS}ms`];
+  const units: Units = { ...real, start: spec => real.start(spec.name === `${prefix}-cleanup`
+    ? { ...spec, properties: [...spec.properties ?? [], ...readiness] } : spec) };
   // This control's subject is a unit's real lifetime, so its clock is live.
   const clock = hostObservations(ownMemory(join(dir, "observations"), { clock: { kind: "live" } })).now;
   const printed: string[] = [], lines: string[] = [];
