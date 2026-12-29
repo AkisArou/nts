@@ -952,9 +952,11 @@ impl FuncBuilder<'_> {
                             .zip(self.snapshot.type_arguments.get(&other))
                             .is_some_and(|(one, other)| {
                                 one.len() == other.len()
-                                    && one.iter().zip(other).all(|(one, other)| {
-                                        self.sources.get(one).unwrap_or(one)
-                                            == self.sources.get(other).unwrap_or(other)
+                                    && self.sources.each_call().all(|sources| {
+                                        one.iter().zip(other).all(|(one, other)| {
+                                            sources.get(one).unwrap_or(one)
+                                                == sources.get(other).unwrap_or(other)
+                                        })
                                     })
                             })
                 });

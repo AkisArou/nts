@@ -264,15 +264,17 @@ pub(super) struct Representation<'a> {
 }
 
 impl Representation<'_> {
-    /// The type `parameter` was bound to, where the copy's name says so: a copy
-    /// is shared by every type that spells one name (`generics::suffix_of`),
-    /// and its body may ask of them only what they agree on.
-    ///
-    /// `None` for one held tagged: `number | undefined` and `boolean | null` are
-    /// one copy, and the tag says at each run which it is.
+    /// The source type when every call sharing this copy bound the same type.
+    /// A tagged parameter keeps its run-time type even with one source.
     pub(super) fn pinned(&self, parameter: TypeId) -> Option<TypeId> {
         let source = self.sources.get(&parameter).copied()?;
-        (source != parameter && !self.tags(parameter)).then_some(source)
+        (source != parameter
+            && !self.tags(parameter)
+            && self
+                .sources
+                .each_call()
+                .all(|types| types.get(&parameter) == Some(&source)))
+        .then_some(source)
     }
 
     /// Whether `ty` is a parameter this copy holds tagged.

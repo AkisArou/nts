@@ -124,6 +124,49 @@ export function spreads(n: number): string {
   return `${items.length} ${String(items[0])} ${String(items[1])} ${names.length} ${String(names[0])}`;
 }
 
+function uniqPresentFirst<T>(items: T[]): T[] {
+  return [...new Set(items)];
+}
+
+function uniqAbsentFirst<T>(items: T[]): T[] {
+  return [...new Set(items)];
+}
+
+export function spreadInBothCallOrders(n: number): string {
+  const present = ["a", "b", "a"];
+  const absent = [orNull(n), "a", null, orNull(n)];
+  const presentFirst = uniqPresentFirst<string>(present);
+  const absentSecond = uniqPresentFirst<string | null>(absent);
+  const absentFirst = uniqAbsentFirst<string | null>(absent);
+  const presentSecond = uniqAbsentFirst<string>(present);
+  return `${presentFirst.join()} ${absentSecond.length} ${String(absentSecond[0])} ${absentFirst.length} ${String(absentFirst[0])} ${presentSecond.join()}`;
+}
+
+function describeAbsences<T>(value: T): string {
+  return `${value === null} ${value === undefined} ${typeof value}`;
+}
+
+function passAbsences<T>(value: T): string {
+  return describeAbsences<T | null>(value) + describeAbsences<T | null>(null)
+    + describeAbsences<T | undefined>(value) + describeAbsences<T | undefined>(undefined);
+}
+
+function passArrayAndNull<T>(value: T): string {
+  return passAbsences<T | null>(value) + "/" + passAbsences<T[]>([value]);
+}
+
+export function nestedCopy(n: number): string {
+  return passArrayAndNull(orUndefined(n)) + "/" + passArrayAndNull(orNull(n));
+}
+
+export function directAbsences(n: number): string {
+  const value = orUndefined(n);
+  return describeAbsences<string | null | undefined>(value)
+    + describeAbsences<string | null | undefined>(null)
+    + describeAbsences<string | undefined>(value)
+    + describeAbsences<string | undefined>(undefined);
+}
+
 export function control(n: number): string {
   const items = [orUndefined(n), "a", orUndefined(n), "a"];
   const spreadOut = [...new Set(items)];

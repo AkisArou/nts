@@ -345,11 +345,19 @@ impl Sources {
         std::iter::once(&self.types).chain(&self.shared)
     }
 
-    /// Adds what `other` binds, which is for other parameters or in place of
-    /// these.
-    pub(super) fn absorb(&mut self, other: Self) {
+    /// Apply one concrete binding (for example a class whose fields are being
+    /// initialized) inside every call this copy answers.
+    pub(super) fn absorb_concrete(&mut self, other: Self) {
+        debug_assert!(other.shared.is_empty());
+        for types in &mut self.shared {
+            types.extend(
+                other
+                    .types
+                    .iter()
+                    .map(|(&parameter, &source)| (parameter, source)),
+            );
+        }
         self.types.extend(other.types);
-        self.shared.extend(other.shared);
     }
 
     fn answer(&mut self, other: Self) {
@@ -1027,8 +1035,8 @@ fn unify_through_a_union(
             && !disagreed
         {
             pinned.substitution.absorb(mine.substitution);
-            pinned.sources.absorb(mine.sources);
-            pinned.deferred.absorb(mine.deferred);
+            pinned.sources.absorb_concrete(mine.sources);
+            pinned.deferred.absorb_concrete(mine.deferred);
         }
     }
 }

@@ -91,26 +91,12 @@ pub(super) fn parts_within(
     copy: Option<&Representation<'_>>,
 ) -> Parts {
     if let Some(copy) = copy
-        && (copy.tags(ty) || copy.pinned(ty).is_some())
+        && (copy.tags(ty) || copy.sources.contains_key(&ty))
     {
-        let mut parts = Parts::default();
-        for source in copy.sources.every(ty) {
-            if source == ty {
-                parts.present.push(ty);
-                continue;
-            }
-            let given = parts_within(snapshot, source, None);
-            for present in given.present {
-                if !parts.present.contains(&present) {
-                    parts.present.push(present);
-                }
-            }
-            parts.null |= given.null;
-            parts.undefined |= given.undefined;
+        let sources = copy.sources.every(ty);
+        if copy.tags(ty) || sources.iter().any(|source| *source != ty) {
+            return parts_given(snapshot, ty, sources, copy.tags(ty));
         }
-        parts.null |= copy.tags(ty);
-        parts.undefined |= copy.tags(ty);
-        return parts;
     }
     let mut parts = Parts::default();
     match snapshot.types.get(ty.0 as usize).map(|record| &record.kind) {
@@ -125,24 +111,58 @@ pub(super) fn parts_within(
             }
         }
         Some(TypeKind::Intersection(members)) => {
-            let parameter = tested_parameter(snapshot, members);
-            let Some(parameter) =
-                parameter.filter(|parameter| copy.is_some_and(|copy| copy.contains_key(parameter)))
-            else {
-                parts.present.push(ty);
-                return parts;
-            };
-            parts = parts_within(snapshot, parameter, copy);
-            for test in members.iter().filter(|member| **member != parameter) {
-                let absence = absence_of_member(snapshot, *test);
-                parts.null &= absence == Some(Absence::Null);
-                parts.undefined &= absence == Some(Absence::Undefined);
-                if absence.is_some() {
-                    parts.present.clear();
-                }
+            if let Some(parameter) = tested_parameter(snapshot, members)
+                .filter(|parameter| copy.is_some_and(|copy| copy.contains_key(parameter)))
+            {
+                return parts_after_test(snapshot, members, parameter, copy);
             }
+            parts.present.push(ty);
         }
         _ => parts.present.push(ty),
+    }
+    parts
+}
+
+fn parts_given(
+    snapshot: &SemanticSnapshot,
+    ty: TypeId,
+    sources: Vec<TypeId>,
+    tagged: bool,
+) -> Parts {
+    let mut parts = Parts::default();
+    for source in sources {
+        if source == ty {
+            parts.present.push(ty);
+            continue;
+        }
+        let given = parts_within(snapshot, source, None);
+        for present in given.present {
+            if !parts.present.contains(&present) {
+                parts.present.push(present);
+            }
+        }
+        parts.null |= given.null;
+        parts.undefined |= given.undefined;
+    }
+    parts.null |= tagged;
+    parts.undefined |= tagged;
+    parts
+}
+
+fn parts_after_test(
+    snapshot: &SemanticSnapshot,
+    members: &[TypeId],
+    parameter: TypeId,
+    copy: Option<&Representation<'_>>,
+) -> Parts {
+    let mut parts = parts_within(snapshot, parameter, copy);
+    for test in members.iter().filter(|member| **member != parameter) {
+        let absence = absence_of_member(snapshot, *test);
+        parts.null &= absence == Some(Absence::Null);
+        parts.undefined &= absence == Some(Absence::Undefined);
+        if absence.is_some() {
+            parts.present.clear();
+        }
     }
     parts
 }

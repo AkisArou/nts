@@ -287,7 +287,7 @@ impl FuncBuilder<'_> {
         };
         let outer = (self.substitution.clone(), self.sources.clone());
         self.substitution.absorb(instance.substitution);
-        self.sources.absorb(instance.sources);
+        self.sources.absorb_concrete(instance.sources);
         let result = lower(self);
         (self.substitution, self.sources) = outer;
         result
