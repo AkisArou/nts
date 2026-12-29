@@ -135,6 +135,12 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
                     "get" | "has" | "delete" | "add" => format!("{init} return a.{member}(1);"),
                     "set" => format!("{init} return a.set(1, 3).size;"),
                     "clear" => format!("{init} a.clear(); return a.size;"),
+                    "union" | "intersection" | "difference" | "symmetricDifference" => {
+                        format!("{init} return a.{member}(new Set([1, 2])).size;")
+                    }
+                    "isSubsetOf" | "isSupersetOf" | "isDisjointFrom" => {
+                        format!("{init} return a.{member}(new Set([1, 2]));")
+                    }
                     "forEach" => {
                         format!("{init} let n = 0; a.forEach(v => {{ n += v; }}); return n;")
                     }

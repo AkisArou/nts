@@ -161,7 +161,7 @@ The marks are features, not tests. The measured state is in `results/`
 | `number`, `boolean`, `string`, `symbol`, `null`, `undefined` | compiled | `null` and `undefined` are two values |
 | `bigint` | partly | exact to 128 bits, then stops by name ([numbers.md](numbers.md#bigint)) |
 | arrays, tuples, objects | compiled | |
-| `Map`, `Set` | partly | built from anything `for...of` walks; walked by `for...of`, `forEach` and `Array.from` |
+| `Map`, `Set` | partly | built from anything `for...of` walks; walked by `for...of`, `forEach` and `Array.from`; the set operations (`union` and its family) take a `Set` or a `Map` |
 | `ArrayBuffer`, including resizable and transferable; `DataView` | compiled | |
 | typed arrays | partly | the eight numeric kinds; `Uint8ClampedArray`, `Float16Array`, `BigInt64Array` and `BigUint64Array` are not provided |
 | `Date` | partly | the time value only: `new Date(ms)`, `getTime`, `valueOf` |

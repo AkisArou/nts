@@ -940,6 +940,10 @@ impl FuncBuilder<'_> {
             ));
         }
 
+        if !is_a_map && let Some(done) = self.lower_set_operation(id, receiver, &name, arguments) {
+            return done;
+        }
+
         // (runtime function, arguments after the receiver, result)
         let Some(method) = TableMethod::select(&name, is_a_map) else {
             return Err(self.unsupported(
