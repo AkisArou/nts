@@ -72,9 +72,9 @@ const SABOTAGES: &[Sabotage] = &[
     },
     Sabotage {
         suite: "erased",
-        function: "nts_promise_value",
-        pattern: "return nts_value_load(&promise->value);",
-        replacement: "return nts_value_of_number(nts_value_number(nts_value_load(&promise->value)));",
+        function: "nts_promise_said",
+        pattern: "NtsValue value = nts_value_load(&promise->value);",
+        replacement: "NtsValue value = nts_value_of_number(nts_value_number(nts_value_load(&promise->value)));",
         guards: "that the reader reports the tag it was given",
     },
     Sabotage {

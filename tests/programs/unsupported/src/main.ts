@@ -151,20 +151,22 @@ export function inWithAComputedKey(n: number): number {
 // every call. `tests/programs/overloads` covers it. The `void` stayed, because
 // nothing else here is one and because the caller below still needs it.
 
-// `Object.values` over a type with an optional property.
+// The keys of an object whose deleted property is not the last of its type.
 //
-// Which keys an object has is read from the object, so `Object.keys` left this
-// file for `tests/programs/an-object-keeps-its-own-keys-through-an-interface`.
-// The values are another question: `maybe` may be written `undefined`, and
-// TypeScript types the values `number[]`, whose elements cannot hold it.
+// Which keys an object has is read from the object, so an optional property
+// alone left this file for
+// `tests/programs/an-object-keeps-its-own-keys-through-an-interface`. Their
+// order is the type's: a property deleted and written again goes last in
+// JavaScript, and nothing records that it was.
 interface Sparse {
+  gone?: number;
   keep: number;
-  maybe?: number;
 }
 
-export function valuesOfAnOptional(n: number): number {
-  const sparse: Sparse = { keep: n };
-  return Object.values(sparse).length;
+export function keysAfterADelete(n: number): number {
+  const sparse: Sparse = { gone: n, keep: n };
+  delete sparse.gone;
+  return Object.keys(sparse).length;
 }
 
 // An **ambient** class's overloaded method. Two declarations, neither with a

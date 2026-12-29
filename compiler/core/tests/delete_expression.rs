@@ -143,14 +143,14 @@ fn nothing_in_the_fixture_is_refused() {
     );
 }
 
-/// `Object.values` over a type with an optional property is refused by name.
+/// `Object.keys` of an object whose deleted property is not its type's last is
+/// refused by name.
 ///
-/// This is what makes `delete` sound rather than a wrong answer: an `Object`
-/// static reports what an object *has*, and the deleted property's slot still
-/// exists. Its keys are read from the object; its values are typed without the
-/// `undefined` the property may hold, which the array of them has no room for.
+/// This is what makes `delete` sound rather than a wrong answer: the keys an
+/// object *has* are read from it, in its type's order, and a property written
+/// again after a `delete` goes last.
 #[test]
-fn object_values_refuse_an_optional_property_their_type_cannot_hold() {
+fn object_statics_refuse_a_deleted_property_with_one_after_it() {
     let lowered = lowered("unsupported");
     let reasons: Vec<&str> = lowered
         .diagnostics
@@ -160,7 +160,7 @@ fn object_values_refuse_an_optional_property_their_type_cannot_hold() {
     assert!(
         reasons
             .iter()
-            .any(|reason| reason.contains("the optional property `maybe` in `Object.values`")),
+            .any(|reason| reason.contains("the property `gone`, which the program deletes")),
         "the refusal names the property: {reasons:?}",
     );
 }
