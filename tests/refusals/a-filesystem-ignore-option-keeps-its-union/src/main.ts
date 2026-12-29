@@ -1,4 +1,8 @@
-// expect: a property `ignore` of unrepresentable type
+// expect: emit-c --napi -> calls exports.subject(1) === 4
+// control: exports.control(1) === 4
+//
+// **FIXED, kept as a guard.** The `ignore` property was refused ("a property
+// `ignore` of unrepresentable type"); main 3fb8d3c5dfbf compiles it.
 //
 // Node26 migration work-list finding: fs.cp and fs.watch are implemented,
 // but normalizeCpOptions/watch read the full IgnorePattern union. On pin
