@@ -163,7 +163,7 @@ impl Incidences {
                     }
                     OpKind::Call { callee, args, .. } => {
                         if let Some(arg) =
-                            super::callback_slot_argument(callee).and_then(|pos| args.get(pos))
+                            super::callbacks::slot_argument(callee).and_then(|pos| args.get(pos))
                             && let OpKind::DispatchSlot(slot) = func.value(*arg).kind
                         {
                             domains.include(

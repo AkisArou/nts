@@ -1,9 +1,10 @@
 //! Void callback entries, only for layouts reaching a timer/reaction reader.
-pub use nts_core::hir::native_dispatch::callback_slot_argument as slot_argument;
-use nts_core::hir::{Func, HirType, Layout, ManagedType, OpKind, Program, ValueId};
+use nts_core::hir::native_dispatch::callbacks;
+pub use nts_core::hir::native_dispatch::callbacks::slot_argument;
+use nts_core::hir::{Func, HirType, Layout, Program};
 use nts_semantic_schema::Origin;
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub struct Adapter<'a> {
@@ -41,13 +42,8 @@ pub struct Callbacks<'a> {
 impl<'a> Callbacks<'a> {
     #[must_use]
     pub fn new(program: &'a Program) -> Self {
-        let functions: FxHashMap<_, _> = program
-            .funcs
-            .iter()
-            .map(|function| (function.name.as_str(), function))
-            .collect();
-        let (children, roots) = callback_roots(program);
-        let (columns, raw_span) = callback_columns(program, &roots);
+        let reached = callbacks::Callbacks::of(program);
+        let (columns, raw_span) = callback_columns(program, &reached.slots);
         let mut result = Self {
             columns,
             raw_span,
@@ -56,30 +52,14 @@ impl<'a> Callbacks<'a> {
             errors: Vec::new(),
             rows: FxHashMap::default(),
         };
-        let mut seen = FxHashSet::default();
         let mut identities = FxHashMap::<(&str, bool), usize>::default();
-        let mut roots: Vec<_> = roots
-            .into_iter()
-            .flat_map(|(slot, roots)| roots.into_iter().map(move |root| (slot, root)))
-            .collect();
-        roots.sort_unstable_by_key(|&(slot, at)| (slot, program.layouts[at].name.as_str()));
-        let mut pending = VecDeque::from(roots);
-        while let Some((slot, at)) = pending.pop_front() {
-            if !seen.insert((slot, at)) {
-                continue;
-            }
-            pending.extend(children[at].iter().map(|child| (slot, *child)));
-            let layout = &program.layouts[at];
+        for &callback in &reached.bodies {
+            let callbacks::Callback {
+                slot,
+                layout,
+                function,
+            } = callback;
             let Some(column) = result.column(slot) else {
-                continue;
-            };
-            let Some(function) = layout
-                .methods
-                .get(&slot)
-                .map(String::as_str)
-                .and_then(|name| functions.get(name))
-                .copied()
-            else {
                 continue;
             };
             if function.params.len() == 1 && function.return_type == HirType::Void {
@@ -90,7 +70,10 @@ impl<'a> Callbacks<'a> {
                     .insert(column, Binding::Direct(function));
                 continue;
             }
-            let Some((called, uniform)) = omitted_call(program, layout, function, &functions)
+            let Some(callbacks::Entry {
+                function: called,
+                uniform,
+            }) = reached.entry(callback)
             else {
                 result.errors.push((
                     function.origin.clone(),
@@ -221,31 +204,10 @@ impl<'a> Callbacks<'a> {
     }
 }
 
-fn callback_type(function: &Func, mut value: ValueId) -> Option<nts_semantic_schema::TypeId> {
-    let mut seen = FxHashSet::default();
-    while seen.insert(value) {
-        let op = function.value(value);
-        if let HirType::Managed(ManagedType::Object(ty)) = op.ty {
-            return Some(ty);
-        }
-        if let OpKind::Erase {
-            value: original, ..
-        } = op.kind
-        {
-            value = original;
-        } else {
-            return None;
-        }
-    }
-    None
-}
-
-type Roots = BTreeMap<u32, BTreeSet<usize>>;
-
-fn callback_columns(program: &Program, roots: &Roots) -> (BTreeMap<u32, u32>, usize) {
+fn callback_columns(program: &Program, slots: &BTreeSet<u32>) -> (BTreeMap<u32, u32>, usize) {
     if let Some(plan) = &program.native_dispatch {
-        let columns = roots
-            .keys()
+        let columns = slots
+            .iter()
             .filter_map(|&slot| plan.callback_column(slot).map(|column| (slot, column)))
             .collect();
         return (columns, 0);
@@ -258,8 +220,8 @@ fn callback_columns(program: &Program, roots: &Roots) -> (BTreeMap<u32, u32>, us
         .map(Layout::raw_method_span)
         .max()
         .unwrap_or(0);
-    let columns: BTreeMap<_, _> = roots
-        .keys()
+    let columns: BTreeMap<_, _> = slots
+        .iter()
         .enumerate()
         .filter_map(|(at, &slot)| {
             let column = u32::try_from(width.checked_add(at)?).ok()?;
@@ -270,71 +232,4 @@ fn callback_columns(program: &Program, roots: &Roots) -> (BTreeMap<u32, u32>, us
         .last_key_value()
         .map_or(0, |(_, &column)| column as usize + 1);
     (columns, span)
-}
-
-fn callback_roots(program: &Program) -> (Vec<Vec<usize>>, Roots) {
-    let by_type: FxHashMap<_, _> = program
-        .layouts
-        .iter()
-        .enumerate()
-        .flat_map(|(at, layout)| layout.types.iter().map(move |ty| (*ty, at)))
-        .collect();
-    let mut children = vec![Vec::new(); program.layouts.len()];
-    for (at, layout) in program.layouts.iter().enumerate() {
-        for base in layout.base.iter().chain(&layout.interfaces) {
-            if let Some(parent) = by_type.get(base) {
-                children[*parent].push(at);
-            }
-        }
-    }
-    for children in &mut children {
-        children.sort_unstable_by_key(|&at| program.layouts[at].name.as_str());
-    }
-    let mut roots = BTreeMap::<u32, BTreeSet<usize>>::new();
-    for function in &program.funcs {
-        for value in function.blocks.iter().flat_map(|block| &block.ops) {
-            let pair = match &function.value(*value).kind {
-                OpKind::PromiseSubscribe { reaction, slot, .. } => Some((*reaction, *slot)),
-                OpKind::Call { callee, args, .. } => slot_argument(callee).and_then(|at| {
-                    let slot = args.get(at)?;
-                    let OpKind::DispatchSlot(slot) = function.value(*slot).kind else {
-                        return None;
-                    };
-                    Some((*args.first()?, slot))
-                }),
-                _ => None,
-            };
-            if let Some((callback, slot)) = pair {
-                let ty = callback_type(function, callback);
-                if let Some(at) = ty.and_then(|ty| by_type.get(&ty)) {
-                    roots.entry(slot).or_default().insert(*at);
-                }
-            }
-        }
-    }
-    (children, roots)
-}
-
-fn omitted_call<'a>(
-    program: &Program,
-    layout: &Layout,
-    function: &'a Func,
-    functions: &FxHashMap<&str, &'a Func>,
-) -> Option<(&'a Func, bool)> {
-    if function.params.len() == 1 {
-        return Some((function, false));
-    }
-    let entry = program
-        .erased_call_slot
-        .and_then(|slot| layout.methods.get(&slot))
-        .map(String::as_str)
-        .and_then(|name| functions.get(name))
-        .copied()?;
-    (entry.return_type == HirType::Erased
-        && entry
-            .params
-            .iter()
-            .skip(1)
-            .all(|param| param.ty == HirType::Erased))
-    .then_some((entry, true))
 }

@@ -12,6 +12,7 @@ use super::{Callee, Func, HirType, Layout, ManagedType, OpKind, Program};
 
 use colour::Incidences;
 
+pub mod callbacks;
 mod colour;
 
 mod default_getters;
@@ -156,19 +157,6 @@ impl Program {
 
 type Rows = Vec<Vec<Option<String>>>;
 type LayoutRows = BTreeMap<String, Option<usize>>;
-
-/// The slot argument of helpers that invoke a timer or job with a void ABI.
-#[must_use]
-pub fn callback_slot_argument(callee: &Callee) -> Option<usize> {
-    match callee {
-        Callee::External(name)
-            if matches!(name.as_str(), "nts_set_timeout" | "nts_enqueue_job") =>
-        {
-            Some(1)
-        }
-        _ => None,
-    }
-}
 
 fn intern_rows(
     program: &Program,
@@ -336,6 +324,16 @@ fn omitted_bodies(program: &Program, table: &NativeDispatch) -> FxHashSet<String
             .then_some(func.name.as_str())
     }));
     pending.extend(program.printing_functions());
+    // What a host's void entry calls: a closure that takes parameters is
+    // reached through its uniform body, which no dispatch need read.
+    let callbacks = callbacks::Callbacks::of(program);
+    pending.extend(
+        callbacks
+            .bodies
+            .iter()
+            .filter_map(|&callback| callbacks.entry(callback))
+            .map(|entry| entry.function.name.as_str()),
+    );
     let kept = follow_calls(program, &by_name, &layouts, pending);
     candidates
         .difference(&kept)

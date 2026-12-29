@@ -25,11 +25,121 @@ public final class NtsLocaleCase {
     };
 
     public static String lower(String s, double casing) {
-        return s.toLowerCase(LOCALES[(int) casing]);
+        return paired(withSigmas(s).toLowerCase(LOCALES[(int) casing]), false);
     }
 
     public static String upper(String s, double casing) {
-        return (int) casing == GREEK ? greekUpper(s) : s.toUpperCase(LOCALES[(int) casing]);
+        switch ((int) casing) {
+            case GREEK: return paired(greekUpper(s), true);
+            case LITHUANIAN: return paired(withoutDots(s).toUpperCase(LOCALES[LITHUANIAN]), true);
+            default: return paired(s.toUpperCase(LOCALES[(int) casing]), true);
+        }
+    }
+
+    /**
+     * The case pairs Unicode 16 and 17 added -- the first capital, the first
+     * small letter, how many -- which JDK 21 and its Unicode 15 lack. A JDK
+     * that has them leaves nothing here to map.
+     */
+    private static final int[][] PAIRS = {
+        {0x1c89, 0x1c8a, 1}, {0xa7cb, 0x0264, 1}, {0xa7cc, 0xa7cd, 1}, {0xa7ce, 0xa7cf, 1},
+        {0xa7d2, 0xa7d3, 1}, {0xa7d4, 0xa7d5, 1}, {0xa7da, 0xa7db, 1}, {0xa7dc, 0x019b, 1},
+        {0x10d50, 0x10d70, 22}, {0x16ea0, 0x16ebb, 25},
+    };
+
+    private static int pair(int c, boolean upper) {
+        for (int[] run : PAIRS) {
+            int at = c - run[upper ? 1 : 0];
+            if (at >= 0 && at < run[2]) { return run[upper ? 0 : 1] + at; }
+        }
+        return c;
+    }
+
+    private static String paired(String s, boolean upper) {
+        StringBuilder out = null;
+        for (int at = 0; at < s.length(); at++) {
+            char unit = s.charAt(at);
+            if (unit < 0x019b) { continue; }
+            int c = s.codePointAt(at);
+            int other = pair(c, upper);
+            if (other != c) {
+                if (out == null) { out = new StringBuilder(s); }
+                // One unit for one, and two for two: a pair is of one plane.
+                out.setCharAt(at, Character.isBmpCodePoint(other) ? (char) other : Character.highSurrogate(other));
+                if (!Character.isBmpCodePoint(other)) { out.setCharAt(at + 1, Character.lowSurrogate(other)); }
+            }
+            at += Character.charCount(c) - 1;
+        }
+        return out == null ? s : out.toString();
+    }
+
+    /**
+     * Each capital sigma as the small one its place takes: final after a cased
+     * letter and before none (Final_Sigma). The JDK asks an older table which
+     * letters are cased.
+     */
+    private static String withSigmas(String s) {
+        int at = s.indexOf('\u03a3');
+        if (at < 0) { return s; }
+        StringBuilder out = new StringBuilder(s);
+        for (; at >= 0; at = s.indexOf('\u03a3', at + 1)) {
+            out.setCharAt(at, casedPrecedes(s, at) && !casedFollows(s, at + 1) ? '\u03c2' : '\u03c3');
+        }
+        return out.toString();
+    }
+
+    private static boolean casedPrecedes(String s, int at) {
+        while (at > 0) {
+            int c = s.codePointBefore(at);
+            if (!isCaseIgnorable(c)) { return isCased(c); }
+            at -= Character.charCount(c);
+        }
+        return false;
+    }
+
+    /**
+     * Lithuanian's uppercase drops the dot written after a letter that has one
+     * of its own (SpecialCasing.txt's After_Soft_Dotted). The JDK knows the
+     * ones Lithuanian writes; these are the rest of Unicode's Soft_Dotted.
+     */
+    private static String withoutDots(String s) {
+        if (s.indexOf('\u0307') < 0) { return s; }
+        StringBuilder out = new StringBuilder(s.length());
+        boolean dotted = false;
+        for (int at = 0; at < s.length(); at += Character.charCount(s.codePointAt(at))) {
+            int c = s.codePointAt(at);
+            if (dotted && c == 0x0307) { continue; }
+            // A mark that is not written above leaves the letter's dot next.
+            dotted = otherSoftDotted(c) || (dotted && besideTheDot(c));
+            out.appendCodePoint(c);
+        }
+        return out.toString();
+    }
+
+    private static boolean otherSoftDotted(int c) {
+        if (c >= 0x1d400 && c < 0x1d6a4) {
+            // Mathematical italic, bold, script and the rest: `a` to `z` every
+            // 52, with `i` and `j` the ninth and tenth.
+            int letter = (c - 0x1d400) % 52;
+            return letter == 34 || letter == 35;
+        }
+        switch (c) {
+            case 0x0249: case 0x029d: case 0x02b2: case 0x03f3: case 0x1d62: case 0x1d96: case 0x1da4:
+            case 0x1da8: case 0x2071: case 0x2148: case 0x2149: case 0x2c7c: case 0x1df1a: case 0x1e04c:
+            case 0x1e04d: case 0x1e068:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** Whether `c` is a mark of a class other than U+0307's: normalizing orders the two. */
+    private static boolean besideTheDot(int c) {
+        if (Character.getType(c) != Character.NON_SPACING_MARK) { return false; }
+        String mark = Normalizer.normalize(new String(Character.toChars(c)), Normalizer.Form.NFD);
+        return mark.length() == Character.charCount(c)
+            && (!Normalizer.isNormalized("\u0307" + mark, Normalizer.Form.NFD)
+                || !Normalizer.isNormalized(mark + "\u0307", Normalizer.Form.NFD));
     }
 
     /** The casing of a tag, or -1 for one that is not well formed. */
@@ -237,7 +347,10 @@ public final class NtsLocaleCase {
     }
 
     private static boolean isCased(int c) {
-        return Character.isUpperCase(c) || Character.isLowerCase(c) || Character.isTitleCase(c);
+        // A letter without case since Unicode 17, a small one to the JDK.
+        if (c == 0x0295) { return false; }
+        return Character.isUpperCase(c) || Character.isLowerCase(c) || Character.isTitleCase(c)
+            || pair(c, true) != c || pair(c, false) != c;
     }
 
     private static boolean casedFollows(String s, int at) {

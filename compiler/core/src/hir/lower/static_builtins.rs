@@ -711,7 +711,7 @@ impl FuncBuilder<'_> {
         });
         self.switch_to(throwing);
         let text = HirType::Managed(ManagedType::String);
-        let mut said = |this: &mut Self, words: &str| {
+        let said = |this: &mut Self, words: &str| {
             this.push(
                 OpKind::ConstString(words.into()),
                 text.clone(),
