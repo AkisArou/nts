@@ -271,25 +271,91 @@ impl FuncBuilder<'_> {
     /// was written (`x = new Square(n)` into a `Shape`), so the edges into a
     /// join can carry subtypes of it and only the storage is every one of
     /// them. A name bound to its cell carries the cell, whatever the cell
-    /// holds. Anything else is the entering edge's own type, as it always was;
-    /// for an evolving local without a storage, the edges that reach the join
-    /// later are held to it once the construct is lowered
-    /// ([`Self::refuse_disagreeing_edges`]).
+    /// holds.
+    ///
+    /// An object's exact class holds past the join only where every value that
+    /// reaches it has that class: the entering one, and each the construct
+    /// writes ([`Self::writes_only`]). A loop that only ever rebuilds a
+    /// `Square` keeps it, and its direct calls with it. Otherwise the join is
+    /// at the type the binding is declared with ([`Self::declared_object`]),
+    /// for the reason [`Self::merged_type`] opens with. `let s: Shape = new
+    /// Square(n); for (...) s = new Circle(n)` typed the header by the entering
+    /// edge alone, and called `Square#area` on the circle; two closure literals
+    /// called the first one's body on the second one's captures.
+    ///
+    /// Anything else is the entering edge's own type; for an evolving local
+    /// without a storage, the edges that reach the join later are held to it
+    /// once the construct is lowered ([`Self::refuse_disagreeing_edges`]).
     pub(super) fn carried_type(
         &mut self,
         id: NodeId,
         symbol: u32,
         edge: HirType,
     ) -> Result<HirType, Diagnostic> {
-        if self.cell_of(symbol).is_none()
-            && let Some(storage) = self.evolving_storage(symbol)
-        {
+        if self.cell_of(symbol).is_some() {
+            return Ok(edge);
+        }
+        if let Some(storage) = self.evolving_storage(symbol) {
             if let HirType::Managed(ManagedType::Object(at)) = storage {
                 self.layout_of(id, at)?;
             }
             return Ok(storage);
         }
-        Ok(edge)
+        if !matches!(edge, HirType::Managed(ManagedType::Object(_))) || self.is_evolving(symbol) {
+            return Ok(edge);
+        }
+        match self.declared_object(id, symbol) {
+            Some(declared) if declared != edge && !self.writes_only(id, symbol, &edge) => {
+                Ok(declared)
+            }
+            _ => Ok(edge),
+        }
+    }
+
+    /// Whether every value the loop, `switch` or labelled statement at `root`
+    /// writes to `symbol` is of type `held`, by the checker's type of what is
+    /// written.
+    ///
+    /// Asked before the construct is lowered, since its body's calls are chosen
+    /// by the type of the name they go through. A write whose value has no node
+    /// of its own (a pattern's, a loop head's) answers no, and so does finding
+    /// no write: the one that made the name carried is then somewhere this does
+    /// not look, as a named callback's is.
+    fn writes_only(&self, root: NodeId, symbol: u32, held: &HirType) -> bool {
+        let mut found = false;
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            pending.extend(&self.node(node).children);
+            let loop_target = matches!(
+                self.kind_of(node),
+                Some(syntax::FOR_OF_STATEMENT | syntax::FOR_IN_STATEMENT)
+            )
+            .then(|| {
+                self.children(node)
+                    .into_iter()
+                    .find(|part| self.kind_of(*part) != Some(syntax::AWAIT_KEYWORD))
+            })
+            .flatten();
+            let Some(target) = self.written_target(node).or(loop_target) else {
+                continue;
+            };
+            let mut names = Vec::new();
+            self.target_names(target, &mut names);
+            if !names.contains(&symbol) {
+                continue;
+            }
+            found = true;
+            let written = self
+                .assigned_value(target)
+                .filter(|_| {
+                    self.kind_of(self.through_parentheses(target)) == Some(syntax::IDENTIFIER)
+                })
+                .and_then(|value| self.type_of(value));
+            if written.as_ref() != Some(held) {
+                return false;
+            }
+        }
+        found
     }
 
     /// Refuse the loop or `switch` at `id` if an edge into one of `joins`
@@ -417,26 +483,6 @@ impl FuncBuilder<'_> {
         ) {
             return then_ty;
         }
-        // From the binding's *declaration node* rather than from
-        // `SymbolRecord::ty`, which the checker leaves empty for an ordinary
-        // local. `let f: Mapper = ...` writes the type on the declaration, and
-        // that node is what `declarations` points at.
-        let declared = self
-            .snapshot
-            .symbols
-            .get(symbol as usize)
-            .and_then(|record| {
-                record.ty.or_else(|| {
-                    record
-                        .declarations
-                        .first()
-                        .and_then(|at| self.snapshot.node_types.get(at).copied())
-                })
-            })
-            .and_then(|ty| self.represent(ty));
-        let Some(declared @ HirType::Managed(ManagedType::Object(at))) = declared else {
-            return then_ty;
-        };
         // Whenever it resolves, not only when it differs from both arms. An
         // `else if` nests a merge inside a merge, so the outer one sees the
         // inner merge's parameter -- already the declared type -- on one side
@@ -444,17 +490,32 @@ impl FuncBuilder<'_> {
         // "nothing to do" then took the *other* arm's concrete type and put the
         // bug back one level out: `threeWays` answered as though the first
         // branch had been taken, whichever it was.
-        //
-        // And the type has to have a layout, because a merge is the *first*
-        // place this one is used as a value: a signature is written on a
-        // declaration and never allocated, so nothing else would ask for one,
-        // and a backend handed a type id with no layout declines the whole
-        // function. The old answer is kept where it cannot be had -- a decline
-        // is not an improvement on an imprecise type.
-        if self.layout_of(id, at).is_err() {
-            return then_ty;
-        }
-        declared
+        self.declared_object(id, symbol).unwrap_or(then_ty)
+    }
+
+    /// The object type `symbol`'s binding is declared with, where it has one a
+    /// value can be held at: what every value the name is given is one of, so
+    /// what a join of them is typed as.
+    ///
+    /// The type has to have a layout, because a join is the *first* place this
+    /// one is used as a value: a signature is written on a declaration and
+    /// never allocated, so nothing else would ask for one, and a backend handed
+    /// a type id with no layout declines the whole function.
+    pub(super) fn declared_object(&mut self, id: NodeId, symbol: u32) -> Option<HirType> {
+        // From the binding's *declaration node* rather than from
+        // `SymbolRecord::ty`, which the checker leaves empty for an ordinary
+        // local. `let f: Mapper = ...` writes the type on the declaration, and
+        // that node is what `declarations` points at.
+        let record = self.snapshot.symbols.get(symbol as usize)?;
+        let ty = record.ty.or_else(|| {
+            let declaration = record.declarations.first()?;
+            self.snapshot.node_types.get(declaration).copied()
+        })?;
+        let declared = self.represent(ty)?;
+        let HirType::Managed(ManagedType::Object(at)) = declared else {
+            return None;
+        };
+        self.layout_of(id, at).is_ok().then_some(declared)
     }
 
     /// `first || second`, or `first && second`, over two booleans.

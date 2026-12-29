@@ -325,7 +325,18 @@ impl FuncBuilder<'_> {
             }
             return cell;
         }
-        let ty = self.values[value.0 as usize].ty.clone();
+        // An object at the type its binding is declared with, which is what
+        // every capture reads the cell at (`cell_holds`): the value is only the
+        // first of those the cell is given, and a call through a cell typed by
+        // it ran `Square#area` on whatever a closure had stored since. A
+        // closure keeps its own class, which is what `cell_holds` answers.
+        let ty = match self.values[value.0 as usize].ty.clone() {
+            HirType::Managed(ManagedType::Object(held)) if !crate::hir::is_closure_type(held) => {
+                self.declared_object(at, symbol)
+                    .unwrap_or(HirType::Managed(ManagedType::Object(held)))
+            }
+            held => held,
+        };
         let origin = self.origin(at);
         let cell_ty = HirType::Managed(ManagedType::Object(cell_type(index)));
         self.layouts.push(self.cell_layout(index, ty));

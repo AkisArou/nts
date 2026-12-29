@@ -1,17 +1,13 @@
-// **A closure binding reassigned inside a loop calls its first literal's
-// body.** `reader` starts as `() => n` and each round assigns `() => xs.length
-// + xs[0]!`, which captures that round's array. Node answers 4 (the last
-// round's `[2, n]` has length 2 and first element 2). C calls the first
-// literal's body on the loop literal's environment and reads the array's
-// pointer as `n`: it answers a denormal such as 4.6e-310. Only the first
-// literal's closure has a dispatch table, so the call is devirtualized to it.
-// LLVM answers the same way (`-llvm` twin); the JVM declines the binding
-// (tests/refusals/a-closure-reassigned-across-a-loop). #1826.
+// **Fixed, and kept as a guard:** a closure binding reassigned inside a loop
+// called its first literal's body. `reader` starts as `() => n` and each round
+// assigns `() => xs.length + xs[0]!`, which captures that round's array. Node
+// answers 4 (the last round's `[2, n]` has length 2 and first element 2). The
+// loop's join was typed as the first literal's own class, so C and LLVM read
+// the array's pointer as `n` and answered a denormal such as 4.6e-310, and the
+// JVM declined the store. The join is at the binding's declared type now
+// (`hir/lower/branch_values.rs`, `carried_type`). #1826.
 //
-// The control, tests/programs/a-closure-reassigned-across-a-loop-control,
-// declares the binding without a closure initializer, so it only ever holds
-// the loop's literal, and agrees on every backend. Pre-existing on main
-// 79fdb41b18. Found by #1126's route probe for a returned closure.
+// The other joins are tests/programs/a-closure-reassigned-across-a-loop.
 
 function readsTheLastRound(n: number): number {
   let reader = (): number => n;
