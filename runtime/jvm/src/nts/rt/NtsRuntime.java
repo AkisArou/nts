@@ -2235,6 +2235,9 @@ public final class NtsRuntime {
     public static boolean arrayHoleAt(Object[] a, double index) {
         return NtsArrays.holeAt(a, a.length, index);
     }
+    public static double arrayPresentFrom(Object[] a, double index, double step) {
+        return NtsArrays.presentFrom(a, a.length, index, step);
+    }
     public static void arrayHoleChecked(Object[] a, double index) {
         NtsArrays.holeChecked(a, a.length, index);
     }

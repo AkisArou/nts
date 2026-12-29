@@ -12,14 +12,17 @@
 //! - [`AT`], in the walks that visit only the elements an array has
 //!   (`forEach`, `some`, `every`, `filter`, `map`, `reduce`, `indexOf`): a hole
 //!   is none, and neither is an index a callback left past the end;
-//! - [`PUT`], where `map` keeps the hole in its result;
+//! - [`FROM`], where a `reduce` with no seed looks for its first element;
+//! - [`KEPT`], where `map` passes over one, which `widened_arrays` makes the
+//!   hole in the result ([`PUT`]) or, for a result that cannot say it has one,
+//!   the stop;
 //! - [`CHECKED`] and [`DENSE`], which stop by name where the operation has no
-//!   answer for a missing element: `map` into elements of another kind, a
-//!   `reduce` that starts from one, a `sort`;
+//!   answer for a missing element: `map` into references or into an array a
+//!   host reads, a `sort`;
 //! - [`FILLED`], after a copy made by iterating, whose holes are `undefined`.
 //!
 //! In a program that makes no hole in such an array, [`AT`] is the comparison
-//! with the length alone, the other marks fold away, and its reads compile as
+//! with the length alone, [`FROM`] is the index it is given, the other marks fold away, and its reads compile as
 //! they did before holes existed. In one
 //! that does, each element read on a native backend drops the mark, so that
 //! storing what was read stores an `undefined`; the JVM's reads do that
@@ -34,6 +37,12 @@ use rustc_hash::FxHashMap;
 pub(in crate::hir) const MADE: &str = "nts_array_holes_made_value";
 pub(in crate::hir) const AT: &str = "nts_array_hole_at_value";
 pub(in crate::hir) const PUT: &str = "nts_array_hole_put_value";
+/// The lowering's mark: `map`'s result, its receiver and the index the receiver
+/// has no element at. `hir::widened_arrays` leaves none.
+pub(in crate::hir) const KEPT: &str = "nts_array_hole_kept";
+/// The first index from one on, by a step of one either way, that an array has
+/// an element at, or its length.
+pub(in crate::hir) const FROM: &str = "nts_array_present_from_value";
 pub(in crate::hir) const CHECKED: &str = "nts_array_hole_checked_value";
 pub(in crate::hir) const DENSE: &str = "nts_array_dense_value";
 pub(in crate::hir) const FILLED: &str = "nts_array_holes_filled_value";
@@ -61,7 +70,7 @@ pub(super) fn settle(program: &mut Program) {
 
 /// Remove [`MADE`] from an array whose every read follows a store to its slot,
 /// as `new Array(n)` filled by the loop below it: no hole of it is ever seen.
-fn drop_unseen(func: &mut Func) {
+pub(in crate::hir) fn drop_unseen(func: &mut Func) {
     let made: Vec<(usize, ValueId, ValueId)> = func
         .blocks
         .iter()
@@ -99,7 +108,7 @@ fn drop_unseen(func: &mut Func) {
     }
 }
 
-fn makes_holes(func: &Func) -> bool {
+pub(in crate::hir) fn makes_holes(func: &Func) -> bool {
     marks(func)
         .any(|(name, args)| name == MADE || name == GROWS && !super::holey::shrinks(func, args))
 }
@@ -133,6 +142,7 @@ fn marks(func: &Func) -> impl Iterator<Item = (&str, &[ValueId])> {
 }
 
 fn fold_marks(func: &mut Func) {
+    let mut started: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for block in 0..func.blocks.len() {
         let ops = std::mem::take(&mut func.blocks[block].ops);
         let mut placed = Vec::with_capacity(ops.len());
@@ -151,6 +161,10 @@ fn fold_marks(func: &mut Func) {
                         rhs: length,
                     };
                 }
+                Some((FROM, args)) => {
+                    started.insert(id, args[1]);
+                    continue;
+                }
                 Some((PUT | DENSE | FILLED, _)) => continue,
                 _ => {}
             }
@@ -158,6 +172,7 @@ fn fold_marks(func: &mut Func) {
         }
         func.blocks[block].ops = placed;
     }
+    super::holey::substitute(func, &started, |_| true);
 }
 
 /// Every element read of an erased array, followed by the read that drops a

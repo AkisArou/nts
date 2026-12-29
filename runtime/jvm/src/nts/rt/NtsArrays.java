@@ -129,6 +129,12 @@ final class NtsArrays {
     static boolean holeAt(Object[] items, int length, double index) {
         return index >= length || items[(int) index] == null;
     }
+    static double presentFrom(Object[] items, int length, double index, double step) {
+        for (int i = (int) index, by = (int) step; i >= 0 && i < length; i += by) {
+            if (items[i] != null) { return i; }
+        }
+        return length;
+    }
     static void holeChecked(Object[] items, int length, double index) {
         if (holeAt(items, length, index)) {
             throw new NtsRefusal("no element at " + (int) index

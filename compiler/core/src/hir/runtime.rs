@@ -558,6 +558,16 @@ static SIGNATURES: &[Declared] = &[
     ("nts_array_pop_ref", None, None, Raising::NoRaise),
     ("nts_array_pop_value", Some(&[None]), None, Raising::NoRaise),
     (
+        "nts_array_present_from_value",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_push",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
         Some(HirType::Float { bits: 64 }),
@@ -4488,6 +4498,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_array_last_index_of_ref",
     "nts_array_last_index_of_str",
     "nts_array_last_index_of_value",
+    "nts_array_present_from_value",
     "nts_bigint_compare_string",
     "nts_bigint_unbox",
     "nts_buffer_byte_length",

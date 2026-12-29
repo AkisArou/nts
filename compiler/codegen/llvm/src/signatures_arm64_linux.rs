@@ -586,6 +586,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_present_from_value",
+        returns: "double",
+        params: &["ptr", "double", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_array_push",
         returns: "double",
         params: &["ptr", "double"],

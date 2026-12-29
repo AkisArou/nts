@@ -280,8 +280,8 @@ compiles as if they did not exist (`hir::holes::values`); in one that does:
 | --- | --- |
 | an element read, `at`, `pop`, `shift`, `find`, `includes`, `join` | is `undefined`; the mark is dropped, so storing what was read stores an element |
 | `i in xs`, `Object.hasOwn(xs, i)`, `indexOf`, `lastIndexOf` | is not there |
-| `forEach`, `some`, `every`, `filter`, `reduce` | is skipped; a `reduce` with no seed whose first element is one stops by name |
-| `map` | is skipped, and is a hole in the result; stops by name where the result's elements are not erased |
+| `forEach`, `some`, `every`, `filter`, `reduce` | is skipped; a `reduce` with no seed starts from the first element there is, and throws where there is none |
+| `map` | is skipped, and is a hole in the result ([below](#a-map-that-leaves-holes)) |
 | `slice`, `concat`, `splice`, `reverse` | stays a hole |
 | a spread, `Array.from`, a rest, `toReversed` | becomes `undefined` |
 | `sort`, `toSorted` | stops by name |
@@ -317,6 +317,30 @@ every array inside them: the rows of a `number[][]`, a field, what a promise
 settles with, `number[] | undefined`, and what a method takes and answers. A
 runtime helper moves what a container holds as references, so it chooses only
 for an array it takes or answers itself.
+
+#### A `map` that leaves holes
+
+`map` answers an array as long as the one it walks, so an index with no element
+is a hole in the result. The slots of a `number[]` or a `boolean[]` cannot say
+that, so a result that may get one holds tagged values, as an array with two
+names does. Every other result is dense, and its walk asks nothing. A result may
+get a hole only where one of these is proved over the whole program
+(`hir::widened_arrays::walks`):
+
+- the callback takes elements off an array of the walked kind: an operation in
+  the walk's own loop, or a direct call to a function that does;
+- the walked array holds tagged values, and the program makes a hole in such an
+  array: an elision, a `new Array(n)` read before it is filled, a growth by
+  `length`, or another `map` that leaves one.
+
+So `xs.map(f)` over a `number[]` stays an array of doubles unless `f` is seen to
+shorten one. A call nothing can name (a stored closure, a virtual method) counts
+as not shortening: the walk stays dense and pays nothing, and where that call
+did shorten the array, the checked read past the end stops by name.
+
+The same proof lets `forEach`, `some`, `every`, `filter` and `reduce` over
+numbers skip what a callback removed. A `map` into references, or into an array
+a host reads, stops by name at the missing element.
 
 ### Typed arrays
 

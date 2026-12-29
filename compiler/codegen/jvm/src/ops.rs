@@ -312,6 +312,7 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
 fn growable_hole_external(stem: &str, class: &str) -> Option<(&'static str, String)> {
     Some(match stem {
         "hole_at_value" => ("holeAt", format!("(L{class};D)Z")),
+        "present_from_value" => ("presentFrom", format!("(L{class};DD)D")),
         "hole_checked_value" => ("holeChecked", format!("(L{class};D)V")),
         "hole_put_value" => ("holePut", format!("(L{class};D)V")),
         "dense_value" => ("dense", format!("(L{class};)V")),
@@ -578,6 +579,7 @@ fn erased_array_external(name: &str, array: &str) -> Option<(&'static str, &'sta
             format!("({array}D)Lnts/rt/NtsValue;"),
         ),
         "nts_array_hole_at_value" => (RUNTIME, "arrayHoleAt", format!("({array}D)Z")),
+        "nts_array_present_from_value" => (RUNTIME, "arrayPresentFrom", format!("({array}DD)D")),
         "nts_array_hole_checked_value" => (RUNTIME, "arrayHoleChecked", format!("({array}D)V")),
         "nts_array_hole_put_value" => (RUNTIME, "arrayHolePut", format!("({array}D)V")),
         "nts_array_dense_value" => (RUNTIME, "arrayDense", format!("({array})V")),

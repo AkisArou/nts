@@ -104,6 +104,16 @@ impl FuncBuilder<'_> {
             HirType::Bool,
             origin.clone(),
         );
+        self.refuse_an_empty_reduce(id, empty)
+    }
+
+    /// Throw where `empty` says a `reduce` with no seed has no element to start
+    /// from.
+    pub(super) fn refuse_an_empty_reduce(
+        &mut self,
+        id: NodeId,
+        empty: ValueId,
+    ) -> Result<(), Diagnostic> {
         let throwing = self.new_block();
         let carry_on = self.new_block();
         self.terminate(Terminator::Branch {

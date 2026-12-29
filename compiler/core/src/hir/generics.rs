@@ -28,7 +28,8 @@
 //! need. That map is the whole of what this module computes.
 
 use nts_semantic_schema::{
-    NodeId, NodeKind, SemanticSnapshot, SignatureRecord, SymbolId, TypeId, TypeKind, syntax,
+    NodeId, NodeKind, SemanticSnapshot, SignatureRecord, SymbolId, TupleElementKind, TupleType,
+    TypeId, TypeKind, syntax,
 };
 use rustc_hash::FxHashMap;
 
@@ -1081,9 +1082,17 @@ fn unify(
     if let (TypeKind::Tuple(ours), TypeKind::Tuple(theirs)) = (&generic.kind, &actual.kind)
         && ours.elements.len() == theirs.elements.len()
     {
-        let (ours, theirs) = (ours.elements.clone(), theirs.elements.clone());
-        for (ours, theirs) in ours.iter().zip(&theirs) {
-            unify(templates, *ours, *theirs, pinned, depth + 1);
+        // `...T` is not a position but however many `T` has, so one position
+        // beside it says nothing about `T` unless it is a spread too: `[...T, U]`
+        // is as long as `[string, string]` and `T` is `[string]`.
+        for (at, (ours_at, theirs_at)) in ours.elements.iter().zip(&theirs.elements).enumerate() {
+            let spreads = |tuple: &TupleType| {
+                tuple.element_flags.get(at) == Some(&TupleElementKind::Variadic)
+            };
+            if spreads(ours) && !spreads(theirs) {
+                continue;
+            }
+            unify(templates, *ours_at, *theirs_at, pinned, depth + 1);
         }
     }
     if let (TypeKind::Function(generic_signature), TypeKind::Function(actual_signature)) =

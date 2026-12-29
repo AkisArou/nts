@@ -922,8 +922,12 @@ fn representation_of(
     // `Inner<number>`, which has a record, a layout and copies of its own.
     // Before everything else, because the template's own record represents
     // as itself, and that is the one id in the program nothing lays out.
+    // A tuple's instance is an array where its slots agree, so it is asked.
     if let Some(instance) = subst.instance_of(ty) {
-        return Some(HirType::Managed(ManagedType::Object(instance)));
+        return match &snapshot.types.get(instance.0 as usize)?.kind {
+            TypeKind::Tuple(_) => representation_within(snapshot, instance, path, subst),
+            _ => Some(HirType::Managed(ManagedType::Object(instance))),
+        };
     }
     match decided_representation(snapshot, ty) {
         Some(Decided::As(representation)) => return Some(representation),

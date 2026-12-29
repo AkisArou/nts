@@ -444,14 +444,16 @@ impl FuncBuilder<'_> {
         }
         self.guard_reduce_has_elements(id, length, &origin)?;
         let edge = outermost(self);
-        if crate::hir::widened_arrays::may_hold_values(element_ty) {
-            self.runtime_call(
-                crate::hir::holes::values::CHECKED,
-                vec![receiver, edge],
-                HirType::Void,
-                origin.clone(),
-            );
-        }
+        let step = self.push(
+            OpKind::ConstFloat(if backwards { -1.0 } else { 1.0 }),
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let edge = if crate::hir::widened_arrays::may_hold_values(element_ty) {
+            self.first_element(id, receiver, (edge, step), &origin)?
+        } else {
+            edge
+        };
         let first = self.push(
             OpKind::ArrayGet {
                 array: receiver,
@@ -462,11 +464,6 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         // One step in from the element that became the accumulator.
-        let step = self.push(
-            OpKind::ConstFloat(if backwards { -1.0 } else { 1.0 }),
-            HirType::NUMBER,
-            origin.clone(),
-        );
         let next = self.push(
             OpKind::Binary {
                 op: BinOp::Add,
@@ -477,6 +474,33 @@ impl FuncBuilder<'_> {
             origin,
         );
         Ok((next, Some(first)))
+    }
+
+    /// The index a `reduce` with no seed starts from in an array that may have
+    /// holes: the first element there is from `edge` on by `step`. An array of
+    /// nothing but holes has none, and throws as an empty one does.
+    fn first_element(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        (edge, step): (ValueId, ValueId),
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        use crate::hir::holes::values;
+        let first = self.runtime_call(
+            values::FROM,
+            vec![receiver, edge, step],
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let none = self.runtime_call(
+            values::AT,
+            vec![receiver, first],
+            HirType::Bool,
+            origin.clone(),
+        );
+        self.refuse_an_empty_reduce(id, none)?;
+        Ok(first)
     }
 
     pub(super) fn lower_iteration(
@@ -598,7 +622,11 @@ impl FuncBuilder<'_> {
             self.continue_if(&record, hole);
         }
 
-        let push = self.array_helper(id, ArrayOp::Push, element_ty, "a walk of")?;
+        // `filter` appends to its result, whose elements a type predicate may
+        // make narrower than the receiver's.
+        let kept = produced.and_then(|array| self.held_by(array));
+        let kept = kept.as_ref().unwrap_or(element_ty);
+        let push = self.array_helper(id, ArrayOp::Push, kept, "a walk of")?;
         let result = Self::iteration_delivery(kind, produced, accumulator, index, value, push);
         self.lower_callback_body(id, body, result, record.depth, method)?;
         self.end_loop(
@@ -622,13 +650,13 @@ impl FuncBuilder<'_> {
     /// What a walk does at an index an array of erased values has no element
     /// at, before it reads one: a hole, or a slot the callback has since
     /// removed (`hir::holes::values`). An array of numbers or booleans has a
-    /// hole only where a wider name made it (`hir::widened_arrays`), and its read
-    /// stops by name past the end. The walks that skip a hole go on to the next
-    /// index, `reduce` with no seed among them: it stopped where the element it
-    /// starts from is one. `map` skips one too and leaves the hole in its
-    /// result, where the result's slots are values as well; a result of numbers
-    /// or references marks no such hole, so it stops there by name. `find` and
-    /// `findIndex` visit a missing element as `undefined`, as the read answers.
+    /// hole only where a wider name made it, and is asked about its end only
+    /// where the callback may shorten it (`hir::widened_arrays`). The walks that
+    /// skip a hole go on to the next index. `map` skips one too and leaves the
+    /// hole in its result, whose slots hold values where that may happen; a
+    /// result of references marks no such hole, so it stops there by name. `find`
+    /// and `findIndex` visit a missing element as `undefined`, as the read
+    /// answers.
     fn pass_over_a_value_hole(
         &mut self,
         kind: Iteration,
@@ -642,10 +670,9 @@ impl FuncBuilder<'_> {
             return;
         }
         let keeps = (kind == Iteration::Map).then_some(produced).flatten();
-        let stops = keeps.is_some_and(|array| {
-            !matches!(&self.values[array.0 as usize].ty,
-                HirType::Managed(ManagedType::Array(element)) if **element == HirType::Erased)
-        });
+        let marks = keeps
+            .and_then(|array| self.held_by(array))
+            .is_some_and(|element| crate::hir::widened_arrays::may_hold_values(&element));
         let missing = self.runtime_call(
             values::AT,
             vec![receiver, at],
@@ -653,10 +680,14 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         self.continue_after(record, missing, |builder| {
-            if stops {
+            let Some(result) = keeps else {
+                return;
+            };
+            if marks {
+                let kept = vec![result, receiver, at];
+                builder.runtime_call(values::KEPT, kept, HirType::Void, origin);
+            } else {
                 builder.runtime_call(values::CHECKED, vec![receiver, at], HirType::Void, origin);
-            } else if let Some(result) = keeps {
-                builder.runtime_call(values::PUT, vec![result, at], HirType::Void, origin);
             }
         });
     }
@@ -913,8 +944,7 @@ impl FuncBuilder<'_> {
                     )
                 })?;
                 let cond = self.truthy(id, value);
-                self.keep_element(id, *array, *element, push, cond);
-                Ok(())
+                self.keep_element(id, (*array, *element), push, cond)
             }
             CallbackResult::Append { array, index } => {
                 self.append_callback_value(id, *array, *index, value)
@@ -969,6 +999,14 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
+    /// The element type of the array `array` is.
+    fn held_by(&self, array: ValueId) -> Option<HirType> {
+        match &self.values[array.0 as usize].ty {
+            HirType::Managed(ManagedType::Array(element)) => Some((**element).clone()),
+            _ => None,
+        }
+    }
+
     /// The type of the place a delivery stores into, where it stores one.
     ///
     /// `Discard`, `Decide`, `Locate` and `Keep` store nothing of the value:
@@ -976,10 +1014,7 @@ impl FuncBuilder<'_> {
     fn delivery_place(&self, result: &CallbackResult) -> Option<HirType> {
         match result {
             CallbackResult::Store { array, .. } | CallbackResult::Append { array, .. } => {
-                match &self.values[array.0 as usize].ty {
-                    HirType::Managed(ManagedType::Array(element)) => Some((**element).clone()),
-                    _ => None,
-                }
+                self.held_by(*array)
             }
             CallbackResult::Accumulate(symbol) => self
                 .bindings
@@ -1097,14 +1132,19 @@ impl FuncBuilder<'_> {
     /// parameter. They do not any more: the result is allocated with room and
     /// no length, so the count *is* the array's length and `push` is what
     /// maintains it. Nothing crosses the join.
+    ///
+    /// The result may name the elements more narrowly than the receiver does,
+    /// where the callback is a type predicate: `values.filter(isString)` is a
+    /// `string[]` out of a `(string | number)[]`. So what is kept is a claim
+    /// that it is what the result holds (`hir::claims`), and an element the
+    /// predicate was wrong about stops by name.
     fn keep_element(
         &mut self,
         id: NodeId,
-        array: ValueId,
-        element: ValueId,
+        (array, element): (ValueId, ValueId),
         push: &'static str,
         cond: ValueId,
-    ) {
+    ) -> Result<(), Diagnostic> {
         let origin = self.origin(id);
         let keeping = self.new_block();
         let rest = self.new_block();
@@ -1116,12 +1156,23 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(keeping);
-        self.runtime_call(push, vec![array, element], HirType::NUMBER, origin);
+        let had = self.values[element.0 as usize].ty.clone();
+        let kept = match self.held_by(array) {
+            Some(place) if had == HirType::Erased && place != had => {
+                self.push(OpKind::claimed_unerase(element), place, origin.clone())
+            }
+            Some(place) if Slots::of(&place) != Slots::of(&had) => {
+                self.coerce(element, &place, id)?
+            }
+            _ => element,
+        };
+        self.runtime_call(push, vec![array, kept], HirType::NUMBER, origin);
         self.terminate(Terminator::Jump {
             target: rest,
             args: Vec::new(),
         });
         self.switch_to(rest);
+        Ok(())
     }
 
     /// Leave the loop with an answer, on the side of a test that decides.

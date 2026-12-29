@@ -1368,6 +1368,16 @@ impl FuncBuilder<'_> {
             };
             let value = match collected {
                 Some(collected) => collected,
+                // `[]` is spread for its effects: it has no element, and its
+                // representation's element is not one the literal's slots take.
+                None if spread
+                    && self
+                        .tuple_argument_positions(node)
+                        .is_some_and(|positions| positions.is_empty()) =>
+                {
+                    self.lower_expression(node)?;
+                    continue;
+                }
                 None if spread => self.lower_expression(node)?,
                 // A written element, lowered expecting the element type and
                 // coerced to it, as the literal without a spread lowers each

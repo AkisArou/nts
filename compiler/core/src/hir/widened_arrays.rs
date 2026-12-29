@@ -29,6 +29,9 @@
 //!   where the use takes any value, and stops by name where a use needs a
 //!   number and there is none (`claims`).
 //!
+//! So does the result of a `map` that may pass over an index with no element:
+//! the hole it leaves is a value ([`walks`]).
+//!
 //! # What is refused
 //!
 //! A class whose storage is not this program's to choose -- a host fills an
@@ -42,8 +45,10 @@ use nts_diagnostics::Location;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 mod host;
+mod walks;
 
 use self::host::Host;
+use self::walks::Walks;
 use super::array_helpers::{self, ArrayOp, Slots};
 use super::{
     Absent, ArrayFill, BinOp, Callee, Func, HirType, ManagedType, Op, OpKind, Program, Terminator,
@@ -149,9 +154,14 @@ pub(super) struct Refused {
 /// view cannot be honoured leaves the program and is answered.
 pub(super) fn settle(program: &mut Program) -> Vec<Refused> {
     let mut refused = Vec::new();
-    if has_views(program) {
+    for func in &mut program.funcs {
+        super::holes::values::drop_unseen(func);
+    }
+    let mut walks = Walks::of(program);
+    if has_views(program) || walks.may_leave_holes(program) {
         loop {
             let mut classes = Classes::of(program);
+            classes.leave_holes(program, &walks);
             let cut = classes.unhonoured(program);
             if cut.is_empty() {
                 widen(program, &mut classes);
@@ -163,8 +173,10 @@ pub(super) fn settle(program: &mut Program) -> Vec<Refused> {
                 .funcs
                 .retain(|func| !names.contains(func.name.as_str()));
             refused.extend(cut);
+            walks = Walks::of(program);
         }
     }
+    walks.answer(program);
     refused.extend(answer_presence(program));
     for func in &mut program.funcs {
         fold_marks(func);
@@ -320,6 +332,8 @@ enum Place {
 struct Class {
     values: bool,
     narrow: bool,
+    /// A `map` may leave it a hole, which only a value can be.
+    holes: bool,
     /// What reads or fills the block at a width of its own.
     fixed: Option<String>,
 }
@@ -404,6 +418,7 @@ impl Classes {
         let into = &mut self.of_root[one];
         into.values |= from.values;
         into.narrow |= from.narrow;
+        into.holes |= from.holes;
         into.fixed = into.fixed.take().or(from.fixed);
     }
 
@@ -712,11 +727,56 @@ impl Classes {
         }
     }
 
+    /// Whether a class with a narrow name holds values. One that a host reads
+    /// keeps its slots whatever a `map` leaves it, and the `map` stops.
     fn wide(&mut self, node: Option<usize>) -> bool {
         node.is_some_and(|node| {
             let root = self.root(node);
-            self.of_root[root].values && self.of_root[root].narrow
+            let class = &self.of_root[root];
+            class.narrow && (class.values || class.holes && class.fixed.is_none())
         })
+    }
+
+    /// The results a `map` may leave a hole: those of a walk whose callback may
+    /// make the array shorter, and those of a walk over an array of values that
+    /// may have a hole. One of them makes the next, so until none is added.
+    fn leave_holes(&mut self, program: &Program, walks: &Walks) {
+        let made: Vec<(usize, ValueId)> = if walks.kept.is_empty() {
+            Vec::new()
+        } else {
+            let funcs = program.funcs.iter().enumerate();
+            funcs
+                .flat_map(|(index, func)| holed(func).into_iter().map(move |id| (index, id)))
+                .collect()
+        };
+        let node = |classes: &mut Self, function: usize, array: ValueId| {
+            classes.value(function, &program.funcs[function], array)
+        };
+        let mut any_made = walks.made;
+        loop {
+            any_made = any_made
+                || made.iter().any(|&(function, array)| {
+                    let node = node(self, function, array);
+                    self.wide(node)
+                });
+            let mut added = false;
+            for kept in &walks.kept {
+                let receiver = node(self, kept.function, kept.receiver);
+                let holds =
+                    receiver.is_some_and(|root| !self.of_root[root].narrow) || self.wide(receiver);
+                let left = receiver.is_some_and(|root| self.of_root[root].holes);
+                if (kept.shortened || holds && (any_made || left))
+                    && let Some(root) = node(self, kept.function, kept.result)
+                    && !self.of_root[root].holes
+                {
+                    self.of_root[root].holes = true;
+                    added = true;
+                }
+            }
+            if !added {
+                return;
+            }
+        }
     }
 
     /// The views of a class whose slots something else has chosen.
@@ -1235,6 +1295,9 @@ fn fold_marks(func: &mut Func) {
                     if name == super::holes::values::AT {
                         func.values[id.0 as usize].kind = OpKind::ConstBool(false);
                         placed.push(id);
+                    } else if name == super::holes::values::FROM {
+                        // The first element is the one it asks from.
+                        views.insert(id, args[1]);
                     }
                 }
                 _ => placed.push(id),
@@ -1262,8 +1325,8 @@ fn fold_marks(func: &mut Func) {
 /// The marks a walk or a copy carries for an array that may hold a hole, as
 /// only an array of values does.
 fn is_a_hole_mark(name: &str) -> bool {
-    use super::holes::values::{AT, CHECKED, DENSE, FILLED, PUT};
-    [AT, CHECKED, DENSE, FILLED, PUT].contains(&name)
+    use super::holes::values::{AT, CHECKED, DENSE, FILLED, FROM, KEPT, PUT};
+    [AT, CHECKED, DENSE, FILLED, FROM, KEPT, PUT].contains(&name)
 }
 
 fn element_absence(

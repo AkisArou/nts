@@ -518,6 +518,9 @@ public final class NtsArrayL {
     public static boolean holeAt(NtsArrayL a, double index) {
         return NtsArrays.holeAt(a.items, a.length, index);
     }
+    public static double presentFrom(NtsArrayL a, double index, double step) {
+        return NtsArrays.presentFrom(a.items, a.length, index, step);
+    }
     public static void holeChecked(NtsArrayL a, double index) {
         NtsArrays.holeChecked(a.items, a.length, index);
     }

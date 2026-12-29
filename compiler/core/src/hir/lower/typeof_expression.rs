@@ -168,6 +168,14 @@ impl FuncBuilder<'_> {
                 && crate::hir::widened_arrays::viewable(&op.ty, &HirType::Erased)
     }
 
+    /// Whether `value` is an element read out of an array of erased values,
+    /// whose tag says more than the element type does: past the end of a
+    /// `null[]` it is `undefined`.
+    pub(super) fn reads_a_tagged_slot(&self, value: ValueId) -> bool {
+        let op = &self.values[value.0 as usize];
+        op.ty == HirType::Erased && matches!(op.kind, OpKind::ArrayGet { .. })
+    }
+
     /// The array [`Self::reads_a_narrow_slot`] reads.
     pub(super) fn narrow_slot_of(&self, value: ValueId) -> Option<ValueId> {
         let op = &self.values[value.0 as usize];
@@ -442,7 +450,7 @@ impl FuncBuilder<'_> {
     }
 
     /// `typeof operand` where the operand's type is `answer`, but for an
-    /// element whose slot the whole program chooses.
+    /// element whose slot the whole program chooses or holds a tag.
     ///
     /// **The operand runs, whatever the answer is.** `typeof` evaluates it
     /// (ECMA-262's `UnaryExpression : typeof UnaryExpression` begins by
@@ -464,7 +472,9 @@ impl FuncBuilder<'_> {
         };
         let origin = self.origin(id);
         let text = HirType::Managed(ManagedType::String);
-        if let Some(read) = evaluated.filter(|read| self.reads_a_narrow_slot(*read)) {
+        if let Some(read) = evaluated
+            .filter(|read| self.reads_a_narrow_slot(*read) || self.reads_a_tagged_slot(*read))
+        {
             let mark = crate::hir::widened_arrays::TYPEOF;
             return Ok(self.runtime_call(mark, vec![read], text, origin));
         }

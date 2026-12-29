@@ -893,8 +893,9 @@ impl FuncBuilder<'_> {
             syntax::EXCLAMATION_EQUALS_TOKEN | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
         );
         // A number read out of an array a wider name may have written to: the
-        // element answers, once the whole program says what its slots hold.
-        if !equal && self.reads_a_narrow_slot(lowered) {
+        // element answers, once the whole program says what its slots hold. So
+        // does an element with a tag, which may be past the end.
+        if !equal && self.reads_a_narrow_slot(lowered) || self.reads_a_tagged_slot(lowered) {
             let mark = crate::hir::widened_arrays::AbsenceTest::mark(
                 !strict_operator(operator),
                 written,

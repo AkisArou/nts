@@ -362,8 +362,20 @@ bool nts_array_hole_at_value(const NtsArray *array, double index) {
              nts_value_load(&NTS_ITEMS(array, NtsValue)[(uint32_t)index]));
 }
 
+double nts_array_present_from_value(const NtsArray *array, double index,
+                                    double step) {
+  double length = (double)array->header.length;
+  while (index >= 0.0 && index < length) {
+    if (!nts_array_hole_at_value(array, index)) {
+      return index;
+    }
+    index += step;
+  }
+  return length;
+}
+
 /* An operation reached a missing element that its result has no slot for: `map`
- * into an array of another kind of element, or `reduce` starting from one. */
+ * into an array of references, or into one a host reads. */
 void nts_array_hole_checked_value(const NtsArray *array, double index) {
   if (nts_array_hole_at_value(array, index)) {
     fprintf(stderr,

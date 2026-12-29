@@ -5595,6 +5595,7 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     // code.
     "nts_array_hole_is",
     "nts_array_hole_at_value",
+    "nts_array_present_from_value",
     "nts_array_hole_read",
     "nts_array_hole_read_value",
     "nts_array_hole_checked",
@@ -10777,6 +10778,7 @@ mod tests {
         // and a copy's holes filled: none resizes anything.
         "nts_array_hole_is",
         "nts_array_hole_at_value",
+        "nts_array_present_from_value",
         "nts_array_hole_read",
         "nts_array_hole_read_value",
         "nts_array_hole_checked",

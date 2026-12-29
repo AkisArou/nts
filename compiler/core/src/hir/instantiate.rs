@@ -52,7 +52,7 @@
 
 use nts_semantic_schema::{
     IndexSignature, NodeId, NodeKind, PropertyRecord, SemanticSnapshot, SignatureId,
-    SignatureRecord, SymbolId, TypeId, TypeKind, TypeRecord, syntax,
+    SignatureRecord, SymbolId, TupleElementKind, TupleType, TypeId, TypeKind, TypeRecord, syntax,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{OnceCell, RefCell};
@@ -170,7 +170,8 @@ pub struct Templates<'a> {
     /// invent one: the instantiated form already exists, because the checker made
     /// it when the call wrote its type arguments. Where it genuinely does not,
     /// `substitute` answers `None`, nothing is recorded, and the behaviour is
-    /// what it was.
+    /// what it was. A tuple that spreads a parameter (`[...T, U]`) is here for the
+    /// same reason: it has no symbol, and the checker makes the instance.
     function_forms: FxHashMap<Owner, Vec<TypeId>>,
     /// Anonymous records mentioning exactly one owner's type parameters, by
     /// owner: `{ value: T }`, the type of `{ value }` written in `hold<T>`.
@@ -256,7 +257,11 @@ impl<'a> Templates<'a> {
             // copy. What has no mechanism is a generic **function**'s
             // function-typed parameter, which is the case this exists for and
             // the only one with a witness.
-            if matches!(record.kind, TypeKind::Function(_))
+            //
+            // **A tuple that spreads a parameter is one too.** `[...T, U]` has as
+            // many positions as `T` gives it, so nothing but the instance says
+            // what its slots hold.
+            if (matches!(record.kind, TypeKind::Function(_)) || spreads_a_parameter(&record.kind))
                 && let Some(owner @ Owner::Function(_)) = one_owner_of(snapshot, &owners, ty)
             {
                 function_forms.entry(owner).or_default().push(ty);
@@ -644,6 +649,68 @@ fn substitute_all(
         .collect()
 }
 
+/// Whether a type is a tuple with an unexpanded spread, as `[...T, U]` is.
+fn spreads_a_parameter(kind: &TypeKind) -> bool {
+    matches!(kind, TypeKind::Tuple(tuple)
+        if tuple.element_flags.contains(&TupleElementKind::Variadic))
+}
+
+/// `tuple` with `elements` in its positions, each `...T` replaced by what `T`
+/// now is, as the checker writes the instantiated tuple: `[...T, U]` under
+/// `T = [string, number]` is `[string, number, U]`, and under `T = []` it is
+/// `[U]`. An array contributes a rest position.
+///
+/// `None` where the checker does more than put positions side by side: two
+/// rests become one, and an optional position before a required one is required.
+fn spread_positions(
+    snapshot: &SemanticSnapshot,
+    tuple: &TupleType,
+    elements: Vec<TypeId>,
+) -> Option<TupleType> {
+    use TupleElementKind::{Optional, Required, Rest, Variadic};
+    if !tuple.element_flags.contains(&Variadic) {
+        return Some(TupleType {
+            elements,
+            ..tuple.clone()
+        });
+    }
+    let mut positions = Vec::with_capacity(elements.len());
+    for (element, &flag) in elements.into_iter().zip(&tuple.element_flags) {
+        if flag != Variadic {
+            positions.push((element, flag));
+            continue;
+        }
+        match &snapshot.types.get(element.0 as usize)?.kind {
+            TypeKind::Tuple(spread) => positions.extend(
+                spread
+                    .elements
+                    .iter()
+                    .copied()
+                    .zip(spread.element_flags.iter().copied()),
+            ),
+            TypeKind::Array(element) => positions.push((*element, Rest)),
+            // Still a parameter of an enclosing generic.
+            TypeKind::TypeParameter { .. } => positions.push((element, Variadic)),
+            _ => return None,
+        }
+    }
+    let spreads = |flag: &TupleElementKind| matches!(flag, Rest | Variadic);
+    let flags: Vec<TupleElementKind> = positions.iter().map(|(_, flag)| *flag).collect();
+    let optional = flags.iter().position(|flag| *flag == Optional);
+    if flags.iter().filter(|flag| **flag == Rest).count() > 1
+        || optional.is_some_and(|at| flags[at..].contains(&Required))
+    {
+        return None;
+    }
+    let fixed = flags.iter().position(spreads).unwrap_or(flags.len());
+    Some(TupleType {
+        elements: positions.into_iter().map(|(element, _)| element).collect(),
+        element_flags: flags,
+        fixed_length: u32::try_from(fixed).ok()?,
+        readonly: tuple.readonly,
+    })
+}
+
 /// The id `ty` has under `sigma`, or `None` where this site cannot name one.
 fn substitute(site: &mut impl Site, ty: TypeId, sigma: &Sigma, depth: u32) -> Option<TypeId> {
     if depth > DEPTH || !site.may_continue(depth) {
@@ -739,10 +806,10 @@ fn substitute_kind(site: &mut impl Site, ty: TypeId, sigma: &Sigma, depth: u32) 
             properties: substitute_properties(site, properties, sigma, depth + 1)?,
         },
         TypeKind::Array(element) => TypeKind::Array(substitute(site, *element, sigma, depth + 1)?),
-        TypeKind::Tuple(tuple) => TypeKind::Tuple(nts_semantic_schema::TupleType {
-            elements: substitute_all(site, &tuple.elements, sigma, depth + 1)?,
-            ..tuple.clone()
-        }),
+        TypeKind::Tuple(tuple) => {
+            let elements = substitute_all(site, &tuple.elements, sigma, depth + 1)?;
+            TypeKind::Tuple(spread_positions(site.snapshot(), tuple, elements)?)
+        }
         TypeKind::Union(items) => TypeKind::Union(substitute_all(site, items, sigma, depth + 1)?),
         TypeKind::Intersection(items) => {
             TypeKind::Intersection(substitute_all(site, items, sigma, depth + 1)?)
