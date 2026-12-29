@@ -58,16 +58,10 @@ fn a_binding_bigint_constant_keeps_every_bit() {
                 .iter()
                 .find(|f| f.name == name)
                 .unwrap();
-            // Source syntax lowers a negative literal as unary minus; the
-            // binding tag already contains the signed integer.
-            let literal = if name == "control" {
-                value.abs()
-            } else {
-                value
-            };
+            // A negated literal is one signed constant, as the tag is.
             assert!(
                 func.values.iter().any(|op| op.ty == HirType::BigInt
-                    && matches!(op.kind, OpKind::ConstInt(found) if found == literal)),
+                    && matches!(op.kind, OpKind::ConstInt(found) if found == value)),
                 "{tag} / {name}: {func:?}"
             );
             assert!(
