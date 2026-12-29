@@ -18,6 +18,12 @@
         "allowNaN": false,
         "reason": "Outer repetitions of a complete upstream benchmark iteration: 0 is empty, 1 is one full iteration, and 2 carries state across a repeat. Every inner workload retains its original size."
       }
+    },
+    "isPrime": {
+      "n": {
+        "max": 65535,
+        "reason": "The largest number a workload tests is 8191, the fifth Mersenne prime. isPrime divides by every smaller number, so one large prime (2147483647) alone takes node a minute."
+      }
     }
   }
 }
