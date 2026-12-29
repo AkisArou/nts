@@ -1,7 +1,7 @@
 // Whole-file bytes, never section totals or allocated disk blocks. The dynamic
 // closure is disclosed separately and is not added to any column's headline.
 import { dirname, isAbsolute } from "node:path";
-import type { Cell } from "./run-record.ts";
+import type { Cell, Json } from "./run-record.ts";
 import { checkLaunchCell, readLaunch, type Launch } from "./launch-cell.ts";
 
 export const EXECUTABLE_SIZE_KIND = "executable-size";
@@ -108,6 +108,13 @@ export function sizeRecipeIdentity(cell: Cell): string | null {
   if (command.length === 0) fail("size recipe", "empty build command");
   return JSON.stringify([recipe?.tool ?? "external", recipe?.product ?? null, recipe?.backend ?? null,
     command.map((argument, index) => index === 0 ? "$compiler" : isAbsolute(argument) ? "$path" : argument)]);
+}
+
+/** The details `sizeRecipeIdentity` reads, without the rest of the build's evidence. */
+export function sizeRecipeDetails(cell: Cell): Json {
+  if (cell.status !== "OK") return null;
+  const { recipe, build } = cell.details as { recipe?: Json; build?: { command: Json } };
+  return recipe ? { recipe } : build ? { build: { command: build.command } } : null;
 }
 
 /** Stripped histories compare only under the same strip implementation. */

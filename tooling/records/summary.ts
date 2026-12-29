@@ -172,7 +172,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEX_RECORD, recordedOutcomes } from "../android/dex-record.ts";
 import { compileRecordPath, parseBenchmarkRecord } from "../bench/outcomes.ts";
 import { BENCH_AGREE_BACKENDS, parseRunRecord, runsRecord } from "../bench/run-outcomes.ts";
-import { BACKENDS as BACKEND_COLUMNS, COLUMNS, COMPARATORS, readRuns, results, type Backend as BackendColumn } from "../bench/run-record.ts";
+import { BACKENDS as BACKEND_COLUMNS, COLUMNS, COMPARATORS, mapRuns, results, withoutEvidence, type Backend as BackendColumn } from "../bench/run-record.ts";
 import { negativePhaseOf } from "../census/project.ts";
 import { parseTest262Record } from "../census/test262-record.ts";
 import { parseTypeScriptRecord } from "../census/typescript-record.ts";
@@ -208,7 +208,7 @@ function envelope<K extends Kind>(kind: K, root: string) {
 
 /** The newest complete run, as full.md shows it. */
 export function benchmarkSummary(root: string) {
-  const model = results(readRuns(root)), run = model?.run ?? null;
+  const model = results(mapRuns(root, withoutEvidence)), run = model?.run ?? null;
   return {
     ...envelope("benchmarks", root),
     run: run && {

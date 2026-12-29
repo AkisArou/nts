@@ -24,7 +24,7 @@ import { readBenchmarkGroups, type BenchmarkGroup } from "./groups.ts";
 import { coverage, coverageHeader, type OwnBestCoverage } from "./own-best-coverage.ts";
 import { OWN_BEST_REGRESSION } from './own-best-marker.ts';
 import {readBuildDetails,describeBuilds,knownOwner,type BuildDetails} from './build-details.ts';
-import { EXECUTABLE_SIZE_KIND, checkExecutableSizeCell, readExecutableSize, sizeRecipeIdentity, stripIdentity, type ExecutableSize } from "./executable-size-cell.ts";
+import { EXECUTABLE_SIZE_KIND, checkExecutableSizeCell, readExecutableSize, sizeRecipeDetails, sizeRecipeIdentity, stripIdentity, type ExecutableSize } from "./executable-size-cell.ts";
 import { LAUNCH_KIND, checkLaunchCell, launchSummary, readLaunch } from "./launch-cell.ts";
 import { GROWTHS, PEAK_RSS_KIND, checkPeakRssCell, peakRssGrowth, type Growth, type PeakRss, type Sized } from "./peak-rss-cell.ts";
 
@@ -538,7 +538,11 @@ export type BenchmarkRecordInputs = { runs: string; table: string };
 export function benchmarkRecordInputs(root: string): BenchmarkRecordInputs {
   return { runs: join(root, "results/benchmarks/runs"), table: join(root, "results/benchmarks/full.md") };
 }
-export function readRuns(root: string, inputs = benchmarkRecordInputs(root)): RunRecord[] {
+/**
+ * Each retained run through `keep`, in filename order: every run is read and
+ * checked whole, one at a time, and only what `keep` returns outlives it.
+ */
+export function mapRuns<T>(root: string, keep: (run: RunRecord) => T, inputs = benchmarkRecordInputs(root)): T[] {
   const directory = inputs.runs;
   if (!existsSync(directory)) return [];
   return readdirSync(directory)
@@ -548,8 +552,28 @@ export function readRuns(root: string, inputs = benchmarkRecordInputs(root)): Ru
       const run = parseRun(JSON.parse(readFileSync(join(directory, file), "utf8")));
       requirePublished(run);
       check(file === run.id + ".json", "run filename disagrees with identity");
-      return run;
+      return keep(run);
     });
+}
+export function readRuns(root: string, inputs = benchmarkRecordInputs(root)): RunRecord[] {
+  return mapRuns(root, (run) => run, inputs);
+}
+/**
+ * A run without its evidence: all that `results` reads, and none of the build
+ * logs, raw samples, row conditions and provenance that make up nearly all of
+ * a run file. A page that shows evidence (`renderFull`) needs the whole run.
+ */
+export function withoutEvidence(run: RunRecord): RunRecord {
+  return {
+    ...run,
+    provenance: null,
+    rows: run.rows.map(({ builds: _, ...row }) => ({
+      ...row,
+      conditions: null,
+      cells: Object.fromEntries(Object.entries(row.cells).map(([column, cell]) =>
+        [column, { ...cell, details: row.kind === EXECUTABLE_SIZE_KIND ? sizeRecipeDetails(cell) : null }])),
+    })),
+  };
 }
 /** Gate authority: immutable evidence and its one rendered view must agree. */
 export function checkRecords(root: string, inputs = benchmarkRecordInputs(root)): { runs: number; complete: number } {

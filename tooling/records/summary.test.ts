@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { DEX_RECORD, written as dexRecord } from "../android/dex-record.ts";
 import { compileRecordPath, serializeBenchmarkRecord, type BenchmarkOutcome } from "../bench/outcomes.ts";
 import { runsRecord, serializeRunRecord } from "../bench/run-outcomes.ts";
-import { BACKENDS, COLUMNS, COMPARATORS, POLICY, publishRun, renderFull, results, sealRun, type Cell, type RunRecord } from "../bench/run-record.ts";
+import { BACKENDS, COLUMNS, COMPARATORS, POLICY, publishRun, renderFull, results, sealRun, withoutEvidence, type Cell, type RunRecord } from "../bench/run-record.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 import { censusReportPath, writeCensusReport, type CensusReport } from "../census/census-report.ts";
 import { serializeTest262Record } from "../census/test262-record.ts";
@@ -187,6 +187,25 @@ test("size summary v4 retains both byte values, the separate dynamic closure and
   assert.equal(size.strippedVerdicts.c!["Bun AOT"].ratio, 3);
   assert.equal(size.strippedVerdicts.c!["Bun AOT"].kind, "LOSS");
   assert.equal(summary.rows[0]!.backends.c!.versus["Bun AOT"].ratio, 2);
+  // Own bests of size rows compare build recipes, which live in the evidence.
+  const later = run("later", "2026-11-03T12:00:00.000Z", current, base.rows as unknown as ReturnType<typeof row>[]);
+  const best = (kept: RunRecord[]) => results(kept)!.rows.map(one => one.backends);
+  assert.ok(best([base, later])[0]!["nts C"].ownBest["Bun AOT"], "control: the later run's size row has an own best");
+  assert.deepEqual(best([base, later].map(withoutEvidence)), best([base, later]));
+  const other = structuredClone(later), details = other.rows[0]!.cells["nts C"]!.details as { recipe: { product: string } };
+  details.recipe.product = "library";
+  assert.equal(best([base, other].map(withoutEvidence))[0]!["nts C"].ownBest["Bun AOT"], null, "another recipe is not comparable");
+});
+
+test("a run without its evidence gives the comparison of the whole run, and holds none of the evidence", () => {
+  const noisy = runs().map(one => ({ ...one, rows: one.rows.map(row => ({ ...row, cells: Object.fromEntries(Object.entries(row.cells)
+    .map(([column, cell]) => [column, { ...cell, details: { build: "EVIDENCE" } }])) })) }));
+  const kept = noisy.map(withoutEvidence), derived = (all: RunRecord[]) => {
+    const { counts, rows, coverage } = results(all)!;
+    return { counts, coverage, rows: rows.map(({ backends, llvmVersusC }) => ({ backends, llvmVersusC })) };
+  };
+  assert.deepEqual(derived(kept), derived(noisy));
+  assert.ok(!JSON.stringify(kept).includes("EVIDENCE"));
 });
 
 test("the page and the summary say the same thing: every count, verdict and ratio full.md prints is the summary's", t => {
