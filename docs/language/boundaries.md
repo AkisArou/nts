@@ -85,8 +85,12 @@ in an object literal, are not boundaries: they are in scope
 Every TypeScript source is strict mode code: the checker parses each file as
 strict, whether or not it is a module. So what only sloppy mode allows, such
 as `with`, legacy octal literals and octal escapes, is an error before nts
-lowers anything, and what only sloppy mode means (`this` as the global object
-in a plain call, an assignment that creates a global) never arises. A
+lowers anything. The declared-name early errors nts finds in JavaScript itself
+(NTS0006: a name declared twice in one scope, a labelled function declaration)
+are strict mode's, so a script relying on Annex B's sloppy-mode leniency, such
+as two function declarations of one name in a block, is refused. What only
+sloppy mode means (`this` as the global object in a plain call, an assignment
+that creates a global) never arises. A
 function's legacy `caller` property is a sloppy-mode extension and is not
 provided. `Symbol.unscopables` changes only how a name is looked up inside
 `with`, so in a strict program it has nothing to act on.

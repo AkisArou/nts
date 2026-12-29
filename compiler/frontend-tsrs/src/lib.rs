@@ -8,6 +8,7 @@
 mod ast;
 mod cache_replay;
 mod config_sources;
+mod declared_names;
 mod environment;
 mod host;
 mod phase;
@@ -21,9 +22,9 @@ pub use config_sources::StrictOptionSource;
 pub use host::{Input, InputKind, InputPath};
 pub use phase::{CapturePhase, SyntaxPhase, ViewPhase};
 pub use program::{
-    Checked, Diagnostic, DiagnosticCategory, DiagnosticScope, DiagnosticsSelected,
-    DiagnosticsUnselected, File, Finished, LoadError, Project, ProjectSemantics, ProjectSpec,
-    Resolved, ResolvedImport, SourceChanges,
+    Checked, DeclarationError, Diagnostic, DiagnosticCategory, DiagnosticScope,
+    DiagnosticsSelected, DiagnosticsUnselected, File, Finished, LoadError, Project,
+    ProjectSemantics, ProjectSpec, Resolved, ResolvedImport, SourceChanges,
 };
 pub use semantic::*;
 pub use session::*;

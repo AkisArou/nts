@@ -12,7 +12,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{Diagnostic as NativeDiagnostic, SourceFile};
 use tsrs_compiler::{Context, Program, ProgramOptions, ProgramRegions};
-use tsrs_core::{P, Tristate, arena::Region, tspath};
+use tsrs_core::{P, ScriptKind, Tristate, arena::Region, tspath};
 use tsrs_tsoptions::ParsedCommandLine;
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -56,6 +56,21 @@ pub enum LoadError {
     },
     #[error("cannot revise before opening a project")]
     NoProject,
+}
+
+/// An ECMAScript early error about a declared name in a JavaScript file
+/// TypeScript does not check: a name declared twice where its scope allows it
+/// once, or a declaration where only a statement may stand
+/// (`declared_names.rs`). TypeScript reports none of these for such a file, so
+/// nts finds them itself; each stops the program.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeclarationError {
+    pub path: Utf8PathBuf,
+    /// The later declaration, or the misplaced one.
+    pub span: Utf16Span,
+    /// Where the name was first declared, for a name declared twice.
+    pub first: Option<Utf16Span>,
+    pub message: String,
 }
 
 /// An owned diagnostic, with no native handle or borrowed message text.
@@ -149,6 +164,9 @@ struct NativeProject {
 struct NativeDiagnostics {
     ordinary: Vec<P<NativeDiagnostic>>,
     plain_js: Vec<P<NativeDiagnostic>>,
+    /// The declared-name early errors of each JavaScript file TypeScript does
+    /// not check (`declared_names.rs`).
+    declarations: Vec<(P<SourceFile>, crate::declared_names::Clash)>,
     _region: Region,
     #[cfg(test)]
     thread: std::thread::ThreadId,
@@ -177,6 +195,7 @@ impl NativeDiagnostics {
         };
         ordinary.extend(program.get_global_diagnostics(&ctx));
         let mut plain_js = Vec::new();
+        let mut declarations = Vec::new();
         for &file in files {
             if tsrs_ast::is_plain_js_file(Some(file), program.options().check_js)
                 && !program.skip_type_checking(file, false)
@@ -185,11 +204,23 @@ impl NativeDiagnostics {
                 plain_js.extend_from_slice(file.bind_diagnostics());
                 plain_js.extend(checker.get_diagnostics_exported(&ctx, file));
             }
+            // Every JavaScript file TypeScript does not check: plain JS, and a
+            // file `checkJs: false` leaves unchecked, which is still JavaScript.
+            if matches!(file.script_kind(), ScriptKind::JS | ScriptKind::JSX)
+                && !tsrs_ast::is_check_js_enabled_for_file(file, &program.options())
+            {
+                declarations.extend(
+                    crate::declared_names::check(file)
+                        .into_iter()
+                        .map(|clash| (file, clash)),
+                );
+            }
         }
         drop(scope);
         Self {
             ordinary,
             plain_js,
+            declarations,
             _region: region,
             #[cfg(test)]
             thread: std::thread::current().id(),
@@ -300,6 +331,7 @@ pub(crate) struct OwnedProgram {
     config_diagnostics: Vec<P<NativeDiagnostic>>,
     diagnostics: OnceCell<Vec<Diagnostic>>,
     plain_js_unfiltered: OnceCell<Vec<Diagnostic>>,
+    declaration_errors: OnceCell<Vec<DeclarationError>>,
     // The outer region owns configs and lazy work on the capture thread. The
     // loader has per-worker scratch regions, avoiding a cross-thread owner lock.
     region: Region,
@@ -343,6 +375,10 @@ impl OwnedProgram {
             .plain_js_unfiltered
             .set(Vec::new())
             .expect("new resolution owns an uninitialized plain-JS diagnostics cell");
+        owned
+            .declaration_errors
+            .set(Vec::new())
+            .expect("new resolution owns an uninitialized declaration-errors cell");
         Ok(owned)
     }
 
@@ -366,6 +402,7 @@ impl OwnedProgram {
             config_diagnostics: diagnostics,
             diagnostics: OnceCell::new(),
             plain_js_unfiltered: OnceCell::new(),
+            declaration_errors: OnceCell::new(),
             region: region.clone(),
             _loader_regions: Arc::clone(&loader_regions),
         };
@@ -455,6 +492,8 @@ impl OwnedProgram {
         self.diagnostics.get_or_init(|| self.collect_diagnostics());
         self.plain_js_unfiltered
             .get_or_init(|| self.collect_plain_js_unfiltered());
+        self.declaration_errors
+            .get_or_init(|| self.collect_declaration_errors());
     }
 
     fn diagnostic(&self, native: P<NativeDiagnostic>) -> Diagnostic {
@@ -522,6 +561,67 @@ impl OwnedProgram {
         diagnostics.sort();
         diagnostics.dedup();
         diagnostics
+    }
+}
+
+impl OwnedProgram {
+    fn collect_declaration_errors(&self) -> Vec<DeclarationError> {
+        let mut errors = Vec::new();
+        for project in &self.projects {
+            for &(source, clash) in &project.finish_diagnostics().declarations {
+                let Some(file) = self
+                    .projects
+                    .iter()
+                    .flat_map(|p| &p.files)
+                    .find(|f| f.source == source)
+                else {
+                    continue;
+                };
+                errors.push(file.declaration_error(clash));
+            }
+        }
+        errors.sort();
+        errors.dedup();
+        errors
+    }
+}
+
+impl NativeFile {
+    fn declaration_error(&self, clash: crate::declared_names::Clash) -> DeclarationError {
+        use crate::declared_names::Rule;
+        let span = |node| {
+            let start = tsrs_scanner::get_token_pos_of_node(node, self.source, false);
+            let end = node.loc().source_end().unwrap_or(start).max(start);
+            self.index().span(BytePos(start), BytePos(end))
+        };
+        let stem = crate::declared_names::stem(clash.rule);
+        let message = match clash.rule {
+            Rule::DeclarationAsBody => format!("{stem} {}", clash.statement),
+            Rule::LabelledFunction => stem.to_owned(),
+            _ => match clash.first {
+                Some(first) => {
+                    let start = tsrs_scanner::get_token_pos_of_node(first, self.source, false);
+                    let before = &self.text[..start as usize];
+                    let line = before.matches('\n').count() + 1;
+                    let column = before
+                        .rsplit('\n')
+                        .next()
+                        .map_or(0, |prefix| prefix.encode_utf16().count())
+                        + 1;
+                    format!(
+                        "`{}` {stem}: it was first declared at {line}:{column}",
+                        clash.name
+                    )
+                }
+                None => format!("`{}` {stem}", clash.name),
+            },
+        };
+        DeclarationError {
+            path: crate::host::native_path(self.source.file_name()).to_owned(),
+            span: span(clash.at),
+            first: clash.first.map(span),
+            message,
+        }
     }
 }
 
@@ -842,6 +942,16 @@ impl Finished<'_> {
             .expect("Finished is constructed only after plain-JS diagnostics were collected")
             .clone()
     }
+    /// The declared-name early errors of the unchecked JavaScript files: every one
+    /// is an error.
+    #[must_use]
+    pub fn declaration_errors(&self) -> Vec<DeclarationError> {
+        self.owner
+            .declaration_errors
+            .get()
+            .expect("Finished is constructed only after plain-JS diagnostics were collected")
+            .clone()
+    }
 }
 
 /// The requested native config's program, including imported reference sources.
@@ -887,6 +997,16 @@ impl Project<'_, SyntaxPhase> {
     pub fn plain_js_unfiltered(self) -> Vec<Diagnostic> {
         self.owner
             .plain_js_unfiltered
+            .get()
+            .expect("Finished is constructed only after plain-JS diagnostics were collected")
+            .clone()
+    }
+    /// The declared-name early errors of the unchecked JavaScript files: every one
+    /// is an error.
+    #[must_use]
+    pub fn declaration_errors(self) -> Vec<DeclarationError> {
+        self.owner
+            .declaration_errors
             .get()
             .expect("Finished is constructed only after plain-JS diagnostics were collected")
             .clone()

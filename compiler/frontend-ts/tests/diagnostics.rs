@@ -280,3 +280,47 @@ fn unchecked_javascript_and_plain_javascript_keep_distinct_diagnostic_policies()
         assert_eq!(codes, expected, "{name} checking policy");
     }
 }
+
+/// ECMAScript's declared-name early errors (NTS0006) stop every JavaScript file
+/// TypeScript does not check, plain or `checkJs: false`, as an error naming both
+/// declarations. A checked file is TypeScript's to judge, so it draws none.
+#[test]
+fn a_name_declared_twice_in_unchecked_javascript_is_an_error() {
+    let dir = scratch::ScratchDir::in_target("js-declared-twice");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.js"),
+        "export {};\n{\n  let f;\n  function f() {}\n}\n",
+    )
+    .unwrap();
+    for (name, check, expected) in [
+        ("plain", "", 1),
+        ("unchecked", ", \"checkJs\": false", 1),
+        ("checked", ", \"checkJs\": true", 0),
+    ] {
+        let config = dir.join(format!("{name}.json"));
+        std::fs::write(
+            &config,
+            format!(
+                "{{\"compilerOptions\":{{\"allowJs\":true,\"target\":\"es2022\",\"noEmit\":true{check}}},\"files\":[\"main.js\"]}}"
+            ),
+        )
+        .unwrap();
+        let snapshot = frontend().snapshot(&config).unwrap();
+        let declared: Vec<_> = snapshot
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "NTS0006")
+            .collect();
+        assert_eq!(declared.len(), expected, "{name}: {declared:?}");
+        for diagnostic in declared {
+            assert_eq!(diagnostic.severity, Severity::Error, "{name}");
+            assert_eq!(diagnostic.labels.len(), 1, "{name}: the first declaration");
+            assert!(
+                diagnostic.message.contains("first declared at 3:7"),
+                "{name}: {}",
+                diagnostic.message
+            );
+        }
+    }
+}

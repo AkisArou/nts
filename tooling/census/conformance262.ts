@@ -148,6 +148,7 @@ import {hostObservations} from "../gate/host-observations.ts";
 import {dataDirectory} from '../gate/reader-inputs/main.ts';
 import {recordCensusPhaseFrame} from './phase-costs.ts';
 import { checkerPin } from "./checker-pin.ts";
+import { judgeEarlyNegative, judgeEarlyPositive } from "./early-errors.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -606,6 +607,9 @@ async function runAll(all: string[]) {
 const causeKey = (d) => `${d.code} ${d.message}${d.where === "harness" ? " [in the harness]" : ""}`;
 
 function classify(row) {
+  // Valid JavaScript never raises nts's own early errors (early-errors.ts).
+  const early = judgeEarlyPositive(row);
+  if (early) return early;
   switch (row.bucket) {
     case "strict-pass":
       return { outcome: "pass" };
@@ -742,6 +746,8 @@ function judgeNegative(row, negative) {
     }
     return classify(row);
   }
+  const early = judgeEarlyNegative(row, negative);
+  if (early) return early;
   const checker = [...new Set((row.diagnostics ?? []).map((d) => d.code).filter((k) => k.startsWith("TS")))];
   if (checker.length === 0) {
     const how = row.bucket === "strict-pass" ? "ran to completion"

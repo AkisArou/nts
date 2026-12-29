@@ -37,11 +37,12 @@ pub(crate) fn append(
         }
     }
     reported.sort();
-    Diagnostics {
+    let mut diagnostics = Diagnostics {
         snapshot,
         project_root,
-    }
-    .diagnostics(project, reported)
+    };
+    diagnostics.diagnostics(project, reported)?;
+    diagnostics.declaration_errors(project)
 }
 
 struct Diagnostics<'a> {
@@ -96,6 +97,27 @@ impl Diagnostics<'_> {
         Ok(())
     }
 
+    /// ECMAScript's declared-name early errors of the plain-JS files, which
+    /// TypeScript does not report for JavaScript: each is an error that stops
+    /// the program, as a parse error does, and names both declarations.
+    fn declaration_errors(
+        &mut self,
+        project: Project<'_, SyntaxPhase>,
+    ) -> Result<(), SnapshotError> {
+        for error in project.declaration_errors() {
+            let primary = self.location(project, Some(&error.path), Some(error.span))?;
+            let mut diagnostic = Diagnostic::error("NTS0006", error.message, primary);
+            if let Some(first) = error.first {
+                diagnostic.labels.push(Label {
+                    location: self.location(project, Some(&error.path), Some(first))?,
+                    message: "first declared here".to_owned(),
+                });
+            }
+            self.snapshot.diagnostics.push(diagnostic);
+        }
+        Ok(())
+    }
+
     fn diagnostic_location(
         &mut self,
         project: Project<'_, SyntaxPhase>,
@@ -107,12 +129,18 @@ impl Diagnostics<'_> {
         {
             return Ok(location);
         }
+        self.location(project, reported.path.as_deref(), reported.span)
+    }
+
+    fn location(
+        &mut self,
+        project: Project<'_, SyntaxPhase>,
+        path: Option<&camino::Utf8Path>,
+        span: Option<native::Utf16Span>,
+    ) -> Result<Location, SnapshotError> {
         // A global/configuration diagnostic belongs to the actual config. It
         // must not acquire an arbitrary program source as its primary location.
-        let path = reported
-            .path
-            .as_deref()
-            .unwrap_or_else(|| project.config_path());
+        let path = path.unwrap_or_else(|| project.config_path());
         let file = if let Some(index) = self
             .snapshot
             .sources
@@ -143,9 +171,7 @@ impl Diagnostics<'_> {
         };
         Ok(Location {
             file,
-            span: reported
-                .span
-                .map_or(Span::new(0, 0), |span| Span::new(span.start.0, span.end.0)),
+            span: span.map_or(Span::new(0, 0), |span| Span::new(span.start.0, span.end.0)),
         })
     }
 }

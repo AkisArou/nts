@@ -150,6 +150,12 @@ A negative test is judged by how the compiler said no, never by whether it did:
   codes that a named gap in the checker needs, each audited against the
   checker's pin. Rejected only by codes valid JavaScript draws, the case is
   `refused`. Accepted, it is `fail`, and it counts as an **accepted negative**.
+- nts's own early errors are evidence by their meaning, not by measurement:
+  NTS0006, a declared-name rule TypeScript does not report for JavaScript
+  (`compiler/frontend-tsrs/src/declared_names.rs`), is a `SyntaxError`. It
+  passes a parse or early negative that expects a `SyntaxError` and fails any
+  other negative. A positive case that draws it is `fail`, since valid
+  JavaScript never raises an early error.
 - A **runtime** negative passes only if it throws exactly the declared
   constructor.
 
