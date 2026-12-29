@@ -73,9 +73,9 @@ export function isRecordedBinary(binary, sha) {
 
 /**
  * Hand out a cached pin again, if its bytes are still the recorded ones: its
- * folder's time becomes now. The hourly sweep removes an agent's pin three
- * days after its folder's time (tooling/full-check/agent-pins.ts), so a pin
- * ages from its last use, not from its build.
+ * folder's time becomes now. The hourly cleanup removes a pin 14 days after
+ * its last change (tooling/full-check/cleanup.ts), so a pin ages from its
+ * last use, not from its build.
  */
 export function reuse(binary: string, sha: string, now: Date = new Date()): boolean {
   if (!isRecordedBinary(binary, sha)) return false;

@@ -604,9 +604,7 @@ proof is held and names the two revisions in its output. A proof that reached
 the runner also archives those revisions in its held receipt. The worker
 publishes the accepted step results, including any successful retries, and
 updates the shared latest link only after checking `main` at completion.
-A held run retains its measurements under diagnostic names. Hourly upkeep
-counts a completed proof once and prunes its eligible raw cost measurements
-under the same policy as other runs. The step list marks the checks that
+A held run retains its measurements under diagnostic names. The step list marks the checks that
 run now and estimates the others. The last line gives the tree checks'
 wall time. It exits 0 when they run green, 1 for a replay refusal, withdrawal
 or red check, and 3 when the checks cannot run, with the reason.
@@ -863,7 +861,7 @@ they cannot poison the reusable baseline for unchanged artifacts.
   bench tree, while the core goes on running on each new `main`; the hourly
   survey runs from its own timer, `nts-full-check-count.timer`, whatever the
   parts are doing. It checks branches, worktrees, cache roots, slices and disk
-  from live observations and the published disk census, outside the machine
+  from live observations, outside the machine
   line. A live full-check measurement waiting on disk for at least 15 minutes
   raises the `full-check-disk-wait` alarm in the survey's red lines. The alarm
   uses the measurement's receipt and clears on a later survey once its wait
@@ -878,7 +876,7 @@ they cannot poison the reusable baseline for unchanged artifacts.
   during maintenance, and released during the admission wait so the
   controller can hand off. Status shows the hourly verdict and the last
   full count with their observation times and ages. The hourly verdict names
-  the maintenance wait, the last full count and the last completed sweep.
+  the maintenance wait and the last full count.
   More than six hours without a completed maintenance pass is red, with the
   admission line's named blocker when waiting.
   The controller names a unit in its state before the unit
@@ -2110,16 +2108,7 @@ the tooling strict checker owns the source's type checking.
   full-check supervisor reads the candidate's own wait namespace and matches
   the owner to the run's cgroup. The run log names each owned wait when it is
   first seen, including when several waits overlap. Status and the hourly
-  alarm use the oldest wait's receipt, whose largest measured holders come
-  from the published census row of the wait's anchor and carry their
-  observation dates. The census's own date and age, and `stale` past 26
-  hours, accompany every wait reported while a census exists, whether it
-  has a row for the wait's filesystem or not, and whether the wait is
-  placed or not. The receipt's version-1 census evidence (the row's date,
-  completeness and holders) keeps its shape; the census's own date and age
-  are optional fields beside it, so a receipt crosses a handoff between
-  supervisor revisions and either reads it, and a receipt without them takes
-  the census's age when the wait began. A wait whose writer recorded no anchor is placed by this boot's
+  alarm use the oldest wait's receipt. A wait whose writer recorded no anchor is placed by this boot's
   device mapping; a device no floor maps is named, never placed on `/`.
   Historical waits with missing filesystem identity are labeled unknown.
   While a full-check candidate waits, the supervisor, which is main's code,
@@ -2428,7 +2417,7 @@ the tooling strict checker owns the source's type checking.
   Malformed or future diagnostics protect the bundle from retention deletion.
 - **No evidence folders.** The landing check's and the full check's logs are
   the evidence. The landing check keeps three days of logs, and the full
-  check retains runs under the hourly sweep's rules below. A control or a bisect is a
+  check three days of runs, by the cleanup by age below. A control or a bisect is a
   pinned compiler, not a tree: `node tooling/conformance/pin.ts <rev>` builds
   `~/.cache/nts-pins/<12 hex>/nts`.
 - **A gate temporary ends with its run.** One run temporary owner closes after
@@ -2495,32 +2484,9 @@ the tooling strict checker owns the source's type checking.
   (`tooling/full-check/count.ts`) is red when a branch is named by no open
   issue and not in [`plan.md`](plan.md), a worktree is outside the pool and no task names its
   path, or `~/.cache` holds an nts folder that `tooling/full-check/keep.json`
-  does not name with its reason. Issue-named scratch (`nts-scratch/<N>` and
-  `nts-<N>-scratch`) needs no per-issue row: the sweep below keeps or removes
-  it. The daily disk census (`tooling/full-check/disk-census.ts`, its own
-  timer) measures the largest holders of every filesystem a floor guards, one
-  row per `DISK_FLOORS` anchor; earlier measurements carry over by anchor,
-  whatever device number the boot gives it. It runs outside the machine
-  line, as the survey does: idle I/O, its unit's memory and run-time bounds,
-  and a walk budget that starts with the walk. Its unit runs the controller's
-  revision from the controller's run tree, under the controller lock, so a
-  landed census change applies while `verified`, and with it the supervisor's
-  checkout, is held back. The count names a census older
-  than 26 hours stale, with its age. The census measures issue scratch in
-  both forms on the devices holding the full
-  check's tree and target, within its bounded walk. The count reports a red
-  line for each issue measured above 40 GiB on one of those devices,
-  naming its paths, allocated sizes and census date so the worker can release
-  disposable build products. A budget total uses complete measurements from
-  one scratch pass. The census rotates an issue's paths on the same device
-  together. A group cut short by an earlier group gets the next turn. A
-  group that runs out of budget on the first turn yields to the others.
-  Incomplete coverage is reported even when the census has an earlier
-  measurement for a path. This budget is a report. Deletion remains with
-  the approved retention kinds below, and admission uses the filesystem
-  floor. Non-issue exceptions remain explicit.
-  The full count runs under maintenance and includes the deeper cache,
-  citation and target observations.
+  does not name with its reason.
+  The full count runs under maintenance and includes the deeper cache and
+  target observations.
   If a historical gate probe recreates `~/.cache/nts-gate/bin`, the count
   reports the undeclared folder as a red line and leaves it in place.
   `keep.json` also declares each cargo target inside a rule's folder, with
@@ -2537,246 +2503,42 @@ the tooling strict checker owns the source's type checking.
   Rules alone let 1,364 branches, 185
   worktrees and 120 GB of evidence folders pile up by 11-06; a red step does
   not.
-- **The full check sweeps its approved leftovers** in the admitted maintenance
-  pass, then publishes the full count. It removes scratch left by stopped runs past the root's age in
-  `keep.json` once everything inside has settled for that long. It removes
-  its day-old pins of commits outside `main` and `verified` that no task names.
-  It removes a worker's pin (`tooling/full-check/agent-pins.ts`) once
-  all of these hold:
-  - its commit is neither `main`'s nor `verified`'s, and no records run holds it;
-  - its folder and everything inside are more than three days old. pin.ts
-    stamps the folder whenever it hands a cached pin out, so the three days
-    count from its last use;
-  - no live process or unit uses it;
-  - nothing cites it.
-  - **A citation** is the pin's sha12 (its commit's first twelve hex digits)
-    not preceded by a hex digit. The path `nts-pins/<key>`, the bare key and
-    the full sha all count. The sources are:
-    - an open issue's body or comments;
-    - any committed file on main;
-    - a commit an open issue's local branch owns, or a file that branch
-      changed;
-    - the `summary.json` of a run under `~/.cache/nts-gate/runs`,
-      `nts-landing/runs` or `nts-full-check/runs`, while the run exists;
-    - a file under an open issue's scratch: its text, its name or a link's
-      target.
-  - **The scratch and the runs' summaries are read through an index**
-    (`~/.cache/nts-full-check/pin-citations.json`, versioned and written
-    atomically). It keys each file by its path, inode, size, mtime and
-    ctime, so each pass rereads only changed files. A file with a NUL in
-    its first 8 KiB is binary and is skipped. A pass has its own deadline:
-    one cut short keeps its progress for the next pass, and only a walk
-    that reaches its end drops the entries of files that are gone. The walk
-    goes on past an unreadable file, which still keeps every agent pin.
-  - **Every source fails closed.** A source that cannot be read whole keeps
-    every agent pin and is a note, and so does a damaged index until a
-    complete walk has rebuilt it. Each pin is kept, and named with its
-    reason, when its record cannot be trusted: a missing or unreadable
-    `provenance.json`, or one that names another commit. A folder that is
-    plainly no pin is only named. A staged `.partial-*` pin is skipped for
-    a day, then judged like any agent pin.
-  - **Before each removal** the sweep reads the open issues' texts again,
-    with main and the branches; the index stands from the count. It also
-    reads main, `verified`, the records runs' pins, the folder's identity,
-    its age and its live use.
-  To keep a pin you still need, cite it in your issue.
-  It removes hand-run gate logs (`~/.cache/nts-gate/runs`) and inner run logs
-  (`~/.cache/nts-inner`) past three days if nothing inside changed in that
-  time. It removes full-check run folders past their declared age in
-  `keep.json`. It stops an empty nts slice bound to no active unit by name.
-  It removes an issue's scratch folder
-  (`tooling/full-check/issue-scratch.ts`) once the issue, or the pull request
-  of that number, is closed and its three days have passed, nothing inside
-  the folder changed in those three days, no live process uses it, and
-  nothing cites it.
-  - **When the three days start.** An issue closed by hand starts them at its
-    last close; a pull request closed unmerged at its last close. An issue a
-    commit closed (a landing, or a closing pull request's merge commit), and a
-    merged pull request by its merge commit, waits for `verified`: a red full
-    check reverts the culprit and reopens its issue, which is when the scratch
-    matters most. While `verified` does not contain the commit the folder is
-    kept, "not yet verified"; once it does, the three days start at the later
-    of the close and the time `verified` first contained the commit, read
-    from the `verified` ref's reflog. The full check is that ref's one
-    writer, and each advance leaves an entry with its commit and time; a
-    reflog that ends while still containing the commit gives its oldest
-    entry, which only waits longer. A commit that main has reverted ("This
-    reverts commit <sha>.") keeps its folder. A reopened issue is open.
-  - **A citation** is any mention of the folder, bounded on both sides so that
-    each form names only its own folder (`nts-scratch/<N>` is neither
-    `nts-scratch/<N>0` nor `nts-<N>-scratch`; `scratchMentions` in
-    `tooling/full-check/keep.ts`): in a committed file anywhere on main, in a
-    file an open issue's local branch (`<M>` or `<M>-<slug>`) changed against
-    its merge base with main, or in an open issue's body or comments.
-  - **A cited folder loses only its regenerable build output** (deletion
-    kind 15, `tooling/full-check/build-output.ts`), once it passes every
-    other guard above; it is never removed whole. What its citing texts name
-    stays: the spellings `scratch-prune.ts` reads (a path after the folder in
-    any home or cache spelling; a relative path against the folder root or a
-    path the same texts name absolutely; `{a,b}` braces; `*` and `?` within
-    one component), and every file whose SHA-256 a citing text gives. A main
-    file's citing texts include one hop of the committed files its Markdown
-    links; a linked file main holds but Git cannot read keeps the folder as
-    a note, and only a path main does not hold, a directory or a binary
-    blob cites nothing. A named directory keeps its subtree, a named file itself, and a
-    link inside the folder passes a citation on to its target; a bare
-    mention of the folder names nothing by itself. Outside those paths the
-    sweep removes only what the content says is build output, whatever the
-    name:
-    - an ELF relocatable, executable or shared object, never a core dump;
-    - a thin Mach-O object, executable or dylib, never a core dump;
-    - a COFF object or a PE image;
-    - LLVM bitcode, raw or wrapped;
-    - C or LLVM IR nts emitted, by the first line its emitters write (read
-      from `compiler/codegen/c/src/emit/program.rs` and
-      `compiler/codegen/llvm/src/lib.rs`), or IR LLVM printed
-      (`; ModuleID = '`), only beside build output that goes from the same
-      directory;
-    - a cargo target directory (cargo's `CACHEDIR.TAG`), whole, unless
-      something inside it is cited.
+- **Scratch, runs and pins are cleaned by age.** `tooling/full-check/cleanup.ts`
+  runs in the admitted maintenance pass and has one rule. `keep.json` lists
+  every folder nts tools keep under `~/.cache`; each of its `aged` rows is a
+  root with a number of days. Each folder directly inside such a root (one
+  issue's scratch, one run, one pin) goes whole once nothing anywhere inside
+  it has changed for that long, by modification or change time. It is never
+  thinned file by file, and nothing outside an `aged` row is looked at.
+  - **Ages.** 14 days. `nts-full-check/runs` and `nts-gate/runs` have three,
+    because they grow by gigabytes a day.
+  - **What stays, whatever its age:** a folder its row's `except` names
+    (`nts-scratch/keep`, the coordinator's); the scratch of an open issue, or
+    of one closed for less than the row's days, by any issue number in the
+    folder's name; a pin or run the full check's state, `main` or `verified`
+    names; a registered worktree; a folder a live process or unit uses,
+    through any mount of its disk, or with a mount inside.
+  - **What cannot be read keeps the root.** Without GitHub's issues, the full
+    check's state or the worktrees, nothing in the roots they decide goes;
+    the pass names the root and the cause, and ends `INSTRUMENT`.
+  - **Links are never followed**, and an entry on another device or of
+    another user keeps its folder by name. A folder is renamed to
+    `.removing-<name>` before its files go, so a stopped removal leaves no
+    half folder under its own name; the next pass finishes it.
+  - **Evidence goes to `~/.cache/nts-scratch/keep/`.** Citing a path does not
+    keep it. When a record, a page or an issue cites it, copy it to `keep/`
+    under its path relative to `~/.cache`, a large folder as one archive
+    beside that path (`tar | zstd -3 --long=27`, read back with `--long=27`).
+    Add its row to `keep/index.tsv` (old path, kept path, SHA-256, who cites
+    it) and its digest to `keep/SHA256SUMS`, and cite the kept path. A record that
+    cites the old path is resolved through that index and is not rewritten.
+  - **What it says.** Each pass logs every folder it removed with its size,
+    age and rule. `node tooling/full-check/cleanup.ts --dry-run` prints what
+    the next pass would remove. While the committed `CLEANUP_REMOVES` in
+    `cleanup.ts` is false, every pass is a dry run.
 
-    Every other entry stays: logs, tables, JSON, Markdown, emitted text with
-    no object beside it, links and what they point to. The walk never
-    follows a link: it reads a directory only at its physical path and a
-    file only through a descriptor that is the entry it saw. An entry it
-    cannot read or one on another device keeps the folder as a note.
-  - **Shown first.** The count names each prune as a red line with its
-    entries, the bytes they free, the newest time and the cited paths that
-    stay, and links a manifest of the exact proposed paths by its path and
-    SHA-256 (under `~/.cache/nts-full-check/issue-scratch-announced/manifests/`).
-    A file's blocks count once, by device and inode, and only when every
-    link of it goes; a link kept elsewhere frees nothing. Once the count's
-    report is written, the hourly pass records, for each folder whose line
-    the report holds, when a published report first showed each entry (its
-    path, kind, identity and a cargo target's inventory): a new entry gets
-    the publication's time, and an entry already shown keeps its first.
-    A count whose report is not written, or a report without the folder's
-    line, records nothing. A sweep removes only entries a report showed at
-    least half an hour before, so the hourly pass that first shows an entry
-    only reports it and the next pass's sweep removes it. A published count
-    that does not show a folder (open, changed or unreadable again) forgets
-    its announcements, so the folder is shown afresh. Whether a process
-    uses the folder is read by the sweep, before and after its receipt.
-  - **What it says.** Every kept folder is named with its reason, the folders
-    of open issues in one line. A source that cannot be read keeps every
-    folder it would decide and is a note: the open issues, main, a branch,
-    the open issues' texts, a state, a closer that names no commit, the
-    `verified` ref or its reflog, a closing commit Git cannot resolve, and
-    main's revert of it. Only a number GitHub cannot resolve is that one
-    folder's unknown.
-  - **Before each removal** the sweep reads the issue's state, its closer's
-    containment and revert, the citations on main and open branches, and the
-    folder's own guards again. A prune plans the folder again from fresh
-    citations and removes only an entry both plans remove with the same
-    identity (device, inode, size, modification and change time), and
-    emitted text only beside a binary that still goes. The open issues'
-    texts are read once per sweep and shared with the run folders' guard.
-  - **Whole-folder removal** goes through the guarded sweep. For manual upkeep,
-    run `systemctl --user start nts-full-check-count.service`. Treat the
-    count's report as inventory.
-    Before touching an issue folder, the sweep writes a durable receipt in
-    `~/.cache/nts-full-check/issue-scratch-receipts/`, under the full check's
-    kept root. It names the path, the closed issue or pull request and its
-    close time, the final citation check, the reason and the process's UID
-    and PID. Failure to publish the receipt keeps the folder. After publication,
-    the sweep checks the folder's identity, settled contents and live use again
-    before touching it. It records the removal time after deletion completes.
-    A receipt without that time records an attempt with no confirmed removal.
-    A prune's receipt (`action: prune-build-output`, `deletionKind: 15`) lists
-    every entry with its kind, bytes and time, the cited paths that stay and
-    every build output a citation keeps with how (by name, through a link,
-    or by its digest), before anything goes. Just before each entry goes,
-    the sweep checks that its directory is still the physical directory its
-    path names and that the entry has the same identity. Binaries and cargo
-    targets go first, then emitted text beside a binary this removal took.
-    A cargo target's whole inventory is read again and must equal the
-    plan's; it goes bottom-up, each entry checked, and a directory that
-    gained an entry refuses its removal. Its `CACHEDIR.TAG` goes only after
-    every other entry has gone, so a target that refuses part of its removal
-    stays a whole cargo target. Unlinking one
-    hard link of a file changes the time its other links show, so the next
-    link of that file the prune reaches is read at once (same file, size and
-    modification time, one link fewer) and checked by that identity. The
-    first failed check ends the prune, and the completion names what was
-    removed.
-  The hourly sweep owns full-check run retention. It keeps and names a run
-  if an entry changed within the age window, a committed `docs/records/`
-  entry or an open issue (including its comments) cites it, `runs/latest`
-  points to it, the controller still references it, or a live unit or process
-  uses it. A process can hold a run through its working directory, executable or an
-  open file. An unavailable observation keeps the run. Paths stored as
-  benchmark provenance can age out with their run. A wildcard citation
-  requires a named run prefix. The sweep refreshes the citation snapshot
-  once before removing any folders and reads the local guards again before
-  each removal.
-  Build output and raw cost retention use their separate owners above.
-  Everything else the count only reports.
-- **A cited closed issue's scratch is pruned by hand to what its records cite**
-  (`tooling/full-check/scratch-prune.ts`), only for issues the user approves
-  by number. The hourly sweep removes an uncited folder whole and takes only
-  the regenerable build output of a cited one (deletion kind 15, above);
-  everything else in a cited folder goes only through this pruner. `plan` is the dry run:
-  it lists each folder's kept entries with their SHA-256, and what would go.
-  `apply` removes exactly that list. `verify` checks that every citation
-  still resolves. What a folder keeps:
-  - **Cited entries.** The pruner keeps each entry a citing record names:
-    - an absolute path, in any home or cache spelling (`~`, `$HOME`,
-      `${HOME}`, the expanded path);
-    - a relative path, resolved against the folder root or against a
-      directory the same record cites (a table under "relative to …", a JSON
-      root and its names), in a backtick span, a table cell, a JSON string or
-      prose, with `{a,b}` braces expanded.
-    A cited directory keeps its subtree. The folder root is an anchor and
-    keeps nothing by itself.
-  - **Citations by content.** Every SHA-256 a citing record gives keeps each
-    file of the folder with that digest, named or not, so `plan` hashes every
-    file. The dry run lists the record digests that match no file.
-  - **Linked companion files.** A committed file that a citing Markdown
-    record links relatively (`[x](x.json)`, inside `docs/` or `results/`) is
-    read as part of that record, one hop. Its digests are content citations
-    and its paths are tried as citations.
-
-  The dry run also lists, for information only, each file to be removed
-  whose SHA-256 any committed file of `docs/` or `results/` gives, with no
-  kept copy.
-  - **One hop of binding.** A directly cited file that names another file of
-    the folder together with that file's SHA-256 keeps it. The bound file is
-    not read for further bindings.
-  - **Link targets.** A kept link's target is kept while the link stays inside
-    the folder. A link out of the folder is never followed: the link itself is
-    kept or removed, and its target is never read.
-
-  A digest pairs with a path in the same table row or paragraph, or in JSON
-  by the object's structure (the key's own value, a `<key>Sha256` sibling, or
-  a lone `sha256`). A cited file whose digest appears in its record is
-  verified; one with no digest is kept unverified.
-
-  Any of these refuses the folder by name, and nothing in it is removed:
-  - an issue that is not closed, or whose state is unknown;
-  - a cited or bound file whose SHA-256 disagrees with its record;
-  - a hashed citation through a link out of the folder;
-  - an absolute citation that names nothing;
-  - an entry on another device;
-  - at apply, a changed issue state, inconsistent plan or changed folder
-    between the dry run and apply.
-
-  Apply checks that the folder has the same paths and that kept content has
-  the same SHA-256. Directories and inodes with every link inside the folder
-  in both inventories must keep their full `lstat` row, including ctime, link
-  count and allocated blocks. If either inventory shows an outside link, the
-  entry must keep its device, inode, type, mode, size, nanosecond mtime and
-  symbolic link text. Gaining or losing outside links alone is allowed.
-
-  Before each unlink, apply rechecks the listed entry against the apply
-  inventory. For an inode whose links were all local in that inventory, it
-  checks the exact ctime and link count. After unlinking a local name, it
-  checks that the next listed link's count fell by one and uses that link's
-  ctime for its next unlink check. For an inode with an outside link in that
-  inventory, apply checks the folder-visible identity and that its live link
-  count accounts for at least the remaining local names. Each directory
-  removal checks the device, inode and type, then requires the directory to
-  be empty. Apply estimates freed bytes from its current inventory, counting
-  each inode once when the removal list covers every link.
+  The count stops an empty nts slice bound to no active unit by name, and
+  reports everything else.
 - **Kept on purpose:** the Chromium build caches, because rebuilding them is
   slow.
 - **Future state versions are read-only.** Every shared versioned state owner
@@ -2881,70 +2643,18 @@ the tooling strict checker owns the source's type checking.
   private fixture invocations without a channel retain the process writer;
   a supplied broken channel never falls back.
   A failed process output disables every session sharing it.
-  Only `runs` rules and log rules explicitly marked as gate-run roots in
-  `keep.json` supply raw-cost inventory roots. After admission the
-  maintenance unit runs Node cache retention, raw-cost retention, pool upkeep
-  and the full count with the guarded leftover sweep, in that order
+  After admission the maintenance unit runs Node cache retention, the cleanup
+  by age, pool upkeep and the full count, in that order
   (`tooling/full-check/upkeep.ts`). The admission measures the dispatcher and
   its owner units in their shared scope.
   Each owner runs in a unit of its own with its own `RuntimeMaxSec`, which stops the
-  unit's whole cgroup. The first three bounds sum to eight minutes. The
-  full count and sweep have a 30-minute bound after admission. Each owner
+  unit's whole cgroup. Their bounds are 2, 15, 4 and 30 minutes. Each owner
   journals its start, its outcome and duration, and its own lines; a timeout
   or failure names that owner and the next owner still runs. Pool upkeep
   journals each of its phases as it starts and ends. The selected controller
   tree stays shared-locked across the admitted pass. A disk admission that
   reaches its floor invokes pressure reclamation through `DiskCapacity`
-  independently of the scheduled pass. Raw-cost retention
-  skips summaries without raw costs or a detach receipt, validates JSON in
-  bounded chunks retaining only decision facts, and rechecks the original
-  byte digest before deletion. Each summary is read in full once: its
-  decision facts and digest go to the root's ledger beside its collector
-  lock, keyed by the summary's full lstat identity, written as each is
-  learned. A pass takes an unchanged summary's decision from the ledger; a
-  removal reads its summary again and requires the same decision. An
-  unreadable or unknown-version ledger is rebuilt by reading, and the pass
-  that rebuilds it removes nothing in that root. The hourly pass
-  stops reading at a deadline inside its bound; a root with an unread summary
-  removes nothing that pass, and the next pass resumes from the ledger.
-  `service.ts --count-upkeep raw-costs --inventory-only` fills the ledgers
-  with no deadline and removes nothing; it journals what the pass would
-  release. Ranking only
-  payload-bearing runs conservatively preserves at least the newest three
-  completed runs overall. Non-run files and directories without summaries
-  are routine. Interrupted or cleanup-failed reds do not occupy the
-  completed-run window; only normally completed reds count toward it.
-  Unknown/unreadable verdicts, invalid green
-  completion facts, an unknown `case_costs` version, and lock, identity,
-  lifecycle, hold and reader refusals remain logged.
-  The hourly upkeep retains raw `costs/` for the newest three completed runs
-  in each declared run root and every held, unfinished or unknown run. Older
-  runs keep raw costs for a fixed time past the end their summary records
-  (`started` plus `wall_s`), by why they are kept; `RAW_COST_KEEP_DAYS` in
-  `tooling/full-check/cost-retention.ts` owns the ages, as an ordered list:
-
-  | Kept because, first that applies | Raw costs kept past the run's end |
-  |---|---|
-  | the run's verdict is red, completed or not | 7 days |
-  | a noncanonical or unknown environment (a gate run by hand) | 3 days |
-  | `case_costs` missing or with reader errors | 14 days |
-
-  The first reason a run has sets its age, never a longer later one: the
-  owner chose the ages over a table that classified each run by its first
-  reason, so a red hand run keeps 7 days and a hand run whose case costs
-  failed keeps 3. A proof attempt's own summary is aged the same way by its
-  environment and `case_costs`, not its verdict. Partial
-  coverage remains in its summary and does not by itself retain raw. A
-  reason whose age cannot be computed (no valid `started` or `wall_s`, or an
-  end later than the wall clock) keeps raw costs as a routine keep naming the
-  missing fact. An older green canonical run with materialized `case_costs`
-  loses raw events at once. Known terminal schemas, closed lifecycle and any outer
-  measurement state, unchanged records and physical identities, a collector
-  lock and absent process/unit holders authorize every removal. A durable
-  identity receipt allows an interrupted detachment to resume. Only `costs/`
-  is removed: summaries and logs keep their existing retention. The journal
-  names each removal with the reason whose age released it and the bytes the
-  pass released.
+  independently of the scheduled pass. Raw `costs/` go with their run.
 - **Census phase CPU explains the retained step total.** TypeScript and
   test262 backend steps publish disjoint materialization, native capture and
   checking, lowering and preparation, emission, host compilation and linking,
@@ -3576,19 +3286,8 @@ the first node task.
   Plain branch switches remain named, protected mismatches
   ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
-- **Gate disk reclamation follows declared writers.** Older green raw costs
-  can go only after a known materialized summary with zero reader errors,
-  beyond the newest three completed runs. Red, hand-run and unmaterialized
-  runs keep raw costs 7, 3 and 14 days past their recorded end, the first
-  reason a run has setting its age (`RAW_COST_KEEP_DAYS`;
-  [log](records/notebooks/decisions-log.md#raw-costs-expire-by-why-they-are-kept-12-19)).
-  Only declared gate-run roots are
-  inventoried; routine non-runs and known red policy keeps stay quiet.
-  Interrupted/cleanup-failed reds stay outside the completed window; invalid
-  green completion and unknown/lifecycle/hold refusals remain visible.
-  Summary validation streams bounded decision facts, once per summary
-  identity. The hourly survey runs outside memory admission. Pool and cache
-  upkeep and the full count and sweep run in distinct bounded units inside
+- **Gate disk reclamation follows declared writers.** The hourly survey runs outside memory admission. Pool and cache
+  upkeep, the cleanup by age and the full count run in distinct bounded units inside
   the coalesced maintenance job, after admission. Pressure reclamation runs in
   `DiskCapacity`. Cargo
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
@@ -4165,11 +3864,9 @@ death; an absent timestamp remains explicit after forced termination.
   decision
   ([log](records/notebooks/decisions-log.md#a-gate-step-takes-its-build-targets-disk-before-memory-12-25)).
 
-- **Full-check disk waits and issue scratch have reported limits.** The
-  measurement observes its candidate's own wait. The hourly survey raises a
-  disk-wait alarm at 15 minutes and reports an issue's census usage above
-  40 GiB on a device the full check's tree or target uses. The budget reports
-  usage and leaves deletion to the approved retention kinds.
+- **Full-check disk waits have a reported limit.** The measurement observes
+  its candidate's own wait. The hourly survey raises a disk-wait alarm at 15
+  minutes
   ([log](records/notebooks/decisions-log.md#full-check-disk-waits-and-issue-scratch-have-reported-limits-12-21)).
 
 - **Compiled cleanup follows observed ownership.** Inactivity and CPU decisions
@@ -4362,20 +4059,14 @@ death; an absent timestamp remains explicit after forced termination.
 - **This workflow** (11-06): the landing check, the full check after
   landing, tasks that land within a day, agents per task, and the fresh start
   ([log](records/notebooks/decisions-log.md#fresh-start-11-06)).
-- **The full check sweeps approved leftovers** (11-08, 11-09, 11-10,
-  11-29, 12-19): stopped runs' scratch past its age by `keep.json`'s rule, its own
-  pins of commits that are neither `main` nor `verified`, workers' pins
-  three days after their last use that nothing cites (the owner's standing
-  rule of 12-19), the logs of gates
-  run by hand past three days, full-check run folders past their declared
-  age with the hourly sweep's retention guards, and an empty nts slice
-  bound to no active unit and older than the count's hour, stopped
-  by name. Every other red line stays report-only
-  ([log](records/notebooks/decisions-log.md#the-full-check-sweeps-11-08),
-  [log](records/notebooks/decisions-log.md#hand-run-gate-logs-are-swept-11-09),
-  [log](records/notebooks/decisions-log.md#the-full-check-stops-empty-unbound-nts-slices-11-10),
-  [log](records/notebooks/decisions-log.md#full-check-run-folders-are-swept-11-29),
-  [log](records/notebooks/decisions-log.md#uncited-agent-pins-are-swept-12-19)).
+- **Scratch, runs and pins are cleaned by age** (12-29): whole folders past
+  their root's days in `keep.json`, with the evidence copied to
+  `nts-scratch/keep/` first. It replaces the sweeps that proved from
+  citations what could go
+  ([log](records/notebooks/decisions-log.md#scratch-runs-and-pins-are-cleaned-by-age-12-29)).
+  The count also stops an empty nts slice bound to no active unit and older
+  than the count's hour, by name; every other red line stays report-only
+  ([log](records/notebooks/decisions-log.md#the-full-check-stops-empty-unbound-nts-slices-11-10)).
 - **Streams, groups and tasks** (11-10): a stream holds foundation and theme
   groups; a group names its design and rows or executable contracts and
   holds independently landable tasks. Only a ready leaf carries `task`.
@@ -4709,29 +4400,6 @@ death; an absent timestamp remains explicit after forced termination.
   requiring native planning. A source-owned population change deletes the
   stale fixture record. Independent completed benchmark updates survive
   another case's incomplete measurement without hiding that failure.
-
-- **Issue scratch retention is derived.** Open issue state and citations keep
-  issue-named scratch without per-task keeper edits: any mention on main, in
-  an open issue's branch or in an open issue's text. Missing observations
-  keep it by name. The hourly sweep removes an uncited folder three days
-  after a close by hand, or three days after `verified` first contained the
-  commit that closed it, once the folder is settled and unused. The same
-  guarded sweep owns manual whole-folder removal. The count report is
-  inventory. Removal requires a durable receipt and fresh local guards
-  after publication. The sweep records completion after deletion
-  ([log](records/notebooks/decisions-log.md#issue-scratch-retention-is-derived-11-15),
-  [sweep](records/notebooks/decisions-log.md#closed-issues-uncited-scratch-is-swept-11-29),
-  [receipts](records/notebooks/decisions-log.md#issue-scratch-removal-requires-a-durable-receipt-12-01)).
-  A cited folder of a closed issue loses only its regenerable build output,
-  told by content, outside the paths and digests its citations name
-  (deletion kind 15); it is never removed whole
-  ([log](records/notebooks/decisions-log.md#a-cited-closed-issues-scratch-loses-its-regenerable-build-output-12-28)).
-
-- **Closed issues' scratch is pruned to its citations.** On the user's yes per
-  issue, a closed issue's folder keeps exactly what committed records cite,
-  plus one hop of digest bindings. A dry run is posted on the issue first,
-  and the apply removes only that list
-  ([log](records/notebooks/decisions-log.md#closed-issue-scratch-is-pruned-to-its-citations-11-27)).
 
 - **Cargo configuration is empty and checked.** The shared Cargo home keeps
   its complete cache protocol. Cargo's two configuration spellings must be

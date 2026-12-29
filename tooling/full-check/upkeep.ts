@@ -1,6 +1,6 @@
 // The admitted count maintenance (docs/workflow.md, "After landing: the
-// full check"). The owners look after Node's compile cache, the raw cost
-// events of completed runs, the worktree pool, and the leftovers. Each runs in a
+// full check"). The owners look after Node's compile cache, the folders that
+// have aged out (cleanup.ts), the worktree pool, and the count. Each runs in a
 // unit of its own with its own bound, cheap bounded owners first, so one
 // owner's hang or failure never starves the others and the journal names the
 // owner a bound stopped. A unit's bound stops its whole cgroup, children
@@ -8,19 +8,16 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { look, newJob, start, type Units } from "./background.ts";
-import { RAW_COST_KEEP_DAYS, type CostRelease, type CostRetention } from "./cost-retention.ts";
+import type { Cleanup } from "./cleanup.ts";
 import type { NodeCacheRetention } from "./node-cache-retention.ts";
 
-export const UPKEEP_OWNERS = ["node-cache", "raw-costs", "pool"] as const;
+export const UPKEEP_OWNERS = ["node-cache", "cleanup", "pool"] as const;
 export type UpkeepOwner = (typeof UPKEEP_OWNERS)[number];
-export const MAINTENANCE_OWNERS = [...UPKEEP_OWNERS, "leftovers"] as const;
+export const MAINTENANCE_OWNERS = [...UPKEEP_OWNERS, "count"] as const;
 export type MaintenanceOwner = (typeof MAINTENANCE_OWNERS)[number];
-const LEFTOVER_BOUND_S = 30 * 60;
-/** Each owner's bound, in seconds. Together they are the hour's eight upkeep minutes. */
-export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-cache": 120, "raw-costs": 120, pool: 240 };
-/** Raw-cost retention stops reading summaries this long into its bound, so it
- * ends on its own and reports what it learned rather than being stopped. */
-export const RAW_COST_DEADLINE_S = 100;
+const COUNT_BOUND_S = 30 * 60;
+/** Each owner's bound, in seconds. */
+export const UPKEEP_BOUNDS_S: Readonly<Record<UpkeepOwner, number>> = { "node-cache": 120, cleanup: 900, pool: 240 };
 export const UPKEEP_UNIT_PREFIX = "nts-full-check-upkeep";
 
 export const isUpkeepOwner = (value: string): value is MaintenanceOwner => (MAINTENANCE_OWNERS as readonly string[]).includes(value);
@@ -31,7 +28,8 @@ export type UpkeepEffects = {
   prunePool: () => string[];
   /** Recomputable cache upkeep, report-only. */
   pruneNodeCache: () => NodeCacheRetention;
-  pruneCosts: () => CostRetention;
+  /** Removes the folders that have aged out (cleanup.ts). */
+  cleanup: () => Cleanup;
 };
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -40,7 +38,11 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 export function upkeepOwner(owner: UpkeepOwner, fx: UpkeepEffects): boolean {
   try {
     if (owner === "pool") for (const line of fx.prunePool()) fx.log(line);
-    else if (owner === "raw-costs") return costLines(fx.pruneCosts(), fx.log);
+    else if (owner === "cleanup") {
+      const { lines, complete } = fx.cleanup();
+      for (const line of lines) fx.log(`cleanup: ${line}`);
+      return complete;
+    }
     else {
       const cache = fx.pruneNodeCache();
       fx.log(`Node compile cache: ${cache.state}, removed ${cache.removed} entries / ${cache.removedBytes} bytes, kept ${cache.keptBytes} bytes`);
@@ -49,35 +51,9 @@ export function upkeepOwner(owner: UpkeepOwner, fx: UpkeepEffects): boolean {
     }
     return true;
   } catch (error) {
-    fx.log(owner === "pool" ? `pool: upkeep failed: ${message(error)}` : owner === "raw-costs"
-      ? `raw costs upkeep warning: ${message(error)}` : `Node compile cache warning: ${message(error)}`);
+    fx.log(owner === "node-cache" ? `Node compile cache warning: ${message(error)}` : `${owner}: upkeep failed: ${message(error)}`);
     return false;
   }
-}
-
-function costLines(costs: CostRetention, log: (line: string) => void): boolean {
-  const expired = (row: CostRelease) => row.expired.length ? ` (${row.expired.join(", ")} keep expired)` : "";
-  for (const row of costs.removed) log(`raw costs: removed ${row.run}/costs, ${row.allocatedBytes} allocated bytes${expired(row)}`);
-  for (const [verb, rows] of [["released", costs.removed], ["would release", costs.eligible]] as const) {
-    if (!rows.length) continue;
-    const bytes = rows.reduce((sum, row) => sum + row.allocatedBytes, 0);
-    const byKeep = RAW_COST_KEEP_DAYS.map(({ reason }) => {
-      const held = rows.filter(row => row.expired.includes(reason));
-      return held.length ? [`${reason} ${held.length} runs, ${held.reduce((sum, row) => sum + row.allocatedBytes, 0)} bytes`] : [];
-    }).flat();
-    log(`raw costs: ${verb} ${bytes} allocated bytes from ${rows.length} run${rows.length === 1 ? "" : "s"}${byKeep.length ? `; expired keeps: ${byKeep.join("; ")}` : ""}`);
-  }
-  for (const row of costs.kept) if (!row.routine) log(`raw costs: kept ${row.run}: ${row.reason}`);
-  for (const row of costs.inventory) {
-    const said = [
-      ...row.parsed ? [`read ${row.parsed} summar${row.parsed === 1 ? "y" : "ies"} in full, ${row.ledgered} decided from its ledger`] : [],
-      ...row.unread ? [`${row.unread} unread at the deadline: its inventory continues next pass and it removes nothing until complete`] : [],
-      ...row.deferredRemovals ? [`${row.deferredRemovals} removal${row.deferredRemovals === 1 ? "" : "s"} deferred to the next pass`] : [],
-      ...row.rebuilt === undefined ? [] : [`its ledger was rebuilt: ${row.rebuilt}`],
-    ];
-    if (said.length) log(`raw costs: ${row.root}: ${said.join("; ")}`);
-  }
-  return true;
 }
 
 /** How an owner's bounded run ended. */
@@ -89,7 +65,7 @@ export async function runUpkeepOwners(run: (owner: MaintenanceOwner, boundS: num
   clock: () => number, owners: readonly MaintenanceOwner[] = UPKEEP_OWNERS): Promise<void> {
   const failed: string[] = [];
   for (const owner of owners) {
-    const bound = owner === "leftovers" ? LEFTOVER_BOUND_S : UPKEEP_BOUNDS_S[owner], started = clock();
+    const bound = owner === "count" ? COUNT_BOUND_S : UPKEEP_BOUNDS_S[owner], started = clock();
     log(`upkeep ${owner}: starts, bound ${bound} s`);
     let outcome: OwnerRun;
     try { outcome = await run(owner, bound); } catch (error) { outcome = { state: "INSTRUMENT", why: message(error) }; }

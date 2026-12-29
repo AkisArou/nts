@@ -11,7 +11,7 @@ import {diskMount,hostObservations} from './host-observations.ts';
 import {ownMemory} from './test-memory.ts';
 import {buildGeneration,completeBuild} from './build-completion.ts';
 import {DiskCapacity,RECLAIM_AGAIN_MS,type TemporaryDiskWait} from './disk-capacity.ts';
-import {describeFullCheckDiskWait,waitReclaimer} from '../full-check/disk-census.ts';
+import {describeFullCheckDiskWait,waitReclaimer} from '../full-check/disk-wait.ts';
 import {TemporaryAdmission} from './admission.ts';
 import {COST_HISTORY_NAME,writeCostHistory} from './step-scheduling.ts';
 import {reclaimDisk,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,observedReclaimOwnership,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';

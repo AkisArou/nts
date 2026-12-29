@@ -44,12 +44,12 @@ test('ordinary source exits are declared; they never authorize a failed instrume
 });
 
 test('an owner can set a longer named operation budget without changing the probe default',()=>{
-  const bound={milliseconds:900_000,label:'disk census allocation'};
+  const bound={milliseconds:900_000,label:'long allocation'};
   const probe=infrastructureProbes((_command,_args,options)=>{
     assert.equal(options.timeout,bound.milliseconds);
     return timeout();
   });
-  named(()=>probe({...request,bound}),'900000 ms disk census allocation bound');
+  named(()=>probe({...request,bound}),'900000 ms long allocation bound');
   named(()=>probe({...request,bound:{...bound,milliseconds:0}}),'invalid operation bound');
 });
 

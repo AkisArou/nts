@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { BENCH_UNIT, COUNT_MAINTENANCE_UNIT, COUNT_UNIT, DISK_CENSUS_UNIT, countMaintenanceServiceText, countServiceText, countTimerText, diskCensusServiceText, diskCensusTimerText, lowPriority, parseUnitOptions, recordsUnitName, UNIT, unitText } from "./unit.ts";
+import { BENCH_UNIT, COUNT_MAINTENANCE_UNIT, COUNT_UNIT, countMaintenanceServiceText, countServiceText, countTimerText, lowPriority, parseUnitOptions, recordsUnitName, UNIT, unitText } from "./unit.ts";
 import { layout } from "./state.ts";
 import { CPU_WEIGHT, OOM_SCORES } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
@@ -122,45 +122,6 @@ for (const mandatoryDirectory of [true, false]) test(mandatoryDirectory
     assert.match(output, /^count: SKIP -- hourly survey unit exit-code \(status 1\)$/m, output);
     assert.match(output, /Cannot find module .*controller\/tooling\/full-check\/service\.ts/, output);
   }
-});
-
-test("the disk census has its own nightly timer and runs outside the memory line with idle I/O, its own memory and run-time bounds", () => {
-  const paths=layout('/home/u/.cache');
-  const service=diskCensusServiceText({flock:'/usr/bin/flock',node:'/opt/node/bin/node',layout:paths,env:ENV}).split('\n');
-  for(const setting of ['Type=exec','Slice=nts-rbackgrnd.slice','IOSchedulingClass=idle','IOAccounting=yes','MemoryMax=1G','RuntimeMaxSec=40min',
-    'Nice=19','CPUAffinity=0-3 6-31',...lowPriority()])assert.ok(service.includes(setting),setting);
-  // Outside the line, as the hourly survey: no rank for an admission, and no start timeout to starve into.
-  assert.ok(!service.some(line=>line.startsWith('Environment=NTS_MEMORY_PRIORITY')),service.join('\n'));
-  assert.ok(!service.some(line=>line.startsWith('TimeoutStartSec=')),service.join('\n'));
-  assert.ok(service.includes(`ExecStart="/usr/bin/flock" "--shared" "${paths.controllerLock}" "/opt/node/bin/node" "${paths.controllerRun}/tooling/full-check/disk-census.ts" "${paths.diskCensus}"`));
-  assert.ok(service.includes(`WorkingDirectory=${paths.controllerRun}`),service.join('\n'));
-  const timer=diskCensusTimerText({nightly:'04:10'}).split('\n');
-  for(const setting of ['OnCalendar=*-*-* 03:10:00 UTC',`Unit=${DISK_CENSUS_UNIT}.service`,'WantedBy=timers.target'])assert.ok(timer.includes(setting),setting);
-  assert.match(diskCensusTimerText({nightly:'00:15'}),/^OnCalendar=\*-\*-\* 23:15:00 UTC$/m);
-  assert.ok(!timer.includes('Persistent=true'),'a missed quiet hour does not start a walk during the day');
-});
-
-test("the installed census runs the controller's revision while a stalled verified holds the supervisor's checkout at an older census", t => {
-  const root = testScratch(t, "census-split-revision"), paths = layout(root), env = fixtureEnvironment(t);
-  // Two revisions of the census entry, each saying which tree ran it and where.
-  const stub = (tree: string, revision: string) => {
-    mkdirSync(join(tree, "tooling/full-check"), { recursive: true });
-    writeFileSync(join(tree, "tooling/full-check/disk-census.ts"), generatedJavaScript(`
-import { durableRecord } from ${JSON.stringify(new URL("../gate/durable-record.ts", import.meta.url).href)};
-durableRecord(process.argv[2], { revision: ${JSON.stringify(revision)}, cwd: process.cwd() });
-`));
-  };
-  stub(paths.controller, "supervisor checkout at the stalled verified");
-  stub(paths.controllerRun, "controller run tree at main");
-  const rendered = diskCensusServiceText({ flock: hostTool("flock", env), node: process.execPath, layout: paths, env }).split("\n");
-  const exec = rendered.find(line => line.startsWith("ExecStart="))!;
-  const command: string[] = JSON.parse(`[${exec.match(/"(?:\\.|[^"\\])*"/g)!.join(",")}]`);
-  const directory = rendered.find(line => line.startsWith("WorkingDirectory="))!.replaceAll("%%", "%");
-  const unit = `nts-test-census-revision-${randomUUID().slice(0, 8)}.service`;
-  t.after(() => { testUserManager("systemctl", ["stop", unit], { env, once: true }); testUserManager("systemctl", ["reset-failed", unit], { env, once: true }); });
-  const ran = spawnTestUnit(["--wait", "--quiet", `--unit=${unit}`, "--property=Type=exec", `--property=${directory}`, "--", ...command], { env });
-  assert.equal(ran.status, 0, `${ran.stdout}${ran.stderr}`);
-  assert.deepEqual(JSON.parse(readFileSync(paths.diskCensus, "utf8")), { revision: "controller run tree at main", cwd: paths.controllerRun });
 });
 
 test("unit generation refuses every relative executable, including node beneath flock", () => {

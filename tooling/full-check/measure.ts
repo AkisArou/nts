@@ -892,7 +892,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         command: ['sh', pinned, '--environment-ready', ...countArguments, commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label), `--history=${history}`,
-        `--observations=${JSON.stringify(observations)}`, `--disk-census=${layout.diskCensus}`,
+        `--observations=${JSON.stringify(observations)}`,
         ...(reclaim === null ? [] : [`--disk-reclaim=${reclaim}`])] });
       });
     } finally {

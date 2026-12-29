@@ -1,16 +1,15 @@
 import { coverageText, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
-import {pruneRawCosts} from './cost-retention.ts';
-import {RAW_COST_DEADLINE_S,isUpkeepOwner,runUpkeepOwners,MAINTENANCE_OWNERS,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type MaintenanceOwner,type UpkeepUnitOptions} from './upkeep.ts';
+import {runCleanup} from './cleanup.ts';
+import {isUpkeepOwner,runUpkeepOwners,MAINTENANCE_OWNERS,UPKEEP_OWNERS,upkeepOwner,upkeepUnit,type UpkeepEffects,type MaintenanceOwner,type UpkeepUnitOptions} from './upkeep.ts';
 import {runCountMaintenance,runLightCount} from './hourly-count.ts';
 import {hostObservations} from '../gate/host-observations.ts';
-import {declaredRunRoots,readKeep} from './keep.ts';
 // The full-check controller owns scheduling and state. Its independent units
 // can outlive it, so their command lines and outcomes are cross-version contracts.
 // See docs/workflow.md, "After landing: the full check", for the schedule.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isLandingEntryId } from "../landing/queue.ts";
-import { versionedRecord, withStateLock } from "../gate/state-file.ts";
+import { withStateLock } from "../gate/state-file.ts";
 import {ToolingInstrumentError} from '../gate/step-result.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -33,7 +32,7 @@ import { prepareTree } from "../landing/service.ts";
 import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Job, type Outcome, type Seen, type Units, type UnitSpec, type WaitedUnitSpec } from "./background.ts";
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
-import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountInput, type CountResult, type Removable, type Stoppable } from "./count.ts";
+import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, type CountInput, type CountResult, type Stoppable } from "./count.ts";
 import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {isToolingTest} from "../gate/tooling-discovery.ts";
@@ -41,7 +40,7 @@ import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, R
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { MACHINE_DISK_RECLAIM, measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
-import { describeFullCheckDiskWait } from "./disk-census.ts";
+import { describeFullCheckDiskWait } from "./disk-wait.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
 import { describeStartFailure, LANDING_HOME, Queue, readLandedSpan, type StartFailure } from "../landing/queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
@@ -3463,50 +3462,32 @@ function finishBenchmarkAttempt(fx: Effects, state: State, bench: BenchPublicati
 }
 
 export type CountEffects = {
-  /** The machine counted (count.ts), the pins the full check's records units use now kept out of its leftovers. */
+  /** The machine counted (count.ts). */
   count: () => CountResult;
-  /** Remove the leftovers the count found removable (count.ts's sweep), a line each. */
-  sweep: (removable: readonly Removable[]) => string[];
   /** Stop the slices the count found stoppable (count.ts's stopSlices), by name, a line each. */
   stopSlices: (stoppable: readonly Stoppable[]) => string[];
   /** The count's own file (the layout's `count`). */
   file: string;
-  /** Records the inspected leftovers and slice sweep, before any recount. */
-  swept?: () => void;
   now: () => Date;
   log: (line: string) => void;
 };
 
-/**
- * The maintenance count surveys the machine, sweeps approved leftovers and
- * counts again if it swept anything. Once the record is published, the
- * published count's prune announcements are recorded.
- */
+/** The maintenance count: it stops the empty slices it found, and counts again if it stopped any. */
 export function countOnce(fx: CountEffects): { record: CountRecord; completed: boolean } {
   let result: CountResult;
   let completed = false;
   try {
     result = fx.count();
-    // The kinds of leftover the full check removes itself; what is left is
-    // counted again, so the count says what remains.
-    const swept = result.removable.length || result.stoppable.length;
-    if (swept) {
-      for (const line of fx.sweep(result.removable)) fx.log(line);
+    if (result.stoppable.length) {
       for (const line of fx.stopSlices(result.stoppable)) fx.log(line);
+      result = fx.count();
     }
-    fx.swept?.();
-    if (swept) result = fx.count();
     completed = true;
   }
-  catch (error) { result = { verdict: "INSTRUMENT", red: [], notes: [`not counted: ${message(error)}`], removable: [], stoppable: [] }; }
+  catch (error) { result = { verdict: "INSTRUMENT", red: [], notes: [`not counted: ${message(error)}`], stoppable: [] }; }
   const counted = { at: fx.now().toISOString(), verdict: result.verdict, lines: [...result.red, ...result.notes] };
   for (const line of countLines(result)) fx.log(line);
   writeCount(fx.file, counted);
-  // A prune's wait starts only once a published count has named it.
-  if (completed && result.announce) {
-    try { result.announce({ at: Date.parse(counted.at), lines: counted.lines }); }
-    catch (error) { fx.log(`count: prune announcements not recorded (${message(error)})`); }
-  }
   return { record: counted, completed };
 }
 
@@ -3529,11 +3510,6 @@ export async function runHourlyCount(fx: CountEffects, upkeep: () => void | Prom
   }
 }
 
-
-/** The pins the records units record with now: the count keeps them, whatever main and verified are by then. */
-export function recordingPins(state: State): string[] {
-  return PARTS.flatMap(part => { const records = state[part].records; return (recording(records) || records?.outcome === "recording") && records.pin ? [basename(dirname(records.pin))] : []; });
-}
 
 /**
  * The refs that keep a submitted revert or records commit reachable go once
@@ -3714,7 +3690,7 @@ async function clearCulprits(fx: Effects, state: State, part: Part, green: strin
   }
 }
 
-/** Retain the probe cache, drop landed refs and push verified. The hourly sweep owns the run folders. */
+/** Retain the probe cache, drop landed refs and push verified. The hourly cleanup owns the run folders. */
 function housekeeping(fx: Effects, state: State): void {
   const now = fx.now().getTime();
   if(!state.searching && !PARTS.some(part=>heldCulpritSearch(state[part].last_run))){
@@ -3895,29 +3871,18 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
   };
 }
 
-/** The full report and fresh observations used by the guarded sweep. */
+/** The full report and the observations it reads. */
 function countEffects(layout: Layout): CountEffects {
-  const now = () => new Date();
   return {
-    count: () => {
-      const readHeld = () => recordingPins(readState(layout.state,true));
-      let held: string[] | {error:string};
-      try{held=readHeld();}
-      catch(error){held={error:message(error)};}
-      return countMachine({ ...gather(ROOT, undefined, undefined, readHeld), held });
-    },
-    sweep: removable => sweepLeftovers(removable, join(homedir(), ".cache"), hostObservations()),
+    count: () => countMachine(gather(ROOT)),
     stopSlices: stoppable => stopCountedSlices(stoppable),
     file: layout.count,
-    swept: () => versionedRecord(layout.countSweep, 1, { version: 1, at: now().toISOString() }),
-    now,
+    now: () => new Date(),
     log: stamp,
   };
 }
 
-/** One owner's effects. A raw-cost pass by hand (`--inventory-only`) has no
- * deadline and removes nothing; the hourly one stops reading at its deadline. */
-function upkeepEffects(inventoryOnly: boolean): UpkeepEffects {
+function upkeepEffects(): UpkeepEffects {
   return {
     prunePool: () => {
       const host = hostObservations();
@@ -3927,11 +3892,7 @@ function upkeepEffects(inventoryOnly: boolean): UpkeepEffects {
       }));
     },
     pruneNodeCache: () => pruneNodeCompileCache(),
-    pruneCosts: () => {
-      const host = hostObservations();
-      return pruneRawCosts({ roots: declaredRunRoots(join(homedir(), ".cache"), readKeep()), host, inventoryOnly,
-        ...inventoryOnly ? {} : { deadline: host.now() + RAW_COST_DEADLINE_S * 1000 } });
-    },
+    cleanup: () => runCleanup(ROOT, false, hostObservations().wallNow()),
     log: stamp,
   };
 }
@@ -3987,7 +3948,7 @@ export type CountCommandEffects = {
   log: (line: string) => void;
   surveyInput: (now: number) => CountInput;
   full: () => CountEffects;
-  upkeep: (inventoryOnly: boolean) => UpkeepEffects;
+  upkeep: () => UpkeepEffects;
   owners: Pick<UpkeepUnitOptions, "units" | "clock" | "wait" | "print">;
   followController: (argv: readonly string[]) => number | null;
   releaseBootstrapLock: () => void;
@@ -4031,8 +3992,8 @@ export async function dispatchCountCommand(argv: readonly string[], fx: CountCom
     return 0;
   }
   if (options.count === "upkeep") {
-    const { owner, inventoryOnly, outcome } = options.upkeep!;
-    const completed = owner === "leftovers" ? countOnce(fx.full()).completed : upkeepOwner(owner, fx.upkeep(inventoryOnly));
+    const { owner, outcome } = options.upkeep!;
+    const completed = owner === "count" ? countOnce(fx.full()).completed : upkeepOwner(owner, fx.upkeep());
     const status = completed ? 0 : 1;
     // The outcome is the owner's last act: its unit gone without one was stopped.
     if (outcome) writeOutcome(outcome, { status }, fx.now());
@@ -4313,8 +4274,8 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
 
 export type Options = {
   once: boolean; status: boolean; json: boolean; count: "legacy" | "survey" | "wait" | "maintenance" | "upkeep" | null;
-  /** The one upkeep owner `--count-upkeep <owner>` runs, and whether by hand as an inventory only. */
-  upkeep: { owner: MaintenanceOwner; inventoryOnly: boolean; outcome?: string } | null;
+  /** The one upkeep owner `--count-upkeep <owner>` runs. */
+  upkeep: { owner: MaintenanceOwner; outcome?: string } | null;
   answer: { id: string; answer: TaskAnswer } | null;
   /** `--recompose-revert <sha>`: a refused culprit revert the controller recomposes on newest main. */
   recompose: string | null;
@@ -4334,7 +4295,7 @@ type JobValue = (typeof JOB_VALUES)[number];
 export function parseOptions(argv: readonly string[]): Options {
   const schedule = { ...DEFAULT_SCHEDULE };
   let once = false, status = false, json = false, benchmarks = false, part: Part | undefined;
-  let count: Options["count"] = null, upkeep: Options["upkeep"] = null, inventoryOnly = false, recompose: string | null = null;
+  let count: Options["count"] = null, upkeep: Options["upkeep"] = null, recompose: string | null = null;
   const ignored: string[] = [], values: Partial<Record<JobValue, string>> = {};
   const response: Partial<Record<'answer'|'issue'|'reason',string>> = {};
   const value = (arg: string, name: JobValue) => {
@@ -4368,10 +4329,9 @@ export function parseOptions(argv: readonly string[]): Options {
       if (count === "upkeep") {
         const owner = argv[++index];
         if (!owner || !isUpkeepOwner(owner)) throw Error(`--count-upkeep takes one owner: ${MAINTENANCE_OWNERS.join(", ")}`);
-        upkeep = { owner, inventoryOnly: false };
+        upkeep = { owner };
       }
     }
-    else if (arg === "--inventory-only") inventoryOnly = true;
     else if (arg === "--recompose-revert") {
       const revert = argv[++index];
       if (!revert || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(revert)) throw Error("--recompose-revert takes the full name of a refused culprit revert");
@@ -4389,7 +4349,7 @@ export function parseOptions(argv: readonly string[]): Options {
       const [nightly, ...rest] = parseTimes(arg.slice(13));
       if (!nightly || rest.length) throw new Error("--nightly-at takes one time of day");
       schedule.nightly = nightly;
-    } else throw new Error(`unknown argument ${arg}; usage: service.ts [--once | --status [--json] | --count | --count-upkeep <owner> [--inventory-only] | --record=<part> --commit=<sha> --run=<dir> --pin=<nts> --outcome=<file>`
+    } else throw new Error(`unknown argument ${arg}; usage: service.ts [--once | --status [--json] | --count | --count-upkeep <owner> | --record=<part> --commit=<sha> --run=<dir> --pin=<nts> --outcome=<file>`
       + ` | --benchmarks --commit=<sha> --run=<dir> --bench=<nts-bench> --history=<dir> --outcome=<file> | --answer <id> (--issue <N> | --reason <text>) | --recompose-revert <sha>] [--nightly-at=HH:MM]`);
   }
   let answer: Options['answer'] = null;
@@ -4405,10 +4365,6 @@ export function parseOptions(argv: readonly string[]): Options {
     }
   }
   if (json && !status) throw new Error("--json is for --status");
-  if (inventoryOnly) {
-    if (upkeep?.owner !== "raw-costs") throw Error("--inventory-only is for --count-upkeep raw-costs");
-    upkeep.inventoryOnly = true;
-  }
   if (part && benchmarks) throw new Error("--record and --benchmarks are each a command of its own");
   const record = part ? { part, ...job<Omit<RecordJob, "part">>("--record", ["commit", "run", "pin", "outcome"]) } : null;
   const measure = benchmarks ? job<MeasureJob>("--benchmarks", ["commit", "run", "bench", "history", "outcome"]) : null;

@@ -1,0 +1,118 @@
+// node --test tooling/full-check/cleanup.test.ts
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, lstatSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { testScratch } from "../gate/test-scratch.ts";
+import { cleanup, spellings, type Guards } from "./cleanup.ts";
+import type { AgedRoot, Keep } from "./keep.ts";
+
+const DAY = 86_400_000;
+const RULE: AgedRoot = { kind: "aged", days: 14, names: "issue", why: "fixture", except: { keep: "evidence" } };
+
+/** A cache of its own. No file's change time can be set back, so the pass runs in a supplied future. */
+function fixture(t: TestContext, rule: AgedRoot = RULE) {
+  const cache = testScratch(t, "cleanup"), root = join(cache, "nts-scratch");
+  mkdirSync(root);
+  const file = (path: string) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), "evidence");
+    return join(root, path);
+  };
+  const guards: Guards = { issues: () => new Map([[7, 0], [8, null], [9, lstatSync(root).ctimeMs + 10 * DAY], [99, 0]]),
+    fullCheck: () => "", worktrees: () => [], assertUnused: () => {} };
+  const keep: Record<string, Keep> = { "nts-scratch": rule };
+  return { cache, root, file, guards, there: (unit: string) => existsSync(join(root, unit)),
+    run: (dryRun: boolean, days = 15, changed: Partial<Guards> = {}) =>
+      cleanup(cache, keep, { ...guards, ...changed }, lstatSync(root).ctimeMs + days * DAY, dryRun) };
+}
+
+test("an aged folder goes whole, read-only files included; a dry run names it and removes nothing", t => {
+  const f = fixture(t);
+  const locked = dirname(f.file("7-old/locked/inner")), closed = dirname(f.file("7-old/closed/inner"));
+  chmodSync(join(locked, "inner"), 0o444); chmodSync(locked, 0o555); chmodSync(closed, 0);
+  assert.deepEqual(f.run(true, 13).removed, []);
+  const planned = f.run(true);
+  assert.match(planned.lines[0]!, /^would remove ~\/\.cache\/nts-scratch\/7-old: 0\.00 GiB, unchanged for 1[45] days \(rule nts-scratch: 14 days\)$/);
+  assert.match(planned.lines.at(-1)!, /^dry run, nothing removed: would remove 1 folders/);
+  assert.ok(f.there("7-old/locked/inner"));
+  assert.deepEqual(f.run(false).removed.map(row => row.path), [join(f.root, "7-old")]);
+  assert.equal(f.there("7-old"), false);
+});
+
+test("one recent change deep inside keeps the whole folder", t => {
+  const f = fixture(t);
+  f.file("7/old");
+  const recent = f.file("7/a/b/recent"), later = new Date(lstatSync(f.root).ctimeMs + 10 * DAY);
+  utimesSync(recent, later, later);
+  assert.deepEqual(f.run(false).removed, []);
+  assert.ok(f.there("7/old") && f.there("7/a/b/recent"));
+});
+
+test("an open issue's folder, a recently closed one's, the keep folder and a worktree stay; a date is no issue", t => {
+  const f = fixture(t);
+  for (const unit of ["8", "8-more", "7-and-8", "9", "keep", "tree-7", "50", "run-20261201"]) f.file(`${unit}/file`);
+  const { removed } = f.run(false, 15, { worktrees: () => [join(f.root, "tree-7", "checkout")] });
+  assert.deepEqual(removed.map(row => row.path), [join(f.root, "run-20261201")]);
+});
+
+test("a pin or run the full check names stays, by its commit or its whole name", t => {
+  const f = fixture(t, { kind: "aged", days: 14, names: "full-check", why: "fixture" });
+  for (const unit of ["aaaaaaaaaaaa", "bbbbbbbbbbbb-t", "cccccccccccc", "core-run-1", "core-run-2"]) f.file(`${unit}/nts`);
+  const { removed } = f.run(false, 15, { fullCheck: () => `${"a".repeat(40)} ${"b".repeat(40)} /runs/core-run-1/summary.json` });
+  assert.deepEqual(removed.map(row => row.path.slice(f.root.length + 1)), ["cccccccccccc", "core-run-2"]);
+});
+
+test("a folder a live process uses stays, and its holder is named", t => {
+  const f = fixture(t);
+  f.file("7-used/file"); f.file("7-free/file");
+  const result = f.run(false, 15, { assertUnused: path => { if (path.endsWith("used")) throw Error("pid 42 has its working directory there"); } });
+  assert.deepEqual(result.removed.map(row => row.path), [join(f.root, "7-free")]);
+  assert.ok(result.lines.includes("kept ~/.cache/nts-scratch/7-used: pid 42 has its working directory there"));
+  assert.ok(f.there("7-used/file"));
+});
+
+test("a guard that cannot be read keeps everything in its root, by name", t => {
+  const unread = () => { throw Error("GitHub is unreachable"); };
+  for (const guard of ["issues", "worktrees"] as const) {
+    const f = fixture(t);
+    f.file("7/file"); f.file("notes/file");
+    const result = f.run(false, 15, { [guard]: unread });
+    assert.deepEqual([result.removed, result.complete], [[], false]);
+    assert.ok(result.lines.includes("~/.cache/nts-scratch: nothing more removed: GitHub is unreachable"));
+    assert.ok(f.there("7/file") && f.there("notes/file"));
+  }
+});
+
+test("links are never followed, inside a folder, as a folder or as the root", t => {
+  const f = fixture(t), outside = join(f.cache, "outside");
+  mkdirSync(outside); writeFileSync(join(outside, "precious"), "x"); chmodSync(outside, 0o555);
+  f.file("7/file");
+  symlinkSync(outside, join(f.root, "7", "link"));
+  symlinkSync(outside, join(f.root, "7-link"));
+  assert.deepEqual(f.run(false).removed.map(row => row.path), [join(f.root, "7")]);
+  assert.ok(existsSync(join(outside, "precious")) && f.there("7-link"));
+  assert.equal(lstatSync(outside).mode & 0o777, 0o555);
+  symlinkSync(outside, join(f.cache, "nts-pins"));
+  const linked = cleanup(f.cache, { "nts-pins": RULE }, f.guards, Number.MAX_SAFE_INTEGER, false);
+  assert.deepEqual([linked.removed, linked.complete], [[], false]);
+  assert.match(linked.lines[0]!, /the root is a link/);
+});
+
+test("a stopped removal is finished by the next pass, and never by a dry run", t => {
+  const f = fixture(t);
+  f.file(".removing-7/file");
+  f.run(true);
+  assert.ok(f.there(".removing-7/file"));
+  f.run(false);
+  assert.equal(f.there(".removing-7"), false);
+});
+
+test("a folder is known by its path through every mount of its disk", t => {
+  const f = fixture(t), path = dirname(f.file("7/file"));
+  mkdirSync(join(f.cache, "elsewhere", "7"), { recursive: true });
+  // The root stands for the data disk, which ~/.cache/nts-scratch is a bind mount of.
+  assert.deepEqual(spellings(path, [f.root, join(f.cache, "elsewhere")]), [path]);
+  symlinkSync(f.root, join(f.cache, "disk"));
+  assert.deepEqual(spellings(path, [join(f.cache, "disk")]), [path, join(f.cache, "disk", "7")]);
+});

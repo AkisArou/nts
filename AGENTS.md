@@ -161,13 +161,16 @@ and nightly benchmarks (`nts-full-check-bench`) run in independent units.
 They continue when the controller stops and a restarted controller adopts them.
 Stop each by its own unit name, the same way as the hourly count's timer
 (`nts-full-check-count.timer`). A tool that
-keeps a folder in `~/.cache` adds it to `tooling/full-check/keep.json`, except
-issue-named scratch: `nts-scratch/<N>` and `nts-<N>-scratch` are kept while
-issue N is open or a file on main, an open issue's branch or an open issue's
-text cites them. Do not add per-issue rows. Unknown issue or citation state
-keeps the folder by name. The hourly sweep removes a closed issue's uncited
-folder three days after a close by hand, or three days after `verified` first
-contained the commit that closed it (`tooling/full-check/issue-scratch.ts`).
+keeps a folder in `~/.cache` adds its row to `tooling/full-check/keep.json`:
+kept, with the reason, or removed at an age. Issue scratch
+(`~/.cache/nts-scratch/<N>/`), pins and runs need no row of their own: the
+hourly pass (`tooling/full-check/cleanup.ts`) removes each folder whole once
+nothing inside it has changed for its root's days (14; hand-run gate and
+full-check runs, 3), and never the scratch of an open issue. **Evidence that a
+record, a page or an issue cites goes into `~/.cache/nts-scratch/keep/` when
+it is cited** (a large folder as one `.tar.zst`), because everything else goes
+14 days after its last change: add its row to `keep/index.tsv` there, and cite
+the kept path.
 
 **Tests and benchmarks land without records** (user, 2026-11-05 and 11-06).
 Every record check lists a case that has no row yet as pending and does not

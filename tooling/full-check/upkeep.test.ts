@@ -20,34 +20,34 @@ test("each owner runs once, cheap bounded owners first, and one owner's failure 
   let clock = 0;
   const outcomes: Record<UpkeepOwner, () => OwnerRun> = {
     "node-cache": () => ({ state: "PASS" }),
-    "raw-costs": () => ({ state: "INSTRUMENT", why: "timed out after 120 s, its unit stopped" }),
+    cleanup: () => ({ state: "INSTRUMENT", why: "timed out after 900 s, its unit stopped" }),
     pool: () => { throw Error("tree resource lock is held"); },
   };
   await assert.rejects(runUpkeepOwners(async (owner, bound) => {
-    assert.ok(owner !== "leftovers");
+    assert.ok(owner !== "count");
     ran.push([owner, bound]);
     clock += bound * 1000;
     return outcomes[owner]();
   }, line => lines.push(line), () => clock), {
-    message: "raw-costs timed out after 120 s, its unit stopped; pool tree resource lock is held",
+    message: "cleanup timed out after 900 s, its unit stopped; pool tree resource lock is held",
   });
   assert.deepEqual(ran, UPKEEP_OWNERS.map(owner => [owner, UPKEEP_BOUNDS_S[owner]]));
-  assert.deepEqual(ran.map(([owner]) => owner), ["node-cache", "raw-costs", "pool"]);
-  assert.equal(Object.values(UPKEEP_BOUNDS_S).reduce((sum, bound) => sum + bound, 0), 8 * 60, "the hour's eight upkeep minutes, divided");
+  assert.deepEqual(ran.map(([owner]) => owner), ["node-cache", "cleanup", "pool"]);
+  assert.equal(Object.values(UPKEEP_BOUNDS_S).reduce((sum, bound) => sum + bound, 0), 21 * 60, "the hour's upkeep minutes, divided");
   assert.deepEqual(lines, [
     "upkeep node-cache: starts, bound 120 s", "upkeep node-cache: PASS in 120.0 s",
-    "upkeep raw-costs: starts, bound 120 s", "upkeep raw-costs: INSTRUMENT -- timed out after 120 s, its unit stopped, after 120.0 s",
+    "upkeep cleanup: starts, bound 900 s", "upkeep cleanup: INSTRUMENT -- timed out after 900 s, its unit stopped, after 900.0 s",
     "upkeep pool: starts, bound 240 s", "upkeep pool: INSTRUMENT -- tree resource lock is held, after 240.0 s",
   ]);
 });
 
-test("admitted maintenance bounds the full count and sweep separately from pool upkeep", async () => {
+test("admitted maintenance bounds the full count separately from pool upkeep", async () => {
   const ran: [MaintenanceOwner, number][] = [];
   await assert.rejects(runUpkeepOwners(async (owner, bound) => {
     ran.push([owner, bound]);
     return owner === "pool" ? { state: "INSTRUMENT", why: "pool control failed" } : { state: "PASS" };
   }, () => {}, () => 0, MAINTENANCE_OWNERS), { message: "pool pool control failed" });
-  assert.deepEqual(ran, [["node-cache", 120], ["raw-costs", 120], ["pool", 240], ["leftovers", 1800]]);
+  assert.deepEqual(ran, [["node-cache", 120], ["cleanup", 900], ["pool", 240], ["count", 1800]]);
 });
 
 function ownedPrefix(t: TestContext): string {
@@ -72,10 +72,10 @@ const CHILD = "const fs=require('node:fs');const fd=fs.openSync(process.argv[1],
 const work = (blocks: boolean, fifo: string, socketName: string) => generatedJavaScript(`
 const {spawn}=require("node:child_process");
 const outcome=process.argv.find(arg=>arg.startsWith("--outcome=")).slice(10);
-console.log("raw costs: reading summaries");
+console.log("cleanup: reading summaries");
 if(${blocks}){
   const child=spawn(process.execPath,["-e",${JSON.stringify(CHILD)},${JSON.stringify(fifo)},${JSON.stringify(socketName)}],{stdio:["ignore","pipe","inherit"]});
-  child.stdout.once("data",()=>console.log("raw costs: a child of its own runs"));
+  child.stdout.once("data",()=>console.log("cleanup: a child of its own runs"));
 }else import(${JSON.stringify(OUTCOME)}).then(({writeOutcome})=>writeOutcome(outcome,{status:0}));`);
 
 test("an owner blocked past its bound is stopped with its whole cgroup and named, and the owners after it still run", async t => {
@@ -89,17 +89,17 @@ test("an owner blocked past its bound is stopped with its whole cgroup and named
   // This control's subject is a unit's real lifetime, so its clock is live.
   const clock = hostObservations(ownMemory(join(dir, "observations"), { clock: { kind: "live" } })).now;
   const printed: string[] = [], lines: string[] = [];
-  await assert.rejects(runUpkeepOwners((owner, bound) => upkeepUnit(owner, owner === "raw-costs" ? 5 : bound, {
+  await assert.rejects(runUpkeepOwners((owner, bound) => upkeepUnit(owner, owner === "cleanup" ? 5 : bound, {
     units, prefix, dir: join(dir, "upkeep"), cwd: dir, clock, print: text => printed.push(text),
-    command: [process.execPath, "-e", work(owner === "raw-costs", fifo, `${prefix}-child`), "--"],
-  }), line => lines.push(line), clock), { message: "raw-costs timed out after 5 s, its unit stopped" });
+    command: [process.execPath, "-e", work(owner === "cleanup", fifo, `${prefix}-child`), "--"],
+  }), line => lines.push(line), clock), { message: "cleanup timed out after 5 s, its unit stopped" });
   assert.deepEqual(lines.filter(line => !line.includes("starts")).map(line => line.replace(/ in [\d.]+ s$|, after [\d.]+ s$/, "")), [
     "upkeep node-cache: PASS",
-    "upkeep raw-costs: INSTRUMENT -- timed out after 5 s, its unit stopped",
+    "upkeep cleanup: INSTRUMENT -- timed out after 5 s, its unit stopped",
     "upkeep pool: PASS",
   ]);
-  assert.deepEqual(printed.map(text => text.trim()), ["raw costs: reading summaries",
-    "raw costs: reading summaries\nraw costs: a child of its own runs", "raw costs: reading summaries"],
+  assert.deepEqual(printed.map(text => text.trim()), ["cleanup: reading summaries",
+    "cleanup: reading summaries\ncleanup: a child of its own runs", "cleanup: reading summaries"],
     "each owner's own lines reach the journal, the stopped one's too");
   // The child wrote once; end of file then says no writer is left: the
   // unit's stop took its child too. A surviving child reads as EAGAIN.

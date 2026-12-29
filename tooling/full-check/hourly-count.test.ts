@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
@@ -10,7 +10,7 @@ import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 import { readOutcome } from "./background.ts";
-import { count, sweep, type CountInput, type Keep } from "./count.ts";
+import { count, type CountInput, type Keep } from "./count.ts";
 import { dispatchCountCommand, type CountCommandEffects } from "./service.ts";
 import { layout, readCount } from "./state.ts";
 import { COUNT_DISPATCH_UNIT, COUNT_MAINTENANCE_UNIT, countMaintenanceServiceText, countServiceText, countTimerText } from "./unit.ts";
@@ -23,23 +23,19 @@ function commandFromUnit(text: string): string[] {
   return [flag];
 }
 
-function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
+function fixture(t: TestContext, held = false, fault?: "count" | "survey") {
   const root = testScratch(t, "hourly-count"), cache = join(root, "cache"), paths = layout(cache), clock = join(root, "clock");
-  const logs = join(cache, "nts-landing"), expired = join(logs, "expired"), healthy = join(logs, "healthy");
-  mkdirSync(expired, { recursive: true });
-  mkdirSync(healthy);
-  const aged = new Date(EPOCH - 4 * 24 * HOUR), recent = new Date(EPOCH);
-  utimesSync(expired, aged, aged);
-  utimesSync(healthy, recent, recent);
+  const healthy = join(cache, "nts-landing");
+  mkdirSync(healthy, { recursive: true });
   const keep: Record<string, Keep> = {
-    "nts-landing": { kind: "logs", who: "private count control", why: "test logs" },
+    "nts-landing": { kind: "folders", why: "private count control" },
     "nts-full-check": { kind: "kept", why: "private count reports" },
   };
-  let time = 0, wake: (() => void) | undefined, fullReads = 0;
+  let time = 0, wake: (() => void) | undefined;
   const now = () => new Date(EPOCH + time);
   const input = (failRead = false): CountInput => ({
-    cache, root, now: +now(), plan: "", local: [], remote: [], pulls: [], issues: [], worktrees: [],
-    shared: root, main: null, verified: null, slices: [], activeUnits: [],
+    cache, now: +now(), plan: "", local: [], remote: [], pulls: [], issues: [], worktrees: [],
+    shared: root, slices: [], activeUnits: [],
     folderStat: path => {
       if (failRead && path === healthy) throw Object.assign(Error(`EIO: lstat ${path}`), { code: "EIO" });
       return lstatSync(path);
@@ -62,7 +58,7 @@ function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
   const oldUnitStop = new AbortController();
   const ready = Promise.withResolvers<void>();
   const children = new Map<string, Promise<number>>();
-  const state = { admits: 0, releases: 0, dispatches: 0, requests: 0, unlocks: 0, scopeClosed: 0 };
+  const state = { admits: 0, releases: 0, dispatches: 0, requests: 0, unlocks: 0, scopeClosed: 0, cleanups: 0 };
   const measured = "/private/count-maintenance.slice";
   const fx: CountCommandEffects = {
     root: paths.controller, layout: paths, env, now, log,
@@ -72,15 +68,13 @@ function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
     },
     full: () => ({
       file: paths.count, now, log, stopSlices: () => [],
-      count: () => count(input(++fullReads === 2 && fault === "recount"), keep),
-      sweep: removable => sweep(removable, cache, { wallNow: () => now().getTime() }),
-      swept: () => versionedRecord(paths.countSweep, 1, { version: 1, at: now().toISOString() }),
+      count: () => count(input(fault === "count"), keep),
     }),
     upkeep: () => ({
       log,
       prunePool: () => [],
       pruneNodeCache: () => ({root, state: "missing", removed: 0, removedBytes: 0, kept: 0, keptBytes: 0, changed: 0, skipped: 0, errors: []}),
-      pruneCosts: () => ({ removed: [], eligible: [], kept: [], inventory: [] }),
+      cleanup: () => { state.cleanups++; return { lines: [], removed: [], complete: true }; },
     }),
     owners: {
       clock: host.now,
@@ -91,7 +85,7 @@ function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
           const output = (line: string) => appendFileSync(spec.log, line + "\n");
           const owner = dispatchCountCommand(spec.command.slice(2), {
             ...fx, log: output,
-            upkeep: inventory => ({ ...fx.upkeep(inventory), log: output }),
+            upkeep: () => ({ ...fx.upkeep(), log: output }),
             full: () => ({ ...fx.full(), log: output }),
           }).finally(() => { children.delete(spec.name); });
           children.set(spec.name, owner);
@@ -152,7 +146,7 @@ function fixture(t: TestContext, held = false, fault?: "recount" | "survey") {
     if (!separate && time >= startMinutes * 60_000) oldUnitStop.abort(Error("start operation timed out"));
     wake?.();
   };
-  return { paths, expired, separate, lines, now, state, dir, tick, surveyOnly, advance, ready: ready.promise,
+  return { paths, separate, lines, now, state, dir, tick, surveyOnly, advance, ready: ready.promise,
     job: () => job, releaseLine: () => { if (agent) leaveLine(agent); } };
 }
 
@@ -181,32 +175,29 @@ for (const held of [true, false]) test(held
     assert.deepEqual(readLine(f.dir, () => true).map(row => row.what), ["agent compiler control", "hourly count maintenance"]);
     assert.equal(f.state.admits, 0);
     assert.equal(f.state.dispatches, 0);
-    assert.ok(existsSync(f.expired));
+    assert.equal(f.state.cleanups, 0);
     assert.equal(readCount(f.paths.count), null);
     f.releaseLine();
     f.advance(7 * HOUR + 1);
   }
   assert.equal(await activation, 0);
   assert.equal(await f.job(), 0);
-  assert.deepEqual(f.state, { admits: 1, releases: 1, dispatches: 1, requests: 1, unlocks: 1, scopeClosed: 1 });
-  assert.equal(existsSync(f.expired), false);
+  assert.deepEqual(f.state, { admits: 1, releases: 1, dispatches: 1, requests: 1, unlocks: 1, scopeClosed: 1, cleanups: 1 });
   assert.equal(readCount(f.paths.lightCount)?.verdict, held ? "FAIL" : "PASS");
   assert.equal(readCount(f.paths.count)?.verdict, "PASS");
   assert.ok(f.lines.includes("maintenance: PASS"));
 });
 
-test("a completed sweep with a failed recount keeps the prior maintenance completion time", async t => {
-  const f = fixture(t, false, "recount"), previous = new Date(EPOCH - HOUR).toISOString();
+test("a failed count keeps the prior maintenance completion time", async t => {
+  const f = fixture(t, false, "count"), previous = new Date(EPOCH - HOUR).toISOString();
   versionedRecord(f.paths.countMaintenance, 1, { version: 1, first: previous, since: previous,
     completed: previous, phase: "finished", reason: "previous maintenance pass" });
   assert.equal(await f.tick(), 0);
-  assert.match(String(await f.job()), /leftovers exited 1/);
-  assert.equal(existsSync(f.expired), false, "the first report found and swept expired logs");
-  assert.equal(JSON.parse(readFileSync(f.paths.countSweep, "utf8")).at, f.now().toISOString());
+  assert.match(String(await f.job()), /count exited 1/);
   const report = readCount(f.paths.count);
   assert.equal(report?.verdict, "INSTRUMENT");
-  assert.match(report!.lines.join("\n"), /not counted: EIO: lstat .*healthy/);
-  assert.equal(readOutcome(join(f.paths.upkeep, "leftovers.outcome.json"))?.status, 1);
+  assert.match(report!.lines.join("\n"), /not counted: EIO: lstat .*nts-landing/);
+  assert.equal(readOutcome(join(f.paths.upkeep, "count.outcome.json"))?.status, 1);
   assert.deepEqual(JSON.parse(readFileSync(f.paths.countMaintenance, "utf8")).completed, previous);
   assert.ok(!f.lines.includes("maintenance: PASS"));
 });
@@ -227,6 +218,6 @@ test("a maintenance service that never reports an attempt becomes a named failur
     assert.equal(await f.surveyOnly(), 0);
     const report = readCount(f.paths.lightCount);
     assert.equal(report?.verdict, hours > 6 ? "FAIL" : "PASS");
-    if (hours > 6) assert.match(report!.lines.join("\n"), /no completed pass for 420 min; no attempt reported; last full count never; last sweep never/);
+    if (hours > 6) assert.match(report!.lines.join("\n"), /no completed pass for 420 min; no attempt reported; last full count never$/m);
   }
 });

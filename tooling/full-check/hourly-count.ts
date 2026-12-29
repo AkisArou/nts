@@ -26,7 +26,7 @@ function readReceipt<T>(file: string): T | null {
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const duration = (ms: number) => `${Math.max(0, Math.floor(ms / 60_000))} min`;
 
-type LightCount = Pick<Layout, "count" | "lightCount" | "countMaintenance" | "countSweep">;
+type LightCount = Pick<Layout, "count" | "lightCount" | "countMaintenance">;
 
 /** Publishes the verdict for this hour even while maintenance holds a place in the line. */
 export function runLightCount(layout: LightCount, now: () => Date, survey: (at: Date) => CountResult, log: (line: string) => void): CountRecord {
@@ -37,12 +37,12 @@ export function runLightCount(layout: LightCount, now: () => Date, survey: (at: 
   try {
     const result = survey(at);
     const upkeep = readReceipt<Maintenance>(layout.countMaintenance);
-    const full = readCount(layout.count), sweep = readReceipt<{ at: string }>(layout.countSweep);
+    const full = readCount(layout.count);
     const wait = upkeep?.phase === "waiting"
       ? `waiting in the machine line for ${duration(+at - Date.parse(upkeep.since))}: ${upkeep.reason}`
       : upkeep ? `${upkeep.phase} since ${upkeep.since}: ${upkeep.reason}${upkeep.waited_ms === undefined ? "" : `; waited ${duration(upkeep.waited_ms)} in the machine line`}`
         : "no attempt reported";
-    const last = `last full count ${full?.at ?? "never"}; last sweep ${sweep?.at ?? "never"}`;
+    const last = `last full count ${full?.at ?? "never"}`;
     const elapsed = +at - Date.parse(upkeep?.completed ?? upkeep?.first ?? first);
     if (elapsed > SIX_HOURS_MS) {
       result.red.push(`maintenance: no completed pass for ${duration(elapsed)}; ${wait}; ${last}`);

@@ -6885,6 +6885,22 @@ last green core that ran every file. The cost: a tooling break no rule
 reaches, such as #1852's tests that stage modules by a plain path string,
 can take up to a day to show.
 [Workflow](../../workflow.md#decisions)
+
+## Scratch, runs and pins are cleaned by age (12-29)
+
+For #1867 the owner approved replacing the disk cleanup that proved, from
+citations, what could go, with cleanup by age, on one condition: the evidence
+that matters is first copied to `~/.cache/nts-scratch/keep/`. The proofs were
+about 9,000 lines with their tests, and each new citation form needed another
+rule. `tooling/full-check/cleanup.ts` now removes a whole folder once nothing
+inside it has changed for its root's days. systemd-tmpfiles was considered
+and declined: it ages the files inside a folder one by one, which leaves half
+a folder. The decisions it supersedes are the sweep's (11-08, 11-09, 11-29,
+12-19), issue scratch retention (11-15, 11-27, 11-29, 12-01, 12-28) and raw
+cost retention (12-19), with the nightly disk census. The coordinator reviewed
+the first dry run before `CLEANUP_REMOVES` was set.
+[Workflow](../../workflow.md#decisions)
+
 ## A weak alias class can contain a frame allocation (12-28)
 
 For #1767 the coordinator approved keeping bounded alias widening and using

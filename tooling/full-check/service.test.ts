@@ -1,7 +1,6 @@
 import { testUnitPriority, testUserManager } from "../gate/test-unit.ts";
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import { COLUMNS, COMPARATORS, POLICY, parseRun, readRuns, renderFull, sealRun, type Cell } from "../bench/run-record.ts";
-import {pruneRawCosts} from './cost-retention.ts';
 import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
 import {suppliedHost} from '../gate/reject-live-test-effects.ts';
 import {censusReport} from "./census-log-fixture.ts";
@@ -33,7 +32,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {UPKEEP_OWNERS, upkeepOwner, type UpkeepEffects} from "./upkeep.ts";
 import {aimedAt,countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync,type Reach} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
@@ -50,7 +49,6 @@ import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, scopedRevertPaths, type Gh} from "./revert.ts";
 import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part, type State} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName, UNIT_SLICE, unitText} from "./unit.ts";
-import {GateResource} from "../gate/gate-resource.ts";
 import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
 import {CENSUS_RETIREMENTS_TRAILER, rebaseOnto} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
@@ -84,11 +82,14 @@ import { layout as fullCheckLayout } from "./layout.ts";
 import { CPU_WEIGHT, OOM_SCORE, OOM_SCORES, PRIORITIES, rankOfSlice, readOomScore, type Priority } from "../gate/ranks.ts";
 import { MACHINE_DISK_RECLAIM, MEASUREMENT_PROGRESS, readMeasurementProgress } from "./measure-command.ts";
 import {nativeCountsStatus,runCounts,snapshotOf} from './counts.ts';
-import {controllerRunReferences} from './run-retention.ts';
-import {count,readKeep,sweep,type CountInput} from './count.ts';
+import {cleanup} from './cleanup.ts';
+import {readKeep} from './keep.ts';
 import {COUNT_BACKENDS,compareCounts,emptyCountComparison,readSnapshots,storedRevisions,verdictOf as countVerdictOf,writeSnapshots,type CountVerdict} from '../records/native-counts.ts';
 
 const originalRenameSync = fs.renameSync;
+
+/** What keeps a run's folder: cleanup.ts asks whether the state names it. */
+const stateNames = (state: State, run: string) => JSON.stringify(state).includes(basename(run));
 
 type Harness = Effects & {
   lines: string[]; queue: StubQueue; submitted: StubQueue["submitted"]; withdrawn: string[]; told: { n: number; comment: string }[]; units: StubUnits;
@@ -682,7 +683,7 @@ for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an inter
   assert.equal(interrupted.verdict, "skip");
   assert.match(interrupted.reason ?? "", /interrupted: .* is gone and wrote no outcome/);
   assert.equal(interrupted.run, dirname(active.job.outcome));
-  assert.equal(controllerRunReferences(adopted, repo.layout.runs).get(basename(interrupted.run)), "controller's active culprit probe");
+  assert.ok(stateNames(adopted, interrupted.run));
 
   const requests: { commit: string; steps: readonly string[]; reuseLanding: boolean | undefined }[] = [];
   let parentState: State | undefined;
@@ -709,7 +710,7 @@ for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an inter
   assert.equal(parentState.version, 3);
   assert.equal(parentState.searching?.probes[slot]?.verdict, ordinary ? "green" : "red");
   assert.deepEqual(Object.values(parentState.searching?.probes ?? {}).filter(probe => probe.run === interrupted.run), [interrupted]);
-  assert.equal(controllerRunReferences(parentState, repo.layout.runs).get(basename(interrupted.run)), "controller's active culprit probe");
+  assert.ok(stateNames(parentState, interrupted.run));
   const finished = readState(repo.layout.state);
   if (ordinary) {
     assert.equal(finished.core.last_run?.search?.result, `culprit ${culprit.slice(0, 12)}`);
@@ -719,7 +720,7 @@ for (const mode of ["ordinary", "fresh", "held parent"] as const) test(`an inter
     const search = finished.core.last_run?.search;
     assert.match(search?.result ?? "", /^held: .* the parent of .* could not be measured: .*fixture parent hold/);
     assert.ok(search?.probe_runs?.includes(interrupted.run));
-    assert.equal(controllerRunReferences(finished, repo.layout.runs).get(basename(interrupted.run)), "controller's held culprit search");
+    assert.ok(stateNames(finished, interrupted.run));
     assert.deepEqual(finished.culprits, []);
     assert.deepEqual(resumed.submitted, []);
   } else {
@@ -1703,7 +1704,7 @@ async function recordAndApply(fx: Harness, part: Part = "core"): Promise<void> {
 const remoteVerified = (repo: Repository) => repo.git.run(["ls-remote", "origin", "refs/heads/verified"]).split("\t")[0] || null;
 const verified = (repo: Repository) => repo.git.commit("refs/heads/verified");
 
-test("controller housekeeping leaves aged run folders to the hourly sweep", async t => {
+test("controller housekeeping leaves aged run folders to the hourly cleanup", async t => {
   const repo = repository(t), commit = repo.commit({"a.txt":"1\n"},"first");
   const fx = harness(repo, fakeGate(repo));
   const run = join(repo.layout.runs,"aged-run");
@@ -4515,7 +4516,7 @@ for (const mixed of [false, true]) test(`a green recheck bounds only its measure
   assert.equal(saved.core.last_run?.commit, pinned);
   assert.equal(saved.core.last_green?.commit, good);
   assert.deepEqual(saved.core.green_boundaries, [{ commit: fixed, run: greenRun, coverage: { tooling: [a] } }]);
-  assert.equal(controllerRunReferences(saved, repo.layout.runs).get(basename(greenRun)), "controller's core fix-forward boundary");
+  assert.ok(stateNames(saved, greenRun));
   assert.equal(verified(repo), good);
 
   const restarted = harness(repo, gate, { queue: fx.queue });
@@ -5626,13 +5627,10 @@ test("a records unit's command is the job its own tree's service.ts parses, and 
   assert.deepEqual([parseOptions(["--count"]).count, parseOptions(["--count-survey"]).count, parseOptions(["--count-upkeep", "pool"]).count,
     parseOptions(["--count-wait"]).count, parseOptions(["--count-maintenance"]).count, parseOptions([]).count],
   ["legacy", "survey", "upkeep", "wait", "maintenance", null]);
-  assert.deepEqual(parseOptions(["--count-upkeep", "raw-costs"]).upkeep, { owner: "raw-costs", inventoryOnly: false });
-  assert.deepEqual(parseOptions(["--count-upkeep", "raw-costs", "--inventory-only"]).upkeep, { owner: "raw-costs", inventoryOnly: true });
+  assert.deepEqual(parseOptions(["--count-upkeep", "cleanup"]).upkeep, { owner: "cleanup" });
   assert.equal(parseOptions(["--count"]).upkeep, null);
-  assert.throws(() => parseOptions(["--count-upkeep"]), /--count-upkeep takes one owner: node-cache, raw-costs, pool/);
+  assert.throws(() => parseOptions(["--count-upkeep"]), /--count-upkeep takes one owner: node-cache, cleanup, pool, count/);
   assert.throws(() => parseOptions(["--count-upkeep", "everything"]), /takes one owner/);
-  assert.throws(() => parseOptions(["--count-upkeep", "pool", "--inventory-only"]), /--inventory-only is for --count-upkeep raw-costs/);
-  assert.throws(() => parseOptions(["--inventory-only"]), /--inventory-only is for --count-upkeep raw-costs/);
 });
 
 test("the wide steps follow verified when idle, without waiting for a clock slot", async t => {
@@ -7631,11 +7629,10 @@ test("the benchmarks unit's command is the job its own tree's service.ts parses,
 function counting(repo: Pick<Repository, "layout">, options: Partial<CountEffects & UpkeepEffects> = {}): CountEffects & UpkeepEffects & { lines: string[] } {
   const lines: string[] = [];
   return {
-    count: () => ({ verdict: "PASS", red: [], notes: [], removable: [], stoppable: [] }),
-    sweep: () => [],
+    count: () => ({ verdict: "PASS", red: [], notes: [], stoppable: [] }),
     stopSlices: () => [],
     prunePool: () => [],
-    pruneCosts: () => ({removed:[],eligible:[],kept:[],inventory:[]}),
+    cleanup: () => ({lines:[],removed:[],complete:true}),
     pruneNodeCache: () => ({root:"private fixture",state:"missing",removed:0,removedBytes:0,kept:0,keptBytes:0,changed:0,skipped:0,errors:[]}),
     file: repo.layout.count,
     now: () => new Date(2026, 10, 6, 12, 0),
@@ -7692,17 +7689,13 @@ for (const legacy of [false, true]) test(legacy
   rmSync(leftover);
   assert.ok(existsSync(artifact));
 
-  const agedRun = join(s.dir, "aged-run");
-  writeFileSync(agedRun, "count-dependent leftover");
   let surveys = 0, releases = 0;
   const fx = counting({ layout: fullCheckLayout(s.dir) }, {
     prunePool: () => pruneLines(p.prune({ now: host.wallNow() })),
     count: () => {
       surveys++;
-      const removable = existsSync(agedRun) ? [{ path: agedRun, why: "aged run" }] : [];
-      return { verdict: "PASS", red: [], notes: [], removable, stoppable: [] };
+      return { verdict: "PASS", red: [], notes: [], stoppable: [] };
     },
-    sweep: removable => { for (const { path } of removable) rmSync(path); return []; },
   });
   const upkeep = () => assert.deepEqual(UPKEEP_OWNERS.map(owner => upkeepOwner(owner, fx)), [true, true, true]);
   const cancelled = Error("fixture ends the count wait");
@@ -7724,10 +7717,9 @@ for (const legacy of [false, true]) test(legacy
         assert.equal(existsSync(artifact), legacy);
         assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], busy.path), "14241");
         assert.equal(p.landed().get("14241"), busy.head);
-        assert.ok(existsSync(agedRun));
         if (legacy) throw cancelled;
         assert.deepEqual(p.capacity.trash(), [], "reclamation drained the detached payload");
-        // The Dec 5 16:00 run was admitted after 1,297 seconds, then swept and counted again.
+        // The Dec 5 16:00 run was admitted after 1,297 seconds.
         writeFileSync(clock, "1297000");
         leaveLine(agent);
       },
@@ -7741,9 +7733,8 @@ for (const legacy of [false, true]) test(legacy
   } else {
     assert.equal((await runHourlyCount(fx, upkeep, admit)).verdict, "PASS");
     assert.deepEqual(readLine(dir, () => true), []);
-    assert.equal(surveys, 2);
+    assert.equal(surveys, 1);
     assert.equal(releases, 1);
-    assert.equal(existsSync(agedRun), false);
     assert.match(fx.lines.join("\n"), /pool: reset tree .*14240 landed/);
     assert.match(fx.lines.join("\n"), /pool: kept tree .*14241: pid 42 worker .*open file/);
     assert.match(fx.lines.join("\n"), /disk: removed .*free-build-output/);
@@ -7784,7 +7775,7 @@ test("the hourly count runs the pool's upkeep first and writes what it found to 
   let fail = false;
   const fx = counting(repo, {
     prunePool: () => { order.push("pool"); if (fail) throw new Error("the pool's lock is held"); return ["pool: removed tree 3, free and idle 4d 2h"]; },
-    count: () => { order.push("count"); return { verdict: "FAIL", red: ["branch x (on the machine): named by no open issue"], notes: ["not counted: GitHub's branches"], removable: [], stoppable: [] }; },
+    count: () => { order.push("count"); return { verdict: "FAIL", red: ["branch x (on the machine): named by no open issue"], notes: ["not counted: GitHub's branches"], stoppable: [] }; },
   });
   const counted = { at: fx.now().toISOString(), verdict: "FAIL", lines: ["branch x (on the machine): named by no open issue", "not counted: GitHub's branches"] };
   const run = () => runHourlyCount(fx, () => {
@@ -7816,9 +7807,8 @@ test("the count runs while a part runs, writing nothing of the controller's, and
   assert.deepEqual(readCount(repo.layout.count), counted[0]);
   // While the core's records unit records, the count keeps its pin, whatever main and verified are by then.
   const pin = readState(repo.layout.state).core.records!.pin!;
-  assert.deepEqual([basename(dirname(pin)), recordingPins(readState(repo.layout.state))], [commit.slice(0, 12), [commit.slice(0, 12)]]);
+  assert.equal(basename(dirname(pin)), commit.slice(0, 12), "the state names the pin while the unit records, so cleanup keeps it");
   await recordAndApply(fx);
-  assert.deepEqual(recordingPins(readState(repo.layout.state)), [], "once the unit ended, the pin is no records unit's");
 });
 
 test("the parts' steps come from the measured commit's lists", () => {
@@ -8093,26 +8083,22 @@ test('records use the newly verified environment, in the records tree at the ver
   assert.equal(fx.submitted.length,1,"the resulting records are submitted");
 });
 
-test("the hourly count removes what it found removable, stops what it found stoppable, then counts again", t => {
+test("the hourly count stops what it found stoppable, then counts again", t => {
   const repo = repository(t);
-  const left = { path: "/home/u/.cache/nts-messages/run-stopped", why: "left by tooling/messages.ts 2.0 days ago" };
   const slice = { unit: "ntscensusleftp2xbbbb.slice", why: "empty and bound to no active unit" };
   let counted = 0;
-  const swept: string[][] = [], stopped: string[][] = [];
+  const stopped: string[][] = [];
   const fx = counting(repo, {
     count: () => counted++ === 0
-      ? { verdict: "FAIL", red: ["~/.cache/nts-messages: 1 folder(s) left"], notes: [], removable: [left], stoppable: [slice] }
-      : { verdict: "PASS", red: [], notes: [], removable: [], stoppable: [] },
-    sweep: removable => { swept.push(removable.map(one => one.path)); return [`swept ~/.cache/nts-messages/run-stopped: ${left.why}`]; },
+      ? { verdict: "FAIL", red: ["~/.cache/nts-messages: 1 folder(s) left"], notes: [], stoppable: [slice] }
+      : { verdict: "PASS", red: [], notes: [], stoppable: [] },
     stopSlices: stoppable => { stopped.push(stoppable.map(one => one.unit)); return [`stopped ${slice.unit}: ${slice.why}`]; },
   });
   assert.equal(countOnce(fx).record.verdict, "PASS");
-  assert.deepEqual(swept, [[left.path]]);
   assert.deepEqual(stopped, [[slice.unit]]);
   assert.ok(fx.lines.includes(`stopped ${slice.unit}: ${slice.why}`), fx.lines.join("\n"));
-  assert.equal(counted, 2, "what is left is counted after the sweep");
+  assert.equal(counted, 2, "what is left is counted after the stop");
   assert.equal(readCount(repo.layout.count)?.verdict, "PASS");
-  assert.ok(fx.lines.includes(`swept ~/.cache/nts-messages/run-stopped: ${left.why}`), fx.lines.join("\n"));
 });
 
 test("a culprit that names its issue reopens it, with the red steps, their logs and the revert; one that names none, or one gh cannot tell, is a task line", async t => {
@@ -8645,41 +8631,6 @@ test("a newer main on another case confirms the original red and holds without r
   assert.equal(state.culprits.length, 0); assert.equal(fx.submitted.length, 0);
   assert.ok(gate.measured.some(p => p.label === "core-probe" && p.commit === bad));
   assert.match(state.core.last_run?.search?.result ?? "", /old .*case-x.*current .*case-y/);
-});
-
-
-test('the hourly raw-cost log omits non-runs but names a held collector lock',t=>{
-  const repo=repository(t),runs=join(repo.root,'raw-cost-runs');mkdirSync(runs);
-  writeFileSync(join(runs,'service.log'),'not a run');mkdirSync(join(runs,'probe/costs'),{recursive:true});
-  const host=suppliedHost({});
-  const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
-  upkeepOwner('raw-costs',fx);assert.ok(!fx.lines.some(line=>line.includes('raw costs')),fx.lines.join('\n'));
-  const lock=GateResource.tryAcquire(runs+'.cost-retention.lock');assert.ok(lock);
-  try{upkeepOwner('raw-costs',fx);assert.ok(fx.lines.some(line=>line.includes('collector lock held')),fx.lines.join('\n'));}
-  finally{lock.close();}
-});
-
-
-test('the hourly raw-cost log keeps a stopped red run quiet and names incomplete green cleanup',t=>{
-  const repo=repository(t),runs=join(repo.root,'terminal-policy-runs');mkdirSync(runs);
-  const make=(name:string,verdict:string)=>{
-    const run=join(runs,name);mkdirSync(join(run,'costs'),{recursive:true});
-    writeFileSync(join(run,'costs/events.jsonl'),'raw evidence');
-    writeFileSync(join(run,'run-lifecycle.json'),JSON.stringify({version:1,events:2,running:[]}));
-    writeFileSync(join(run,'summary.json'),JSON.stringify({schema:1,started:'2026-11-25T00:00:00Z',wall_s:1,
-      verdict,interrupted:'signal SIGTERM',scope_cleanup:{state:'error'}}));
-    return run;
-  };
-  const red=make('red','red'),green=make('green','green');
-  // A day past the runs' end: the red's keep has not expired.
-  const host=suppliedHost({wallNow:()=>Date.parse('2026-11-26T00:00:00Z')});
-  const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
-  upkeepOwner('raw-costs',fx);
-  const lines=fx.lines.filter(line=>line.startsWith('raw costs: kept'));
-  assert.equal(lines.length,1,lines.join('\n'));
-  assert.ok(fx.lines.includes(`raw costs: ${runs}: read 2 summaries in full, 0 decided from its ledger`),fx.lines.join('\n'));
-  assert.ok(lines[0]!.includes(green)&&lines[0]!.includes('green cleanup'),lines.join('\n'));
-  for(const run of [red,green])assert.equal(readFileSync(join(run,'costs/events.jsonl'),'utf8'),'raw evidence');
 });
 
 
@@ -9336,12 +9287,12 @@ test("native count evidence from an uninterrupted held probe is retained without
   const held = readState(f.repo.layout.state);
   assert.match(held.core.last_run!.search!.result, /held: native-counts approval policy .*approval #1337/);
   assert.deepEqual(held.core.last_run!.search!.probe_runs, observed);
-  assert.equal(controllerRunReferences(held, f.repo.layout.runs).get(basename(observed[0]!)), "controller's held culprit search");
+  assert.ok(stateNames(held, observed[0]!));
   assert.deepEqual(held.probes, []);
   assert.equal(held.searching, undefined);
 });
 
-test("a stop when a held count probe is consumed keeps its evidence past sweep age", async t => {
+test("a stop when a held count probe is consumed keeps its evidence past the runs' age", async t => {
   const f = countReuseFixture(t, approvalPolicy(towersApproval));
   const tip = f.repo.commit({ "RED/native-counts": "rise\n" }, "count tip");
   seedRedCountSearch(f, tip);
@@ -9357,14 +9308,13 @@ test("a stop when a held count probe is consumed keeps its evidence past sweep a
   assert.equal(observed.length, 1);
   const retained = observed[0]!, paths = f.repo.layout;
   const persisted = () => readState(paths.state);
-  const references = () => controllerRunReferences(persisted(), paths.runs);
   const assertRetained = () => {
     const state = persisted();
     assert.equal(state.measurement, undefined);
     assert.equal(state.searching, undefined);
     assert.deepEqual(state.probes, []);
     assert.deepEqual(state.core.last_run?.search?.probe_runs, [retained]);
-    assert.equal(references().get(basename(retained)), "controller's held culprit search");
+    assert.ok(stateNames(state, retained));
   };
   assertRetained();
   assert.equal(await cycle(fx), "idle");
@@ -9375,16 +9325,12 @@ test("a stop when a held count probe is consumed keeps its evidence past sweep a
 
   mkdirSync(join(paths.runs, "later"));
   fs.symlinkSync("later", join(paths.runs, "latest"));
-  const cache = dirname(paths.home), now = fx.now().getTime(), old = new Date(now - 4 * 86_400_000);
-  for (const path of fs.readdirSync(retained, { recursive: true, encoding: "utf8" })) utimesSync(join(retained, path), old, old);
-  utimesSync(retained, old, old);
-  const input: CountInput = { cache, now, root: f.repo.root, shared: f.repo.root,
-    plan: "", local: [], remote: [], pulls: [], issues: [], worktrees: [], slices: [], activeUnits: [], main: tip, verified: f.good,
-    fullCheckRuns: { citations: () => ({ records: [], issues: [] }), references: () => new Map(), assertUnused: () => {} } };
-  const removable = count(input, { "nts-full-check": readKeep()["nts-full-check"]! }).removable.find(candidate => candidate.path === retained);
-  assert.ok(removable, "the run is an aged candidate in a sweep plan without references");
-  input.fullCheckRuns!.references = references;
-  assert.match(sweep([removable], cache, { wallNow: () => now })[0]!, /^kept .*controller's held culprit search$/);
+  // Four days on, past the runs' three: only the state's name keeps the run.
+  const now = fs.lstatSync(retained).ctimeMs + 4 * 86_400_000, runs = { "nts-full-check/runs": readKeep()["nts-full-check/runs"]! };
+  const aged = (fullCheck: () => string) => cleanup(dirname(paths.home), runs,
+    { issues: () => new Map(), worktrees: () => [], assertUnused: () => {}, fullCheck }, now, true).removed.map(row => row.path);
+  assert.ok(aged(() => "").includes(retained), "the run is old enough to go");
+  assert.ok(!aged(() => readFileSync(paths.state, "utf8")).includes(retained));
   assert.ok(existsSync(retained));
 });
 
@@ -9933,16 +9879,16 @@ test("a held core culprit search due for retry displaces a wide search, which re
   assert.ok(f.fx.lines.some(line => line.includes(`yields at its probe boundary: the held core culprit search at ${f.next.slice(0, 12)} is due for its retry (held control)`)), f.fx.lines.join("\n"));
   const kept = readState(f.repo.layout.state).searching!;
   const keptRun = Object.values(kept.probes)[0]!.run;
-  let retained: string | undefined;
+  let retained = false;
   afterMeasured(f, "core-probe", 1, () => {
     const during = readState(f.repo.layout.state);
     assert.equal(during.searching?.displaced?.commit, f.red);
-    retained = controllerRunReferences(during, f.repo.layout.runs).get(basename(keptRun));
+    retained = stateNames(during, keptRun);
   });
 
   // The core search runs; it finds no culprit (its tests pass at main) and ends.
   assert.equal(await cycle(f.fx), "core");
-  assert.equal(retained, "controller's active culprit probe", "the displaced search's probe runs are retained");
+  assert.ok(retained, "the displaced search's probe runs are retained");
   const coreProbes = f.rows().filter(row => row.label === "core-probe");
   assert.ok(coreProbes.length >= 1, JSON.stringify(f.rows()));
   assert.ok(f.fx.lines.some(line => line.startsWith(`core culprit search at ${f.next.slice(0, 12)} displaces the wide culprit search at ${f.red.slice(0, 12)}`)));

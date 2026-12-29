@@ -2,7 +2,6 @@
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 
-export const DISK_CENSUS_UNIT='nts-full-check-disk-census';
 export const MEASUREMENT_UNIT='nts-full-check-gate';
 
 export type Layout = {
@@ -41,17 +40,8 @@ export type Layout = {
   /** The independent hourly survey's result and maintenance progress. */
   lightCount: string;
   countMaintenance: string;
-  countSweep: string;
   /** Each hourly upkeep owner's last log and outcome (upkeep.ts). */
   upkeep: string;
-  /** Durable receipts for the sweep's issue scratch removals. */
-  issueScratchReceipts: string;
-  /** The cited folders' build output a count announced, before a later count's sweep prunes it. */
-  issueScratchAnnounced: string;
-  /** Latest daily holder sizes, published atomically for the hourly count. */
-  diskCensus: string;
-  /** The hourly count's index of the pins open issues' scratch cites (agent-pins.ts). */
-  pinCitations: string;
   /**
    * The native-count snapshots, one directory per accepted revision
    * (counts.ts): what the `native-counts` step compares each new main with.
@@ -81,12 +71,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     count: join(home, "count.json"),
     lightCount: join(home, "count-survey.json"),
     countMaintenance: join(home, "count-maintenance.json"),
-    countSweep: join(home, "count-sweep.json"),
     upkeep: join(home, "upkeep"),
-    issueScratchReceipts: join(home, "issue-scratch-receipts"),
-    issueScratchAnnounced: join(home, "issue-scratch-announced"),
-    diskCensus: join(home, "disk-census.json"),
-    pinCitations: join(home, "pin-citations.json"),
     counts: join(home, "counts"),
     lock: join(home, "service.lock"),
     recompose: join(home, "recompose-revert.json"),

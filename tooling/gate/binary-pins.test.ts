@@ -364,7 +364,7 @@ writeFileSync(args[args.indexOf('--counts')+1],rows.map(value=>JSON.stringify(va
 
 function counted(f:ReturnType<typeof fixture>,observe?:PinOwnerObservation){
   return count({plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:f.cache,cache:f.cache,
-    root:f.cache,main:null,verified:null,slices:[],activeUnits:[],now:0,pinOwnerObservation:observe},
+    slices:[],activeUnits:[],now:0,pinOwnerObservation:observe},
   {'nts-gate':{kind:'kept',why:'fixture'}});
 }
 
@@ -478,12 +478,12 @@ test('unknown, corrupt and future holder state protects its pin and count names 
   const warnings=binaryPinDiagnostics(f.root,observe).warnings;assert.equal(warnings.length,3);
   for(const dir of old.slice(0,3))assert.ok(warnings.some(line=>line.includes(dir)));
   // Production count uses the same diagnostics, including readable corrupt or
-  // future leases. No count result grants deletion of these folders.
+  // future leases.
   const input:CountInput={plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:f.cache,
-    cache:f.cache,root:f.cache,main:null,verified:null,slices:[],activeUnits:[],now:0,pinOwnerObservation:observe};
+    cache:f.cache,slices:[],activeUnits:[],now:0,pinOwnerObservation:observe};
   const counted=count(input,{'nts-gate':{kind:'kept',why:'fixture cache'}});
   for(const dir of old.slice(0,3))assert.ok(counted.red.some(line=>line.includes(dir)));
-  assert.deepEqual(counted.removable,[]);held.release();
+  held.release();
 });
 
 test('release checks exact holder identity, is idempotent and preserves another holder',t=>{

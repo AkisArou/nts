@@ -31,7 +31,6 @@ import {PassThrough} from "node:stream";
 import { dispatchCountCommand, fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { selectController } from "./controller.ts";
 import { emptyState, readCount, readState, writeState } from "./state.ts";
-import { controllerRunReferences } from "./run-retention.ts";
 import { childSlice, unitComponent } from "../gate/tooling-slice.ts";
 import { OOM_SCORE, placeForOom, RANK_SLICES } from "../gate/ranks.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
@@ -52,7 +51,6 @@ import {startTestUnit,testUserManager} from "../gate/test-unit.ts";
 import {waitFor} from "../gate/test-wait.ts";
 import {layout} from "./layout.ts";
 import {failureIdentityFrame,framedFailureEvidence} from "../gate/failure-identity.ts";
-import type {DiskCensus} from "./disk-census.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
 
@@ -259,7 +257,7 @@ test("status renders a historical disk wait without observing its filesystem",t=
   const live=liveMeasurement(root,COMMIT,p=>measuring(p,()=>identity));
   assert.ok(live);
   // The fake filesystem refuses statfs and any access outside the receipt's namespace.
-  assert.match(diskWaitStatus(live.run,live.progress),/filesystem unknown \(historical\), device unknown \(historical\); since 1970-01-01T00:00:00\.000Z; largest holders unmeasured/);
+  assert.match(diskWaitStatus(live.run,live.progress),/filesystem unknown \(historical\), device unknown \(historical\); since 1970-01-01T00:00:00\.000Z$/);
 });
 
 test("the full check logs overlapping candidate disk waits and publishes the hourly alarm",async t=>{
@@ -268,7 +266,7 @@ test("the full check logs overlapping candidate disk waits and publishes the hou
   const {slice}=fixtureToolingSlice(t);
   const unit="nts-test-1739-"+unitComponent("t");
   const history=join(repo.dir,"observations");
-  const at="2026-12-21T01:33:00.000Z",clippyAt="2026-12-21T01:32:00.000Z",observed="2026-12-21T01:25:00.000Z";
+  const at="2026-12-21T01:33:00.000Z",clippyAt="2026-12-21T01:32:00.000Z";
   const space={freeBytes:19*GiB,freeInodes:2**20,mount:"/mnt/nts-data",
     mountIdentity:{id:"2",device:"259:3",aliases:["/mnt/nts-data"],descendants:[]}};
   const {NTS_DISK_CAPACITY:decoy,...owned}=ownMemory(history,{disk:space,
@@ -281,16 +279,7 @@ test("the full check logs overlapping candidate disk waits and publishes the hou
   const pin=process.versions.node,installations=join(repo.dir,"node"),node=join(installations,pin,"bin","node");
   mkdirSync(dirname(node),{recursive:true});
   symlinkSync(process.execPath,node);
-  const census:DiskCensus={version:2,at:observed,notes:[],pending:[],filesystems:[
-    {device:"259:2",mount:"/",complete:true,holders:[{path:"/root/holder",state:"measured",size:{at:observed,bytes:500*GiB}}]},
-    // Measured in an earlier boot that numbered the data disk 259:8: the wait finds it by its floor anchor.
-    {device:"259:8",mount:"/mnt/nts-data",complete:true,holders:[
-      {path:"/scratch",state:"measured",size:{at:observed,bytes:385*GiB}},
-      {path:"/full-check/target",state:"measured",size:{at:observed,bytes:32*GiB}},
-    ]},
-  ]};
   mkdirSync(paths.home,{recursive:true});
-  writeFileSync(paths.diskCensus,JSON.stringify(census));
   copyModuleClosure([fixtureInput(new URL("../gate/canonical-environment.ts",import.meta.url),{dataNamespaces:{}})],repo.root);
   const commit=repo.commit({"tooling/gate/pinned.sh":`#!/bin/sh
 if [ "$NTS_GATE_SETUP_ONLY" = 1 ]; then
@@ -358,7 +347,7 @@ if(result.verdict!=="green") throw Error(JSON.stringify(result));
     const rootWait=live.progress.disk.id;
     const status=diskWaitStatus(run,live.progress);
     t.diagnostic(status);
-    const rootEvidence=/Clippy build waits for disk: 17\.0 GiB free, below the 40\.0 GiB floor; filesystem \/, device 259:2; since 2026-12-21T01:32:00\.000Z; largest measured holders \/root\/holder 500\.0 GiB/;
+    const rootEvidence=/Clippy build waits for disk: 17\.0 GiB free, below the 40\.0 GiB floor; filesystem \/, device 259:2; since 2026-12-21T01:32:00\.000Z/;
     assert.match(status,rootEvidence);
     assert.match(diskLines()[0]!,rootEvidence);
     assert.equal(diskLines().length,1);
@@ -373,7 +362,7 @@ if(result.verdict!=="green") throw Error(JSON.stringify(result));
       assert.ok(rust());
     }
     assert.equal(current()?.progress.disk?.id,rootWait,"the oldest wait still owns status");
-    const rustEvidence=/rust-inputs Rust test build waits for disk: 19\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:3; since 2026-12-21T01:33:00\.000Z; largest measured holders \/scratch 385\.0 GiB \(as of 2026-12-21T01:25:00\.000Z\), \/full-check\/target 32\.0 GiB/;
+    const rustEvidence=/rust-inputs Rust test build waits for disk: 19\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:3; since 2026-12-21T01:33:00\.000Z/;
     const observedLines=diskLines();
     t.diagnostic(observedLines.join("\n"));
     assert.equal(observedLines.length,2,"both wait IDs have a first observation while Clippy still owns status");
@@ -482,8 +471,6 @@ for (const capability of ["pool","held","none"] as const) test(capability==="poo
   mkdirSync(dirname(node),{recursive:true});
   symlinkSync(process.execPath,node);
   mkdirSync(paths.home,{recursive:true});
-  writeFileSync(paths.diskCensus,JSON.stringify({version:2,at,notes:[],pending:[],filesystems:[
-    {device:"259:8",mount:"/mnt/nts-data",complete:true,holders:[{path:"/scratch",state:"measured",size:{at,bytes:385*GiB}}]}]}));
   copyModuleClosure([fixtureInput(new URL("../gate/canonical-environment.ts",import.meta.url),{dataNamespaces:{}})],repo.root);
   const commit=repo.commit({"tooling/gate/pinned.sh":`#!/bin/sh
 if [ "$NTS_GATE_SETUP_ONLY" = 1 ]; then
@@ -532,7 +519,7 @@ if(result.verdict!=="green") throw Error(JSON.stringify(result));
     await waitFor("the supervisor to observe the candidate's wait",()=>!!current()?.progress.disk,{stopped});
     const first=current()!.progress.disk!;
     assert.equal(first.anchor,"/mnt/nts-data");
-    assert.match(logged(),/full check disk wait: the release build waits for disk: 36\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:6; .*\/scratch 385\.0 GiB/);
+    assert.match(logged(),/full check disk wait: the release build waits for disk: 36\.0 GiB free, below the 40\.0 GiB floor; filesystem \/mnt\/nts-data, device 259:6; since /);
     if(capability==="none"){
       assert.equal(first.reclamation,undefined);
       assert.equal(first.unreclaimed,"no reclaim capability");
@@ -1165,7 +1152,7 @@ test("a mixed probe uses the controller gate for counts and the candidate gate f
   const state = emptyState();
   state.probes.push({ step: "tooling", run: result.run, key: "mixed", verdict: "green", at: "2026-11-06T12:00:00Z" });
   const retained = dirname(result.run);
-  assert.deepEqual([...controllerRunReferences(state, f.paths.runs).keys()], [basename(retained)]);
+  assert.ok(JSON.stringify(state).includes(basename(retained)), "the state names the retained run, so cleanup keeps it");
   assert.equal(dirname(launches[0]!.request!.run), retained);
   assert.equal(launches[1]!.request!.run, retained);
   for (const [file, text] of [["tooling.log", "tooling\n"], ["native-counts.log", "native-counts\n"], [TOOLING_RAW_LOG, "raw failure evidence\n"]]) {

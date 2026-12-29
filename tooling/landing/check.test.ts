@@ -39,7 +39,6 @@ import { landingSelection, machineBudget, type StepRow } from './selection.ts';
 import { ruleSelect } from './rules.ts';
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import { spawnTest, waitFor } from "../gate/test-wait.ts";
-import { pruneRawCosts } from "../full-check/cost-retention.ts";
 
 const CHECK = fileURLToPath(new URL("./check.ts", import.meta.url));
 
@@ -976,20 +975,6 @@ FIXTURE_IN_SCOPE=1 exec "$@"
     assert.deepEqual(report(join(latest, "summary.json")), summary);
   }
   const [owedArchive] = proofRuns("--owed-tests", retried);
-  const gate = join(owedArchive!, "measurements", "gate");
-  const retrySummary = report(join(gate, "attempt-2", "summary.json"));
-  const laterRuns = [330, 360, 390].map(seconds => {
-    const later = join(runs, `later-${seconds}`);
-    mkdirSync(join(later, "costs"), { recursive: true });
-    writeFileSync(join(later, "costs", "events.jsonl"), "{}\n");
-    writeFileSync(join(later, "summary.json"), JSON.stringify({ ...retrySummary, started: "2026-12-01T12:00:00Z", wall_s: seconds }));
-    writeFileSync(join(later, "run-lifecycle.json"), JSON.stringify({ version: 1, events: 0, running: [] }));
-    return later;
-  });
-  const host = { ...hostObservations(ownMemory(join(s.dir, "retention-host"))), allocatedBytes: () => 4096 };
-  const upkeep = pruneRawCosts({ roots: [runs], host, ownership: () => {} });
-  for (const later of laterRuns) assert.ok(existsSync(join(later, "costs", "events.jsonl")), `newest three lost raw costs: ${JSON.stringify(upkeep.removed)}`);
-  assert.deepEqual(upkeep.removed.map(row => row.run), [owedArchive]);
   const summary = report(join(owedArchive!, "summary.json"));
   assert.equal(report(join(owedArchive!, "landing.json")).wall_s, 300);
   assert.equal(summary.started, "2026-12-01T12:02:30.000Z");

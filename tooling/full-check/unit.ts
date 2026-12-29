@@ -1,11 +1,11 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
 // The full check's systemd user units: the controller, one long-running
 // service at low priority, with a supervisor entry that selects the controller's code;
-// the hourly count and daily disk census, started by their own timers; and each part's records
+// the hourly count, started by its own timer; and each part's records
 // unit, the gate measurement unit and the nightly benchmarks' unit, which the controller starts itself
 // (service.ts, background.ts) and so are not installed.
 //
-//   node tooling/full-check/unit.ts                  print the controller, count and census units
+//   node tooling/full-check/unit.ts                  print the controller and count units
 //   node tooling/full-check/unit.ts --install        make the controller tree and link its inputs, write the units, reload systemd
 //   options: --nightly-at=03:00
 //
@@ -28,10 +28,9 @@ import { CPU_WEIGHT, oomScoreProperty, RANK_SLICES, type OomHolder, type Priorit
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
-import { DEFAULT_SCHEDULE, parseTimes, type NightlySlot, type Schedule } from "./schedule.ts";
+import { DEFAULT_SCHEDULE, parseTimes, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, type Layout, type Part } from "./state.ts";
-import { DISK_CENSUS_UNIT } from "./layout.ts";
-export { DISK_CENSUS_UNIT, MEASUREMENT_UNIT } from "./layout.ts";
+export { MEASUREMENT_UNIT } from "./layout.ts";
 
 export const UNIT = "nts-full-check";
 /** The hourly survey's service, and the timer of that name that starts it. */
@@ -101,22 +100,21 @@ export function unitText(options: UnitOptions): string {
 
 type TimedServiceOptions = Pick<UnitOptions, "node" | "layout" | "env"> & { flock: string };
 
-/** `tree` holds the entry: the supervisor's checkout by default, which
- * advances with verified; the controller lock, held shared, keeps both trees
- * at their commits for the run. */
-type TimedServiceSettings = { limits: readonly string[]; unit?: readonly string[]; tree?: string; workingDirectory?: string; type?: "oneshot" | "exec" };
+/** The entry runs from the supervisor's checkout, which advances with
+ * verified; the controller lock, held shared, keeps it at its commit for the run. */
+type TimedServiceSettings = { limits: readonly string[]; unit: readonly string[]; workingDirectory: string };
 
 function timedServiceText(options: TimedServiceOptions, description: string, entry: string, args: string[],
-  { limits, unit = [], tree = options.layout.controller, workingDirectory = tree, type = "oneshot" }: TimedServiceSettings): string {
+  { limits, unit, workingDirectory }: TimedServiceSettings): string {
   const { layout } = options;
-  const exec = [executable("flock", options.flock), "--shared", layout.controllerLock, executable("node", options.node), join(tree, "tooling/full-check", entry), ...args];
+  const exec = [executable("flock", options.flock), "--shared", layout.controllerLock, executable("node", options.node), join(layout.controller, "tooling/full-check", entry), ...args];
   return [
     "[Unit]",
     `Description=nts full check: ${description}`,
     ...unit,
     "",
     "[Service]",
-    `Type=${type}`,
+    "Type=oneshot",
     `WorkingDirectory=${workingDirectory.replaceAll("%", "%%")}`,
     `ExecStart=${exec.map(argument).join(" ")}`,
     UNIT_SLICE,
@@ -163,22 +161,6 @@ export function countMaintenanceServiceText(options: TimedServiceOptions): strin
   ].join("\n");
 }
 
-/** The daily census runs outside the machine's memory line, like the hourly
- * survey: a `du` walk at idle I/O whose memory (measured peak 172 MiB) and run
- * time (a 25-minute walk budget from its start, disk-census.ts) its own unit
- * bounds. In the line it starved behind agents' work until its start timed out.
- * It runs the controller's own revision, from the controller's run tree, which
- * follows main: the census the controller and the count read is written by the
- * same code, and a fix to it applies while a stalled `verified` holds the
- * supervisor's checkout back. */
-export function diskCensusServiceText(options:TimedServiceOptions):string {
-  return timedServiceText(options, "daily disk holder census", "disk-census.ts", [options.layout.diskCensus], {
-    tree: options.layout.controllerRun,
-    type: "exec",
-    limits: ["RuntimeMaxSec=40min", "MemoryMax=1G", "IOSchedulingClass=idle", "IOAccounting=yes"],
-  });
-}
-
 /** The count's timer: hourly, and at once after an hour the machine was off or the timer stopped (Persistent). */
 export function countTimerText(): string {
   return [
@@ -189,23 +171,6 @@ export function countTimerText(): string {
     "OnCalendar=hourly",
     "Persistent=true",
     `Unit=${COUNT_UNIT}.service`,
-    "",
-    "[Install]",
-    "WantedBy=timers.target",
-    "",
-  ].join("\n");
-}
-
-export function diskCensusTimerText(schedule:NightlySlot):string {
-  const [hour,minutes]=schedule.nightly.split(':');
-  const earlier=String((Number(hour)+23)%24).padStart(2,'0');
-  return [
-    "[Unit]",
-    "Description=nts full check: disk holder census, daily",
-    "",
-    "[Timer]",
-    `OnCalendar=*-*-* ${earlier}:${minutes}:00 ${FIXED_AMBIENT.TZ}`,
-    `Unit=${DISK_CENSUS_UNIT}.service`,
     "",
     "[Install]",
     "WantedBy=timers.target",
@@ -240,7 +205,6 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const files: [string, string][] = [
       [`${UNIT}.service`, unitText(unitOptions)], [`${COUNT_UNIT}.service`, countServiceText(unitOptions)], [`${COUNT_UNIT}.timer`, countTimerText()],
       [`${COUNT_MAINTENANCE_UNIT}.service`, countMaintenanceServiceText(unitOptions)],
-      [`${DISK_CENSUS_UNIT}.service`, diskCensusServiceText(unitOptions)], [`${DISK_CENSUS_UNIT}.timer`, diskCensusTimerText(options.schedule)],
     ];
     if (!options.install) process.stdout.write(files.map(([name, text]) => `# ${name}\n${text}`).join("\n"));
     else {
@@ -262,7 +226,6 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
         `wrote ${files.map(([name]) => join(dir, name)).join(", ")}`,
         `start the controller: systemctl --user enable --now ${UNIT}`,
         `start the hourly count: systemctl --user enable --now ${COUNT_UNIT}.timer`,
-        `start the daily disk census: systemctl --user enable --now ${DISK_CENSUS_UNIT}.timer`,
         `follow the controller: journalctl --user -u ${UNIT} -f`,
       ].join("\n"));
     }
