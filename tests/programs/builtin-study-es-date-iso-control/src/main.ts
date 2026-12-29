@@ -1,4 +1,4 @@
-// Source control for builtin-study-es-date-iso. The return observes its
+// A source Date-shaped class. The return observes its
 // operation; it is not a claim that the ambient builtin is provided.
 class SourceDate {
   constructor(private year: number, private month: number = 0, private day: number = 1) {}

@@ -11,7 +11,8 @@ import {
   yearFromTime,
 } from "./calendar.ts";
 import { dateLocal, dateUTC, setComponent } from "./operations.ts";
-import { formatDate, formatISO, formatLocal, formatTime, formatUTC } from "./format.ts";
+import { formatISO, formatUTC } from "./format.ts";
+import { formatDate, formatLocal, formatTime } from "./local-format.ts";
 import { parseDate } from "./parse.ts";
 import { localTime, UTC } from "../time/provider.ts";
 import type { TimeHost, TimeZoneRules } from "../time/provider.ts";

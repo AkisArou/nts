@@ -1,16 +1,7 @@
-// Typechecks, and every export here must be REFUSED. Two different reasons.
-// Clock reads live in the clock refusal fixtures: their wall-time results
-// cannot be compared across separate Node and compiled executions.
-
-// **The oracle.** `new Date(NaN).toISOString()` throws a RangeError in node, and
-// a runtime helper here has no way to throw. Answering with a string instead is
-// a divergence the differential cannot see — it scores node's throw as a case
-// not reached rather than as a disagreement — so it is refused until a helper
-// can throw. Both call sites in `runtime/node` guard it with
-// `Number.isNaN(d.getTime())`, and the guard is on the value, which the
-// lowering cannot see.
+// UTC formatting is the control for the local calendar operations below.
 export function formatted(ms: number): number {
-  return new Date(ms).toISOString().length;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? -1 : date.toISOString().length;
 }
 
 // **A timezone database.** The `getFullYear` family reads a *local* calendar,

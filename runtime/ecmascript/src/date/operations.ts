@@ -1,4 +1,5 @@
 import {
+  constructorYear,
   dateFromTime,
   hourFromTime,
   makeDate,
@@ -12,30 +13,10 @@ import {
   yearFromTime,
   MS_PER_DAY,
 } from "./calendar.ts";
-import { localTime, utcTime } from "../time/provider.ts";
-import type { TimeZoneRules } from "../time/provider.ts";
+import { localTime, utcTime } from "../time/zone-rules.ts";
+import type { TimeZoneRules } from "../time/zone-rules.ts";
 
-export function constructorYear(year: number): number {
-  const integer = Math.trunc(year);
-  return integer >= 0 && integer <= 99 ? 1900 + integer : year;
-}
-
-export function dateUTC(
-  year: number,
-  month = 0,
-  day = 1,
-  hour = 0,
-  minute = 0,
-  second = 0,
-  millisecond = 0,
-): number {
-  return timeClip(
-    makeDate(
-      makeDay(constructorYear(year), month, day),
-      makeTime(hour, minute, second, millisecond),
-    ),
-  );
-}
+export { constructorYear, dateUTC } from "./calendar.ts";
 
 export function dateLocal(
   year: number,
@@ -59,10 +40,7 @@ export function dateLocal(
 }
 
 // Date exposes calendar components and time through millisecond precision.
-export type DateComponent = Exclude<
-  Temporal.DateUnit | Temporal.TimeUnit,
-  "week" | "microsecond" | "nanosecond"
->;
+export type DateComponent = "year" | "month" | "day" | "hour" | "minute" | "second" | "millisecond";
 
 // Scalar boundary for compiler lowering. It supplies numeric arguments and
 // their original count; ordinary typed callers use the class convenience methods.

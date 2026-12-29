@@ -878,6 +878,7 @@ fn prepare_check(
     let snapshot = capture(tsconfig, source)?;
     let population =
         case_population(&snapshot).map_err(|error| annotate(error, FailureKind::SourcePlan))?;
+    let snapshot = bind_checked_builtins(tsconfig, source, backend, snapshot)?;
     // Reference counting compiles the program *and* the runtime for it. Both
     // halves matter and they have to agree: the provider decides what the
     // compiler emits, not only what the runtime does with it, so selecting one
@@ -968,6 +969,29 @@ fn capture(
 ) -> Result<nts_semantic_schema::SemanticSnapshot> {
     let snapshot = case_costs::measure("capture", || source.snapshot_for_compilation(tsconfig))
         .map_err(|error| annotate(error.into(), FailureKind::Capture))?;
+    check_capture_diagnostics(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn bind_checked_builtins(
+    tsconfig: &Utf8Path,
+    source: &mut Frontend,
+    backend: Backend,
+    snapshot: nts_semantic_schema::SemanticSnapshot,
+) -> Result<nts_semantic_schema::SemanticSnapshot> {
+    let snapshot = nts_build::source_builtins::bind(
+        source,
+        tsconfig,
+        snapshot,
+        nts_build::source_builtins::SourceTarget::host(backend.name()),
+        nts_build::source_builtins::SourceRoots::default(),
+    )
+    .map_err(|error| annotate(error, FailureKind::Capture))?;
+    check_capture_diagnostics(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn check_capture_diagnostics(snapshot: &nts_semantic_schema::SemanticSnapshot) -> Result<()> {
     if snapshot.has_errors() {
         for diagnostic in &snapshot.diagnostics {
             eprintln!(
@@ -989,7 +1013,7 @@ fn capture(
         ));
     }
 
-    Ok(snapshot)
+    Ok(())
 }
 
 /// Capture the source population and its Node driver without lowering bodies.

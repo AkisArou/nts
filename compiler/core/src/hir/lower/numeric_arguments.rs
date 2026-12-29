@@ -26,7 +26,7 @@ pub(super) enum Builtin<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Undefined {
+pub(super) enum Undefined {
     ToNumber,
     Constant(f64),
 }
@@ -374,7 +374,7 @@ impl FuncBuilder<'_> {
         self.convert_builtin_number(site, value, undefined)
     }
 
-    fn convert_builtin_number(
+    pub(super) fn convert_builtin_number(
         &mut self,
         (at, source): (NodeId, NodeId),
         value: ValueId,

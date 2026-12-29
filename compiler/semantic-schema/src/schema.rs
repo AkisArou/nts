@@ -82,7 +82,8 @@ use crate::origin::Origin;
 /// 63: `value_transfers` removed again, with the module-cut supplier tracking that read it.
 /// 64: `SourceFile::bundled_by`, the compiler provider that supplied a source no disk holds.
 /// 65: `SourceFile::bundled` replaces it, with that provider and the text it supplied.
-pub const SCHEMA_VERSION: u32 = 65;
+/// 66: `source_builtin_calls`, the checked source function that supplies a call through the builtin surface.
+pub const SCHEMA_VERSION: u32 = 66;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -255,6 +256,8 @@ pub struct SemanticSnapshot {
     /// backend that does not know the callee has to go through a function value;
     /// one that does can emit `call helper` and inline it.
     pub call_targets: FxHashMap<NodeId, CallTarget>,
+    /// Source entries selected for builtins, indexed by the original call site.
+    pub source_builtin_calls: std::collections::BTreeMap<NodeId, SourceBuiltinCall>,
     /// The checked source implementation selected for the Node timer globals.
     pub node_timers: Option<NodeTimerProvider>,
     /// What the checker said about this program.
@@ -494,6 +497,14 @@ pub struct CallTarget {
     pub callee: Option<NodeId>,
     /// Selected overload, including declarations outside the captured AST.
     pub declaration: Option<crate::DeclarationSite>,
+}
+
+/// A source function supplying a call through the builtin surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceBuiltinCall {
+    pub function: NodeId,
+    /// The function takes the receiver's representation before written arguments.
+    pub instance: bool,
 }
 
 /// Entries and layout from the same checked source provider revision.
@@ -1860,6 +1871,10 @@ impl SemanticSnapshot {
 
         self.validate_symbols()?;
         self.validate_ambient_values()?;
+        for (&call, binding) in &self.source_builtin_calls {
+            self.check_node(call.0)?;
+            self.check_node(binding.function.0)?;
+        }
         if let Some(timers) = self.node_timers {
             check(timers.timeout.0, "type", self.types.len())?;
             self.check_node(timers.schedule.0)?;
@@ -2012,6 +2027,7 @@ impl SemanticSnapshot {
             reference_parameter_counts,
             constants,
             call_targets,
+            source_builtin_calls,
             node_timers,
             diagnostics,
             node_types,
@@ -2039,6 +2055,7 @@ impl SemanticSnapshot {
         encode(&mut bytes, &by_key(reference_parameter_counts))?;
         encode(&mut bytes, &by_key(constants))?;
         encode(&mut bytes, &by_key(call_targets))?;
+        encode(&mut bytes, source_builtin_calls)?;
         encode(&mut bytes, node_timers)?;
         encode(&mut bytes, &by_key(node_types))?;
         encode(&mut bytes, &by_key(declared_signatures))?;

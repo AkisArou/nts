@@ -54,23 +54,9 @@ impl FuncBuilder<'_> {
             "getTime" | "valueOf" => {
                 Ok(self.call_runtime("nts_date_value", vec![receiver], HirType::NUMBER, &origin))
             }
-            // Refused, and the reason is the oracle rather than the calendar.
-            // `new Date(NaN).toISOString()` **throws a RangeError** in node,
-            // and this compiler has no throw to give from a runtime helper --
-            // so it would answer with a string where node raises, and the
-            // differential cannot see that: it scores node's throw as a case
-            // not reached rather than as a disagreement. A silent divergence
-            // the oracle is blind to is the worst outcome available, so this is
-            // refused until a helper can throw.
-            //
-            // Both call sites in `runtime/node` already guard it --
-            // `Number.isNaN(d.getTime()) ? "Invalid Date" : d.toISOString()` --
-            // and the guard is on the *value*, which the lowering cannot see.
             "toISOString" => Err(self.unsupported(
                 id,
-                "`Date.toISOString`, which throws a RangeError on an invalid date -- a \
-                 runtime helper here has no way to throw, and answering with a string \
-                 instead is a divergence the differential cannot see",
+                "`Date.toISOString`, which needs a selected source provider",
             )),
             // Named individually so the message says which family it is in.
             "getFullYear" | "getMonth" | "getDate" | "getHours" | "getMinutes" | "getSeconds"

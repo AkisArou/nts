@@ -1156,11 +1156,14 @@ pub fn lower_within(
             eprintln!("could not record raw lowering: {error}");
         }
     }
-    let (rebound, rebound_sites) = construction::rebind_computed_static_calls(snapshot)
+    let (mut rebound, rebound_sites) = construction::rebind_computed_static_calls(snapshot)
         .map_or_else(
             || (None, rustc_hash::FxHashSet::default()),
             |(snapshot, sites)| (Some(snapshot), sites),
         );
+    if !snapshot.source_builtin_calls.is_empty() {
+        source_builtins::rebind_calls(rebound.get_or_insert_with(|| snapshot.clone()));
+    }
     let snapshot = rebound.as_ref().unwrap_or(snapshot);
     // The instantiations generic bodies make of other generics, written into
     // the snapshot first, so every pass below meets them as the checker's
@@ -2807,6 +2810,7 @@ mod scopes;
 mod set_operations;
 mod signature_entries;
 mod snapshot_queries;
+mod source_builtins;
 mod stack_checks;
 mod statement_branches;
 mod static_builtins;

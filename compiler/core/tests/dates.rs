@@ -103,12 +103,10 @@ fn get_time_and_value_of_are_one_operation() {
     );
 }
 
-/// Three refusals, three reasons, and none of them is "not implemented".
+/// Refusals from raw lowering before target-specific source binding.
 ///
-/// - `toISOString` throws a `RangeError` on an invalid date, which a runtime
-///   helper here cannot do — and the differential scores node's throw as a case
-///   *not reached*, so answering with a string would diverge where the oracle
-///   is blind.
+/// - `toISOString` needs the selected Date source provider to format the time
+///   and throw a `RangeError` on an invalid date.
 /// - The `getFullYear` family reads a **local** calendar, which needs a
 ///   timezone database and would make one program answer differently on two
 ///   machines.
@@ -132,7 +130,7 @@ fn what_is_refused_and_why() {
         "every export of the date and clock fixtures is refused, in {said:?}"
     );
     for (needle, why) in [
-        ("toISOString", "the differential cannot see"),
+        ("toISOString", "a selected source provider"),
         ("getFullYear", "local"),
         ("getHours", "timezone database"),
         ("getTimezoneOffset", "two machines"),

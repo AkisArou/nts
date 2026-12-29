@@ -3,6 +3,7 @@
 use std::fmt::{Arguments, Write as _};
 
 use anyhow::{Result, bail};
+use camino::Utf8Path;
 use nts_codegen_common::Backend;
 use nts_core::hir;
 use nts_diagnostics::{Severity, SourceFile, SourceLocations};
@@ -192,6 +193,15 @@ impl hir::ReplayCapture for super::CompilationProject {
         // recorded the compilation's dependency resolution and diagnostics.
         let mut frontend = frontend_for(self).ok()?;
         let snapshot = frontend.snapshot_for_compilation(self).ok()?;
+        let profile = super::providers::requested_profile();
+        let snapshot = nts_build::source_builtins::bind(
+            &mut frontend,
+            self,
+            snapshot,
+            super::bare_source_target(&profile),
+            nts_build::source_builtins::SourceRoots::default(),
+        )
+        .ok()?;
         (!snapshot.has_errors() && hir::project_policy::strict_rejections(&snapshot).is_empty())
             .then_some(snapshot)
     }
@@ -209,14 +219,41 @@ impl<'project> Input<'project> {
         emission: Emission<'_>,
         report: &mut Report,
     ) -> Result<Self> {
+        let profile = super::providers::requested_profile();
+        Self::open_for(
+            tsconfig,
+            emission,
+            super::bare_source_target(&profile),
+            report,
+        )
+    }
+
+    pub(super) fn open_for(
+        tsconfig: &'project super::CompilationProject,
+        emission: Emission<'_>,
+        target: nts_build::source_builtins::SourceTarget<'_>,
+        report: &mut Report,
+    ) -> Result<Self> {
         let capture = case_costs::span("capture");
         let mut source = frontend_for(tsconfig)?;
-        let snapshot = super::capture_project(&mut source, tsconfig)?;
+        let entry = selected_roots(emission.shape);
+        let source_entry = emission.product.map(|(_, product)| {
+            tsconfig
+                .parent()
+                .unwrap_or_else(|| Utf8Path::new("."))
+                .join(&product.entry)
+        });
+        let snapshot = super::capture_project_for(
+            &mut source,
+            tsconfig,
+            target,
+            entry.as_deref(),
+            source_entry.as_deref(),
+        )?;
         drop(source);
         snapshot_diagnostics(&snapshot, report)?;
         drop(capture);
         let _lower = case_costs::span("lower");
-        let entry = selected_roots(emission.shape);
         let (entry_files, configured) =
             match configured_surface_to(tsconfig, &snapshot, emission, report)? {
                 Some(files) => (files, true),

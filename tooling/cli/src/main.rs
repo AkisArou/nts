@@ -1038,6 +1038,7 @@ fn run_command() -> Result<()> {
                 out.as_deref(),
                 rest.iter().any(|arg| arg == "--text"),
                 Emission::from_flags().for_backend("jvm", host_os())?,
+                None,
             )
             .map(drop)
         }
@@ -1572,9 +1573,60 @@ fn frontend_for(tsconfig: &CompilationProject) -> Result<Frontend> {
 /// retain the checker's original output even for non-strict audit inputs.
 fn capture_project(
     source: &mut Frontend,
-    tsconfig: &Utf8Path,
+    tsconfig: &CompilationProject,
 ) -> Result<nts_semantic_schema::SemanticSnapshot> {
-    let snapshot = record_compilation(source.snapshot_for_compilation(tsconfig)?, tsconfig)?;
+    let profile = providers::requested_profile();
+    let names = selected_roots(Shape::from_flags());
+    capture_project_for(
+        source,
+        tsconfig,
+        bare_source_target(&profile),
+        names.as_deref(),
+        None,
+    )
+}
+
+fn bare_source_target(profile: &str) -> nts_build::source_builtins::SourceTarget<'_> {
+    let arguments: Vec<_> = std::env::args().collect();
+    let command = arguments.get(1).map(String::as_str);
+    let backend = arguments::value_of(&arguments, "--backend").unwrap_or(match command {
+        Some("emit-jvm") => "jvm",
+        Some("emit-llvm") => "llvm",
+        _ => match profile {
+            "jvm" | "android" => "jvm",
+            _ => "c",
+        },
+    });
+    let backend = match backend {
+        "jvm" => "jvm",
+        "llvm" => "llvm",
+        _ => "c",
+    };
+    let mut target = nts_build::source_builtins::SourceTarget::host(backend);
+    if profile != "native" {
+        target.profile = profile;
+    }
+    target
+}
+
+fn capture_project_for(
+    source: &mut Frontend,
+    tsconfig: &CompilationProject,
+    target: nts_build::source_builtins::SourceTarget<'_>,
+    names: Option<&[String]>,
+    entry: Option<&Utf8Path>,
+) -> Result<nts_semantic_schema::SemanticSnapshot> {
+    let snapshot = source.snapshot_for_compilation(tsconfig)?;
+    let uris = entry.map_or_else(
+        || tsconfig.entry_uris(&snapshot),
+        |path| nts_frontend_ts::entry_uris_for(&[path.to_owned()], &snapshot),
+    );
+    let roots = nts_build::source_builtins::SourceRoots {
+        entry_uris: &uris,
+        exported_names: names,
+    };
+    let snapshot = nts_build::source_builtins::bind(source, tsconfig, snapshot, target, roots)?;
+    let snapshot = record_compilation(snapshot, tsconfig)?;
     let rejected = hir::project_policy::strict_rejections(&snapshot);
     if !rejected.is_empty() {
         let mut locations = SourceLocations::new(&snapshot.sources);
@@ -5333,7 +5385,7 @@ fn build_jvm(
     sdk: Option<&AndroidSdk>,
     needs: &nts_build::dependencies::Resolution,
 ) -> Result<build_manifest::Refusals> {
-    let wrote = emit_jvm(tsconfig, Some(out), false, emission)?;
+    let wrote = emit_jvm(tsconfig, Some(out), false, emission, Some(target))?;
     let initializes = wrote.initializes;
     // **Compiled before the classes are packaged, because the artifact would
     // not say it was missing.** A JVM target's `native:` roots are Java, and
@@ -5458,7 +5510,7 @@ fn build_c(
     tools: Toolchain,
 ) -> Result<build_manifest::Refusals> {
     let mut report = EmissionReport::live();
-    let input = EmissionInput::open(tsconfig, emission, &mut report)?;
+    let input = EmissionInput::open_for(tsconfig, emission, target.into(), &mut report)?;
     // What the program's bindings name (`@ntsPackage`), beside the project's
     // own dependencies: what it compiles and links against -- and so whether
     // GLib's loop is there to drive it, which preparing it needs to know. A
@@ -10413,11 +10465,15 @@ fn emit_jvm(
     out: Option<&Utf8Path>,
     text: bool,
     emission: Emission,
+    target: Option<&nts_build::config::Target>,
 ) -> Result<JvmWrote> {
     let _costs = nts_differential::case_costs::session(tsconfig);
     nts_codegen_common::provider::host_gc("jvm", rc_requested()).map_err(anyhow::Error::msg)?;
     let mut report = EmissionReport::live();
-    let input = EmissionInput::open(tsconfig, emission, &mut report)?;
+    let input = match target {
+        Some(target) => EmissionInput::open_for(tsconfig, emission, target.into(), &mut report),
+        None => EmissionInput::open(tsconfig, emission, &mut report),
+    }?;
     let (prepared, metadata) =
         input.prepare(emission, nts_codegen_common::Backend::Jvm, &mut report)?;
     emit_jvm_prepared(

@@ -1,14 +1,11 @@
 // Backend primitives only. ECMAScript balancing, clipping, disambiguation and
 // option/error behavior belong to shared algorithms, not these adapters.
-export interface TimeZoneRules {
-  // A pinned rule snapshot, stable for the lifetime of this value.
-  readonly id: string;
-  offsetMilliseconds(epochMilliseconds: number): number;
-  // ICU's former/latter interpretations at a discontinuity. Shared code decides
-  // whether that discontinuity is a gap or overlap and which instant to use.
-  localOffsetMilliseconds(localMilliseconds: number, former: boolean): number;
-  transition(epochMilliseconds: number, forward: boolean): number | null;
-}
+import type { TimeZoneRules } from "./zone-rules.ts";
+
+export type { TimeZoneRules } from "./zone-rules.ts";
+export { localTime, utcTime } from "./zone-rules.ts";
+
+export type TimeDisambiguation = "compatible" | "earlier" | "later" | "reject";
 
 export interface TimeHost {
   nowMilliseconds(): number;
@@ -37,19 +34,10 @@ export class FixedTimeZone {
 
 export const UTC = new FixedTimeZone("UTC", 0);
 
-export function localTime(epochMilliseconds: number, zone: TimeZoneRules): number {
-  return epochMilliseconds + zone.offsetMilliseconds(epochMilliseconds);
-}
-
-export function utcTime(localMilliseconds: number, zone: TimeZoneRules): number {
-  if (!Number.isFinite(localMilliseconds)) return NaN;
-  return localMilliseconds - zone.localOffsetMilliseconds(localMilliseconds, true);
-}
-
 export function disambiguate(
   localMilliseconds: number,
   zone: TimeZoneRules,
-  choice: NonNullable<Temporal.DisambiguationOptions["disambiguation"]>,
+  choice: TimeDisambiguation,
 ): number {
   const former = zone.localOffsetMilliseconds(localMilliseconds, true);
   const latter = zone.localOffsetMilliseconds(localMilliseconds, false);

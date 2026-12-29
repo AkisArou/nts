@@ -15,13 +15,13 @@ implementation of each builtin.
 
 | | today |
 |---|---|
-| **What exists** | One table in the compiler decides which globals and members exist, for every target at once: `ROOTS` in `compiler/core/src/hir/features/compiler.rs`, with the error and typed-array rows taken from `ERRORS` and `TYPED_ARRAYS` in `hir/builtin.rs`. It is published as the compiler's manifest, `compiler/core/providers/manifest.json`, which a test regenerates and compares byte for byte. Today's providers are that manifest (`@nts/compiler`) and `@nts/runtime`'s `host:loop` binding; each target names its profile, and the build resolves `host:loop` against them. Lowering still reads the compiler's table directly (stage 4). |
+| **What exists** | One table in the compiler decides which globals and members exist, for every target at once: `ROOTS` in `compiler/core/src/hir/features/compiler.rs`, with the error and typed-array rows taken from `ERRORS` and `TYPED_ARRAYS` in `hir/builtin.rs`. It is published as the compiler's manifest, `compiler/core/providers/manifest.json`, which a test regenerates and compares byte for byte. Today's providers are that manifest (`@nts/compiler`) and `@nts/runtime`'s `host:loop` binding; each target names its profile, and the build resolves `host:loop` and source calls against them. |
 | **A missing builtin** | NTS1100 names it and its feature: `` `Date.now` (es:Date) is not provided by this compiler ``. It stops `nts build` before anything is written. NTS1101 is a builtin no target will provide (`eval`). The inspection commands still compile what they can. |
 | **Feature identity** | Each symbol records its type/member library (`SymbolRecord::library`) and independent checked value provenance (`value_provenance`). `Library::of_path` classifies `es`, `dom`, `node`, or a package. `GLOBAL_VALUE` and `GLOBAL_TYPE` identify the checker's global meanings. Intrinsics require the resolved global value and its library declaration. Emitting source declarations shadow it; interface augmentations and merged ambient declarations do not. A separate source-file ambient binding reaches the global of the same name when their checked types are identical. A bare read of an erased namespace-local ambient resolves to the nearest checked binding that emits in its lexical environment, or to the checked global if there is none. A link to a library global requires an identical checked type, and an incompatible supplier type refuses by name. Direct member accesses through redirected class or namespace names use the supplier's members. A checked singleton key selects the member layout. Computed keys evaluate in source order unless the same literal value is proved from the expression or from initialized constant bindings. Erased ambient declarations cannot supply that proof. Static class identities follow immutable aliases and class expressions held by a constant binding. Class heritage evaluates its checked constructor operand before static elements run. An `instanceof` test evaluates its constructor operand after the left operand. Both preserve binding initialization checks and evaluate computed namespace keys in order. An operand containing an erased-ambient read requires a supported constructor reference, and other expression forms refuse by name. Exported namespace properties keep their own identity. Source-file ambient function declarations retain nts's external-function contract. A substituted const enum access uses the checked enum constant. Import aliases follow their checked supplier. |
 | **Per-backend helpers** | A source can test `typeof nts_helper === "function"` on an `@ntsAbi intrinsic` declaration. Each backend's preparation answers it from that backend's own helper table (`hir/features.rs`). So one TypeScript source calls a native helper where it exists and runs its own body elsewhere. |
 | **Chromium** | 374 `@ntsBoundBy` tags bind lib.dom's declarations to Blink through `nts:dom`. Whether a tag or the compiler's own intrinsic wins depends on whether the overlay file is in the program, and on code order in lowering. |
-| **The event loop** | The only per-target provider choice that is built: `host:loop`, resolved under the target's profile (`Builtins::event_loop` in `build/src/features/builtins.rs`) to one of `@nts/runtime`'s loop adapters. |
-| **nts's own implementations** | `runtime/ecmascript` has Intl, Temporal, a dynamic RegExp interpreter and a full Date; `runtime/web-platform` has JSON, TextEncoder, streams, fetch and WebSocket, and `runtime/node/url` has `URL`. These source providers have no builtin binding. |
+| **The event loop** | The target's profile resolves `host:loop` to one of `@nts/runtime`'s loop adapters (`Builtins::event_loop` in `build/src/features/builtins.rs`). |
+| **nts's own implementations** | `runtime/ecmascript` has Intl, Temporal, a dynamic RegExp interpreter and a full Date; `runtime/web-platform` has JSON, TextEncoder, streams, fetch and WebSocket, and `runtime/node/url` has `URL`. Date's UTC operations are bound to source on C, LLVM and JVM. |
 | **RegExp literals** | The C and LLVM backends generate matchers for literal patterns using characters, classes, anchors, alternatives, groups and quantifiers, under the `g`, `y`, `i`, `u` and `v` flags. Under `v` a class is a class set expression: nested classes, `&&`, `--`, `\q{...}` and the properties of strings, whose strings match longest first through a trie. `test` uses UTF-16 indices, with per-instance `lastIndex` for `g` and `y`. |
 | **`node:*`** | 28 modules are in `runtime/node`, but no resolver exists, so a native program cannot `import "node:fs"`. |
 
@@ -200,10 +200,15 @@ stale record rejects it, and it never falls back to experimental. An
 override (decision 6) selects only a recorded provider. No provider has a
 record yet.
 
-**What a build resolves today** is what it consumes: `host:loop`, for every
-native product. Lowering still answers each `es:*` and `web:*` builtin from
-the compiler's table (NTS1100), until stage 4 makes it read the plan; the
-build does not run the reach walk before something consumes it.
+**Source calls.** The checked reach walk identifies a direct call by
+its library declaration and member path. When the catalogue selects a source
+provider, its bundled modules join the frontend project. The frontend checks
+the new world and the binding verifies the selected calls and overloads before
+lowering. A module exports the global's function under its name. For
+operations on a compiler-owned layout the module exports qualified functions
+such as `Date$UTC` or `Date$prototype$getUTCDay`. Instance entries receive the
+layout's representation before the written arguments. A selected call lowers
+to an ordinary direct call, with the source function's effects.
 
 `nts providers` prints each provider in the catalogue and what each profile
 chooses for every feature, and why. `nts providers <project>` prints, per

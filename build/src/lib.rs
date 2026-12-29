@@ -36,6 +36,7 @@ pub mod config;
 pub mod dependencies;
 pub mod features;
 pub mod node_deps;
+pub mod source_builtins;
 pub mod swift;
 
 #[cfg(test)]

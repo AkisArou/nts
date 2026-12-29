@@ -340,6 +340,12 @@ impl FuncBuilder<'_> {
             return self.lower_table_method(id, receiver, &table, member, arguments);
         }
 
+        if let Some(binding) = self.snapshot.source_builtin_calls.get(&id)
+            && binding.instance
+        {
+            let function = binding.function;
+            return self.lower_source_builtin_call(id, Some(receiver), function, arguments);
+        }
         if let HirType::Managed(ManagedType::Date) = self.values[receiver.0 as usize].ty {
             return self.lower_date_method(id, receiver, member, arguments);
         }

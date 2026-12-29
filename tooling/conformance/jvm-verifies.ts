@@ -1,3 +1,4 @@
+import {JVM_VERIFY_PROGRAMS} from "./jvm-verify-programs.ts";
 import {exitCommand,isCommandExit,registerCommandCloser, exitAfterOutput} from '../differential/command-entry/main.ts';
 import {dataDirectory} from "../gate/reader-inputs/main.ts";
 import { vmToolFlags } from "../jvm/vm-flags.ts";
@@ -216,6 +217,7 @@ const projects = (named.length > 0
       .filter((e) => e.isDirectory() && existsSync(join(NODE_RUNTIME, e.name, "tsconfig.json")))
       .map((e) => join(relative(ROOT,NODE_RUNTIME),e.name)),
     relative(ROOT,WEB_RUNTIME),
+    ...JVM_VERIFY_PROGRAMS.map((program) => relative(ROOT, dirname(fileURLToPath(program.url)))),
   ]).sort();
 
 let known;

@@ -351,16 +351,6 @@ fn joined<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
         .join(", ")
 }
 
-/// A reached feature's identity, as manifests name it.
-fn feature_name(feature: &nts_core::hir::features::FeatureId) -> String {
-    match &feature.library {
-        Library::Es => format!("es:{}", feature.name),
-        Library::Dom => format!("web:{}", feature.name),
-        Library::Node => format!("node:{}", feature.name),
-        Library::Package(package) => format!("{package}:{}", feature.name),
-    }
-}
-
 /// One product's target: its profile, its loop, and who provides each
 /// feature the product reaches at run time.
 #[derive(serde::Serialize)]
@@ -642,7 +632,7 @@ fn reached_answers(
         .into_iter()
         .map(|feature| {
             (
-                feature_name(&feature.feature),
+                nts_build::source_builtins::feature_name(&feature.feature),
                 demand(feature.demand(snapshot)),
             )
         })

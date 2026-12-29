@@ -14,7 +14,8 @@ implementation of a builtin is [builtins](builtins.md).
 | `Date` as a time value: `new Date(ms)`, `getTime`, `valueOf` | **built on every backend:** the compiler's own | |
 | `Date.now()`, `new Date()` | refused, since they read a clock: `Date.now` as a missing builtin (`NTS1100`), `new Date()` as a lowering gap (`NTS1001`) | the clock as a provided capability (decision 2; [builtins](builtins.md#the-clock-and-randomness)) |
 | local time: `getFullYear`, `getHours`, `getTimezoneOffset`, ... | refused by name (`NTS1001`): they need a time-zone database | node's pinned time-zone data, only in programs that use local time (G13) |
-| the rest of `Date`: `Date.UTC` (`NTS1100`), `toISOString`, parsing, formatting, setters (`NTS1001`) | refused | `runtime/ecmascript`'s `Date` |
+| `Date.UTC`, UTC getters, `toISOString` and `toUTCString` | `runtime/ecmascript` on C, LLVM and JVM | |
+| parsing and setters | refused | `runtime/ecmascript`'s `Date` |
 | `Temporal` | refused: not a provided global (`NTS1100`) | `runtime/ecmascript`'s, where the host has none (G15) |
 | `Intl` | refused: not a provided global (`NTS1100`) | per target: [below](#intl) |
 
@@ -23,10 +24,10 @@ date's contents a *time value* and defines every accessor as arithmetic on it.
 `TimeClip` (truncation toward zero, `NaN` outside ±8.64 × 10¹⁵ ms) runs once, at
 construction, because it is observable: `new Date(1.5).getTime()` is 1.
 
-**`runtime/ecmascript`** implements the whole of `Date`, `Temporal` and
-ECMA-402 in TypeScript, over ICU providers. It is tested on the host and in
-compiled witnesses, and **no program reaches it yet**: binding these globals
-to it is stage 8 of [builtins](builtins.md#stages-smallest-first).
+**`runtime/ecmascript`** implements `Date`, `Temporal` and ECMA-402 in
+TypeScript. The Date source entries take the clipped time value directly
+from the compiler's Date layout. Local time and locale-sensitive formatting
+use host capabilities.
 
 ## runtime/ecmascript
 
@@ -157,6 +158,10 @@ provide it to Wasm is still to be researched (G15 in
   [log](../records/notebooks/decisions-log.md#products-toolchains-and-dependencies-10-28)).
 
 ## Rows
+
+### date
+
+- `date-utc`
 
 ### intl
 

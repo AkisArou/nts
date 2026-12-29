@@ -448,6 +448,14 @@ impl FuncBuilder<'_> {
         };
         let callee_node = site.callee;
         let arguments = site.arguments(self);
+        if let Some(binding) = self.snapshot.source_builtin_calls.get(&id)
+            && !binding.instance
+        {
+            if let Some((global, _)) = self.builtin_global_member(callee_node) {
+                self.check_global_reference_initialized(callee_node, &global)?;
+            }
+            return self.lower_source_builtin_call(id, None, binding.function, &arguments);
+        }
 
         // `super(...)` and `super.method()`. The base is known statically -- a
         // class extends at most one -- so both are ordinary static calls with

@@ -32,10 +32,22 @@ impl Frontend {
         &mut self,
         config: &Utf8Path,
     ) -> Result<SemanticSnapshot, SnapshotError> {
+        self.snapshot_with_bundled_sources(config, &std::collections::BTreeMap::new())
+    }
+
+    /// Check the project's program with the selected bundled implementation roots.
+    ///
+    /// # Errors
+    /// The project, the bundled roots or the Node timer binding could not be checked.
+    pub fn snapshot_with_bundled_sources(
+        &mut self,
+        config: &Utf8Path,
+        sources: &std::collections::BTreeMap<Utf8PathBuf, crate::planning::BundledSource>,
+    ) -> Result<SemanticSnapshot, SnapshotError> {
         let started = Instant::now();
         let config = self.options.cwd.join(config);
         let snapshot = native::run(self.options.clone(), |session| {
-            let mut planner = crate::node_timers::TimerPlanner::new();
+            let mut planner = crate::node_timers::TimerPlanner::new(sources);
             let mut captured =
                 driver::capture_with_plan(self, session, &config, &mut planner, false)?;
             planner.bind(&mut captured.snapshot, &captured.plan)?;

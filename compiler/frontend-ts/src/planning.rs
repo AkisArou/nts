@@ -78,7 +78,7 @@ pub struct Planned<P> {
 /// A planned root's text that nts carries itself: no disk holds it. The
 /// snapshot records both as the source's `bundled`, so a consumer never takes
 /// the root's path for a file it may read or copy.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BundledSource {
     pub provider: &'static str,
     pub text: String,

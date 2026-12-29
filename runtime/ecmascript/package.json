@@ -1,0 +1,30 @@
+{
+  "name": "@nts/ecmascript",
+  "private": true,
+  "type": "module",
+  "nts": {
+    "provides": {
+      "es:Date": {
+        "source": "./src/date/provider.ts",
+        "backends": ["c", "llvm", "jvm"],
+        "uses": ["construct"],
+        "members": [
+          "UTC",
+          "prototype.getTime",
+          "prototype.valueOf",
+          "prototype.getUTCFullYear",
+          "prototype.getUTCMonth",
+          "prototype.getUTCDate",
+          "prototype.getUTCDay",
+          "prototype.getUTCHours",
+          "prototype.getUTCMinutes",
+          "prototype.getUTCSeconds",
+          "prototype.getUTCMilliseconds",
+          "prototype.toISOString",
+          "prototype.toUTCString"
+        ],
+        "limits": "UTC calendar and formatting over the compiler's Date time value."
+      }
+    }
+  }
+}

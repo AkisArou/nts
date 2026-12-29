@@ -61,14 +61,18 @@ impl CallSite {
             .flatten()
     }
 
-    /// A rebound static call has a runtime declaration even when the checked
-    /// access still carries the symbol from its structural annotation.
+    /// Exception analysis uses the implementation selected at a call. The
+    /// checked access retains the symbol from its original declaration.
     pub(super) fn reference_symbol(
         self,
         probe: &FuncBuilder,
         expression: NodeId,
     ) -> Option<SymbolId> {
-        if let Some(declaration) = self.rebound_static_declaration(probe) {
+        let provider = probe.snapshot.source_builtin_calls.get(&self.id);
+        if let Some(declaration) = provider
+            .map(|binding| binding.function)
+            .or_else(|| self.rebound_static_declaration(probe))
+        {
             return probe.node(probe.name_node(declaration)?).symbol;
         }
         probe.node(expression).symbol

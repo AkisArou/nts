@@ -6,9 +6,32 @@ export const MS_PER_HOUR = 3600000;
 export const MS_PER_DAY = 86400000;
 export const DATE_LIMIT = 8640000000000000;
 
+export function constructorYear(year: number): number {
+  const integer = Math.trunc(year);
+  return integer >= 0 && integer <= 99 ? 1900 + integer : year;
+}
+
+export function dateUTC(
+  year: number,
+  month = 0,
+  day = 1,
+  hour = 0,
+  minute = 0,
+  second = 0,
+  millisecond = 0,
+): number {
+  return timeClip(
+    makeDate(
+      makeDay(constructorYear(year), month, day),
+      makeTime(hour, minute, second, millisecond),
+    ),
+  );
+}
+
 export function modulo(value: number, divisor: number): number {
   const remainder = value % divisor;
-  return remainder < 0 ? remainder + divisor : remainder;
+  // ECMAScript modulo returns positive zero for a zero remainder.
+  return remainder === 0 ? 0 : remainder < 0 ? remainder + divisor : remainder;
 }
 
 export function timeClip(value: number): number {

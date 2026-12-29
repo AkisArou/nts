@@ -8,8 +8,6 @@ import {
   weekDay,
   yearFromTime,
 } from "./calendar.ts";
-import { localTime } from "../time/provider.ts";
-import type { TimeZoneRules } from "../time/provider.ts";
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -40,7 +38,7 @@ export function formatISO(time: number): string {
   );
 }
 
-function clockString(time: number): string {
+export function clockString(time: number): string {
   return (
     pad(hourFromTime(time), 2) +
     ":" +
@@ -50,18 +48,18 @@ function clockString(time: number): string {
   );
 }
 
-function displayYear(year: number): string {
+export function displayYear(year: number): string {
   return year < 0 ? "-" + pad(-year, 4) : pad(year, 4);
 }
 
 export function formatUTC(time: number): string {
   if (!Number.isFinite(time)) return "Invalid Date";
   return (
-    weekdays[weekDay(time)]! +
+    weekdayName(time) +
     ", " +
     pad(dateFromTime(time), 2) +
     " " +
-    months[monthFromTime(time)]! +
+    monthName(time) +
     " " +
     displayYear(yearFromTime(time)) +
     " " +
@@ -70,36 +68,10 @@ export function formatUTC(time: number): string {
   );
 }
 
-export function formatDate(time: number, zone: TimeZoneRules): string {
-  if (!Number.isFinite(time)) return "Invalid Date";
-  const local = localTime(time, zone);
-  return (
-    weekdays[weekDay(local)]! +
-    " " +
-    months[monthFromTime(local)]! +
-    " " +
-    pad(dateFromTime(local), 2) +
-    " " +
-    displayYear(yearFromTime(local))
-  );
+export function weekdayName(time: number): string {
+  return weekdays[weekDay(time)]!;
 }
 
-export function formatTime(time: number, zone: TimeZoneRules): string {
-  if (!Number.isFinite(time)) return "Invalid Date";
-  const local = localTime(time, zone);
-  const offset = zone.offsetMilliseconds(time);
-  const minutes = Math.floor(Math.abs(offset) / 60000);
-  return (
-    clockString(local) +
-    " GMT" +
-    (offset < 0 ? "-" : "+") +
-    pad(Math.floor(minutes / 60), 2) +
-    pad(minutes % 60, 2)
-  );
-}
-
-export function formatLocal(time: number, zone: TimeZoneRules): string {
-  return Number.isFinite(time)
-    ? formatDate(time, zone) + " " + formatTime(time, zone)
-    : "Invalid Date";
+export function monthName(time: number): string {
+  return months[monthFromTime(time)]!;
 }

@@ -63,7 +63,7 @@ impl LoopAdapter {
 /// compiler's own table (`@nts/compiler`, generated from
 /// `hir/features/compiler.rs`) and the runtime's loop binding
 /// (`@nts/runtime`). Both are part of this binary.
-const MANIFESTS: [(&str, &str); 2] = [
+const MANIFESTS: [(&str, &str); 3] = [
     (
         "@nts/compiler",
         include_str!("../../../compiler/core/providers/manifest.json"),
@@ -71,6 +71,10 @@ const MANIFESTS: [(&str, &str); 2] = [
     (
         "@nts/runtime",
         include_str!("../../providers/runtime/manifest.json"),
+    ),
+    (
+        "@nts/ecmascript",
+        include_str!("../../../runtime/ecmascript/package.json"),
     ),
 ];
 

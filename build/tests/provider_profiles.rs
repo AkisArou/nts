@@ -300,7 +300,7 @@ fn glib_under_another_loop_is_refused_by_name() {
 }
 
 #[test]
-fn the_catalogue_is_todays_two_manifests_and_every_selection_is_experimental() {
+fn the_builtin_catalogue_names_its_providers_and_keeps_selections_experimental() {
     let builtins = nts_build::features::Builtins::load().unwrap();
     let packages: std::collections::BTreeSet<&str> = builtins
         .packages
@@ -309,11 +309,25 @@ fn the_catalogue_is_todays_two_manifests_and_every_selection_is_experimental() {
         .collect();
     assert_eq!(
         packages,
-        std::collections::BTreeSet::from(["@nts/compiler", "@nts/runtime"])
+        std::collections::BTreeSet::from(["@nts/compiler", "@nts/ecmascript", "@nts/runtime"])
     );
     assert!(builtins.candidates.iter().all(|c| c.records.is_empty()));
     let native = builtins.profile("native").unwrap();
     let target = builtins.target(&platform("linux", "c"), native).unwrap();
+    let date = nts_build::features::FeatureId::parse("es:Date").unwrap();
+    for (member, provider) in [
+        ("UTC", "@nts/ecmascript"),
+        ("prototype.getTime", "@nts/compiler"),
+    ] {
+        let demand = nts_build::features::Demand {
+            members: std::collections::BTreeSet::from([member.to_owned()]),
+            ..Default::default()
+        };
+        let plan = builtins
+            .resolve(&target, native, &BTreeMap::from([(date.clone(), demand)]))
+            .unwrap();
+        assert_eq!(plan.selected[&date].provider.package, provider);
+    }
     // es:Intl has no provider anywhere today.
     let intl = nts_build::features::FeatureId::parse("es:Intl").unwrap();
     let uses = BTreeMap::from([(intl.clone(), nts_build::features::Demand::default())]);

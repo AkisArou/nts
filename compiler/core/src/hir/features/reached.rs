@@ -81,21 +81,7 @@ impl ReachedFeature {
     ///   anywhere else, it is a member like any other.
     #[must_use]
     pub fn demand(&self, snapshot: &SemanticSnapshot) -> FeatureDemand {
-        // The program's own references: a declaration's name, and anything a
-        // declaration file says, describe the feature rather than use it.
-        let runtime: Vec<NodeId> = self
-            .witnesses
-            .iter()
-            .filter(|witness| {
-                witness.use_kind == FeatureUse::Runtime
-                    && !definition_name(snapshot, witness.node)
-                    && snapshot
-                        .sources
-                        .get(witness.location.file.0 as usize)
-                        .is_some_and(|source| !reachability::is_declaration_file(&source.uri))
-            })
-            .map(|witness| witness.node)
-            .collect();
+        let runtime = self.runtime_references(snapshot);
         let mut demand = FeatureDemand::default();
         for &node in &runtime {
             if let Some((access, receiver, name)) = member_named_by(snapshot, node) {
@@ -138,6 +124,61 @@ impl ReachedFeature {
             }
         }
         demand
+    }
+
+    fn runtime_references(&self, snapshot: &SemanticSnapshot) -> Vec<NodeId> {
+        // The program's own references: a declaration's name, and anything a
+        // declaration file says, describe the feature rather than use it.
+        self.witnesses
+            .iter()
+            .filter(|witness| {
+                witness.use_kind == FeatureUse::Runtime
+                    && !definition_name(snapshot, witness.node)
+                    && snapshot
+                        .sources
+                        .get(witness.location.file.0 as usize)
+                        .is_some_and(|source| !reachability::is_declaration_file(&source.uri))
+            })
+            .map(|witness| witness.node)
+            .collect()
+    }
+
+    /// The reached calls that can use an ordinary source entry. The member
+    /// path is the same one used by the provider manifest. An empty path
+    /// names the feature's own callable export.
+    #[must_use]
+    pub fn direct_calls(&self, snapshot: &SemanticSnapshot) -> Vec<(NodeId, String)> {
+        let runtime: rustc_hash::FxHashSet<_> =
+            self.runtime_references(snapshot).into_iter().collect();
+        let invocation = |callee| {
+            let (site, parent) = outside_value_wrappers(snapshot, callee);
+            (walk::kind_of(snapshot, parent) == Some(syntax::CALL_EXPRESSION)
+                && walk::child(snapshot, parent, "expression") == Some(site))
+            .then_some(parent)
+        };
+        let mut calls = Vec::new();
+        for &node in &runtime {
+            if let Some((access, receiver, name)) = member_named_by(snapshot, node) {
+                if !runtime.contains(&within_value_wrappers(snapshot, receiver))
+                    && let Some(call) = invocation(access)
+                {
+                    calls.push((call, format!("prototype.{name}")));
+                }
+                continue;
+            }
+            let (site, parent) = outside_value_wrappers(snapshot, node);
+            if walk::child(snapshot, parent, "expression") == Some(site)
+                && let Some(name) = key_of(snapshot, parent)
+                && let Some(call) = invocation(parent)
+            {
+                calls.push((call, name.to_owned()));
+            } else if let Some(call) = invocation(node) {
+                calls.push((call, String::new()));
+            }
+        }
+        calls.sort_unstable();
+        calls.dedup();
+        calls
     }
 
     #[must_use]
@@ -194,8 +235,12 @@ fn member_named_by(snapshot: &SemanticSnapshot, node: NodeId) -> Option<(NodeId,
 /// An access's member name, where the program states it: `.name`, or a
 /// string-literal key. `None` for a key computed at run time.
 fn key_of(snapshot: &SemanticSnapshot, access: NodeId) -> Option<&str> {
-    if walk::kind_of(snapshot, access)? == syntax::PROPERTY_ACCESS_EXPRESSION {
-        return walk::text_of(snapshot, walk::child(snapshot, access, "name")?);
+    match walk::kind_of(snapshot, access)? {
+        syntax::PROPERTY_ACCESS_EXPRESSION => {
+            return walk::text_of(snapshot, walk::child(snapshot, access, "name")?);
+        }
+        syntax::ELEMENT_ACCESS_EXPRESSION => {}
+        _ => return None,
     }
     let key = walk::child(snapshot, access, "argumentExpression")?;
     if !matches!(

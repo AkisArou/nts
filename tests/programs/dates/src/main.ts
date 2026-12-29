@@ -64,13 +64,5 @@ export function inAField(ms: number): number {
   return s.gap() + s.accessed();
 }
 
-// `toISOString` is **refused**, and by the oracle rather than by the calendar.
-// `new Date(NaN).toISOString()` throws a RangeError in node, and a runtime
-// helper here has no way to throw — so it would answer with a string where node
-// raises, and the differential cannot see that: it scores node's throw as a
-// case not reached rather than as a disagreement. A divergence the oracle is
-// blind to is the worst outcome available.
-//
-// `tests/programs/dates-unsupported` holds it, with the `getFullYear` family, which
-// is refused for a different reason: those read a *local* calendar, and a
-// timezone database would make one program answer differently on two machines.
+// `tests/programs/source-date-utc` covers the source provider, including the
+// RangeError thrown by `new Date(NaN).toISOString()`.
