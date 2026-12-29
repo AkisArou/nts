@@ -9326,7 +9326,7 @@ fn optimize_contents(
     // its other uses; an unproved one's uses take the read's own payload
     // last, which neither rewrite touches.
     let claims = claims::Plan::of(program, facts.as_ref());
-    let licensed = claims.license(program);
+    let licensed = claims.license(program, native);
     // A proved claim's tag tests are constants now; what they guarded (a
     // symbol's `TypeError`) is unreachable.
     if licensed.folded != 0 && fold::decided_branches(program) != 0 {

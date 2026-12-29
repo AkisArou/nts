@@ -237,7 +237,7 @@ impl Plan {
     /// as an erased value back to its narrow form. Before the rewrites that
     /// replace a licensed read (`tables::NativeLayouts`), which carry these
     /// folds to the raw read with every other use.
-    pub(super) fn license(&self, program: &mut Program) -> Report {
+    pub(super) fn license(&self, program: &mut Program, native_fragments: bool) -> Report {
         let mut report = Report::default();
         for (index, decisions) in &self.functions {
             let func = &mut program.funcs[*index];
@@ -247,7 +247,7 @@ impl Plan {
                 {
                     *licence = Licence::Proved;
                 }
-                report.folded += proved(func, decision.claim);
+                report.folded += proved(func, decision.claim, native_fragments);
                 report.proved += 1;
             }
         }
@@ -380,10 +380,10 @@ fn use_at(func: &Func, id: ValueId, tag: u32) -> Use {
 /// lowering converted as the erased value a claim is
 /// (`lower::string_builtins`): its tag is the claimed one, and its text is
 /// the narrow conversion lowering writes for a typed value, as a fragment
-/// where `concat` already folded the conversion into one concatenation.
+/// where a native `concat` already folded the conversion into one concatenation.
 /// Answers how many operations folded; their decided branches are left to
 /// the caller.
-fn proved(func: &mut Func, claim: ValueId) -> usize {
+fn proved(func: &mut Func, claim: ValueId, native_fragments: bool) -> usize {
     let ty = func.value(claim).ty.clone();
     let Some(tag) = claimed_tag(&ty) else {
         return 0;
@@ -429,11 +429,11 @@ fn proved(func: &mut Func, claim: ValueId) -> usize {
                         }
                         _ => continue,
                     };
-                    let into_one_concatenation = matches!(
-                        readers(func, id).as_slice(),
-                        [only] if matches!(&func.value(*only).kind,
-                            OpKind::ConcatParts(parts) if parts.iter().filter(|&&part| part == id).count() == 1)
-                    );
+                    // A JVM fused concat still consumes ordinary strings.
+                    let into_one_concatenation = native_fragments
+                        && matches!(readers(func, id).as_slice(), [only]
+                            if matches!(&func.value(*only).kind, OpKind::ConcatParts(parts)
+                                if parts.iter().filter(|&&part| part == id).count() == 1));
                     let op = &mut func.values[id.0 as usize];
                     if into_one_concatenation {
                         op.kind = OpKind::StringFragment {

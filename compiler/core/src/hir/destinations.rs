@@ -84,8 +84,10 @@ pub(super) fn pass(
     if provider != Memory::ReferenceCounting {
         if exact {
             for func in &mut program.funcs {
-                super::concat::plan(func, None).apply(func, limit);
+                super::concat::plan(func, super::concat::Storage::Native(None)).apply(func, limit);
             }
+        } else if backend == super::backend::Backend::Jvm {
+            fold_jvm_chains(program);
         }
         return FxHashSet::default();
     }
@@ -214,14 +216,41 @@ fn plan_original_folds(
                 .collect();
             super::concat::plan(
                 func,
-                Some(super::concat::Reuse {
+                super::concat::Storage::Native(Some(super::concat::Reuse {
                     consumes: &consumes,
                     accumulation,
                     builders: appends_into_builders,
-                }),
+                })),
             )
         })
         .collect()
+}
+
+/// Materialize finite chains while preserving append storage on the JVM.
+fn fold_jvm_chains(program: &mut Program) {
+    use super::{concat, string_accumulators};
+    if !program.funcs.iter().any(concat::has_concatenation) {
+        return;
+    }
+    let chains = string_accumulators::chains::Plan::new(program);
+    let slots = super::own::string_slot_appends(program);
+    let folds: Vec<_> = program
+        .funcs
+        .iter()
+        .map(|func| {
+            if !concat::has_concatenation(func) {
+                return concat::Fold::default();
+            }
+            let mut held = chains
+                .values_in(func)
+                .unwrap_or_else(|| string_accumulators::local(func));
+            held.extend(slots.appends(func).iter().map(|one| one.append));
+            concat::plan(func, concat::Storage::Jvm(held))
+        })
+        .collect();
+    for (func, fold) in program.funcs.iter_mut().zip(folds) {
+        fold.apply(func, program.string_limit);
+    }
 }
 
 /// A forwarding function can promise to return a loop builder once every

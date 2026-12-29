@@ -127,6 +127,9 @@ fn puts_label(program: &JvmProgram<'_>, func: &Func, value: ValueId) -> bool {
             true
         }
         OpKind::Binary { op, .. } => comparison(*op).is_some(),
+        OpKind::ConcatParts(_) => {
+            nts_core::hir::string_limit::may_refuse(program.string_limit, func, value)
+        }
         OpKind::Unary {
             op: UnOp::Truthy,
             operand,
@@ -273,6 +276,8 @@ fn crossing_values(
                         | OpKind::OpenFieldGet { .. }
                         | OpKind::OpenFieldSet { .. }
                 )
+                || matches!(func.value(value).kind, OpKind::ConcatParts(_))
+                    && puts_label(program, func, value)
             {
                 crosses.insert(value);
                 crosses.extend(nts_core::hir::operands_of(

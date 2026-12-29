@@ -2041,6 +2041,7 @@ impl Emitter<'_> {
             OpKind::ConstString(_) | OpKind::Length(_) | OpKind::StringUnitAt { .. } => {
                 self.string_operation(code, pool, value, &op.kind, &op.ty, &origin)?
             }
+            OpKind::ConcatParts(parts) => self.concat_parts(code, pool, value, parts, &origin)?,
             OpKind::ArrayNew { .. } | OpKind::ArrayGet { .. } | OpKind::ArraySet { .. } => {
                 self.array_operation(code, pool, value, &op.kind, &op.ty, &origin)?
             }
@@ -5660,24 +5661,8 @@ impl Emitter<'_> {
                 Ok(Placed::OnStack)
             }
 
-            // An accumulator's length is the builder's: `StringBuilder` counts
-            // UTF-16 units, as JavaScript does, and reading it copies nothing.
-            OpKind::Length(of)
-                if self.accumulated.contains(of) || self.measures_slot_string(*of) =>
-            {
-                self.load_held(code, pool, *of)?;
-                let owner = if self.measures_slot_string(*of) {
-                    crate::builder::slots::CLASS
-                } else {
-                    crate::builder::BUILDER
-                };
-                code.invoke_virtual(origin, pool, owner, "length", "()I");
-                self.adapt_to(code, Kind::Int, value, origin)?;
-                Ok(Placed::OnStack)
-            }
             OpKind::Length(of) if matches!(self.ty(*of), HirType::Managed(ManagedType::String)) => {
-                self.load(code, pool, *of)?;
-                code.invoke_virtual(origin, pool, types::STRING, "length", "()I");
+                self.push_string_length(code, pool, *of, origin)?;
                 self.adapt_to(code, Kind::Int, value, origin)?;
                 Ok(Placed::OnStack)
             }
@@ -5783,6 +5768,143 @@ impl Emitter<'_> {
         };
         self.adapt_to(code, produced, result, origin)?;
         Ok(Placed::OnStack)
+    }
+
+    /// Measure the existing string storage without materializing another string.
+    fn push_string_length(
+        &self,
+        code: &mut Code,
+        pool: &mut Pool,
+        value: ValueId,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<(), Diagnostic> {
+        let owner = if self.holds_slot_string(value) {
+            crate::builder::slots::CLASS
+        } else if self.accumulated.contains(&value) {
+            crate::builder::BUILDER
+        } else {
+            types::STRING
+        };
+        self.load_reference(code, pool, value)?;
+        code.invoke_virtual(origin, pool, owner, "length", "()I");
+        Ok(())
+    }
+
+    fn concat_parts(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        value: ValueId,
+        parts: &[ValueId],
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        use crate::builder::BUILDER;
+
+        let bounded =
+            !nts_core::hir::string_limit::may_refuse(self.program.string_limit, self.func, value);
+        let guarded = if bounded {
+            None
+        } else {
+            let refused = code.label();
+            let done = code.label();
+            let capacity = self.check_concat_capacity(code, pool, parts, origin, refused)?;
+            Some((refused, done, capacity))
+        };
+
+        code.new_object(origin, pool, BUILDER);
+        code.dup(origin);
+        if let Some((_, _, capacity)) = guarded {
+            code.load(origin, Kind::Int, capacity);
+        } else {
+            self.concat_capacity(code, pool, parts, Kind::Int, origin)?;
+        }
+        code.invoke_special(origin, pool, BUILDER, "<init>", "(I)V");
+        for &part in parts {
+            self.load(code, pool, part)?;
+            code.invoke_virtual(
+                origin,
+                pool,
+                BUILDER,
+                "append",
+                "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+            );
+        }
+        code.invoke_virtual(origin, pool, BUILDER, "toString", "()Ljava/lang/String;");
+
+        let Some((refused, done, _)) = guarded else {
+            return Ok(Placed::OnStack);
+        };
+        self.place(code, value, self.ty(value), origin)?;
+        code.goto(origin, done);
+        code.bind(refused);
+        code.const_null(origin);
+        self.place(code, value, self.ty(value), origin)?;
+        code.bind(done);
+        Ok(Placed::Stored)
+    }
+
+    fn check_concat_capacity(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        parts: &[ValueId],
+        origin: &nts_semantic_schema::Origin,
+        refused: Label,
+    ) -> Result<u16, Diagnostic> {
+        let scratch = self
+            .scratch
+            .ok_or_else(|| refuse(self.func, "a checked concat with no capacity slot"))?;
+        for &part in parts {
+            if !matches!(self.func.value(part).kind, OpKind::ConstString(_)) {
+                self.load_reference(code, pool, part)?;
+                code.branch_present(origin, false, refused);
+            }
+        }
+        self.concat_capacity(code, pool, parts, Kind::Long, origin)?;
+        code.dup_wide(origin);
+        code.convert(origin, insn::L2I, Kind::Long, Kind::Int);
+        code.store(origin, Kind::Int, scratch);
+        code.const_long(origin, pool, i64::from(self.program.string_limit.units()));
+        code.compare(origin, insn::LCMP, Kind::Long);
+        code.branch_zero(origin, Compare::Gt, refused);
+        Ok(scratch)
+    }
+
+    fn concat_capacity(
+        &self,
+        code: &mut Code,
+        pool: &mut Pool,
+        parts: &[ValueId],
+        kind: Kind,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<(), Diagnostic> {
+        let literals = parts
+            .iter()
+            .filter_map(|&part| match &self.func.value(part).kind {
+                OpKind::ConstString(text) => Some(text.utf16_len()),
+                _ => None,
+            })
+            .sum::<usize>();
+        if kind == Kind::Long {
+            let literals = i64::try_from(literals)
+                .map_err(|_| refuse(self.func, "too many literal string units"))?;
+            code.const_long(origin, pool, literals);
+        } else {
+            let literals = i32::try_from(literals)
+                .map_err(|_| refuse(self.func, "too many literal string units"))?;
+            code.const_int(origin, pool, literals);
+        }
+        for &part in parts {
+            if matches!(self.func.value(part).kind, OpKind::ConstString(_)) {
+                continue;
+            }
+            self.push_string_length(code, pool, part, origin)?;
+            if kind == Kind::Long {
+                code.convert(origin, insn::I2L, Kind::Int, Kind::Long);
+            }
+            code.arithmetic(origin, insn::ADD, kind);
+        }
+        Ok(())
     }
 
     fn string_operation(
@@ -6462,7 +6584,7 @@ impl Emitter<'_> {
     /// A string's reference as it is held: the builder an accumulator is, or
     /// the string.
     fn load_reference(
-        &mut self,
+        &self,
         code: &mut Code,
         pool: &mut Pool,
         value: ValueId,

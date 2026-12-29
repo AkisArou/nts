@@ -1,4 +1,4 @@
-// expect-ir: c llvm: count str.concat.parts in fusedGetterOrder == 1
+// expect-ir: c llvm jvm: count str.concat.parts in fusedGetterOrder == 1
 
 // Every over-limit case here fails its length check before it allocates the
 // result. The one large value is a shared operand two of which cross the

@@ -1025,6 +1025,11 @@ impl Code {
         self.op(origin, insn::DUP, 0, 1);
     }
 
+    /// Duplicate the long or double on top of the operand stack.
+    pub fn dup_wide(&mut self, origin: &Origin) {
+        self.op(origin, insn::DUP2, 2, 4);
+    }
+
     pub fn pop(&mut self, origin: &Origin, words: u16) {
         let opcode = if words == 2 { insn::POP2 } else { insn::POP };
         self.op(origin, opcode, words, 0);

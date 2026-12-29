@@ -3,9 +3,9 @@
 //! Each function in the fixture is one shape, and what is asserted is the
 //! representation `javap` shows: a held accumulator constructs a
 //! `java/lang/StringBuilder` and concatenates no string, and a refused one is
-//! the reverse: it concatenates through `NtsRuntime.concatWithin`, which
-//! refuses a result past the string limit, or `String.concat` where the
-//! result is known to fit. Each of the module note's refusals has an arm here -- a
+//! the reverse: it concatenates immutable strings through a pair, or
+//! builds several parts in a temporary with their combined capacity.
+//! Each of the module note's refusals has an arm here -- a
 //! straight line read by more than its return (`straight`), one consumer
 //! (`twice`, `after`, `inLoop`, `measuredAfter`), one materialisation a
 //! lifetime (`perIteration`), no prepend (`prepended`) -- beside the held
@@ -158,15 +158,23 @@ fn assert_representations(bodies: &[(String, String)]) {
         "unitAfterAppend",
     ] {
         let listing = body(refused);
-        assert!(
-            !listing.contains("java/lang/StringBuilder"),
-            "{refused} holds a builder another consumer would see:\n{listing}"
-        );
-        assert!(concatenates(listing), "{refused}:\n{listing}");
+        let sized = listing.contains("java/lang/StringBuilder.\"<init>\":(I)V");
+        if sized {
+            assert!(
+                listing.contains("java/lang/StringBuilder.toString"),
+                "{refused}:\n{listing}"
+            );
+        } else {
+            assert!(
+                !listing.contains("java/lang/StringBuilder"),
+                "{refused} holds a builder another consumer would see:\n{listing}"
+            );
+        }
+        assert!(sized || concatenates(listing), "{refused}:\n{listing}");
     }
 }
 
-/// Whether a `javap` listing concatenates two strings.
+/// Whether a `javap` listing copies immutable string parts.
 fn concatenates(listing: &str) -> bool {
     listing.contains("java/lang/String.concat") || listing.contains("NtsRuntime.concatWithin")
 }

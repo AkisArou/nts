@@ -245,7 +245,7 @@ struct Scan {
     operations: Vec<ValueId>,
 }
 
-fn scan(func: &Func) -> Scan {
+fn scan(func: &Func, fragments: bool) -> Scan {
     let order = super::flow::reverse_postorder(func);
     let mut reads = vec![Read::None; func.values.len()];
     let mut tests: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
@@ -271,7 +271,8 @@ fn scan(func: &Func) -> Scan {
             for operand in operands_of(&func.value(id).kind) {
                 // A primitive format's frame descriptor supplies the same length
                 // as the string it replaces. This read need not force a copy.
-                if matches!(func.value(id).kind, OpKind::Length(_))
+                if fragments
+                    && matches!(func.value(id).kind, OpKind::Length(_))
                     && conversion(func.value(operand)).is_some()
                 {
                     continue;
@@ -334,17 +335,23 @@ impl Links<'_> {
     }
 }
 
-pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
+pub(super) enum Storage<'a> {
+    Native(Option<Reuse<'a>>),
+    Jvm(FxHashSet<ValueId>),
+}
+
+pub(super) fn plan(func: &Func, storage: Storage<'_>) -> Fold {
     if !has_concatenation(func) {
         return Fold::default();
     }
+    let fragments = matches!(storage, Storage::Native(_));
     let Scan {
         reads,
         tests,
         mut nulls,
         locations,
         operations,
-    } = scan(func);
+    } = scan(func, fragments);
     let mut revisits = FxHashMap::default();
     let mut same_execution = |producer: ValueId, copy: ValueId| {
         let producer = locations[producer.0 as usize].0;
@@ -356,16 +363,18 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
                 .entry((producer, copy))
                 .or_insert_with(|| super::loops::revisits_without(func, copy, Some(producer)))
     };
-    let destinations = reuse.map_or_else(FxHashSet::default, |reuse| {
-        destinations(
+    let destinations = match storage {
+        Storage::Native(None) => FxHashSet::default(),
+        Storage::Jvm(held) => held,
+        Storage::Native(Some(reuse)) => destinations(
             func,
             &operations,
             &locations,
             &reads,
             reuse,
             &mut same_execution,
-        )
-    });
+        ),
+    };
 
     let mut plan = Fold::default();
     for id in operations.into_iter().rev() {
@@ -391,17 +400,21 @@ pub(super) fn plan(func: &Func, reuse: Option<Reuse<'_>>) -> Fold {
                 parts.push((parent, value));
             }
         }
-        let formats = |&(parent, value): &(ValueId, ValueId)| {
-            reads[value.0 as usize].only(parent) && conversion(func.value(value)).is_some()
+        let format = |parent, value: ValueId| {
+            (fragments && reads[value.0 as usize].only(parent))
+                .then(|| conversion(func.value(value)))
+                .flatten()
         };
-        if inner.is_empty() && !parts.iter().any(formats) {
+        if inner.is_empty()
+            && !parts
+                .iter()
+                .any(|&(parent, value)| format(parent, value).is_some())
+        {
             continue;
         }
         let mut borrowed = Vec::with_capacity(parts.len());
         for (parent, value) in parts {
-            if reads[value.0 as usize].only(parent)
-                && let Some((input, format)) = conversion(func.value(value))
-            {
+            if let Some((input, format)) = format(parent, value) {
                 plan.formats.push((value, input, format));
             }
             borrowed.push(value);
