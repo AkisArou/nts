@@ -545,7 +545,7 @@ impl FuncBuilder<'_> {
         // function declaration, so asking the name gave "not a declared
         // function" and sent every cross-module call down the closure path --
         // where it was refused for reading a name from an enclosing scope.
-        let declaration = self.direct_callee(target.callee, callee_node);
+        let declaration = self.direct_callee(target.callee, callee_node, in_namespace);
         let locally_bound = self
             .node(callee_node)
             .symbol
@@ -1014,8 +1014,22 @@ impl FuncBuilder<'_> {
         &self,
         resolved: Option<NodeId>,
         callee_node: NodeId,
+        in_namespace: bool,
     ) -> Option<NodeId> {
+        let callee = self.through_assertions(callee_node);
         let symbol = self.node(callee_node).symbol;
+        // A computed namespace access can name an export without a checker symbol on the access.
+        let export = if symbol.is_none()
+            && in_namespace
+            && self
+                .member_reference(callee)
+                .is_some_and(|member| member.indexed)
+        {
+            self.namespace_export_symbol(callee)
+        } else {
+            None
+        };
+        let symbol = symbol.or(export);
         if symbol.is_some_and(|symbol| self.bindings.contains_key(&symbol.0)) {
             return None;
         }
@@ -1036,10 +1050,7 @@ impl FuncBuilder<'_> {
             // declaration directly dropped both.
             Settled::NotAVariable => resolved.filter(|declaration| {
                 self.kind_of(*declaration) == Some(syntax::FUNCTION_DECLARATION)
-                    && self
-                        .node(self.through_assertions(callee_node))
-                        .symbol
-                        .is_some()
+                    && (export.is_some() || self.node(callee).symbol.is_some())
             }),
         }
     }
