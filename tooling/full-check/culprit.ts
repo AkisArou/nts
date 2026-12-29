@@ -147,7 +147,7 @@ export function probeStepRun(probe: Pick<Probe, "run" | "stepRuns">, step: strin
 }
 
 type StepProbeRequest = [base: string, reverts: string[], steps: string[], fresh: boolean];
-type ProbeRequest = [...StepProbeRequest, tooling?: readonly string[], blockers?: readonly string[]];
+export type ProbeRequest = [...StepProbeRequest, tooling?: readonly string[], blockers?: readonly string[]];
 export type Measure = (...args: ProbeRequest) => Probe;
 type ProbeFlow<T> = Generator<ProbeRequest, T, Probe>;
 

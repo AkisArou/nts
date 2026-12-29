@@ -79,6 +79,7 @@ import { ownMemory } from "../gate/test-memory.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { pinnedModuleChanges, readOutcome, systemdUnits, writeOutcome } from "./background.ts";
+import { bisect } from "./bisect.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { CPU_WEIGHT, OOM_SCORE, OOM_SCORES, PRIORITIES, rankOfSlice, readOomScore, type Priority } from "../gate/ranks.ts";
 import { MACHINE_DISK_RECLAIM, MEASUREMENT_PROGRESS, readMeasurementProgress } from "./measure-command.ts";
@@ -2040,6 +2041,29 @@ test("a red core is searched, and the first red commit's revert is made on main 
   await cycle(fx);
   assert.equal(verified(repo), landed);
   assert.equal(repo.git.commit(`refs/full-check/reverts/${b.slice(0, 12)}`), null);
+});
+
+test("bisect, called on its own with the same line and probes, measures what the controller measured and names the same culprit", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo);
+  const fx = harness(repo, gate);
+  const good = repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const { b, d } = redHistory(repo);
+  await cycle(fx);
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [b]);
+  const probed = (from: number) => gate.measured.slice(from).filter(m => m.label === "core-probe").map(m => [m.commit, m.steps]);
+  const controller = probed(0), before = gate.measured.length;
+  // A state with no cached probe or culprit: every probe is measured again.
+  const state = { ...readState(repo.layout.state), probes: [], culprits: [] };
+  delete state.searching;
+  const probes = probe(fx, state, "core");
+  const result = await bisect({ good, red: d, steps: ["typescript-c"], pending: [] },
+    (base, reverts, steps, fresh) => probes.measure(base, reverts, steps, fresh),
+    { git: repo.git, reaches: fx.reaches, reach: (base, commits) => fx.reachEach(base, commits.at(-1)!, commits) });
+  assert.equal(result.kind, "culprit");
+  assert.equal(result.kind === "culprit" && result.commit, b);
+  assert.deepEqual(probed(before), controller);
 });
 
 test("a fix landed during the red run is recorded before any search or issue reopening", async t => {

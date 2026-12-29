@@ -34,7 +34,8 @@ import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start,
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, type CountInput, type CountResult, type Stoppable } from "./count.ts";
-import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
+import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
+import { bisect } from "./bisect.ts";
 import { changeSteps, readTree, type Tree } from '../gate/change-steps.ts';
 import { STEPS } from '../gate/step-table.mjs';
 import {isToolingTest} from "../gate/tooling-discovery.ts";
@@ -988,12 +989,8 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       if (!aimed.steps.length) return { result: `held: ${reason}` };
     }
   }
+  // The reverts already on the searched line, as bisect reads them.
   const landedReverts = new Map<string, string>();
-  const revertsOn = (candidates: readonly string[]) => {
-    const reverts = revertsIn(fx.git, candidates);
-    for (const [culprit, revert] of reverts) landedReverts.set(culprit, revert);
-    return reverts;
-  };
   const pendingOwners = state.culprits.filter(c => foreignRevert(fx, c) ||
     (c.revertCommit && c.revert && fx.queue.answer(c.revert) === "waiting"));
   const pendingReverts = savedPendingReverts(fx.git, pendingOwners);
@@ -1070,7 +1067,6 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       : `${step}: searching only the ${rows.length} failure(s) the red run names: ${rows.join(" ")}`);
   }
   const candidates = firstParents(fx.git, good, red.commit);
-  const reverted = revertsOn(candidates);
   const pending = [...new Set([...pendingOwners.map(c => c.commit), ...pendingReverts.keys()])];
   const linkedFixes = new Set(forward.values());
   const fix = candidates.findLast(commit => commit !== red.commit && linkedFixes.has(commit));
@@ -1113,7 +1109,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   });
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
-  const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
+  const result = await bisect({ good, red: red.commit, steps: aimed.steps, failures, pending, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
     ...(moved.length ? { toolingNames: moved } : {}), start, greenBoundaries },
     async (base, reverts, steps, fresh, toolingScope, blockers) => {
       if (replay) {
@@ -1122,19 +1118,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
         return first.consume();
       }
       return probes.measure(base, reverts, steps, fresh, toolingAt, toolingScope, blockers);
-    }, {
-    commit: () => {
-      const main = fx.git.commit("refs/heads/main");
-      if (!main) throw Error("no main for fix-forward probe");
-      return main;
-    },
-    reaches: fx.reaches,
-    range: (good, tip) => {
-      const candidates = firstParents(fx.git, good, tip);
-      return { candidates, reverted: revertsOn(candidates) };
-    },
-    reach,
-  });
+    }, { git: fx.git, reaches: fx.reaches, reach, reverted: (culprit, revert) => landedReverts.set(culprit, revert) });
   if (result.kind === "flaky" || result.kind === "fixed-forward" || result.kind === "explained" || result.kind === "ambiguous") releaseLinked();
   if ("note" in result && result.note) fx.log(`culprit search: ${result.note}`);
   const evidence = result.main;
