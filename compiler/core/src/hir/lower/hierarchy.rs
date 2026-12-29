@@ -1363,7 +1363,7 @@ pub(super) fn collect_hierarchy(
     std::sync::Arc::clone(&hierarchy.access_families).number_slots(&mut hierarchy);
     // One more slot on the end, if anything in the program can be a function
     // value: see [`needs_closure_slots`].
-    if needs_closure_slots(snapshot, closures, &hierarchy) {
+    if needs_closure_slots(&probe, closures, &hierarchy) {
         hierarchy.closure_slot = Some(hierarchy.uniform_slot());
         // And the erased entry beside it, on exactly the same terms: a program
         // with no closures carries neither.

@@ -31,14 +31,23 @@ const PROMISES: u32 = 1;
 const OWED: u32 = 2;
 const RESULT: u32 = 3;
 
-/// Every `Promise.all` whose result is a tuple the program builds, and the
-/// closure each one subscribes, appended to `closures`.
+/// Every `Promise.all` whose result is a tuple the program builds.
+fn gathering_sites<'a>(probe: &'a FuncBuilder<'_>) -> impl Iterator<Item = NodeId> + 'a {
+    (0..probe.snapshot.nodes.len())
+        .map(|at| NodeId(u32::try_from(at).unwrap_or(u32::MAX)))
+        .filter(|site| probe.gathered_tuple(*site).is_some())
+}
+
+/// Whether the program gathers a tuple anywhere, and so subscribes closures it
+/// does not write: asked before they are made, for the slot they are called
+/// through ([`needs_closure_slots`](super::needs_closure_slots)).
+pub(super) fn gathers(probe: &FuncBuilder) -> bool {
+    gathering_sites(probe).next().is_some()
+}
+
+/// The closure each gathering subscribes, appended to `closures`.
 pub(super) fn gatherings(probe: &FuncBuilder, closures: &mut Vec<ClosureInfo>) {
-    for at in 0..probe.snapshot.nodes.len() {
-        let site = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
-        if probe.gathered_tuple(site).is_none() {
-            continue;
-        }
+    for site in gathering_sites(probe) {
         let generic = std::iter::successors(probe.node(site).parent, |at| probe.node(*at).parent)
             .any(|enclosing| {
                 probe

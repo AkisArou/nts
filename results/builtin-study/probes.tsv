@@ -41,7 +41,7 @@ builtin-study-web-event	controlTarget,controlEvent	subjectTarget,subjectEvent	re
 builtin-study-web-fetch	control	subject	refuses	NTS1100
 builtin-study-web-headers	control	subject	refuses	NTS1001
 builtin-study-web-performance	control	subject	refuses	NTS1100
-builtin-study-web-queuemicrotask	control	subject	refuses	NTS1100
+builtin-study-web-queuemicrotask	control	subject	lowers	
 builtin-study-web-settimeout	control	subject	lowers	
 builtin-study-web-streams	control	subject	refuses	NTS1001
 builtin-study-web-structuredclone	control	subject	refuses	NTS1100

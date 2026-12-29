@@ -43,14 +43,11 @@
 // The row goes **41 sites to 0**, and `runtime/node` from 1,495 refusal sites
 // to 1,459. Cascades rise, which is the expected shape.
 //
-// # What still refuses, and has its own fixture
+// # A settler as a value
 //
-// A settler used as a *value* rather than called -- `promise.then(resolve,
-// reject)`, `this.#callback = resolve`, `enqueue({ resolve, reject })` -- is a
-// different feature: it needs a real function object, where this needs only
-// the promise. `blockers/a-promise-settler-stored-as-a-value` is that arm, and
-// the corpus writes it about 40 times, so it is worth knowing it is not
-// covered here.
+// `promise.then(resolve, reject)`, `this.#callback = resolve`, `enqueue({
+// resolve, reject })` need a real function object, where this needs only the
+// promise: tests/programs/a-promise-resolving-function-as-a-value.
 
 export async function resolvedThroughAClosure(n: number): Promise<number> {
   return await new Promise<number>((resolve) => {

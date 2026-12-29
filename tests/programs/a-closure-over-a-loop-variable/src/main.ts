@@ -32,9 +32,9 @@
 //     before   5 refused, 29 cases across 1 function
 //     after    2 refused, 87 cases across 3 functions
 //
-// # The arm that can tell the two answers apart is NOT here
+// # The arm that can tell the two answers apart
 //
-// **Every arm below calls its closure immediately, and an immediately-called
+// **The arms that call their closure immediately cannot: an immediately-called
 // closure sees the same `i` under either implementation.** So these agree
 // whichever way the compiler does it, and on their own they prove nothing about
 // which way it did:
@@ -42,17 +42,7 @@
 //     called in the loop     value capture 0,1,2   one cell 0,1,2   same
 //     called after it        value capture 0       one cell 3       different
 //
-// The second row is the evidence, and it lives in
-// `blockers/a-closure-outliving-its-iteration` because it declines on the JVM —
-// for a reason with nothing to do with loops. Holding one closure in a slot and
-// assigning it a second stores a `Fn__3` where a `Closure0` is declared, and
-// `Layout.base` does not relate them.
-//
-// It is filed rather than trimmed. Deleting it to make three backends agree
-// would have taken the only thing that asks the question, which is the argument
-// that backend's own floor comment makes about `a-unary-plus-is-a-conversion`.
-// It agrees with node on C and LLVM today; when the relation lands it comes
-// back here.
+// The second row is the evidence: `deferredOne`, and the arrays at the end.
 //
 // `forOfLet` is the one that passed on both, and it is here as the control that
 // says why: `for (let x of xs)` never assigns `x`, so it was never caught by
@@ -146,4 +136,16 @@ export function forOfHeldInAnEmptyArray(n: number): number {
     made.push(() => v);
   }
   return made[0]!() * 100 + made[1]!() * 10 + made[2]!() + n * 0;
+}
+
+/** The same in a variable first given another closure, which then holds each at
+ *  the variable's own function type. */
+export function deferredOne(n: number): number {
+  let held: () => number = () => 0;
+  for (let i = 0; i < 3; i++) {
+    if (i === 0) {
+      held = () => i;
+    }
+  }
+  return (n & 7) + held();
 }

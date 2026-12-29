@@ -92,17 +92,19 @@ pub(super) fn disagreeing_arrivals(
 /// Whether the program can hold a function value, and so carries the closure
 /// slots: anything in it is a closure, or a class of it declares `then` (see
 /// `Hierarchy::declares_a_then`), or it receives a function value it did not
-/// make ([`receives_a_function_value`]). A program with none carries no table
-/// at all, which is what it should carry.
+/// make ([`receives_a_function_value`]), or the compiler makes one for it (a
+/// `Promise.all` of a tuple). A program with none carries no table at all,
+/// which is what it should carry.
 pub(super) fn needs_closure_slots(
-    snapshot: &SemanticSnapshot,
+    probe: &FuncBuilder,
     closures: &[ClosureInfo],
     hierarchy: &Hierarchy,
 ) -> bool {
     closures.iter().any(|closure| {
         closure.source != ClosureSource::LiteralEnvironment && closure.refusal.is_none()
     }) || hierarchy.declares_a_then()
-        || receives_a_function_value(snapshot)
+        || receives_a_function_value(probe.snapshot)
+        || super::promise_combinators::gathers(probe)
 }
 
 /// Whether the program declares a parameter or a field of a function type, so
