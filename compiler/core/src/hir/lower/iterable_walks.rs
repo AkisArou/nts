@@ -1626,6 +1626,51 @@ impl FuncBuilder<'_> {
         self.lower_expression(sequence)
     }
 
+    /// The type of the pair a head taking one value is given, where the walk is
+    /// one of pairs: it hands over two values, and the pair is built where it
+    /// is bound.
+    fn pair_taken_whole(
+        &mut self,
+        id: NodeId,
+        head: &Head,
+        (sequence, value): (NodeId, ValueId),
+        forced: Option<&'static str>,
+    ) -> Result<Option<HirType>, Diagnostic> {
+        if Self::pair_walk(&self.values[value.0 as usize].ty, forced).is_none() {
+            return Ok(None);
+        }
+        if self.claims_its_elements(sequence, value) {
+            return Err(self.unsupported(
+                id,
+                "a `for...of` over the `[index, element]` pairs of an array a type predicate \
+                 claims to know the elements of",
+            ));
+        }
+        self.pair_type_of(id, head).map(Some)
+    }
+
+    /// Whether `sequence` names an `unknown` that the checker was told is an
+    /// array of something narrower: `Array.isArray` says nothing of what the
+    /// elements are, and nothing else tested one.
+    fn claims_its_elements(&self, sequence: NodeId, value: ValueId) -> bool {
+        let HirType::Managed(ManagedType::Array(element)) = &self.values[value.0 as usize].ty
+        else {
+            return false;
+        };
+        **element != HirType::Erased
+            && self
+                .node(self.through_parentheses(sequence))
+                .symbol
+                .and_then(|symbol| self.snapshot.symbols.get(symbol.0 as usize)?.ty)
+                .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+                .is_some_and(|record| {
+                    matches!(
+                        record.kind,
+                        TypeKind::Any | TypeKind::Unknown | TypeKind::NonPrimitive
+                    )
+                })
+    }
+
     /// The symbol of each name a head binds in order, a hole's `None`.
     fn in_order_symbols(&self, head: &Head) -> Result<Vec<Option<u32>>, Diagnostic> {
         let Head::InOrder(names) = head else {
@@ -1728,12 +1773,11 @@ impl FuncBuilder<'_> {
             Head::Halves(_) => 2,
             Head::Pattern(_) | Head::Assign(_) => 1,
         };
-        // A walk of pairs hands over two values. A head that takes the pair
-        // itself is given one, built where it is bound.
-        let pair = (wanted == 1
-            && Self::pair_walk(&self.values[sequence_value.0 as usize].ty, forced).is_some())
-        .then(|| self.pair_type_of(id, &head))
-        .transpose()?;
+        let pair = if wanted == 1 {
+            self.pair_taken_whole(id, &head, (sequence, sequence_value), forced)?
+        } else {
+            None
+        };
         let wanted = if pair.is_some() { 2 } else { wanted };
         let walk = self.walk_of(sequence, sequence_value, forced, wanted)?;
         let walk = self.element_as_declared(walk, &head);
