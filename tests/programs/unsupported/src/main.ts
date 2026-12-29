@@ -151,29 +151,20 @@ export function inWithAComputedKey(n: number): number {
 // every call. `tests/programs/overloads` covers it. The `void` stayed, because
 // nothing else here is one and because the caller below still needs it.
 
-// `Object.keys` over a type with an optional property.
+// `Object.values` over a type with an optional property.
 //
-// `Object.keys` reports what an object *has*, and an optional property's slot
-// exists whether or not it was written -- so the declaration says `maybe` is
-// there and the value may disagree. This answered from the layout and gave
-// `["keep", "maybe"]` for `{ keep: 1 }` where node gives `["keep"]`, on 29 of
-// 29 cases once a fixture asked.
-//
-// Refused rather than answered from the tag, for the reason `in` gives about
-// the same property: an optional slot is zeroed at allocation and zero is
-// already the `undefined` tag, so `{}` and `{ maybe: undefined }` are one
-// object here and JavaScript says their key lists differ.
-//
-// A run-time answer is a different feature -- a loop over the layout testing
-// each optional tag, producing an array whose length is not known until it runs.
+// Which keys an object has is read from the object, so `Object.keys` left this
+// file for `tests/programs/an-object-keeps-its-own-keys-through-an-interface`.
+// The values are another question: `maybe` may be written `undefined`, and
+// TypeScript types the values `number[]`, whose elements cannot hold it.
 interface Sparse {
   keep: number;
   maybe?: number;
 }
 
-export function keysOfAnOptional(n: number): number {
+export function valuesOfAnOptional(n: number): number {
   const sparse: Sparse = { keep: n };
-  return Object.keys(sparse).length;
+  return Object.values(sparse).length;
 }
 
 // An **ambient** class's overloaded method. Two declarations, neither with a

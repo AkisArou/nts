@@ -143,15 +143,14 @@ fn nothing_in_the_fixture_is_refused() {
     );
 }
 
-/// An `Object` static over a type with an optional property is refused.
+/// `Object.values` over a type with an optional property is refused by name.
 ///
-/// This is what makes `delete` sound rather than a wrong answer: `Object.keys`
-/// reports what an object *has*, and the deleted property's slot still exists.
-/// Before this it answered from the declaration — `{ keep: 1 }` gave
-/// `["keep", "maybe"]` where node gives `["keep"]` — which the differential
-/// reported on 29 of 29 cases once a fixture asked.
+/// This is what makes `delete` sound rather than a wrong answer: an `Object`
+/// static reports what an object *has*, and the deleted property's slot still
+/// exists. Its keys are read from the object; its values are typed without the
+/// `undefined` the property may hold, which the array of them has no room for.
 #[test]
-fn object_statics_refuse_an_optional_property() {
+fn object_values_refuse_an_optional_property_their_type_cannot_hold() {
     let lowered = lowered("unsupported");
     let reasons: Vec<&str> = lowered
         .diagnostics
@@ -159,9 +158,9 @@ fn object_statics_refuse_an_optional_property() {
         .map(|diagnostic| diagnostic.message.as_str())
         .collect();
     assert!(
-        reasons.iter().any(|reason| {
-            reason.contains("an `Object` static over a type with the optional property")
-        }),
+        reasons
+            .iter()
+            .any(|reason| reason.contains("the optional property `maybe` in `Object.values`")),
         "the refusal names the property: {reasons:?}",
     );
 }

@@ -142,6 +142,14 @@ impl FuncBuilder<'_> {
         if let Some(tuple) = self.gathered_tuple(id) {
             return self.gather(id, *only, tuple);
         }
+        // Asked of the promises, before the result's type: a promise of a C
+        // handle settles outside the value `all` collects
+        // (`NtsPromise::native`), and the runtime's collector reads values. Not
+        // left to `Array<NativePointer>` being unrepresentable: the day it
+        // represents, this still refuses.
+        if collecting && self.gathers_handles(*only) {
+            return Err(self.unsupported(id, "`Promise.all` over promises of C handles, which settle outside the value it collects"));
+        }
         let ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, "a `Promise` combinator result"))?;
@@ -156,13 +164,6 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Array(settles)) = &*payload else {
             return Err(self.unrepresentable(id, "a `Promise.all` result"));
         };
-        // A promise of a C handle settles outside the value `all` collects
-        // (`NtsPromise::native`), and the runtime's collector reads values. Not
-        // left to `Array<NativePointer>` being unrepresentable: the day it
-        // represents, this still refuses.
-        if matches!(**settles, HirType::NativePointer(_)) {
-            return Err(self.unsupported(id, "`Promise.all` over promises of C handles, which settle outside the value it collects"));
-        }
         let promises = self.promises_of(id, *only, settles)?;
         // The result array is allocated here rather than in the runtime:
         // whether a payload is a double or a pointer is a fact about the type,
@@ -179,6 +180,25 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         Ok(self.runtime_call("nts_promise_all", vec![promises, values], ty, origin))
+    }
+
+    /// Whether an element of `argument` is a promise of a C handle.
+    fn gathers_handles(&mut self, argument: NodeId) -> bool {
+        let elements = match self.written_elements(argument) {
+            Some(written) => written.iter().map(|&at| self.type_of(at)).collect(),
+            None => match self.type_of(argument) {
+                Some(HirType::Managed(ManagedType::Array(element))) => vec![Some(*element)],
+                Some(HirType::Managed(ManagedType::Object(tuple))) => self
+                    .layout_of(argument, tuple)
+                    .map(|layout| layout.fields.into_iter().map(|it| Some(it.ty)).collect())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            },
+        };
+        elements.iter().any(|element| {
+            matches!(element, Some(HirType::Managed(ManagedType::Promise(held)))
+                if matches!(**held, HirType::NativePointer(_)))
+        })
     }
 
     /// An array of a promise of each element of `argument`, every one of which

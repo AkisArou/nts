@@ -1030,7 +1030,8 @@ fn a_region_gives_back_everything_its_call_made() {
 
 /// JSON's quoted strings against a reference written from `text.ts`, at every
 /// edge of the kernel's 32-, 16- and 8-unit steps, narrow and wide, with
-/// surrogates and drawn strings, then the appends' receivers. On x86-64 the
+/// surrogates and drawn strings, then the appends' receivers and
+/// `JSON.stringify`'s indent. On x86-64 the
 /// baseline and AVX2 builds are joined by the word loop without SSE2 and the
 /// scalar fallback selected on big-endian targets.
 #[test]
@@ -1056,7 +1057,7 @@ fn a_json_string_is_quoted_as_text_ts_quotes_it_by_both_kernels() {
             report.contains("json quote checks passed"),
             "{cpu:?}: {report}"
         );
-        assert_eq!(checks(&report), 41, "{cpu:?}: {report}");
+        assert_eq!(checks(&report), 47, "{cpu:?}: {report}");
     }
 }
 
