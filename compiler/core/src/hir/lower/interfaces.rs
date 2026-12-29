@@ -1462,7 +1462,7 @@ pub(super) fn declare_interface_methods(
     let existing_layouts = layout_collector.layouts().len();
     builder.layouts = BuilderLayouts::Collected(std::mem::take(layout_collector));
     let mut declare: Vec<Func> = Vec::new();
-    let mut refused_slots = std::collections::BTreeMap::new();
+    let mut packed_calls = std::collections::BTreeMap::new();
     let mut slots: Vec<_> = hierarchy.slots.iter().collect();
     slots.sort_unstable_by_key(|(_, slot)| **slot);
     for ((root, member, raising), slot) in slots {
@@ -1509,6 +1509,12 @@ pub(super) fn declare_interface_methods(
             ));
             continue;
         };
+        // **Only a call that passes the packed array is refused.** A protocol
+        // walk (`for`-`of`, spread, `yield*`'s first step) calls `next` with
+        // the receiver alone, which every implementation takes; a call
+        // written through the interface packs its rest arguments into one
+        // array, which an implementation declaring no rest would read as its
+        // first argument (`CallArgumentCount` in `verify`).
         if let Some(position) = rest_position(builder, *root, member)
             && let Some(&at) = entries
                 .get(slot)
@@ -1517,22 +1523,22 @@ pub(super) fn declare_interface_methods(
                 .find(|&&at| !takes_the_rest_at(&program.funcs[at], position))
         {
             let reason = format!(
-                "an interface method with a rest parameter, implemented by `{}` without one: \
-                 a call packs its rest arguments into one array, and this implementation takes \
-                 them one by one",
+                "a call that passes arguments to an interface method with a rest parameter, \
+                 implemented by `{}` without one: the call packs its rest arguments into one \
+                 array, and this implementation takes them one by one",
                 program.funcs[at].name
             );
-            let mut names = vec![(*slot, declared)];
+            let mut names = vec![(*slot, declared.clone())];
             if let Some(raising) = hierarchy.slots.get(&(*root, member.clone(), true)) {
-                names.push((*raising, format!("{}{RAISING_SUFFIX}", names[0].1)));
+                names.push((*raising, format!("{declared}{RAISING_SUFFIX}")));
             }
             for (slot, name) in names {
-                refused_slots.insert(slot, name.clone());
+                let name = format!("{name}@packed-rest-refused");
+                packed_calls.insert(slot, (name.clone(), position + 1));
                 program
                     .uncompiled
                     .push(crate::hir::Uncompiled::refused(name, reason.clone()));
             }
-            continue;
         }
         let shell =
             self::declaration(builder, *root, member, body, &declared).unwrap_or_else(|| {
@@ -1544,10 +1550,8 @@ pub(super) fn declare_interface_methods(
             });
         declare.push(shell);
     }
+    refuse_packed_calls(program, &packed_calls);
     // Sorted, so one compiler on one input emits them in one order.
-    // A call through a refused slot names it directly, so the cascade
-    // refuses its callers by name as it does any refused callee.
-    super::virtual_returns::refuse_slot_calls(program, &refused_slots);
     declare.sort_by(|a, b| a.name.cmp(&b.name));
     program.funcs.extend(declare);
     let added = builder.layouts.split_off(existing_layouts);
@@ -1572,13 +1576,41 @@ fn rest_position(builder: &FuncBuilder, root: TypeId, member: &super::MemberKey)
 /// Whether an implementation receives a call's packed rest arguments: it
 /// declares the parameters before the rest and then the rest itself, an
 /// array. One that declares fewer, or takes positions where the rest is,
-/// would read the array as its first argument -- so the slot is refused.
+/// would read the array as its first argument -- so a call that passes it
+/// is refused.
 fn takes_the_rest_at(implementation: &super::Func, position: usize) -> bool {
     implementation.params.len() == position + 2
         && matches!(
             implementation.params[position + 1].ty,
             HirType::Managed(ManagedType::Array(_))
         )
+}
+
+/// Point each call through a slot in `refused` that passes more than its
+/// arguments' bound (the receiver and the positions before the rest) at the
+/// slot's refused name, so the cascade refuses its callers by name as it does
+/// any refused callee. A call within the bound keeps its dispatch.
+fn refuse_packed_calls(
+    program: &mut Program,
+    refused: &std::collections::BTreeMap<u32, (String, usize)>,
+) {
+    if refused.is_empty() {
+        return;
+    }
+    for func in &mut program.funcs {
+        for block in &func.blocks {
+            for value in &block.ops {
+                if let super::OpKind::Call { callee, args, .. } =
+                    &mut func.values[value.0 as usize].kind
+                    && let super::Callee::Virtual { slot, .. } = callee
+                    && let Some((name, bound)) = refused.get(slot)
+                    && args.len() > *bound
+                {
+                    *callee = super::Callee::Direct(name.clone());
+                }
+            }
+        }
+    }
 }
 
 /// A contextual literal can allocate the interface's own layout and give a
