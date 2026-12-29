@@ -1,7 +1,8 @@
 //! Choose an iterator or indexed walk and lower for-in/for-of binding, stepping, and reads across supported representations.
 
+use super::for_await::FromSync;
 use super::{
-    BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId, OpKind,
+    BinOp, Callee, Diagnostic, Exit, FuncBuilder, HirType, ManagedType, MemberKey, NodeId, OpKind,
     Origin, PatternScope, PropertyKey, Step, SymbolId, TypeId, TypeKind, UnOp, ValueId,
     abstract_generator_kind, describe, syntax,
 };
@@ -15,7 +16,7 @@ const TABLE_CURSOR: HirType = HirType::Int {
 };
 
 /// What a `for...of` head binds. See [`Lowering::for_of_head`].
-enum Head {
+pub(super) enum Head {
     /// Names taking the values the walk produces, in order.
     /// **`Option`, because an elision has no name.** `for (const [, v] of m)`
     /// binds one name and consumes two positions, and a hole is exactly the
@@ -1796,13 +1797,37 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// The body of a walk, and what leaving it early closes.
+    fn lower_walked_body(
+        &mut self,
+        id: NodeId,
+        walk: &Walk,
+        from_sync: Option<FromSync>,
+        depth: usize,
+        regions: [NodeId; 2],
+        each: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        if let Some(from) = from_sync {
+            self.lower_closing_body(id, Exit::FromSync(from), depth, each)
+        } else if let Walk::Protocol { iterator, .. } = walk {
+            self.lower_iterator_body(id, *iterator, depth, &regions, each)
+        } else if let Some(close) = Self::async_close_of(walk, id) {
+            self.lower_async_walk_body(close, depth, each)
+        } else if let Some(close) = Self::generator_close_of(walk, id) {
+            self.lower_generator_body(close, depth, each)
+        } else {
+            each(self)
+        }
+    }
+
     pub(super) fn lower_for_of(&mut self, id: NodeId, over: Over) -> Result<(), Diagnostic> {
         // `for await` carries the keyword as a **fourth child**, so the shape
         // here is four rather than three.
         //
         // The keyword does not choose the step -- the sequence's type does,
         // because an `async function*` is what makes a walk asynchronous. What
-        // it chooses is whether a *synchronous* sequence is allowed.
+        // it chooses is whether a *synchronous* sequence is awaited
+        // ([`super::for_await`]).
         let Some((awaiting, [initializer, sequence, body])) = for_each_parts(self, id) else {
             return Err(self.unsupported(id, "a `for...of` of unexpected shape"));
         };
@@ -1865,7 +1890,11 @@ impl FuncBuilder<'_> {
         let wanted = if pair.is_some() { 2 } else { wanted };
         let walk = self.walk_of(sequence, sequence_value, forced, wanted)?;
         let walk = self.element_as_declared(walk, &head);
-        self.refuse_an_awaited_synchronous_walk(id, awaiting, &walk)?;
+        let from_sync = if awaiting {
+            self.walk_from_sync(id, &walk)?
+        } else {
+            None
+        };
 
         let origin = self.origin(id);
         // The cursor. A double, like the counter a hand-written `for` produces,
@@ -1912,11 +1941,19 @@ impl FuncBuilder<'_> {
         let (stepped, at) = if let Some(index) = index {
             (None, self.bindings[&index])
         } else {
-            let (step, done) = self.protocol_step(id, &walk, &origin)?;
+            let (step, done) = match &from_sync {
+                Some(from) => self.step_from_sync(from, &walk, &origin)?,
+                None => self.protocol_step(id, &walk, &origin)?,
+            };
             (Some(step), done)
         };
         let cond = self.walk_condition(&walk, at, sequence_value, &origin)?;
-        self.test_loop(cond, &record);
+        if let Some(from) = &from_sync {
+            let completion = stepped.filter(|_| matches!(walk, Walk::Protocol { .. }));
+            self.test_from_sync(from, cond, completion, &record, &origin)?;
+        } else {
+            self.test_loop(cond, &record);
+        }
         self.switch_to(record.body);
 
         let values = if stepped.is_some() {
@@ -1928,20 +1965,22 @@ impl FuncBuilder<'_> {
                 (_, read) => read.map_or_else(|one| one, Vec::from),
             }
         };
+        let values = match &from_sync {
+            Some(from) => self.await_from_sync(from, &head, values, &origin)?,
+            None => values,
+        };
         let each = |this: &mut Self| {
             this.bind_head(id, &head, &element_symbols, values)?;
             this.lower_statement(body)
         };
-        if let Walk::Protocol { iterator, .. } = &walk {
-            let regions = [initializer, body];
-            self.lower_iterator_body(id, *iterator, record.depth, &regions, each)?;
-        } else if let Some(close) = Self::async_close_of(&walk, id) {
-            self.lower_async_walk_body(close, record.depth, each)?;
-        } else if let Some(close) = Self::generator_close_of(&walk, id) {
-            self.lower_generator_body(close, record.depth, each)?;
-        } else {
-            each(self)?;
-        }
+        self.lower_walked_body(
+            id,
+            &walk,
+            from_sync,
+            record.depth,
+            [initializer, body],
+            each,
+        )?;
         let step = match index {
             // Nothing between iterations: the header is the latch, and the
             // header is where `next()` is called.
@@ -1954,39 +1993,6 @@ impl FuncBuilder<'_> {
         };
         self.end_loop(&record, step)?;
         self.unlend_walked(lent, &origin);
-        Ok(())
-    }
-
-    /// Refuses a `for await` whose walk is not an asynchronous generator.
-    ///
-    /// **`for await` over a synchronous iterable awaits each element**, and
-    /// that is observable rather than academic. Walking one as an ordinary
-    /// `for...of` computes the same elements in the same order and takes no
-    /// ticks doing it, so anything else queued runs at a different time.
-    ///
-    /// Measured, because a fixture reading the loop's *value* cannot tell:
-    /// summing `[1, 2]` gives 3 either way. A fixture recording the **order**
-    /// against a second async function gave `129` here and `912` in node --
-    /// node's loop suspends before the first element, so the other work runs
-    /// first, and ours ran the whole loop first. Both controls in the same
-    /// file agreed: a plain `for...of`, and `for await` over an async
-    /// generator.
-    ///
-    /// Refused rather than approximated. The elements would be right and the
-    /// interleaving wrong, which is the shape of defect this compiler is
-    /// least able to find later.
-    fn refuse_an_awaited_synchronous_walk(
-        &self,
-        id: NodeId,
-        awaiting: bool,
-        walk: &Walk,
-    ) -> Result<(), Diagnostic> {
-        if awaiting && Self::async_close_of(walk, id).is_none() {
-            return Err(self.unsupported(
-                id,
-                "a `for await` over a synchronous sequence, which awaits every element",
-            ));
-        }
         Ok(())
     }
 }

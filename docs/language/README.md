@@ -202,9 +202,9 @@ that replaces it is [foundations/builtins.md](../foundations/builtins.md).
 | iterator closing: `return()` on an early exit | compiled | a user iterator's `return()` is called, a generator's `finally` runs, and an async generator is waited for |
 | a generator stepped by hand with `next()` or closed with `return()` | compiled | its `throw()` is refused |
 | the value of a `yield`, which `next(v)` hands in | not yet | |
-| `for await` over an async generator | compiled | |
+| `for await` over an async generator or a synchronous sequence | compiled | |
 | an async generator asked by hand: `next()`, `return()`, `throw()` | compiled | requests queue; the value of a `yield` too |
-| `for await` over an `AsyncIterable` object or a synchronous sequence | not yet | |
+| `for await` over an `AsyncIterable` object | not yet | |
 | iterator helpers (`map`, `filter`, `take`, `Iterator.from`) | not yet | |
 
 The whole protocol is decided, as phase 3 work ([async.md](async.md#decisions)).

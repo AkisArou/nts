@@ -96,15 +96,17 @@ The body settles, not whoever resumes it: nothing is standing around a
 resumption when it ends. A `for await` left early closes its generator and
 waits for it, as `return()` does.
 
-A `yield*` over a **synchronous** sequence walks it as `for...of` does and
+`for await` over a **synchronous** sequence walks it as `for...of` does and
 spends the microtasks the language's `AsyncFromSyncIterator` would
-(`hir::lower::for_await`). It makes no object for one.
+(`hir::lower::for_await`). It makes no object for one. It awaits the value
+from a written iterator's `next()` even when the result says it is done, and
+the value from `return()` when the loop closes it. An error that leaves the
+loop still takes precedence over a rejection from `return()`.
 
 Awaiting a value that is no promise costs its microtask and no promise
 (`hir::settled`). Refused, by name:
 
 - `for await` over an `AsyncIterable` object, as ``NTS1001 a `for...of` over `AsyncIterable` ``;
-- `for await` over a synchronous sequence, which awaits every element;
 - the value of a `yield*`, and the value a finished generator returned;
 - a `throw()` that `yield*` would hand to a synchronous iterator, and a `yield*`
   in an async generator over a synchronous iterator with a `return`;

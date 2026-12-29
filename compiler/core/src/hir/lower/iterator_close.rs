@@ -38,6 +38,13 @@ enum Return {
     },
 }
 
+#[derive(Clone, Copy)]
+enum ReturnMode {
+    Discard,
+    Validate,
+    AwaitValue,
+}
+
 #[derive(Clone)]
 struct Contract {
     receiver: TypeId,
@@ -139,6 +146,31 @@ impl Selection {
                 Return::Absent | Return::Unavailable => None,
             })
             .collect()
+    }
+
+    pub(super) fn return_types<'a>(
+        &'a self,
+        probe: &'a FuncBuilder<'_>,
+    ) -> impl Iterator<Item = TypeId> + 'a {
+        self.contracts
+            .iter()
+            .filter_map(|contract| match &contract.returns {
+                Return::Method { .. } => {
+                    probe.member_return_type(contract.receiver, &"return".into())
+                }
+                Return::Value { ty, .. } => callable_result(probe, *ty),
+                Return::Absent | Return::Unavailable => None,
+            })
+    }
+
+    /// Whether every iterator this may meet has a `return` to call.
+    pub(super) fn always_returns(&self) -> bool {
+        self.contracts.iter().all(|contract| {
+            matches!(
+                contract.returns,
+                Return::Method { .. } | Return::Value { callable: true, .. }
+            )
+        })
     }
 
     pub(super) fn calls_value(&self) -> bool {
@@ -397,9 +429,15 @@ impl FuncBuilder<'_> {
         pending: Option<ValueId>,
     ) -> Result<(), Diagnostic> {
         if pending.is_none() {
-            return self.iterator_return(action, true);
+            return self.iterator_return(action, ReturnMode::Validate);
         }
-        self.close_discarding(action.at, |this| this.iterator_return(action, false))
+        self.close_discarding(action.at, |this| {
+            this.iterator_return(action, ReturnMode::Discard)
+        })
+    }
+
+    pub(super) fn await_iterator_return(&mut self, action: Action) -> Result<(), Diagnostic> {
+        self.iterator_return(action, ReturnMode::AwaitValue)
     }
 
     /// Close on the way out of a `throw`: the original throw wins over anything
@@ -441,7 +479,7 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    fn iterator_return(&mut self, action: Action, validate: bool) -> Result<(), Diagnostic> {
+    fn iterator_return(&mut self, action: Action, mode: ReturnMode) -> Result<(), Diagnostic> {
         let Some(selection) = self.iterators.closes_at(action.at) else {
             return Ok(());
         };
@@ -449,7 +487,7 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(action.at, error));
         }
         if selection.direct {
-            return self.iterator_return_contract(action, &selection.contracts[0], validate);
+            return self.iterator_return_contract(action, &selection.contracts[0], mode);
         }
         let origin = self.origin(action.at);
         // An iterator is an object, never absent.
@@ -481,7 +519,7 @@ impl FuncBuilder<'_> {
                     HirType::Managed(ManagedType::Object(contract.receiver)),
                     origin.clone(),
                 );
-                this.iterator_return_contract(Action { iterator, ..action }, contract, validate)?;
+                this.iterator_return_contract(Action { iterator, ..action }, contract, mode)?;
                 if !this.is_terminated() {
                     this.terminate(Terminator::Jump {
                         target: join,
@@ -512,12 +550,12 @@ impl FuncBuilder<'_> {
         &mut self,
         action: Action,
         contract: &Contract,
-        validate: bool,
+        mode: ReturnMode,
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(action.at);
-        let result = match &contract.returns {
-            Return::Absent => return Ok(()),
-            Return::Unavailable => return Err(self.unsupported(action.at, "an IteratorClose return member whose existing callable representation is unavailable")),
+        match &contract.returns {
+            Return::Absent => Ok(()),
+            Return::Unavailable => Err(self.unsupported(action.at, "an IteratorClose return member whose existing callable representation is unavailable")),
             Return::Method { method, result, absent } => {
                 self.materialize(action.at, result)?;
                 let mut args = vec![action.iterator];
@@ -541,11 +579,18 @@ impl FuncBuilder<'_> {
                     self.terminate(Terminator::Unreachable);
                     return Ok(());
                 }
-                if *result == HirType::Erased || *result == HirType::Void {
+                let erased = if *result == HirType::Erased || *result == HirType::Void {
                     value
                 } else {
                     self.push(OpKind::Erase { value, absent: *absent, slots: super::Absent::Impossible }, HirType::Erased, origin.clone())
+                };
+                if !matches!(mode, ReturnMode::Discard) {
+                    self.validate_iterator_return(action.at, erased)?;
                 }
+                if matches!(mode, ReturnMode::AwaitValue) {
+                    self.await_iterator_result(action.at, value, false)?;
+                }
+                Ok(())
             }
             Return::Value { getter, ty, .. } => {
                 let representation = self.represent(*ty).ok_or_else(|| {
@@ -581,13 +626,9 @@ impl FuncBuilder<'_> {
                         origin.clone(),
                     )
                 };
-                return self.iterator_return_value(action, value, *ty, validate);
+                self.iterator_return_value(action, value, *ty, mode)
             }
-        };
-        if validate {
-            self.validate_iterator_return(action.at, result)?;
         }
-        Ok(())
     }
 
     fn iterator_return_arguments(
@@ -659,7 +700,7 @@ impl FuncBuilder<'_> {
         action: Action,
         value: ValueId,
         ty: TypeId,
-        validate: bool,
+        mode: ReturnMode,
     ) -> Result<(), Diagnostic> {
         let at = action.at;
         let origin = self.origin(at);
@@ -718,9 +759,7 @@ impl FuncBuilder<'_> {
                     value
                 };
                 let result = this.call_iterator_return(action, function)?;
-                if validate {
-                    this.validate_iterator_return(at, result)?;
-                }
+                this.finish_callable_iterator_return(at, function_type, result, mode)?;
                 if !this.is_terminated() {
                     this.terminate(Terminator::Jump {
                         target: join,
@@ -756,6 +795,29 @@ impl FuncBuilder<'_> {
             });
         }
         self.switch_to(join);
+        Ok(())
+    }
+
+    fn finish_callable_iterator_return(
+        &mut self,
+        at: NodeId,
+        function_type: TypeId,
+        result: ValueId,
+        mode: ReturnMode,
+    ) -> Result<(), Diagnostic> {
+        if !matches!(mode, ReturnMode::Discard) {
+            self.validate_iterator_return(at, result)?;
+        }
+        if matches!(mode, ReturnMode::AwaitValue) {
+            let result_type = callable_result(self, function_type)
+                .and_then(|ty| self.represent_result(ty))
+                .filter(|ty| matches!(ty, HirType::Managed(ManagedType::Object(_))));
+            let result = match result_type {
+                Some(ty) => self.push(OpKind::unerase(result), ty, self.origin(at)),
+                None => result,
+            };
+            self.await_iterator_result(at, result, false)?;
+        }
         Ok(())
     }
 
@@ -933,6 +995,14 @@ fn function_type(probe: &FuncBuilder<'_>, ty: TypeId) -> Option<TypeId> {
         TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
         _ => None,
     }
+}
+
+fn callable_result(probe: &FuncBuilder<'_>, ty: TypeId) -> Option<TypeId> {
+    let function = function_type(probe, ty)?;
+    let TypeKind::Function(signature) = probe.snapshot.types[function.0 as usize].kind else {
+        return None;
+    };
+    Some(probe.snapshot.signatures[signature.0 as usize].return_type)
 }
 
 fn unknown_callable(probe: &FuncBuilder<'_>, ty: TypeId) -> bool {

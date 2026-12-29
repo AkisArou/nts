@@ -1,17 +1,17 @@
-//! A **synchronous** sequence an async generator's `yield*` walks.
+//! `for await` over a **synchronous** sequence.
 //!
 //! The language walks one through an `AsyncFromSyncIterator`: every step takes
-//! an element, awaits it, and answers a promise of the result, which the walk
+//! an element, awaits it, and answers a promise of the result, which the loop
 //! awaits in turn. No object here stands for that iterator. What of it a
 //! program can see is when things run, so this walks the sequence as a plain
 //! `for...of` does and spends the microtasks it would:
 //!
 //! ```text
 //! an element           Await(element), then one more
-//! the end              two
+//! the end              Await(completion), then one more
 //! a rejected element   Await(element), the sequence closed, then one more
-//! left early           two where the sequence was closed, and one where it has
-//!                      no `return` to call
+//! left early           Await(return().value), then one more where the sequence
+//!                      was closed, and one where it has no `return` to call
 //! ```
 //!
 //! Each one more is a microtask with no promise made for it
@@ -19,25 +19,40 @@
 
 use super::exceptions::Exit;
 use super::generator_iteration::GeneratorClose;
-use super::iterable_walks::Walk;
-use super::iterator_close::Selection;
+use super::iterable_walks::{Head, Walk};
+use super::iterator_close::{Action, Selection};
 use super::loop_flow::Loop;
 use super::{
-    Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, Step, Terminator,
-    ValueId,
+    Diagnostic, FuncBuilder, GeneratorKind, HirType, ManagedType, NodeId, OpKind, Origin, Step,
+    Terminator, ValueId, syntax,
 };
 
-/// A synchronous sequence walked asynchronously, and what a way out of the walk
+/// A synchronous sequence a `for await` walks, and what a way out of the loop
 /// does to it.
 #[derive(Clone)]
 pub(super) struct FromSync {
     at: NodeId,
-    closes: Option<GeneratorClose>,
+    closes: Option<SyncClose>,
+}
+
+#[derive(Clone)]
+enum SyncClose {
+    Iterator(Action),
+    Generator(GeneratorClose),
+}
+
+impl SyncClose {
+    fn exit(&self) -> Exit {
+        match self {
+            Self::Iterator(action) => Exit::Iterator(*action),
+            Self::Generator(close) => Exit::Generator(close.clone()),
+        }
+    }
 }
 
 impl FuncBuilder<'_> {
-    /// The [`FromSync`] of such a walk, or `None` for one that is asynchronous
-    /// itself.
+    /// The [`FromSync`] of a walk `for await` makes, or `None` for a walk that
+    /// is asynchronous itself.
     pub(super) fn walk_from_sync(
         &self,
         id: NodeId,
@@ -47,21 +62,47 @@ impl FuncBuilder<'_> {
             Walk::Generator {
                 asynchronous: true, ..
             } => return Ok(None),
-            Walk::Generator { .. } => Self::generator_close_of(walk, id),
-            Walk::Protocol { iterator, .. } if self.has_a_return(*iterator) => {
+            Walk::Generator { .. } => Self::generator_close_of(walk, id).map(SyncClose::Generator),
+            Walk::Protocol { iterator, .. }
+                if self.kind_of(id) == Some(syntax::YIELD_EXPRESSION)
+                    && self.has_a_return(*iterator) =>
+            {
                 return Err(self.unsupported(
                     id,
                     "a `yield*` in an async generator over a synchronous iterator with a `return`",
                 ));
             }
+            Walk::Protocol { iterator, .. } => match self.iterators.closes_at(id) {
+                None => None,
+                Some(selection) if selection.always_returns() => {
+                    Some(SyncClose::Iterator(Action {
+                        at: id,
+                        iterator: *iterator,
+                    }))
+                }
+                Some(_) => {
+                    return Err(self.unsupported(
+                        id,
+                        "a `for await` over a synchronous iterator that may have no `return`",
+                    ));
+                }
+            },
             Walk::Native(_) => {
-                return Err(self.unsupported(
-                    id,
-                    "a `yield*` in an async generator over a host's own sequence",
-                ));
+                return Err(self.unsupported(id, "a `for await` over a host's own sequence"));
             }
             _ => None,
         };
+        let suspends = self.async_result.is_some()
+            || self
+                .generator
+                .as_ref()
+                .is_some_and(|frame| frame.kind == GeneratorKind::Async);
+        if !suspends {
+            return Err(self.unsupported(
+                id,
+                "a `for await` outside an `async` function, whose step has nowhere to suspend",
+            ));
+        }
         Ok(Some(FromSync { at: id, closes }))
     }
 
@@ -91,7 +132,14 @@ impl FuncBuilder<'_> {
     }
 
     /// Branch into the body, or out of the loop two microtasks later.
-    pub(super) fn test_from_sync(&mut self, cond: ValueId, record: &Loop, origin: &Origin) {
+    pub(super) fn test_from_sync(
+        &mut self,
+        from: &FromSync,
+        cond: ValueId,
+        completion: Option<ValueId>,
+        record: &Loop,
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
         let finished = self.new_block();
         self.terminate(Terminator::Branch {
             cond,
@@ -101,11 +149,119 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(finished);
-        self.await_nothing(origin);
+        if let Some(result) = completion {
+            self.across(vec![Exit::Tick(from.at)], |this| {
+                this.await_iterator_result(from.at, result, true)
+            })?;
+        } else {
+            self.await_nothing(origin);
+        }
         self.await_nothing(origin);
         let args = self.carried_now(&record.carried);
         let (exit, _) = self.exit_of(record.depth);
         self.terminate(Terminator::Jump { target: exit, args });
+        Ok(())
+    }
+
+    /// Await the value of the result from a written iterator. A finished
+    /// `next()` cannot close the iterator again. `return()` may answer either
+    /// arm, and neither arm closes again on rejection.
+    pub(super) fn await_iterator_result(
+        &mut self,
+        at: NodeId,
+        result: ValueId,
+        finished: bool,
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(at);
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[result.0 as usize].ty else {
+            self.await_nothing(&origin);
+            return Ok(());
+        };
+        let layout = self.layout_of(at, ty)?;
+        let yielded = layout.index_of("value");
+        let completed = if self.is_a_provided_iterator_result(&layout) {
+            self.iterator_completion_field(&layout)
+        } else {
+            yielded
+        };
+        if finished {
+            return self.await_iterator_field(at, result, &layout, completed, &origin);
+        }
+        let Some(done) = layout.index_of("done").filter(|_| completed != yielded) else {
+            return self.await_iterator_field(at, result, &layout, yielded, &origin);
+        };
+        let done = self.push(
+            OpKind::FieldGet {
+                object: result,
+                field: done,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        let (yes, no) = self.split_on(done);
+        let join = self.new_block();
+        for (block, field) in [(yes, completed), (no, yielded)] {
+            self.switch_to(block);
+            self.lower_arm(|this| {
+                this.await_iterator_field(at, result, &layout, field, &origin)?;
+                this.terminate(Terminator::Jump {
+                    target: join,
+                    args: Vec::new(),
+                });
+                Ok(())
+            })?;
+        }
+        self.switch_to(join);
+        Ok(())
+    }
+
+    fn await_iterator_field(
+        &mut self,
+        at: NodeId,
+        result: ValueId,
+        layout: &super::Layout,
+        field: Option<u32>,
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
+        if let Some(field) = field {
+            let value = self.push(
+                OpKind::FieldGet {
+                    object: result,
+                    field,
+                },
+                layout.fields[field as usize].ty.clone(),
+                origin.clone(),
+            );
+            self.await_operand(at, value, &HirType::Erased)?;
+        } else {
+            self.await_nothing(origin);
+        }
+        Ok(())
+    }
+
+    /// Await what one step read. Two values are a `[key, value]` pair the
+    /// program sees as an array, which is no promise and is awaited in hand.
+    pub(super) fn await_from_sync(
+        &mut self,
+        from: &FromSync,
+        head: &Head,
+        values: Vec<ValueId>,
+        origin: &Origin,
+    ) -> Result<Vec<ValueId>, Diagnostic> {
+        let values = if let [value] = values.as_slice() {
+            let bound = match head {
+                Head::InOrder(names) => names.first().copied().flatten(),
+                Head::Halves(_) => None,
+                Head::Pattern(node) | Head::Assign(node) => Some(*node),
+            };
+            let bound = bound.and_then(|name| self.type_of(name));
+            vec![self.await_an_element(from, *value, bound.as_ref(), origin)?]
+        } else {
+            self.await_nothing(origin);
+            values
+        };
+        self.await_nothing(origin);
+        Ok(values)
     }
 
     /// `Await(element)`, closing the sequence where that rejects.
@@ -117,7 +273,7 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
         let mut exits = vec![Exit::Tick(from.at)];
-        exits.extend(from.closes.clone().map(Exit::Generator));
+        exits.extend(from.closes.as_ref().map(SyncClose::exit));
         let payload = want.cloned().unwrap_or(HirType::Erased);
         let awaited = self.across(exits, |this| this.await_operand(from.at, element, &payload))?;
         let awaits = &self.values[awaited.0 as usize].ty;
@@ -160,7 +316,8 @@ impl FuncBuilder<'_> {
             (Some(step), done)
         };
         let cond = self.walk_condition(&walk, at, sequence, &origin)?;
-        self.test_from_sync(cond, &record, &origin);
+        let completion = stepped.filter(|_| matches!(walk, Walk::Protocol { .. }));
+        self.test_from_sync(&from, cond, completion, &record, &origin)?;
         self.switch_to(record.body);
         let element = self.walk_element(&walk, sequence, at, stepped, &origin)?;
         let element = self.await_an_element(&from, element, Some(yields), &origin)?;
@@ -216,18 +373,20 @@ impl FuncBuilder<'_> {
             self.await_nothing(&origin);
             return Ok(());
         };
-        let closes = |this: &mut Self| this.close_walked_generator(&close, None);
+        let closes = |this: &mut Self| match &close {
+            SyncClose::Iterator(action) => this.await_iterator_return(*action),
+            SyncClose::Generator(close) => {
+                this.close_walked_generator(close, None)?;
+                this.await_nothing(&origin);
+                Ok(())
+            }
+        };
         // What the close itself throws comes a microtask sooner: it rejects the
         // promise `return()` answers, with no result to await first.
         if pending.is_some() {
-            self.close_discarding(from.at, |this| {
-                closes(this)?;
-                this.await_nothing(&origin);
-                Ok(())
-            })?;
+            self.close_discarding(from.at, closes)?;
         } else {
             self.across(vec![Exit::Tick(from.at)], closes)?;
-            self.await_nothing(&origin);
         }
         self.await_nothing(&origin);
         Ok(())
@@ -235,8 +394,10 @@ impl FuncBuilder<'_> {
 
     /// Whether [`Self::close_from_sync`] runs any of the program's own code.
     pub(super) fn closing_from_sync_runs_code(&self, from: &FromSync) -> bool {
-        from.closes
-            .as_ref()
-            .is_some_and(|close| self.closing_runs_code(close.frame))
+        match &from.closes {
+            Some(SyncClose::Iterator(_)) => true,
+            Some(SyncClose::Generator(close)) => self.closing_runs_code(close.frame),
+            None => false,
+        }
     }
 }

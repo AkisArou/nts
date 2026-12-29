@@ -409,28 +409,22 @@ impl FuncBuilder<'_> {
             let Some(field) = layout.index_of_key(&name) else {
                 return Err(self.unsupported(property, "a property the type does not declare"));
             };
-            let want = layout.fields[field as usize].ty.clone();
-            // `{ done: true, value: undefined }` -- the return arm of an
-            // iterator result, whose `value` slot has the *yield* arm's
-            // representation and so has no room for an absence.
-            //
-            // The slot is filled with that representation's zero, and the
-            // reason that is not a wrong answer is the other half of this
-            // decision rather than anything here: **no read can reach it.**
-            // `read_iterator_value` refuses a `.value` read that is not proven
-            // to sit under `!done`, and `protocol_step` builds its own read on
-            // the not-done edge. Land one half without the other and
-            // `it.next().value` answers `0` where JavaScript says `undefined`.
-            //
-            // Only the non-reference case needs this: a `Managed` slot takes
-            // `undefined` as a null already, which is why an
-            // `IteratorResult<string>` compiled before this line existed.
-            let value = if self.is_iterator_return_arm(id, &layout, &name) {
-                self.push(crate::hir::zero_of(&want), want.clone(), origin.clone())
+            // Only AsyncFromSyncIterator reads this arm. Its slot can have a
+            // different representation from the element stored on a yield.
+            let field = if self.is_iterator_return_arm(id, &layout, &name) {
+                let Some(completion) = self.iterator_completion_field(&layout) else {
+                    let want = layout.fields[field as usize].ty.clone();
+                    let zero = self.push(crate::hir::zero_of(&want), want, origin.clone());
+                    self.field_set(object, field, zero, &origin);
+                    continue;
+                };
+                completion
             } else {
-                let (_, value) = self.property_parts(property, Some(&want))?;
-                self.coerce(value, &want, property)?
+                field
             };
+            let want = layout.fields[field as usize].ty.clone();
+            let (_, value) = self.property_parts(property, Some(&want))?;
+            let value = self.coerce(value, &want, property)?;
             self.field_set(object, field, value, &origin);
         }
         if erase_afterwards {

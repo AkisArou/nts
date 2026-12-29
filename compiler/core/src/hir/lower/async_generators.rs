@@ -297,7 +297,7 @@ impl FuncBuilder<'_> {
     }
 
     /// Branch on `cond` into two new blocks, `(taken, otherwise)`.
-    fn split_on(&mut self, cond: ValueId) -> (BlockId, BlockId) {
+    pub(super) fn split_on(&mut self, cond: ValueId) -> (BlockId, BlockId) {
         let taken = self.new_block();
         let otherwise = self.new_block();
         self.terminate(Terminator::Branch {

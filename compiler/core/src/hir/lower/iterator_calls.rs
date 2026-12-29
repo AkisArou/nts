@@ -99,6 +99,8 @@ struct Site {
 pub(super) struct Plan {
     sites: FxHashMap<NodeId, Site>,
     methods: FxHashMap<(TypeId, super::MemberKey), Option<Rc<Method>>>,
+    /// Written iterator result types consumed by `AsyncFromSyncIterator`.
+    awaited_results: FxHashSet<TypeId>,
     /// The types whose chain declares a program `valueOf`, sorted: asked by
     /// every conversion whose operand's type has none, so it is found once.
     value_of: Vec<TypeId>,
@@ -201,10 +203,31 @@ impl Plan {
                     site.normal_close = super::iterator_close::may_leave_without_throw(probe, at);
                     site.close = Some(selection);
                 }
+                if !frame && awaits_result(probe, at) {
+                    plan.record_awaited_results(probe, receiver, &site);
+                }
             }
             plan.sites.insert(at, site);
         }
         plan
+    }
+
+    pub(super) fn awaits_result(&self, ty: TypeId) -> bool {
+        self.awaited_results.contains(&ty)
+    }
+
+    fn record_awaited_results(&mut self, probe: &FuncBuilder<'_>, receiver: TypeId, site: &Site) {
+        let next = &site.methods[1];
+        self.awaited_results
+            .extend(probe.member_return_type(receiver, &next.key.key));
+        self.awaited_results.extend(
+            next.targets
+                .iter()
+                .filter_map(|target| probe.declared_result_type(target.declaration)),
+        );
+        if let Some(close) = &site.close {
+            self.awaited_results.extend(close.return_types(probe));
+        }
     }
 
     /// The calls an operator converting its operands to primitives may make:
@@ -296,6 +319,26 @@ impl Plan {
             .map(|target| target.declaration)
             .collect()
     }
+}
+
+fn awaits_result(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+    if probe.kind_of(at) == Some(syntax::FOR_OF_STATEMENT) {
+        return for_each_parts(probe, at).is_some_and(|(awaits, _)| awaits);
+    }
+    if probe.kind_of(at) != Some(syntax::YIELD_EXPRESSION) {
+        return false;
+    }
+    let mut at = at;
+    while let Some(parent) = probe.node(at).parent {
+        if super::names_a_body(probe.kind_of(parent)) {
+            return probe
+                .node(parent)
+                .modifiers
+                .contains(nts_semantic_schema::DeclarationModifiers::ASYNC);
+        }
+        at = parent;
+    }
+    false
 }
 
 /// Only contexts that actually create a Walk. Ordinary mentions of an iterable

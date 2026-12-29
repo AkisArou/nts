@@ -31,18 +31,9 @@ pub(super) struct GeneratorClose {
 /// Both spellings arrive. A `next()` annotated `IteratorResult<T>` returns the
 /// union of the two arms, and one annotated `IteratorYieldResult<T>` returns a
 /// single arm — so this answers for the union and for either arm alone, and the
-/// element comes from whichever arm yields, because the return arm's `value` is
-/// `TReturn` and gets no slot.
+/// element comes from whichever arm yields. The return arm's `value` is
+/// `TReturn`, represented independently when an async walk awaits it.
 pub(super) fn iterator_result_element(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<TypeId> {
-    fn value_of(snapshot: &SemanticSnapshot, arm: TypeId) -> Option<TypeId> {
-        let TypeKind::Object { properties } = &snapshot.types.get(arm.0 as usize)?.kind else {
-            return None;
-        };
-        properties
-            .iter()
-            .find(|property| property.name.is_name("value"))
-            .map(|property| property.ty)
-    }
     let record = snapshot.types.get(ty.0 as usize)?;
     match &record.kind {
         // The union. Every member has to be one of the two arms, so that a
@@ -51,7 +42,9 @@ pub(super) fn iterator_result_element(snapshot: &SemanticSnapshot, ty: TypeId) -
             let mut yielded = None;
             for member in members {
                 match provided(snapshot, *member) {
-                    Some("IteratorYieldResult") => yielded = value_of(snapshot, *member),
+                    Some("IteratorYieldResult") => {
+                        yielded = iterator_result_value(snapshot, *member);
+                    }
                     Some("IteratorReturnResult") => {}
                     _ => return None,
                 }
@@ -65,10 +58,25 @@ pub(super) fn iterator_result_element(snapshot: &SemanticSnapshot, ty: TypeId) -
         // only finish is a shape nothing in the corpus writes, and refusing it
         // says so rather than inventing an element type.
         TypeKind::Object { .. } if provided(snapshot, ty) == Some("IteratorYieldResult") => {
-            value_of(snapshot, ty)
+            iterator_result_value(snapshot, ty)
         }
         _ => None,
     }
+}
+
+fn iterator_result_value(snapshot: &SemanticSnapshot, arm: TypeId) -> Option<TypeId> {
+    let TypeKind::Object { properties } = &snapshot.types.get(arm.0 as usize)?.kind else {
+        return None;
+    };
+    properties
+        .iter()
+        .find(|property| property.name.is_name("value"))
+        .map(|property| property.ty)
+}
+
+/// Internal storage for the other arm of the public `value` property.
+fn iterator_completion_key() -> PropertyKey {
+    PropertyKey::Private("@iteratorCompletion".into())
 }
 
 /// Can a value of this type be a *finished* iterator result?
@@ -926,8 +934,9 @@ impl FuncBuilder<'_> {
     /// the reason that header gives: the two arms carry an optional property,
     /// `done?: false`, and an optional property needs a presence bit -- which
     /// changes a layout rather than adding to it. Providing one means neither
-    /// arm is ever decomposed, so the modifier is never seen; and `TReturn`
-    /// never gets a slot, so the `any` it defaults to never reaches HIR.
+    /// arm is ever decomposed, so the modifier is never seen. A walk through
+    /// `AsyncFromSyncIterator` needs storage for `TReturn`. The default
+    /// `TReturn = any` uses the erased value representation.
     ///
     /// Per instantiation, unlike `Error`'s: the element comes from the yield
     /// arm, so `IteratorResult<number>` and `IteratorResult<string>` are two
@@ -953,6 +962,24 @@ impl FuncBuilder<'_> {
             .types
             .first()
             .is_some_and(|ty| iterator_result_element(self.snapshot, *ty).is_some())
+    }
+
+    /// The two arms share `value` when their representations agree. That also
+    /// preserves the layout of a structural `{ done, value }` returned through
+    /// the iterator result signature.
+    pub(super) fn iterator_completion_field(&self, layout: &Layout) -> Option<u32> {
+        let ty = *layout.types.first()?;
+        if !self.iterators.awaits_result(ty)
+            || !matches!(
+                self.snapshot.types.get(ty.0 as usize)?.kind,
+                TypeKind::Union(_)
+            )
+        {
+            return None;
+        }
+        layout
+            .index_of_key(&iterator_completion_key())
+            .or_else(|| layout.index_of("value"))
     }
 
     pub(super) fn provided_iterator_layout(
@@ -981,6 +1008,30 @@ impl FuncBuilder<'_> {
             // `a value of type \`never\` reached code generation`.
             let value = crate::hir::suspend::yielded_slot(value);
             self.materialize(id, &value)?;
+            let mut fields = crate::hir::builtin::iterator_result_fields(value);
+            if self.iterators.awaits_result(ty)
+                && let TypeKind::Union(arms) = &self.snapshot.types[ty.0 as usize].kind
+                && let Some(completion) = arms.iter().find_map(|arm| {
+                    (provided(self.snapshot, *arm) == Some("IteratorReturnResult"))
+                        .then(|| iterator_result_value(self.snapshot, *arm))
+                        .flatten()
+                })
+            {
+                let completion = match self.snapshot.types[completion.0 as usize].kind {
+                    TypeKind::Any | TypeKind::Void | TypeKind::Undefined => HirType::Erased,
+                    _ => self.represent(completion).ok_or_else(|| {
+                        self.unrepresentable(id, "an awaited iterator completion")
+                    })?,
+                };
+                let completion = crate::hir::suspend::yielded_slot(completion);
+                if completion != fields[1].ty {
+                    self.materialize(id, &completion)?;
+                    let mut field = fields[1].clone();
+                    field.name = iterator_completion_key();
+                    field.ty = completion;
+                    fields.push(field);
+                }
+            }
             let layout = Layout {
                 types: vec![ty],
                 // **Per instantiation, so the name has to be too.**
@@ -1000,7 +1051,7 @@ impl FuncBuilder<'_> {
                 // construction.
                 name: format!("{}{}", crate::hir::builtin::ITERATOR_RESULT, ty.0),
                 interfaces: Vec::new(),
-                fields: crate::hir::builtin::iterator_result_fields(value),
+                fields,
                 methods: std::collections::BTreeMap::new(),
                 base: None,
             };
@@ -1011,11 +1062,10 @@ impl FuncBuilder<'_> {
 
     /// May `value` be read off an iterator result here?
     ///
-    /// `IteratorResult<T>`'s `value` is `T` on the yield arm and `TReturn` --
-    /// `undefined` in every ordinary spelling -- on the return arm, and the
-    /// layout provided for it has one slot with one representation. A finished
-    /// result therefore holds that representation's zero, and a read is only
-    /// answerable where the finished arm has been ruled out.
+    /// `IteratorResult<T>`'s `value` is `T` on the yield arm and `TReturn` on
+    /// the return arm. An ordinary `.value` read uses the yielded slot and
+    /// requires that the checker has ruled out the finished arm. The implicit
+    /// async walk can read its completion slot on the finished edge.
     ///
     /// Refused by name otherwise. That is strictly better than what stood here
     /// before -- the whole type was unrepresentable, so `for...of` over a
