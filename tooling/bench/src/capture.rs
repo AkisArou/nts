@@ -40,7 +40,10 @@ impl Capture {
                 path: source.uri.clone(),
                 digest: hex(&source.digest.0),
                 rewritten_by: source.rewritten_by.clone(),
-                bundled_by: source.bundled_by.clone(),
+                bundled_by: source
+                    .bundled
+                    .as_ref()
+                    .map(|bundled| bundled.provider.clone()),
                 repository_declaration: declaration
                     && display.is_absolute()
                     && !display

@@ -223,7 +223,7 @@ mod tests {
                 rewritten_by: None,
                 rewritten_map: Vec::new(),
                 root: false,
-                bundled_by: None,
+                bundled: None,
             })
             .collect();
         let node = |kind, text: Option<&str>, parent, children, span| NodeRecord {

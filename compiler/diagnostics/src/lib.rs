@@ -15,6 +15,8 @@ pub mod place;
 
 pub use place::{SourceLocations, diagnostic_line, where_it_is, where_it_spans};
 
+use std::borrow::Cow;
+
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 
@@ -57,12 +59,37 @@ pub struct SourceFile {
     /// an import is none, and so is one outside a captured program.
     #[serde(default)]
     pub root: bool,
-    /// The compiler provider that supplied the file's text (the Node timer
-    /// sources nts bundles, say), or `None` when the text came from the disk,
-    /// rewritten or not. No disk holds a bundled file: `display_path` names
-    /// where the program sees it, not a file anyone may read or copy.
+    /// The text nts supplied itself (the Node timer sources, say), or `None`
+    /// when the text came from the disk, rewritten or not. No disk holds a
+    /// bundled file: `display_path` names where the program sees it, not a
+    /// file anyone may read or copy.
     #[serde(default)]
-    pub bundled_by: Option<String>,
+    pub bundled: Option<BundledText>,
+}
+
+impl SourceFile {
+    /// The file as it was written, before any source transform: what nts
+    /// bundles of it, or what the disk holds. The one place a reader of source
+    /// text asks, so that none takes a bundled file's path for one to open.
+    /// `None` where the disk has it no longer.
+    #[must_use]
+    pub fn written_text(&self) -> Option<Cow<'_, str>> {
+        match &self.bundled {
+            Some(bundled) => Some(Cow::Borrowed(&bundled.text)),
+            None => std::fs::read_to_string(&self.display_path)
+                .ok()
+                .map(Cow::Owned),
+        }
+    }
+}
+
+/// A source file's text where nts carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundledText {
+    /// The compiler provider that supplied it: `node-timers`.
+    pub provider: String,
+    /// The text as the program was checked with it.
+    pub text: String,
 }
 
 /// A range of a rewritten file's text and where it came from, in bytes.

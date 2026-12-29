@@ -10,7 +10,7 @@ use crate::planning::{BundledSource, CapturePlanner, Planned, SourceWorld};
 
 const ENTRY: &str = "native.mts";
 
-/// The provider each bundled timer source names as its `bundled_by`.
+/// The provider each bundled timer source names.
 const PROVIDER: &str = "node-timers";
 
 macro_rules! source {

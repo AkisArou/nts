@@ -141,7 +141,7 @@ impl<'p, 'r> Capture<'p, 'r> {
                 rewritten_by: None,
                 rewritten_map: Vec::new(),
                 root: roots.contains(file.path()),
-                bundled_by: None,
+                bundled: None,
             });
             capture.files.push((file, NodeId(base)));
             capture.snapshot.modules.push(ModuleRecord {

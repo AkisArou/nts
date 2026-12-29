@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
-use nts_diagnostics::{Diagnostic, Location, Severity, SourceId, Span};
+use nts_diagnostics::{BundledText, Diagnostic, Location, Severity, SourceId, Span};
 use nts_frontend_tsrs::{
     self as native, Checked, DiagnosticScope, DiagnosticsSelected, Project, ProjectSpec, Session,
     SourceChanges, SyntaxPhase,
@@ -72,7 +72,7 @@ struct Driver {
     revision_rounds: usize,
     rewritten: Vec<Utf8PathBuf>,
     /// Planned roots whose text nts supplies, and the provider of each.
-    bundled: BTreeMap<Utf8PathBuf, &'static str>,
+    bundled: BTreeMap<Utf8PathBuf, BundledText>,
     inclusion: Inclusion,
     planned_roots: Vec<Utf8PathBuf>,
     observations: Option<Observations>,
@@ -219,8 +219,12 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
                             ))
                             .into());
                         }
-                        overlays.insert(path.clone(), Some(bundled.text));
-                        driver.bundled.insert(path.clone(), bundled.provider);
+                        overlays.insert(path.clone(), Some(bundled.text.clone()));
+                        let bundled = BundledText {
+                            provider: bundled.provider.to_owned(),
+                            text: bundled.text,
+                        };
+                        driver.bundled.insert(path.clone(), bundled);
                         roots.push(path);
                     } else {
                         roots.push(path.canonicalize_utf8().map_err(|error| {
@@ -667,9 +671,7 @@ impl Driver {
 
     fn record_bundled(&self, snapshot: &mut SemanticSnapshot) {
         for source in &mut snapshot.sources {
-            if let Some(provider) = self.bundled.get(&source.display_path) {
-                source.bundled_by = Some((*provider).to_owned());
-            }
+            source.bundled = self.bundled.get(&source.display_path).cloned();
         }
     }
 

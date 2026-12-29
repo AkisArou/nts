@@ -736,18 +736,21 @@ fn a_source_path_still_resolves_through_itself_and_its_nearest_real_ancestor() {
     });
 }
 
-/// A bundled source's provider survives the snapshot codec, which is not
+/// A bundled source's text survives the snapshot codec, which is not
 /// self-describing: every source writes the field, bundled or not.
 #[test]
-fn a_bundled_sources_provider_survives_the_snapshot_codec() {
-    let source = |name: &str, bundled_by: Option<&str>| SourceFile {
+fn a_bundled_sources_text_survives_the_snapshot_codec() {
+    let source = |name: &str, provider: Option<&str>| SourceFile {
         uri: format!("nts-workspace:///{name}"),
         digest: nts_diagnostics::Digest([7; 16]),
         display_path: name.into(),
         rewritten_by: None,
         rewritten_map: Vec::new(),
         root: false,
-        bundled_by: bundled_by.map(str::to_owned),
+        bundled: provider.map(|provider| nts_diagnostics::BundledText {
+            provider: provider.to_owned(),
+            text: "export const active = 1;\n".to_owned(),
+        }),
     };
     let snapshot = SemanticSnapshot {
         sources: vec![

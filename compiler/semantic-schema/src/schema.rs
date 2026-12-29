@@ -81,7 +81,8 @@ use crate::origin::Origin;
 /// 62: `GeneratedReason::RaiseCheck`, the generated origin of an operation's raise test.
 /// 63: `value_transfers` removed again, with the module-cut supplier tracking that read it.
 /// 64: `SourceFile::bundled_by`, the compiler provider that supplied a source no disk holds.
-pub const SCHEMA_VERSION: u32 = 64;
+/// 65: `SourceFile::bundled` replaces it, with that provider and the text it supplied.
+pub const SCHEMA_VERSION: u32 = 65;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -61,8 +61,8 @@ impl<'a> SourceLocations<'a> {
         self.sources.get(index)
     }
 
-    fn file_locations(&mut self, path: &'a Utf8Path) -> Option<&FileLocations> {
-        match self.files.entry(path) {
+    fn file_locations(&mut self, source: &'a SourceFile) -> Option<&FileLocations> {
+        match self.files.entry(&source.display_path) {
             Entry::Occupied(entry) => entry.into_mut().as_ref(),
             Entry::Vacant(entry) => {
                 #[cfg(test)]
@@ -70,17 +70,14 @@ impl<'a> SourceLocations<'a> {
                     self.file_reads += 1;
                 }
                 entry
-                    .insert(
-                        std::fs::read_to_string(path)
-                            .ok()
-                            .map(|text| FileLocations::new(&text)),
-                    )
+                    .insert(source.written_text().map(|text| FileLocations::new(&text)))
                     .as_ref()
             }
         }
     }
 
-    /// A position as `path:line:column`, resolved through its rewrite map.
+    /// A position as `path:line:column`, resolved through its rewrite map. One
+    /// in a source nts bundles says so, since no disk has the path.
     #[must_use]
     pub fn where_it_is(&mut self, at: &Location) -> String {
         let Some(source) = self.source(at.file) else {
@@ -104,17 +101,18 @@ impl<'a> SourceLocations<'a> {
                 }
             }
         }
-        let Some(file) = self.file_locations(path) else {
+        let Some(file) = self.file_locations(source) else {
             return path.to_string();
         };
         let (line, column) = file.position(offset);
-        match generated {
-            Some(transform) => format!(
-                "{path}:{line}:{column} (in code {} generated from it)",
-                transform_name(transform)
-            ),
-            None => format!("{path}:{line}:{column}"),
-        }
+        let generated = generated.map_or_else(String::new, |transform| {
+            let transform = transform_name(transform);
+            format!(" (in code {transform} generated from it)")
+        });
+        let bundled = source.bundled.as_ref().map_or_else(String::new, |bundled| {
+            format!(" (a source nts bundles, from {})", bundled.provider)
+        });
+        format!("{path}:{line}:{column}{generated}{bundled}")
     }
 
     /// Structured source position through the same rewrite/UTF-16 index used
@@ -128,7 +126,7 @@ impl<'a> SourceLocations<'a> {
             at.span.start
         };
         let module = source.uri.clone();
-        let file = self.file_locations(&source.display_path)?;
+        let file = self.file_locations(source)?;
         if offset as usize > file.units {
             return None;
         }
@@ -333,7 +331,7 @@ fn original_offset(map: &[RewrittenSegment], offset: u32) -> Option<(u32, bool)>
 #[cfg(test)]
 mod tests {
     use super::{original_offset, transform_name, where_it_is};
-    use crate::{Digest, Location, RewrittenSegment, SourceFile, SourceId, Span};
+    use crate::{BundledText, Digest, Location, RewrittenSegment, SourceFile, SourceId, Span};
 
     fn sources(rewritten_by: Option<&str>) -> Vec<SourceFile> {
         vec![SourceFile {
@@ -343,7 +341,7 @@ mod tests {
             rewritten_by: rewritten_by.map(str::to_owned),
             rewritten_map: Vec::new(),
             root: false,
-            bundled_by: None,
+            bundled: None,
         }]
     }
 
@@ -361,6 +359,49 @@ mod tests {
         // The control: a file read as written is rendered as before, here
         // with no file to count lines in.
         assert_eq!(where_it_is(&sources(None), &at), "src/App.tsx");
+    }
+
+    /// No disk holds a bundled source, so its positions are counted in the text
+    /// nts carries, and the place says where that text is from. The control
+    /// takes the bundled text away and nothing else.
+    #[test]
+    fn a_position_in_a_bundled_source_is_counted_in_its_bundled_text() {
+        let at = Location {
+            file: SourceId(0),
+            span: Span::new(9, 13),
+        };
+        let mut sources = sources(None);
+        assert_eq!(where_it_is(&sources, &at), "src/App.tsx");
+        assert_eq!(
+            super::SourceLocations::new(&sources).source_position(&at),
+            None
+        );
+
+        sources[0].bundled = Some(BundledText {
+            provider: "node-timers".to_owned(),
+            text: "// one \u{2014}\nlet two = 2;\n".to_owned(),
+        });
+        assert_eq!(
+            where_it_is(&sources, &at),
+            "src/App.tsx:2:1 (a source nts bundles, from node-timers)"
+        );
+        assert_eq!(
+            super::SourceLocations::new(&sources).source_position(&at),
+            Some(("nts-workspace:///src/App.tsx".to_owned(), 2, 1))
+        );
+
+        // Generated code in a bundled source says both.
+        sources[0].rewritten_by = Some("react-compiler@1d34f91d".to_owned());
+        sources[0].rewritten_map = vec![RewrittenSegment {
+            rewritten: 0,
+            original: 13,
+            len: 40,
+            generated: true,
+        }];
+        assert_eq!(
+            where_it_is(&sources, &at),
+            "src/App.tsx:2:5 (in code react-compiler generated from it) (a source nts bundles, from node-timers)"
+        );
     }
 
     #[test]

@@ -406,10 +406,11 @@ fn external_source_packages_admit_exactly_the_recorded_closure() {
     assert_eq!(captured.snapshot.sources.len(), 3);
 }
 
-/// A source nts bundles is recorded as bundled, so no consumer takes its path
-/// for a file on disk. The control is the program's own file, read from disk.
+/// A source nts bundles carries its text, so no consumer takes its path for a
+/// file on disk, and a position in it prints as a line of that text. The
+/// control is the program's own file, read from disk and printed as such.
 #[test]
-fn a_bundled_timer_source_names_its_provider_and_a_disk_source_none() {
+fn a_bundled_timer_source_carries_its_text_and_a_disk_source_none() {
     let project = Utf8PathBuf::try_from(crate::repo_input::project(
         "tests/programs/a-timer-under-node-types",
     ))
@@ -428,11 +429,11 @@ fn a_bundled_timer_source_names_its_provider_and_a_disk_source_none() {
         }
         let on_disk = std::fs::symlink_metadata(&source.display_path).is_ok();
         assert_eq!(
-            source.bundled_by.is_none(),
+            source.bundled.is_none(),
             on_disk,
             "{}: {:?}",
             source.display_path,
-            source.bundled_by
+            source.bundled
         );
         own += usize::from(on_disk);
     }
@@ -440,12 +441,15 @@ fn a_bundled_timer_source_names_its_provider_and_a_disk_source_none() {
     let bundled: Vec<_> = snapshot
         .sources
         .iter()
-        .filter(|source| source.bundled_by.is_some())
+        .filter(|source| source.bundled.is_some())
         .collect();
     assert!(
         bundled.iter().any(|source| {
             source.display_path.as_str().ends_with("/activity.mts")
-                && source.bundled_by.as_deref() == Some("node-timers")
+                && source
+                    .bundled
+                    .as_ref()
+                    .is_some_and(|bundled| bundled.provider == "node-timers")
         }),
         "{:?}",
         bundled
@@ -460,4 +464,32 @@ fn a_bundled_timer_source_names_its_provider_and_a_disk_source_none() {
             source.display_path
         );
     }
+    let place = |file: &str, text: &str| {
+        let (at, source) = snapshot
+            .sources
+            .iter()
+            .enumerate()
+            .find(|(_, source)| source.display_path.ends_with(file))
+            .unwrap();
+        let written = source.written_text().unwrap();
+        let before = &written[..written.find(text).unwrap()];
+        let start = u32::try_from(before.encode_utf16().count()).unwrap();
+        let location = nts_diagnostics::Location {
+            file: nts_diagnostics::SourceId(u32::try_from(at).unwrap()),
+            span: nts_diagnostics::Span::new(start, start),
+        };
+        let line = before.matches('\n').count() + 1;
+        let column = before.len() - before.rfind('\n').map_or(0, |at| at + 1) + 1;
+        (
+            nts_diagnostics::where_it_is(&snapshot.sources, &location),
+            format!("{}:{line}:{column}", source.display_path),
+        )
+    };
+    let (printed, position) = place("native.mts", "function scheduleNodeTimer");
+    assert_eq!(
+        printed,
+        format!("{position} (a source nts bundles, from node-timers)")
+    );
+    let (printed, position) = place("src/main.ts", "let log");
+    assert_eq!(printed, position);
 }

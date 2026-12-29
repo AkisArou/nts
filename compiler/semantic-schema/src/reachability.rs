@@ -630,7 +630,7 @@ mod tests {
             rewritten_by: None,
             rewritten_map: Vec::new(),
             root: false,
-            bundled_by: None,
+            bundled: None,
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::collections::hash_map::Entry;
 
-use nts_diagnostics::{SourceId, SourceLocations};
+use nts_diagnostics::{SourceFile, SourceId, SourceLocations};
 use rustc_hash::FxHashMap;
 
 use super::{FuncBuilder, NodeId, SemanticSnapshot, TypeId, describe, named};
@@ -41,11 +41,8 @@ impl<'a> Descriptions<'a> {
             Entry::Vacant(entry) => entry.insert(
                 source
                     .filter(|source| source.rewritten_by.is_none())
-                    .and_then(|source| {
-                        std::fs::read_to_string(&source.display_path)
-                            .ok()
-                            .map(|text| text.encode_utf16().collect())
-                    }),
+                    .and_then(SourceFile::written_text)
+                    .map(|text| text.encode_utf16().collect()),
             ),
         };
         // Snapshot positions count UTF-16 units, including non-ASCII prefixes.
