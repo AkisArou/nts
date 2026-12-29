@@ -521,6 +521,78 @@ impl FuncBuilder<'_> {
         Some(reference)
     }
 
+    /// An own data property of a private const literal. Every use of its
+    /// receiver must leave the object private and its properties unchanged.
+    pub(super) fn unchanged_const_data_member(&self, access: NodeId) -> Option<NodeId> {
+        let (receiver, key) = self.member_access(access)?;
+        let receiver = self.through_assertions(receiver);
+        let (symbol, literal) = self.const_initializer(receiver)?;
+        let properties = self.ordinary_descriptor_properties(self.through_assertions(literal))?;
+        let mut selected = properties.iter().filter(|(name, _)| *name == key);
+        let (_, property) = selected.next()?;
+        if selected.next().is_some() || key == "__proto__" {
+            return None;
+        }
+        let [_, value] = self.children(*property)[..] else {
+            return None;
+        };
+        let [declaration] = self.snapshot.symbols[symbol.0 as usize]
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        if super::module_exports::declaration_is_exported(self, *declaration)
+            || self.snapshot.modules.iter().any(|module| {
+                module
+                    .exports
+                    .iter()
+                    .any(|(_, export)| self.denoted_symbol(*export) == symbol)
+            })
+        {
+            return None;
+        }
+        let name = self.name_node(*declaration)?;
+        (0..=u32::MAX)
+            .map(NodeId)
+            .zip(&self.snapshot.nodes)
+            .all(|(at, node)| {
+                node.symbol != Some(symbol)
+                    || at == name
+                    || self.reads_private_data_member(at, &properties)
+            })
+            .then_some(value)
+    }
+
+    fn reads_private_data_member(&self, at: NodeId, properties: &[(String, NodeId)]) -> bool {
+        let Some(access) = self.syntactic_parent(at) else {
+            return false;
+        };
+        let Some((receiver, key)) = self.member_access(access) else {
+            return false;
+        };
+        if receiver != at
+            || key == "__proto__"
+            || !properties.iter().any(|(own, _)| own == &key)
+            || self.stands_on_the_target_side(access)
+            || self.ancestor(access, syntax::DELETE_EXPRESSION).is_some()
+        {
+            return false;
+        }
+        // A method call supplies the receiver as `this`, which would
+        // let the object escape even though the syntax only reads a member.
+        let mut value = access;
+        while let Some(parent) = self.syntactic_parent(value) {
+            if self.through_assertions(parent) != access {
+                return self
+                    .call_site(parent)
+                    .is_none_or(|call| self.through_assertions(call.callee) != access);
+            }
+            value = parent;
+        }
+        true
+    }
+
     pub(super) fn const_initializer(&self, at: NodeId) -> Option<(SymbolId, NodeId)> {
         let symbol = self.reference_start(at)?;
         let [declaration] = self.snapshot.symbols[symbol.0 as usize]

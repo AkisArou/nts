@@ -1421,9 +1421,88 @@ impl FuncBuilder<'_> {
         None
     }
 
-    pub(super) fn ambient_heritage_operand(&self, class: NodeId) -> Option<NodeId> {
+    /// The fixed layout can supply a base whose reference proves both its
+    /// identity and absence of effects. Everything else has an evaluation site.
+    pub(super) fn evaluated_heritage(&self, class: NodeId) -> Option<NodeId> {
         let operand = self.extends_operand(class)?;
-        self.ambient_in_operand(operand).map(|_| operand)
+        (self.ambient_in_operand(operand).is_some() || !self.nominal_heritage(class, operand))
+            .then_some(operand)
+    }
+
+    fn nominal_heritage(&self, class: NodeId, at: NodeId) -> bool {
+        let at = self.through_assertions(at);
+        if self.kind_of(at) == Some(syntax::NULL_KEYWORD) {
+            return true;
+        }
+        if self
+            .value_receiver_chain(at)
+            .any(|link| self.computed_member_key(link).is_some())
+        {
+            return false;
+        }
+        let reference = match self.kind_of(at) {
+            Some(syntax::IDENTIFIER) => self
+                .static_class_reference(at)
+                .map(|(_, reference)| reference)
+                .or_else(|| self.referenced_value(at)),
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => self
+                .constructor_operand_reference(at, "class heritage")
+                .ok()
+                .map(|operand| operand.reference)
+                .or_else(|| self.referenced_value(self.unchanged_const_data_member(at)?)),
+            _ => None,
+        };
+        reference.is_some_and(|reference| self.fixed_heritage_reference(class, &reference))
+    }
+
+    fn fixed_heritage_reference(&self, class: NodeId, reference: &ReferencedValue) -> bool {
+        let declaration = self.referenced_declaration(reference.symbol);
+        if let Some(name) = declaration
+            .filter(|&at| self.kind_of(at) == Some(syntax::CLASS_DECLARATION))
+            .and_then(|at| self.name_node(at))
+            && super::reassigned_anywhere(self, name)
+        {
+            return false;
+        }
+        self.heritage_matches_base(class, reference)
+            || self.declared_gobject_parent_is(class, reference.symbol)
+    }
+
+    /// Generated `GObject` bindings publish construct signatures on ambient
+    /// constants. Their `GType` supplies the native parent. Confirm that the
+    /// operand used by native registration names the authenticated binding.
+    fn declared_gobject_parent_is(&self, class: NodeId, symbol: SymbolId) -> bool {
+        self.extends_operand(class)
+            .and_then(|at| self.node(at).symbol)
+            .is_some_and(|operand| self.denoted_symbol(operand) == symbol)
+            && matches!(
+                crate::hir::native::gobject_parent(self.snapshot, class),
+                Some(crate::hir::native::GType::Declared(_))
+            )
+    }
+
+    /// The nominal layout only supports a base that can be authenticated
+    /// before the native class is installed. Preserve the normal operand
+    /// diagnostic when evaluating the expression itself cannot lower.
+    pub(super) fn lower_module_heritage(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        let Some(at) = self.evaluated_heritage(class) else {
+            return Ok(());
+        };
+        // The shared class definition path handles this case, including keys
+        // evaluated along the ambient namespace chain.
+        if self.ambient_in_operand(at).is_some() {
+            return Ok(());
+        }
+        if let Ok(operand) = self.constructor_operand_reference(at, "class heritage")
+            && self.fixed_heritage_reference(class, &operand.reference)
+        {
+            return self.read_ambient_constructor_operand(&operand);
+        }
+        self.lower_for_its_effects(at)?;
+        Err(self.unsupported(
+            at,
+            "a class heritage expression without a fixed runtime base",
+        ))
     }
 
     pub(super) fn ambient_constructor_operand(
@@ -1560,24 +1639,27 @@ impl FuncBuilder<'_> {
         else {
             return Ok(());
         };
-        let matches_base = instance_type_of(self.snapshot, class)
-            .and_then(|ty| self.snapshot.base_types.get(&ty)?.first().copied())
-            .is_some_and(|base| {
-                if let Some(global) = self.checked_global_identity(operand.reference.symbol) {
-                    super::provided(self.snapshot, base) == Some(global.name.as_str())
-                        || self.constructs(&global.with_bindings(Vec::new()), base)
-                } else {
-                    self.source_constructor_class(&operand.reference)
-                        .is_some_and(|symbol| Some(symbol) == class_symbol(self.snapshot, base))
-                }
-            });
-        if !matches_base {
+        if !self.heritage_matches_base(class, &operand.reference) {
             return Err(self.unsupported(
                 at,
                 "an erased ambient heritage operand without the checked runtime base",
             ));
         }
         self.read_ambient_constructor_operand(&operand)
+    }
+
+    fn heritage_matches_base(&self, class: NodeId, reference: &ReferencedValue) -> bool {
+        instance_type_of(self.snapshot, class)
+            .and_then(|ty| self.snapshot.base_types.get(&ty)?.first().copied())
+            .is_some_and(|base| {
+                if let Some(global) = self.checked_global_identity(reference.symbol) {
+                    super::provided(self.snapshot, base) == Some(global.name.as_str())
+                        || self.constructs(&global.with_bindings(Vec::new()), base)
+                } else {
+                    self.source_constructor_class(reference)
+                        .is_some_and(|symbol| Some(symbol) == class_symbol(self.snapshot, base))
+                }
+            })
     }
 
     /// Whether `callee` references the class whose constructor `constructor`

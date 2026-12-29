@@ -130,7 +130,7 @@ fn static_default_export(probe: &FuncBuilder, value: NodeId) -> bool {
 pub(super) fn module_root_runs(probe: &FuncBuilder, id: NodeId) -> bool {
     match module_root(probe, id) {
         ModuleRoot::Statement | ModuleRoot::Binding | ModuleRoot::DefaultExport(_) => true,
-        ModuleRoot::Class => runs_a_static_initializer(probe, id),
+        ModuleRoot::Class => class_runs_at_module_scope(probe, id),
         ModuleRoot::Linked | ModuleRoot::Namespace | ModuleRoot::Unclaimed => false,
     }
 }
@@ -156,10 +156,13 @@ fn namespace_has_unclaimed_code(probe: &FuncBuilder, namespace: NodeId) -> bool 
         })
 }
 
-/// Namespace bodies are evaluated in declaration order. Their flattened
-/// declarations normally need no statement, but an erased heritage operand
-/// still reads its actual binding when the class is defined.
-fn ambient_heritage_in_namespace(probe: &FuncBuilder, namespace: NodeId, into: &mut Vec<NodeId>) {
+fn class_runs_at_module_scope(probe: &FuncBuilder, class: NodeId) -> bool {
+    runs_a_static_initializer(probe, class) || probe.evaluated_heritage(class).is_some()
+}
+
+/// Namespace bindings are flattened, but their evaluated classes still run
+/// in source order among the other declarations.
+fn classes_in_namespace(probe: &FuncBuilder, namespace: NodeId, into: &mut Vec<NodeId>) {
     if probe.node(namespace).flags & syntax::NODE_FLAGS_AMBIENT != 0 {
         return;
     }
@@ -167,20 +170,21 @@ fn ambient_heritage_in_namespace(probe: &FuncBuilder, namespace: NodeId, into: &
         return;
     };
     if probe.kind_of(body) == Some(syntax::MODULE_DECLARATION) {
-        ambient_heritage_in_namespace(probe, body, into);
+        classes_in_namespace(probe, body, into);
         return;
     }
     for statement in probe.children(body) {
-        match probe.kind_of(statement) {
-            Some(syntax::MODULE_DECLARATION) => {
-                ambient_heritage_in_namespace(probe, statement, into);
-            }
-            Some(syntax::CLASS_DECLARATION)
-                if probe.ambient_heritage_operand(statement).is_some() =>
-            {
+        match module_root(probe, statement) {
+            ModuleRoot::Namespace => classes_in_namespace(probe, statement, into),
+            ModuleRoot::Class if class_runs_at_module_scope(probe, statement) => {
                 into.push(statement);
             }
-            _ => {}
+            ModuleRoot::Class
+            | ModuleRoot::Binding
+            | ModuleRoot::Linked
+            | ModuleRoot::Statement
+            | ModuleRoot::DefaultExport(_)
+            | ModuleRoot::Unclaimed => {}
         }
     }
 }
@@ -235,9 +239,8 @@ pub(super) fn module_statements(
                 | ModuleRoot::DefaultExport(_)
                 | ModuleRoot::Unclaimed => statements.push(child),
                 ModuleRoot::Class => {
-                    if runs_a_static_initializer(&probe, child)
+                    if class_runs_at_module_scope(&probe, child)
                         || initialization.guards_declaration(child)
-                        || probe.ambient_heritage_operand(child).is_some()
                     {
                         statements.push(child);
                     }
@@ -248,9 +251,7 @@ pub(super) fn module_statements(
                             probe.unsupported(child, "a module declaration, which has code in it"),
                         );
                     }
-                    if !snapshot.ambient_values.is_empty() {
-                        ambient_heritage_in_namespace(&probe, child, statements);
-                    }
+                    classes_in_namespace(&probe, child, statements);
                 }
             }
         }
@@ -1077,10 +1078,12 @@ impl FuncBuilder<'_> {
     /// whose runtime value prevents lowering can still have effects.
     fn class_cut_roots(&self, class: NodeId, assigned: &mut Vec<u32>) -> Vec<NodeId> {
         let members = self.children(class);
-        let mut roots: Vec<_> = members
-            .iter()
-            .filter_map(|&member| self.computed_class_member_key(member))
-            .collect();
+        let mut roots: Vec<_> = self.evaluated_heritage(class).into_iter().collect();
+        roots.extend(
+            members
+                .iter()
+                .filter_map(|&member| self.computed_class_member_key(member)),
+        );
         roots.extend(members.into_iter().filter_map(|member| {
             if self.kind_of(member) == Some(syntax::CLASS_STATIC_BLOCK) {
                 return Some(member);
@@ -1269,6 +1272,7 @@ impl FuncBuilder<'_> {
             ModuleRoot::Binding => self.lower_module_binding(statement, refused),
             ModuleRoot::DefaultExport(value) => self.lower_for_its_effects(value),
             ModuleRoot::Class => {
+                self.lower_module_heritage(statement)?;
                 self.lower_static_fields(statement)?;
                 if let Some(symbol) = self
                     .children(statement)
