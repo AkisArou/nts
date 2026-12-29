@@ -1,6 +1,91 @@
-//! Lower Symbol values, registry operations, and their methods.
+//! Lower Symbol values, registry operations, and their methods, and the
+//! `TypeError` an operator's implicit conversion of a symbol is.
 
-use super::{Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, ValueId};
+use super::{
+    Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeData, NodeId, OpKind, Terminator,
+    ValueId, syntax,
+};
+
+/// What an operator at `at` converts a symbol operand to, where it has one:
+/// `"number"` or `"string"`. Every such conversion is a `TypeError` whatever
+/// the symbol, so this is one fact for the lowering
+/// ([`FuncBuilder::throw_conversion_of_a_symbol`]) and for the analysis that
+/// decides which handler can catch it.
+///
+/// - **A binary operator that is not an equality** applies `ToPrimitive` and
+///   then `ToNumeric` or `ToString` to both operands (13.15.3, 7.2.13): the
+///   relational, arithmetic, shift and bitwise operators, and `+`, which
+///   converts to a string when either side is one.
+/// - **Unary `+`, `-` and `~`** apply `ToNumber` or `ToNumeric`.
+///
+/// Read from the checker's operand types, so a symbol held erased takes the
+/// tag dispatch its conversion already has.
+pub(super) fn a_symbol_conversion(probe: &FuncBuilder<'_>, at: NodeId) -> Option<&'static str> {
+    let is_symbol =
+        |node: &NodeId| probe.type_of(*node) == Some(HirType::Managed(ManagedType::Symbol));
+    let children = probe.children(at);
+    match probe.kind_of(at)? {
+        syntax::BINARY_EXPRESSION => {
+            let [lhs, operator, rhs] = children.as_slice() else {
+                return None;
+            };
+            let token = probe.kind_of(*operator)?;
+            if !converts_its_operands(token) || !(is_symbol(lhs) || is_symbol(rhs)) {
+                return None;
+            }
+            let string =
+                |node: &NodeId| probe.type_of(*node) == Some(HirType::Managed(ManagedType::String));
+            Some(
+                if token == syntax::PLUS_TOKEN && (string(lhs) || string(rhs)) {
+                    "string"
+                } else {
+                    "number"
+                },
+            )
+        }
+        syntax::PREFIX_UNARY_EXPRESSION => {
+            let NodeData::Children { small, .. } = probe.node(at).data else {
+                return None;
+            };
+            let [operand] = children.as_slice() else {
+                return None;
+            };
+            let numeric = matches!(
+                small & syntax::prefix_operator::MASK,
+                syntax::prefix_operator::PLUS
+                    | syntax::prefix_operator::MINUS
+                    | syntax::prefix_operator::TILDE
+            );
+            (numeric && is_symbol(operand)).then_some("number")
+        }
+        _ => None,
+    }
+}
+
+/// The binary operators whose operands are converted to primitives, numbers
+/// or strings: everything but equality, the logical operators, `in`,
+/// `instanceof`, `,`, `??` and the assignments.
+const fn converts_its_operands(token: u16) -> bool {
+    matches!(
+        token,
+        syntax::LESS_THAN_TOKEN
+            | syntax::LESS_THAN_EQUALS_TOKEN
+            | syntax::GREATER_THAN_TOKEN
+            | syntax::GREATER_THAN_EQUALS_TOKEN
+            | syntax::PLUS_TOKEN
+            | syntax::MINUS_TOKEN
+            | syntax::ASTERISK_TOKEN
+            | syntax::SLASH_TOKEN
+            | syntax::PERCENT_TOKEN
+            | syntax::ASTERISK_ASTERISK_TOKEN
+            | syntax::AMPERSAND_TOKEN
+            | syntax::BAR_TOKEN
+            | syntax::CARET_TOKEN
+            | syntax::LESS_THAN_LESS_THAN_TOKEN
+            | syntax::GREATER_THAN_GREATER_THAN_TOKEN
+            | syntax::GREATER_THAN_GREATER_THAN_GREATER_THAN_TOKEN
+    )
+}
 
 impl FuncBuilder<'_> {
     /// `Symbol()` and `Symbol(description)`: a fresh identity every call.
@@ -172,5 +257,33 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::String),
             origin,
         ))
+    }
+
+    /// The `TypeError` an operator's conversion of a symbol is, once its
+    /// operands are evaluated. What follows the throw is unreachable, and
+    /// answers the zero of the expression's type only so it has a value to be.
+    pub(super) fn throw_conversion_of_a_symbol(
+        &mut self,
+        id: NodeId,
+        to: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let ty = self
+            .type_of(id)
+            .ok_or_else(|| self.unrepresentable(id, "an operator over a symbol"))?;
+        self.throw_provided_error(
+            id,
+            "TypeError",
+            &format!("Cannot convert a Symbol value to a {to}"),
+        )?;
+        let unreachable = self.new_block();
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: unreachable,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(unreachable);
+        let origin = self.origin(id);
+        Ok(self.push(crate::hir::zero_of(&ty), ty, origin))
     }
 }

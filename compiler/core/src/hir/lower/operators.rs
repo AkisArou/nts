@@ -337,6 +337,9 @@ impl FuncBuilder<'_> {
         // `~3.7` is `-4` for that reason rather than by rounding.
         if small & syntax::prefix_operator::MASK == syntax::prefix_operator::TILDE {
             let value = self.lower_expression(*operand)?;
+            if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {
+                return self.throw_conversion_of_a_symbol(id, to);
+            }
             self.record_cut_native_primitive(id, *operand, value);
             let origin = self.origin(id);
             let ones = self.push(OpKind::ConstFloat(-1.0), HirType::NUMBER, origin.clone());
@@ -352,6 +355,9 @@ impl FuncBuilder<'_> {
         };
 
         let value = self.lower_expression(*operand)?;
+        if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {
+            return self.throw_conversion_of_a_symbol(id, to);
+        }
         // Unary `+` is `ToNumber`, and `ToNumber` of a `number` is the identity
         // -- including on `-0`, which is why it is returned rather than lowered
         // to an operation that would have to preserve the sign of zero. That
@@ -1015,6 +1021,9 @@ impl FuncBuilder<'_> {
         rhs: ValueId,
     ) -> Result<ValueId, Diagnostic> {
         let [lhs_node, operator, rhs_node] = operands;
+        if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {
+            return self.throw_conversion_of_a_symbol(id, to);
+        }
         let mut ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, "a binary expression"))?;
