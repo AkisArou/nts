@@ -1358,6 +1358,17 @@ impl FuncBuilder<'_> {
             let origin = self.origin(id);
             return Ok(self.push(OpKind::ConstBool(true), HirType::Bool, origin));
         }
+        // **A receiver whose type admits a primitive asks its tag.** TypeScript's
+        // `{}` is held erased, since it may be a string or a number, so the
+        // shortcut above cannot answer for it; but every object inherits
+        // `Object.prototype` (the precondition above), so the value's tag
+        // decides: an object or a function has the member, and anything else
+        // is a `TypeError`, as `"valueOf" in ("a" as {})` is in node.
+        if self.represent(ty) == Some(HirType::Erased)
+            && property_keys::OBJECT_PROTOTYPE_MEMBERS.contains(&key.as_str())
+        {
+            return self.in_by_the_tag(id, rhs, &key);
+        }
         // TypeScript's `object`, which is what every one of these sites narrows
         // to: `value !== null && typeof value === "object" && "message" in value`
         // is how a program duck-types an `unknown`, and it is 67 sites in
@@ -1567,6 +1578,79 @@ impl FuncBuilder<'_> {
             }
         }
         Ok((declaring, optional))
+    }
+
+    /// `key in rhs` for a member `Object.prototype` has, on an erased
+    /// receiver: true for an object, a function or a handle, and a `TypeError`
+    /// for any other value.
+    fn in_by_the_tag(&mut self, id: NodeId, rhs: NodeId, key: &str) -> Result<ValueId, Diagnostic> {
+        let value = self.lower_expecting(rhs, &HirType::Erased)?;
+        let origin = self.origin(id);
+        let unsigned = HirType::Int {
+            bits: 32,
+            signed: false,
+        };
+        let tag = self.push(OpKind::TagOf { value }, unsigned.clone(), origin.clone());
+        let constant = |this: &mut Self, tag: u32| {
+            this.push(
+                OpKind::ConstInt(i128::from(tag)),
+                unsigned.clone(),
+                origin.clone(),
+            )
+        };
+        let (object, function) = (
+            constant(self, crate::hir::tags::OBJECT),
+            constant(self, crate::hir::tags::FUNCTION),
+        );
+        let (first, end) = (
+            constant(self, crate::hir::tags::HANDLE_BLOCK),
+            constant(
+                self,
+                crate::hir::tags::HANDLE_BLOCK + crate::hir::tags::HANDLE_BLOCK_SIZE,
+            ),
+        );
+        let test = |this: &mut Self, op: BinOp, rhs: ValueId| {
+            this.push(
+                OpKind::Binary { op, lhs: tag, rhs },
+                HirType::Bool,
+                origin.clone(),
+            )
+        };
+        let is_object = test(self, BinOp::Eq, object);
+        let is_function = test(self, BinOp::Eq, function);
+        let from_first = test(self, BinOp::Ge, first);
+        let before_end = test(self, BinOp::Lt, end);
+        let both = |this: &mut Self, op: BinOp, lhs: ValueId, rhs: ValueId| {
+            this.push(
+                OpKind::Binary { op, lhs, rhs },
+                HirType::Bool,
+                origin.clone(),
+            )
+        };
+        let handle = both(self, BinOp::BitAnd, from_first, before_end);
+        let callable = both(self, BinOp::BitOr, is_object, is_function);
+        let has = both(self, BinOp::BitOr, callable, handle);
+        let (yes, no) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: has,
+            then_target: yes,
+            then_args: Vec::new(),
+            else_target: no,
+            else_args: Vec::new(),
+        });
+        self.switch_to(no);
+        self.throw_provided_error(
+            id,
+            "TypeError",
+            &format!(
+                "Cannot use 'in' operator to search for '{key}' in a value that is not an object"
+            ),
+        )?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Unreachable);
+        }
+        self.switch_to(yes);
+        Ok(self.push(OpKind::ConstBool(true), HirType::Bool, origin))
     }
 
     /// `"k" in o` answered by which of the receiver's arms declare `k`: a
