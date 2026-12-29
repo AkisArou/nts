@@ -16,7 +16,7 @@
 
 use super::{FuncBuilder, HirType, ManagedType, NodeId, TypeId, TypeKind, interfaces, syntax};
 use crate::hir::instantiate::mentions_a_parameter;
-use nts_semantic_schema::{DeclarationModifiers, LiteralValue, PropertyRecord};
+use nts_semantic_schema::{DeclarationModifiers, LiteralValue, PropertyRecord, SignatureRecord};
 
 /// How far out a literal's destination is looked for.
 const DEPTH: u32 = 16;
@@ -37,7 +37,11 @@ impl FuncBuilder<'_> {
         if target.len() < 2 {
             return None;
         }
-        let fits = self.members_written(id, &target);
+        self.member_written(id, &target)
+    }
+
+    fn member_written(&self, id: NodeId, target: &[TypeId]) -> Option<TypeId> {
+        let fits = self.members_written(id, target);
         let (&first, rest) = fits.split_first()?;
         // A copy of a generic lays its own instance out, never the template
         // every copy shares.
@@ -267,6 +271,45 @@ impl FuncBuilder<'_> {
         !self.members_written(literal, &members).is_empty()
     }
 
+    /// The type `call` takes `argument` at.
+    fn taken_by_the_call(&self, call: NodeId, argument: NodeId) -> Option<TypeId> {
+        let arguments = self.invocation(call)?.arguments(self);
+        let at = arguments.iter().position(|&node| node == argument)?;
+        // What a spread supplies has no length here.
+        if arguments[..at]
+            .iter()
+            .any(|&before| self.kind_of(before) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return None;
+        }
+        // The signature its arguments are converted to: a member a binding
+        // spells takes the binding's, `CStrings` where lib.dom says
+        // `BlobPart[]`.
+        self.overriding_signature(call)
+            .and_then(|signature| self.parameter_at(signature, at))
+            .filter(|&ty| self.could_be_written_as(argument, ty))
+            .or_else(|| {
+                let target = self.snapshot.call_targets.get(&call)?.signature;
+                self.parameter_at(self.snapshot.signatures.get(target.0 as usize)?, at)
+            })
+    }
+
+    /// The type of the argument at `at`: an element's, for one a rest gathers.
+    fn parameter_at(&self, signature: &SignatureRecord, at: usize) -> Option<TypeId> {
+        let last = signature.parameters.len().checked_sub(1)?;
+        let rest = &signature.parameters[last];
+        if at < last || !rest.rest {
+            return signature.parameters.get(at).map(|parameter| parameter.ty);
+        }
+        if let Some(positions) = self.fixed_arity_positions(rest.ty) {
+            return positions.get(at - last).copied();
+        }
+        match self.snapshot.types.get(rest.ty.0 as usize)?.kind {
+            TypeKind::Array(element) => Some(element),
+            _ => None,
+        }
+    }
+
     fn destination_types(&self, id: NodeId, depth: u32) -> Option<Vec<TypeId>> {
         if depth > DEPTH {
             return None;
@@ -274,18 +317,7 @@ impl FuncBuilder<'_> {
         let parent = self.operand_parent(id)?;
         let typed = |node: NodeId| self.snapshot.node_types.get(&node).map(|&ty| vec![ty]);
         if self.invocation(parent).is_some() {
-            let argument = self.invocation(parent)?.contextual_argument(self, id)?;
-            // The one its arguments are converted to: a member a binding spells
-            // takes the binding's, `CStrings` where lib.dom says `BlobPart[]`.
-            if let Some(signature) = self.overriding_signature(parent)
-                && let Some(parameter) = signature.parameters.get(argument)
-                && self.could_be_written_as(id, parameter.ty)
-            {
-                return Some(vec![parameter.ty]);
-            }
-            let target = self.snapshot.call_targets.get(&parent)?.signature;
-            let signature = self.snapshot.signatures.get(target.0 as usize)?;
-            return Some(vec![signature.parameters.get(argument)?.ty]);
+            return self.taken_by_the_call(parent, id).map(|ty| vec![ty]);
         }
         let onward = || self.destination_types(parent, depth + 1);
         match self.kind_of(parent)? {
@@ -320,9 +352,12 @@ impl FuncBuilder<'_> {
             syntax::PROPERTY_ASSIGNMENT => {
                 let literal = self.syntactic_parent(parent)?;
                 let outer = self.destinations(literal, depth + 1);
+                // What the enclosing literal is built as decides its slots. One
+                // that fits two members is built at its own type, and so is
+                // what it holds.
                 let owners = match outer.as_slice() {
                     [_] => outer,
-                    _ => self.members_written(literal, &outer),
+                    _ => self.member_written(literal, &outer).into_iter().collect(),
                 };
                 let key = self.property_key(*self.children(parent).first()?)?;
                 Some(
