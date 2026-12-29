@@ -9,6 +9,20 @@ is in [the records](..).
 
 Dates are 2026.
 
+## Read-only builtin objects (12-29)
+
+For #1861 and #1490, the coordinator approved extending the compiler's builtin
+catalogue with the ECMAScript initial objects, their properties, and their
+call and construct entries. Reachable value reads determine which identities
+and metadata are emitted on C, LLVM and the JVM. An observed intrinsic is one
+immutable object with the ordinary reference identity of its target. The
+compiler refuses mutation by name. Program fixtures and the pinned Node
+oracle check reads and call behavior, and the original test262 cases keep
+their harness and outcomes. Compare the direct-call control's C, LLVM and JVM
+class files byte for byte.
+[Builtins](../../foundations/builtins.md#read-only-builtin-objects)
+[Objects](../../foundations/objects.md#static-intrinsic-objects)
+
 ## Incoming null-slot contracts (11-27)
 
 Issue #1049's approved design separates incoming null-slot shapes with private

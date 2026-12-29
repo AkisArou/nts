@@ -471,6 +471,9 @@ impl FuncBuilder<'_> {
             return Ok(value);
         }
         self.check_native_brand_read(id)?;
+        if let Some(read) = self.lower_realm_function_metadata(id) {
+            return read;
+        }
         // `Colour.Red` is a constant, and the checker has already worked out
         // which one: it gives the access a *literal* type carrying the value.
         // So there is nothing to look up at run time and no object to look it

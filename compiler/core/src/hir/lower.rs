@@ -2822,6 +2822,7 @@ mod provided_errors;
 mod raising_calls;
 mod raising_copies;
 mod raising_reachability;
+mod realm_reads;
 mod receiver_binding;
 mod reference_index;
 mod reflection_builtins;

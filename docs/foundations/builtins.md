@@ -260,6 +260,74 @@ per-target check (decision 11). Upstream declarations stay as written.
 - **A provider's `options` choose its data,** such as Intl's locales (G14).
   `nts providers --sizes` reports the bytes.
 
+### Read-only builtin objects
+
+The Number catalogue covers the constructor and prototype, the functions on
+them, and the shared `parseFloat` and `parseInt` identities. Lowering uses it
+for direct function metadata reads and for `Object.keys`,
+`Object.getOwnPropertyNames`, and `Object.hasOwn` when their operands prove
+the identity and any property key. A key list is a fresh array on each call.
+These reads do not need to materialize the receiver.
+
+The compiler catalogue also describes the initial objects of the ECMAScript
+realm. A global, its prototype, and each function that a property can return
+have intrinsic identities. Two properties that the specification initializes
+with the same function share one identity. This includes `Set.prototype.keys`
+and `Set.prototype.values`. The global constructor and the value of its
+prototype's `constructor` property also share one identity. Checked library
+provenance locates the intrinsic through aliases and inherited reads. Source
+bindings, overrides, and evaluation of the receiver and key follow the usual
+lowering rules.
+
+Each object has a parent and an ordered inventory of its own properties. Each
+property has a string or well-known symbol key and either a data value and
+writable bit or getter and setter identities, plus enumerable and configurable
+bits. The function entry records its initial `name` and `length`, whether it
+implements `[[Construct]]`, and where the selected provider implements its call
+and construction. A property can be present in the ECMAScript inventory while
+its implementation has a narrower set of admitted calls. Call admission uses
+the existing provider selection and its representation checks.
+
+[ECMA-262's builtin defaults][builtin-defaults] determine the usual function
+names, required arities, construction, parents and attributes. Each intrinsic's
+clause supplies its exceptions, alias identities, accessor names, and internal
+slots. The [own-key algorithms][own-keys] determine reflection order. A
+catalogue oracle generates the expected inventory with the pinned Node by
+walking complete own key lists, reading descriptors, and recording function
+identity, parent identity, and constructibility. The test discovers the keys
+from Node independently of the compiler catalogue. It compares the ordered
+rows, including the attributes of `name` and `length`, with the catalogue.
+
+`Object.getOwnPropertyDescriptor` and `Object.getOwnPropertyDescriptors` read
+this inventory and return fresh descriptor objects, with `undefined` for a
+missing individual descriptor. Accessor descriptors expose their getter and
+setter without invoking either. `Object.getOwnPropertyNames` lists own string
+keys, `Object.keys` lists enumerable own string keys, and `hasOwnProperty`
+tests the own inventory. The `in` operator also searches the parent chain.
+`typeof` uses the ordinary value representation, and `name` and `length` are
+ordinary reads of the corresponding catalogue properties.
+
+The write boundary covers assignment, update, delete, property definition,
+integrity operations, and calls that mutate an intrinsic used as their receiver
+or target. For every newly admitted value the compiler follows its identity
+through erasure, generic bindings, containers and calls. A write that can reach
+an intrinsic is refused by name, or stopped by a named check before the write
+when the destination is decided at run time. A read of enumerable properties
+such as `Object.assign(target, Array.prototype)` is admitted under the usual
+rules for `target`. The existing direct pipelines, including builtin callbacks
+handled by array lowering, keep their original code and admission.
+
+The [static intrinsic representation](objects.md#static-intrinsic-objects)
+emits the object, metadata, and callable entries only where a reachable
+expression can observe them. The direct-call artifact comparison checks emitted
+C, LLVM IR and the JVM class tree byte for byte between the parent and candidate
+compilers. It runs the same direct-call control and benchmark inputs with the
+same options and compares their refusal inventories as well. Benchmark
+instruction counts and binary sizes hold the built programs to the same rule.
+
+[builtin-defaults]: https://tc39.es/ecma262/multipage/ecmascript-standard-built-in-objects.html
+[own-keys]: https://tc39.es/ecma262/#sec-ordinaryownpropertykeys
+
 ### Testing
 
 - **Each provider runs, compiled, against its standard's own suite:**
@@ -374,6 +442,10 @@ with recommendations:
 
 ## Decisions
 
+- **Observable builtin objects come from the compiler catalogue.** Their
+  initial identities and properties are shared by all backends. Read demand
+  determines which objects and entries a program carries. Writes to these
+  objects refuse by name. [Read-only builtin objects](#read-only-builtin-objects).
 - **`runtime/sdk` becomes `runtime/app` (`@nts/app`):** web standards it
   covers (`Notification`, the Async Clipboard, Web Share, Geolocation, the
   sensors) are `web:` features of `runtime/web-platform`, each platform's part

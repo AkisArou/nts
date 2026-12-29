@@ -12,6 +12,7 @@
 use serde::Serialize;
 
 use super::super::builtin;
+use super::realm::{self, IntrinsicId, RealmObject};
 
 /// How a provider implements its source-level surface. A native capability
 /// uses a binding; its TypeScript API surface is a source provider requiring it.
@@ -51,6 +52,17 @@ struct Root {
     statics: &'static [&'static str],
     instances: &'static [&'static str],
     limits: &'static str,
+}
+
+impl Root {
+    fn realm(&self) -> &'static [RealmObject] {
+        match self.global {
+            "Number" => realm::NUMBER,
+            "parseFloat" => realm::PARSE_FLOAT,
+            "parseInt" => realm::PARSE_INT,
+            _ => &[],
+        }
+    }
 }
 
 use Use::{Call, Construct, Value};
@@ -256,6 +268,7 @@ const ROOTS: &[Root] = &[
             "create",
             "entries",
             "fromEntries",
+            "getOwnPropertyNames",
             "hasOwn",
             "is",
             "keys",
@@ -471,6 +484,48 @@ const ROOTS: &[Root] = &[
         limits: "",
     },
 ];
+
+/// The ECMAScript object inventory of the covered roots. These descriptions
+/// say what is present in the realm, independently of supported operations.
+pub fn compiler_realm() -> impl Iterator<Item = &'static RealmObject> {
+    ROOTS.iter().flat_map(Root::realm)
+}
+
+/// Find the canonical object described by a covered global or intrinsic ID.
+#[must_use]
+pub fn compiler_realm_object(id: &str) -> Option<&'static RealmObject> {
+    let root = id.split_once('.').map_or(id, |(global, _)| global);
+    let index = ROOTS
+        .binary_search_by_key(&root, |entry| entry.global)
+        .ok()?;
+    ROOTS[index].realm().iter().find(|object| object.id.0 == id)
+}
+
+/// Link a callable's canonical identity to the existing compiler provider.
+/// This advertises the same direct operation, with its existing admission.
+#[must_use]
+pub fn compiler_intrinsic_provider(
+    intrinsic: IntrinsicId,
+) -> Option<(&'static str, Option<&'static str>)> {
+    let (global, member) = intrinsic
+        .0
+        .split_once('.')
+        .map_or((intrinsic.0, None), |(global, member)| {
+            (global, Some(member))
+        });
+    let index = ROOTS
+        .binary_search_by_key(&global, |root| root.global)
+        .ok()?;
+    let root = &ROOTS[index];
+    let supplied = match member {
+        Some(member) => match member.strip_prefix("prototype.") {
+            Some(instance) => root.instances.contains(&instance),
+            None => root.statics.contains(&member),
+        },
+        None => root.uses.contains(&Call) || root.uses.contains(&Construct),
+    };
+    (root.library == "es" && supplied).then_some((root.global, member))
+}
 
 /// Whether lowering supplies an operation on the global value itself.
 pub(in crate::hir) fn compiler_global(name: &str) -> bool {

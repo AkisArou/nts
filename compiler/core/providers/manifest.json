@@ -392,6 +392,7 @@
           "create",
           "entries",
           "fromEntries",
+          "getOwnPropertyNames",
           "hasOwn",
           "is",
           "keys",
@@ -745,6 +746,771 @@
         "uses": [
           "call"
         ]
+      }
+    },
+    "realm": {
+      "Number": {
+        "function": {
+          "constructible": true
+        },
+        "id": "Number",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "Number"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "prototype"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.prototype"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "isFinite"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.isFinite"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "isInteger"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.isInteger"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "isNaN"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.isNaN"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "isSafeInteger"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.isSafeInteger"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "parseFloat"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "parseFloat"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "parseInt"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "parseInt"
+            },
+            "writable": true
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "MAX_VALUE"
+            },
+            "kind": "data",
+            "value": {
+              "number": "7fefffffffffffff"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "MIN_VALUE"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000001"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "NaN"
+            },
+            "kind": "data",
+            "value": {
+              "number": "7ff8000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "NEGATIVE_INFINITY"
+            },
+            "kind": "data",
+            "value": {
+              "number": "fff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "POSITIVE_INFINITY"
+            },
+            "kind": "data",
+            "value": {
+              "number": "7ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "MAX_SAFE_INTEGER"
+            },
+            "kind": "data",
+            "value": {
+              "number": "433fffffffffffff"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "MIN_SAFE_INTEGER"
+            },
+            "kind": "data",
+            "value": {
+              "number": "c33fffffffffffff"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "EPSILON"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3cb0000000000000"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": null
+        },
+        "slots": "ordinary"
+      },
+      "Number.isFinite": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.isFinite",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "isFinite"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "isFinite"
+        },
+        "slots": "ordinary"
+      },
+      "Number.isInteger": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.isInteger",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "isInteger"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "isInteger"
+        },
+        "slots": "ordinary"
+      },
+      "Number.isNaN": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.isNaN",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "isNaN"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "isNaN"
+        },
+        "slots": "ordinary"
+      },
+      "Number.isSafeInteger": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.isSafeInteger",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "isSafeInteger"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "isSafeInteger"
+        },
+        "slots": "ordinary"
+      },
+      "Number.prototype": {
+        "function": null,
+        "id": "Number.prototype",
+        "parent": "Object.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "constructor"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toExponential"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.prototype.toExponential"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toFixed"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.prototype.toFixed"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toPrecision"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.prototype.toPrecision"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toString"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.prototype.toString"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "valueOf"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.prototype.valueOf"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toLocaleString"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Number.prototype.toLocaleString"
+            },
+            "writable": true
+          }
+        ],
+        "provider": null,
+        "slots": {
+          "number": "0000000000000000"
+        }
+      },
+      "Number.prototype.toExponential": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.prototype.toExponential",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toExponential"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "prototype.toExponential"
+        },
+        "slots": "ordinary"
+      },
+      "Number.prototype.toFixed": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.prototype.toFixed",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toFixed"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "prototype.toFixed"
+        },
+        "slots": "ordinary"
+      },
+      "Number.prototype.toLocaleString": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.prototype.toLocaleString",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toLocaleString"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Number.prototype.toPrecision": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.prototype.toPrecision",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toPrecision"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "prototype.toPrecision"
+        },
+        "slots": "ordinary"
+      },
+      "Number.prototype.toString": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.prototype.toString",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toString"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Number",
+          "member": "prototype.toString"
+        },
+        "slots": "ordinary"
+      },
+      "Number.prototype.valueOf": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Number.prototype.valueOf",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "valueOf"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "parseFloat": {
+        "function": {
+          "constructible": false
+        },
+        "id": "parseFloat",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "parseFloat"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:parseFloat",
+          "member": null
+        },
+        "slots": "ordinary"
+      },
+      "parseInt": {
+        "function": {
+          "constructible": false
+        },
+        "id": "parseInt",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "parseInt"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:parseInt",
+          "member": null
+        },
+        "slots": "ordinary"
       }
     }
   }

@@ -1,6 +1,8 @@
 //! Write the compiler's manifest from its Rust capability table.
 use anyhow::{Result, bail, ensure};
-use nts_core::hir::features::{ProviderKind, compiler_providers};
+use nts_core::hir::features::{
+    ProviderKind, compiler_intrinsic_provider, compiler_providers, compiler_realm,
+};
 use serde_json::{Value, json};
 
 fn manifest() -> Value {
@@ -23,7 +25,21 @@ fn manifest() -> Value {
             )
         })
         .collect();
-    json!({"nts": {"provides": provides}})
+    json!({"nts": {"provides": provides, "realm": realm()}})
+}
+
+fn realm() -> serde_json::Map<String, Value> {
+    compiler_realm()
+        .map(|object| {
+            let mut row = json!(object);
+            row["properties"] = json!(object.own_properties().collect::<Vec<_>>());
+            row["provider"] = json!(object.function.and_then(|_| {
+                let (global, member) = compiler_intrinsic_provider(object.id)?;
+                Some(json!({"feature": format!("es:{global}"), "member": member}))
+            }));
+            (object.id.0.to_owned(), row)
+        })
+        .collect()
 }
 
 fn bytes() -> Result<String> {
@@ -49,6 +65,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn checked_in_manifest_is_exactly_the_rust_table() {
@@ -81,5 +98,48 @@ mod tests {
             manifest(),
             "no path, clock, locale or iteration-order input"
         );
+    }
+
+    #[test]
+    fn number_realm_matches_node() {
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(include_str!("compiler-realm-oracle.js"))
+            .args(["Number", "parseFloat", "parseInt"])
+            .output()
+            .expect("run Node to enumerate the covered builtin roots");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = serde_json::from_slice::<Value>(&output.stdout).expect("Node realm JSON");
+        let mut actual = realm();
+        for object in actual.values_mut() {
+            object
+                .as_object_mut()
+                .expect("manifest object")
+                .remove("provider");
+        }
+        assert_eq!(json!(actual), expected);
+    }
+
+    #[test]
+    fn construction_and_direct_provider_admission_are_independent() {
+        let realm = realm();
+        assert_eq!(realm["Number"]["function"]["constructible"], true);
+        assert_eq!(
+            realm["Number"]["provider"],
+            json!({"feature": "es:Number", "member": null}),
+        );
+        assert_eq!(
+            manifest()["nts"]["provides"]["es:Number"]["uses"],
+            json!(["call"])
+        );
+        assert_eq!(
+            realm["Number.prototype.toPrecision"]["provider"]["member"],
+            "prototype.toPrecision",
+        );
+        assert!(realm["Number.prototype.valueOf"]["provider"].is_null());
     }
 }

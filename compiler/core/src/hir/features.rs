@@ -26,8 +26,12 @@
 mod compiler;
 mod identity;
 mod reached;
+mod realm;
 
-pub use compiler::{CompilerProvider, ProviderKind, Use, compiler_providers};
+pub use compiler::{
+    CompilerProvider, ProviderKind, Use, compiler_intrinsic_provider, compiler_providers,
+    compiler_realm, compiler_realm_object,
+};
 pub(super) use compiler::{compiler_global, provides_static_data_property};
 pub use identity::{
     AttributionWork, FeatureBinding, FeatureBindings, GlobalBinding, GlobalMeaning, InvalidGlobals,
@@ -36,6 +40,11 @@ pub use identity::{
 pub use reached::{
     AvailabilityProbe, FeatureDemand, FeatureId, FeatureReachPlan, FeatureUse, FeatureWitness,
     ModuleEvaluation, ReachContext, ReachWork, ReachedFeature, ReachedFeatures, reached_features,
+};
+pub(super) use realm::number_constant;
+pub use realm::{
+    IntrinsicId, RealmFunction, RealmKey, RealmNumber, RealmObject, RealmProperty,
+    RealmPropertyKind, RealmSlots, RealmValue,
 };
 
 use super::{OpKind, Program};

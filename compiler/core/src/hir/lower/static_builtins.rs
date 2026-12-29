@@ -96,32 +96,9 @@ fn global_predicate(name: &str) -> Option<Intrinsic> {
 pub(super) fn named_constant(namespace: &str, name: &str) -> Option<f64> {
     match namespace {
         "Math" => math_constant(name),
-        "Number" => number_constant(name),
+        "Number" => super::super::features::number_constant(name),
         _ => None,
     }
-}
-
-/// The value `Number`'s named constants hold.
-///
-/// The specification gives each as an exact `double`, so these are values and
-/// not approximations -- `EPSILON` is 2^-52 and `MAX_SAFE_INTEGER` is 2^53 - 1,
-/// both exactly representable. `Number.NaN` is here as well: it is a constant
-/// like the rest, and the global `NaN` is the same value under a shorter name.
-fn number_constant(name: &str) -> Option<f64> {
-    Some(match name {
-        "MAX_SAFE_INTEGER" => 9_007_199_254_740_991.0,
-        "MIN_SAFE_INTEGER" => -9_007_199_254_740_991.0,
-        "MAX_VALUE" => f64::MAX,
-        // The smallest *subnormal*, which is what the specification says and is
-        // not `f64::MIN_POSITIVE` -- that is the smallest normal, 2^-1022,
-        // where this is 2^-1074. Four orders of magnitude apart in the exponent.
-        "MIN_VALUE" => f64::from_bits(1),
-        "EPSILON" => f64::EPSILON,
-        "POSITIVE_INFINITY" => f64::INFINITY,
-        "NEGATIVE_INFINITY" => f64::NEG_INFINITY,
-        "NaN" => f64::NAN,
-        _ => return None,
-    })
 }
 
 /// The value `Math`'s named constants hold.
@@ -240,6 +217,12 @@ impl FuncBuilder<'_> {
             return None;
         }
         let (global, name) = self.builtin_global_member(callee)?;
+        if global.library == nts_semantic_schema::Library::Es
+            && global.name == "Object"
+            && let Some(query) = self.lower_realm_key_query(id, &name, arguments)
+        {
+            return Some(query);
+        }
 
         match (global.name.as_str(), name.as_str(), arguments) {
             ("Array", "isArray", [argument]) => Some(self.decide_is_array(id, *argument)),

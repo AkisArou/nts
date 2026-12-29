@@ -110,6 +110,9 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_element_access(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         self.check_ambient_value_root(id)?;
         self.check_native_brand_read(id)?;
+        if let Some(read) = self.lower_realm_function_metadata(id) {
+            return read;
+        }
         if self.checked_computed_static_member(id).is_some() {
             return self.lower_property_access(id);
         }

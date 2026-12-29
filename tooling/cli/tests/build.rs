@@ -7864,6 +7864,14 @@ fn prepared_c_hir(project: &Path) -> String {
     hir.into_owned()
 }
 
+const UNPROVIDED_OBJECT_MEMBER: &str = "getOwnPropertySymbols";
+
+fn listing_with_unprovided_object_call(project: &Path, source: &str) -> String {
+    // The test uses an own-key array in branches that also return strings.
+    let call = format!("(Object.{UNPROVIDED_OBJECT_MEMBER}({{x: 1}}) as unknown as string[])");
+    listing_of(project, &source.replace("UNPROVIDED_OWN_KEYS", &call))
+}
+
 #[test]
 fn providers_follow_lowerings_checked_constant_conditions() {
     if !available() {
@@ -7872,33 +7880,37 @@ fn providers_follow_lowerings_checked_constant_conditions() {
     }
     let project = demand_fixture("providers-checked-condition");
     let source =
-        include_str!("../../../tests/programs/a-decided-condition-takes-its-arm/src/main.ts");
-    let listing = listing_of(&project, source);
+        include_str!("../../../tests/programs/a-decided-condition-takes-its-arm/src/main.ts")
+            .replace(
+                "Object.getOwnPropertyNames({ a: 1 })",
+                "UNPROVIDED_OWN_KEYS",
+            );
+    let listing = listing_with_unprovided_object_call(&project, &source);
     assert!(row_of(&listing, "es:Object").is_empty(), "{listing}");
     let hir = prepared_c_hir(&project);
     assert!(hir.contains("nothing refused"), "{hir}");
     for function in ["deadHalfRefuses", "deadArmRefuses"] {
         assert!(hir.contains(&format!("func {function}(")), "{hir}");
     }
-    assert!(!hir.contains("getOwnPropertyNames"), "{hir}");
+    assert!(!hir.contains(UNPROVIDED_OBJECT_MEMBER), "{hir}");
 
     // Each control switches one guard to the fixture's existing true binding.
     for operator in ["&&", "?"] {
         let live = source.replacen(
-            &format!("return no {operator} Object.getOwnPropertyNames"),
-            &format!("return yes {operator} Object.getOwnPropertyNames"),
+            &format!("return no {operator} UNPROVIDED_OWN_KEYS"),
+            &format!("return yes {operator} UNPROVIDED_OWN_KEYS"),
             1,
         );
-        let listing = listing_of(&project, &live);
+        let listing = listing_with_unprovided_object_call(&project, &live);
         let object = row_of(&listing, "es:Object");
         assert!(
-            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
             "{listing}"
         );
         let hir = prepared_c_hir(&project);
         assert!(
             hir.lines()
-                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+                .any(|line| line.contains("NTS1001") && line.contains(UNPROVIDED_OBJECT_MEMBER)),
             "{hir}"
         );
     }
@@ -7912,47 +7924,38 @@ fn providers_follow_arm_selection_in_statement_lowering() {
     }
     let project = demand_fixture("providers-statement-guards");
     for (branch, reached) in [
+        ("if (n && no) return UNPROVIDED_OWN_KEYS;", true),
+        ("if (no && n) return UNPROVIDED_OWN_KEYS;", false),
+        ("while (no) return UNPROVIDED_OWN_KEYS;", true),
+        ("if (no) return UNPROVIDED_OWN_KEYS;", false),
+        ("for (; no; UNPROVIDED_OWN_KEYS) {}", true),
         (
-            "if (n && no) return Object.getOwnPropertyNames({x: 1});",
+            "if (no) { var keep = 0; return UNPROVIDED_OWN_KEYS; }",
             true,
         ),
         (
-            "if (no && n) return Object.getOwnPropertyNames({x: 1});",
-            false,
-        ),
-        (
-            "while (no) return Object.getOwnPropertyNames({x: 1});",
-            true,
-        ),
-        ("if (no) return Object.getOwnPropertyNames({x: 1});", false),
-        ("for (; no; Object.getOwnPropertyNames({x: 1})) {}", true),
-        (
-            "if (no) { var keep = 0; return Object.getOwnPropertyNames({x: 1}); }",
+            "if ((no && UNPROVIDED_OWN_KEYS.length > 0) || n) return ['yes'];",
             true,
         ),
         (
-            "if ((no && Object.getOwnPropertyNames({x: 1}).length > 0) || n) return ['yes'];",
-            true,
-        ),
-        (
-            "if ((no && Object.getOwnPropertyNames({x: 1}).length > 0) || (n = true)) return ['yes'];",
+            "if ((no && UNPROVIDED_OWN_KEYS.length > 0) || (n = true)) return ['yes'];",
             false,
         ),
     ] {
         let source = format!(
             "const no = false;\nexport function subject(n: boolean): string[] {{\n  {branch}\n  return ['ok'];\n}}\n"
         );
-        let listing = listing_of(&project, &source);
+        let listing = listing_with_unprovided_object_call(&project, &source);
         let object = row_of(&listing, "es:Object");
         let hir = prepared_c_hir(&project);
         if reached {
             assert!(
-                object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+                object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
                 "{branch}\n{listing}"
             );
             assert!(
                 hir.lines()
-                    .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+                    .any(|line| line.contains("NTS1001") && line.contains(UNPROVIDED_OBJECT_MEMBER)),
                 "{branch}\n{hir}"
             );
         } else {
@@ -7974,12 +7977,12 @@ fn providers_distinguish_deep_value_chains_from_jump_tests() {
     let project = demand_fixture("providers-deep-connectives");
     for copies in [15, 16, 24] {
         let expression = format!(
-            "false && Object.getOwnPropertyNames({{x: 1}}).length > 0{}",
+            "false && UNPROVIDED_OWN_KEYS.length > 0{}",
             " && n".repeat(copies)
         );
         let value =
             format!("export function subject(n: boolean): boolean {{ return {expression}; }}");
-        let listing = listing_of(&project, &value);
+        let listing = listing_with_unprovided_object_call(&project, &value);
         assert!(
             row_of(&listing, "es:Object").is_empty(),
             "{value}\n{listing}"
@@ -7993,16 +7996,16 @@ fn providers_distinguish_deep_value_chains_from_jump_tests() {
         let test = format!(
             "export function subject(n: boolean): boolean {{ while ({expression}) {{ break; }} return false; }}"
         );
-        let listing = listing_of(&project, &test);
+        let listing = listing_with_unprovided_object_call(&project, &test);
         let object = row_of(&listing, "es:Object");
         assert!(
-            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
             "{test}\n{listing}"
         );
         let hir = prepared_c_hir(&project);
         assert!(
             hir.lines()
-                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+                .any(|line| line.contains("NTS1001") && line.contains(UNPROVIDED_OBJECT_MEMBER)),
             "{test}\n{hir}"
         );
     }
@@ -8023,17 +8026,20 @@ fn providers_keep_parenthesized_true_loops_unconditional() {
         ] {
             let header = template.replace("CONDITION", condition);
             let source = format!(
-                "export function subject(): string[] {{\n  {header} {body}\n  return Object.getOwnPropertyNames({{x: 1}});\n}}\n"
+                "export function subject(): string[] {{\n  {header} {body}\n  return UNPROVIDED_OWN_KEYS;\n}}\n"
             );
-            let listing = listing_of(&project, &source);
+            let listing = listing_with_unprovided_object_call(&project, &source);
             let object = row_of(&listing, "es:Object");
             let hir = prepared_c_hir(&project);
             if reached {
-                assert!(object.contains("getOwnPropertyNames"), "{source}{listing}");
                 assert!(
-                    hir.lines().any(
-                        |line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")
-                    ),
+                    object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
+                    "{source}{listing}"
+                );
+                assert!(
+                    hir.lines()
+                        .any(|line| line.contains("NTS1001")
+                            && line.contains(UNPROVIDED_OBJECT_MEMBER)),
                     "{source}{hir}"
                 );
             } else {
@@ -8065,19 +8071,19 @@ fn providers_follow_branches_reading_writable_pattern_bindings() {
                 flag = false;
                 const set = () => {{ flag = n > 0; }};
                 set();
-                return flag ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                return flag ? UNPROVIDED_OWN_KEYS : ['ok'];
             }}"
         );
-        let listing = listing_of(&project, &source);
+        let listing = listing_with_unprovided_object_call(&project, &source);
         let object = row_of(&listing, "es:Object");
         assert!(
-            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
             "{source}\n{listing}"
         );
         let hir = prepared_c_hir(&project);
         assert!(
             hir.lines()
-                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+                .any(|line| line.contains("NTS1001") && line.contains(UNPROVIDED_OBJECT_MEMBER)),
             "{source}\n{hir}"
         );
     }
@@ -8091,16 +8097,16 @@ fn providers_keep_arms_reached_through_catch_bindings_and_live_imports() {
     }
     let project = demand_fixture("providers-catch-and-live-import");
     let reached = |source: &str| {
-        let listing = listing_of(&project, source);
+        let listing = listing_with_unprovided_object_call(&project, source);
         let object = row_of(&listing, "es:Object");
         assert!(
-            object.contains("unavailable") && object.contains("getOwnPropertyNames"),
+            object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
             "{source}\n{listing}"
         );
         let hir = prepared_c_hir(&project);
         assert!(
             hir.lines()
-                .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+                .any(|line| line.contains("NTS1001") && line.contains(UNPROVIDED_OBJECT_MEMBER)),
             "{source}\n{hir}"
         );
     };
@@ -8114,7 +8120,7 @@ fn providers_keep_arms_reached_through_catch_bindings_and_live_imports() {
                 try {{ throw false; }} catch (flag) {{
                     if (flag === false) {{
                         {write}
-                        return flag ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                        return flag ? UNPROVIDED_OWN_KEYS : ['ok'];
                     }}
                 }}
                 return ['ok'];
@@ -8133,7 +8139,7 @@ fn providers_keep_arms_reached_through_catch_bindings_and_live_imports() {
             export function subject(n: number): string[] {{
                 if (flag === false) {{
                     set(n);
-                    return {condition} ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                    return {condition} ? UNPROVIDED_OWN_KEYS : ['ok'];
                 }}
                 return ['skip'];
             }}"
@@ -8144,7 +8150,7 @@ fn providers_keep_arms_reached_through_catch_bindings_and_live_imports() {
         export function subject(n: number): string[] {
             if (C.flag === false) {
                 C.set(n);
-                return C.flag ? Object.getOwnPropertyNames({x: 1}) : ['ok'];
+                return C.flag ? UNPROVIDED_OWN_KEYS : ['ok'];
             }
             return ['skip'];
         }",
@@ -8184,10 +8190,10 @@ fn providers_keep_folding_proved_immutable_bindings() {
         let source = format!(
             "{preamble}\nexport function subject(): string[] {{
                 {setup}
-                return {condition} ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                return {condition} ? UNPROVIDED_OWN_KEYS : ['ok'];
             }}"
         );
-        let listing = listing_of(&project, &source);
+        let listing = listing_with_unprovided_object_call(&project, &source);
         assert!(
             row_of(&listing, "es:Object").is_empty(),
             "{source}\n{listing}"
@@ -8196,7 +8202,7 @@ fn providers_keep_folding_proved_immutable_bindings() {
         assert!(
             hir.contains("func subject(")
                 && hir.contains("nothing refused")
-                && !hir.contains("getOwnPropertyNames"),
+                && !hir.contains(UNPROVIDED_OBJECT_MEMBER),
             "{source}\n{hir}"
         );
     }
@@ -8221,14 +8227,14 @@ fn providers_require_the_runtime_key_to_select_the_checked_namespace_export() {
         ("'missing'", false),
         ("choose()", false),
     ] {
-        let listing = listing_of(
+        let listing = listing_with_unprovided_object_call(
             &project,
             &format!(
                 "import * as C from './state.js';
                 function choose(): 'flag' {{ return 'flag'; }}
                 export function subject(): string[] {{
                     const key = {key} as 'flag';
-                    return C[key] ? Object.getOwnPropertyNames({{x: 1}}) : ['ok'];
+                    return C[key] ? UNPROVIDED_OWN_KEYS : ['ok'];
                 }}"
             ),
         );
@@ -8241,10 +8247,13 @@ fn providers_require_the_runtime_key_to_select_the_checked_namespace_export() {
                 "{hir}"
             );
         } else {
-            assert!(object.contains("getOwnPropertyNames"), "{listing}");
+            assert!(
+                object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
+                "{listing}"
+            );
             assert!(
                 hir.lines().any(|line| {
-                    line.contains("NTS1001") && line.contains("getOwnPropertyNames")
+                    line.contains("NTS1001") && line.contains(UNPROVIDED_OBJECT_MEMBER)
                 }),
                 "{key}\n{hir}"
             );
@@ -8264,17 +8273,18 @@ fn providers_and_lowering_agree_on_an_aliased_property_guard() {
       state.flag = false;\n\
       const alias = state;\n\
       alias.flag = n > 0;\n\
-      return state.flag ? Object.getOwnPropertyNames({x: 1}) : ['ok'];\n\
+      return state.flag ? UNPROVIDED_OWN_KEYS : ['ok'];\n\
       }";
-    let listing = listing_of(&project, source);
+    let listing = listing_with_unprovided_object_call(&project, source);
+    let object = row_of(&listing, "es:Object");
     let hir = prepared_c_hir(&project);
     assert!(
-        row_of(&listing, "es:Object").contains("getOwnPropertyNames"),
+        object.contains("unavailable") && object.contains(UNPROVIDED_OBJECT_MEMBER),
         "{listing}"
     );
     assert!(
         hir.lines()
-            .any(|line| line.contains("NTS1001") && line.contains("getOwnPropertyNames")),
+            .any(|line| line.contains("NTS1001") && line.contains(UNPROVIDED_OBJECT_MEMBER)),
         "{hir}"
     );
 }

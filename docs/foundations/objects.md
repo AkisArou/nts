@@ -89,8 +89,10 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   same bit. Its position is a fact about the layout, so every type of one shape
   agrees on it, and an object whose own type requires `k` records it too where
   a type of the same shape may lack it (`hir/presence.rs`).
-- **Not represented:** prototypes as values, property descriptors, properties
-  added at run time ([language/boundaries.md](../language/boundaries.md)).
+- Ordinary class layouts defer general prototypes as values, property
+  descriptors and new properties added at run time
+  ([language boundaries](../language/boundaries.md)). Builtin prototypes and
+  their own descriptors use the [static intrinsic representation](#static-intrinsic-objects).
   `Object.freeze`, `seal` and `preventExtensions`, `Proxy` with `Reflect`, and
   `globalThis` are in scope and deferred, each to cost nothing where a program
   does not use it (L24–L26 in [open questions](../open-questions.md)).
@@ -440,6 +442,49 @@ any object.
 - *Designed, not built:* class sets carried through fields and return values,
   splitting call sites, typed adapters.
 
+## Static intrinsic objects
+
+A program has one object per observed builtin identity, including functions
+and prototype objects. The [catalogue](builtins.md#read-only-builtin-objects)
+gives its own properties and its prototype link. A prototype's lookup ancestry
+and its internal slots are independent. `Number.prototype` carries the number
+`+0`, `String.prototype` carries the empty string, and `Array.prototype` is an
+empty array with its specified own `length`. `Map.prototype` and `Set.prototype`
+lack the collection instance slots. A builtin method inherited by an instance
+has the same identity as the corresponding property on its prototype.
+
+On C an intrinsic is an aligned, static `const` object with an immortal
+header and a read-only descriptor. LLVM gives it the same ABI and a constant
+with a significant address. On the JVM a private static final field holds
+the generated singleton with immutable state. Typed and erased references
+carry the same identity. Equality uses the address on C and LLVM, and JVM
+reference equality on the JVM. Metadata lookups can use the catalogue
+directly when the object and key are proved.
+
+An intrinsic function uses the existing callable object's uniform entry. It
+receives the actual `this` and the evaluated arguments. A method read leaves
+the receiver unbound, so a call through a stored value gets the receiver from
+the invocation, `.call`, or `.apply`, and a bare call receives `undefined`.
+The entry applies the intrinsic's receiver algorithm before the argument
+conversions that follow it. Map and Set require their internal slots, while
+Number accepts a number primitive or a receiver with the Number internal slot.
+An invalid receiver raises a catchable JavaScript `TypeError`. `new` evaluates
+the callee and arguments and uses the construction entry if present. With no
+`[[Construct]]` it raises a catchable `TypeError`. A supported entry reuses the
+provider's typed implementation after the checks required by that operation.
+
+Static intrinsic objects can be captured, stored in containers, and referenced
+weakly. Their headers never change. Counting, cycle collection and debugging
+recognize their immortal lifetime before attempting a header write. Identity
+hashing and weak-reference support keep any auxiliary state separate from
+the object. A test using the reference-counted provider exercises collection,
+closures, and strong and weak containers with an intrinsic value.
+
+Object, metadata and entry demand comes from reachable HIR. An identity-only
+use needs no property table or call adapter. A named lookup can demand a single
+property, while enumeration demands the corresponding whole key set. Ordinary
+layouts and direct call sites carry no new fields or slots for this feature.
+
 ## Dynamic values
 
 A value whose type is decided at run time (`any`, `unknown`, a union of
@@ -478,6 +523,9 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 
 ## Decisions
 
+- **Each observed builtin has one immutable object identity.** This includes
+  builtin functions, prototype objects and constructor references. Its emitted
+  metadata and call entries follow use. [Static intrinsic objects](#static-intrinsic-objects).
 - **Collection contents are proved on the last uncounted HIR revision.**
   Reference-counted preparation versions ownership entries and slots and
   prunes their unreachable bodies first. One memory analysis supplies the
