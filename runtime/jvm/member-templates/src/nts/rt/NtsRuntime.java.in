@@ -429,6 +429,14 @@ public final class NtsRuntime {
     public static double mathImul(double x, double y) { return toInt32(x) * toInt32(y); }
     public static double mathSign(double x) { return Math.signum(x); }
     public static double mathFround(double x) { return (float) x; }
+    /** The nearest half, rounded once: {@code nts_math_f16round}. */
+    public static double mathF16round(double x) {
+        double size = Math.abs(x);
+        if (!(size < 65520.0)) { return x != x ? x : Math.copySign(Double.POSITIVE_INFINITY, x); }
+        long bits = Math.max(Double.doubleToRawLongBits(size) & 0x7FF0000000000000L, 0x3F10000000000000L);
+        double step = Double.longBitsToDouble(bits) * 0x1p42;
+        return Math.copySign(size + step - step, x);
+    }
     public static double mathExpm1(double x) { return StrictMath.expm1(x); }
     public static double mathLog1p(double x) { return StrictMath.log1p(x); }
     public static boolean isInteger(double x) { return isFinite(x) && x == Math.floor(x); }

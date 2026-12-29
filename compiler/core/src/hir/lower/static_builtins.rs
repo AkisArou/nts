@@ -32,6 +32,7 @@ fn math_member(member: &str) -> Option<Intrinsic> {
         "imul" => Intrinsic::BinaryCall("nts_math_imul"),
         "sign" => Intrinsic::UnaryCall("nts_math_sign"),
         "fround" => Intrinsic::UnaryCall("nts_math_fround"),
+        "f16round" => Intrinsic::UnaryCall("nts_math_f16round"),
         "cbrt" => Intrinsic::UnaryCall("nts_math_cbrt"),
         "exp" => Intrinsic::UnaryCall("nts_math_exp"),
         "expm1" => Intrinsic::UnaryCall("nts_math_expm1"),
@@ -416,6 +417,12 @@ impl FuncBuilder<'_> {
                 return Some(Err(problem));
             }
             if self.kind_of(callee) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+                && global.name == "Error"
+                && member == "isError"
+            {
+                return Some(self.lower_is_error(id, &global, arguments));
+            }
+            if self.kind_of(callee) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
                 && global.name == "Number"
             {
                 match member.as_str() {
@@ -577,6 +584,7 @@ impl FuncBuilder<'_> {
             "clearTimeout" | "clearInterval" => {
                 return Some(self.lower_clear_timer(id, arguments));
             }
+            "queueMicrotask" => return Some(self.lower_queue_microtask(id, arguments)),
             _ => {}
         }
         // `Symbol()` and `Symbol(description)`. The one builtin here that takes

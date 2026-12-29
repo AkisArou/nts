@@ -2059,6 +2059,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_math_f16round",
+        Some(&[Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_math_fround",
         Some(&[Some(HirType::Float { bits: 64 })]),
         Some(HirType::Float { bits: 64 }),

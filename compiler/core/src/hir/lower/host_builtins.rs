@@ -369,6 +369,35 @@ impl FuncBuilder<'_> {
         ))
     }
 
+    /// `queueMicrotask(fn)`: the closure as a job of the queue promise
+    /// reactions run from, in the order the program queues them.
+    pub(super) fn lower_queue_microtask(
+        &mut self,
+        id: NodeId,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let [callback] = arguments else {
+            return Err(self.unsupported(id, "a `queueMicrotask` of other than one callback"));
+        };
+        let closure = self.lower_expression(*callback)?;
+        let Some(slot) = self.hierarchy.closure_slot.filter(|_| {
+            matches!(
+                self.values[closure.0 as usize].ty,
+                HirType::Managed(ManagedType::Object(_))
+            )
+        }) else {
+            return Err(self.unsupported(id, "a `queueMicrotask` callback that is not a function"));
+        };
+        let origin = self.origin(id);
+        let slot = self.push(OpKind::DispatchSlot(slot), HirType::NUMBER, origin.clone());
+        Ok(self.runtime_call(
+            "nts_enqueue_job",
+            vec![closure, slot],
+            HirType::Void,
+            origin,
+        ))
+    }
+
     /// `clearTimeout(id)` and `clearInterval(id)`, which are one operation.
     ///
     /// Clearing a timer that already fired is legal and does nothing, so this

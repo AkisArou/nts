@@ -213,6 +213,7 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
             },
         ),
         "JSON" => method("JSON", member, "{ a: 1 }"),
+        "Error" => method("Error", member, "new Error(\"x\")"),
         "console" => format!("console.{member}(\"x\"); return 1;"),
         "Object" if member == "assign" => {
             "const a: Record<string, number> = { a: 1 }; const b: Record<string, number> = { a: 2 }; return Object.assign(a, b);".into()
@@ -264,6 +265,7 @@ fn global_witness(name: &str, use_kind: Use) -> String {
                 format!("return {name}(1);")
             }
             "parseInt" | "parseFloat" => format!("return {name}(\"12\");"),
+            "queueMicrotask" => "queueMicrotask(() => {}); return 1;".into(),
             "setInterval" | "setTimeout" => format!("return {name}(() => {{}}, 1);"),
             "clearInterval" | "clearTimeout" => {
                 format!("const timer = setTimeout(() => {{}}, 1); {name}(timer); return timer;")

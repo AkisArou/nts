@@ -614,6 +614,35 @@ impl FuncBuilder<'_> {
         Ok((self.denoted_symbol(symbol), false))
     }
 
+    /// `Error.isError(value)`: whether `value` is an error object.
+    ///
+    /// The question is the value's own `[[ErrorData]]`, which exactly the
+    /// layouts of `Error` and its subclasses are: no prototype can be given to
+    /// another object here, so `instanceof Error` tests the same classes.
+    pub(super) fn lower_is_error(
+        &mut self,
+        id: NodeId,
+        error: &construction::CheckedGlobalReference,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let ([argument], Some(class)) = (arguments, self.provided_error_class(error)) else {
+            return Err(self.unsupported(id, "an `Error.isError` of other than one value"));
+        };
+        let value = self.lower_expecting(*argument, &HirType::Erased)?;
+        let origin = self.origin(id);
+        let value = self.erased_from(value, *argument, &origin);
+        let classes = self.classes_under(class);
+        Ok(self.push(
+            OpKind::InstanceOf {
+                value,
+                classes,
+                by_layout: false,
+            },
+            HirType::Bool,
+            origin,
+        ))
+    }
+
     pub(super) fn lower_instanceof(
         &mut self,
         id: NodeId,

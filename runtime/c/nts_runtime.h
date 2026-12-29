@@ -3906,6 +3906,7 @@ bool nts_is_safe_integer(double x);
 double nts_math_pow(double base, double exponent);
 double nts_math_sign(double x);
 double nts_math_fround(double x);
+double nts_math_f16round(double x);
 double nts_math_log(double x);
 double nts_math_log2(double x);
 double nts_math_log10(double x);

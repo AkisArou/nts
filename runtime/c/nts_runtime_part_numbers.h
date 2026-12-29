@@ -75,6 +75,27 @@ double nts_math_sign(double x) {
 /* `Math.fround`: the nearest `float`, back as a `double`. */
 double nts_math_fround(double x) { return (double)(float)x; }
 
+/* `Math.f16round`: the nearest half, back as a `double`. Adding and taking away
+ * 2^42 times `x`'s own power of two rounds it once, to even, at a half's last
+ * place: 2^(e-10), and 2^-24 for everything below 2^-14. Through a `float` it
+ * would round twice. */
+double nts_math_f16round(double x) {
+  const double size = fabs(x);
+  if (!(size < 65520.0)) {
+    return isnan(x) ? x : copysign(INFINITY, x);
+  }
+  uint64_t bits;
+  memcpy(&bits, &size, sizeof(bits));
+  bits &= UINT64_C(0x7FF0000000000000);
+  if (bits < UINT64_C(0x3F10000000000000)) {
+    bits = UINT64_C(0x3F10000000000000);
+  }
+  double step;
+  memcpy(&step, &bits, sizeof(step));
+  step *= 0x1p42;
+  return copysign(size + step - step, x);
+}
+
 double nts_math_log(double x) { return log(x); }
 double nts_math_log2(double x) { return log2(x); }
 double nts_math_log10(double x) { return log10(x); }

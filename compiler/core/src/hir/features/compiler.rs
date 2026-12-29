@@ -211,9 +211,9 @@ const ROOTS: &[Root] = &[
         uses: &[],
         statics: &[
             "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2", "abs", "acos", "asin",
-            "atan", "atan2", "cbrt", "ceil", "cos", "cosh", "exp", "expm1", "floor", "fround",
-            "hypot", "imul", "log", "log10", "log1p", "log2", "max", "min", "pow", "round", "sign",
-            "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+            "atan", "atan2", "cbrt", "ceil", "cos", "cosh", "exp", "expm1", "f16round", "floor",
+            "fround", "hypot", "imul", "log", "log10", "log1p", "log2", "max", "min", "pow",
+            "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
         ],
         instances: &[],
         limits: "No random or unlisted Math members; arities and numeric coercions are checked at the call.",
@@ -417,6 +417,14 @@ const ROOTS: &[Root] = &[
         limits: "",
     },
     Root {
+        global: "queueMicrotask",
+        library: "web",
+        uses: &[Call],
+        statics: &[],
+        instances: &[],
+        limits: "A callback that is a function; its job runs from the queue promise reactions run from.",
+    },
+    Root {
         global: "setInterval",
         library: "web",
         uses: &[Call],
@@ -521,6 +529,10 @@ pub fn compiler_providers() -> Vec<CompilerProvider> {
                     .map(|name| format!("prototype.{name}"))
             })
             .collect();
+        // A static of `Error` itself, which the other constructors inherit.
+        if name == "Error" {
+            members.push("isError".to_owned());
+        }
         members.sort();
         providers.push(CompilerProvider {
             feature: format!("es:{name}"), global: name, kind: ProviderKind::Compiler,
@@ -582,6 +594,7 @@ mod tests {
                 "isNaN",
                 "parseFloat",
                 "parseInt",
+                "queueMicrotask",
                 "setInterval",
                 "setTimeout",
                 "undefined",
