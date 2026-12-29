@@ -503,6 +503,7 @@ impl FuncBuilder<'_> {
         }
         let read = self.read_element(walk, source, at, origin)?;
         if filling.takes_pairs() {
+            self.stop_a_widened_value(filling, &read, written[1]);
             return Ok(read
                 .into_iter()
                 .zip(written)
@@ -515,6 +516,25 @@ impl FuncBuilder<'_> {
         let [member, _] = filling.halves();
         let built = self.pair_of(sequence, member, pair)?;
         Ok(vec![self.erased(built, Absent::Impossible, origin)])
+    }
+
+    /// Copying a `Map` whose value a wider alias wrote, which its view's type
+    /// does not say. The tag test is the contents proof's to answer, and is
+    /// gone where it proves the source's values.
+    fn stop_a_widened_value(
+        &mut self,
+        filling: Filling<'_>,
+        halves: &[ValueId],
+        written: Option<TypeId>,
+    ) {
+        let Some(&value) = halves.last() else {
+            return;
+        };
+        let op = &self.values[value.0 as usize];
+        if let OpKind::Unerase { value: read, .. } = op.kind {
+            let want = op.ty.clone();
+            super::claimed_reads::stop_a_lie(self, filling.at, read, written, &want);
+        }
     }
 
     /// The one insertion, of a key and a value or of a member.

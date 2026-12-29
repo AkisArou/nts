@@ -29,6 +29,10 @@
 //!   words Wasm's own unerase uses: the program's own promise failed, as an
 //!   index its `!` promised was in range does.
 //!
+//! A `const` bound to such a read, and asked whether it is there, holds the
+//! read itself, so each use of the name is one of these ([`holds_a_claim`]):
+//! `const n = counts[w]; if (n === undefined) ...`.
+//!
 //! In every arm a tag other than the claimed one, `undefined` or `null`
 //! declines: the types said number, so anything else is a lie the program
 //! told, and no conversion reproduces what JavaScript does with it (`+` would
@@ -136,40 +140,63 @@ fn checked_family_payload(
     want: HirType,
     what: &str,
 ) -> Result<ValueId, Diagnostic> {
-    let held = tag_of(builder, at, read);
     let wanted_tag = tags::of_representation(&want).ok_or_else(|| {
         builder.unsupported(
             at,
             "a claimed read whose representation has no single runtime tag",
         )
     })?;
-    let mut matches = compare(builder, at, held, BinOp::Eq, wanted_tag);
+    stop_unless_carried(builder, at, read, (&[wanted_tag], Some(schema), &want), what);
+    builder.materialize(at, &want)?;
+    Ok(builder.push(OpKind::unerase(read), want, builder.origin(at)))
+}
+
+/// Stop by name where the erased `read` does not carry what `want` holds, a
+/// type `schema` states: one of `accepted`'s tags, or an absence `schema`
+/// declares and a pointer can hold -- either, where no type is in hand to say
+/// which.
+fn stop_unless_carried(
+    builder: &mut FuncBuilder<'_>,
+    at: NodeId,
+    read: ValueId,
+    (accepted, schema, want): (&[u32], Option<super::TypeId>, &HirType),
+    what: &str,
+) {
+    let mut allowed = accepted.to_vec();
     // Pointer storage can represent one declared absence. Keep that same
     // source contract at its checked read, never accepting other payload tags.
     if want.is_managed() {
-        let members = match &builder.snapshot.types[schema.0 as usize].kind {
-            super::TypeKind::Union(members) => members.clone(),
-            _ => Vec::new(),
-        };
-        for member in members {
-            if let Some(absence) = super::absence_of_member(builder.snapshot, member) {
-                let tag = match absence {
-                    super::Absence::Null => tags::NULL,
-                    super::Absence::Undefined => tags::UNDEFINED,
-                };
-                let absent = compare(builder, at, held, BinOp::Eq, tag);
-                matches = builder.push(
-                    OpKind::Binary {
-                        op: BinOp::BitOr,
-                        lhs: matches,
-                        rhs: absent,
-                    },
-                    HirType::Bool,
-                    builder.origin(at),
-                );
+        match schema.map(|ty| &builder.snapshot.types[ty.0 as usize].kind) {
+            Some(super::TypeKind::Union(members)) => {
+                allowed.extend(members.iter().filter_map(|&member| {
+                    super::absence_of_member(builder.snapshot, member).map(|absence| match absence {
+                        super::Absence::Null => tags::NULL,
+                        super::Absence::Undefined => tags::UNDEFINED,
+                    })
+                }));
             }
+            Some(_) => {}
+            None => allowed.extend([tags::NULL, tags::UNDEFINED]),
         }
     }
+    let held = tag_of(builder, at, read);
+    let mut matches: Option<ValueId> = None;
+    for tag in allowed {
+        let is = compare(builder, at, held, BinOp::Eq, tag);
+        matches = Some(match matches {
+            None => is,
+            Some(matches) => builder.push(
+                OpKind::Binary {
+                    op: BinOp::BitOr,
+                    lhs: matches,
+                    rhs: is,
+                },
+                HirType::Bool,
+                builder.origin(at),
+            ),
+        });
+    }
+    let Some(matches) = matches else { return };
     let reject = builder.push(
         OpKind::Unary {
             op: super::UnOp::Not,
@@ -179,8 +206,26 @@ fn checked_family_payload(
         builder.origin(at),
     );
     super::assertions::decline_when(builder, at, reject, what);
-    builder.materialize(at, &want)?;
-    Ok(builder.push(OpKind::unerase(read), want, builder.origin(at)))
+}
+
+/// Stop by name where the erased `read`, about to be stored as a `want` that
+/// `schema` states, carries another kind of value.
+///
+/// For a store whose readers take the stated type's word: a `Map`'s value,
+/// which `get` hands back at that type, and a promise's, which its reactions
+/// do. A walk's read keeps the run-time type instead ([`crate::hir::claims`]).
+pub(super) fn stop_a_lie(
+    builder: &mut FuncBuilder<'_>,
+    at: NodeId,
+    read: ValueId,
+    schema: Option<super::TypeId>,
+    want: &HirType,
+) {
+    let Some(tag) = crate::hir::claims::claimed_tag(want) else {
+        return;
+    };
+    let accepted = crate::hir::claims::accepted(tag);
+    stop_unless_carried(builder, at, read, (accepted, schema, want), declined(tag));
 }
 
 /// Whether `node` is a claimed read whose consumer asks only whether it is
@@ -234,8 +279,60 @@ fn claimed(builder: &FuncBuilder<'_>, read: NodeId) -> bool {
                     .iter()
                     .any(|part| builder.kind_of(*part) == Some(syntax::QUESTION_DOT_TOKEN))
         }
+        Some(syntax::IDENTIFIER) => builder
+            .node(read)
+            .symbol
+            .is_some_and(|symbol| names_a_claim(builder, symbol)),
         _ => false,
     }
+}
+
+/// Whether `symbol` is a `const` that holds a claimed read as it came
+/// ([`holds_a_claim`]), so that reading its name is reading the claim.
+pub(super) fn names_a_claim(
+    builder: &FuncBuilder<'_>,
+    symbol: nts_semantic_schema::SymbolId,
+) -> bool {
+    matches!(
+        builder.snapshot.symbols[symbol.0 as usize].declarations[..],
+        [declaration] if holds_a_claim(builder, declaration)
+    )
+}
+
+/// Whether `declaration` is `const held = rec[k]` and the program asks `held`
+/// whether it is there. The name holds the value the read answered, absence
+/// included, and each use of it is a use of the read.
+///
+/// Within one function: a closure keeps a capture at the type the checker
+/// gives the name.
+pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> bool {
+    if builder.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION)
+        || builder.declaration_kind(declaration) != nts_semantic_schema::VariableKind::Const
+    {
+        return false;
+    }
+    let Some([Some(name), _, _, Some(initializer)]) = builder.child_slots::<4>(declaration) else {
+        return false;
+    };
+    let initializer = builder.through_parentheses(initializer);
+    let Some(symbol) = builder.node(name).symbol else {
+        return false;
+    };
+    if builder.kind_of(name) != Some(syntax::IDENTIFIER)
+        || builder.kind_of(initializer) == Some(syntax::IDENTIFIER)
+        || !claimed(builder, initializer)
+    {
+        return false;
+    }
+    let owner = super::closed_calls::enclosing_function(builder, declaration);
+    let mentions = builder.snapshot.mentions_of(symbol);
+    owner.is_some()
+        && mentions
+            .iter()
+            .all(|&at| super::closed_calls::enclosing_function(builder, at) == owner)
+        && mentions
+            .iter()
+            .any(|&at| at != name && at != declaration && use_of(builder, at) == Use::Asks)
 }
 
 /// The tag a read at `at` must carry and the stop's words, where its type is
@@ -279,6 +376,8 @@ fn use_of(builder: &FuncBuilder<'_>, node: NodeId) -> Use {
             _ => Use::Numeric,
         },
         Some(syntax::POSTFIX_UNARY_EXPRESSION) => Use::Numeric,
+        // Held as it came, for the name's own uses to take.
+        Some(syntax::VARIABLE_DECLARATION) if holds_a_claim(builder, parent) => Use::Asks,
         // The condition, which is tested for truthiness and nothing else.
         Some(syntax::IF_STATEMENT | syntax::WHILE_STATEMENT | syntax::CONDITIONAL_EXPRESSION)
             if parts.first() == Some(&at) =>

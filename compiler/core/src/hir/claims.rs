@@ -110,7 +110,7 @@ pub(crate) fn claimed_tag(ty: &HirType) -> Option<u32> {
 /// whatever `typeof` says of it: a function type's own layout (a signature's)
 /// is typed as an object and holds a closure, so the two tags are one claim.
 /// Which class the header names is not a tag's question.
-fn accepted(tag: u32) -> &'static [u32] {
+pub(crate) fn accepted(tag: u32) -> &'static [u32] {
     match tag {
         tags::OBJECT | tags::FUNCTION => &[tags::OBJECT, tags::FUNCTION],
         tags::NUMBER => &[tags::NUMBER],

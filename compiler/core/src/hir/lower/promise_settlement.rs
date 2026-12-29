@@ -611,10 +611,15 @@ impl FuncBuilder<'_> {
             // Neither a promise nor a thenable, so what the union has left: a
             // value of the payload.
             let value = match &result.payload {
-                HirType::Void => value,
-                payload => self.push(OpKind::unerase(value), payload.clone(), origin.clone()),
+                HirType::Void => None,
+                payload => {
+                    // Through a wider view of the resolving function anything
+                    // may arrive, and the reactions take the payload's word.
+                    super::claimed_reads::stop_a_lie(self, id, value, None, payload);
+                    Some(self.push(OpKind::unerase(value), payload.clone(), origin.clone()))
+                }
             };
-            self.fulfil(id, result, Some(value))?;
+            self.fulfil(id, result, value)?;
         }
         self.terminate(Terminator::Jump {
             target: join,

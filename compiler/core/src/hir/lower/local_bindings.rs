@@ -1,6 +1,7 @@
 //! Lower local declarations and identifier reads, including evolved types and declaration/initializer facts.
 
 use super::absence::{Absence, absence_of_member};
+use super::claimed_reads;
 use super::snapshot_queries::binding_parents;
 use super::{
     Diagnostic, FuncBuilder, HirType, Layout, ManagedType, NodeId, OpKind, PatternScope, Place,
@@ -242,7 +243,14 @@ impl FuncBuilder<'_> {
                 .get(&symbol.0)
                 .cloned()
                 .or_else(|| self.type_of(name))
-                .or_else(|| self.evolving_storage(symbol.0));
+                .or_else(|| self.evolving_storage(symbol.0))
+                .map(|declared| {
+                    if claimed_reads::holds_a_claim(self, declaration) {
+                        HirType::Erased
+                    } else {
+                        declared
+                    }
+                });
             let value = self.coerce_declared(
                 value,
                 declared.clone(),
@@ -889,6 +897,21 @@ impl FuncBuilder<'_> {
         self.snapshot.symbols.get(at as usize)
     }
 
+    /// The value a local name holds, read at `id`.
+    fn narrowed_name(
+        &mut self,
+        id: NodeId,
+        symbol: nts_semantic_schema::SymbolId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.values[value.0 as usize].ty == HirType::Erased
+            && claimed_reads::names_a_claim(self, symbol)
+        {
+            return claimed_reads::narrowed(self, id, value);
+        }
+        self.narrowed(id, value)
+    }
+
     pub(super) fn lower_identifier(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         self.check_value_identity(id)?;
         if let Some(symbol) = self.node(id).symbol
@@ -910,7 +933,7 @@ impl FuncBuilder<'_> {
             // A name something captured *and* writes to is bound to its cell,
             // so reading it is a load rather than the binding itself.
             let value = self.read_cell(symbol.0, value, id)?.unwrap_or(value);
-            return self.narrowed(id, value);
+            return self.narrowed_name(id, symbol, value);
         }
         let origin = self.origin(id);
         match self.builtin_binding_at(id) {
@@ -1104,7 +1127,7 @@ impl FuncBuilder<'_> {
         self.check_value_identity(id)?;
         if let Some(value) = self.lookup_binding(symbol.0) {
             let value = self.read_cell(symbol.0, value, id)?.unwrap_or(value);
-            return self.narrowed(id, value);
+            return self.narrowed_name(id, symbol, value);
         }
         // An imported name, resolved to what it imports. Below the local
         // lookup because an import binds nothing a function body can shadow.
