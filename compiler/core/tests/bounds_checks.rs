@@ -106,6 +106,26 @@ fn an_arbitrary_index_keeps_its_check() {
 }
 
 #[test]
+fn a_length_read_before_the_array_shrank_proves_nothing() {
+    let prepared = prepared("a-length-read-before-the-array-shrank");
+    // `const n = xs.length`, then a loop guarded by `n` that pops: the guard
+    // holds where the element is gone, and an unchecked read would answer what
+    // the buffer still holds.
+    for shrinks in ["whileItShrinks", "whileACallShrinksIt"] {
+        let kept = func(&prepared, shrinks)
+            .values
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::ArrayGet { checked: true, .. }))
+            .count();
+        assert_eq!(kept, 1, "{shrinks}");
+    }
+    // The same loop where the array keeps its length from the read on.
+    for keeps in ["afterItShrank", "whileAnotherCallRuns", "readAgainEachTurn"] {
+        assert!(all_unchecked(func(&prepared, keeps)), "{keeps}");
+    }
+}
+
+#[test]
 fn the_report_counts_what_was_removed_and_what_remains() {
     let prepared = prepared("arrays");
     // Eight checks remain across the fixture, and each is a place there is no

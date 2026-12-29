@@ -126,21 +126,18 @@ fn the_walk_allocates_nothing() {
     }
 }
 
-/// The table parameter is still refused, and by count.
+/// The table parameter is the receiver, so naming it refuses nothing.
 #[test]
-fn the_table_parameter_is_refused() {
-    let lowered = lowered("unsupported");
-    let reasons: Vec<&str> = lowered
-        .diagnostics
-        .iter()
-        .map(|diagnostic| diagnostic.message.as_str())
-        .collect();
+fn the_table_parameter_is_the_receiver() {
+    let lowered = lowered("callbacks-taking-the-collection");
     assert!(
-        reasons.iter().any(|reason| {
-            reason.contains("callback taking 3 parameters")
-                && reason.contains("the value and the key")
-        }),
-        "the refusal names what a table callback may take: {reasons:?}",
+        lowered
+            .program
+            .funcs
+            .iter()
+            .any(|func| func.name == "tables"),
+        "`tables` lowers: {:?}",
+        lowered.diagnostics,
     );
 }
 

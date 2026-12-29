@@ -27,6 +27,7 @@
 //! completes the array ([`super::fills_every_slot`], [`super::sets_length`]).
 
 mod holey;
+pub(super) mod values;
 mod views;
 
 pub(super) use holey::{DENSE, HOLE_IS, HOLE_READ, HOLES_FILLED, KEEPS_HOLES, settle};

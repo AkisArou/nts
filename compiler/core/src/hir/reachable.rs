@@ -214,8 +214,8 @@ fn methods_of(layout: &super::Layout) -> impl Iterator<Item = &str> {
     layout.methods.values().map(String::as_str)
 }
 
-/// Whether an operation hands the runtime an erased value to print, which can
-/// call the `toString` of every layout ([`super::Printed::By`]).
+/// Whether an operation hands the runtime an erased value to print, or the
+/// array whose elements it prints, which can call the `toString` of every layout ([`super::Printed::By`]).
 ///
 /// [`callback_layouts`] follows an argument back through its erasure to the
 /// layouts it can be, which is how `String(o)` on a typed object keeps that
@@ -234,11 +234,14 @@ fn prints_through_an_erasure(func: &Func, kind: &OpKind) -> bool {
     else {
         return false;
     };
-    name == "nts_value_to_string"
-        && args.iter().any(|arg| {
-            super::carried_values(func, *arg)
-                .any(|value| func.values[value.0 as usize].ty == super::HirType::Erased)
-        })
+    // `join` takes the array itself, whose elements' type can be an interface:
+    // that names no layout either.
+    name == "nts_array_join_any"
+        || name == "nts_value_to_string"
+            && args.iter().any(|arg| {
+                super::carried_values(func, *arg)
+                    .any(|value| func.values[value.0 as usize].ty == super::HirType::Erased)
+            })
 }
 
 /// The printers the walk has reached, and the layouts whose printers wait.

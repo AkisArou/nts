@@ -656,6 +656,7 @@ pub fn refuses(helper: &str) -> bool {
             | "nts_str_concat_slice"
             | "nts_str_append_json_quoted"
             | "nts_str_concat_json_quoted"
+            | "nts_array_join_any"
             | "nts_array_join_num_bounded"
             | "nts_array_join_str_bounded"
             | "nts_view_join_bounded"

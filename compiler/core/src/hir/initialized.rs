@@ -232,6 +232,17 @@ fn stores_every_iteration(
         })
 }
 
+/// Whether every slot anything reads of the array `func` allocates at `array`
+/// has been written, so no hole of it is ever seen: nothing but `func`'s own
+/// reads and stores names it, and `reads` proves each of its reads.
+pub(super) fn never_reads_a_hole(func: &Func, reads: &Reads, array: ValueId) -> bool {
+    let readers = super::ArrayReaders::new();
+    local_writers(func, &readers, array)
+        && readers.readers(func, array).iter().all(|&reader| {
+            !matches!(func.value(reader).kind, OpKind::ArrayGet { .. }) || reads.contains(reader)
+        })
+}
+
 /// A checker element type and a previous store cannot close an alias that may
 /// delete a slot or shrink the array. Reuse the existing confinement predicate.
 ///

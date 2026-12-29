@@ -32,13 +32,9 @@
 // # What this is not
 //
 // **A hole is absent, not present-and-`undefined`.** `1 in [1, , 3]` is
-// `false`, `Object.keys` gives `["0", "2"]`, and `forEach`, `map` and `join`
-// all skip it. This stores a value at that index, so every one of those would
-// disagree with node — and each of them refuses today, which is measured
-// rather than assumed.
-// `tests/refusals/a-hole-is-absent-not-undefined` pins those
-// refusals, because a correct rule standing behind a guard nobody put there
-// for it is how this goes wrong silently later.
+// `false`, and `forEach` and `map` pass over it. This fixture asks only what
+// reading one answers; `tests/programs/holes-in-an-array-of-erased-elements`
+// asks what tells it from an element.
 
 const trailing = [1, , 3];
 

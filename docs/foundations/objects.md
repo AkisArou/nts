@@ -159,7 +159,10 @@ already and applies the permutation by cycles without another snapshot.
   is removed where the index's range lies below the array's least length, or
   where the same array's length guards the index:
   `for (i = 0; i < xs.length; i++)`, a relation rather than a range. Any call
-  that can run code ends such a relation. An unproved check is one unsigned
+  that can run code ends such a relation. A length read before the guard still
+  bounds the index where nothing on the way from that read may have made an
+  array shorter, by a whole-program summary of what each function and method
+  can reach (`hir::stale_lengths`). An unproved check is one unsigned
   compare and a branch, inline.
 - **Where checks go** (decided, not built). One analysis in `compiler/core`
   places every check, so every backend gets the same answer instead of
@@ -219,8 +222,9 @@ not have, which read as `undefined`, which `forEach`, `some`, `every`,
 `filter` and a seeded `reduce` skip, and which `slice` and `concat` keep. An
 array of references (`string[]`, `C[]`, `(C | undefined)[]`) marks each with
 one immortal sentinel, `NTS_ARRAY_HOLE`, distinct from a stored `undefined`
-(the null pointer), and sets `NTS_ARRAY_HOLEY` in the array's header. Every
-other element kind still stops by name where it would grow by `length`.
+(the null pointer), and sets `NTS_ARRAY_HOLEY` in the array's header. An array
+of erased values marks its own ([below](#holes-in-an-array-of-erased-values)).
+Every other element kind still stops by name where it would grow by `length`.
 
 **Packed and holey, by proof** (`hir::holes::holey`). An element type is
 *holey* where a growth by `length` not proved to shrink (a constant 0 is
@@ -262,6 +266,50 @@ Storing through a covariant array alias (a `Sub[]` seen as a `Base[]`) is
 decided: an array's narrow storage will need a proof that every writer stores
 the narrow type, as a `Map`'s and a `Set`'s contents do
 ([types](../language/types.md#decisions)).
+
+#### Holes in an array of erased values
+
+A slot of an `unknown[]` or a `(number | string)[]` is a tagged value, which has
+room for `undefined`, so its hole needs no stop at a read: it is an `undefined`
+whose payload is `NTS_ARRAY_HOLE` (on the JVM, the null slot nothing was stored
+in). Everything that asks the tag reads it as `undefined`. An elision and
+`new Array(n)` make holes as growth by `length` does. A program that makes none
+compiles as if they did not exist (`hir::holes::values`); in one that does:
+
+| Where | What a hole does |
+| --- | --- |
+| an element read, `at`, `pop`, `shift`, `find`, `includes`, `join` | is `undefined`; the mark is dropped, so storing what was read stores an element |
+| `i in xs`, `Object.hasOwn(xs, i)`, `indexOf`, `lastIndexOf` | is not there |
+| `forEach`, `some`, `every`, `filter`, `reduce` | is skipped; a `reduce` with no seed whose first element is one stops by name |
+| `map` | is skipped, and is a hole in the result; stops by name where the result's elements are not erased |
+| `slice`, `concat`, `splice`, `reverse` | stays a hole |
+| a spread, `Array.from`, a rest, `toReversed` | becomes `undefined` |
+| `sort`, `toSorted` | stops by name |
+
+### Arrays under two element types
+
+TypeScript lets one array be a `number[]` and an `unknown[]`, and a write
+through either name reaches the other, so nothing is copied. The array has one
+kind of slot, chosen for the whole program (`hir::widened_arrays`): every value,
+parameter, result, binding, field and element an array flows through is joined
+into one class, and a class named both ways holds tagged values. A class with
+one name for its slots compiles as if the other did not exist, so an ordinary
+`number[]` is always an array of doubles.
+
+In a class that holds values, a store through the narrow name tags what it
+stores, and a read through it is a claim, as a `Map` walk's is
+([types](../language/types.md#decisions)): `typeof`, a comparison with
+`undefined` or `null`, a conversion to text and a use that takes any value read
+the slot as it is; arithmetic reads `undefined` as `NaN`; every other use tests
+the tag and stops by name. A module's `number` or `boolean` that stores a claim
+is erased too, so what it stored reads back the same.
+
+Refused at the place one name becomes the other: an array whose slots the
+program does not choose (an exported function's parameter, one a C function
+reads); one sorted by a comparator through its narrow name; one whose element
+a `??`, a `?.` or a default takes as never absent; and any pair but numbers
+or booleans with tagged values, since a reference's slot does not say which
+absence it holds.
 
 ### Typed arrays
 
@@ -409,6 +457,10 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
   only where a growth by `length` reaches it or an element type an array of
   it is seen as, as V8's packed and holey elements kinds ([Holes](#holes);
   [log](../records/notebooks/decisions-log.md#holes-in-an-array-of-references-12-21)).
+- **An array of numbers or booleans that is also an array of any value holds
+  tagged values, by class:** the storage is chosen after every alias is seen,
+  so arrays with one element type pay nothing
+  ([Arrays under two element types](#arrays-under-two-element-types)).
 - **A typed-array subclass is its own class** with the view's
   representation: its own descriptor, a view test that reads the descriptor's
   kind, the view made with its class, and species through the receiver's

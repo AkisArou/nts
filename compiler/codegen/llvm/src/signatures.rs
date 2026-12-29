@@ -158,6 +158,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_array_at_bool",
+        returns: "{ i32, i64 }",
+        params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_array_at_element",
         returns: "{ i32, i64 }",
         params: &["ptr", "double", "i32"],
@@ -170,6 +176,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_at_optional",
+        returns: "{ i32, i64 }",
+        params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_array_at_ref",
         returns: "ptr",
         params: &["ptr", "double"],
@@ -179,10 +191,16 @@ pub const SIGNATURES: &[Signature] = &[
         name: "nts_array_at_value",
         returns: "{ i32, i64 }",
         params: &["ptr", "double"],
-        attributes: &["nounwind", "willreturn", "memory(read)"],
+        attributes: &[],
     },
     Signature {
         name: "nts_array_concat",
+        returns: "ptr",
+        params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_concat_bool",
         returns: "ptr",
         params: &["ptr", "ptr"],
         attributes: &[],
@@ -212,6 +230,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_dense_value",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_element",
         returns: "{ i32, i64 }",
         params: &["i32", "i64", "double", "i32"],
@@ -224,6 +248,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_extend_bool",
+        returns: "void",
+        params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_extend_foreign",
         returns: "void",
         params: &["ptr", "ptr"],
@@ -231,6 +261,12 @@ pub const SIGNATURES: &[Signature] = &[
     },
     Signature {
         name: "nts_array_extend_ref",
+        returns: "void",
+        params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_extend_value",
         returns: "void",
         params: &["ptr", "ptr"],
         attributes: &[],
@@ -272,6 +308,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_fill_value",
+        returns: "ptr",
+        params: &["ptr", "i32", "i64"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_from_handles",
         returns: "ptr",
         params: &["ptr", "i32", "ptr"],
@@ -284,9 +326,27 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_has_index_value",
+        returns: "zeroext i1",
+        params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_hole_at_value",
+        returns: "zeroext i1",
+        params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_array_hole_checked",
         returns: "ptr",
         params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_hole_checked_value",
+        returns: "void",
+        params: &["ptr", "double"],
         attributes: &[],
     },
     Signature {
@@ -296,9 +356,21 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_array_hole_put_value",
+        returns: "void",
+        params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_hole_read",
         returns: "ptr",
         params: &["ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_hole_read_value",
+        returns: "{ i32, i64 }",
+        params: &["i32", "i64"],
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
@@ -314,9 +386,27 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_holes_filled_value",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_holes_made_value",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_includes",
         returns: "zeroext i1",
         params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_includes_bool",
+        returns: "zeroext i1",
+        params: &["ptr", "i1 zeroext"],
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
@@ -338,9 +428,21 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_array_includes_value",
+        returns: "zeroext i1",
+        params: &["ptr", "i32", "i64"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_array_index_of",
         returns: "double",
         params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_index_of_bool",
+        returns: "double",
+        params: &["ptr", "i1 zeroext"],
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
@@ -360,6 +462,18 @@ pub const SIGNATURES: &[Signature] = &[
         returns: "double",
         params: &["ptr", "i32", "i64"],
         attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_index_of_value",
+        returns: "double",
+        params: &["ptr", "i32", "i64"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_join_any",
+        returns: "ptr",
+        params: &["ptr", "ptr"],
+        attributes: &[],
     },
     Signature {
         name: "nts_array_join_num",
@@ -395,6 +509,30 @@ pub const SIGNATURES: &[Signature] = &[
         name: "nts_array_last_index_of",
         returns: "double",
         params: &["ptr", "double"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_last_index_of_bool",
+        returns: "double",
+        params: &["ptr", "i1 zeroext"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_last_index_of_ref",
+        returns: "double",
+        params: &["ptr", "ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_last_index_of_str",
+        returns: "double",
+        params: &["ptr", "ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_array_last_index_of_value",
+        returns: "double",
+        params: &["ptr", "i32", "i64"],
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
@@ -446,8 +584,44 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_open",
+        returns: "double",
+        params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_open_bool",
+        returns: "double",
+        params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_open_ref",
+        returns: "double",
+        params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_open_value",
+        returns: "double",
+        params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_pop",
         returns: "double",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_pop_bool",
+        returns: "{ i32, i64 }",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_pop_optional",
+        returns: "{ i32, i64 }",
         params: &["ptr"],
         attributes: &[],
     },
@@ -467,6 +641,12 @@ pub const SIGNATURES: &[Signature] = &[
         name: "nts_array_push",
         returns: "double",
         params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_push_bool",
+        returns: "double",
+        params: &["ptr", "i1 zeroext"],
         attributes: &[],
     },
     Signature {
@@ -506,7 +686,19 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_reverse_bool",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_reverse_ref",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_reverse_value",
         returns: "ptr",
         params: &["ptr"],
         attributes: &[],
@@ -542,6 +734,18 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_shift_bool",
+        returns: "{ i32, i64 }",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_shift_optional",
+        returns: "{ i32, i64 }",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_shift_ref",
         returns: "ptr",
         params: &["ptr"],
@@ -555,6 +759,12 @@ pub const SIGNATURES: &[Signature] = &[
     },
     Signature {
         name: "nts_array_slice",
+        returns: "ptr",
+        params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_slice_bool",
         returns: "ptr",
         params: &["ptr", "double", "double"],
         attributes: &[],
@@ -590,13 +800,31 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_sort_writeback_value",
+        returns: "void",
+        params: &["ptr", "ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_splice",
         returns: "ptr",
         params: &["ptr", "double", "double"],
         attributes: &[],
     },
     Signature {
+        name: "nts_array_splice_bool",
+        returns: "ptr",
+        params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_splice_ref",
+        returns: "ptr",
+        params: &["ptr", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_splice_value",
         returns: "ptr",
         params: &["ptr", "double", "double"],
         attributes: &[],
@@ -620,9 +848,21 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_unshift_bool",
+        returns: "double",
+        params: &["ptr", "i1 zeroext"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_unshift_ref",
         returns: "double",
         params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_unshift_value",
+        returns: "double",
+        params: &["ptr", "i32", "i64"],
         attributes: &[],
     },
     Signature {

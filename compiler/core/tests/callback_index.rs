@@ -182,19 +182,24 @@ fn reduce_still_binds_its_accumulator_first() {
     );
 }
 
-/// The array parameter is still refused, and the message says how many.
+/// The array parameter is the receiver, read inside the loop: the walk
+/// allocates what the control's, which names no such parameter, allocates.
 #[test]
-fn the_array_parameter_is_refused_by_count() {
-    let lowered = lowered("unsupported");
-    let reasons: Vec<&str> = lowered
-        .diagnostics
-        .iter()
-        .map(|diagnostic| diagnostic.message.as_str())
-        .collect();
-    assert!(
-        reasons.iter().any(|reason| {
-            reason.contains("callback taking 3 parameters") && reason.contains("may take")
-        }),
-        "the refusal counts rather than naming the feature: {reasons:?}",
-    );
+fn the_array_parameter_is_the_receiver() {
+    let allocated = |program: &str| {
+        let lowered = lowered(program);
+        let function = func(&lowered, "totals");
+        let count = |wanted: fn(&OpKind) -> bool| {
+            function.values.iter().filter(|op| wanted(&op.kind)).count()
+        };
+        [
+            count(|kind| matches!(kind, OpKind::ArrayNew { .. })),
+            count(|kind| matches!(kind, OpKind::ObjectNew { .. })),
+            count(|kind| matches!(kind, OpKind::ClosureStatic)),
+        ]
+    };
+    let walked = allocated("callbacks-taking-the-collection");
+    assert_eq!(walked[0], 1, "the array, and no second one");
+    assert_eq!(walked[2], 0, "no closure");
+    assert_eq!(walked, allocated("callbacks-taking-the-collection-control"));
 }

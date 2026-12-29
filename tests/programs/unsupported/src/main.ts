@@ -176,45 +176,6 @@ export function keysOfAnOptional(n: number): number {
   return Object.keys(sparse).length;
 }
 
-// The **array** parameter of a callback, which is the third every one of these
-// may take.
-//
-// The element and the index are bound now; the receiver is not. Handing the
-// array to the body would let it be stored somewhere the loop cannot see, and
-// the loop is what proves the array does not escape — which is what keeps
-// `map` and `filter` free of an allocation for the receiver and lets the
-// bounds check on every `ArrayGet` be removed.
-//
-// So this is refused rather than bound, and the message says how many the
-// callback took and how many it may take rather than naming the feature.
-export function callbackTakingTheArray(n: number): number {
-  const values = [n, n + 1];
-  let total = 0;
-  values.forEach((value, at, all) => {
-    total = total + value * at + all.length;
-  });
-  return total;
-}
-
-// The **table** parameter of a `Map` or `Set` `forEach`, which is the third the
-// callback may take.
-//
-// The value and the key are bound; the table is not, for the reason the array's
-// third parameter is refused: handing the receiver to the body lets it be
-// stored where the loop cannot see, and the loop is what proves it does not
-// escape. A `Map` has a second reason -- mutating it during a walk changes what
-// the cursor is walking, and the entry order after an insert is a question this
-// compiler would have to answer the same way node does.
-export function tableForEachTakingTheTable(n: number): number {
-  const scores = new Map<number, number>();
-  scores.set(1, n);
-  let total = 0;
-  scores.forEach((value, key, all) => {
-    total = total + value * key + all.size;
-  });
-  return total;
-}
-
 // An **ambient** class's overloaded method. Two declarations, neither with a
 // body, and no implementation beside them — which is legal TypeScript and the
 // one shape that separates an overload signature from a method whose code this

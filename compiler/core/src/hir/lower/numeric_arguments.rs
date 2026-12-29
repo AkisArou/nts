@@ -297,7 +297,7 @@ impl FuncBuilder<'_> {
         Ok(Width::Conditional { value, present })
     }
 
-    fn builtin_raw_argument(
+    pub(super) fn builtin_raw_argument(
         &mut self,
         source: NodeId,
         raw_absence: bool,

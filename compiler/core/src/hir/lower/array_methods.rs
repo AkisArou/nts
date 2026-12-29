@@ -3,66 +3,12 @@
 use super::{
     Absent, ArrayFill, BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType,
     MethodsOf, NodeId, NumericBuiltin, OpKind, Origin, Step, Terminator, TypeKind, UnOp, ValueId,
-    access, claimed_reads, describe, iteration_method, numeric_array_method, property_keys, syntax,
+    access, claimed_reads, describe, iteration_method, property_keys, syntax,
 };
+use crate::hir::array_helpers::{self, ArrayOp, Slots};
 
 /// An Objective-C property: its declaration, and the selectors that read and
 /// write it. `setter` is `None` for a `readonly` one.
-/// Whether an array's elements are counted -- a managed reference, or a
-/// counted foreign object (`NTS_ARRAY_FOREIGN`) -- so that the runtime helpers
-/// which move elements (`push`, `pop`, `shift`, `splice`, `reverse`) are the
-/// `_ref` ones, a move changing no count.
-pub(super) fn holds_counted(element: &HirType) -> bool {
-    matches!(element, HirType::Managed(_)) || element.counting().is_some()
-}
-
-/// A runtime helper that duplicates or drops an array's counted elements.
-#[derive(Clone, Copy)]
-pub(super) enum Counts {
-    At,
-    Slice,
-    Concat,
-    Extend,
-    Fill,
-    SetLength,
-}
-
-/// The helper that performs `op` on an array of counted elements: the `_ref`
-/// one for managed references, the `_foreign` one -- counting through the
-/// family's `NtsFamilyOps` -- for foreign objects. One answer for every site
-/// that duplicates or drops an element, so the two families cannot be told
-/// apart differently in two places.
-pub(super) fn counted_helper(element: &HirType, op: Counts) -> &'static str {
-    let foreign = !matches!(element, HirType::Managed(_)) && element.counting().is_some();
-    match (op, foreign) {
-        (Counts::At, false) => "nts_array_at_ref",
-        (Counts::At, true) => "nts_array_at_foreign",
-        (Counts::Slice, false) => "nts_array_slice_ref",
-        (Counts::Slice, true) => "nts_array_slice_foreign",
-        (Counts::Concat, false) => "nts_array_concat_ref",
-        (Counts::Concat, true) => "nts_array_concat_foreign",
-        (Counts::Extend, false) => "nts_array_extend_ref",
-        (Counts::Extend, true) => "nts_array_extend_foreign",
-        (Counts::Fill, false) => "nts_array_fill_ref",
-        (Counts::Fill, true) => "nts_array_fill_foreign",
-        (Counts::SetLength, false) => "nts_array_set_length_ref",
-        (Counts::SetLength, true) => "nts_array_set_length_foreign",
-    }
-}
-
-/// How a `push` or an `unshift` inserts one element.
-#[derive(Clone, Copy)]
-pub(super) enum Append<'a> {
-    /// A runtime helper taking the array and the element, answering the new
-    /// length: the double, reference and erased families.
-    Helper(&'a str),
-    /// A checked store at the current length, which grows the array by one
-    /// (`OpKind::ArraySet`): an element no helper family is written for, a
-    /// boolean, whose slot is one byte. Every backend already compiles it,
-    /// because `xs[xs.length] = v` is the same store.
-    Store,
-}
-
 /// One argument of a `push` or an `unshift`, evaluated before any insert.
 pub(super) enum Pending {
     Value(ValueId),
@@ -78,6 +24,21 @@ pub(super) struct Spread {
 }
 
 impl FuncBuilder<'_> {
+    /// The runtime helper that performs `op` on an array of `element`, or the
+    /// refusal of `what`: a typed array's elements are narrower than any slot
+    /// a helper reads.
+    pub(super) fn array_helper(
+        &self,
+        at: NodeId,
+        op: ArrayOp,
+        element: &HirType,
+        what: &str,
+    ) -> Result<&'static str, Diagnostic> {
+        Slots::of(element)
+            .and_then(|slots| array_helpers::helper(op, slots))
+            .ok_or_else(|| self.unsupported(at, &format!("{what} a typed array")))
+    }
+
     /// Whether this expression is a name already bound to an array value.
     ///
     /// Only a plain identifier, and only when the binding is in hand: this is
@@ -137,11 +98,10 @@ impl FuncBuilder<'_> {
                  as `undefined` where a null slot of it reads as `null`",
             ));
         }
-        let helper = match *element {
-            ref counted if holds_counted(counted) => counted_helper(counted, Counts::SetLength),
-            HirType::Erased => "nts_array_set_length_value",
-            _ => "nts_array_set_length",
-        };
+        // A typed array's `length` is a number's: nothing it drops is counted.
+        let slots = Slots::of(&element).unwrap_or(Slots::Numbers);
+        let helper = array_helpers::helper(ArrayOp::SetLength, slots)
+            .ok_or_else(|| self.unsupported(id, "a length written to this array"))?;
         self.runtime_call(helper, vec![array, value], HirType::Void, origin);
         Ok(())
     }
@@ -514,13 +474,26 @@ impl FuncBuilder<'_> {
         helper: &str,
         origin: &Origin,
     ) {
-        if !crate::hir::holes::KEEPS_HOLES.contains(&helper) {
-            return;
-        }
         let HirType::Managed(ManagedType::Array(element)) = self.values[copy.0 as usize].ty.clone()
         else {
             return;
         };
+        let copies = matches!(
+            array_helpers::operation(helper),
+            Some((ArrayOp::Slice | ArrayOp::Concat, _))
+        );
+        if copies && crate::hir::widened_arrays::may_hold_values(&element) {
+            self.runtime_call(
+                crate::hir::holes::values::FILLED,
+                vec![copy],
+                HirType::Void,
+                origin.clone(),
+            );
+            return;
+        }
+        if !crate::hir::holes::KEEPS_HOLES.contains(&helper) {
+            return;
+        }
         let admits = checked
             .and_then(
                 |array| match self.snapshot.types.get(array.0 as usize).map(|r| &r.kind) {
@@ -681,7 +654,7 @@ impl FuncBuilder<'_> {
     /// The receiver rather than the access, for `reads_a_tuple`'s reason one
     /// file over: the access's own type is what `noUncheckedIndexedAccess` and
     /// narrowing leave behind, and the question here is what the value *is*.
-    fn receiver_is_an_array(&self, id: NodeId) -> bool {
+    pub(super) fn receiver_is_an_array(&self, id: NodeId) -> bool {
         let Some(receiver) = self.children(id).first().copied() else {
             return false;
         };
@@ -748,48 +721,13 @@ impl FuncBuilder<'_> {
         )
     }
 
-    /// `xs.forEach(v => ...)`, `map` or `reduce` with its arrow written at the
-    /// call: the loop the call stands for ([`Self::lower_iteration`]).
-    fn lower_iteration_method(
-        &mut self,
-        id: NodeId,
-        receiver: ValueId,
-        element: &HirType,
-        name: &str,
-        walked: super::iteration_callbacks::Walked,
-        arguments: &[NodeId],
-    ) -> Result<ValueId, Diagnostic> {
-        let (callback, seed) = self.iteration_arguments(id, name, walked, arguments)?;
-        if self.kind_of(callback) != Some(syntax::ARROW_FUNCTION) {
-            // `xs.map(f)` where `f` is a name is a genuine dispatch: which
-            // body runs is not written at the call. Monomorphization is the
-            // answer to that one, and it is a different lowering rather
-            // than a harder version of this one -- so it says which.
-            return Err(self.unsupported(
-                id,
-                &format!("a `{name}` whose callback is not an arrow written at the call"),
-            ));
-        }
-        let seed = match seed {
-            Some(seed) => Some(self.lower_seed(id, seed)?),
-            None => None,
-        };
-        self.lower_iteration(id, receiver, element, callback, walked, seed)
-    }
-
     /// A method on an array.
     ///
-    /// The same shape as a string's: a runtime call, because an array has no
-    /// layout to resolve a member against. The set is what can be done *without
-    /// growing* the array and without a callback -- `push`, `splice` and the
-    /// rest change the length, which the current representation cannot do
-    /// because the elements are inline and growing would move the object;
-    /// `map`, `filter` and `forEach` take a function, which needs closures.
-    /// Both are real extensions rather than oversights.
-    ///
-    /// Elements must be numbers. A reference array's `indexOf` compares by
-    /// identity and its `slice` has to retain what it copies, and neither is
-    /// something to guess at.
+    /// A runtime call, because an array has no layout to resolve a member
+    /// against, or a loop where the method takes a callback. The element's
+    /// [`Slots`] decide which helper performs it, and every kind of slot has
+    /// one: what differs between kinds is only what an absent element answers
+    /// and what a search compares.
     pub(super) fn lower_array_method(
         &mut self,
         id: NodeId,
@@ -832,171 +770,299 @@ impl FuncBuilder<'_> {
             name
         };
 
-        // The runtime's array helpers read the block at one width:
-        // `nts_array_index_of` takes a `const double *`. A narrower element
-        // means a typed array, and handing one to a helper compiled for doubles
-        // makes it read pairs of elements as a single value -- which is not a
-        // wrong answer so much as unrelated memory.
-        //
-        // `hir::elements` refuses to *narrow* an array that reaches a helper
-        // for exactly this reason, having been caught by a benchmark that
-        // returned -512 for 4864. This is the same rule from the other side:
-        // an array that arrived narrow does not reach one.
-        // **Two causes, and one sentence was naming only the first.** An
-        // element that is not a double, a reference or a bool is *either* a
-        // narrow integer — a typed array, which is what the paragraph above is
-        // about — or an **erased** value, which is an array of a union, of
-        // `unknown`, or of a type parameter nothing pinned. Those are different
-        // shapes needing different work, and `on a typed array` was false for
-        // every one of the second kind.
-        //
-        // It was false for **27 of the 29** distinct sites in the profile,
-        // counted by splitting the message and re-running rather than by
-        // reading them: `ctx.seen.includes(value)` in `util/inspect`,
-        // `names.map(…)` in `internal/errors`, `enqueue(value: T)` in
-        // `streams/fifo`. Two are genuinely typed arrays. A reader sent to look
-        // for a typed array in the other twenty-seven finds nothing and has no
-        // next step.
-        //
-        // What the erased case needs is the `_value` family — `nts_array_at_value`,
-        // `_pop_value`, `_shift_value`, `_concat_value` and `_set_length_value`
-        // exist; `push`, `slice`, `reverse`, `join`, `splice`, `fill`,
-        // `index_of` and `includes` do not — so the message names that rather
-        // than a shape the program does not have.
         if name == "with" {
             return self.lower_array_with(id, receiver, element, arguments);
         }
 
-        if matches!(element, HirType::Erased) {
-            return self.lower_erased_array_method(id, &name, receiver, arguments);
-        }
-        if !matches!(
-            element,
-            HirType::Float { bits: 64 } | HirType::Managed(_) | HirType::Bool
-        ) && !holds_counted(element)
-        {
+        // An element narrower than a double is a typed array's, and a helper
+        // compiled for doubles would read pairs of them as one value: not a
+        // wrong answer so much as unrelated memory. `hir::elements` refuses to
+        // *narrow* an array that reaches a helper for the same reason, seen
+        // from the other side.
+        let Some(slots) = Slots::of(element) else {
             return Err(self.unsupported(id, &format!("`{name}` on a typed array")));
-        }
+        };
 
         // `xs.forEach(v => ...)` is a loop written as a call, and so are `map`
         // and `reduce`. All three are compiled as the loop. See
         // [`Self::lower_iteration`].
         if let Some(walked) = iteration_method(&name) {
-            return self.lower_iteration_method(id, receiver, element, &name, walked, arguments);
+            let (callback, seed) = self.iteration_arguments(id, &name, walked, arguments)?;
+            if self.kind_of(callback) != Some(syntax::ARROW_FUNCTION) {
+                // `xs.map(f)` where `f` is a name is a genuine dispatch: which
+                // body runs is not written at the call. Monomorphization is the
+                // answer to that one, and it is a different lowering rather
+                // than a harder version of this one -- so it says which.
+                return Err(self.unsupported(
+                    id,
+                    &format!("a `{name}` whose callback is not an arrow written at the call"),
+                ));
+            }
+            let seed = match seed {
+                Some(seed) => Some(self.lower_seed(id, seed)?),
+                None => None,
+            };
+            return self.lower_iteration(id, receiver, element, callback, walked, seed);
         }
 
-        // `fill` is the one method whose element type does not have to be a
-        // number: it writes a value it was given rather than comparing or
-        // arithmetic-ing one, so the only thing that changes is how wide the
-        // write is. `new Array(n).fill(true)` is how three of the Are We Fast
-        // Yet benchmarks make their working set.
-        if name == "fill" && !matches!(element, HirType::Float { .. } | HirType::Int { .. }) {
-            return self.lower_wide_fill(id, receiver, element, arguments);
+        if let Some(answer) = self.lower_array_form(id, &name, (receiver, element), arguments)? {
+            return Ok(answer);
         }
-        // An array of references, where the element is a pointer rather than a
-        // double. Every one of the twenty-two profile sites that wanted a
-        // method on a non-numeric array wanted this -- strings, objects,
-        // closures, an `Int32Array` -- and not one wanted an array of
-        // booleans, which is why there is no third family.
-        //
-        // `pop` and `at` answer the element type directly here rather than an
-        // erased value: `T | undefined` for a reference *is* the null pointer.
-        if holds_counted(element) {
-            return self
-                .lower_reference_array_method(id, member, &name, receiver, element, arguments);
+        let array = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
+        match name.as_str() {
+            "push" => {
+                return self.lower_pushes(id, ArrayOp::Push, receiver, arguments, element);
+            }
+            "unshift" => {
+                return self.lower_pushes(id, ArrayOp::Unshift, receiver, arguments, element);
+            }
+            "toReversed" => return self.lower_to_reversed(id, receiver, element),
+            "sort" | "toSorted" => {
+                let text = array_helpers::holds_text(element);
+                return self.lower_sort(id, (member, &name), (receiver, &array, text), arguments);
+            }
+            // Outside the table below because its one argument defaults to a
+            // comma rather than to a number.
+            "join" => return self.lower_array_join(id, member, (receiver, element), arguments),
+            // The numeric one is in the table.
+            "fill" if slots != Slots::Numbers => {
+                return self.lower_wide_fill(id, receiver, element, arguments);
+            }
+            _ => {}
         }
-        // `push` onto an array of booleans: a growing store per element,
-        // since no helper family is written for a one-byte slot.
-        if name == "push" && matches!(element, HirType::Bool) {
-            return self.lower_pushes(id, Append::Store, receiver, arguments, element);
-        }
-        if !matches!(element, HirType::Float { .. } | HirType::Int { .. }) {
-            return Err(self.unsupported(member, "an array method on a non-numeric array"));
-        }
-        let array = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
+        self.lower_array_helper(id, (member, &name), receiver, element, arguments)
+    }
 
-        // `pop` and `at` answer `undefined` where there is nothing there, and
-        // the checker says so: both are typed `T | undefined`, which for a
-        // number is an *erased* value. They answered NaN instead, on the
-        // written claim that "undefined is NaN for a number" -- which is not
-        // true of anything the language does with it. `String([].pop())` is
-        // "undefined" in node and was "NaN" here; `?? 0` takes the one and not
-        // the other. Where a caller has narrowed the result back to a number,
-        // or converts it through a `!` (`claimed_reads::read_as_number`), the
-        // double-returning helper is still the one, and costs nothing.
-        let absent_result =
-            self.type_of(id) == Some(HirType::Erased) && !claimed_reads::read_as_number(self, id);
+    /// The argument forms no one helper takes: a search from an index, a `fill`
+    /// of a range, a `splice` that inserts and a `concat` of several. `None` for
+    /// a call that is not one of them.
+    fn lower_array_form(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        (receiver, element): (ValueId, &HirType),
+        arguments: &[NodeId],
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        let search = match (name, arguments.len()) {
+            ("indexOf", 2..) => ArrayOp::IndexOf,
+            ("lastIndexOf", 2..) => ArrayOp::LastIndexOf,
+            ("includes", 2..) => ArrayOp::Includes,
+            ("fill", 2..) => {
+                return self
+                    .lower_fill_range(id, receiver, element, arguments)
+                    .map(Some);
+            }
+            ("concat", 2..) => {
+                return self
+                    .lower_concat_of_several(id, receiver, element, arguments)
+                    .map(Some);
+            }
+            ("splice", 3..) => {
+                return self
+                    .lower_splice_with_items(id, receiver, element, arguments)
+                    .map(Some);
+            }
+            _ => return Ok(None),
+        };
+        self.lower_search_from(id, search, (receiver, element), (name, arguments))
+            .map(Some)
+    }
 
-        // `push` returns the new length, which is what the expression is worth
-        // in JavaScript, and takes as many elements as it was given.
-        if name == "push" {
-            return self.lower_pushes(
+    /// `xs.join(separator)`. Numbers and strings have joins of their own; every
+    /// other element is converted by its own printer, as `String(xs)` converts
+    /// it.
+    fn lower_array_join(
+        &mut self,
+        id: NodeId,
+        member: NodeId,
+        (receiver, element): (ValueId, &HirType),
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let separator = self.join_separator(id, arguments)?;
+        match element {
+            HirType::Float { bits: 64 } => {
+                self.checked_array_join(id, "nts_array_join_num_bounded", receiver, separator)
+            }
+            HirType::Managed(ManagedType::String) => {
+                self.checked_array_join(id, "nts_array_join_str_bounded", receiver, separator)
+            }
+            HirType::Managed(ManagedType::Symbol) => Err(self.unsupported(
                 id,
-                Append::Helper("nts_array_push"),
-                receiver,
-                arguments,
-                &HirType::NUMBER,
-            );
+                "a `join` of symbols, which throws where any element is one",
+            )),
+            _ => {
+                let source = self
+                    .receiver_of_member(member)
+                    .ok_or_else(|| self.unsupported(id, "a `join` with no receiver"))?;
+                self.printed_array_join(id, source, receiver, separator)
+            }
         }
-        if name == "unshift" {
-            return self.lower_pushes(
-                id,
-                Append::Helper("nts_array_unshift"),
-                receiver,
-                arguments,
-                &HirType::NUMBER,
-            );
-        }
+    }
 
-        // `join`, which is not in `numeric_array_method` because its one
-        // argument defaults to a comma rather than to the `Infinity` that
-        // table's arity filling supplies -- the same reason the reference path
-        // handles it separately.
-        //
-        // The runtime formats each element the way `String(x)` does, which is
-        // what `Array.prototype.join` says. That conversion is per element and
-        // has to be, and it is the whole of what used to make this refuse.
-        if name == "join" {
-            let separator = self.join_separator(id, arguments)?;
-            return self.checked_array_join(id, "nts_array_join_num_bounded", receiver, separator);
-        }
-        if name == "toReversed" {
-            return Ok(self.lower_to_reversed(id, receiver, &array, false));
-        }
-        // Refused here rather than falling through to `this array method is not
-        // supported`, which says nothing about why a numeric `sort()` is a
-        // different question from a string one.
-        if matches!(name.as_str(), "sort" | "toSorted") {
-            return self.lower_sort(id, (member, &name), (receiver, &array, false), arguments);
-        }
-
+    /// An array method that is one runtime call: the arguments, the helper the
+    /// element's slots choose, and what it answers.
+    ///
+    /// `pop`, `shift` and `at` answer `T | undefined`. For a reference that is
+    /// its null pointer, so the element's type needs no tag; every other slot
+    /// has no pattern to spare and answers an erased value -- except where a
+    /// caller has narrowed a number's `undefined` away, or converts it through
+    /// a `!` (`claimed_reads::read_as_number`): the form that answers NaN is
+    /// then the whole answer and costs nothing.
+    fn lower_array_helper(
+        &mut self,
+        id: NodeId,
+        (member, name): (NodeId, &str),
+        receiver: ValueId,
+        element: &HirType,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let slots = Slots::of(element)
+            .ok_or_else(|| self.unsupported(id, &format!("`{name}` on a typed array")))?;
+        let array = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
         // `xs.concat()` concatenates nothing: a copy, which is `slice`'s.
         let name = if name == "concat" && arguments.is_empty() {
-            "slice".to_owned()
+            "slice"
         } else {
             name
         };
-        let Some((helper, arity, ty)) = numeric_array_method(&name, absent_result, &array) else {
-            return Err(self.unsupported(member, "this array method"));
+        let (op, arity) = match name {
+            "pop" => (ArrayOp::Pop, 0),
+            "shift" => (ArrayOp::Shift, 0),
+            "at" => (ArrayOp::At, 1),
+            "indexOf" => (ArrayOp::IndexOf, 1),
+            "lastIndexOf" => (ArrayOp::LastIndexOf, 1),
+            "includes" => (ArrayOp::Includes, 1),
+            "concat" => (ArrayOp::Concat, 1),
+            "fill" => (ArrayOp::Fill, 1),
+            "reverse" => (ArrayOp::Reverse, 0),
+            "slice" => (ArrayOp::Slice, 2),
+            "splice" => (ArrayOp::Splice, 2),
+            _ => return Err(self.unsupported(member, &format!("this array method, `{name}`"))),
         };
 
         let mut args = vec![receiver];
-        self.lower_method_arguments(id, (MethodsOf::Array, &name), arguments, &mut args)?;
+        self.lower_method_arguments(id, (MethodsOf::Array, name), arguments, &mut args)?;
+        if op == ArrayOp::Concat {
+            self.concatenated_arrays(&array, &mut args[1..], arguments)?;
+        }
+        let mut helper = array_helpers::helper(op, slots)
+            .ok_or_else(|| self.unsupported(member, &format!("this array method, `{name}`")))?;
+        if matches!(
+            op,
+            ArrayOp::IndexOf | ArrayOp::LastIndexOf | ArrayOp::Includes
+        ) && let (Some(needle), Some(argument)) = (args.get_mut(1), arguments.first())
+        {
+            helper = self.search_needle(*argument, op, (slots, element), helper, needle)?;
+        }
+
+        let mut null_only = false;
+        let ty = match op {
+            ArrayOp::Pop | ArrayOp::Shift | ArrayOp::At => match slots {
+                Slots::Numbers => {
+                    let absent = self.type_of(id) == Some(HirType::Erased)
+                        && !claimed_reads::read_as_number(self, id);
+                    if absent {
+                        HirType::Erased
+                    } else {
+                        helper = match op {
+                            ArrayOp::Pop => "nts_array_pop",
+                            ArrayOp::Shift => "nts_array_shift",
+                            _ => "nts_array_at",
+                        };
+                        HirType::NUMBER
+                    }
+                }
+                Slots::Booleans | Slots::Values => HirType::Erased,
+                Slots::References | Slots::Foreign => {
+                    // **`at` on a `(T | null)[]` answers erased.** Its result
+                    // can be the stored `null` or `undefined` past the end, and
+                    // one null pointer is not both. Only this element kind --
+                    // one with no absence, or `undefined` alone, has one answer
+                    // per null pointer and keeps the pointer.
+                    null_only = op == ArrayOp::At
+                        && slots == Slots::References
+                        && self
+                            .receiver_of_member(member)
+                            .and_then(|node| self.read_type(node))
+                            .is_some_and(|ty| self.null_only_element(ty));
+                    if null_only {
+                        helper = "nts_array_at_element";
+                        HirType::Erased
+                    } else {
+                        element.clone()
+                    }
+                }
+            },
+            ArrayOp::IndexOf | ArrayOp::LastIndexOf => HirType::NUMBER,
+            ArrayOp::Includes => HirType::Bool,
+            _ => array,
+        };
         let origin = self.origin(id);
-        self.fill_array_arguments((id, &name), arity, &mut args, &origin)?;
+        self.fill_array_arguments((id, name), arity, &mut args, &origin)?;
         if args.len() != arity + 1 {
             return Err(self.unsupported(id, "an array method with this many arguments"));
         }
+        if null_only {
+            let tag = self.null_slot(self.receiver_of_member(member), &origin);
+            args.push(tag);
+        }
+        let answered = ty.clone();
+        let result = self.runtime_call(helper, args, ty, origin);
+        // An absence the checker does not admit (`strictNullChecks` off, or a
+        // narrowed read) is claimed, as a table's `get` is.
+        if answered == HirType::Erased && matches!(slots, Slots::Booleans | Slots::Values) {
+            return claimed_reads::narrowed(self, id, result);
+        }
+        Ok(result)
+    }
 
-        Ok(self.push(
-            OpKind::Call {
-                callee: Callee::External(helper.to_owned()),
-                args,
-                frame: None,
+    /// What `indexOf`, `lastIndexOf` or `includes` looks for, at the
+    /// representation the helper compares, and the helper that compares it.
+    ///
+    /// `===` on a string is *value* equality: `["a"].indexOf("a")` is 0 across
+    /// two separately built strings, so an array of them has searches of its
+    /// own. The needle's type is asked as well as the element's:
+    /// `oneOf.includes(value)` with an `unknown` value and a `string[]` is an
+    /// ordinary question, and an `unknown` that is not a string is simply
+    /// absent, not an error -- so the helper reads the tag.
+    fn search_needle(
+        &mut self,
+        argument: NodeId,
+        op: ArrayOp,
+        (slots, element): (Slots, &HirType),
+        helper: &'static str,
+        needle: &mut ValueId,
+    ) -> Result<&'static str, Diagnostic> {
+        let ty = self.values[needle.0 as usize].ty.clone();
+        let erased = ty == HirType::Erased;
+        Ok(match slots {
+            Slots::Numbers => helper,
+            Slots::Values => {
+                *needle = self.coerce(*needle, &HirType::Erased, argument)?;
+                helper
+            }
+            Slots::Booleans if ty == HirType::Bool => helper,
+            Slots::References if array_helpers::holds_text(element) => match (op, erased) {
+                (ArrayOp::IndexOf, false) => "nts_array_index_of_str",
+                (ArrayOp::IndexOf, true) => "nts_array_index_of_str_value",
+                (ArrayOp::Includes, false) => "nts_array_includes_str",
+                (ArrayOp::Includes, true) => "nts_array_includes_str_value",
+                (_, false) => "nts_array_last_index_of_str",
+                (_, true) => {
+                    return Err(self.unsupported(
+                        argument,
+                        "a `lastIndexOf` on an array of strings for a value that may not be one",
+                    ));
+                }
             },
-            ty,
-            origin,
-        ))
+            Slots::References | Slots::Foreign if !erased => helper,
+            _ => {
+                return Err(self.unsupported(
+                    argument,
+                    "a search of an array for a value of another representation",
+                ));
+            }
+        })
     }
 
     /// `push` with more than one argument, which appends each in turn.
@@ -1020,14 +1086,14 @@ impl FuncBuilder<'_> {
     fn lower_pushes(
         &mut self,
         id: NodeId,
-        append: Append<'_>,
+        op: ArrayOp,
         receiver: ValueId,
         arguments: &[NodeId],
         element: &HirType,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
-        let unshift =
-            matches!(append, Append::Helper(helper) if !helper.starts_with("nts_array_push"));
+        let helper = self.array_helper(id, op, element, "an append to")?;
+        let unshift = op == ArrayOp::Unshift;
         // **Every argument first, then the inserts.** JavaScript evaluates a
         // call's arguments before the call: `a.push(a.length, a.length)` reads
         // the length twice before either append, and `[9].unshift(1, 2)` puts
@@ -1065,9 +1131,17 @@ impl FuncBuilder<'_> {
         let mut length = None;
         for item in pending {
             length = Some(match item {
-                Pending::Value(value) => self.append_one(append, receiver, value, &origin),
+                Pending::Value(value) => self.push(
+                    OpKind::Call {
+                        callee: Callee::External(helper.to_owned()),
+                        args: vec![receiver, value],
+                        frame: None,
+                    },
+                    HirType::NUMBER,
+                    origin.clone(),
+                ),
                 Pending::Spread(spread) => {
-                    self.append_each(id, append, receiver, spread, element)?
+                    self.append_each(id, helper, receiver, spread, element)?
                 }
             });
         }
@@ -1104,50 +1178,6 @@ impl FuncBuilder<'_> {
         })
     }
 
-    /// Insert one element, answering the array's new length.
-    fn append_one(
-        &mut self,
-        append: Append<'_>,
-        receiver: ValueId,
-        value: ValueId,
-        origin: &Origin,
-    ) -> ValueId {
-        match append {
-            Append::Helper(helper) => self.push(
-                OpKind::Call {
-                    callee: Callee::External(helper.to_owned()),
-                    args: vec![receiver, value],
-                    frame: None,
-                },
-                HirType::NUMBER,
-                origin.clone(),
-            ),
-            Append::Store => {
-                let length = self.push(OpKind::Length(receiver), HirType::NUMBER, origin.clone());
-                self.push(
-                    OpKind::ArraySet {
-                        array: receiver,
-                        index: length,
-                        value,
-                        checked: true,
-                    },
-                    HirType::Void,
-                    origin.clone(),
-                );
-                let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
-                self.push(
-                    OpKind::Binary {
-                        op: BinOp::Add,
-                        lhs: length,
-                        rhs: one,
-                    },
-                    HirType::NUMBER,
-                    origin.clone(),
-                )
-            }
-        }
-    }
-
     /// `xs.push(...ys)`'s appends: every element of `ys` the argument saw, in
     /// order, through the helper one argument takes, each coerced to what `xs`
     /// holds. An earlier append only grows `xs` at its end, so the elements
@@ -1155,7 +1185,7 @@ impl FuncBuilder<'_> {
     fn append_each(
         &mut self,
         id: NodeId,
-        append: Append<'_>,
+        helper: &str,
         receiver: ValueId,
         spread: Spread,
         element: &HirType,
@@ -1204,7 +1234,15 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let value = self.coerce(read, element, source_node)?;
-        self.append_one(append, receiver, value, &origin);
+        self.push(
+            OpKind::Call {
+                callee: Callee::External(helper.to_owned()),
+                args: vec![receiver, value],
+                frame: None,
+            },
+            HirType::NUMBER,
+            origin.clone(),
+        );
         let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
         let next = self.push(
             OpKind::Binary {
@@ -1233,11 +1271,7 @@ impl FuncBuilder<'_> {
         element: &HirType,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        if !matches!(
-            element,
-            HirType::Float { bits: 64 } | HirType::Managed(_) | HirType::Bool | HirType::Erased
-        ) && !holds_counted(element)
-        {
+        if Slots::of(element).is_none() {
             return Err(self.unsupported(id, "`with` on a typed array"));
         }
         // Evaluate every argument before conversion can throw, including
@@ -1457,9 +1491,11 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         receiver: ValueId,
-        ty: &HirType,
-        references: bool,
-    ) -> ValueId {
+        element: &HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let slice = self.array_helper(id, ArrayOp::Slice, element, "`toReversed` on")?;
+        let reverse = self.array_helper(id, ArrayOp::Reverse, element, "`toReversed` on")?;
+        let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
         let origin = self.origin(id);
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
         let end = self.push(
@@ -1467,63 +1503,128 @@ impl FuncBuilder<'_> {
             HirType::NUMBER,
             origin.clone(),
         );
-        let (slice, reverse) = if references {
-            let slice = match ty {
-                HirType::Managed(ManagedType::Array(element)) => {
-                    counted_helper(element, Counts::Slice)
-                }
-                _ => "nts_array_slice_ref",
-            };
-            (slice, "nts_array_reverse_ref")
-        } else {
-            ("nts_array_slice", "nts_array_reverse")
-        };
         let copy = self.call_runtime(slice, vec![receiver, zero, end], ty.clone(), &origin);
-        self.call_runtime(reverse, vec![copy], ty.clone(), &origin)
-    }
-
-    /// An array method where the **elements** are erased.
-    ///
-    /// `unknown[]`, an array of a union, an array of an unpinned type parameter.
-    /// The element is a sixteen-byte `NtsValue`, so every method that *writes* or
-    /// *copies* one needs an entry point that knows that width -- reading needs
-    /// none, because the emitter indexes `NTS_ITEMS(a, NtsValue)` directly. That
-    /// is why an index read on an `unknown[]` has always worked where
-    /// `xs.push(v)` had not.
-    ///
-    /// **`push` is the one that has its helper.** The React lane's runtime keeps
-    /// `unknown[]` for children, logs and error lists, and `push` on one was 10
-    /// root refusals there. `slice` and `splice` were written with it and
-    /// withdrawn: `slice` needs a `nts_value_retain` per copied element and both
-    /// need the argument defaults JavaScript gives them, and a helper nothing
-    /// calls is scaffolding.
-    ///
-    /// The argument needs no conversion of its own: `lower_pushes` asks `coerce`
-    /// per argument, and `coerce` of anything to `Erased` is the `Erase` it
-    /// already emits.
-    fn lower_erased_array_method(
-        &mut self,
-        id: NodeId,
-        name: &str,
-        receiver: ValueId,
-        arguments: &[NodeId],
-    ) -> Result<ValueId, Diagnostic> {
-        if name == "push" {
-            return self.lower_pushes(
-                id,
-                Append::Helper("nts_array_push_value"),
-                receiver,
-                arguments,
-                &HirType::Erased,
+        // It reads every index, so a hole of the receiver is `undefined` in
+        // the copy, where `reverse` keeps one.
+        if crate::hir::widened_arrays::may_hold_values(element) {
+            self.runtime_call(
+                crate::hir::holes::values::FILLED,
+                vec![copy],
+                HirType::Void,
+                origin.clone(),
             );
         }
-        Err(self.unsupported(
-            id,
-            &format!(
-                "`{name}` on an array of erased elements, which needs a `_value` helper this \
-                 runtime does not have"
-            ),
-        ))
+        Ok(self.call_runtime(reverse, vec![copy], ty, &origin))
+    }
+
+    /// `xs.concat(a, b, ...)`: the first two in one new array, which no one
+    /// else holds yet, and each of the rest appended to it.
+    fn lower_concat_of_several(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        element: &HirType,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let concat = self.array_helper(id, ArrayOp::Concat, element, "`concat` on")?;
+        let extend = self.array_helper(id, ArrayOp::Extend, element, "`concat` on")?;
+        let array = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            // A literal is built with the receiver's elements, which an empty
+            // one's own type does not name.
+            values.push(
+                if self.kind_of(*argument) == Some(syntax::ARRAY_LITERAL_EXPRESSION) {
+                    self.lower_expecting(*argument, &array)?
+                } else {
+                    self.builtin_raw_argument(*argument, false)?
+                },
+            );
+        }
+        self.concatenated_arrays(&array, &mut values, arguments)?;
+        let origin = self.origin(id);
+        let joined = self.runtime_call(concat, vec![receiver, values[0]], array, origin.clone());
+        for (next, argument) in values.iter().zip(arguments).skip(1) {
+            if self.values[next.0 as usize].ty == HirType::Managed(ManagedType::Template) {
+                return Err(self.unsupported(
+                    *argument,
+                    "a template's strings after the first argument of `concat`",
+                ));
+            }
+            self.runtime_call(extend, vec![joined, *next], HirType::Void, origin.clone());
+        }
+        Ok(joined)
+    }
+
+    /// `xs.splice(start, count, ...items)`: the items go in at `start`, in
+    /// slots opened for them, and the run after them is what is removed. In
+    /// that order `start` is read against the length the call found, which a
+    /// negative one counts from.
+    fn lower_splice_with_items(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        element: &HirType,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let open = self.array_helper(id, ArrayOp::Open, element, "`splice` on")?;
+        let splice = self.array_helper(id, ArrayOp::Splice, element, "`splice` on")?;
+        let (range, items) = arguments.split_at(2);
+        // Every argument is evaluated before either number is converted, and
+        // the conversions before the array changes.
+        let method = NumericBuiltin::Method(MethodsOf::Array, "splice");
+        let raw = self.builtin_raw_arguments(method, range, None)?;
+        let mut inserted = Vec::with_capacity(items.len());
+        for item in items {
+            if self.kind_of(*item) == Some(syntax::SPREAD_ELEMENT) {
+                return Err(self.unsupported(*item, "a spread of the elements `splice` inserts"));
+            }
+            let value = self.lower_expecting(*item, element)?;
+            inserted.push(self.coerce(value, element, *item)?);
+        }
+        let mut numbers = Vec::with_capacity(2);
+        for (index, (node, value)) in range.iter().zip(raw).enumerate() {
+            let value = self.builtin_number_argument((id, *node), method, index + 1, value)?;
+            numbers.push(self.coerce(value, &HirType::NUMBER, *node)?);
+        }
+        let origin = self.origin(id);
+        let count = u32::try_from(inserted.len())
+            .map_err(|_| self.unsupported(id, "too many elements for `splice` to insert"))?;
+        let room = self.push(
+            OpKind::ConstFloat(f64::from(count)),
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let mut at = self.runtime_call(
+            open,
+            vec![receiver, numbers[0], room],
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+        for value in inserted {
+            self.push(
+                OpKind::ArraySet {
+                    array: receiver,
+                    index: at,
+                    value,
+                    checked: true,
+                },
+                HirType::Void,
+                origin.clone(),
+            );
+            at = self.push(
+                OpKind::Binary {
+                    op: BinOp::Add,
+                    lhs: at,
+                    rhs: one,
+                },
+                HirType::NUMBER,
+                origin.clone(),
+            );
+        }
+        let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
+        Ok(self.runtime_call(splice, vec![receiver, at, numbers[1]], ty, origin))
     }
 
     /// A `reduce` seed: the accumulator's first value.
@@ -1545,7 +1646,8 @@ impl FuncBuilder<'_> {
     /// made a one-element array of the result's type, whose store converts it
     /// to the element as an array literal's does ([`Self::array_from_values`]).
     /// An erased argument may be either, and which one is a runtime question
-    /// this lowering does not ask, so it is refused by name.
+    /// this lowering does not ask, so it is refused by name. An array whose
+    /// slots are of another kind than the result's is first copied into them.
     fn concatenated_arrays(
         &mut self,
         array: &HirType,
@@ -1553,8 +1655,11 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<(), Diagnostic> {
         for (value, argument) in values.iter_mut().zip(arguments) {
-            match self.values[value.0 as usize].ty {
-                HirType::Managed(ManagedType::Array(_) | ManagedType::Template) => {}
+            match self.values[value.0 as usize].ty.clone() {
+                HirType::Managed(ManagedType::Array(slot)) => {
+                    *value = self.array_at_slots(*argument, (*value, &slot), array)?;
+                }
+                HirType::Managed(ManagedType::Template) => {}
                 HirType::Erased => {
                     return Err(self.unsupported(
                         *argument,
@@ -1569,151 +1674,38 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    /// An array method where the elements are references.
-    ///
-    /// The same shape as the numeric family and a different set of helpers,
-    /// because three of the questions change with the element:
-    ///
-    /// - `pop` and `at` answer `T | undefined`, which for a reference is the
-    ///   null pointer -- so they return the element type and need no tag,
-    ///   where the numeric pair had to return an erased value.
-    /// - `indexOf` and `includes` compare by `===`, and `===` on a string is
-    ///   *value* equality. `["a"].indexOf("a")` is 0 across two separately
-    ///   built strings, so a shared identity comparison answers -1 for exactly
-    ///   the case a string array is written for.
-    /// - `slice` retains each element it copies, and `push` retains what it is
-    ///   given. `pop` retains nothing: the array is handing over its own count
-    ///   with the element.
-    fn lower_reference_array_method(
+    /// `source`, an array of `slot`s, as an array of type `array`: itself where
+    /// both keep one kind of slot, and otherwise a new array holding each
+    /// element converted.
+    pub(super) fn array_at_slots(
         &mut self,
-        id: NodeId,
-        member: NodeId,
-        name: &str,
-        receiver: ValueId,
-        element: &HirType,
-        arguments: &[NodeId],
+        at: NodeId,
+        (source, slot): (ValueId, &HirType),
+        array: &HirType,
     ) -> Result<ValueId, Diagnostic> {
-        let of_element = element.clone();
-        let array = HirType::Managed(ManagedType::Array(Box::new(of_element.clone())));
-        let text = matches!(element, HirType::Managed(ManagedType::String));
-        if name == "push" {
-            return self.lower_pushes(
-                id,
-                Append::Helper("nts_array_push_ref"),
-                receiver,
-                arguments,
-                &of_element,
-            );
-        }
-        if name == "unshift" {
-            return self.lower_pushes(
-                id,
-                Append::Helper("nts_array_unshift_ref"),
-                receiver,
-                arguments,
-                &of_element,
-            );
-        }
-        if name == "toReversed" {
-            return Ok(self.lower_to_reversed(id, receiver, &array, true));
-        }
-        if matches!(name, "sort" | "toSorted") {
-            return self.lower_sort(id, (member, name), (receiver, &array, text), arguments);
-        }
-        // `join`, whose separator defaults to a comma rather than to the
-        // infinity the arity filling below supplies. Only on strings here:
-        // this is the *reference* path, so the other elements are objects,
-        // and `String(o)` is "[object Object]" rather than a conversion the
-        // runtime can do from a pointer. Numbers are joined on the numeric
-        // path, which has a helper that formats them.
-        if name == "join" && text {
-            let separator = self.join_separator(id, arguments)?;
-            return self.checked_array_join(id, "nts_array_join_str_bounded", receiver, separator);
-        }
-        // Lowered before the helper is chosen, because the choice now depends
-        // on the needle's type and not only on the array's.
-        let mut args = vec![receiver];
-        self.lower_method_arguments(id, (MethodsOf::Array, name), arguments, &mut args)?;
-        if name == "concat" {
-            self.concatenated_arrays(&array, &mut args[1..], arguments)?;
-        }
-        let needle_is_erased = args
-            .get(1)
-            .is_some_and(|value| self.values[value.0 as usize].ty == HirType::Erased);
-
-        // `xs.concat()` concatenates nothing: a copy, which is `slice`'s.
-        let name = if name == "concat" && arguments.is_empty() {
-            "slice"
-        } else {
-            name
+        let HirType::Managed(ManagedType::Array(element)) = array else {
+            return Err(self.unrepresentable(at, "an array"));
         };
-        // **`at` on a `(T | null)[]` answers erased.** Its result can be the
-        // stored `null` or `undefined` past the end, and one null pointer is
-        // not both: `nts_array_at_ref`'s was read as `undefined` either way.
-        // Only this element kind -- one with no absence, or `undefined` alone,
-        // has one answer per null pointer and keeps the pointer.
-        let null_only = name == "at"
-            && matches!(element, HirType::Managed(_))
-            && self
-                .receiver_of_member(member)
-                .and_then(|node| self.read_type(node))
-                .is_some_and(|ty| self.null_only_element(ty));
-        let (helper, arity, ty) = match name {
-            "pop" => ("nts_array_pop_ref", 0, of_element),
-            "shift" => ("nts_array_shift_ref", 0, of_element),
-            "at" if null_only => ("nts_array_at_element", 1, HirType::Erased),
-            "at" => (counted_helper(element, Counts::At), 1, of_element),
-            // The needle's own type picks the variant, not only the array's.
-            //
-            // `validateOneOf(value: unknown, name: string, oneOf: string[])`
-            // calls `oneOf.includes(value)`, and choosing from the *array*
-            // alone handed `const NtsString *` an `NtsValue`. Four modules'
-            // `program.c` stopped compiling the hour that validator first
-            // became reachable, and the C compiler is what said so -- nothing
-            // in the lowering checks an extern's arguments against the
-            // signature table, because most of that table's entries are `None`.
-            //
-            // Not an unerase: an `unknown` that is not a string is not an error
-            // here. SameValueZero says it is simply absent from an array of
-            // strings, so the helper reads the tag and answers "not found".
-            "indexOf" if text && needle_is_erased => {
-                ("nts_array_index_of_str_value", 1, HirType::NUMBER)
-            }
-            "indexOf" if text => ("nts_array_index_of_str", 1, HirType::NUMBER),
-            "indexOf" => ("nts_array_index_of_ref", 1, HirType::NUMBER),
-            "includes" if text && needle_is_erased => {
-                ("nts_array_includes_str_value", 1, HirType::Bool)
-            }
-            "includes" if text => ("nts_array_includes_str", 1, HirType::Bool),
-            "includes" => ("nts_array_includes_ref", 1, HirType::Bool),
-            "concat" => (counted_helper(element, Counts::Concat), 1, array.clone()),
-            "slice" => (counted_helper(element, Counts::Slice), 2, array.clone()),
-            "splice" => ("nts_array_splice_ref", 2, array),
-            "reverse" => ("nts_array_reverse_ref", 0, array),
-            _ => {
-                return Err(
-                    self.unsupported(member, &format!("`{name}` on an array of references"))
-                );
-            }
-        };
-        let origin = self.origin(id);
-        self.fill_array_arguments((id, name), arity, &mut args, &origin)?;
-        if args.len() != arity + 1 {
-            return Err(self.unsupported(id, "an array method with this many arguments"));
+        if Slots::of(slot).is_some() && Slots::of(slot) == Slots::of(element) {
+            return Ok(source);
         }
-        if null_only {
-            let tag = self.null_slot(self.receiver_of_member(member), &origin);
-            args.push(tag);
-        }
-        Ok(self.push(
-            OpKind::Call {
-                callee: Callee::External(helper.to_owned()),
-                args,
-                frame: None,
+        let push = self.array_helper(at, ArrayOp::Push, element, "elements collected into")?;
+        let origin = self.origin(at);
+        let count = self.push(OpKind::Length(source), HirType::NUMBER, origin.clone());
+        let copy = self.array_with_room(count, array, &origin);
+        self.append_each(
+            at,
+            push,
+            copy,
+            Spread {
+                node: at,
+                source,
+                slot: slot.clone(),
+                count,
             },
-            ty,
-            origin,
-        ))
+            element,
+        )?;
+        Ok(copy)
     }
 
     /// Whether this node's type is an array whose element the checker could not

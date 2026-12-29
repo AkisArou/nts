@@ -94,7 +94,7 @@ pub(super) fn analyze(
                         // elsewhere. `slice` and `reverse` return this
                         // program's own array, so they say nothing new.
                         if let HirType::Managed(ManagedType::Array(element)) = &op.ty
-                            && !RETURNS_ITS_ARRAY.contains(&name.as_str())
+                            && !super::array_helpers::hands_back(name)
                         {
                             opaque.insert((**element).clone());
                         }
@@ -129,16 +129,6 @@ pub(super) fn analyze(
     stored.retain(|element, _| !opaque.contains(element) && !exposed.contains(element));
     stored
 }
-
-/// The array methods that hand back the array they were given, rather than one
-/// built somewhere this analysis cannot see.
-const RETURNS_ITS_ARRAY: &[&str] = &[
-    "nts_array_fill",
-    "nts_array_fill_bool",
-    "nts_array_fill_ref",
-    "nts_array_fill_foreign",
-    "nts_array_reverse",
-];
 
 /// What each array type's elements should be *stored* as.
 ///

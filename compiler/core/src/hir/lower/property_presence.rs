@@ -418,6 +418,87 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// `key in receiver` where the receiver's own kind settles how it is asked,
+    /// before anything reads the key as a name: a table by a computed key, an
+    /// array by an index, and the two that have no answer. `None` for the rest.
+    fn lower_in_by_receiver(
+        &mut self,
+        id: NodeId,
+        lhs: NodeId,
+        rhs: NodeId,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        if self.private_name_key(lhs).is_none()
+            && self.literal_key(lhs).is_none()
+            && self
+                .type_of(rhs)
+                .is_some_and(|ty| property_keys::string_record_type(&ty))
+        {
+            // Evaluate both operands before applying ToPropertyKey to the left.
+            let raw = self.lower_expecting(lhs, &HirType::Erased)?;
+            let (table, guard) = access::receiver(self, rhs)?;
+            if let Some(guard) = guard {
+                access::require_record_membership(self, id, &guard);
+            }
+            let key = property_keys::capture(self, lhs, raw)?;
+            return Ok(Some(property_keys::apply(
+                self,
+                id,
+                table,
+                key,
+                property_keys::Action::In,
+            )));
+        }
+        if self.type_of(lhs) == Some(HirType::NUMBER)
+            && matches!(
+                self.type_of(rhs),
+                Some(HirType::Managed(ManagedType::Array(_)))
+            )
+        {
+            let index = self.lower_expecting(lhs, &HirType::NUMBER)?;
+            let array = self.lower_expression(rhs)?;
+            return self.has_index(id, array, index).map(Some);
+        }
+        if self.type_of(rhs) == Some(HirType::Managed(ManagedType::Template)) {
+            return Err(
+                self.unsupported(id, "property membership on a cooked-only template object")
+            );
+        }
+        if matches!(self.type_of(rhs), Some(HirType::NativePointer(_))) {
+            return Err(self.unsupported(id, "an `in` test through an opaque C pointer"));
+        }
+        Ok(None)
+    }
+
+    /// `index in array`: whether the array has an element there, which is a
+    /// range and a hole question (`hir::holes::values`). An array of erased
+    /// values marks its holes, and one of numbers or booleans has none unless
+    /// the program makes one (`hir::widened_arrays` answers which). A reference's
+    /// slot cannot say whether it is one, so the question is refused there.
+    fn has_index(
+        &mut self,
+        id: NodeId,
+        array: ValueId,
+        index: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        if !matches!(&self.values[array.0 as usize].ty,
+            HirType::Managed(ManagedType::Array(element))
+                if crate::hir::widened_arrays::may_hold_values(element))
+        {
+            return Err(self.unsupported(
+                id,
+                "whether an array has an index, over elements with no room for a hole",
+            ));
+        }
+        let index = self.coerce(index, &HirType::NUMBER, id)?;
+        let origin = self.origin(id);
+        Ok(self.runtime_call(
+            crate::hir::holes::values::HAS_INDEX,
+            vec![array, index],
+            HirType::Bool,
+            origin,
+        ))
+    }
+
     /// `Object.hasOwn(o, "k")`, which a layout answers with a constant.
     pub(super) fn decide_has_own(
         &mut self,
@@ -444,6 +525,15 @@ impl FuncBuilder<'_> {
                 key,
                 property_keys::Action::Has,
             ));
+        }
+        if self.type_of(key) == Some(HirType::NUMBER)
+            && matches!(
+                self.values[table.0 as usize].ty,
+                HirType::Managed(ManagedType::Array(_))
+            )
+        {
+            let index = self.lower_expecting(key, &HirType::NUMBER)?;
+            return self.has_index(id, table, index);
         }
         let Some(wanted) = self.constant_member_name(key) else {
             // A computed key is a question about a *value*, and a layout cannot
@@ -993,34 +1083,8 @@ impl FuncBuilder<'_> {
         lhs: NodeId,
         rhs: NodeId,
     ) -> Result<ValueId, Diagnostic> {
-        if self.private_name_key(lhs).is_none()
-            && self.literal_key(lhs).is_none()
-            && self
-                .type_of(rhs)
-                .is_some_and(|ty| property_keys::string_record_type(&ty))
-        {
-            // Evaluate both operands before applying ToPropertyKey to the left.
-            let raw = self.lower_expecting(lhs, &HirType::Erased)?;
-            let (table, guard) = access::receiver(self, rhs)?;
-            if let Some(guard) = guard {
-                access::require_record_membership(self, id, &guard);
-            }
-            let key = property_keys::capture(self, lhs, raw)?;
-            return Ok(property_keys::apply(
-                self,
-                id,
-                table,
-                key,
-                property_keys::Action::In,
-            ));
-        }
-        if self.type_of(rhs) == Some(HirType::Managed(ManagedType::Template)) {
-            return Err(
-                self.unsupported(id, "property membership on a cooked-only template object")
-            );
-        }
-        if matches!(self.type_of(rhs), Some(HirType::NativePointer(_))) {
-            return Err(self.unsupported(id, "an `in` test through an opaque C pointer"));
+        if let Some(answer) = self.lower_in_by_receiver(id, lhs, rhs)? {
+            return Ok(answer);
         }
         // **Which spelling the key was written in**, which decides whether a
         // `#private` member can answer it. `#m in o` is the ergonomic brand

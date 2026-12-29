@@ -30,6 +30,7 @@
 //! Generated; `tests/runtime_signatures.rs` checks it against the header.
 
 use super::HirType;
+use super::array_helpers::{ArrayOp, operation};
 
 pub(super) const STACK_EXHAUSTED: &str = "nts_stack_exhausted";
 /// The stack-overflow error, moved out of the active call region its throw
@@ -132,6 +133,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_at_bool",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_at_element",
         Some(&[
             None,
@@ -151,6 +158,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_at_optional",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_at_ref",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
         None,
@@ -164,6 +177,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     (
         "nts_array_concat",
+        Some(&[None, None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_concat_bool",
         Some(&[None, None]),
         None,
         Raising::NoRaise,
@@ -188,6 +207,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     ("nts_array_dense", Some(&[None]), None, Raising::NoRaise),
     (
+        "nts_array_dense_value",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_element",
         Some(&[
             None,
@@ -207,6 +232,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_extend_bool",
+        Some(&[None, None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_extend_foreign",
         Some(&[None, None]),
         None,
@@ -214,6 +245,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     (
         "nts_array_extend_ref",
+        Some(&[None, None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_extend_value",
         Some(&[None, None]),
         None,
         Raising::NoRaise,
@@ -240,6 +277,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_fill_value",
+        Some(&[None, None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_from_handles",
         Some(&[
             None,
@@ -254,8 +297,26 @@ static SIGNATURES: &[Declared] = &[
     ),
     ("nts_array_handles", Some(&[None]), None, Raising::NoRaise),
     (
+        "nts_array_has_index_value",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_hole_at_value",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_hole_checked",
         Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_hole_checked_value",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
         None,
         Raising::NoRaise,
     ),
@@ -265,7 +326,19 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
+    (
+        "nts_array_hole_put_value",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_hole_read", Some(&[None]), None, Raising::NoRaise),
+    (
+        "nts_array_hole_read_value",
+        Some(&[Some(HirType::Erased)]),
+        Some(HirType::Erased),
+        Raising::NoRaise,
+    ),
     (
         "nts_array_holes_carried",
         Some(&[None, None]),
@@ -279,8 +352,26 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_holes_filled_value",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_holes_made_value",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_includes",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_includes_bool",
+        Some(&[None, Some(HirType::Bool)]),
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
@@ -303,8 +394,20 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_includes_value",
+        Some(&[None, None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_index_of",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_index_of_bool",
+        Some(&[None, Some(HirType::Bool)]),
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
@@ -326,6 +429,13 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    (
+        "nts_array_index_of_value",
+        Some(&[None, None]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    ("nts_array_join_any", None, None, Raising::MayRaise),
     ("nts_array_join_num", None, None, Raising::NoRaise),
     (
         "nts_array_join_num_bounded",
@@ -347,8 +457,20 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    (
+        "nts_array_last_index_of_bool",
+        Some(&[None, Some(HirType::Bool)]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
     ("nts_array_last_index_of_ref", None, None, Raising::NoRaise),
     ("nts_array_last_index_of_str", None, None, Raising::NoRaise),
+    (
+        "nts_array_last_index_of_value",
+        Some(&[None, None]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
     (
         "nts_array_length",
         Some(&[None]),
@@ -386,16 +508,64 @@ static SIGNATURES: &[Declared] = &[
     ("nts_array_of_numbers", None, None, Raising::NoRaise),
     ("nts_array_of_values", None, None, Raising::NoRaise),
     (
+        "nts_array_open",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_open_bool",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_open_ref",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_open_value",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_pop",
         Some(&[None]),
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    ("nts_array_pop_bool", Some(&[None]), None, Raising::NoRaise),
+    ("nts_array_pop_optional", None, None, Raising::NoRaise),
     ("nts_array_pop_ref", None, None, Raising::NoRaise),
-    ("nts_array_pop_value", None, None, Raising::NoRaise),
+    ("nts_array_pop_value", Some(&[None]), None, Raising::NoRaise),
     (
         "nts_array_push",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_push_bool",
+        Some(&[None, Some(HirType::Bool)]),
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
@@ -435,7 +605,19 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_array_reverse", None, None, Raising::NoRaise),
+    (
+        "nts_array_reverse_bool",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_reverse_ref", None, None, Raising::NoRaise),
+    (
+        "nts_array_reverse_value",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
     (
         "nts_array_set_length",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
@@ -467,6 +649,18 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    (
+        "nts_array_shift_bool",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_shift_optional",
+        Some(&[None]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_shift_ref", Some(&[None]), None, Raising::NoRaise),
     (
         "nts_array_shift_value",
@@ -476,6 +670,16 @@ static SIGNATURES: &[Declared] = &[
     ),
     (
         "nts_array_slice",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_slice_bool",
         Some(&[
             None,
             Some(HirType::Float { bits: 64 }),
@@ -533,7 +737,23 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_sort_writeback_value",
+        Some(&[None, None, None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_splice",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_splice_bool",
         Some(&[
             None,
             Some(HirType::Float { bits: 64 }),
@@ -552,6 +772,16 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    (
+        "nts_array_splice_value",
+        Some(&[
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_to_string", None, None, Raising::MayRaise),
     ("nts_array_unlend", Some(&[None]), None, Raising::NoRaise),
     (
@@ -561,7 +791,19 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_array_unshift_bool",
+        Some(&[None, Some(HirType::Bool)]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_array_unshift_ref",
+        Some(&[None, None]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_unshift_value",
         Some(&[None, None]),
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
@@ -3709,10 +3951,17 @@ pub enum ErasedArrays {
 /// helper fails there until it is answered. A helper missing here, or any
 /// other external, may make an array.
 const ERASED_ANSWERS: &[(&str, ErasedArrays)] = &[
+    ("nts_array_at_bool", ErasedArrays::NeverMakes),
     ("nts_array_at_element", ErasedArrays::NeverMakes),
+    ("nts_array_at_optional", ErasedArrays::NeverMakes),
     ("nts_array_at_value", ErasedArrays::NeverMakes),
     ("nts_array_element", ErasedArrays::NeverMakes),
+    ("nts_array_hole_read_value", ErasedArrays::NeverMakes),
+    ("nts_array_pop_bool", ErasedArrays::NeverMakes),
+    ("nts_array_pop_optional", ErasedArrays::NeverMakes),
     ("nts_array_pop_value", ErasedArrays::NeverMakes),
+    ("nts_array_shift_bool", ErasedArrays::NeverMakes),
+    ("nts_array_shift_optional", ErasedArrays::NeverMakes),
     ("nts_array_shift_value", ErasedArrays::NeverMakes),
     // An unhandled rejection's reason lands here too (`nts_promise_reason`).
     ("nts_landing_thrown", ErasedArrays::MayMake),
@@ -3806,26 +4055,25 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_array_from_handles"
         | "nts_object_new"
         | "nts_object_new_in" => PassedIn,
-        "nts_array_concat"
-        | "nts_array_concat_foreign"
-        | "nts_array_concat_ref"
-        | "nts_array_concat_value"
-        | "nts_array_fill"
-        | "nts_array_fill_bool"
-        | "nts_array_fill_foreign"
-        | "nts_array_fill_ref"
-        | "nts_array_of_values"
-        | "nts_array_reverse"
-        | "nts_array_reverse_ref"
-        | "nts_array_slice"
-        | "nts_array_slice_foreign"
-        | "nts_array_slice_ref"
-        | "nts_array_slice_value"
+        "nts_array_of_values"
         | "nts_array_sort_str"
-        | "nts_array_splice"
-        | "nts_array_splice_ref"
         | "nts_array_writable"
         | "nts_region_detach" => FirstArgument,
+        // The array itself, or a new one of its kind.
+        _ if matches!(
+            operation(name),
+            Some((
+                ArrayOp::Concat
+                    | ArrayOp::Fill
+                    | ArrayOp::Reverse
+                    | ArrayOp::Slice
+                    | ArrayOp::Splice,
+                _
+            ))
+        ) =>
+        {
+            FirstArgument
+        }
         "nts_map_new"
         | "nts_map_new_f64"
         | "nts_map_copy"
@@ -4214,20 +4462,32 @@ pub fn into_form(target: &str) -> String {
 pub const READS_ONLY: &[&str] = &[
     // Not nts_access_key_description: it allocates or retains its result.
     "nts_array_at",
-    // Not `nts_array_at_ref`: it retains the element it returns.
-    "nts_array_at_value",
-    // A hole's two questions compare an address and retain nothing.
+    // Not `nts_array_at_ref` or `_value`: each retains what it returns.
+    "nts_array_at_bool",
+    "nts_array_at_optional",
+    // A hole's questions compare an address and retain nothing.
+    "nts_array_has_index_value",
+    "nts_array_hole_at_value",
     "nts_array_hole_is",
     "nts_array_hole_read",
+    "nts_array_hole_read_value",
     "nts_array_includes",
+    "nts_array_includes_bool",
     "nts_array_includes_ref",
     "nts_array_includes_str",
     "nts_array_includes_str_value",
+    "nts_array_includes_value",
     "nts_array_index_of",
+    "nts_array_index_of_bool",
     "nts_array_index_of_ref",
     "nts_array_index_of_str",
     "nts_array_index_of_str_value",
+    "nts_array_index_of_value",
     "nts_array_last_index_of",
+    "nts_array_last_index_of_bool",
+    "nts_array_last_index_of_ref",
+    "nts_array_last_index_of_str",
+    "nts_array_last_index_of_value",
     "nts_bigint_compare_string",
     "nts_bigint_unbox",
     "nts_buffer_byte_length",
@@ -4475,7 +4735,9 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         | super::tables::ENTRY_GET_F64 => MemoryEffect::TableKeyLookup,
         "nts_raise" => MemoryEffect::Raise,
         "nts_raise_take" => MemoryEffect::TakeRaise,
-        "nts_array_sort_writeback_ref" => MemoryEffect::SortWriteback,
+        "nts_array_sort_writeback_ref" | "nts_array_sort_writeback_value" => {
+            MemoryEffect::SortWriteback
+        }
         _ => return None,
     })
 }

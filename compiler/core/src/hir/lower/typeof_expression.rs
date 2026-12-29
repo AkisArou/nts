@@ -136,6 +136,51 @@ impl FuncBuilder<'_> {
         ))
     }
 
+    /// The value a name of this frame is bound to, where a cell does not hold it.
+    fn bound_to(&self, operand: NodeId) -> Option<ValueId> {
+        let symbol = self.node(self.through_parentheses(operand)).symbol?;
+        if self.cell_of(symbol.0).is_some() {
+            return None;
+        }
+        self.bindings.get(&symbol.0).copied()
+    }
+
+    /// Whether `operand` names a variable at module scope of a type whose
+    /// binding may hold any value ([`Self::reads_a_narrow_slot`]).
+    fn names_a_binding(&self, operand: NodeId) -> bool {
+        self.node(self.through_parentheses(operand))
+            .symbol
+            .and_then(|symbol| self.module.variables.get(&symbol.0))
+            .is_some_and(|&global| {
+                let ty = &self.module.types[global as usize];
+                crate::hir::widened_arrays::viewable(ty, &HirType::Erased)
+            })
+    }
+
+    /// Whether `value` is an element read out of a `number[]` or `boolean[]`,
+    /// which a wider name for the same array may have written anything into,
+    /// or a variable at module scope that may hold such an element: its
+    /// `typeof` is the whole program's to answer (`hir::widened_arrays`).
+    pub(super) fn reads_a_narrow_slot(&self, value: ValueId) -> bool {
+        let op = &self.values[value.0 as usize];
+        self.narrow_slot_of(value).is_some()
+            || matches!(op.kind, OpKind::GlobalGet(_))
+                && crate::hir::widened_arrays::viewable(&op.ty, &HirType::Erased)
+    }
+
+    /// The array [`Self::reads_a_narrow_slot`] reads.
+    pub(super) fn narrow_slot_of(&self, value: ValueId) -> Option<ValueId> {
+        let op = &self.values[value.0 as usize];
+        let OpKind::ArrayGet { array, .. } = op.kind else {
+            return None;
+        };
+        (matches!(
+            self.values[array.0 as usize].ty,
+            HirType::Managed(ManagedType::Array(_))
+        ) && crate::hir::widened_arrays::viewable(&op.ty, &HirType::Erased))
+        .then_some(array)
+    }
+
     /// The expression inside any number of parentheses.
     ///
     /// `(((x)))` is `x` for every question this compiler asks of an operand, and a
@@ -396,6 +441,36 @@ impl FuncBuilder<'_> {
         self.claimed_read_typeof(id, operand).map(Ok)
     }
 
+    /// `typeof operand` where the operand's type is `answer`, but for an
+    /// element whose slot the whole program chooses.
+    ///
+    /// **The operand runs, whatever the answer is.** `typeof` evaluates it
+    /// (ECMA-262's `UnaryExpression : typeof UnaryExpression` begins by
+    /// evaluating the operand), and only a bare `null` or `undefined` keyword
+    /// has nothing to evaluate -- those two also having no representation to
+    /// lower into, which is why they are the exemption rather than a special
+    /// case. The value is discarded: the answer is a constant, and DCE removes
+    /// the evaluation where it has no effects.
+    fn typeof_from_the_type(
+        &mut self,
+        id: NodeId,
+        operand: NodeId,
+        answer: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let evaluated = if self.operand_has_no_effects(operand) && !self.names_a_binding(operand) {
+            self.bound_to(operand)
+        } else {
+            Some(self.lower_expression(operand)?)
+        };
+        let origin = self.origin(id);
+        let text = HirType::Managed(ManagedType::String);
+        if let Some(read) = evaluated.filter(|read| self.reads_a_narrow_slot(*read)) {
+            let mark = crate::hir::widened_arrays::TYPEOF;
+            return Ok(self.runtime_call(mark, vec![read], text, origin));
+        }
+        Ok(self.push(OpKind::ConstString(answer.to_owned().into()), text, origin))
+    }
+
     pub(super) fn lower_typeof(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         let operand = *self
             .children(id)
@@ -417,23 +492,8 @@ impl FuncBuilder<'_> {
                  runtime tag",
                 )
             });
-        // **The operand runs, whatever the answer is.** `typeof` evaluates it
-        // (ECMA-262's `UnaryExpression : typeof UnaryExpression` begins by
-        // evaluating the operand), and only a bare `null` or `undefined` keyword
-        // has nothing to evaluate -- those two also having no representation to
-        // lower into, which is why they are the exemption rather than a special
-        // case. The value is discarded: the answer is the constant above, and DCE
-        // removes the evaluation where it has no effects.
         if let Ok(answer) = answer {
-            if !self.operand_has_no_effects(operand) {
-                self.lower_expression(operand)?;
-            }
-            let origin = self.origin(id);
-            return Ok(self.push(
-                OpKind::ConstString(answer.to_owned().into()),
-                HirType::Managed(ManagedType::String),
-                origin,
-            ));
+            return self.typeof_from_the_type(id, operand, answer);
         }
         // An erased value *has* the runtime tag the message above asks for, and
         // reading it is what `typeof` means. The tag is an integer and the

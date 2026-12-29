@@ -361,6 +361,19 @@ pub(in crate::hir::lower) fn conversion_inputs(
                     .into_iter()
                     .collect();
             }
+            // `xs.join(…)` and `xs.toString()` print every element of `xs`.
+            if matches!(
+                probe
+                    .children(callee)
+                    .last()
+                    .and_then(|member| probe.called_member_name(*member))
+                    .as_deref(),
+                Some("join" | "toString")
+            ) && let Some(receiver) = probe.children(callee).first().copied()
+                && probe.receiver_is_an_array(callee)
+            {
+                return vec![receiver];
+            }
             Vec::new()
         }
         Some(syntax::TEMPLATE_SPAN) => probe.children(node).first().copied().into_iter().collect(),

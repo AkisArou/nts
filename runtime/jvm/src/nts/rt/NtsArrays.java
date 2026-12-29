@@ -91,4 +91,60 @@ final class NtsArrays {
         return true;
     }
 
+    /**
+     * `indexOf` over erased elements: `===`, which reads the tag, so a boxed
+     * number is found whichever box holds it.
+     */
+    static int indexOfValue(Object[] items, int length, NtsValue needle) {
+        for (int i = 0; i < length; i++) {
+            if (items[i] != null && NtsValue.strictEq((NtsValue) items[i], needle)) { return i; }
+        }
+        return -1;
+    }
+
+    static int lastIndexOfValue(Object[] items, int length, NtsValue needle) {
+        for (int i = length - 1; i >= 0; i--) {
+            if (items[i] != null && NtsValue.strictEq((NtsValue) items[i], needle)) { return i; }
+        }
+        return -1;
+    }
+
+    /**
+     * `includes`, whose `SameValueZero` finds a NaN where `===` does not, and
+     * which reads a hole as `undefined` where `indexOf` passes over it.
+     */
+    static boolean includesValue(Object[] items, int length, NtsValue needle) {
+        boolean nan = needle.tag == NtsValue.NUMBER && needle.num != needle.num;
+        for (int i = 0; i < length; i++) {
+            NtsValue held = NtsValue.orUndefined((NtsValue) items[i]);
+            if (nan ? held.tag == NtsValue.NUMBER && held.num != held.num
+                    : NtsValue.strictEq(held, needle)) { return true; }
+        }
+        return false;
+    }
+
+    // A hole in an array of erased values is a slot nothing was stored in: the
+    // null reference, which no erased value is. A stored `undefined` is the
+    // object `UNDEFINED_VALUE`.
+    static boolean holeAt(Object[] items, int length, double index) {
+        return index >= length || items[(int) index] == null;
+    }
+    static void holeChecked(Object[] items, int length, double index) {
+        if (holeAt(items, length, index)) {
+            throw new NtsRefusal("no element at " + (int) index
+                + ", which this operation has no answer for");
+        }
+    }
+    static void dense(Object[] items, int length) {
+        for (int i = 0; i < length; i++) { holeChecked(items, length, i); }
+    }
+    static void holesFilled(Object[] items, int length) {
+        for (int i = 0; i < length; i++) {
+            if (items[i] == null) { items[i] = NtsValue.UNDEFINED_VALUE; }
+        }
+    }
+    static boolean hasIndex(Object[] items, int length, double index) {
+        int i = (int) index;
+        return i == index && i >= 0 && i < length && items[i] != null;
+    }
 }

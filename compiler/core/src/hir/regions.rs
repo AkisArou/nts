@@ -185,8 +185,36 @@ pub(super) fn helper(
     helper_by_name(name, entry_unwind)
 }
 
+/// Whether a helper reads an array and keeps nothing of it: the searches, the
+/// element reads and the length.
+fn reads_an_array(name: &str) -> bool {
+    matches!(
+        name,
+        "nts_array_includes"
+            | "nts_array_includes_ref"
+            | "nts_array_includes_str"
+            | "nts_array_index_of"
+            | "nts_array_index_of_ref"
+            | "nts_array_index_of_str"
+            | "nts_array_last_index_of"
+            | "nts_array_length"
+            | "nts_array_at"
+            | "nts_array_at_ref"
+            | "nts_array_at_bool"
+            | "nts_array_at_optional"
+            | "nts_array_at_value"
+            | "nts_array_includes_bool"
+            | "nts_array_includes_value"
+            | "nts_array_index_of_bool"
+            | "nts_array_index_of_value"
+            | "nts_array_last_index_of_bool"
+            | "nts_array_last_index_of_value"
+    )
+}
+
 fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Option<Helper> {
     Some(match name {
+        _ if reads_an_array(name) => Helper::Reads,
         "nts_string_eq"
         | "nts_str_index_of"
         | "nts_str_index_of_from"
@@ -202,17 +230,6 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_str_is_well_formed"
         | "nts_str_to_number"
         | "nts_string_truthy"
-        | "nts_array_includes"
-        | "nts_array_includes_ref"
-        | "nts_array_includes_str"
-        | "nts_array_index_of"
-        | "nts_array_index_of_ref"
-        | "nts_array_index_of_str"
-        | "nts_array_last_index_of"
-        | "nts_array_length"
-        | "nts_array_at"
-        | "nts_array_at_ref"
-        | "nts_array_at_value"
         | "nts_value_of_number"
         | "nts_value_of_boolean"
         | "nts_raising"
@@ -251,11 +268,16 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_view_join_bounded" => Helper::Makes,
         // The reference slice allocates even for an empty or full range.
         // It retains the selected elements in the new array.
-        "nts_array_slice" | "nts_array_slice_ref" => Helper::Copies { from: 0 },
-        "nts_array_push_ref" | "nts_array_push_value" | "nts_array_unshift_ref" => {
-            Helper::Fills { into: 0 }
+        "nts_array_slice" | "nts_array_slice_bool" | "nts_array_slice_ref" => {
+            Helper::Copies { from: 0 }
         }
+        "nts_array_push_ref"
+        | "nts_array_push_value"
+        | "nts_array_unshift_ref"
+        | "nts_array_unshift_value" => Helper::Fills { into: 0 },
         "nts_array_push"
+        | "nts_array_push_bool"
+        | "nts_array_unshift_bool"
         | "nts_array_unshift"
         | "nts_array_set_length"
         | "nts_array_set_length_ref"
@@ -271,9 +293,12 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_str_append_char_at"
         | "nts_str_append_char_code"
         | "nts_str_append_number" => Helper::Grows { into: 0 },
-        "nts_array_pop" | "nts_array_shift" | "nts_array_shift_ref" | "nts_array_shift_value" => {
-            Helper::Takes { from: 0 }
-        }
+        "nts_array_pop"
+        | "nts_array_pop_bool"
+        | "nts_array_shift"
+        | "nts_array_shift_bool"
+        | "nts_array_shift_ref"
+        | "nts_array_shift_optional" => Helper::Takes { from: 0 },
         "nts_region_detach" => Helper::Detaches { from: 0 },
         // Ownership transfer alone does not escape a region when the process
         // ends. Only a product that installs a surviving landing keeps it.

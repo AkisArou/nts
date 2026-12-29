@@ -757,6 +757,12 @@ impl FuncBuilder<'_> {
             return Ok(None);
         }
         let origin = self.origin(element);
+        // The default is for an element that is not there, and not for an
+        // `undefined` a wider name for the array stored.
+        if crate::hir::widened_arrays::viewable(&element_ty, &HirType::Erased) {
+            let mark = crate::hir::widened_arrays::PRESENT;
+            self.runtime_call(mark, vec![value], HirType::Void, origin.clone());
+        }
         #[allow(clippy::cast_precision_loss)]
         let at = position as f64;
         let index = self.push(OpKind::ConstFloat(at), HirType::NUMBER, origin.clone());
@@ -1594,7 +1600,7 @@ impl FuncBuilder<'_> {
                     ))
                 }
             }
-            _ => Ok(None),
+            _ => Ok(self.absence_of(at, value)),
         }
     }
 

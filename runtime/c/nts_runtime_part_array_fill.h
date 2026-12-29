@@ -50,8 +50,8 @@ double nts_array_at(const NtsArray *a, double at) {
   return offset < 0 ? (double)NAN : nts_numbers(a)[(uint32_t)offset];
 }
 
-/* `at` where the result keeps its `undefined`. See `nts_array_pop_value`. */
-NtsValue nts_array_at_value(const NtsArray *a, double at) {
+/* `at` where the result keeps its `undefined`. See `nts_array_pop_optional`. */
+NtsValue nts_array_at_optional(const NtsArray *a, double at) {
   double offset = nts_array_offset(a, at);
   return offset < 0 ? nts_absent_number()
                     : nts_value_of_number(nts_numbers(a)[(uint32_t)offset]);
@@ -91,6 +91,19 @@ NtsArray *nts_array_fill_bool(NtsArray *a, bool value) {
   bool *items = NTS_ITEMS(a, bool);
   for (uint32_t at = 0; at < a->header.length; at++) {
     items[at] = value;
+  }
+  return nts_array_same(a);
+}
+
+NtsArray *nts_array_fill_value(NtsArray *a, NtsValue value) {
+  NtsValue *items = NTS_ITEMS(a, NtsValue);
+  for (uint32_t at = 0; at < a->header.length; at++) {
+    /* Stored before the old element goes: its release can run a platform's
+     * code, which may look at this array. */
+    NtsValue old = nts_value_load(&items[at]);
+    nts_value_retain(value);
+    items[at] = value;
+    nts_value_release(old);
   }
   return nts_array_same(a);
 }

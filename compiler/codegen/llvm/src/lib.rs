@@ -4672,6 +4672,11 @@ fn unnamed_helpers(program: &Emission<'_>) -> Vec<&'static str> {
                 "nts_str_concat_write_part",
                 "nts_str_concat_write_u32",
             ],
+            // An erasure of an array says what its null slots mean.
+            OpKind::Erase {
+                slots: nts_core::hir::Absent::Null,
+                ..
+            } => &["nts_array_mark_null_slots"],
             _ => continue,
         };
         for &name in names {

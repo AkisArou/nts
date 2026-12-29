@@ -89,6 +89,28 @@ fn has_erased_payload(ty: &HirType) -> bool {
     }
 }
 
+/// Whether a helper answers a tag that is already held. Tagged array slots and
+/// map entries hold theirs, and a tagged promise reason forwards one. `WinRT`
+/// unboxes primitives, strings, their arrays and COM handles, which do not own
+/// compiled closure references.
+fn forwards_a_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "nts_promise_reason"
+            | "nts_array_at_bool"
+            | "nts_array_at_optional"
+            | "nts_array_at_value"
+            | "nts_array_hole_read_value"
+            | "nts_array_pop_bool"
+            | "nts_array_pop_optional"
+            | "nts_array_pop_value"
+            | "nts_array_shift_bool"
+            | "nts_array_shift_optional"
+            | "nts_array_shift_value"
+            | "nts_winrt_unbox"
+    )
+}
+
 impl<'a> ErasedSources<'a> {
     /// Every operation of `func`, as [`Self::record`] reads one.
     pub(super) fn record_function(&mut self, func: &'a Func) {
@@ -152,18 +174,7 @@ impl<'a> ErasedSources<'a> {
                     // makes a value erased only to be raised a source: see
                     // `raised_only`.
                     ("nts_raise_take" | "nts_landing_thrown", _) => self.raised.read = true,
-                    // Tagged array slots and map entries already hold tags.
-                    // Tagged promise reasons forward existing tags.
-                    // WinRT unboxes primitives, strings, their arrays and COM
-                    // handles, which do not own compiled closure references.
-                    (
-                        "nts_promise_reason"
-                        | "nts_array_at_value"
-                        | "nts_array_pop_value"
-                        | "nts_array_shift_value"
-                        | "nts_winrt_unbox",
-                        _,
-                    ) => {}
+                    (name, _) if forwards_a_tag(name) => {}
                     // Both physical ABIs read existing slots. An f64 value
                     // has no reference, and the key's tag is still the tag
                     // supplied by the existing key writer.
@@ -175,7 +186,10 @@ impl<'a> ErasedSources<'a> {
                         | "nts_array_new_uninitialized"
                         | "nts_array_of_values"
                         | "nts_array_concat_value"
+                        | "nts_array_fill_value"
+                        | "nts_array_reverse_value"
                         | "nts_array_slice_value"
+                        | "nts_array_splice_value"
                         | "nts_array_writable"
                         | "nts_map_extend"
                         | "nts_promise_new"

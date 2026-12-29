@@ -116,25 +116,22 @@ NtsArray *nts_array_sort_str(NtsArray *a, uint32_t null_slot) {
   return nts_array_same(a);
 }
 
-NtsArray *nts_array_reverse_ref(NtsArray *a) {
-  void **items = NTS_ITEMS(a, void *);
-  for (uint32_t at = 0; at * 2u + 1u < a->header.length; at++) {
-    void *swap = items[at];
-    items[at] = items[a->header.length - 1u - at];
-    items[a->header.length - 1u - at] = swap;
+/* `reverse` moves elements within one array, so no count changes and only the
+ * slot's type is a question: one loop, written per type. */
+#define NTS_ARRAY_REVERSE(name, type)                                          \
+  NtsArray *name(NtsArray *a) {                                                \
+    type *items = NTS_ITEMS(a, type);                                          \
+    for (uint32_t at = 0; at * 2u + 1u < a->header.length; at++) {             \
+      type swap = items[at];                                                   \
+      items[at] = items[a->header.length - 1u - at];                           \
+      items[a->header.length - 1u - at] = swap;                                \
+    }                                                                          \
+    return nts_array_same(a);                                                  \
   }
-  return nts_array_same(a);
-}
-
-NtsArray *nts_array_reverse(NtsArray *a) {
-  double *items = nts_numbers(a);
-  for (uint32_t at = 0; at * 2u + 1u < a->header.length; at++) {
-    double swap = items[at];
-    items[at] = items[a->header.length - 1u - at];
-    items[a->header.length - 1u - at] = swap;
-  }
-  return nts_array_same(a);
-}
+NTS_ARRAY_REVERSE(nts_array_reverse_ref, void *)
+NTS_ARRAY_REVERSE(nts_array_reverse_bool, bool)
+NTS_ARRAY_REVERSE(nts_array_reverse_value, NtsValue)
+NTS_ARRAY_REVERSE(nts_array_reverse, double)
 
 /* `xs.splice(start, count)`: remove a run and hand it back.
  *
@@ -150,9 +147,12 @@ NtsArray *nts_array_reverse(NtsArray *a) {
  * Every one of those twelve calls throws the result away, which this cannot see
  * and so still allocates for. A `_void` form chosen where the result is dead
  * would be the fix, and it is a question about the caller rather than about
- * this. */
-static NtsArray *nts_array_splice_at(NtsArray *a, double start, double count,
-                                     size_t width) {
+ * this.
+ *
+ * Inlined into each width's helper, so a slot kind more leaves the others'
+ * code as it was. */
+static inline __attribute__((always_inline)) NtsArray *
+nts_array_splice_at(NtsArray *a, double start, double count, size_t width) {
   uint32_t length = a->header.length;
   uint32_t from = nts_str_clamp(start, length, 1);
   uint32_t take = nts_str_clamp(count, length - from, 0);
@@ -191,9 +191,9 @@ static NtsArray *nts_array_splice_at(NtsArray *a, double start, double count,
  * `throw` to raise from here.
  *
  * **Growing does not throw in JavaScript** -- `xs.length = 10` on three
- * elements is legal and produces seven holes. An array of references marks
- * them with `NTS_ARRAY_HOLE` (`nts_array_set_length_ref`). Every other element
- * kind refuses here: a double, a boolean or a tagged value has no hole in its
+ * elements is legal and produces seven holes. An array of references or of
+ * tagged values marks them (`nts_array_set_length_ref`, `_value`). Every other
+ * element kind refuses here: a double or a boolean has no hole in its
  * representation yet, so the honest answer is a refusal rather than seven
  * zeroes that read as elements. That is our limitation rather than the
  * language's, and it is worth the two being told apart. */
@@ -228,7 +228,7 @@ static void nts_array_set_length_at(NtsArray *a, double n, size_t width) {
  * least doubled so that growing one at a time stays linear, then every new
  * slot is the sentinel. The array's storage bound is the allocator's, which
  * refuses past `NTS_MAX_LENGTH` by name. */
-static void nts_array_grow_holes(NtsArray *a, uint32_t want) {
+static void nts_array_reserve_length(NtsArray *a, uint32_t want) {
   if (!(want <= (uint32_t)NTS_MAX_LENGTH)) {
     fprintf(stderr, NTS_REFUSED "an array grown past its storage bound (%u)\n",
             want);
@@ -238,6 +238,9 @@ static void nts_array_grow_holes(NtsArray *a, uint32_t want) {
     uint32_t doubled = a->capacity * 2u;
     nts_array_grow_to(a, doubled > want ? doubled : want);
   }
+}
+static void nts_array_grow_holes(NtsArray *a, uint32_t want) {
+  nts_array_reserve_length(a, want);
   void **items = NTS_ITEMS(a, void *);
   for (uint32_t at = a->header.length; at < want; at++) {
     items[at] = NTS_ARRAY_HOLE;
@@ -332,6 +335,64 @@ void nts_array_holes_filled(NtsArray *array) {
   }
   array->header.flags &= ~NTS_ARRAY_HOLEY;
 }
+
+/* The same of a tagged value (`nts_array_is_value_hole`), whose hole is an
+ * `undefined` with a mark in the payload `undefined` leaves zero. */
+static void nts_array_put_holes(NtsArray *a, uint32_t from) {
+  NtsValue hole = nts_value_of_undefined();
+  hole.payload = (uintptr_t)&nts_array_hole;
+  for (uint32_t at = from; at < a->header.length; at++) {
+    NTS_ITEMS(a, NtsValue)[at] = hole;
+  }
+}
+
+void nts_array_holes_made_value(NtsArray *array) {
+  nts_array_put_holes(array, 0u);
+}
+
+void nts_array_hole_put_value(NtsArray *array, double index) {
+  NtsValue hole = nts_value_of_undefined();
+  hole.payload = (uintptr_t)&nts_array_hole;
+  NTS_ITEMS(array, NtsValue)[(uint32_t)index] = hole;
+}
+
+bool nts_array_hole_at_value(const NtsArray *array, double index) {
+  return index >= (double)array->header.length ||
+         nts_array_is_value_hole(
+             nts_value_load(&NTS_ITEMS(array, NtsValue)[(uint32_t)index]));
+}
+
+/* An operation reached a missing element that its result has no slot for: `map`
+ * into an array of another kind of element, or `reduce` starting from one. */
+void nts_array_hole_checked_value(const NtsArray *array, double index) {
+  if (nts_array_hole_at_value(array, index)) {
+    fprintf(stderr,
+            NTS_REFUSED "no element at %u, which this operation has "
+                        "no answer for\n",
+            (uint32_t)index);
+    abort();
+  }
+}
+
+void nts_array_dense_value(const NtsArray *array) {
+  for (uint32_t at = 0; at < array->header.length; at++) {
+    nts_array_hole_checked_value(array, (double)at);
+  }
+}
+
+void nts_array_holes_filled_value(NtsArray *array) {
+  NtsValue *items = NTS_ITEMS(array, NtsValue);
+  for (uint32_t at = 0; at < array->header.length; at++) {
+    items[at] = nts_array_hole_read_value(nts_value_load(&items[at]));
+  }
+}
+
+bool nts_array_has_index_value(const NtsArray *array, double index) {
+  return index >= 0.0 && index < (double)array->header.length &&
+         index == (double)(uint32_t)index &&
+         !nts_array_hole_at_value(array, index);
+}
+
 void nts_array_set_length_foreign(NtsArray *a, double n) {
   nts_array_set_length_counted(a, n, nts_array_family(a)->release, true);
 }
@@ -340,6 +401,12 @@ void nts_array_set_length_foreign(NtsArray *a, double n) {
  * and the tag is what says which. */
 void nts_array_set_length_value(NtsArray *a, double n) {
   uint32_t length = a->header.length;
+  if (n > (double)length && n == nts_to_integer(n) && n <= 4294967295.0) {
+    nts_array_reserve_length(a, (uint32_t)n);
+    a->header.length = (uint32_t)n;
+    nts_array_put_holes(a, length);
+    return;
+  }
   nts_array_set_length_at(a, n, sizeof(NtsValue));
   for (uint32_t at = a->header.length; at < length; at++) {
     nts_value_release(nts_value_load(&NTS_ITEMS(a, NtsValue)[at]));
@@ -350,8 +417,48 @@ NtsArray *nts_array_splice(NtsArray *a, double start, double count) {
   return nts_array_splice_at(a, start, count, sizeof(double));
 }
 
+NtsArray *nts_array_splice_bool(NtsArray *a, double start, double count) {
+  return nts_array_splice_at(a, start, count, sizeof(bool));
+}
+
 NtsArray *nts_array_splice_ref(NtsArray *a, double start, double count) {
   return nts_array_splice_at(a, start, count, sizeof(void *));
+}
+
+NtsArray *nts_array_splice_value(NtsArray *a, double start, double count) {
+  return nts_array_splice_at(a, start, count, sizeof(NtsValue));
+}
+
+/* A run of `count` empty slots at `at`, which clamps as `splice`'s start does.
+ * The slots are zeroed: a null reference, an `undefined`. So a store into one
+ * gives nothing up, and a walk that met one would read no stale element. */
+static double nts_array_open_at(NtsArray *a, double at, double count,
+                                size_t width) {
+  uint32_t length = a->header.length;
+  uint32_t from = nts_str_clamp(at, length, 1);
+  uint32_t room = (uint32_t)count;
+  nts_array_reserve_length(a, length + room);
+  unsigned char *slot = (unsigned char *)a->elements + (size_t)from * width;
+  memmove(slot + (size_t)room * width, slot, (size_t)(length - from) * width);
+  memset(slot, 0, (size_t)room * width);
+  a->header.length = length + room;
+  return (double)from;
+}
+
+double nts_array_open(NtsArray *a, double at, double count) {
+  return nts_array_open_at(a, at, count, sizeof(double));
+}
+
+double nts_array_open_bool(NtsArray *a, double at, double count) {
+  return nts_array_open_at(a, at, count, sizeof(bool));
+}
+
+double nts_array_open_ref(NtsArray *a, double at, double count) {
+  return nts_array_open_at(a, at, count, sizeof(void *));
+}
+
+double nts_array_open_value(NtsArray *a, double at, double count) {
+  return nts_array_open_at(a, at, count, sizeof(NtsValue));
 }
 
 /* `push` on an array whose elements are erased. See the header for what
@@ -400,6 +507,22 @@ void nts_array_extend(NtsArray *dst, const NtsArray *src) {
   }
 }
 
+void nts_array_extend_bool(NtsArray *dst, const NtsArray *src) {
+  const bool *items = NTS_ITEMS(src, bool);
+  for (uint32_t at = 0; at < src->header.length; at++) {
+    nts_array_push_bool(dst, items[at]);
+  }
+}
+
+void nts_array_extend_value(NtsArray *dst, const NtsArray *src) {
+  const NtsValue *items = NTS_ITEMS(src, NtsValue);
+  for (uint32_t at = 0; at < src->header.length; at++) {
+    NtsValue element = nts_value_load(&items[at]);
+    nts_value_retain(element);
+    nts_array_push_value(dst, element);
+  }
+}
+
 static inline void nts_array_extend_counted(NtsArray *dst, const NtsArray *src,
                                             void *(*retain)(void *)) {
   void *const *items = NTS_ITEMS(src, void *);
@@ -414,15 +537,24 @@ void nts_array_extend_foreign(NtsArray *dst, const NtsArray *src) {
   nts_array_extend_counted(dst, src, nts_array_family(src)->retain);
 }
 
-NtsArray *nts_array_concat(const NtsArray *a, const NtsArray *b) {
+/* Uncounted elements, whatever their width: bytes. Inlined into each width's
+ * helper, as `nts_array_splice_at` is. */
+static inline __attribute__((always_inline)) NtsArray *
+nts_array_concat_plain(const NtsArray *a, const NtsArray *b, size_t width) {
   uint32_t total = a->header.length + b->header.length;
   NtsArray *out =
       nts_array_new_uninitialized(a->header.descriptor, (double)total);
-  memcpy(nts_numbers(out), nts_numbers(a),
-         (size_t)a->header.length * sizeof(double));
-  memcpy(nts_numbers(out) + a->header.length, nts_numbers(b),
-         (size_t)b->header.length * sizeof(double));
+  unsigned char *into = (unsigned char *)out->elements;
+  memcpy(into, a->elements, (size_t)a->header.length * width);
+  memcpy(into + (size_t)a->header.length * width, b->elements,
+         (size_t)b->header.length * width);
   return out;
+}
+NtsArray *nts_array_concat(const NtsArray *a, const NtsArray *b) {
+  return nts_array_concat_plain(a, b, sizeof(double));
+}
+NtsArray *nts_array_concat_bool(const NtsArray *a, const NtsArray *b) {
+  return nts_array_concat_plain(a, b, sizeof(bool));
 }
 
 /* The same, and each element is a reference the new array now holds too -- so
@@ -508,7 +640,8 @@ NtsArray *nts_array_slice_value(const NtsArray *a, double from, double to) {
   return out;
 }
 
-NtsArray *nts_array_slice(const NtsArray *a, double from, double to) {
+static inline __attribute__((always_inline)) NtsArray *
+nts_array_slice_plain(const NtsArray *a, double from, double to, size_t width) {
   /* Negative counts from the end, as `String.prototype.slice` does. */
   uint32_t start = nts_str_clamp(from, a->header.length, 1);
   uint32_t end = nts_str_clamp(to, a->header.length, 1);
@@ -516,8 +649,15 @@ NtsArray *nts_array_slice(const NtsArray *a, double from, double to) {
   NtsArray *out =
       nts_array_new_uninitialized(a->header.descriptor, (double)count);
   if (count != 0) {
-    memcpy(nts_numbers(out), nts_numbers(a) + start,
-           (size_t)count * sizeof(double));
+    memcpy(out->elements,
+           (const unsigned char *)a->elements + (size_t)start * width,
+           (size_t)count * width);
   }
   return out;
+}
+NtsArray *nts_array_slice(const NtsArray *a, double from, double to) {
+  return nts_array_slice_plain(a, from, to, sizeof(double));
+}
+NtsArray *nts_array_slice_bool(const NtsArray *a, double from, double to) {
+  return nts_array_slice_plain(a, from, to, sizeof(bool));
 }

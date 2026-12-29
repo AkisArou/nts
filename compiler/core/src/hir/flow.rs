@@ -1810,7 +1810,11 @@ const INDEX: &[&str] = &[
     "nts_str_last_index_of",
     "nts_str_last_index_of_from",
     "nts_array_index_of",
+    "nts_array_index_of_bool",
+    "nts_array_index_of_value",
     "nts_array_last_index_of",
+    "nts_array_last_index_of_bool",
+    "nts_array_last_index_of_value",
 ];
 /// A table's cursor: the next live entry's index, or -1. Declared an `int32_t`,
 /// and bounded by the table, which never holds more than `NTS_MAX_LENGTH`
@@ -1821,6 +1825,7 @@ const CURSOR: &[&str] = &["nts_map_next"];
 /// a reference's, an erased value's.
 const LENGTH: &[&str] = &[
     "nts_array_push",
+    "nts_array_push_bool",
     "nts_array_push_ref",
     "nts_array_push_value",
 ];

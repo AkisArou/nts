@@ -64,6 +64,7 @@ int main(int argc, NtsCommandLineChar **argv) {
   NtsArray *cyclic = nts_array_new(&nts_desc_ref, 0);
   NtsMap *map = nts_map_new(NTS_KEY_STRING);
   const char *items[] = {"x", NULL};
+  const NtsValue undefined = NTS_VALUE_UNDEFINED;
 
   EXPLICIT(nts_array_new, &nts_desc_ref, &nts_desc_ref, 0);
   EXPLICIT(nts_array_new_uninitialized, &nts_desc_ref_acyclic,
@@ -113,4 +114,11 @@ int main(int argc, NtsCommandLineChar **argv) {
   COPY(nts_array_fill_ref, strings, NULL);
   COPY(nts_array_reverse, numbers);
   COPY(nts_array_slice, numbers, 0, 0);
+  COPY(nts_array_splice_bool, booleans, 0, 0);
+  COPY(nts_array_concat_bool, booleans, booleans);
+  COPY(nts_array_slice_bool, booleans, 0, 0);
+  COPY(nts_array_reverse_bool, booleans);
+  COPY(nts_array_splice_value, erased, 0, 0);
+  COPY(nts_array_reverse_value, erased);
+  COPY(nts_array_fill_value, erased, undefined);
 }

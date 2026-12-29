@@ -3804,6 +3804,7 @@ const RUNTIME_CONSUMES: &[(&str, usize)] = &[
     ("nts_array_push_ref", 1),
     ("nts_array_unshift_ref", 1),
     ("nts_array_push_value", 1),
+    ("nts_array_unshift_value", 1),
     ("nts_array_push_ref_in", 2),
     ("nts_array_push_value_in", 2),
     ("nts_raise", 0),
@@ -5008,13 +5009,18 @@ const RUNTIME_HANDS_BACK: &[&str] = &[
     // (`hir::holes`): the sentinel is immortal and its `undefined` is null.
     "nts_array_hole_checked",
     "nts_array_hole_read",
+    // The same for a tagged element, whose mark is an `undefined`.
+    "nts_array_hole_read_value",
     "nts_array_of_values",
     "nts_array_fill",
     "nts_array_fill_bool",
     "nts_array_fill_ref",
     "nts_array_fill_foreign",
+    "nts_array_fill_value",
     "nts_array_reverse",
+    "nts_array_reverse_bool",
     "nts_array_reverse_ref",
+    "nts_array_reverse_value",
     // Missing from here until 2026-09-25, while it returned through
     // `nts_array_same` like the rest: every `xs.sort()` released the array
     // twice. Both releases came after the last read while a release waited

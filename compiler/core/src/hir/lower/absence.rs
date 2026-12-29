@@ -671,7 +671,18 @@ impl FuncBuilder<'_> {
                     origin,
                 ))
             }
-            _ => None,
+            _ => {
+                // The caller lowers nothing for an absence, so the array, or the
+                // variable, has to stay one that holds what its type says.
+                if let Some(array) = self.narrow_slot_of(value) {
+                    let mark = crate::hir::widened_arrays::PRESENT;
+                    self.runtime_call(mark, vec![array], HirType::Void, origin);
+                } else if self.reads_a_narrow_slot(value) {
+                    let mark = crate::hir::widened_arrays::PRESENT;
+                    self.runtime_call(mark, vec![value], HirType::Void, origin);
+                }
+                None
+            }
         }
     }
 
@@ -869,18 +880,33 @@ impl FuncBuilder<'_> {
         // made `next() === undefined` skip the call to `next`, which node
         // makes -- a constant is what the *comparison* is, not what the
         // expression is.
-        match self.lower_expression(value) {
-            Ok(lowered) if Self::tests_undefined(operator, written) => {
-                self.observe_indexed_absence(value, lowered);
-            }
-            Ok(_) => {}
+        let lowered = match self.lower_expression(value) {
+            Ok(lowered) => lowered,
             Err(diagnostic) => return Some(Err(diagnostic)),
+        };
+        if Self::tests_undefined(operator, written) {
+            self.observe_indexed_absence(value, lowered);
         }
         let origin = self.origin(id);
         let negated = matches!(
             operator,
             syntax::EXCLAMATION_EQUALS_TOKEN | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
         );
+        // A number read out of an array a wider name may have written to: the
+        // element answers, once the whole program says what its slots hold.
+        if !equal && self.reads_a_narrow_slot(lowered) {
+            let mark = crate::hir::widened_arrays::AbsenceTest::mark(
+                !strict_operator(operator),
+                written,
+                negated,
+            );
+            return Some(Ok(self.runtime_call(
+                mark,
+                vec![lowered],
+                HirType::Bool,
+                origin,
+            )));
+        }
         let answer = if negated { !equal } else { equal };
         Some(Ok(self.push(
             OpKind::ConstBool(answer),

@@ -2,8 +2,8 @@
 
 use super::{
     ArrayFill, BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
-    NumericBuiltin, OpKind, Origin, Place, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId,
-    provided, syntax, type_bases,
+    NumericBuiltin, OpKind, Origin, SemanticSnapshot, TypeId, TypeKind, ValueId, provided, syntax,
+    type_bases,
 };
 
 /// [`representation`](super::representation), refusing a type that contains itself.
@@ -76,47 +76,6 @@ struct ViewShape {
     width: f64,
     kind: crate::hir::builtin::ElementKind,
     ty: HirType,
-}
-
-/// Builds one function.
-/// A construct `break` can leave.
-///
-/// A loop is one and so is a `switch`, and the difference between them is
-/// exactly `continue`: a loop has a latch to restart, a switch has none, and a
-/// `continue` written inside a switch belongs to the loop around it.
-/// The array method a name spells, for the three compiled as a loop.
-///
-/// `xs.forEach(f)` where `f` is a *variable* is a genuine dispatch and is not
-/// one of these -- the caller checks that the argument is an arrow written at
-/// the call site before taking this path.
-/// A method on an array of numbers: the runtime function, how many arguments
-/// follow the receiver, and what it evaluates to.
-///
-/// `absent_result` is the checker having left the `undefined` in. `pop`, `shift`
-/// and `at` each have a form that can say `undefined` and a form that cannot,
-/// and the one that cannot is what a caller who has narrowed it away gets.
-pub(super) fn numeric_array_method(
-    name: &str,
-    absent_result: bool,
-    array: &HirType,
-) -> Option<(&'static str, usize, HirType)> {
-    Some(match name {
-        "pop" if absent_result => ("nts_array_pop_value", 0, HirType::Erased),
-        "pop" => ("nts_array_pop", 0, HirType::NUMBER),
-        "shift" if absent_result => ("nts_array_shift_value", 0, HirType::Erased),
-        "shift" => ("nts_array_shift", 0, HirType::NUMBER),
-        "at" if absent_result => ("nts_array_at_value", 1, HirType::Erased),
-        "at" => ("nts_array_at", 1, HirType::NUMBER),
-        "indexOf" => ("nts_array_index_of", 1, HirType::NUMBER),
-        "lastIndexOf" => ("nts_array_last_index_of", 1, HirType::NUMBER),
-        "includes" => ("nts_array_includes", 1, HirType::Bool),
-        "concat" => ("nts_array_concat", 1, array.clone()),
-        "fill" => ("nts_array_fill", 1, array.clone()),
-        "reverse" => ("nts_array_reverse", 0, array.clone()),
-        "slice" => ("nts_array_slice", 2, array.clone()),
-        "splice" => ("nts_array_splice", 2, array.clone()),
-        _ => return None,
-    })
 }
 
 impl FuncBuilder<'_> {
@@ -595,68 +554,7 @@ impl FuncBuilder<'_> {
         );
         let view = self.view_over_fresh_buffer(id, bytes, length, shape, made_as)?;
 
-        let start = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        let header = self.new_block();
-        let body = self.new_block();
-        let exit = self.new_block();
-        self.terminate(Terminator::Jump {
-            target: header,
-            args: vec![start],
-        });
-
-        self.switch_to(header);
-        let index = self.push_block_param(header, HirType::NUMBER, origin.clone());
-        let more = self.push(
-            OpKind::Binary {
-                op: BinOp::Lt,
-                lhs: index,
-                rhs: length,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
-        self.terminate(Terminator::Branch {
-            cond: more,
-            then_target: body,
-            then_args: Vec::new(),
-            else_target: exit,
-            else_args: Vec::new(),
-        });
-
-        self.switch_to(body);
-        let element = self.values[source.0 as usize].ty.clone();
-        let HirType::Managed(ManagedType::Array(element)) = element else {
-            return Err(
-                self.unsupported(id, "a typed array copied from something with no elements")
-            );
-        };
-        // Checked, because `bounds.rs` is where an index proof is spent or kept.
-        let value = self.push(
-            OpKind::ArrayGet {
-                array: source,
-                index,
-                checked: true,
-            },
-            *element,
-            origin.clone(),
-        );
-        self.write_place(id, &Place::Element { array: view, index }, value)?;
-        let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
-        let next = self.push(
-            OpKind::Binary {
-                op: BinOp::Add,
-                lhs: index,
-                rhs: one,
-            },
-            HirType::NUMBER,
-            origin.clone(),
-        );
-        self.terminate(Terminator::Jump {
-            target: header,
-            args: vec![next],
-        });
-
-        self.switch_to(exit);
+        self.copy_into_view(id, source, length, (view, None))?;
         Ok(view)
     }
 
@@ -975,19 +873,34 @@ impl FuncBuilder<'_> {
                     return Err(self.unsupported(id, "a `set` with no source"));
                 };
                 let source = self.lower_expression(*source_node)?;
-                if !matches!(
-                    self.values[source.0 as usize].ty,
-                    HirType::Managed(ManagedType::View(_))
-                ) {
-                    return Err(
-                        self.unsupported(id, "a `set` from something other than a typed array")
-                    );
-                }
+                let from_an_array = match &self.values[source.0 as usize].ty {
+                    HirType::Managed(ManagedType::View(_)) => false,
+                    HirType::Managed(ManagedType::Array(_)) => true,
+                    _ => {
+                        return Err(self.unsupported(
+                            id,
+                            "a `set` from something other than an array or a typed array",
+                        ));
+                    }
+                };
                 let offset = match arguments.get(1) {
                     Some(node) => {
                         let value = self.lower_expression(*node)?;
-                        self.coerce(value, &HirType::NUMBER, id)?
+                        Some(self.coerce(value, &HirType::NUMBER, id)?)
                     }
+                    None => None,
+                };
+                if from_an_array {
+                    return self.lower_view_set_from_array(id, receiver, source, offset);
+                }
+                let count = self.runtime_call(
+                    "nts_view_length",
+                    vec![source],
+                    HirType::NUMBER,
+                    origin.clone(),
+                );
+                let offset = match self.view_set_start(id, receiver, count, offset)? {
+                    Some(start) => start,
                     None => self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone()),
                 };
                 Ok(self.call_runtime(

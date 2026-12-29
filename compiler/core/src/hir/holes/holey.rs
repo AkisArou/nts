@@ -44,8 +44,8 @@
 //!   `NTS_ARRAY_HOLEY`, and a copy that keeps holes (`slice`, `concat`) is
 //!   followed by `nts_array_holes_carried`.
 //!
-//! The JVM's arrays have no hole: its `setLength` refuses to grow, so every
-//! type is packed there.
+//! The JVM's arrays of these types have no hole: their `setLength` refuses to
+//! grow, so every type is packed there.
 
 use super::super::backend::Backend;
 use super::super::{BinOp, Callee, Func, HirType, ManagedType, Op, OpKind, Program, UnOp, ValueId};
@@ -84,11 +84,19 @@ const KNOWS_HOLES: &[&str] = &[
 /// Copies that keep every hole where it was, as `slice` and `concat` do. A
 /// copy by iteration made with one (a spread, `Array.from`, a rest element or
 /// parameter) is followed by its own mark.
-pub(in crate::hir) const KEEPS_HOLES: &[&str] = &[KEEPS_SLICE, "nts_array_concat_ref"];
+pub(in crate::hir) const KEEPS_HOLES: &[&str] = &[
+    KEEPS_SLICE,
+    "nts_array_concat_ref",
+    KEEPS_SLICE_VALUE,
+    "nts_array_concat_value",
+];
+/// The same slice of an array of erased values (`super::values`).
+const KEEPS_SLICE_VALUE: &str = "nts_array_slice_value";
 
 /// Decide the holey element types, fold the marks of the packed ones, and
 /// place the holey ones' obligations.
 pub(in crate::hir) fn settle(program: &mut Program) {
+    super::values::settle(program);
     let holey = holey_elements(program);
     for func in &mut program.funcs {
         fold_marks(func, &holey);
@@ -134,7 +142,7 @@ fn holey_elements(program: &Program) -> FxHashSet<HirType> {
 }
 
 /// Whether a length store is proved not to grow: a constant 0.
-fn shrinks(func: &Func, args: &[ValueId]) -> bool {
+pub(super) fn shrinks(func: &Func, args: &[ValueId]) -> bool {
     args.get(1)
         .is_some_and(|length| super::constant_length(func, *length) == Some(0))
 }
@@ -146,7 +154,7 @@ fn element_of(func: &Func, array: ValueId) -> Option<&HirType> {
     }
 }
 
-fn external(op: &Op) -> Option<(&str, &[ValueId])> {
+pub(super) fn external(op: &Op) -> Option<(&str, &[ValueId])> {
     match &op.kind {
         OpKind::Call {
             callee: Callee::External(name),
@@ -394,7 +402,7 @@ fn call(name: &str, args: Vec<ValueId>) -> OpKind {
     }
 }
 
-fn push(func: &mut Func, op: Op) -> ValueId {
+pub(super) fn push(func: &mut Func, op: Op) -> ValueId {
     let id = ValueId(u32::try_from(func.values.len()).expect("a function's values fit a u32"));
     func.values.push(op);
     id
@@ -402,7 +410,7 @@ fn push(func: &mut Func, op: Op) -> ValueId {
 
 /// Replace each use of a key by its value, in every op `rewrite` admits and in
 /// every terminator.
-fn substitute(
+pub(super) fn substitute(
     func: &mut Func,
     map: &FxHashMap<ValueId, ValueId>,
     rewrite: impl Fn(ValueId) -> bool,

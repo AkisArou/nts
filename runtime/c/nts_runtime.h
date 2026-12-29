@@ -3825,6 +3825,11 @@ NtsString *nts_object_to_string(NtsHeader *object);
 NtsString *nts_function_to_string(NtsHeader *object);
 NtsString *nts_bound_function_to_string(NtsHeader *object);
 NtsString *nts_array_to_string(NtsHeader *object);
+/* `join` on an array of anything but numbers and strings, which have faster
+ * ones: `nts_array_to_string` with the separator given. Each element runs its
+ * own printer, so the answer is NULL with a throw pending, or the refused
+ * string past the limit. */
+NtsString *nts_array_join_any(NtsHeader *object, const NtsString *separator);
 /* A typed array: its elements joined by commas. The runtime's own view
  * descriptor names it, and so does the descriptor the compiler writes for a
  * class extending a typed array, which prints as its base does. */
@@ -3928,8 +3933,15 @@ double nts_array_pop(NtsArray *a);
 double nts_array_shift(NtsArray *a);
 /* `splice(start, count)`, two arguments: the removed run, handed back as a new
  * array. See the note beside the definition. */
+/* The insert half of `splice(start, count, ...items)`: `count` empty slots at
+ * `at`, a relative index, answered as the index they start at. The caller
+ * stores every one before anything else runs. */
+double nts_array_open(NtsArray *a, double at, double count);
+double nts_array_open_bool(NtsArray *a, double at, double count);
+double nts_array_open_ref(NtsArray *a, double at, double count);
+double nts_array_open_value(NtsArray *a, double at, double count);
 /* `a.length = n`. Shrinking truncates in place. Growing leaves holes, which
- * an array of references marks with `NTS_ARRAY_HOLE` (below) and every other
+ * an array of references or of tagged values marks (below) and every other
  * element kind still refuses, having no hole in its representation yet. A
  * non-integral or negative length is a `RangeError`, which refuses the way
  * `nts_bigint_from_number` does.
@@ -3970,6 +3982,34 @@ void nts_array_holes_carried(NtsArray *to, const NtsArray *from);
  * hole the copy kept becomes `undefined`, and the copy is packed. */
 void nts_array_holes_filled(NtsArray *array);
 
+/* # A hole in an array of tagged values
+ *
+ * An `undefined` whose payload is `NTS_ARRAY_HOLE`. It answers every question
+ * asked of a value as `undefined` does, because each asks the tag, so nothing
+ * stops for one and an operation that never heard of holes reads it correctly.
+ * Moving a slot (`slice`, `reverse`, `splice`) keeps it a hole. Only a read
+ * that hands the element out drops the mark, through `_read_value`, so that
+ * storing what was read stores an `undefined`; compiled reads do that only in a
+ * program that makes such holes (`hir::holes`).
+ *
+ * `_made_value` marks every slot of a new array (an elision, `new Array(n)`),
+ * before anything is stored in it. `_put_value` marks one slot of a result
+ * whose source had a hole there (`map`), over storage that owns nothing.
+ * `_at_value` asks whether an index at or after 0 has no element: a hole, or
+ * past the end. `_checked_value` and `_dense_value` stop by name where a
+ * missing element has no answer in the compiled operation. */
+NTS_READS_ONLY bool nts_array_hole_at_value(const NtsArray *array,
+                                            double index);
+NTS_READS_ONLY NtsValue nts_array_hole_read_value(NtsValue element);
+void nts_array_hole_checked_value(const NtsArray *array, double index);
+void nts_array_hole_put_value(NtsArray *array, double index);
+void nts_array_dense_value(const NtsArray *array);
+void nts_array_holes_made_value(NtsArray *array);
+void nts_array_holes_filled_value(NtsArray *array);
+/* `index in array`: in range, and not a hole. */
+NTS_READS_ONLY bool nts_array_has_index_value(const NtsArray *array,
+                                              double index);
+
 /* `push` on an array whose **elements** are erased.
  *
  * `unknown[]`, an array of a union, an array of an unpinned type parameter: the
@@ -3981,12 +4021,40 @@ void nts_array_holes_filled(NtsArray *array);
  * **Consuming**, like `nts_array_push_ref`: the caller owes a reference and the
  * array takes it.
  *
- * `slice` and `splice` on such an array are still refused. They were written
- * with this one and withdrawn, because landing a helper nothing calls is
- * scaffolding: `slice` needs `nts_value_retain` per copied element and both
- * need the argument defaults JavaScript gives them, which is the lowering's
- * half. */
+ * The rest of the family follows the element, as the boolean one does: `_value`
+ * and `_bool` name what a slot holds, and `hir::array_helpers` is the
+ * compiler's table of the operations and kinds. `pop` and `shift` hand over the
+ * array's own count, `at` retains what it answers, and nothing there is
+ * `undefined`. */
 double nts_array_push_value(NtsArray *a, NtsValue value);
+double nts_array_push_bool(NtsArray *a, bool value);
+NtsValue nts_array_pop_value(NtsArray *a);
+NtsValue nts_array_pop_bool(NtsArray *a);
+NtsValue nts_array_shift_value(NtsArray *a);
+NtsValue nts_array_shift_bool(NtsArray *a);
+double nts_array_unshift_value(NtsArray *a, NtsValue value);
+double nts_array_unshift_bool(NtsArray *a, bool value);
+NtsValue nts_array_at_value(const NtsArray *a, double at);
+NTS_READS_ONLY NtsValue nts_array_at_bool(const NtsArray *a, double at);
+NTS_READS_ONLY double nts_array_index_of_value(const NtsArray *a,
+                                               NtsValue needle);
+NTS_READS_ONLY double nts_array_index_of_bool(const NtsArray *a, bool needle);
+NTS_READS_ONLY double nts_array_last_index_of_value(const NtsArray *a,
+                                                    NtsValue needle);
+NTS_READS_ONLY double nts_array_last_index_of_bool(const NtsArray *a,
+                                                   bool needle);
+NTS_READS_ONLY bool nts_array_includes_value(const NtsArray *a,
+                                             NtsValue needle);
+NTS_READS_ONLY bool nts_array_includes_bool(const NtsArray *a, bool needle);
+NtsArray *nts_array_slice_bool(const NtsArray *a, double from, double to);
+NtsArray *nts_array_concat_bool(const NtsArray *a, const NtsArray *b);
+void nts_array_extend_value(NtsArray *dst, const NtsArray *src);
+void nts_array_extend_bool(NtsArray *dst, const NtsArray *src);
+NtsArray *nts_array_splice_value(NtsArray *a, double start, double count);
+NtsArray *nts_array_splice_bool(NtsArray *a, double start, double count);
+NtsArray *nts_array_reverse_value(NtsArray *a);
+NtsArray *nts_array_reverse_bool(NtsArray *a);
+NtsArray *nts_array_fill_value(NtsArray *a, NtsValue value);
 NtsArray *nts_array_splice(NtsArray *a, double start, double count);
 /* `concat(ys)`, one array argument. See the note beside the definition for what
  * the other shapes are and why they are refused instead. */
@@ -4022,26 +4090,11 @@ double nts_array_unshift(NtsArray *a, double value);
  * these are what produce one. The doubles above answer NaN and are reached
  * only where the result was narrowed back to a number.
  *
- * # `_value` means two different things, and these three are the odd ones
- *
- * Everywhere else in this family a suffix names the **element's** width --
- * nothing for a `double`, `_ref` for a pointer, `_str`, `_foreign` -- and
- * `_value` is the `NtsValue` element: `nts_array_set_length_value`,
- * `nts_array_concat_value`, and the push/slice/splice below.
- *
- * These three are named for their **result** instead. They take an array of
- * doubles and answer an erased value, because that is what `T | undefined` is
- * for a number. So `nts_array_pop_value` and `nts_array_push_value` look like a
- * pair and are not one: the first reads a `double` array, the second writes an
- * `NtsValue` one.
- *
- * Recorded rather than renamed, because the collision predates the split and
- * both halves are reached from lowering by name. A reader who assumes the
- * suffix means one thing gets the wrong element width, which is unrelated
- * memory rather than a wrong answer. */
-NtsValue nts_array_pop_value(NtsArray *a);
-NtsValue nts_array_shift_value(NtsArray *a);
-NTS_READS_ONLY NtsValue nts_array_at_value(const NtsArray *a, double at);
+ * Every other suffix in this family names what a slot holds; `_optional` names
+ * the result, over an array of doubles. */
+NtsValue nts_array_pop_optional(NtsArray *a);
+NtsValue nts_array_shift_optional(NtsArray *a);
+NTS_READS_ONLY NtsValue nts_array_at_optional(const NtsArray *a, double at);
 /* The same methods on an array of *references*, where the element is a pointer
  * rather than a double. `T | undefined` for a reference is the null pointer, so
  * `pop` and `at` need no erased value to answer with. `indexOf` and `includes`
@@ -4069,6 +4122,10 @@ NTS_READS_ONLY bool nts_array_includes_ref(const NtsArray *a,
                                            const void *needle);
 NTS_READS_ONLY double nts_array_index_of_str(const NtsArray *a,
                                              const NtsString *needle);
+NTS_READS_ONLY double nts_array_last_index_of_ref(const NtsArray *a,
+                                                  const void *needle);
+NTS_READS_ONLY double nts_array_last_index_of_str(const NtsArray *a,
+                                                  const NtsString *needle);
 NTS_READS_ONLY bool nts_array_includes_str(const NtsArray *a,
                                            const NtsString *needle);
 /* `includes` and `indexOf` on an array of strings, with the needle *erased*.
@@ -4134,6 +4191,8 @@ NtsArray *nts_array_sort_str(NtsArray *a, uint32_t null_slot);
  * The helper may change `order`; no caller reads it afterwards. */
 void nts_array_sort_writeback_ref(NtsArray *target, const NtsArray *snapshot,
                                   NtsArray *order);
+void nts_array_sort_writeback_value(NtsArray *target, const NtsArray *snapshot,
+                                    NtsArray *order);
 NTS_READS_ONLY double nts_array_index_of(const NtsArray *a, double needle);
 NTS_READS_ONLY double nts_array_last_index_of(const NtsArray *a, double needle);
 NTS_READS_ONLY bool nts_array_includes(const NtsArray *a, double needle);

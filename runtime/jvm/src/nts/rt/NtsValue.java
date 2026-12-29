@@ -379,7 +379,7 @@ public final class NtsValue {
         }
         if (ref.getClass().isArray() || ref instanceof NtsArrayD || ref instanceof NtsArrayL
             || ref instanceof NtsArrayZ || ref instanceof NtsTemplate) {
-            return arrayText(ref, limit);
+            return joinArray(ref, ",", limit);
         }
         // The runtime's own objects, as `Object.prototype.toString` names
         // them. A dictionary before the `Map` it extends.
@@ -508,8 +508,9 @@ public final class NtsValue {
     }
 
     /**
-     * `Array.prototype.toString`, as `runtime/c`'s `nts_array_to_string`: the
-     * elements' texts joined by `","`. **Past {@code limit} the text is
+     * `Array.prototype.join`, as `runtime/c`'s `nts_array_join_any`: the
+     * elements' texts joined by {@code separator}, which is `","` for
+     * `Array.prototype.toString`. **Past {@code limit} the text is
      * refused** (null), at the element where node throws, and nothing is
      * copied before the total is known to fit: the texts are held, counted in
      * a `long`, and joined once at their final size. Node tests the total
@@ -517,7 +518,7 @@ public final class NtsValue {
      * the end, so a part with no text defers the test past the next element's
      * printer.
      */
-    private static String arrayText(Object ref, int limit) {
+    public static String joinArray(Object ref, String separator, int limit) {
         // `join` reads the length once and each element as it reaches it.
         int count;
         if (ref instanceof NtsTemplate) {
@@ -543,6 +544,7 @@ public final class NtsValue {
         try {
             String[] pieces = new String[count];
             long units = 0;
+            long between = separator.length();
             for (int at = 0; at < count; at++) {
                 String piece = elementText(joinedElement(ref, at), limit);
                 // A raise pending, or an element whose printer refused a text
@@ -552,17 +554,17 @@ public final class NtsValue {
                     return null;
                 }
                 units += piece.length();
-                if (piece.length() != 0 && units + at > limit) {
+                if (piece.length() != 0 && units + at * between > limit) {
                     return null;
                 }
                 pieces[at] = piece;
             }
             // The separators after the last part with text, which node adds last.
-            if (units + Math.max(0, count - 1) > limit) {
+            if (units + Math.max(0, count - 1) * between > limit) {
                 return null;
             }
             // One part is the whole text: no copy.
-            return count == 1 ? pieces[0] : String.join(",", pieces);
+            return count == 1 ? pieces[0] : String.join(separator, pieces);
         } finally {
             // Index removal invokes no program code. Nested joins each pop
             // their own frame without taking or replacing a pending payload.
@@ -595,7 +597,7 @@ public final class NtsValue {
         return java.lang.reflect.Array.get(ref, at);
     }
 
-    /** The arrays `arrayText` is inside of; one thread, as the event loop is. */
+    /** The arrays `joinArray` is inside of; one thread, as the event loop is. */
     private static final java.util.ArrayList<Object> JOINING = new java.util.ArrayList<>();
 
     /** One element of a joined array, by the rules `Array.prototype.join` uses. */
@@ -814,7 +816,7 @@ public final class NtsValue {
         }
         if (ref instanceof NtsArrayL) {
             NtsArrayL xs = (NtsArrayL) ref;
-            return at < (int) NtsArrayL.length(xs) ? held(xs.items[at], nullSlot) : UNDEFINED_VALUE;
+            return at < (int) NtsArrayL.length(xs) ? held(xs.items[at], xs.values ? UNDEFINED : nullSlot) : UNDEFINED_VALUE;
         }
         if (ref instanceof double[]) {
             double[] xs = (double[]) ref;

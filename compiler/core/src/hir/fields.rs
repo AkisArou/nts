@@ -641,7 +641,7 @@ fn allocated_length(func: &super::Func, analysis: &Analysis, value: super::Value
                 callee: super::Callee::External(name),
                 args,
                 ..
-            } if RETURNS_ITS_ARRAY.contains(&name.as_str()) => match args.first() {
+            } if super::array_helpers::hands_back(name) => match args.first() {
                 Some(receiver) => at = *receiver,
                 None => return Facts::TOP,
             },
@@ -650,17 +650,6 @@ fn allocated_length(func: &super::Func, analysis: &Analysis, value: super::Value
     }
     Facts::TOP
 }
-
-/// Runtime helpers that hand back the array they were given.
-pub(super) const RETURNS_ITS_ARRAY: &[&str] = &[
-    "nts_array_fill",
-    "nts_array_fill_bool",
-    "nts_array_fill_ref",
-    "nts_array_fill_foreign",
-    "nts_array_reverse",
-    "nts_array_reverse_ref",
-    "nts_array_sort_str",
-];
 
 /// Whether two layouts put `field` at the same place, holding the same thing.
 ///

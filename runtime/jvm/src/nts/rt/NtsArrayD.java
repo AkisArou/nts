@@ -352,6 +352,17 @@ public final class NtsArrayD {
         Arrays.fill(a.items, keep, a.length, 0.0);
         a.length = keep;
     }
+    /** `splice`'s inserts: `count` empty slots at `at`, which the caller fills. */
+    public static double open(NtsArrayD a, double at, double count) {
+        int start = NtsArrays.clamp(at, a.length);
+        int room = (int) count;
+        int n = NtsArrays.checkedLength((long) a.length + room);
+        reserve(a, n);
+        System.arraycopy(a.items, start, a.items, start + room, a.length - start);
+        Arrays.fill(a.items, start, start + room, 0.0);
+        a.length = n;
+        return start;
+    }
     public static NtsArrayD splice(NtsArrayD a, double at, double count) {
         int start = NtsArrays.clamp(at, a.length);
         int removed = Math.max(0, Math.min((int) count, a.length - start));

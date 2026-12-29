@@ -843,6 +843,32 @@ impl FuncBuilder<'_> {
         self.switch_to(rest);
     }
 
+    /// [`Self::continue_if`], where `before` lowers what the skipped iteration
+    /// does first.
+    pub(super) fn continue_after(
+        &mut self,
+        record: &Loop,
+        skip: ValueId,
+        before: impl FnOnce(&mut Self),
+    ) {
+        let (skipped, rest) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: skip,
+            then_target: skipped,
+            then_args: Vec::new(),
+            else_target: rest,
+            else_args: Vec::new(),
+        });
+        self.switch_to(skipped);
+        before(self);
+        let args = self.carried_now(&record.carried);
+        self.terminate(Terminator::Jump {
+            target: record.latch,
+            args,
+        });
+        self.switch_to(rest);
+    }
+
     pub(super) fn lower_continue(&mut self, id: NodeId) -> Result<(), Diagnostic> {
         let depth = self.enclosing(id, "continue", |it| it.latch.is_some())?;
         // The same as `break`: an iteration that ends early still leaves every

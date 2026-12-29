@@ -1453,6 +1453,15 @@ public final class RuntimeRegression {
         check(refs.items[1] == null, "the dropped slot is cleared, or the collector cannot free it");
         equal(refs.items[0], "keep", "and the survivor is untouched");
 
+        // An array of erased values has a hole, its empty slot, and grows by it.
+        NtsArrayL values = NtsArrayL.ofValues(1);
+        NtsArrayL.setLengthErased(values, 3);
+        check(NtsArrayL.length(values) == 3, "an array of erased values grows");
+        check(!NtsArrayL.hasIndex(values, 2), "by a hole");
+        check(NtsArrayL.atErased(values, 2) == NtsValue.UNDEFINED_VALUE, "which reads as undefined");
+        NtsArrayL.setLengthErased(values, 1);
+        check(NtsArrayL.length(values) == 1, "and shrinks as any other");
+
         NtsArrayZ flags = NtsArrayZ.of(3);
         NtsArrayZ.setLength(flags, 1);
         check(NtsArrayZ.length(flags) == 1, "boolean array truncated");

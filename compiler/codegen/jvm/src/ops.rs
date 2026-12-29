@@ -177,46 +177,58 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
         _ => ("nts/rt/NtsArrayL", "Ljava/lang/Object;"),
     };
 
-    // The suffix says which variant, and it says three different things.
-    //
-    //   `_value`  the **return** is an erased value, because `T | undefined`
-    //             has no bit pattern in a double. The elements may be numbers.
-    //   `_ref`, `_str`  the **argument** is a reference rather than a double.
-    //   `join_str`      the *separator* is a string, over an array of anything.
-    //
-    // Reading `_value` as "the elements are references" put `NtsArrayD.pop`
-    // where an `NtsValue` was wanted, and the stack was one short from there
-    // on. So the class comes from the argument's type -- which cannot be
-    // wrong -- and the suffix only chooses among the forms.
+    // The suffix names what a slot holds, and here the receiver's class already
+    // says that -- an `NtsValue` element is a reference -- so every kind of
+    // slot has one method. Three suffixes say something else: `_optional` that
+    // the **answer** is erased, `_str` that a **search** compares by content,
+    // and `join_str` that the *separator* is a string.
     let (method, signature) = match stem {
-        // `push_value` too: an `NtsValue` element is a reference here, so the
-        // class is `NtsArrayL` and `Object` is the parameter it takes. See the
-        // suffix note above -- this is the *element* sense of `_value`, and
-        // `pop_value` two lines down is the *result* sense.
-        "push" | "push_ref" | "push_value" => ("push", format!("(L{class};{element})D")),
+        "push" | "push_ref" | "push_value" | "push_bool" => {
+            ("push", format!("(L{class};{element})D"))
+        }
         "pop" => ("pop", format!("(L{class};){element}")),
-        "pop_value" | "pop_ref" => ("popValue", format!("(L{class};){VALUE}")),
+        "pop_optional" | "pop_ref" | "pop_bool" => ("popValue", format!("(L{class};){VALUE}")),
+        "pop_value" => ("popErased", format!("(L{class};){VALUE}")),
         "shift" => ("shift", format!("(L{class};){element}")),
-        "shift_value" | "shift_ref" => ("shiftValue", format!("(L{class};){VALUE}")),
-        "unshift" | "unshift_ref" => ("unshift", format!("(L{class};{element})D")),
+        "shift_optional" | "shift_ref" | "shift_bool" => {
+            ("shiftValue", format!("(L{class};){VALUE}"))
+        }
+        "shift_value" => ("shiftErased", format!("(L{class};){VALUE}")),
+        "unshift" | "unshift_ref" | "unshift_value" | "unshift_bool" => {
+            ("unshift", format!("(L{class};{element})D"))
+        }
         "at" => ("at", format!("(L{class};D){element}")),
-        "at_value" | "at_ref" => ("atValue", format!("(L{class};D){VALUE}")),
+        "at_optional" | "at_ref" | "at_bool" => ("atValue", format!("(L{class};D){VALUE}")),
+        "at_value" => ("atErased", format!("(L{class};D){VALUE}")),
         // `(T | null)[]`'s `at`, erased: a stored `null` and the `undefined` past
         // the end are both a null element here, and the tag says which.
         "at_element" => ("atElement", format!("(L{class};DI){VALUE}")),
         // `_ref` and `_str` are not the same helper: `===` between two objects
         // is identity and between two strings is value, and two equal strings
         // need not be one object.
-        "index_of" | "index_of_ref" => ("indexOf", format!("(L{class};{element})D")),
+        "index_of" | "index_of_ref" | "index_of_bool" => {
+            ("indexOf", format!("(L{class};{element})D"))
+        }
         "index_of_str" => ("indexOfStr", format!("(L{class};{element})D")),
-        "last_index_of" | "last_index_of_ref" => ("lastIndexOf", format!("(L{class};{element})D")),
+        "last_index_of" | "last_index_of_ref" | "last_index_of_bool" => {
+            ("lastIndexOf", format!("(L{class};{element})D"))
+        }
         "last_index_of_str" => ("lastIndexOfStr", format!("(L{class};{element})D")),
-        "includes" | "includes_ref" => ("includes", format!("(L{class};{element})Z")),
+        "includes" | "includes_ref" | "includes_bool" => {
+            ("includes", format!("(L{class};{element})Z"))
+        }
         "includes_str" => ("includesStr", format!("(L{class};{element})Z")),
         // The same pair on a growable array -- see `array_external`.
         "index_of_str_value" => ("indexOfStrValue", format!("(L{class};{VALUE})D")),
         "includes_str_value" => ("includesStrValue", format!("(L{class};{VALUE})Z")),
-        "fill" | "fill_ref" | "fill_bool" => ("fill", format!("(L{class};{element})L{class};")),
+        // An erased element compares by its tag, so these are not `indexOf`'s
+        // identity.
+        "index_of_value" => ("indexOfValue", format!("(L{class};{VALUE})D")),
+        "last_index_of_value" => ("lastIndexOfValue", format!("(L{class};{VALUE})D")),
+        "includes_value" => ("includesValue", format!("(L{class};{VALUE})Z")),
+        "fill" | "fill_ref" | "fill_bool" | "fill_value" => {
+            ("fill", format!("(L{class};{element})L{class};"))
+        }
         // **Void**, with `keep_first` below the only other one here. Most
         // growable helpers answer something -- a new length, an element, the
         // array back for chaining -- because most are expressions in
@@ -228,21 +240,12 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
         // The class comes from the argument as it does above, so `_ref` needs
         // no separate method -- `NtsArrayL.setLength` is the one that clears
         // the dropped slots.
-        // **`_value` is the same Java method too.** In C the three differ only
-        // in what they release from the dropped slots -- nothing, a reference,
-        // an `NtsValue` -- and under a tracing collector there is nothing to
-        // release: `setLength` nulls them for the same reason `pop` does, which
-        // is that a stale reference in the backing store outlives its element.
-        // So the suffix chooses nothing here, exactly as it does not for `_ref`.
-        //
-        // It was absent, and `xs.length = n` on an `unknown[]` or a plain
-        // `(number | string)[]` reaches it -- no `any` required, so none of the
-        // narrowing that hides the erased-needle helpers applies. C and LLVM
-        // have had it since the lowering emitted it.
-        "set_length" | "set_length_ref" | "set_length_value" => {
-            ("setLength", format!("(L{class};D)V"))
+        "set_length" | "set_length_ref" => ("setLength", format!("(L{class};D)V")),
+        // An array of erased values can grow this way: its empty slot is a hole.
+        "set_length_value" => ("setLengthErased", format!("(L{class};D)V")),
+        "reverse" | "reverse_ref" | "reverse_value" | "reverse_bool" => {
+            ("reverse", format!("(L{class};)L{class};"))
         }
-        "reverse" | "reverse_ref" => ("reverse", format!("(L{class};)L{class};")),
         // **A growable array's `sort` needs its own row, and that is the whole
         // finding.** `array_external` gained `nts_array_sort_str` when the
         // helper landed and this table did not, so `xs.sort()` worked and
@@ -252,13 +255,15 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
         // that names its methods, so it is the only one that could say so.
         // The tag a null slot reads as rides along, as on the fixed path.
         "sort_str" => ("sortStr", format!("(L{class};I)L{class};")),
-        "sort_writeback_ref" => (
+        "sort_writeback_ref" | "sort_writeback_value" => (
             "sortWriteback",
             "(Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayD;)V".into(),
         ),
         // `_value` for the reason `concat_value` gives below: an erased element
         // is a reference here, so the receiver's class chooses the method.
-        "slice" | "slice_ref" | "slice_value" => ("slice", format!("(L{class};DD)L{class};")),
+        "slice" | "slice_ref" | "slice_value" | "slice_bool" => {
+            ("slice", format!("(L{class};DD)L{class};"))
+        }
         // `_value` joins the two above rather than needing a third method:
         // the class comes from what the array *holds*, and an `NtsValue` is a
         // reference here, so all three are `NtsArrayL.concat`. The C lane needs
@@ -266,11 +271,16 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
         // has to know which they are; under `NoGc` there is nothing to retain,
         // so the tag never has to be consulted and the copy is the whole
         // operation.
-        "concat" | "concat_ref" | "concat_value" => {
+        "concat" | "concat_ref" | "concat_value" | "concat_bool" => {
             ("concat", format!("(L{class};L{class};)L{class};"))
         }
-        "extend" | "extend_ref" => ("extend", format!("(L{class};L{class};)L{class};")),
-        "splice" | "splice_ref" => ("splice", format!("(L{class};DD)L{class};")),
+        "extend" | "extend_ref" | "extend_value" | "extend_bool" => {
+            ("extend", format!("(L{class};L{class};)L{class};"))
+        }
+        "open" | "open_ref" | "open_value" | "open_bool" => ("open", format!("(L{class};DD)D")),
+        "splice" | "splice_ref" | "splice_value" | "splice_bool" => {
+            ("splice", format!("(L{class};DD)L{class};"))
+        }
         "keep_first" => ("keepFirst", format!("(L{class};D)V")),
         // `join_num` and `join_str` are one Java method. The C lane needs two
         // entry points because the element width changes what it reads; here
@@ -292,9 +302,24 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
             )
         }
         "new" | "new_uninitialized" => ("of", format!("(D)L{class};")),
-        _ => return None,
+        _ => growable_hole_external(stem, class)?,
     };
     Some((class.to_owned(), method, signature))
+}
+
+/// What a growable array of erased values knows of its holes, which are its
+/// null slots. An array of any other element never reaches these.
+fn growable_hole_external(stem: &str, class: &str) -> Option<(&'static str, String)> {
+    Some(match stem {
+        "hole_at_value" => ("holeAt", format!("(L{class};D)Z")),
+        "hole_checked_value" => ("holeChecked", format!("(L{class};D)V")),
+        "hole_put_value" => ("holePut", format!("(L{class};D)V")),
+        "dense_value" => ("dense", format!("(L{class};)V")),
+        "holes_made_value" => ("holesMade", format!("(L{class};)V")),
+        "holes_filled_value" => ("holesFilled", format!("(L{class};)V")),
+        "has_index_value" => ("hasIndex", format!("(L{class};D)Z")),
+        _ => return None,
+    })
 }
 
 /// `Promise.all`'s entry point, one per kind of *values* array: the array the
@@ -417,17 +442,19 @@ pub fn array_external(name: &str, element: &str) -> Option<(&'static str, &'stat
         ),
     };
     Some(match name {
-        "nts_array_index_of" | "nts_array_index_of_ref" => {
+        "nts_array_index_of" | "nts_array_index_of_ref" | "nts_array_index_of_bool" => {
             (RUNTIME, "arrayIndexOf", format!("({array}{one})D"))
         }
         "nts_array_index_of_str" => (RUNTIME, "arrayIndexOfStr", format!("({array}{one})D")),
-        "nts_array_last_index_of" | "nts_array_last_index_of_ref" => {
+        "nts_array_last_index_of"
+        | "nts_array_last_index_of_ref"
+        | "nts_array_last_index_of_bool" => {
             (RUNTIME, "arrayLastIndexOf", format!("({array}{one})D"))
         }
         "nts_array_last_index_of_str" => {
             (RUNTIME, "arrayLastIndexOfStr", format!("({array}{one})D"))
         }
-        "nts_array_includes" | "nts_array_includes_ref" => {
+        "nts_array_includes" | "nts_array_includes_ref" | "nts_array_includes_bool" => {
             (RUNTIME, "arrayIncludes", format!("({array}{one})Z"))
         }
         "nts_array_includes_str" => (RUNTIME, "arrayIncludesStr", format!("({array}{one})Z")),
@@ -460,7 +487,7 @@ pub fn array_external(name: &str, element: &str) -> Option<(&'static str, &'stat
             format!("({array}Ljava/lang/String;I)Ljava/lang/String;"),
         ),
         "nts_array_at" => (RUNTIME, "arrayAt", format!("({array}D)D")),
-        "nts_array_at_value" => (
+        "nts_array_at_optional" | "nts_array_at_bool" => (
             RUNTIME,
             "arrayAtValue",
             format!("({array}D)Lnts/rt/NtsValue;"),
@@ -484,26 +511,29 @@ pub fn array_external(name: &str, element: &str) -> Option<(&'static str, &'stat
         // which is what the diagnostic predicts in so many words: "the helper
         // may exist in `runtime/jvm` already and be missing from the tables
         // `external` consults".
-        "nts_array_slice" | "nts_array_slice_ref" | "nts_array_slice_value" => {
-            (RUNTIME, "arraySlice", format!("({array}DD){result}"))
-        }
+        "nts_array_slice"
+        | "nts_array_slice_ref"
+        | "nts_array_slice_value"
+        | "nts_array_slice_bool" => (RUNTIME, "arraySlice", format!("({array}DD){result}")),
         // All three widths, and one method each. The bare path had no concat at
         // all until `nts_array_concat_value` arrived on a program that grows no
         // array -- so `_ref` and the plain form were refused here too, and had
         // been for as long as they have existed.
-        "nts_array_concat" | "nts_array_concat_ref" | "nts_array_concat_value" => {
-            (RUNTIME, "arrayConcat", format!("({array}{array}){result}"))
-        }
+        "nts_array_concat"
+        | "nts_array_concat_ref"
+        | "nts_array_concat_value"
+        | "nts_array_concat_bool" => (RUNTIME, "arrayConcat", format!("({array}{array}){result}")),
         // The same, and `arrayReverse(Object[])` was likewise already there.
-        "nts_array_reverse" | "nts_array_reverse_ref" => {
-            (RUNTIME, "arrayReverse", format!("({array}){result}"))
-        }
+        "nts_array_reverse"
+        | "nts_array_reverse_ref"
+        | "nts_array_reverse_value"
+        | "nts_array_reverse_bool" => (RUNTIME, "arrayReverse", format!("({array}){result}")),
         // Only ever reached with a string array: the lowering refuses every
         // other element type by name, because the default order converts each
         // element to a string first and that conversion is the identity only
         // here.
         "nts_array_sort_str" => (RUNTIME, "arraySortStr", format!("({array}I){result}")),
-        "nts_array_sort_writeback_ref" => (
+        "nts_array_sort_writeback_ref" | "nts_array_sort_writeback_value" => (
             RUNTIME,
             "arraySortWriteback",
             "([Ljava/lang/Object;[Ljava/lang/Object;[D)V".into(),
@@ -518,6 +548,42 @@ pub fn array_external(name: &str, element: &str) -> Option<(&'static str, &'stat
             "arrayJoinStrBounded",
             format!("({array}Ljava/lang/String;I)Ljava/lang/String;"),
         ),
+        _ => return erased_array_external(name, array),
+    })
+}
+
+/// The bare-array helpers that read an element's tag, of an `array` of erased
+/// values: the searches that compare by it, and what one knows of its holes,
+/// which are its null slots.
+fn erased_array_external(name: &str, array: &str) -> Option<(&'static str, &'static str, String)> {
+    Some(match name {
+        "nts_array_index_of_value" => (
+            RUNTIME,
+            "arrayIndexOfValue",
+            format!("({array}Lnts/rt/NtsValue;)D"),
+        ),
+        "nts_array_last_index_of_value" => (
+            RUNTIME,
+            "arrayLastIndexOfValue",
+            format!("({array}Lnts/rt/NtsValue;)D"),
+        ),
+        "nts_array_includes_value" => (
+            RUNTIME,
+            "arrayIncludesValue",
+            format!("({array}Lnts/rt/NtsValue;)Z"),
+        ),
+        "nts_array_at_value" => (
+            RUNTIME,
+            "arrayAtErased",
+            format!("({array}D)Lnts/rt/NtsValue;"),
+        ),
+        "nts_array_hole_at_value" => (RUNTIME, "arrayHoleAt", format!("({array}D)Z")),
+        "nts_array_hole_checked_value" => (RUNTIME, "arrayHoleChecked", format!("({array}D)V")),
+        "nts_array_hole_put_value" => (RUNTIME, "arrayHolePut", format!("({array}D)V")),
+        "nts_array_dense_value" => (RUNTIME, "arrayDense", format!("({array})V")),
+        "nts_array_holes_made_value" => (RUNTIME, "arrayHolesMade", format!("({array})V")),
+        "nts_array_holes_filled_value" => (RUNTIME, "arrayHolesFilled", format!("({array})V")),
+        "nts_array_has_index_value" => (RUNTIME, "arrayHasIndex", format!("({array}D)Z")),
         _ => return None,
     })
 }
@@ -606,12 +672,24 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
             "(Ljava/lang/Object;)Ljava/lang/Object;",
         ),
         "nts_array_length" => (types::VALUE, "arrayLength", "(Lnts/rt/NtsValue;)I"),
+        "nts_array_hole_read_value" => (
+            types::VALUE,
+            "orUndefined",
+            "(Lnts/rt/NtsValue;)Lnts/rt/NtsValue;",
+        ),
         // Given the limit the program is built for (`limited_conversion`): an
         // array's text past it is refused.
         "nts_value_to_string" => (
             types::VALUE,
             "valueToString",
             "(Lnts/rt/NtsValue;I)Ljava/lang/String;",
+        ),
+        // `join` on any array, whose elements print themselves: the array by
+        // its class, as `valueToString` finds it, and the same limit.
+        "nts_array_join_any" => (
+            types::VALUE,
+            "joinArray",
+            "(Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/String;",
         ),
         // Null, which the lowering tests for, when the key is an object.
         "nts_access_key_description" => (
@@ -883,7 +961,7 @@ fn core_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         "nts_date_value" => (types::DATE, "value", "(Lnts/rt/NtsDate;)D"),
         "nts_array_fill" => (RUNTIME, "arrayFill", "([DD)[D"),
         "nts_array_fill_bool" => (RUNTIME, "arrayFillBool", "([ZZ)[Z"),
-        "nts_array_fill_ref" => (
+        "nts_array_fill_ref" | "nts_array_fill_value" => (
             RUNTIME,
             "arrayFillRef",
             "([Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;",
@@ -4276,8 +4354,10 @@ impl Emitter<'_> {
                 )
             });
         }
-        if name == "nts_array_sort_writeback_ref"
-            && let [target, snapshot, order] = *args
+        if matches!(
+            name,
+            "nts_array_sort_writeback_ref" | "nts_array_sort_writeback_value"
+        ) && let [target, snapshot, order] = *args
             && self.array_growth(snapshot) == ArrayGrowth::Fixed
             && types::descriptor(self.shape.value(self.func, order), self.ty(order)).as_deref()
                 == Some("[I")
@@ -8323,6 +8403,8 @@ impl Emitter<'_> {
     /// text past the limit the program passes it, as `runtime/c` refuses past
     /// the limit it is compiled for, and the program tests the answer
     /// (`hir::string_limit::settle`). The runtime holds no limit of its own.
+    /// `join` on an array whose elements print themselves is the same text with
+    /// another separator.
     fn limited_conversion(
         &mut self,
         code: &mut Code,
@@ -8331,11 +8413,16 @@ impl Emitter<'_> {
         args: &[ValueId],
         origin: &nts_semantic_schema::Origin,
     ) -> Result<bool, Diagnostic> {
-        let ([operand], "nts_value_to_string" | "nts_value_inspect") = (args, name) else {
+        if !matches!(
+            (args, name),
+            ([_], "nts_value_to_string" | "nts_value_inspect") | ([_, _], "nts_array_join_any")
+        ) {
             return Ok(false);
-        };
+        }
         let method = value_external(name).expect("a conversion has its runtime row");
-        self.load(code, pool, *operand)?;
+        for operand in args {
+            self.load(code, pool, *operand)?;
+        }
         self.within_on(code, pool, origin, method);
         Ok(true)
     }
@@ -9706,11 +9793,14 @@ mod set_length {
             super::growable_external("nts_array_set_length_ref", "L"),
             super::growable_external("nts_array_set_length", "L"),
         );
-        // And `_value`, which was missing entirely: `xs.length = n` on an
-        // `unknown[]` refused with `NTS4001` while C and LLVM compiled it.
+        // `_value` is its own, because an array of erased values can grow.
         assert_eq!(
             super::growable_external("nts_array_set_length_value", "L"),
-            super::growable_external("nts_array_set_length", "L"),
+            Some((
+                "nts/rt/NtsArrayL".to_owned(),
+                "setLengthErased",
+                "(Lnts/rt/NtsArrayL;D)V".to_owned(),
+            )),
         );
 
         // The control. A stem that is not in the table must still be `None`,

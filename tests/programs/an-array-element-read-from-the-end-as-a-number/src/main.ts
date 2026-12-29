@@ -1,4 +1,4 @@
-// `xs.at(i)!` read straight back as a number. `nts_array_at_value` answers an
+// `xs.at(i)!` read straight back as a number. `nts_array_at_optional` answers an
 // erased box, and every use of it unerases it to a float, so the JVM calls the
 // scalar `arrayAt` instead and builds no box (`fuse::fused`, which asks core's
 // `hir::erased_uses` what the uses are). `boxed` reads the same answer through

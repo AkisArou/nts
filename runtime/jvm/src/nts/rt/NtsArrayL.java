@@ -36,11 +36,9 @@ public final class NtsArrayL {
      * otherwise</strong>, so a path that builds one and forgets is a named
      * refusal of a real {@code unknown[]} rather than the silent wrong answer
      * this replaces: a number stored among a {@code string[]}'s strings.
-     * The factories are {@code ofValues} (an array literal, {@code new
-     * Array(n)}) and the copies below, which keep their receiver's. A
-     * {@code _value} helper that makes a new {@code unknown[]} -- {@code
-     * slice}, {@code concat}, {@code filter}, {@code map} and spread are
-     * refused at lowering until one exists -- owes this flag the day it lands.
+     * The factories are {@code ofValues} (every array the compiler makes: a
+     * literal, {@code new Array(n)}, a {@code map}'s result) and the copies
+     * below, which keep their receiver's.
      */
     boolean values;
 
@@ -245,6 +243,22 @@ public final class NtsArrayL {
         a.length = want;
     }
 
+    /**
+     * `length` of an array of erased values, whose empty slot is a hole: it
+     * grows by empty slots, where {@link #setLength} has none to grow by.
+     */
+    public static void setLengthErased(NtsArrayL a, double n) {
+        if (!(n > a.length && n <= 4294967295.0) || n != Math.floor(n)) {
+            setLength(a, n);
+            return;
+        }
+        int want = NtsArrays.checkedLength((long) n);
+        a.detach();
+        reserve(a, want);
+        Arrays.fill(a.items, a.length, want, null);
+        a.length = want;
+    }
+
     public static Object pop(NtsArrayL a) {
         int n = a.length - 1;
         Object last = a.items[n];
@@ -385,6 +399,17 @@ public final class NtsArrayL {
         Arrays.fill(a.items, keep, a.length, null);
         a.length = keep;
     }
+    /** `splice`'s inserts: `count` empty slots at `at`, which the caller fills. */
+    public static double open(NtsArrayL a, double at, double count) {
+        int start = NtsArrays.clamp(at, a.length);
+        int room = (int) count;
+        int n = NtsArrays.checkedLength((long) a.length + room);
+        reserve(a, n);
+        System.arraycopy(a.items, start, a.items, start + room, a.length - start);
+        Arrays.fill(a.items, start, start + room, null);
+        a.length = n;
+        return start;
+    }
     public static NtsArrayL splice(NtsArrayL a, double at, double count) {
         int start = NtsArrays.clamp(at, a.length);
         int removed = Math.max(0, Math.min((int) count, a.length - start));
@@ -463,6 +488,45 @@ public final class NtsArrayL {
     }
     public static boolean includesStrValue(NtsArrayL a, NtsValue needle) {
         return needle.tag == NtsValue.STRING && includesStr(a, needle.ref);
+    }
+
+    /** The searches of an array of erased values -- see {@link NtsArrays#indexOfValue}. */
+    public static double indexOfValue(NtsArrayL a, NtsValue needle) {
+        return NtsArrays.indexOfValue(a.items, a.length, needle);
+    }
+    public static double lastIndexOfValue(NtsArrayL a, NtsValue needle) {
+        return NtsArrays.lastIndexOfValue(a.items, a.length, needle);
+    }
+    public static boolean includesValue(NtsArrayL a, NtsValue needle) {
+        return NtsArrays.includesValue(a.items, a.length, needle);
+    }
+
+    /** The ends and the element of an array of erased values, whose empty slot
+     * is a hole and reads as `undefined`. */
+    public static NtsValue popErased(NtsArrayL a) {
+        return a.length == 0 ? NtsValue.UNDEFINED_VALUE : NtsValue.orUndefined((NtsValue) pop(a));
+    }
+    public static NtsValue shiftErased(NtsArrayL a) {
+        return a.length == 0 ? NtsValue.UNDEFINED_VALUE : NtsValue.orUndefined((NtsValue) shift(a));
+    }
+    public static NtsValue atErased(NtsArrayL a, double index) {
+        int i = NtsArrays.offset(index, a.length);
+        return i < 0 ? NtsValue.UNDEFINED_VALUE : NtsValue.orUndefined((NtsValue) a.items[i]);
+    }
+
+    /** What an array of erased values knows of its holes -- see {@link NtsArrays#holeAt}. */
+    public static boolean holeAt(NtsArrayL a, double index) {
+        return NtsArrays.holeAt(a.items, a.length, index);
+    }
+    public static void holeChecked(NtsArrayL a, double index) {
+        NtsArrays.holeChecked(a.items, a.length, index);
+    }
+    public static void holePut(NtsArrayL a, double index) { a.items[(int) index] = null; }
+    public static void dense(NtsArrayL a) { NtsArrays.dense(a.items, a.length); }
+    public static void holesMade(NtsArrayL a) { Arrays.fill(a.items, 0, a.length, null); }
+    public static void holesFilled(NtsArrayL a) { NtsArrays.holesFilled(a.items, a.length); }
+    public static boolean hasIndex(NtsArrayL a, double index) {
+        return NtsArrays.hasIndex(a.items, a.length, index);
     }
 
     /** Storage only this runtime holds, which the wrapper owns from the start. */

@@ -29,6 +29,7 @@ use nts_semantic_schema::Origin;
 // nts_access_key_description and nts_table_membership take NtsValue, so they
 // need no erased-class row.
 pub(super) const ERASES_CLASS: &[(&str, usize)] = &[
+    ("nts_array_join_any", 0),
     ("nts_array_new_in", 0),
     ("nts_array_new_uninitialized_in", 0),
     ("nts_array_push_in", 0),

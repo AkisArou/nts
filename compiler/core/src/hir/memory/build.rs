@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::super::array_helpers::{self, ArrayOp, Slots};
 use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact, presence::Presence};
 use super::super::{
     BinOp, BlockId, Callee, Func, HirType, ManagedType, Memory, OpKind, Program, Terminator,
@@ -3282,18 +3283,10 @@ impl ArrayResultModel {
     fn of(name: &str) -> Option<Self> {
         use ArrayResultElements::{CopyInputs, StringSlices};
 
-        let (elements, fresh_in_all_purposes) = match name {
-            "nts_array_slice"
-            | "nts_array_slice_ref"
-            | "nts_array_slice_value"
-            | "nts_array_slice_foreign"
-            | "nts_array_splice"
-            | "nts_array_splice_ref" => (CopyInputs(1), false),
-            "nts_array_concat"
-            | "nts_array_concat_ref"
-            | "nts_array_concat_value"
-            | "nts_array_concat_foreign" => (CopyInputs(2), false),
-            "nts_str_split" => (StringSlices { from: 0 }, true),
+        let (elements, fresh_in_all_purposes) = match array_helpers::operation(name) {
+            Some((ArrayOp::Slice | ArrayOp::Splice, _)) => (CopyInputs(1), false),
+            Some((ArrayOp::Concat, _)) => (CopyInputs(2), false),
+            _ if name == "nts_str_split" => (StringSlices { from: 0 }, true),
             _ => return None,
         };
         Some(Self {
@@ -7212,18 +7205,13 @@ impl<'p> Builder<'p> {
         } else {
             match name {
                 "nts_map_key_at" => Some(Slot::Keys),
-                "nts_array_at"
-                | "nts_array_at_ref"
-                | "nts_array_at_value"
-                | "nts_array_at_element"
-                | "nts_array_element"
-                | "nts_array_pop"
-                | "nts_array_pop_ref"
-                | "nts_array_pop_value"
-                | "nts_array_shift"
-                | "nts_array_shift_ref"
-                | "nts_array_shift_value" => Some(Slot::Elements),
-                _ => None,
+                "nts_array_element" => Some(Slot::Elements),
+                _ => matches!(
+                    array_helpers::operation(name),
+                    Some((ArrayOp::At | ArrayOp::Pop | ArrayOp::Shift, slots))
+                        if slots != Slots::Foreign
+                )
+                .then_some(Slot::Elements),
             }
         };
         if let (Some(slot), Some(base)) = (projection, argument(0)) {
@@ -7398,7 +7386,7 @@ impl<'p> Builder<'p> {
         repeated: bool,
     ) -> bool {
         let into = self.value(context, id);
-        if super::super::fields::RETURNS_ITS_ARRAY.contains(&name)
+        if array_helpers::hands_back(name)
             && let Some((&base, rest)) = args.split_first()
         {
             let receiver = self.value(context, base);
@@ -7411,10 +7399,8 @@ impl<'p> Builder<'p> {
             }
             return true;
         }
-        if matches!(
-            name,
-            "nts_array_extend" | "nts_array_extend_ref" | "nts_array_extend_foreign"
-        ) && let [target, source] = args
+        if matches!(array_helpers::operation(name), Some((ArrayOp::Extend, _)))
+            && let [target, source] = args
         {
             self.transfer_array_contents(
                 self.value(context, *source),

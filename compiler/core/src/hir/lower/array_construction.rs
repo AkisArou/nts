@@ -2,13 +2,14 @@
 //! <https://tc39.es/ecma262/#sec-array-constructor>
 
 use super::{
-    Absence, Callee, Counts, TypeId, TypeKind, absence_of_member, an_unchosen_collection,
-    counted_helper, holds_counted, is_an_unsettled_array, settled, uninhabited_array,
+    Absence, Callee, TypeId, TypeKind, absence_of_member, an_unchosen_collection,
+    is_an_unsettled_array, settled, uninhabited_array,
 };
 use super::{
     ArrayFill, BinOp, Binds, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin,
     Terminator, UnOp, ValueId, Walk, syntax,
 };
+use crate::hir::array_helpers::{ArrayOp, Slots};
 
 enum Part {
     Value(NodeId, ValueId),
@@ -417,15 +418,24 @@ impl FuncBuilder<'_> {
         );
         self.refuse_when(id, invalid, "RangeError", "Invalid array length")?;
         self.refuse_holes_that_read_as_null(id, ty)?;
-        Ok(self.push(
+        let array = self.push(
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
                 region: None,
             },
             ty.clone(),
-            origin,
-        ))
+            origin.clone(),
+        );
+        if is_an_array_of_erased(ty) && !self.filled_at_once(id) {
+            self.runtime_call(
+                crate::hir::holes::values::MADE,
+                vec![array],
+                HirType::Void,
+                origin,
+            );
+        }
+        Ok(array)
     }
 
     pub(super) fn array_from_values(
@@ -1134,6 +1144,17 @@ impl FuncBuilder<'_> {
             ty,
             origin.clone(),
         );
+        if elements
+            .iter()
+            .any(|element| self.kind_of(*element) == Some(syntax::OMITTED_EXPRESSION))
+        {
+            self.runtime_call(
+                crate::hir::holes::values::MADE,
+                vec![array],
+                HirType::Void,
+                origin.clone(),
+            );
+        }
 
         for (index, element_node) in elements.iter().enumerate() {
             // **At the element type, not at the array's.** Nothing narrowed
@@ -1145,47 +1166,26 @@ impl FuncBuilder<'_> {
             //
             // `verify` reported it as a `StoreType` -- after `emit-c` had
             // refused nothing, which is the only reason it stayed reachable.
-            // A hole, stored as an `undefined`. `holds_a_hole` above has
-            // already established that the element is `Erased`.
-            //
-            // **A hole is genuinely absent, not present-and-`undefined`**, and
-            // the difference is observable: `1 in [1, , 3]` is `false`,
-            // `Object.keys` gives `["0", "2"]`, and `forEach`, `map` and
-            // `join` all skip it. This stores a value at that index, so every
-            // one of those would disagree with node.
-            //
-            // It is sound today because **each of them refuses**, and measured
-            // rather than assumed: `in` over an array refuses whatever the key
-            // (a number is not a literal property name), and `forEach`, `map`,
-            // `join`, `Object.keys` and `hasOwnProperty` all refuse on an array
-            // of erased elements, which is what a literal with a hole in it
-            // now is. `blockers/a-hole-is-absent-not-undefined` pins that, so
-            // the day one of those lands the person landing it finds this.
-            //
-            // The alternative is a sparse representation, which is a different
-            // data structure from the dense array this compiler has -- so the
-            // approximation is the same one the array model already makes, and
-            // the honest scope of it is: **right for an indexed read, wrong for
-            // anything that asks whether the index exists.**
-            let value = if self.kind_of(*element_node) == Some(syntax::OMITTED_EXPRESSION) {
-                self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone())
-            } else {
-                match &wanted_element {
-                    // **And coerced to it, the way a parameter is.** Lowering
-                    // *expecting* the element type shapes a nested literal and
-                    // checks nothing about a value that arrived with a type of
-                    // its own. `const held: Named[] = [lit, new Thing()]`
-                    // stored a `Thing` at `Named`'s representation with no
-                    // question asked, and `r.name` on it read `id` -- a
-                    // `double` -- as a string pointer: the exact case `coerce`
-                    // refuses at a parameter, reached one container along.
-                    // Measured 2026-09-22: SIGSEGV where node answers 3.
-                    Some(element) => {
-                        let value = self.lower_expecting(*element_node, element)?;
-                        self.coerce(value, element, *element_node)?
-                    }
-                    None => self.lower_expression(*element_node)?,
+            // A hole is no element and stores nothing: its slot was marked with
+            // the allocation, so `in`, `forEach` and `map` find it absent.
+            if self.kind_of(*element_node) == Some(syntax::OMITTED_EXPRESSION) {
+                continue;
+            }
+            let value = match &wanted_element {
+                // **And coerced to it, the way a parameter is.** Lowering
+                // *expecting* the element type shapes a nested literal and
+                // checks nothing about a value that arrived with a type of
+                // its own. `const held: Named[] = [lit, new Thing()]`
+                // stored a `Thing` at `Named`'s representation with no
+                // question asked, and `r.name` on it read `id` -- a
+                // `double` -- as a string pointer: the exact case `coerce`
+                // refuses at a parameter, reached one container along.
+                // Measured 2026-09-22: SIGSEGV where node answers 3.
+                Some(element) => {
+                    let value = self.lower_expecting(*element_node, element)?;
+                    self.coerce(value, element, *element_node)?
                 }
+                None => self.lower_expression(*element_node)?,
             };
             self.oblige_returned_element(id, index, value, *element_node);
             #[allow(clippy::cast_precision_loss)]
@@ -1345,16 +1345,9 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Array(element)) => (**element).clone(),
             _ => return Err(self.unrepresentable(elements[0], "an array literal")),
         };
-        let (push, extend) = match &element_ty {
-            counted if holds_counted(counted) => (
-                "nts_array_push_ref",
-                counted_helper(counted, Counts::Extend),
-            ),
-            HirType::Float { bits: 64 } => ("nts_array_push", "nts_array_extend"),
-            _ => {
-                return Err(self.unsupported(elements[0], "a spread into a typed array"));
-            }
-        };
+        let push = self.array_helper(elements[0], ArrayOp::Push, &element_ty, "a spread into")?;
+        let extend =
+            self.array_helper(elements[0], ArrayOp::Extend, &element_ty, "a spread into")?;
 
         // Left to right, and before anything is allocated.
         let mut lowered = Vec::new();
@@ -1388,14 +1381,18 @@ impl FuncBuilder<'_> {
                     self.coerce(value, &element_ty, node)?
                 }
             };
-            if spread
-                && !matches!(
-                    self.values[value.0 as usize].ty,
-                    HirType::Managed(ManagedType::Array(_))
-                )
-            {
-                return Err(self.unsupported(node, "a spread of something that is not an array"));
-            }
+            let value = if spread {
+                let HirType::Managed(ManagedType::Array(slot)) =
+                    self.values[value.0 as usize].ty.clone()
+                else {
+                    return Err(
+                        self.unsupported(node, "a spread of something that is not an array")
+                    );
+                };
+                self.array_at_slots(node, (value, &slot), ty)?
+            } else {
+                value
+            };
             lowered.push((spread, value));
         }
 
@@ -1417,22 +1414,7 @@ impl FuncBuilder<'_> {
             );
         }
 
-        let out = self.push(
-            OpKind::ArrayNew {
-                length: total,
-                fill: ArrayFill::Uninitialized,
-                region: None,
-            },
-            ty.clone(),
-            origin.clone(),
-        );
-        let none = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        self.runtime_call(
-            "nts_array_keep_first",
-            vec![out, none],
-            HirType::Void,
-            origin.clone(),
-        );
+        let out = self.array_with_room(total, ty, origin);
         for (spread, value) in lowered {
             let helper = if spread { extend } else { push };
             let result = if spread {
@@ -1516,6 +1498,13 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(inner, "a copy of something that is not an array"));
         };
         let helper = self.slice_helper(inner, &element, "a copy")?;
+        // A copy the context types with other slots holds each element
+        // converted, and is a new array already.
+        if let HirType::Managed(ManagedType::Array(into)) = ty
+            && Slots::of(into) != Slots::of(&element)
+        {
+            return self.array_at_slots(inner, (source, &element), ty);
+        }
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
         let length = self.push(OpKind::Length(source), HirType::NUMBER, origin.clone());
         let copy = self.runtime_call(
@@ -1527,6 +1516,34 @@ impl FuncBuilder<'_> {
         let checked = self.snapshot.node_types.get(&inner).copied();
         self.iterated_copy(checked, copy, helper, origin);
         Ok(copy)
+    }
+
+    /// An empty array of type `ty` with room for `capacity` elements: appends up
+    /// to there never move it, and its length is always what has been written,
+    /// so the collector never reads a slot nothing filled.
+    pub(super) fn array_with_room(
+        &mut self,
+        capacity: ValueId,
+        ty: &HirType,
+        origin: &Origin,
+    ) -> ValueId {
+        let out = self.push(
+            OpKind::ArrayNew {
+                length: capacity,
+                fill: ArrayFill::Uninitialized,
+                region: None,
+            },
+            ty.clone(),
+            origin.clone(),
+        );
+        let none = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        self.runtime_call(
+            "nts_array_keep_first",
+            vec![out, none],
+            HirType::Void,
+            origin.clone(),
+        );
+        out
     }
 
     /// The runtime's slice of an array of `element`s: what a copy (`[...xs]`,
@@ -1544,16 +1561,7 @@ impl FuncBuilder<'_> {
         element: &HirType,
         what: &str,
     ) -> Result<&'static str, Diagnostic> {
-        Ok(match *element {
-            ref counted if holds_counted(counted) => counted_helper(counted, Counts::Slice),
-            HirType::Float { bits: 64 } => "nts_array_slice",
-            // An erased element is an `NtsValue`, each retained as its tag says.
-            HirType::Erased => "nts_array_slice_value",
-            // `slice` reads the elements as doubles, pointers or values, and a
-            // narrower one is none of them. The array methods refuse the same
-            // shape for the same reason.
-            _ => return Err(self.unsupported(at, &format!("{what} of a typed array"))),
-        })
+        self.array_helper(at, ArrayOp::Slice, element, &format!("{what} of"))
     }
 
     pub(super) fn null_slot(&mut self, array_node: Option<NodeId>, origin: &Origin) -> ValueId {
@@ -1636,22 +1644,7 @@ impl FuncBuilder<'_> {
         id: NodeId,
         allocated: &HirType,
     ) -> Result<(), Diagnostic> {
-        let parent = self.syntactic_parent(id);
-        let filled_at_once = parent.is_some_and(|access| {
-            self.kind_of(access) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
-                && self.children(access).get(1).and_then(|name| {
-                    self.node(*name)
-                        .text
-                        .as_ref()
-                        .and_then(|text| text.as_utf8())
-                }) == Some("fill")
-                && self.syntactic_parent(access).is_some_and(|call| {
-                    self.call_site(call).is_some_and(|site| {
-                        site.callee == access && site.arguments(self).len() == 1
-                    })
-                })
-        });
-        if filled_at_once {
+        if self.filled_at_once(id) {
             return Ok(());
         }
         // The element written in the type arguments, or else the type of what
@@ -1686,6 +1679,26 @@ impl FuncBuilder<'_> {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the array `id` allocates is the receiver of a `.fill(value)`,
+    /// which leaves no hole anyone can read.
+    fn filled_at_once(&self, id: NodeId) -> bool {
+        let parent = self.syntactic_parent(id);
+        parent.is_some_and(|access| {
+            self.kind_of(access) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+                && self.children(access).get(1).and_then(|name| {
+                    self.node(*name)
+                        .text
+                        .as_ref()
+                        .and_then(|text| text.as_utf8())
+                }) == Some("fill")
+                && self.syntactic_parent(access).is_some_and(|call| {
+                    self.call_site(call).is_some_and(|site| {
+                        site.callee == access && site.arguments(self).len() == 1
+                    })
+                })
+        })
     }
 
     /// Whether `ty` is an array of `any` or `unknown`: what `new Array(n)`
@@ -1768,4 +1781,10 @@ impl FuncBuilder<'_> {
             _ => None,
         }
     }
+}
+
+/// Whether `ty` is an array whose slots are tagged values, which is the one
+/// representation of an element with room for a hole (`hir::holes::values`).
+fn is_an_array_of_erased(ty: &HirType) -> bool {
+    matches!(ty, HirType::Managed(ManagedType::Array(element)) if **element == HirType::Erased)
 }

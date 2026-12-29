@@ -482,6 +482,17 @@ impl FuncBuilder<'_> {
                 && from != to
                 && !self.the_same_element(id, from, to)
             {
+                // Two kinds of slot under two names of one array: which one it
+                // has is the whole program's to choose (`hir::widened_arrays`).
+                if crate::hir::widened_arrays::viewable(from, to) {
+                    let origin = self.origin(id);
+                    return Ok(self.runtime_call(
+                        crate::hir::widened_arrays::VIEW,
+                        vec![value],
+                        want.clone(),
+                        origin,
+                    ));
+                }
                 let why = self.not_the_same_element(id, from, to);
                 return Err(self.unsupported(id, &why));
             }

@@ -360,12 +360,15 @@ fn merge_sorted(into: &mut Vec<u32>, from: &[u32]) {
 struct Summary {
     loads: Touches,
     stores: Touches,
+    /// It may take elements off an array it did not make.
+    shortens: bool,
 }
 
 impl Summary {
     fn absorb(&mut self, other: &Self) {
         self.loads.absorb(&other.loads);
         self.stores.absorb(&other.stores);
+        self.shortens |= other.shortens;
     }
 
     fn everything() -> Self {
@@ -376,6 +379,7 @@ impl Summary {
         Self {
             loads: all.clone(),
             stores: all,
+            shortens: true,
         }
     }
 }
@@ -414,6 +418,8 @@ pub(super) struct SlotEffects {
     storage: FieldStorage,
     /// `None` where nobody asked, and then every call may touch every slot.
     summaries: Option<Summaries>,
+    /// Some operation of the program may make an array shorter.
+    shortens: bool,
 }
 
 impl SlotEffects {
@@ -428,6 +434,11 @@ impl SlotEffects {
             around,
             storage,
             summaries: Some(summaries),
+            shortens: program
+                .funcs
+                .iter()
+                .flat_map(|func| &func.values)
+                .any(|op| shortens_itself(&op.kind)),
         }
     }
 
@@ -472,6 +483,44 @@ impl SlotEffects {
             }
         };
         Access { loads, stores }
+    }
+
+    /// Whether anything in the program may make an array shorter. Where
+    /// nothing does, a length read once bounds its array for good.
+    pub(super) const fn shortens_anywhere(&self) -> bool {
+        self.shortens
+    }
+
+    /// Which array `op` may make shorter than it was: the one a helper takes
+    /// elements off, or any, for a call that may reach such a helper.
+    pub(super) fn shortened(&self, func: &Func, op: ValueId) -> Shortened {
+        let kind = &func.value(op).kind;
+        let called = |summary: Option<&Summary>| {
+            if summary.is_none_or(|summary| summary.shortens) {
+                Shortened::Any
+            } else {
+                Shortened::Nothing
+            }
+        };
+        if !self.shortens {
+            return Shortened::Nothing;
+        }
+        match effect(func, op, self.around) {
+            Effect::Calls(name) => called(
+                self.summaries
+                    .as_ref()
+                    .and_then(|all| all.functions.get(name)),
+            ),
+            Effect::Dispatches(slot) => {
+                called(self.summaries.as_ref().and_then(|all| all.slots.get(&slot)))
+            }
+            Effect::Suspends => Shortened::Any,
+            _ if runs_unseen_code(kind) => Shortened::Any,
+            _ if shortens_itself(kind) => {
+                super::resized_array(func, kind).map_or(Shortened::Any, Shortened::Array)
+            }
+            _ => Shortened::Nothing,
+        }
     }
 
     fn closure(summary: Option<&Summary>) -> Access<'_> {
@@ -527,6 +576,7 @@ impl Default for SlotEffects {
             },
             storage: FieldStorage::default(),
             summaries: None,
+            shortens: true,
         }
     }
 }
@@ -539,6 +589,47 @@ impl std::fmt::Debug for SlotEffects {
                 &self.summaries.as_ref().map(|all| all.functions.len()),
             )
             .finish_non_exhaustive()
+    }
+}
+
+/// Which array an operation may leave with fewer elements than it had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shortened {
+    Nothing,
+    Array(ValueId),
+    Any,
+}
+
+/// Whether an operation itself takes elements off an array it is handed. A
+/// native function handed one may, as it may make one longer.
+fn shortens_itself(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            ..
+        } => super::shortens_array(name, args),
+        _ => super::call_may_grow(kind),
+    }
+}
+
+/// Whether an operation runs code this cannot name, which may do anything the
+/// program does. A suspension inside a callee runs nothing before the callee
+/// returns, so only the caller asks about its own ([`SlotEffects::shortened`]).
+fn runs_unseen_code(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::Call {
+            callee: Callee::External(name),
+            ..
+        } => {
+            !(super::runtime::cannot_write_authored_bindings(name)
+                || super::keeps_field_borrows(name))
+        }
+        OpKind::Call {
+            callee: Callee::Native(_) | Callee::Closure { .. },
+            ..
+        } => true,
+        _ => false,
     }
 }
 
@@ -571,49 +662,11 @@ fn summarize(program: &Program, storage: &FieldStorage, around: Around) -> Summa
             }
         }
     }
-    let mut own: Vec<Summary> = Vec::with_capacity(program.funcs.len());
-    let mut edges: Vec<Vec<usize>> = Vec::with_capacity(program.funcs.len());
-    for func in &program.funcs {
-        let mut summary = Summary::default();
-        let mut calls = Vec::new();
-        let fresh = |object: &ValueId| super::own::allocated_here(func, *object);
-        for &op in func.blocks.iter().flat_map(|block| &block.ops) {
-            let kind = &func.values[op.0 as usize].kind;
-            match (effect(func, op, around), kind) {
-                (_, OpKind::FieldGet { object, .. } | OpKind::FieldSet { object, .. })
-                    if fresh(object) => {}
-                (_, OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. })
-                    if fresh(array) => {}
-                (Effect::Calls(name), _) => match index.get(name) {
-                    Some(&callee) => calls.push(callee),
-                    None => summary = Summary::everything(),
-                },
-                (Effect::Dispatches(slot), _) => {
-                    calls.extend(implementations.get(&slot).into_iter().flatten().copied());
-                }
-                (Effect::Through | Effect::Runs, OpKind::Call { .. }) => {
-                    summary = Summary::everything();
-                }
-                (Effect::LoadsThrough, _) => {
-                    summary.loads.add(Key::Field(None));
-                    summary.loads.add(Key::Element);
-                }
-                (effect, _) => {
-                    let (loads, stores) = touched(&effect, storage);
-                    for key in loads {
-                        summary.loads.add(key);
-                    }
-                    for key in stores {
-                        summary.stores.add(key);
-                    }
-                }
-            }
-        }
-        calls.sort_unstable();
-        calls.dedup();
-        own.push(summary);
-        edges.push(calls);
-    }
+    let (own, edges): (Vec<Summary>, Vec<Vec<usize>>) = program
+        .funcs
+        .iter()
+        .map(|func| summary_of_body(func, storage, around, &index, &implementations))
+        .unzip();
     let component = super::strongly_connected(&edges);
     let count = component.iter().copied().max().map_or(0, |last| last + 1);
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); count];
@@ -655,6 +708,65 @@ fn summarize(program: &Program, storage: &FieldStorage, around: Around) -> Summa
         })
         .collect();
     Summaries { functions, slots }
+}
+
+/// What one body does by itself, and the functions it calls or may dispatch
+/// to, each once.
+fn summary_of_body(
+    func: &Func,
+    storage: &FieldStorage,
+    around: Around,
+    index: &FxHashMap<&str, usize>,
+    implementations: &FxHashMap<u32, Vec<usize>>,
+) -> (Summary, Vec<usize>) {
+    let mut summary = Summary::default();
+    let mut calls = Vec::new();
+    let everything = |summary: &Summary, shortens: bool| Summary {
+        shortens: summary.shortens || shortens,
+        ..Summary::everything()
+    };
+    let fresh = |object: &ValueId| super::own::allocated_here(func, *object);
+    for &op in func.blocks.iter().flat_map(|block| &block.ops) {
+        let kind = &func.values[op.0 as usize].kind;
+        summary.shortens |= runs_unseen_code(kind)
+            || shortens_itself(kind)
+                && !matches!(kind, OpKind::Call { args, .. } if args.first().is_some_and(fresh));
+        match (effect(func, op, around), kind) {
+            (_, OpKind::FieldGet { object, .. } | OpKind::FieldSet { object, .. })
+                if fresh(object) => {}
+            (_, OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. })
+                if fresh(array) => {}
+            (Effect::Calls(name), _) => {
+                if let Some(&callee) = index.get(name) {
+                    calls.push(callee);
+                } else {
+                    summary = everything(&summary, true);
+                }
+            }
+            (Effect::Dispatches(slot), _) => {
+                calls.extend(implementations.get(&slot).into_iter().flatten().copied());
+            }
+            (Effect::Through | Effect::Runs, OpKind::Call { .. }) => {
+                summary = everything(&summary, false);
+            }
+            (Effect::LoadsThrough, _) => {
+                summary.loads.add(Key::Field(None));
+                summary.loads.add(Key::Element);
+            }
+            (effect, _) => {
+                let (loads, stores) = touched(&effect, storage);
+                for key in loads {
+                    summary.loads.add(key);
+                }
+                for key in stores {
+                    summary.stores.add(key);
+                }
+            }
+        }
+    }
+    calls.sort_unstable();
+    calls.dedup();
+    (summary, calls)
 }
 
 /// The keys an operation's own load or store names, for a summary: the

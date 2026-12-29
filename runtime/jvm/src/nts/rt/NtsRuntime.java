@@ -2217,6 +2217,45 @@ public final class NtsRuntime {
     public static boolean arrayIncludesStrValue(Object[] a, NtsValue needle) {
         return needle.tag == NtsValue.STRING && arrayIncludesStr(a, needle.ref);
     }
+    /** The searches of a bare array of erased values. */
+    public static double arrayIndexOfValue(Object[] a, NtsValue needle) {
+        return NtsArrays.indexOfValue(a, a.length, needle);
+    }
+    public static double arrayLastIndexOfValue(Object[] a, NtsValue needle) {
+        return NtsArrays.lastIndexOfValue(a, a.length, needle);
+    }
+    public static boolean arrayIncludesValue(Object[] a, NtsValue needle) {
+        return NtsArrays.includesValue(a, a.length, needle);
+    }
+    /** The element and the holes of a bare array of erased values, as {@link NtsArrayL}'s. */
+    public static NtsValue arrayAtErased(Object[] a, double index) {
+        int at = NtsArrays.offset(index, a.length);
+        return at < 0 ? NtsValue.UNDEFINED_VALUE : NtsValue.orUndefined((NtsValue) a[at]);
+    }
+    public static boolean arrayHoleAt(Object[] a, double index) {
+        return NtsArrays.holeAt(a, a.length, index);
+    }
+    public static void arrayHoleChecked(Object[] a, double index) {
+        NtsArrays.holeChecked(a, a.length, index);
+    }
+    public static void arrayHolePut(Object[] a, double index) { a[(int) index] = null; }
+    public static void arrayDense(Object[] a) { NtsArrays.dense(a, a.length); }
+    public static void arrayHolesMade(Object[] a) { java.util.Arrays.fill(a, null); }
+    public static void arrayHolesFilled(Object[] a) { NtsArrays.holesFilled(a, a.length); }
+    public static boolean arrayHasIndex(Object[] a, double index) {
+        return NtsArrays.hasIndex(a, a.length, index);
+    }
+    public static double arrayIndexOf(boolean[] a, boolean value) {
+        for (int i = 0; i < a.length; ++i) { if (a[i] == value) { return i; } } return -1;
+    }
+    public static double arrayLastIndexOf(boolean[] a, boolean value) {
+        for (int i = a.length - 1; i >= 0; --i) { if (a[i] == value) { return i; } } return -1;
+    }
+    public static boolean arrayIncludes(boolean[] a, boolean value) { return arrayIndexOf(a, value) >= 0; }
+    public static NtsValue arrayAtValue(boolean[] a, double index) {
+        int at = NtsArrays.offset(index, a.length);
+        return at < 0 ? NtsValue.UNDEFINED_VALUE : NtsValue.ofBoolean(a[at]);
+    }
     public static NtsValue arrayAtValue(double[] a, double index) {
         int at = NtsArrays.offset(index, a.length);
         return at < 0 ? NtsValue.ABSENT_NUMBER : NtsValue.ofNumber(a[at]);

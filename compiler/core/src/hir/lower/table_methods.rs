@@ -7,11 +7,12 @@ use super::construction::CheckedGlobalReference;
 use super::module_cut_writes::ReferenceUse;
 
 use super::{
-    Absent, BinOp, Binds, CallbackResult, CallbackReturn, Callee, Counts, Diagnostic, FuncBuilder,
-    HirType, ManagedType, NativeBy, NodeId, OpKind, Origin, Pair, Representation, SemanticSnapshot,
-    Step, Terminator, TypeId, TypeKind, ValueId, Walk, admits_absence, claimed_reads,
-    counted_helper, holds_counted, property_keys, representation_within, syntax,
+    Absent, BinOp, Binds, CallbackResult, CallbackReturn, Callee, Diagnostic, FuncBuilder, HirType,
+    ManagedType, NativeBy, NodeId, OpKind, Origin, Pair, Representation, SemanticSnapshot, Step,
+    Terminator, TypeId, TypeKind, ValueId, Walk, admits_absence, claimed_reads, property_keys,
+    representation_within, syntax,
 };
+use crate::hir::array_helpers::ArrayOp;
 
 /// A `Map`'s key or a `Set`'s element, at the representation its table
 /// compares it as.
@@ -447,15 +448,14 @@ impl FuncBuilder<'_> {
         callback: NodeId,
     ) -> Result<ValueId, Diagnostic> {
         let parameters = self.callback_parameters(callback, "forEach")?;
-        // The value, optionally the key. The third parameter is the table
-        // itself, refused for the reason the array's third is: handing the
-        // receiver to the body lets it be stored where the loop cannot see.
-        if parameters.is_empty() || parameters.len() > 2 {
+        // The value, the key and the table, which the inlined body reads as
+        // one more name for the receiver, as an array's callback does.
+        if parameters.len() > 3 {
             return Err(self.unsupported(
                 callback,
                 &format!(
-                    "a `forEach` callback taking {} parameters, where it may take 1 or 2 -- \
-                     the value and the key",
+                    "a `forEach` callback taking {} parameters, where it may take up to 3 -- \
+                     the value, the key and the table",
                     parameters.len()
                 ),
             ));
@@ -483,6 +483,7 @@ impl FuncBuilder<'_> {
         };
 
         let origin = self.origin(id);
+        let walked = receiver;
         // A table is walked by its own entries and lends nothing.
         let (receiver, cursor, _) = self.walk_start(&walk, receiver, &origin)?;
         let cursor = cursor.ok_or_else(|| self.unsupported(id, "a table walk with no cursor"))?;
@@ -501,9 +502,8 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, "a table walk that did not read a pair"));
         };
         // Value first. See above.
-        self.bindings.insert(parameters[0], *value);
-        if let Some(second) = parameters.get(1) {
-            self.bindings.insert(*second, *key);
+        for (name, passed) in parameters.iter().zip([*value, *key, walked]) {
+            self.bindings.insert(*name, passed);
         }
 
         // `forEach` drops whatever the body produces, and a `return` inside it
@@ -1295,11 +1295,7 @@ impl FuncBuilder<'_> {
         element: &HirType,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let helper = match element {
-            HirType::Bool => "nts_array_fill_bool",
-            counted if holds_counted(counted) => counted_helper(counted, Counts::Fill),
-            _ => return Err(self.unsupported(id, "a `fill` on an array of this element type")),
-        };
+        let helper = self.array_helper(id, ArrayOp::Fill, element, "a `fill` on")?;
         let [value] = arguments else {
             return Err(self.unsupported(id, "a `fill` with a range on this array"));
         };

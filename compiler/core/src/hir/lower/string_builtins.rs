@@ -139,6 +139,27 @@ impl FuncBuilder<'_> {
             .collect()
     }
 
+    /// Refuse the text of an object whose `toString` is a function value in a
+    /// field: node calls it, and the descriptor names no such function.
+    fn require_a_printer(&mut self, from: NodeId, ty: TypeId) -> Result<(), Diagnostic> {
+        if !self.hierarchy.faces.contains(&ty)
+            && matches!(
+                self.printers.class_target(ty),
+                printed::ClassTarget::Default
+            )
+            && self
+                .layout_of(from, ty)
+                .is_ok_and(|layout| printed::holds_its_to_string(&layout))
+        {
+            return Err(self.unsupported(
+                from,
+                "the text of an object whose `toString` is held in a field, which is called \
+                 implicitly",
+            ));
+        }
+        Ok(())
+    }
+
     /// A descriptor callback returns NULL with the original payload pending,
     /// or the refused string where the text it builds passes the limit.
     /// This language boundary takes it exactly once and uses the ordinary
@@ -164,6 +185,7 @@ impl FuncBuilder<'_> {
         }
         if let HirType::Managed(ManagedType::Object(ty)) = self.values[represented.0 as usize].ty {
             self.require_ordinary_primitive_conversion(from, ty)?;
+            self.require_a_printer(from, ty)?;
         }
         let candidates = if claimed {
             self.printers.for_erased()
@@ -171,11 +193,74 @@ impl FuncBuilder<'_> {
             self.printers
                 .for_conversion(self, from, &self.values[represented.0 as usize].ty)
         };
-        let entries = self.printers.raising_entries(&candidates, self.throwing);
+        let text = self.printing_call(from, ("nts_value_to_string", vec![value]), &candidates)?;
+        // A printer that builds its text (an error's `name: message`) answers
+        // the refused string past the limit, and the runtime forwards it here
+        // unread, so the conversion throws as node's printer would. A
+        // primitive runs no printer; a test no printer of the program can
+        // reach goes once printers are decided (`string_limit::settle`).
+        if !matches!(
+            self.values[represented.0 as usize].ty,
+            HirType::Float { .. }
+                | HirType::Int { .. }
+                | HirType::Bool
+                | HirType::BigInt
+                | HirType::Managed(ManagedType::String | ManagedType::Symbol)
+        ) {
+            self.guard_refusal(from, text)?;
+        }
+        Ok(text)
+    }
+
+    /// `xs.join(separator)` where the elements print by programs of their own:
+    /// the runtime's walk of the array's text with the separator given, thrown
+    /// out of as a conversion of `xs` is. `source` is `xs`, whose printers the
+    /// plan recorded at the call (`printed::conversion_inputs`).
+    pub(super) fn printed_array_join(
+        &mut self,
+        id: NodeId,
+        source: NodeId,
+        receiver: ValueId,
+        separator: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let ty = self.values[receiver.0 as usize].ty.clone();
+        let mut element = &ty;
+        while let HirType::Managed(ManagedType::Array(inner)) = element {
+            element = inner;
+        }
+        if let HirType::Managed(ManagedType::Object(ty)) = element {
+            self.require_ordinary_primitive_conversion(source, *ty)?;
+        }
+        let candidates = self.printers.for_conversion(self, source, &ty);
+        let planned = self.printers.at(id);
+        if candidates.iter().any(|at| !planned.contains(at)) {
+            return Err(self.unsupported(
+                id,
+                "a `join` whose receiver the checker does not type as an array",
+            ));
+        }
+        let text = self.printing_call(
+            id,
+            ("nts_array_join_any", vec![receiver, separator]),
+            &candidates,
+        )?;
+        self.guard_refusal(id, text)?;
+        Ok(text)
+    }
+
+    /// A runtime call that runs the program's printers and answers their text,
+    /// with the test for a throw out of any of `candidates` that can.
+    fn printing_call(
+        &mut self,
+        from: NodeId,
+        (helper, args): (&str, Vec<ValueId>),
+        candidates: &[usize],
+    ) -> Result<ValueId, Diagnostic> {
+        let entries = self.printers.raising_entries(candidates, self.throwing);
         let origin = self.origin(from);
         let text = self.runtime_call(
-            "nts_value_to_string",
-            vec![value],
+            helper,
+            args,
             HirType::Managed(ManagedType::String),
             origin.clone(),
         );
@@ -217,21 +302,6 @@ impl FuncBuilder<'_> {
                 this.throw_erased(from, thrown)
             })?;
             self.switch_to(carry_on);
-        }
-        // A printer that builds its text (an error's `name: message`) answers
-        // the refused string past the limit, and the runtime forwards it here
-        // unread, so the conversion throws as node's printer would. A
-        // primitive runs no printer; a test no printer of the program can
-        // reach goes once printers are decided (`string_limit::settle`).
-        if !matches!(
-            self.values[represented.0 as usize].ty,
-            HirType::Float { .. }
-                | HirType::Int { .. }
-                | HirType::Bool
-                | HirType::BigInt
-                | HirType::Managed(ManagedType::String | ManagedType::Symbol)
-        ) {
-            self.guard_refusal(from, text)?;
         }
         Ok(text)
     }

@@ -1,9 +1,10 @@
 //! Lower callback-driven collection traversals, including callback binding, result delivery, reduction, and early exit.
 
 use super::{
-    ArrayFill, BinOp, Counts, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
-    Origin, Step, Terminator, ValueId, absent_argument, counted_helper, holds_counted, syntax,
+    ArrayFill, BinOp, Diagnostic, FuncBuilder, HirType, Loop, ManagedType, NodeId, OpKind, Origin,
+    Step, Terminator, ValueId, absent_argument, syntax,
 };
+use crate::hir::array_helpers::{self, ArrayOp, Slots};
 
 /// Whose built-in method a call is, where one name means two things:
 /// `lastIndexOf` is an array's and a string's, and they disagree about
@@ -40,6 +41,8 @@ struct StepNames {
     element: u32,
     /// Its index parameter, where the callback took one.
     position: Option<u32>,
+    /// Its name for the array walked, where it took one.
+    array: Option<u32>,
     /// A fold's accumulator and the callback's name for it.
     fold: Option<(u32, u32)>,
 }
@@ -360,6 +363,9 @@ impl FuncBuilder<'_> {
         if let Some(position) = names.position {
             self.bindings.insert(position, at);
         }
+        if let Some(array) = names.array {
+            self.bindings.insert(array, receiver);
+        }
         if let Some((accumulator, name)) = names.fold {
             self.bindings.insert(name, self.bindings[&accumulator]);
         }
@@ -438,6 +444,14 @@ impl FuncBuilder<'_> {
         }
         self.guard_reduce_has_elements(id, length, &origin)?;
         let edge = outermost(self);
+        if crate::hir::widened_arrays::may_hold_values(element_ty) {
+            self.runtime_call(
+                crate::hir::holes::values::CHECKED,
+                vec![receiver, edge],
+                HirType::Void,
+                origin.clone(),
+            );
+        }
         let first = self.push(
             OpKind::ArrayGet {
                 array: receiver,
@@ -495,10 +509,10 @@ impl FuncBuilder<'_> {
         // takes the element first, and the index -- when the callback asks for
         // one -- is always after both.
         let element_at = usize::from(matches!(kind, Iteration::Reduce));
-        let element_symbol = *names.get(element_at).ok_or_else(|| {
-            self.unsupported(callback, &format!("a `{method}` callback of this shape"))
-        })?;
-        let index_symbol = names.get(element_at + 1).copied();
+        let element_symbol = match names.get(element_at) {
+            Some(symbol) => *symbol,
+            None => self.synthetic_symbol(),
+        };
 
         let origin = self.origin(id);
         // **`reduce` with no initial value is the same loop started one along.**
@@ -549,11 +563,17 @@ impl FuncBuilder<'_> {
         let step_names = StepNames {
             index,
             element: element_symbol,
-            position: index_symbol,
+            position: names.get(element_at + 1).copied(),
+            array: names.get(element_at + 2).copied(),
             fold: matches!(kind, Iteration::Reduce)
                 .then(|| accumulator.zip(names.first().copied()))
                 .flatten(),
         };
+        // The slot's own question comes before the read, which answers a hole
+        // as `undefined`.
+        if crate::hir::widened_arrays::may_hold_values(element_ty) {
+            self.pass_over_a_value_hole(kind, (receiver, at), produced, &record);
+        }
         let value = self.bind_step(receiver, element_ty, step_names, &origin);
         // A hole is not an element to these walks: `forEach`, `some`, `every`,
         // `filter` and a seeded `reduce` skip it. `map`, `find` and a seedless
@@ -578,8 +598,8 @@ impl FuncBuilder<'_> {
             self.continue_if(&record, hole);
         }
 
-        let result =
-            Self::iteration_delivery(kind, produced, accumulator, index, value, element_ty);
+        let push = self.array_helper(id, ArrayOp::Push, element_ty, "a walk of")?;
+        let result = Self::iteration_delivery(kind, produced, accumulator, index, value, push);
         self.lower_callback_body(id, body, result, record.depth, method)?;
         self.end_loop(
             &record,
@@ -589,7 +609,56 @@ impl FuncBuilder<'_> {
             },
         )?;
 
-        self.iteration_result(id, receiver, kind, produced, accumulator, origin)
+        self.iteration_result(
+            id,
+            (receiver, element_ty),
+            kind,
+            produced,
+            accumulator,
+            origin,
+        )
+    }
+
+    /// What a walk does at an index an array of erased values has no element
+    /// at, before it reads one: a hole, or a slot the callback has since
+    /// removed (`hir::holes::values`). An array of numbers or booleans has a
+    /// hole only where a wider name made it (`hir::widened_arrays`), and its read
+    /// stops by name past the end. The walks that skip a hole go on to the next
+    /// index, `reduce` with no seed among them: it stopped where the element it
+    /// starts from is one. `map` skips one too and leaves the hole in its
+    /// result, where the result's slots are values as well; a result of numbers
+    /// or references marks no such hole, so it stops there by name. `find` and
+    /// `findIndex` visit a missing element as `undefined`, as the read answers.
+    fn pass_over_a_value_hole(
+        &mut self,
+        kind: Iteration,
+        (receiver, at): (ValueId, ValueId),
+        produced: Option<ValueId>,
+        record: &Loop,
+    ) {
+        use crate::hir::holes::values;
+        let origin = self.values[receiver.0 as usize].origin.clone();
+        if matches!(kind, Iteration::Find | Iteration::FindIndex) {
+            return;
+        }
+        let keeps = (kind == Iteration::Map).then_some(produced).flatten();
+        let stops = keeps.is_some_and(|array| {
+            !matches!(&self.values[array.0 as usize].ty,
+                HirType::Managed(ManagedType::Array(element)) if **element == HirType::Erased)
+        });
+        let missing = self.runtime_call(
+            values::AT,
+            vec![receiver, at],
+            HirType::Bool,
+            origin.clone(),
+        );
+        self.continue_after(record, missing, |builder| {
+            if stops {
+                builder.runtime_call(values::CHECKED, vec![receiver, at], HirType::Void, origin);
+            } else if let Some(result) = keeps {
+                builder.runtime_call(values::PUT, vec![result, at], HirType::Void, origin);
+            }
+        });
     }
 
     /// One callback body, shared by array methods and a mapped source walk.
@@ -641,7 +710,7 @@ impl FuncBuilder<'_> {
     fn iteration_result(
         &mut self,
         id: NodeId,
-        receiver: ValueId,
+        (receiver, element): (ValueId, &HirType),
         kind: Iteration,
         produced: Option<ValueId>,
         accumulator: Option<u32>,
@@ -673,11 +742,20 @@ impl FuncBuilder<'_> {
                 let ty = self
                     .type_of(id)
                     .ok_or_else(|| self.unrepresentable(id, "a `find` result"))?;
-                let helper = match &ty {
-                    HirType::Erased => "nts_array_at_value",
-                    counted if holds_counted(counted) => counted_helper(counted, Counts::At),
-                    _ => "nts_array_at",
+                // By the element, whose slots are what is read, and not by the
+                // result: an erased result is a number, a boolean or a value.
+                let helper = if ty == HirType::NUMBER && *element == HirType::NUMBER {
+                    "nts_array_at"
+                } else {
+                    self.array_helper(id, ArrayOp::At, element, "`find` on")?
                 };
+                if Slots::of(element).is_some_and(array_helpers::absent_is_erased)
+                    && ty != HirType::NUMBER
+                {
+                    let found =
+                        self.runtime_call(helper, vec![receiver, at], HirType::Erased, origin);
+                    return super::claimed_reads::narrowed(self, id, found);
+                }
                 Ok(self.runtime_call(helper, vec![receiver, at], ty, origin))
             }
             _ => unreachable!("the result of a kind is decided with the kind"),
@@ -922,7 +1000,7 @@ impl FuncBuilder<'_> {
         accumulator: Option<u32>,
         index: u32,
         value: ValueId,
-        element: &HirType,
+        push: &'static str,
     ) -> CallbackResult {
         match (kind, produced, accumulator) {
             (Iteration::ForEach, _, _) => CallbackResult::Discard,
@@ -942,11 +1020,7 @@ impl FuncBuilder<'_> {
             (Iteration::Filter, Some(array), _) => CallbackResult::Keep {
                 array,
                 element: value,
-                push: if holds_counted(element) {
-                    "nts_array_push_ref"
-                } else {
-                    "nts_array_push"
-                },
+                push,
             },
             _ => unreachable!("the result of a kind is decided with the kind"),
         }
@@ -1115,20 +1189,20 @@ impl FuncBuilder<'_> {
         method: &str,
     ) -> Result<(Vec<u32>, NodeId), Diagnostic> {
         let parameters = self.callback_parameters(callback, method)?;
-        // The element, plus the accumulator where the method has one, plus an
-        // optional index. The third parameter every one of these callbacks may
-        // take is the *array*, and that is still refused: handing the receiver
-        // to the body would let it be stored somewhere the loop cannot see, and
-        // the loop is what proves the array does not escape.
-        let least = kind.parameters();
-        if parameters.len() != least && parameters.len() != least + 1 {
+        // The accumulator where the method has one, the element, the index and
+        // the array. The body is inlined into the loop, so its name for the
+        // array is the receiver under one more name, as the receiver's own name
+        // in the body is. A callback may name fewer; one that names more reads
+        // an argument no walk passes.
+        let most = kind.parameters() + 2;
+        if parameters.len() > most {
             return Err(self.unsupported(
                 callback,
                 &format!(
-                    "a `{method}` callback taking {} parameters, where it may take {least} or \
-                     {} -- the element, the index, and for `reduce` the accumulator before them",
+                    "a `{method}` callback taking {} parameters, where it may take up to {most} \
+                     -- the element, the index and the array, and for `reduce` the accumulator \
+                     before them",
                     parameters.len(),
-                    least + 1
                 ),
             ));
         }

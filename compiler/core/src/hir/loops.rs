@@ -1287,10 +1287,9 @@ pub(super) fn pushed_array(kind: &OpKind) -> Option<ValueId> {
         return None;
     };
     let (receiver, rest) = args.split_first()?;
-    (matches!(
-        name.as_str(),
-        "nts_array_push" | "nts_array_push_ref" | "nts_array_push_value"
-    ) && !rest.contains(receiver))
+    (super::array_helpers::operation(name)
+        .is_some_and(|(op, _)| op == super::array_helpers::ArrayOp::Push)
+        && !rest.contains(receiver))
     .then_some(*receiver)
 }
 

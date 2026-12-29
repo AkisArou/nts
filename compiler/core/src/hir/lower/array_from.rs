@@ -2,9 +2,9 @@
 
 use super::{
     ArrayFill, BinOp, CallbackResult, Diagnostic, FuncBuilder, HirType, Iteration, Loop,
-    ManagedType, NodeId, OpKind, Origin, Step, Terminator, ValueId, Walk, holds_counted,
-    table_fill, walks_pairs,
+    ManagedType, NodeId, OpKind, Origin, Step, Terminator, ValueId, Walk, table_fill, walks_pairs,
 };
+use crate::hir::array_helpers::ArrayOp;
 
 /// An append either writes a new slot through a helper, or uses a known
 /// append position for scalar storage. Counted elements require the helper:
@@ -175,18 +175,11 @@ impl FuncBuilder<'_> {
         position: Option<ValueId>,
     ) -> Result<CollectionAppend, Diagnostic> {
         let helper = match (element_ty, position) {
-            (counted, _) if holds_counted(counted) => "nts_array_push_ref",
-            (HirType::Erased, _) => "nts_array_push_value",
             (HirType::Float { .. } | HirType::Int { .. } | HirType::Bool, Some(index)) => {
                 return Ok(CollectionAppend::Store(index));
             }
-            (HirType::Float { bits: 64 }, None) => "nts_array_push",
-            _ => {
-                return Err(self.unsupported(
-                    id,
-                    "a walk collected into a typed array, whose elements are narrower than a \
-                     double and are pushed one width at a time",
-                ));
+            (element, _) => {
+                self.array_helper(id, ArrayOp::Push, element, "a walk collected into")?
             }
         };
         Ok(CollectionAppend::Push(helper))

@@ -42,7 +42,7 @@ use crate::hir::Printed;
 mod edges;
 #[cfg(test)]
 mod erased_arrays_tests;
-pub(super) use edges::{Plan, conversion_inputs};
+pub(super) use edges::{ClassTarget, Plan, conversion_inputs};
 
 /// A potential poll, kept only while its descriptor can call one of these
 /// raising entries. Names and `ValueIds` follow the same entry/body split as
@@ -288,7 +288,13 @@ fn printing(
                 return Printed::Refused;
             }
             if hierarchy.name.contains_key(ty) {
-                return own_to_string(naming, program, *ty).unwrap_or(Printed::Object);
+                return own_to_string(naming, program, *ty).unwrap_or({
+                    if holds_its_to_string(layout) {
+                        Printed::Refused
+                    } else {
+                        Printed::Object
+                    }
+                });
             }
             if declares_how_it_prints(snapshot, *ty) {
                 return Printed::Refused;
@@ -343,6 +349,16 @@ fn declares_how_it_prints(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
                 nts_semantic_schema::WellKnownSymbol::ToStringTag,
             )
     })
+}
+
+/// Whether an object's `toString` is a function value in one of its fields, as
+/// an object literal's is where it captures a variable: a member the prototype
+/// chain does not have and the descriptor cannot name.
+pub(super) fn holds_its_to_string(layout: &Layout) -> bool {
+    layout
+        .fields
+        .iter()
+        .any(|field| field.name.is_name("toString"))
 }
 
 /// A class used as a value: a program class's token or a provided one's.

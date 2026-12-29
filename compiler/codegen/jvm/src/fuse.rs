@@ -4,11 +4,11 @@
 //! # The measurement this exists for, and it is an ART measurement
 //!
 //! `benchmarks/cases/array-methods` calls `xs.at(-1)` 256 times an operation. The
-//! lowering emits `nts_array_at_value`, which answers an `NtsValue`, and the
+//! lowering emits `nts_array_at_optional`, which answers an `NtsValue`, and the
 //! next instruction is `getfield num` -- so a box is built and read once:
 //!
 //! ```text
-//! %83 = call.extern nts_array_at_value(%2, %82) : erased
+//! %83 = call.extern nts_array_at_optional(%2, %82) : erased
 //! %84 = unerase %83 : f64
 //! ```
 //!
@@ -63,7 +63,7 @@ use rustc_hash::FxHashSet;
 #[must_use]
 pub(crate) fn scalar_form(name: &str) -> Option<&'static str> {
     Some(match name {
-        "nts_array_at_value" => "nts_array_at",
+        "nts_array_at_optional" => "nts_array_at",
         _ => return None,
     })
 }

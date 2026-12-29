@@ -1,9 +1,10 @@
 //! Lower array sorting and comparator dispatch, including sorting indices and writing the result back.
 
 use super::{
-    ArrayFill, BinOp, ClosureEntry, Counts, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
-    OpKind, Origin, Step, Terminator, TypeId, TypeKind, UniformArguments, ValueId, counted_helper,
+    ArrayFill, BinOp, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
+    Origin, Step, Terminator, TypeId, TypeKind, UniformArguments, ValueId,
 };
+use crate::hir::array_helpers::{self, ArrayOp, Slots};
 
 mod helpers;
 mod managed;
@@ -127,17 +128,23 @@ impl FuncBuilder<'_> {
             ));
         };
         let element = (**element).clone();
-        let copy = match &element {
-            HirType::Managed(_) => counted_helper(&element, Counts::Slice),
-            _ if element == HirType::NUMBER => "nts_array_slice",
-            _ => {
-                return Err(self.unsupported(
-                    member,
-                    &format!("a `{name}` with a comparator on an array of this element type"),
-                ));
-            }
+        // Counted elements are sorted as indices into a snapshot, numbers as
+        // the values they are.
+        let (copy, commit) = match Slots::of(&element) {
+            Some(slots @ (Slots::References | Slots::Values)) => (
+                array_helpers::helper(ArrayOp::Slice, slots),
+                array_helpers::helper(ArrayOp::SortWriteback, slots),
+            ),
+            Some(slots @ Slots::Numbers) => (array_helpers::helper(ArrayOp::Slice, slots), None),
+            _ => (None, None),
         };
-        if self.sorted_may_hold_undefined(member) {
+        let Some(copy) = copy else {
+            return Err(self.unsupported(
+                member,
+                &format!("a `{name}` with a comparator on an array of this element type"),
+            ));
+        };
+        if self.sorted_may_hold_undefined(member, element == HirType::Erased) {
             return Err(self.unsupported(
                 member,
                 &format!("a `{name}` with a comparator over elements that may be `undefined`, which go last without being compared"),
@@ -162,6 +169,15 @@ impl FuncBuilder<'_> {
         let function = self.lower_expression(compare)?;
         let callee = self.closure_callee(id, compare, function)?;
         let origin = self.origin(id);
+        // Holes go last without being compared, which these passes do not do.
+        if crate::hir::widened_arrays::may_hold_values(&element) {
+            let mark = if element == HirType::Erased {
+                crate::hir::holes::values::DENSE
+            } else {
+                crate::hir::widened_arrays::ORDERS
+            };
+            self.runtime_call(mark, vec![receiver], HirType::Void, origin.clone());
+        }
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
         let end = self.push(
             OpKind::ConstFloat(f64::INFINITY),
@@ -187,7 +203,7 @@ impl FuncBuilder<'_> {
             }),
             snapshot: None,
         };
-        if matches!(element, HirType::Managed(_)) {
+        if let Some(commit) = commit {
             let length = self.push(OpKind::Length(target), HirType::NUMBER, origin.clone());
             let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
             let needed = self.push(
@@ -218,12 +234,7 @@ impl FuncBuilder<'_> {
             };
             comparator.snapshot = Some(owner);
             let sorted = self.sort_managed(id, owner, &element, &comparator, &origin)?;
-            self.call_runtime(
-                "nts_array_sort_writeback_ref",
-                vec![target, owner, sorted],
-                HirType::Void,
-                &origin,
-            );
+            self.call_runtime(commit, vec![target, owner, sorted], HirType::Void, &origin);
             self.terminate(Terminator::Jump {
                 target: done,
                 args: Vec::new(),
@@ -528,11 +539,7 @@ impl FuncBuilder<'_> {
         snapshot: Option<ValueId>,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
-        let push = if *element == HirType::NUMBER {
-            "nts_array_push"
-        } else {
-            "nts_array_push_ref"
-        };
+        let push = self.array_helper(id, ArrayOp::Push, element, "a sort of")?;
         let length = self.push(OpKind::Length(sorted), HirType::NUMBER, origin.clone());
         let back = self.synthetic_symbol();
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
@@ -602,7 +609,7 @@ impl FuncBuilder<'_> {
 
     /// Whether the array a `sort` is called on may hold `undefined`, as the
     /// checker types it.
-    fn sorted_may_hold_undefined(&self, member: NodeId) -> bool {
+    fn sorted_may_hold_undefined(&self, member: NodeId, erased: bool) -> bool {
         let kind = |ty: TypeId| {
             self.snapshot
                 .types
@@ -630,6 +637,13 @@ impl FuncBuilder<'_> {
             Some(TypeKind::Union(parts)) => parts
                 .iter()
                 .any(|part| matches!(kind(*part), Some(TypeKind::Undefined))),
+            // An erased slot holds whatever its tag says.
+            Some(
+                TypeKind::Any
+                | TypeKind::Unknown
+                | TypeKind::Evolving
+                | TypeKind::TypeParameter { .. },
+            ) => erased,
             _ => false,
         })
     }

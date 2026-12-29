@@ -3,6 +3,16 @@
 #error "Include this file through nts_runtime.c"
 #endif
 
+/* Whether a tagged element is a hole: an `undefined` that carries the mark. */
+static inline bool nts_array_is_value_hole(NtsValue element) {
+  return nts_value_tag(element) == NTS_TAG_UNDEFINED &&
+         element.payload == (uintptr_t)&nts_array_hole;
+}
+
+NtsValue nts_array_hole_read_value(NtsValue element) {
+  return nts_array_is_value_hole(element) ? nts_value_of_undefined() : element;
+}
+
 /* A valid array length as a count: refused past it. */
 static uint32_t nts_array_count(double length) {
   /* **2^31 - 1, not 2^32 - 1**, and the narrower bound is what makes the
@@ -161,7 +171,7 @@ NtsValue nts_array_element(NtsValue array, double index, uint32_t null_slot) {
      * managed-only retain, or the caller's release is one too many. */
     NtsValue element = nts_value_load(&NTS_ITEMS(object, NtsValue)[at]);
     nts_value_retain(element);
-    return element;
+    return nts_array_hole_read_value(element);
   }
   case NTS_ARRAY_REFERENCE: {
     NtsHeader *element = NTS_ITEMS(object, NtsHeader *)[at];
@@ -525,12 +535,6 @@ nts_array_push_in(NtsHeader *box, NtsArray *a, double value) {
 
 /* The same methods on an array of references.
  *
- * Every one of the twenty-two profile sites that wanted an array method on a
- * non-numeric array wanted a *reference* element -- strings, objects,
- * closures, an `Int32Array`. Not one wanted an array of booleans, so there is
- * no `_bool` family here: a rule with no case behind it is one nothing keeps
- * honest.
- *
  * `void *` rather than `NtsHeader *` in the argument positions for the reason
  * `nts_array_fill_ref` already uses it: C converts any object pointer to and
  * from `void *` without a cast, so the emitter passes an `NtsString *` or a
@@ -716,11 +720,25 @@ void *nts_array_shift_ref(NtsArray *a) {
   return first;
 }
 
-double nts_array_unshift(NtsArray *a, double value) {
+/* Every element one slot up, whatever a slot holds, for `unshift` to store the
+ * first and count it. `width` is a constant at each call, so each compiles to
+ * its own move. */
+static inline void nts_array_open_front(NtsArray *a, size_t width) {
   nts_array_reserve(a);
-  double *items = NTS_ITEMS(a, double);
-  memmove(items + 1, items, (size_t)a->header.length * sizeof(double));
-  items[0] = value;
+  unsigned char *items = (unsigned char *)a->elements;
+  memmove(items + width, items, (size_t)a->header.length * width);
+}
+
+double nts_array_unshift(NtsArray *a, double value) {
+  nts_array_open_front(a, sizeof(double));
+  NTS_ITEMS(a, double)[0] = value;
+  a->header.length++;
+  return (double)a->header.length;
+}
+
+double nts_array_unshift_bool(NtsArray *a, bool value) {
+  nts_array_open_front(a, sizeof(bool));
+  NTS_ITEMS(a, bool)[0] = value;
   a->header.length++;
   return (double)a->header.length;
 }
@@ -728,10 +746,15 @@ double nts_array_unshift(NtsArray *a, double value) {
 /* **Consuming**, like `nts_array_push_ref`: the caller owes a reference and the
  * slot takes it. */
 double nts_array_unshift_ref(NtsArray *a, void *value) {
-  nts_array_reserve(a);
-  void **items = NTS_ITEMS(a, void *);
-  memmove(items + 1, items, (size_t)a->header.length * sizeof(void *));
-  items[0] = value;
+  nts_array_open_front(a, sizeof(void *));
+  NTS_ITEMS(a, void *)[0] = value;
+  a->header.length++;
+  return (double)a->header.length;
+}
+
+double nts_array_unshift_value(NtsArray *a, NtsValue value) {
+  nts_array_open_front(a, sizeof(NtsValue));
+  NTS_ITEMS(a, NtsValue)[0] = value;
   a->header.length++;
   return (double)a->header.length;
 }
@@ -739,8 +762,8 @@ double nts_array_unshift_ref(NtsArray *a, void *value) {
 double nts_array_pop(NtsArray *a) {
   /* Popping nothing is `undefined`. This one cannot say so -- it returns a
    * double -- so it answers NaN, and the compiler calls it only where the
-   * checker has narrowed the result back to a number. `nts_array_pop_value` is
-   * the one that can say `undefined`, and it is what an un-narrowed `pop`
+   * checker has narrowed the result back to a number. `nts_array_pop_optional`
+   * is the one that can say `undefined`, and it is what an un-narrowed `pop`
    * lowers to. */
   if (a->header.length == 0) {
     return (double)NAN;
@@ -774,7 +797,7 @@ static NtsValue nts_absent_number(void) {
   return value;
 }
 
-NtsValue nts_array_pop_value(NtsArray *a) {
+NtsValue nts_array_pop_optional(NtsArray *a) {
   if (a->header.length == 0) {
     return nts_absent_number();
   }
@@ -782,9 +805,165 @@ NtsValue nts_array_pop_value(NtsArray *a) {
   return nts_value_of_number(NTS_ITEMS(a, double)[a->header.length]);
 }
 
-NtsValue nts_array_shift_value(NtsArray *a) {
+NtsValue nts_array_shift_optional(NtsArray *a) {
   if (a->header.length == 0) {
     return nts_absent_number();
   }
   return nts_value_of_number(nts_array_shift(a));
+}
+
+/* Elements with a tag of their own to say `undefined` with, or, for a boolean,
+ * none at all: the answer is an erased value either way. `push` on both is in
+ * the header's words **consuming**, and `pop` and `shift` hand the array's own
+ * count over with the element. */
+double nts_array_push_bool(NtsArray *a, bool value) {
+  nts_array_reserve(a);
+  NTS_ITEMS(a, bool)[a->header.length] = value;
+  a->header.length++;
+  return (double)a->header.length;
+}
+
+NtsValue nts_array_pop_bool(NtsArray *a) {
+  if (a->header.length == 0) {
+    return nts_value_of_undefined();
+  }
+  a->header.length--;
+  return nts_value_of_boolean(NTS_ITEMS(a, bool)[a->header.length]);
+}
+
+NtsValue nts_array_pop_value(NtsArray *a) {
+  if (a->header.length == 0) {
+    return nts_value_of_undefined();
+  }
+  a->header.length--;
+  return nts_array_hole_read_value(
+      nts_value_load(&NTS_ITEMS(a, NtsValue)[a->header.length]));
+}
+
+NtsValue nts_array_shift_bool(NtsArray *a) {
+  if (a->header.length == 0) {
+    return nts_value_of_undefined();
+  }
+  bool *items = NTS_ITEMS(a, bool);
+  bool first = items[0];
+  a->header.length--;
+  memmove(items, items + 1, (size_t)a->header.length * sizeof(bool));
+  return nts_value_of_boolean(first);
+}
+
+NtsValue nts_array_shift_value(NtsArray *a) {
+  if (a->header.length == 0) {
+    return nts_value_of_undefined();
+  }
+  NtsValue *items = NTS_ITEMS(a, NtsValue);
+  NtsValue first = nts_value_load(items);
+  a->header.length--;
+  memmove(items, items + 1, (size_t)a->header.length * sizeof(NtsValue));
+  return nts_array_hole_read_value(first);
+}
+
+NtsValue nts_array_at_bool(const NtsArray *a, double at) {
+  double offset = nts_array_offset(a, at);
+  return offset < 0
+             ? nts_value_of_undefined()
+             : nts_value_of_boolean(NTS_ITEMS(a, bool)[(uint32_t)offset]);
+}
+
+/* The element, retained, as `nts_array_at_ref`'s is. */
+NtsValue nts_array_at_value(const NtsArray *a, double at) {
+  double offset = nts_array_offset(a, at);
+  if (offset < 0) {
+    return nts_value_of_undefined();
+  }
+  NtsValue element = nts_value_load(&NTS_ITEMS(a, NtsValue)[(uint32_t)offset]);
+  nts_value_retain(element);
+  return nts_array_hole_read_value(element);
+}
+
+/* The searches. A boolean has no NaN and one equality, so its three share a
+ * loop. A tagged value is `===` by its tags for `indexOf` and `lastIndexOf`,
+ * which do not visit a hole; `includes` is SameValueZero, which finds NaN, and
+ * reads a hole as `undefined`. */
+double nts_array_index_of_bool(const NtsArray *a, bool needle) {
+  const bool *items = NTS_ITEMS(a, bool);
+  for (uint32_t at = 0; at < a->header.length; at++) {
+    if (items[at] == needle) {
+      return (double)at;
+    }
+  }
+  return -1.0;
+}
+
+double nts_array_last_index_of_bool(const NtsArray *a, bool needle) {
+  const bool *items = NTS_ITEMS(a, bool);
+  for (uint32_t at = a->header.length; at > 0; at--) {
+    if (items[at - 1u] == needle) {
+      return (double)(at - 1u);
+    }
+  }
+  return -1.0;
+}
+
+bool nts_array_includes_bool(const NtsArray *a, bool needle) {
+  return nts_array_index_of_bool(a, needle) >= 0.0;
+}
+
+double nts_array_index_of_value(const NtsArray *a, NtsValue needle) {
+  const NtsValue *items = NTS_ITEMS(a, NtsValue);
+  for (uint32_t at = 0; at < a->header.length; at++) {
+    NtsValue element = nts_value_load(&items[at]);
+    if (nts_value_strict_eq(element, needle) &&
+        !nts_array_is_value_hole(element)) {
+      return (double)at;
+    }
+  }
+  return -1.0;
+}
+
+double nts_array_last_index_of_value(const NtsArray *a, NtsValue needle) {
+  const NtsValue *items = NTS_ITEMS(a, NtsValue);
+  for (uint32_t at = a->header.length; at > 0; at--) {
+    NtsValue element = nts_value_load(&items[at - 1u]);
+    if (nts_value_strict_eq(element, needle) &&
+        !nts_array_is_value_hole(element)) {
+      return (double)(at - 1u);
+    }
+  }
+  return -1.0;
+}
+
+bool nts_array_includes_value(const NtsArray *a, NtsValue needle) {
+  const bool nan = nts_value_tag(needle) == NTS_TAG_NUMBER &&
+                   nts_value_number(needle) != nts_value_number(needle);
+  const NtsValue *items = NTS_ITEMS(a, NtsValue);
+  for (uint32_t at = 0; at < a->header.length; at++) {
+    NtsValue element = nts_value_load(&items[at]);
+    if (nan ? nts_value_tag(element) == NTS_TAG_NUMBER &&
+                  nts_value_number(element) != nts_value_number(element)
+            : nts_value_strict_eq(element, needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+double nts_array_last_index_of_ref(const NtsArray *a, const void *needle) {
+  void *const *items = NTS_ITEMS(a, void *);
+  for (uint32_t at = a->header.length; at > 0; at--) {
+    if (items[at - 1u] == needle) {
+      return (double)(at - 1u);
+    }
+  }
+  return -1.0;
+}
+
+double nts_array_last_index_of_str(const NtsArray *a, const NtsString *needle) {
+  NTS_NOT_REFUSED(needle);
+  const NtsString *const *items = NTS_ITEMS(a, const NtsString *);
+  for (uint32_t at = a->header.length; at > 0; at--) {
+    if (items[at - 1u] == needle || nts_string_eq(items[at - 1u], needle)) {
+      return (double)(at - 1u);
+    }
+  }
+  return -1.0;
 }

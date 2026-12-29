@@ -182,6 +182,7 @@ claim reads the wrong bytes. Today's behaviour, case by case:
 | a `var` read before its assignment | `undefined` | at module scope a wrong answer (`tests/outcomes/a-var-read-before-its-declaration`); through a closure, a stop by name | L4 |
 | a `Sub[]` widened to `Base[]`, then given a `Base` | the `Base` behaves as a `Base` | widening between different element layouts is refused (NTS1001) on every backend; between equal layouts, C and LLVM call the `Base` as a `Sub` (`tests/outcomes/a-base-pushed-through-a-covariant-array-dispatches-as-the-subclass`), and the JVM declines (NTS4001) | L5, [decided](#decisions) |
 | a `string[]` bound where an array of an element type with no representation is wanted (`const wide: Object[] = parts`, an assignment, a pattern, `parts as Object[]`), then given an object | the object reads back as an object | refused (NTS1001) at that destination, on every backend: the alias would keep the string storage and descriptor (`tests/refusals/a-string-array-widened-to-hold-a-cycle`) | [decided](#decisions) |
+| a `number[]` or `boolean[]` that is also an `unknown[]` or a union's array, which stores a string | the string reads back as a string | the array holds tagged values from the start; a read through the narrow name keeps what was stored where any value will do, and stops by name where the use needs the narrow type (`tests/programs/a-number-array-seen-as-unknown`) | [decided](#decisions) |
 | a `Map<K, number>` passed as a `Map<K, unknown>`, which stores a string | the string reads back as a string | a read in a walk (`forEach`, `for`-`of`, `keys`, `values`, `entries`) is a claim the contents proof must license: proved, it reads at the narrow type; not proved, it keeps its run-time type, so `String` and `typeof` answer from its tag (`tests/outcomes/a-string-stored-through-a-widened-number-map-reads-as-a-number`), and a use that needs the narrow type, such as arithmetic or a `number` parameter, tests the tag and stops by name (`tests/outcomes/a-string-in-a-widened-number-map-stops-at-arithmetic`, `tests/outcomes/a-string-in-a-widened-number-map-stops-at-a-number-parameter`). A `get` narrowed past its `undefined` test, and an array copied out of the walk (`tests/outcomes/a-widened-map-read-through-its-original-view-copy`), still read the payload as the narrow type | [decided](#decisions) |
 | an erased value asserted to the wrong type, by `as`, a type predicate or an assertion function | reads on | `TypeError` or a stop by name (casts, above) | L6, [decided](#decisions) |
 | a `this` that is not the declared `this:` type | reads on | stops by name ([functions.md](functions.md#this)) | L14, [decided](errors.md#decisions) |
@@ -223,13 +224,16 @@ Until each case meets the policy, a wrong answer that runs is recorded under
 - **A container's narrow representation is licensed by proof, never by its
   static type:** a value read out of a `Map` or `Set` keeps its run-time type
   unless the compiler proves that every writer of that collection stores the
-  narrow type, and only then are its reads and storage narrowed. Arrays follow
-  once the `Map` and `Set` version has landed and its cost is measured: a
-  `number[]` widened to `unknown[]` is then accepted, its storage chosen after
-  every alias is seen, and the NTS1001 refusal goes (10-28,
+  narrow type, and only then are its reads and storage narrowed. An array
+  follows the same rule: a `number[]` or `boolean[]` widened to `unknown[]` is
+  accepted, its storage is chosen after every alias is seen, and one no alias
+  widens keeps its narrow storage and its cost (10-28,
   [log](../records/notebooks/decisions-log.md#language-10-28)). Built for a
-  `Map` or `Set` walk's reads; not built for `get`, a copy into an array, or
-  arrays.
+  `Map` or `Set` walk's reads and for arrays of numbers and booleans
+  ([Arrays under two element types](../foundations/objects.md#arrays-under-two-element-types)),
+  where a use that needs the narrow type stops by name until it can throw.
+  Not built for `get`, nor for arrays of references, whose widening to
+  `unknown[]` is still refused (NTS1001).
 - **A member read on `any` or `unknown` by a key known only at run time** goes
   through a table of member names per type, found through the value's
   run-time descriptor, while typed code stays direct; it is what untyped JSON

@@ -11,7 +11,6 @@ use self::absence::{
     Absence, absence_of_member, absent_argument, admits_absence, holds_only_absences,
 };
 use self::arguments::Argument;
-use self::array_methods::{Counts, counted_helper, holds_counted};
 use self::assignments::{compound_operator, logical_assignment};
 use self::body_entries::lower_object_literal_members;
 use self::bound_functions::bound_functions;
@@ -208,9 +207,7 @@ use self::thenable_jobs::Thenable;
 use self::thenable_jobs::{Then, Thenables, module_job_fields, thenables};
 use self::tuples::tuple_representation;
 use self::type_tests::{expand_layout_tests, prune_class_tests};
-use self::typed_arrays::{
-    declares_storage, inherited_typed_array, numeric_array_method, property_branded,
-};
+use self::typed_arrays::{declares_storage, inherited_typed_array, property_branded};
 use self::typeof_expression::through_parentheses;
 use nts_diagnostics::{Diagnostic, Location};
 use nts_semantic_schema::{
@@ -1526,6 +1523,7 @@ pub fn lower_within(
         );
     }
     prune_class_tests(&mut lowered.program);
+    settle_widened_arrays(&mut lowered);
     report_unaccounted(
         snapshot,
         &mut lowered,
@@ -1593,6 +1591,21 @@ pub fn lower_within(
     );
     lowered.arrivals.cut_replay_facts = rustc_hash::FxHashMap::default();
     lowered
+}
+
+/// Each array's slots chosen, and a function whose view of one cannot be
+/// honoured refused as any other body is (`hir::widened_arrays`).
+fn settle_widened_arrays(lowered: &mut Lowered) {
+    for view in super::widened_arrays::settle(&mut lowered.program) {
+        let message = format!("{} is not supported by this lowering yet", view.reason);
+        lowered
+            .program
+            .uncompiled
+            .push(super::Uncompiled::refused(view.function, message.clone()));
+        lowered
+            .diagnostics
+            .push(Diagnostic::error("NTS1001", message, view.location));
+    }
 }
 
 /// What a type parameter stands for, while lowering one instantiation.
@@ -2662,6 +2675,7 @@ mod arguments;
 mod array_construction;
 mod array_from;
 mod array_methods;
+mod array_ranges;
 mod array_sort;
 mod assertions;
 mod assignments;

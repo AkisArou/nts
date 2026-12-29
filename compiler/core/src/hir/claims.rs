@@ -25,6 +25,9 @@
 //!     claim's tag test and conversion fold back to the narrow ones here;
 //!   - a numeric use reads a number, NaN for `undefined` and 0 for `null`; a
 //!     comparison with a number reads NaN for both;
+//!   - the narrow conversion to a string, which an array's element gets
+//!     because it became a claim after lowering (`widened_arrays`), writes any
+//!     primitive's text;
 //!   - every other use needs the narrow representation, and its tag is
 //!     tested just before that use, so a value nothing narrow uses never
 //!     stops.
@@ -54,6 +57,10 @@ pub(crate) enum Use {
     Numeric,
     /// Compares it with a number.
     Equal,
+    /// Writes its text (`String(v)`, a template's part), which every primitive
+    /// has. An object's and a symbol's is the program's to give, or to throw
+    /// for, and this conversion was planned to do neither.
+    Text,
     /// Anything else, which needs the narrow representation itself.
     Other,
 }
@@ -350,6 +357,11 @@ fn block_id(at: usize) -> BlockId {
 fn use_at(func: &Func, id: ValueId, tag: u32) -> Use {
     let numeric = tag == tags::NUMBER;
     match &func.value(id).kind {
+        OpKind::StringFragment { .. } => Use::Text,
+        OpKind::Call {
+            callee: Callee::External(name),
+            ..
+        } if name == "nts_number_to_string" || name == "nts_bool_to_string" => Use::Text,
         OpKind::Binary {
             op: BinOp::Eq | BinOp::Ne,
             ..
@@ -473,6 +485,23 @@ fn unproved(func: &mut Func, claim: ValueId) {
         block.ops.retain(|&id| id != claim);
     }
     while let Some((block, position, use_)) = next_use(func, claim, tag) {
+        if use_ == Use::Text {
+            let rest = require_a_primitive(func, read, tag, (block, position));
+            for id in func.blocks[rest.0 as usize].ops.clone() {
+                if verify::reads(&func.value(id).kind).contains(claim)
+                    && use_at(func, id, tag) == use_
+                {
+                    let op = &mut func.values[id.0 as usize];
+                    op.kind = OpKind::Call {
+                        callee: Callee::External("nts_value_to_string".to_owned()),
+                        args: vec![read],
+                        frame: None,
+                    };
+                    op.ty = HirType::Managed(ManagedType::String);
+                }
+            }
+            continue;
+        }
         let (projected, rest) = project(func, read, &ty, tag, use_, (block, position));
         let replace = |value| if value == claim { projected } else { value };
         // Every use of this kind left in the block takes the one projection.
@@ -528,6 +557,49 @@ fn replace_uses(func: &mut Func, old: ValueId, new: ValueId) {
     }
 }
 
+/// Stop by name before the operation at `at` unless `read` is a primitive with
+/// a text of its own. Answers the block that now holds the operation.
+fn require_a_primitive(
+    func: &mut Func,
+    read: ValueId,
+    tag: u32,
+    (block, position): (BlockId, usize),
+) -> BlockId {
+    let origin = func.value(read).origin.clone();
+    let mut build = Build { func, origin };
+    let rest = build.block();
+    let stop = build.block();
+    build.split(block, position, rest);
+    let held = build.push(block, OpKind::TagOf { value: read }, TAG);
+    // `undefined`, a boolean, a number and a string are the tags below a
+    // function's.
+    let bound = build.push(block, OpKind::ConstInt(i128::from(tags::FUNCTION)), TAG);
+    let mut primitive = build.push(
+        block,
+        OpKind::Binary {
+            op: BinOp::Lt,
+            lhs: held,
+            rhs: bound,
+        },
+        HirType::Bool,
+    );
+    for accepts in [tags::NULL, tags::BIGINT] {
+        let rhs = build.compare(block, held, accepts);
+        primitive = build.push(
+            block,
+            OpKind::Binary {
+                op: BinOp::BitOr,
+                lhs: primitive,
+                rhs,
+            },
+            HirType::Bool,
+        );
+    }
+    build.end(block, branch(primitive, rest, stop));
+    build.stop(stop, tag);
+    rest
+}
+
 /// `read`'s payload as `use_` takes it, tested at `at` (a block and the
 /// position of the use there): the payload where the tag is `tag`, the
 /// absences `use_` gives a number, and a stop by name for anything else.
@@ -555,11 +627,7 @@ fn project(
     };
 
     // The block ends before the use, with the test.
-    let tail = build.func.blocks[block.0 as usize].ops.split_off(position);
-    let terminator = std::mem::replace(
-        &mut build.func.blocks[block.0 as usize].terminator,
-        Terminator::Unreachable,
-    );
+    build.split(block, position, rest);
     let held = build.push(block, OpKind::TagOf { value: read }, TAG);
     let mut carries = None;
     for &accepts in accepted(tag) {
@@ -581,10 +649,7 @@ fn project(
     build.end(block, branch(carries, present, other));
 
     let projected = build.value(OpKind::BlockParam(0), ty.clone());
-    let rest_block = &mut build.func.blocks[rest.0 as usize];
-    rest_block.params.push(projected);
-    rest_block.ops = tail;
-    rest_block.terminator = terminator;
+    build.func.blocks[rest.0 as usize].params.push(projected);
 
     let payload = build.push(
         present,
@@ -634,22 +699,7 @@ fn project(
         }
     }
 
-    // A native stop is not a JavaScript completion, as in `claimed_reads`.
-    let reason = build.push(
-        stop,
-        OpKind::ConstString(declined(tag).to_owned().into()),
-        HirType::Managed(ManagedType::String),
-    );
-    build.push(
-        stop,
-        OpKind::Call {
-            callee: Callee::External("nts_assertion_failed".to_owned()),
-            args: vec![reason],
-            frame: None,
-        },
-        HirType::Void,
-    );
-    build.end(stop, Terminator::Unreachable);
+    build.stop(stop, tag);
     (projected, rest)
 }
 
@@ -698,6 +748,37 @@ impl Build<'_> {
         let id = self.value(kind, ty);
         self.func.blocks[block.0 as usize].ops.push(id);
         id
+    }
+
+    /// Move what `block` holds from `position` on, with its terminator, into
+    /// the empty block `rest`.
+    fn split(&mut self, block: BlockId, position: usize, rest: BlockId) {
+        let from = &mut self.func.blocks[block.0 as usize];
+        let ops = from.ops.split_off(position);
+        let terminator = std::mem::replace(&mut from.terminator, Terminator::Unreachable);
+        let rest = &mut self.func.blocks[rest.0 as usize];
+        rest.ops = ops;
+        rest.terminator = terminator;
+    }
+
+    /// Fill `block` with the named stop for a value claimed to carry `tag`: a
+    /// native stop is not a JavaScript completion, as in `claimed_reads`.
+    fn stop(&mut self, block: BlockId, tag: u32) {
+        let reason = self.push(
+            block,
+            OpKind::ConstString(declined(tag).to_owned().into()),
+            HirType::Managed(ManagedType::String),
+        );
+        self.push(
+            block,
+            OpKind::Call {
+                callee: Callee::External("nts_assertion_failed".to_owned()),
+                args: vec![reason],
+                frame: None,
+            },
+            HirType::Void,
+        );
+        self.end(block, Terminator::Unreachable);
     }
 
     fn compare(&mut self, block: BlockId, held: ValueId, tag: u32) -> ValueId {

@@ -29,6 +29,7 @@
 
 use super::facts::Facts;
 use super::flow::Analysis;
+use super::stale_lengths::StaleLengths;
 use super::{BlockId, Callee, Func, HirType, OpKind, Program, ValueId};
 
 /// What the whole program says about lengths that one function cannot see for
@@ -88,6 +89,7 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
     // and each question reads the readers' kinds as they are then.
     let readers = super::ArrayReaders::new();
     let reads = Reads::of(func, lengths);
+    let stale = StaleLengths::of(lengths);
     for access in checked_accesses(func, analysis.growable(), &reads) {
         let Access {
             at,
@@ -105,6 +107,7 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
                 &reads,
                 &least,
                 &readers,
+                &stale,
                 at,
                 array,
                 index,
@@ -372,6 +375,7 @@ pub(super) fn captured_store_may_make_holes(
     );
     let least = super::loops::least_lengths(func, &analysis);
     let readers = super::ArrayReaders::new();
+    let stale = StaleLengths::of(&lengths);
     candidates.any(|access| {
         !appends_at_current_length(func, &reads, &access)
             && !provably_in_bounds(
@@ -381,6 +385,7 @@ pub(super) fn captured_store_may_make_holes(
                 &reads,
                 &least,
                 &readers,
+                &stale,
                 access.at,
                 access.array,
                 access.index,
@@ -456,6 +461,7 @@ pub fn prove_stores_cannot_grow(
         let least = std::cell::OnceCell::new();
         let readers = super::ArrayReaders::new();
         let reads = Reads::of(func, &lengths);
+        let stale = StaleLengths::of(&lengths);
         for access in checked_accesses(func, false, &reads) {
             if !super::store_may_grow(func, &func.values[access.value.0 as usize].kind) {
                 continue;
@@ -468,6 +474,7 @@ pub fn prove_stores_cannot_grow(
                     &reads,
                     least.get_or_init(|| super::loops::least_lengths(func, analysis)),
                     &readers,
+                    &stale,
                     access.at,
                     access.array,
                     access.index,
@@ -498,6 +505,7 @@ fn provably_in_bounds(
     reads: &Reads,
     least: &super::loops::LeastLengths,
     readers: &super::ArrayReaders,
+    stale: &StaleLengths<'_>,
     at: BlockId,
     array: ValueId,
     index: ValueId,
@@ -535,6 +543,7 @@ fn provably_in_bounds(
     guards_hold
         && analysis.guarded_by(at, index, |candidate| {
             names_the_length_of(func, reads, readers, growable, array, candidate)
+                && stale.holds(func, at, widened_from(func, candidate), array)
         })
 }
 
@@ -559,7 +568,9 @@ pub(super) fn slot_index(analysis: &Analysis, at: BlockId, index: ValueId) -> Op
 /// slot `pop` had just emptied, released under reference counting, where node
 /// answers `undefined` (outcomes/a-read-guarded-by-a-length-a-pop-then-shrinks).
 ///
-/// So the relation holds only up to the first op that may move a length: a
+/// A length read before the guard is asked about where it was read
+/// ([`StaleLengths`]); this is the block the guard lets control into. So the
+/// relation holds only up to the first op that may move a length: a
 /// runtime helper that changes one ([`super::changes_array_length`]), and any
 /// call that can run code -- the program's own, a closure's, a method's, the
 /// host's, or a runtime helper not known to run none. A helper that stores
@@ -577,7 +588,7 @@ pub(super) fn slot_index(analysis: &Analysis, at: BlockId, index: ValueId) -> Op
 /// until a later pass gives it meaning answers yes. A store that grows an
 /// array answers no: it only lengthens one, and nothing proven here is an
 /// upper bound.
-fn may_move_a_length(kind: &OpKind) -> bool {
+pub(super) fn may_move_a_length(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call {
             callee: super::Callee::External(name),

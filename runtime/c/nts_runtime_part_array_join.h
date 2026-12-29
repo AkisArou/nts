@@ -207,7 +207,8 @@ NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep) {
   return nts_array_join_str_bounded(a, sep, UINT32_MAX);
 }
 
-/* `Array.prototype.toString`: the elements joined by `","`, `null` and
+/* `Array.prototype.join` over elements of any kind, `toString`'s comma being
+ * one separator: `null` and
  * `undefined` contributing nothing and everything else its own text, so an
  * array inside an array is joined in turn. Each element is read as an erased
  * value (`nts_array_element`), the one reader that knows every element kind
@@ -237,7 +238,8 @@ static void nts_array_text_abandon(NtsString **parts, uint32_t done) {
   nts_joining[--nts_joining_depth] = NULL;
 }
 
-NtsString *nts_array_to_string(NtsHeader *object) {
+NtsString *nts_array_join_any(NtsHeader *object, const NtsString *separator) {
+  NTS_NOT_REFUSED(separator);
   for (uint32_t at = 0; at < nts_joining_depth; at++) {
     if (nts_joining[at] == object) {
       return NTS_TEXT("");
@@ -261,7 +263,8 @@ NtsString *nts_array_to_string(NtsHeader *object) {
   }
   /* The parts' units so far; the separators are counted where tested. */
   uint64_t units = 0u;
-  int wide = 0;
+  uint64_t between = separator->length;
+  int wide = count > 1u && (separator->flags & NTS_TWO_BYTE) != 0;
   for (uint32_t at = 0; at < count; at++) {
     /* Either absence joins as nothing, so which one a null slot is does not
      * matter here. */
@@ -283,14 +286,14 @@ NtsString *nts_array_to_string(NtsHeader *object) {
      * refusal passes it here too; it is immortal, and giving it back is
      * nothing. */
     units += parts[at]->length;
-    if (parts[at]->length != 0u && units + at > NTS_STRING_LIMIT) {
+    if (parts[at]->length != 0u && units + at * between > NTS_STRING_LIMIT) {
       nts_array_text_abandon(parts, at + 1u);
       return NTS_REFUSED_STRING;
     }
     wide |= (parts[at]->flags & NTS_TWO_BYTE) != 0;
   }
   /* The separators after the last part with text, which node adds last. */
-  uint64_t total = units + (count > 1u ? count - 1u : 0u);
+  uint64_t total = units + (count > 1u ? (count - 1u) * between : 0u);
   if (total > NTS_STRING_LIMIT) {
     nts_array_text_abandon(parts, count);
     return NTS_REFUSED_STRING;
@@ -306,8 +309,8 @@ NtsString *nts_array_to_string(NtsHeader *object) {
   uint32_t written = 0;
   for (uint32_t at = 0; at < count; at++) {
     if (at != 0) {
-      nts_join_put(out, written, ",", 1u, wide);
-      written += 1u;
+      nts_copy_units(out, written, separator, wide);
+      written += separator->length;
     }
     nts_copy_units(out, written, parts[at], wide);
     written += parts[at]->length;
@@ -316,4 +319,11 @@ NtsString *nts_array_to_string(NtsHeader *object) {
   nts_heap_free(parts);
   nts_joining[--nts_joining_depth] = NULL;
   return out;
+}
+
+NtsString *nts_array_to_string(NtsHeader *object) {
+  NtsString *comma = NTS_TEXT(",");
+  NtsString *text = nts_array_join_any(object, comma);
+  nts_release((NtsHeader *)comma);
+  return text;
 }

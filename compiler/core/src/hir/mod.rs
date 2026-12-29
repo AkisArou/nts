@@ -26,6 +26,7 @@
 
 pub mod accumulators;
 mod appended_results;
+mod array_helpers;
 pub mod array_storage;
 pub mod backend;
 pub mod bounds;
@@ -54,6 +55,7 @@ pub mod fold;
 pub mod generics;
 pub mod global_stores;
 pub mod globals;
+mod widened_arrays;
 use global_stores::{StoreDuty, drop_unread_global_stores};
 pub mod guards;
 pub mod holes;
@@ -76,6 +78,7 @@ pub mod reference_presence;
 mod settled;
 mod slot_effects;
 mod small_dispatch;
+mod stale_lengths;
 pub mod string_limit;
 mod string_storage;
 pub mod string_units;
@@ -5186,12 +5189,14 @@ fn use_keeps_the_array_here(array: ValueId, kind: &OpKind) -> bool {
 /// many costs an optimisation and nothing else.
 ///
 /// It was an exact list of two, and it went wrong the first time the family
-/// grew -- `nts_array_pop_value`, the `pop` that answers `undefined` rather
+/// grew -- `nts_array_pop_optional`, the `pop` that answers `undefined` rather
 /// than NaN, is a `pop` that the list did not recognise. The `_ref` family
 /// would have been the second time. `shift`, `unshift` and `splice` are named
 /// here before they exist, so that building one cannot repeat it.
 fn changes_array_length(name: &str, args: &[ValueId]) -> bool {
-    if name == "nts_array_sort_writeback_ref" {
+    if array_helpers::operation(name)
+        .is_some_and(|(op, _)| op == array_helpers::ArrayOp::SortWriteback)
+    {
         // Distinct operands can restore the receiver after a comparator
         // shrinks it. The same SSA operand only permutes its existing slots.
         return !matches!(args, [target, snapshot, ..] if target == snapshot);
@@ -5202,6 +5207,7 @@ fn changes_array_length(name: &str, args: &[ValueId]) -> bool {
         "nts_array_shift",
         "nts_array_unshift",
         "nts_array_splice",
+        "nts_array_open",
         // Truncation. The classification test below is what makes this line
         // non-optional: leaving it out gives a working helper and an
         // `arrays_can_grow` of `false`, so every array in the program takes a
@@ -5212,6 +5218,21 @@ fn changes_array_length(name: &str, args: &[ValueId]) -> bool {
     ]
     .iter()
     .any(|family| name.starts_with(family))
+}
+
+/// Whether a runtime helper may leave the array it is handed with fewer
+/// elements than it had: every one that changes a length but those that only
+/// add.
+fn shortens_array(name: &str, args: &[ValueId]) -> bool {
+    const ADDS: [&str; 5] = [
+        "nts_array_push",
+        "nts_array_unshift",
+        "nts_array_open",
+        "nts_check_or_grow_fn",
+        "nts_slot_or_grow_fn",
+    ];
+    changes_array_length(name, args) && !ADDS.iter().any(|family| name.starts_with(family))
+        || sets_length(name)
 }
 
 /// The array a length-changing operation mutates. The result of a helper can
@@ -5240,7 +5261,7 @@ fn resized_array(func: &Func, kind: &OpKind) -> Option<ValueId> {
 pub fn fills_every_slot(name: &str) -> bool {
     matches!(
         name,
-        "nts_array_fill" | "nts_array_fill_bool" | "nts_array_fill_ref"
+        "nts_array_fill" | "nts_array_fill_bool" | "nts_array_fill_ref" | "nts_array_fill_value"
     )
 }
 
@@ -5529,9 +5550,10 @@ impl Cycles {
 const KEEPS_FIELD_BORROWS: &[&str] = &[
     // Reads, and arrays made new. Nothing is written.
     "nts_array_at",
+    "nts_array_at_bool",
     "nts_array_at_element",
     "nts_array_at_ref",
-    "nts_array_at_value",
+    "nts_array_at_optional",
     "nts_array_element",
     "nts_array_length",
     "nts_array_includes",
@@ -5543,10 +5565,20 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     "nts_array_index_of_str",
     "nts_array_index_of_str_value",
     "nts_array_last_index_of",
+    "nts_array_includes_bool",
+    "nts_array_includes_value",
+    "nts_array_index_of_bool",
+    "nts_array_index_of_value",
+    "nts_array_last_index_of_bool",
+    "nts_array_last_index_of_ref",
+    "nts_array_last_index_of_str",
+    "nts_array_last_index_of_value",
     "nts_array_slice",
+    "nts_array_slice_bool",
     "nts_array_slice_ref",
     "nts_array_slice_value",
     "nts_array_concat",
+    "nts_array_concat_bool",
     "nts_array_concat_ref",
     "nts_array_concat_value",
     "nts_array_new",
@@ -5562,11 +5594,20 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     // header flag, and a stop ends the process rather than running program
     // code.
     "nts_array_hole_is",
+    "nts_array_hole_at_value",
     "nts_array_hole_read",
+    "nts_array_hole_read_value",
     "nts_array_hole_checked",
+    "nts_array_hole_checked_value",
     "nts_array_dense",
+    "nts_array_dense_value",
     "nts_array_holes_carried",
     "nts_array_holes_filled",
+    "nts_array_holes_filled_value",
+    "nts_array_has_index_value",
+    // Mark slots of the array they are given, which own nothing yet.
+    "nts_array_hole_put_value",
+    "nts_array_holes_made_value",
     // Writes into the element storage of the array they are given, releasing
     // what they replace or remove.
     "nts_array_push",
@@ -5576,20 +5617,40 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     "nts_array_push_in",
     "nts_array_push_ref_in",
     "nts_array_push_value_in",
+    "nts_array_push_bool",
+    // Each of these moves elements and counts none, whatever a slot holds.
     "nts_array_pop",
+    "nts_array_pop_bool",
+    "nts_array_pop_value",
     "nts_array_shift",
+    "nts_array_shift_bool",
     "nts_array_shift_ref",
+    "nts_array_shift_optional",
     "nts_array_shift_value",
     "nts_array_unshift",
+    "nts_array_unshift_bool",
     "nts_array_unshift_ref",
+    "nts_array_unshift_value",
+    "nts_array_open",
+    "nts_array_open_bool",
+    "nts_array_open_ref",
+    "nts_array_open_value",
     "nts_array_splice",
+    "nts_array_splice_bool",
     "nts_array_splice_ref",
+    "nts_array_splice_value",
+    "nts_array_reverse_bool",
+    "nts_array_reverse_value",
     "nts_array_set_length",
     "nts_array_set_length_ref",
+    // Drops slots nothing was stored in, from an array `filter` just made.
+    "nts_array_keep_first",
     "nts_array_fill",
     "nts_array_fill_bool",
     "nts_array_extend",
+    "nts_array_extend_bool",
     "nts_array_extend_ref",
+    "nts_array_extend_value",
     "nts_array_sort_writeback_ref",
     // Reorders the element storage of the array it is given, comparing strings
     // and nothing else: no element is released and no other code runs.
@@ -10697,6 +10758,114 @@ mod tests {
         );
     }
 
+    // Helpers that demonstrably do not change a length. Adding a name here
+    // is a claim about its contract, so it belongs beside the reason.
+    const KEEPS_ITS_LENGTH: &[&str] = &[
+        // Reads. The `_ref`/`_str`/`_value` families are the same
+        // operation at another element type, and the header marks several
+        // `NTS_READS_ONLY` and takes `const NtsArray *`, which is the
+        // contract rather than the name.
+        "nts_array_at",
+        "nts_array_at_element",
+        "nts_array_at_ref",
+        "nts_array_at_foreign",
+        "nts_array_at_optional",
+        "nts_array_element",
+        // Reads the actual storage count without resizing or allocating.
+        "nts_array_length",
+        // A hole's questions and stops, the holey flag copied to a copy
+        // and a copy's holes filled: none resizes anything.
+        "nts_array_hole_is",
+        "nts_array_hole_at_value",
+        "nts_array_hole_read",
+        "nts_array_hole_read_value",
+        "nts_array_hole_checked",
+        "nts_array_hole_checked_value",
+        "nts_array_dense_value",
+        "nts_array_hole_put_value",
+        "nts_array_dense",
+        "nts_array_holes_carried",
+        "nts_array_holes_filled",
+        "nts_array_holes_filled_value",
+        "nts_array_holes_made_value",
+        "nts_array_has_index_value",
+        "nts_array_index_of",
+        "nts_array_index_of_ref",
+        "nts_array_index_of_str",
+        "nts_array_index_of_str_value",
+        "nts_array_last_index_of",
+        "nts_array_includes",
+        "nts_array_includes_ref",
+        "nts_array_includes_str",
+        "nts_array_includes_str_value",
+        "nts_array_join",
+        // Read string or number elements into a new string, or answer null
+        // past the string limit.
+        "nts_array_join_num_bounded",
+        "nts_array_join_str_bounded",
+        // Reads each element's text into a new string. A printer it runs
+        // is program code whose own effects the call graph carries.
+        "nts_array_join_any",
+        // Whole-array producers: the *result* is new, the receiver is not
+        // resized.
+        "nts_array_concat",
+        "nts_array_concat_ref",
+        "nts_array_concat_foreign",
+        "nts_array_concat_value",
+        "nts_array_slice",
+        "nts_array_slice_ref",
+        "nts_array_slice_value",
+        "nts_array_slice_foreign",
+        "nts_array_slice_value",
+        "nts_array_new",
+        "nts_array_new_uninitialized",
+        "nts_array_new_in",
+        "nts_array_new_uninitialized_in",
+        "nts_array_from",
+        // In-place, same length.
+        "nts_array_fill",
+        "nts_array_fill_bool",
+        "nts_array_fill_ref",
+        "nts_array_fill_foreign",
+        "nts_array_fill_value",
+        "nts_array_reverse",
+        "nts_array_sort",
+        "nts_array_sort_str",
+        "nts_array_reverse_bool",
+        "nts_array_reverse_value",
+        "nts_array_at_bool",
+        "nts_array_at_value",
+        "nts_array_includes_bool",
+        "nts_array_includes_value",
+        "nts_array_index_of_bool",
+        "nts_array_index_of_value",
+        "nts_array_last_index_of_bool",
+        "nts_array_last_index_of_ref",
+        "nts_array_last_index_of_str",
+        "nts_array_last_index_of_value",
+        "nts_array_concat_bool",
+        "nts_array_slice_bool",
+        "nts_array_extend_bool",
+        "nts_array_extend_value",
+        "nts_array_set",
+        "nts_array_get",
+        "nts_array_copy_within",
+        // `extend` grows `dst`, but its callers build a literal whose size
+        // is known -- see the note on the declaration. It is listed here
+        // deliberately rather than omitted, so the claim is visible.
+        "nts_array_extend",
+        "nts_array_extend_ref",
+        "nts_array_extend_foreign",
+        // A loan of the element block to C for one call (`CHandles`), and
+        // its end: C reads the block, and nothing resizes the array.
+        "nts_array_handles",
+        "nts_array_unlend",
+        // Checks the immutable flag and returns the same array.
+        "nts_array_writable",
+        // An array made from C's, for a callback: the result is new.
+        "nts_array_from_handles",
+    ];
+
     /// Every `nts_array_` helper is classified for whether it changes a length.
     ///
     /// [`changes_array_length`] is a literal list of five prefixes, and
@@ -10720,86 +10889,6 @@ mod tests {
     /// preference to succeeding into a wrong representation.
     #[test]
     fn every_array_helper_says_whether_it_changes_a_length() {
-        // Helpers that demonstrably do not change a length. Adding a name here
-        // is a claim about its contract, so it belongs beside the reason.
-        const KEEPS_ITS_LENGTH: &[&str] = &[
-            // Reads. The `_ref`/`_str`/`_value` families are the same
-            // operation at another element type, and the header marks several
-            // `NTS_READS_ONLY` and takes `const NtsArray *`, which is the
-            // contract rather than the name.
-            "nts_array_at",
-            "nts_array_at_element",
-            "nts_array_at_ref",
-            "nts_array_at_foreign",
-            "nts_array_at_value",
-            "nts_array_element",
-            // Reads the actual storage count without resizing or allocating.
-            "nts_array_length",
-            // A hole's questions and stops, the holey flag copied to a copy
-            // and a copy's holes filled: none resizes anything.
-            "nts_array_hole_is",
-            "nts_array_hole_read",
-            "nts_array_hole_checked",
-            "nts_array_dense",
-            "nts_array_holes_carried",
-            "nts_array_holes_filled",
-            "nts_array_index_of",
-            "nts_array_index_of_ref",
-            "nts_array_index_of_str",
-            "nts_array_index_of_str_value",
-            "nts_array_last_index_of",
-            "nts_array_includes",
-            "nts_array_includes_ref",
-            "nts_array_includes_str",
-            "nts_array_includes_str_value",
-            "nts_array_join",
-            // Read string or number elements into a new string, or answer null
-            // past the string limit.
-            "nts_array_join_num_bounded",
-            "nts_array_join_str_bounded",
-            // Whole-array producers: the *result* is new, the receiver is not
-            // resized.
-            "nts_array_concat",
-            "nts_array_concat_ref",
-            "nts_array_concat_foreign",
-            "nts_array_concat_value",
-            "nts_array_slice",
-            "nts_array_slice_ref",
-            "nts_array_slice_value",
-            "nts_array_slice_foreign",
-            "nts_array_slice_value",
-            "nts_array_new",
-            "nts_array_new_uninitialized",
-            "nts_array_new_in",
-            "nts_array_new_uninitialized_in",
-            "nts_array_from",
-            // In-place, same length.
-            "nts_array_fill",
-            "nts_array_fill_bool",
-            "nts_array_fill_ref",
-            "nts_array_fill_foreign",
-            "nts_array_fill_value",
-            "nts_array_reverse",
-            "nts_array_sort",
-            "nts_array_sort_str",
-            "nts_array_set",
-            "nts_array_get",
-            "nts_array_copy_within",
-            // `extend` grows `dst`, but its callers build a literal whose size
-            // is known -- see the note on the declaration. It is listed here
-            // deliberately rather than omitted, so the claim is visible.
-            "nts_array_extend",
-            "nts_array_extend_ref",
-            "nts_array_extend_foreign",
-            // A loan of the element block to C for one call (`CHandles`), and
-            // its end: C reads the block, and nothing resizes the array.
-            "nts_array_handles",
-            "nts_array_unlend",
-            // Checks the immutable flag and returns the same array.
-            "nts_array_writable",
-            // An array made from C's, for a callback: the result is new.
-            "nts_array_from_handles",
-        ];
         let mut unclassified = Vec::new();
         for name in crate::hir::runtime::declared_names() {
             if !name.starts_with("nts_array_") {
@@ -10842,8 +10931,13 @@ mod tests {
             "nts_array_extend_foreign",
             "nts_array_set_length_foreign",
             "nts_array_slice_foreign",
-            // Truncation releases the cut values, and a value can be a handle.
+            // Each releases or retains values, and a value can be a handle.
             "nts_array_set_length_value",
+            "nts_array_at_value",
+            "nts_array_fill_value",
+            "nts_array_sort_writeback_value",
+            // Runs each element's printer, which is program code.
+            "nts_array_join_any",
             // A loan of the element block to C for one call, and its end; C
             // runs while the block is lent.
             "nts_array_handles",
@@ -10879,7 +10973,7 @@ mod tests {
         // checks any more.
         for name in KEEPS_FIELD_BORROWS {
             assert!(
-                crate::hir::runtime::declared_names().any(|declared| declared == *name),
+                crate::hir::runtime::helper_names().any(|declared| declared == *name),
                 "`{name}` is in `KEEPS_FIELD_BORROWS` but the runtime declares no such helper"
             );
         }

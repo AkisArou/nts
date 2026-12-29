@@ -5,10 +5,10 @@ use nts_semantic_schema::TupleElementKind;
 use super::absence::{Absence, absence_of_member};
 use super::uniform_inputs::{SpreadAbsence, packed_arguments_type};
 use super::{
-    Absent, ArrayFill, Callee, Counts, Diagnostic, Facts, FuncBuilder, HirType, ManagedType,
-    NodeId, Omitted, OpKind, Param, ParamShape, TypeId, TypeKind, ValueId, counted_helper,
-    holds_counted, in_a_slot, syntax,
+    Absent, ArrayFill, Callee, Diagnostic, Facts, FuncBuilder, HirType, ManagedType, NodeId,
+    Omitted, OpKind, Param, ParamShape, TypeId, TypeKind, ValueId, in_a_slot, syntax,
 };
+use crate::hir::array_helpers::ArrayOp;
 
 /// A supplied expression, optionally evaluated during native argument preparation.
 #[derive(Debug, Clone, Copy)]
@@ -764,25 +764,8 @@ impl FuncBuilder<'_> {
         mut array: ValueId,
         sources: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        // `concat` reads its elements as doubles or as pointers, and a narrower
-        // one is neither -- the same line `slice` and the array methods draw,
-        // and drawn here rather than emitting a copy that would read the wrong
-        // width.
-        let helper = match element {
-            counted if holds_counted(counted) => counted_helper(counted, Counts::Concat),
-            HirType::Float { bits: 64 } => "nts_array_concat",
-            // `unknown[]`, which is what a variadic forwarder takes:
-            // `emit(type, ...args: unknown[])`. Sixteen bytes an element and a
-            // reference only when the tag says so, so neither of the two above
-            // can copy one -- the double form reads eight and the reference
-            // form would retain a payload that may be a number.
-            HirType::Erased => "nts_array_concat_value",
-            // A narrower element is a typed array, whose storage is neither a
-            // double nor a pointer nor a tagged value.
-            _ => {
-                return Err(self.unsupported(call, "a spread into a typed array's rest parameter"));
-            }
-        };
+        let helper =
+            self.array_helper(call, ArrayOp::Concat, element, "a spread into the rest of")?;
         for inner in sources {
             let inner = *inner;
             let source = self.lower_expression(inner)?;
