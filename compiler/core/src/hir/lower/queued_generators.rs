@@ -476,14 +476,25 @@ fn declared_parameter(probe: &FuncBuilder<'_>, function: NodeId, at: usize) -> O
     probe.snapshot.node_types.get(&name).copied()
 }
 
-/// Whether this is the receiver of a `throw`.
+/// Whether this is the receiver of a `throw`, or of a member whose name only the
+/// run knows.
 fn is_thrown_into(probe: &FuncBuilder<'_>, receiver: NodeId) -> bool {
-    probe
-        .syntactic_parent(receiver)
-        .filter(|access| probe.kind_of(*access) == Some(syntax::PROPERTY_ACCESS_EXPRESSION))
-        .and_then(|access| probe.children(access).last().copied())
-        .and_then(|member| probe.member_name(member))
-        .is_some_and(|name| name == "throw")
+    let Some(access) = probe.syntactic_parent(receiver) else {
+        return false;
+    };
+    let children = probe.children(access);
+    let (Some(object), Some(member)) = (children.first(), children.last()) else {
+        return false;
+    };
+    if *object != receiver {
+        return false;
+    }
+    let key = match probe.kind_of(access) {
+        Some(syntax::PROPERTY_ACCESS_EXPRESSION) => probe.property_key(*member),
+        Some(syntax::ELEMENT_ACCESS_EXPRESSION) => probe.checked_expression_key(*member),
+        _ => return false,
+    };
+    key.is_none_or(|key| key.is_name("throw"))
 }
 
 /// The `IteratorResult` a call of a member on this receiver answers through its
