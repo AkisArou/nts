@@ -724,6 +724,12 @@ impl FuncBuilder<'_> {
             // so reaching here means the shape is not what this reads.
             _ => return Err(self.unsupported(id, "a `Promise` call with this many arguments")),
         };
+        if let Some(value) = value
+            && !rejecting
+            && [&HirType::Erased, &ty].contains(&&self.values[value.0 as usize].ty)
+        {
+            return self.as_a_promise(id, value, &payload);
+        }
         let origin = self.origin(id);
         let promise = self.runtime_call("nts_promise_new", Vec::new(), ty, origin);
         if rejecting {

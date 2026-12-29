@@ -100,17 +100,21 @@ function* wordsTo(n: number): Generator<string | null> {
 
 export function fromGenerators(n: number): string {
   const count = Math.abs(Math.trunc(n)) % 9;
-  return shown(new Map(pairsTo(count))) + "|" + [...new Set(wordsTo(count))].map(String).join(",");
+  let words = "";
+  for (const word of new Set(wordsTo(count))) words += `${word},`;
+  return shown(new Map(pairsTo(count))) + "|" + words;
 }
 
-class Countdown implements Iterable<number> {
-  readonly from: number;
+class Countdown {
+  left: number;
   constructor(from: number) {
-    this.from = from;
+    this.left = from;
   }
-  [Symbol.iterator](): Iterator<number> {
-    let left = this.from;
-    return { next: (): IteratorResult<number> => left > 0 ? { value: left--, done: false } : { value: 0, done: true } };
+  [Symbol.iterator](): Countdown {
+    return this;
+  }
+  next(): IteratorResult<number> {
+    return this.left > 0 ? { value: this.left--, done: false } : { value: 0, done: true };
   }
 }
 

@@ -170,7 +170,7 @@ impl FuncBuilder<'_> {
         this: &Keys,
         other: &Keys,
     ) -> Result<ValueId, Diagnostic> {
-        self.is_within(site, this, other)
+        self.keys_are_all_in(site, this, other)
     }
 
     fn set_is_superset(
@@ -179,12 +179,12 @@ impl FuncBuilder<'_> {
         this: &Keys,
         other: &Keys,
     ) -> Result<ValueId, Diagnostic> {
-        self.is_within(site, other, this)
+        self.keys_are_all_in(site, other, this)
     }
 
     /// Whether every key of `inner` is one of `outer`'s: never where it has
     /// more of them.
-    fn is_within(
+    fn keys_are_all_in(
         &mut self,
         site: &Site<'_>,
         inner: &Keys,

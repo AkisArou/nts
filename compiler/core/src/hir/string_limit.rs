@@ -67,8 +67,9 @@ impl Default for StringLimit {
     }
 }
 
-/// The string-building operation whose refusal `op` tests, if `op` is such a
-/// test: `eq %built, refused`.
+/// The string whose refusal `op` tests, if `op` is such a test: `eq %built,
+/// refused`, of what an operation built or a block parameter that one of its
+/// predecessors passes it.
 #[must_use]
 pub fn refused(func: &Func, op: &Op) -> Option<ValueId> {
     match op.kind {
@@ -79,7 +80,9 @@ pub fn refused(func: &Func, op: &Op) -> Option<ValueId> {
         } if matches!(
             func.values.get(rhs.0 as usize).map(|it| &it.kind),
             Some(OpKind::RefusedString)
-        ) && func.values.get(lhs.0 as usize).is_some_and(builds_a_string) =>
+        ) && func.values.get(lhs.0 as usize).is_some_and(|tested| {
+            matches!(tested.kind, OpKind::BlockParam(_)) || builds_a_string(tested)
+        }) =>
         {
             Some(lhs)
         }

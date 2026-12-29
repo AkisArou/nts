@@ -995,6 +995,7 @@ impl FuncBuilder<'_> {
                 Some(self.lower_resolving_function(index, info.node, rejects, executor))
             }
             ClosureSource::Reaction => Some(self.lower_reaction(index, info)),
+            ClosureSource::Gathering => Some(self.lower_gathering(index, info)),
             ClosureSource::Bound => Some(self.lower_bound_function(index, info)),
             ClosureSource::ModuleJob { module } => Some(self.lower_module_job(index, module)),
             ClosureSource::Authored

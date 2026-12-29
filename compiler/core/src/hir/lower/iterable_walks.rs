@@ -23,6 +23,10 @@ enum Head {
     /// `Vec<NodeId>` could not say that, and the two facts have to travel
     /// together or the count and the binding disagree.
     InOrder(Vec<Option<NodeId>>),
+    /// The two halves of a pair walk's pair, where brackets take it apart and
+    /// one of them is a pattern: `[name, [left, right]]`. Each is a name, a
+    /// pattern or a hole, and no pair is built to be read once.
+    Halves([Option<NodeId>; 2]),
     /// A pattern applied to the one value the walk produces.
     Pattern(NodeId),
     /// A **target that already exists**, assigned once per iteration.
@@ -1273,8 +1277,16 @@ impl FuncBuilder<'_> {
         sequence: ValueId,
         forced: Option<&'static str>,
     ) -> Head {
-        let Head::InOrder(mut names) = head else {
-            return head;
+        let mut names = match head {
+            Head::InOrder(names) => names,
+            Head::Pattern(pattern)
+                if Self::pair_walk(&self.values[sequence.0 as usize].ty, forced).is_some() =>
+            {
+                return self
+                    .pattern_halves(pattern)
+                    .map_or(Head::Pattern(pattern), Head::Halves);
+            }
+            head => return head,
         };
         let Some(pattern) = self.for_of_pattern(initializer, syntax::ARRAY_BINDING_PATTERN) else {
             return Head::InOrder(names);
@@ -1288,11 +1300,30 @@ impl FuncBuilder<'_> {
         Head::InOrder(names)
     }
 
+    /// The two elements of an array pattern that only takes a pair apart: no
+    /// default and no rest, which ask the pair itself.
+    fn pattern_halves(&self, pattern: NodeId) -> Option<[Option<NodeId>; 2]> {
+        let elements = self.children(pattern);
+        if self.kind_of(pattern) != Some(syntax::ARRAY_BINDING_PATTERN) || elements.len() > 2 {
+            return None;
+        }
+        let mut halves = [None; 2];
+        for (half, element) in halves.iter_mut().zip(elements) {
+            match self.children(element).as_slice() {
+                [] => {}
+                [bound] => *half = Some(*bound),
+                _ => return None,
+            }
+        }
+        Some(halves)
+    }
+
     /// The type of the pair a head takes whole, where it takes one: a bare
     /// name's, or its pattern's or target's.
     fn pair_type_of(&mut self, id: NodeId, head: &Head) -> Result<HirType, Diagnostic> {
         let at = match head {
             Head::InOrder(names) => names.first().copied().flatten(),
+            Head::Halves(_) => None,
             Head::Pattern(at) | Head::Assign(at) => Some(*at),
         };
         at.and_then(|at| self.type_of(at)).ok_or_else(|| {
@@ -1484,6 +1515,20 @@ impl FuncBuilder<'_> {
                 }
                 Ok(())
             }
+            Head::Halves(halves) => {
+                for (half, value) in halves.iter().zip(values) {
+                    let Some(half) = *half else { continue };
+                    if self.kind_of(half) == Some(syntax::IDENTIFIER) {
+                        let symbol = self.node(half).symbol.ok_or_else(|| {
+                            self.unsupported(half, "a `for...of` name with no symbol")
+                        })?;
+                        self.bindings.insert(symbol.0, value);
+                    } else {
+                        self.bind_pattern(half, value, PatternScope::Local)?;
+                    }
+                }
+                Ok(())
+            }
             Head::Pattern(pattern) => {
                 let [element] = values.as_slice() else {
                     return Err(self.unsupported(id, "a `for...of` pattern over a walk of pairs"));
@@ -1656,6 +1701,7 @@ impl FuncBuilder<'_> {
         // what the walk hands over.
         let wanted = match &head {
             Head::InOrder(names) => names.len(),
+            Head::Halves(_) => 2,
             Head::Pattern(_) | Head::Assign(_) => 1,
         };
         // A walk of pairs hands over two values. A head that takes the pair
@@ -1712,8 +1758,19 @@ impl FuncBuilder<'_> {
         self.assigned_symbols(body, &mut carried);
         self.carry_what_the_head_assigns(&head, &mut carried);
         let mut declared: Vec<u32> = element_symbols.iter().flatten().copied().collect();
-        if let Head::Pattern(pattern) = &head {
-            self.pattern_symbols(*pattern, &mut declared);
+        match &head {
+            Head::Pattern(pattern) => self.pattern_symbols(*pattern, &mut declared),
+            Head::Halves(halves) => {
+                for half in halves.iter().flatten() {
+                    match self.node(*half).symbol {
+                        Some(symbol) if self.kind_of(*half) == Some(syntax::IDENTIFIER) => {
+                            declared.push(symbol.0);
+                        }
+                        _ => self.pattern_symbols(*half, &mut declared),
+                    }
+                }
+            }
+            Head::InOrder(_) | Head::Assign(_) => {}
         }
         self.declared_symbols(body, &mut declared);
         carried.retain(|symbol| Some(*symbol) == index || !declared.contains(symbol));

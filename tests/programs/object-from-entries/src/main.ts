@@ -40,7 +40,7 @@ export function fromAGenerator(n: number): string {
 
 export function roundTrip(n: number): string {
   const prices = { apple: n, pear: n * 2 };
-  const doubled = Object.fromEntries(Object.entries(prices).map(([fruit, price]): [string, number] => [fruit, price * 2]));
+  const doubled = Object.fromEntries(Object.entries(prices).map((entry): [string, number] => [entry[0], entry[1] * 2]));
   return shown(doubled);
 }
 

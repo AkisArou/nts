@@ -35,16 +35,16 @@ for every backend, enforced by shared ordering fixtures, is decided
 - `.then`, `.catch` and `.finally` work as methods on any promise, with one
   function type per handler; a `finally` callback that can return a promise is
   refused. `Promise.resolve`, `reject`, `all`, `race` and `withResolvers` are
-  provided, and `all` settles one microtask after its last element, as node's
-  does. `Promise.allSettled`, `any` and `try` are not provided (NTS1100).
+  provided. `Promise.resolve(p)` of a promise is `p` itself. `all` and `race`
+  take an array or a tuple, whose elements may be values as well as promises,
+  and `all` settles one microtask after its last element, as node's does; any
+  other iterable is refused (NTS1001). `Promise.allSettled`, `any` and `try`
+  are not provided (NTS1100).
 - `new Promise(executor)` compiles where the executor is an arrow written at
   the call: it runs synchronously, and `resolve(v)` settles the promise. A
-  `resolve` captured by a closure works; one stored or passed as a value is
-  refused (``NTS1001 `resolve` ``), as is an executor that is not an arrow
-  written at the call.
-
-`Promise.resolve(p)` returns a new promise where JavaScript returns `p` itself
-(`tests/outcomes/promise-resolve-of-a-promise`).
+  `resolve` or `reject` stored, captured or passed on is one function object
+  per executor, and the first of the pair to be called wins. An executor that
+  is not an arrow written at the call is refused.
 
 ## Async functions
 
@@ -274,5 +274,6 @@ on the clock. Timers that fire after `setTimeout(f, 0)` are not a row,
 because the 1 ms floor would time the loop's idle wait.
 
 - `event-loop-promises`: await in a loop and a Promise.all fan-out, the microtask path
+- `promise-all-tuple`: Promise.all over three values of different types, taken apart as a tuple
 - `event-loop-timers`: setImmediate turns, each arming and cancelling timeouts
 - `event-loop-files`: writes, reads and removals through node:fs/promises, sixteen at once

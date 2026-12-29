@@ -455,6 +455,7 @@ fn closure_sources(
             super::ClosureSource::Resolving { rejects: false, .. } => Kind::Resolve,
             super::ClosureSource::Resolving { rejects: true, .. } => Kind::Reject,
             super::ClosureSource::Reaction => Kind::Reaction,
+            super::ClosureSource::Gathering => Kind::Gathering,
             super::ClosureSource::ModuleJob { .. } => Kind::ModuleJob,
             super::ClosureSource::Bound => Kind::Bound,
         };

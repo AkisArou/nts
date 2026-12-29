@@ -80,7 +80,11 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
-        let Some(&argument) = arguments.first() else {
+        let written = match arguments {
+            [only] if self.is_the_undefined_literal(*only) => None,
+            _ => arguments.first(),
+        };
+        let Some(&argument) = written else {
             return Ok(self.locale_case_call(case.default, vec![receiver], origin));
         };
         // Later arguments are evaluated and ignored, as a call's are.

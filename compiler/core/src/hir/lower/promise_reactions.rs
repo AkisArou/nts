@@ -572,7 +572,7 @@ impl FuncBuilder<'_> {
     /// to hand a handler refused the reaction -- `twice` in
     /// `tests/programs/promise-reactions`. Its handler is called with `undefined`, which
     /// is what it would see if the type were wrong and it ran.
-    fn read_fulfilment(
+    pub(super) fn read_fulfilment(
         &mut self,
         source: ValueId,
         payload: &HirType,

@@ -66,7 +66,7 @@ console.log(JSON.stringify(tree(2), null, "\t"));
 console.log(JSON.stringify(tree(1), null, "more than ten"));
 console.log(JSON.stringify(tree(1), null, "→ "));
 for (const space of [-1, 0.9, 1.9, 11, NaN, Infinity]) {
-  console.log(JSON.stringify([space > 0, [1]], null, space));
+  console.log(JSON.stringify({ positive: space > 0, items: [1] }, null, space));
 }
 console.log(JSON.stringify("a,b:{c}", null, 2) + JSON.stringify([], null, 2) + JSON.stringify({}, null, 2));
 const untyped: unknown = { a: [1, { b: null }], c: "x" };

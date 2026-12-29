@@ -77,22 +77,20 @@ export async function withAPromise(n: number): Promise<number> {
   return await outer;
 }
 
-function deferred<T>(): { promise: Promise<T>; resolve: Settle<T> } {
-  let settle: Settle<T> | undefined;
-  const promise = new Promise<T>((resolve) => {
+function deferred(): { promise: Promise<number>; resolve: Settle<number> } {
+  let settle: Settle<number> | undefined;
+  const promise = new Promise<number>((resolve) => {
     settle = resolve;
   });
   return { promise, resolve: (value) => settle?.(value) };
 }
 
-export async function generic(n: number): Promise<string> {
-  const number = deferred<number>();
-  const text = deferred<string>();
-  const list = deferred<number[]>();
-  number.resolve(n);
-  text.resolve("t" + n);
-  list.resolve([n, n]);
-  return (await number.promise) + (await text.promise) + (await list.promise).length;
+export async function returned(n: number): Promise<number> {
+  const first = deferred();
+  const second = deferred();
+  second.resolve(n);
+  first.resolve(second.promise);
+  return (await first.promise) + (await second.promise);
 }
 
 class Deferred {

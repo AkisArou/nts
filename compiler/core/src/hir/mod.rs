@@ -652,6 +652,7 @@ pub enum StaticValueKind {
     Resolve,
     Reject,
     Reaction,
+    Gathering,
     ModuleJob,
     /// The singleton namespace owned by a module job's imported module.
     ModuleNamespace,

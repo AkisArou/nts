@@ -1645,6 +1645,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_json_indent",
+        BOUNDED_JOIN_PARAMETERS,
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_json_key_index",
         Some(&[
             None,
@@ -1665,12 +1671,6 @@ static SIGNATURES: &[Declared] = &[
     (
         "nts_json_missing",
         Some(&[None, None, Some(HirType::Float { bits: 64 }), None]),
-        None,
-        Raising::NoRaise,
-    ),
-    (
-        "nts_json_indent",
-        BOUNDED_JOIN_PARAMETERS,
         None,
         Raising::NoRaise,
     ),

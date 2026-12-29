@@ -265,8 +265,8 @@ impl FuncBuilder<'_> {
         #[allow(clippy::cast_precision_loss)]
         let count = pairs.len() as f64;
         let length = self.push(OpKind::ConstFloat(count), HirType::NUMBER, origin.clone());
-        self.insert_counted(length, filling, origin, |lower, index| {
-            columns
+        self.each_index(length, origin, |lower, index| {
+            let halves = columns
                 .iter()
                 .map(|(array, element)| {
                     let value = lower.push(
@@ -280,9 +280,10 @@ impl FuncBuilder<'_> {
                     );
                     lower.erased(value, Absent::Impossible, origin)
                 })
-                .collect()
-        });
-        Ok(())
+                .collect();
+            lower.insert(filling, halves, origin);
+            Ok(())
+        })
     }
 
     /// One half of every pair as a column: of the values' own type where they
@@ -352,12 +353,12 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
         let pair = filling
-            .is_a_map()
+            .takes_pairs()
             .then(|| self.pair_shape(contents, &element))
             .transpose()?;
         let written = self.written_halves(contents, filling.takes_pairs());
         let length = self.push(OpKind::Length(source), HirType::NUMBER, origin.clone());
-        self.insert_counted(length, filling, origin, |lower, index| {
+        self.each_index(length, origin, |lower, index| {
             // Checked, not because it can fail but because `bounds.rs` is where
             // that is decided: `i < nts_length(xs)` is the relation its interval
             // domain is built to eliminate.
@@ -370,22 +371,22 @@ impl FuncBuilder<'_> {
                 element,
                 origin.clone(),
             );
-            lower.insertion_arguments(entry, pair.as_ref(), written, origin)
-        });
-        Ok(())
+            let halves = lower.insertion_arguments(entry, pair.as_ref(), written, origin);
+            lower.insert(filling, halves, origin);
+            Ok(())
+        })
     }
 
-    /// One insertion for each index below `length`, of what `entry` reads at it.
-    fn insert_counted(
+    /// `body` for each index below `length`.
+    pub(super) fn each_index<E>(
         &mut self,
         length: ValueId,
-        filling: Filling<'_>,
         origin: &Origin,
-        entry: impl FnOnce(&mut Self, ValueId) -> Vec<ValueId>,
-    ) {
+        body: impl FnOnce(&mut Self, ValueId) -> Result<(), E>,
+    ) -> Result<(), E> {
         let start = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
         let header = self.new_block();
-        let body = self.new_block();
+        let inside = self.new_block();
         let exit = self.new_block();
         self.terminate(Terminator::Jump {
             target: header,
@@ -405,15 +406,14 @@ impl FuncBuilder<'_> {
         );
         self.terminate(Terminator::Branch {
             cond: more,
-            then_target: body,
+            then_target: inside,
             then_args: Vec::new(),
             else_target: exit,
             else_args: Vec::new(),
         });
 
-        self.switch_to(body);
-        let halves = entry(self, index);
-        self.insert(filling, halves, origin);
+        self.switch_to(inside);
+        body(self, index)?;
         let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
         let next = self.push(
             OpKind::Binary {
@@ -429,6 +429,7 @@ impl FuncBuilder<'_> {
             args: vec![next],
         });
         self.switch_to(exit);
+        Ok(())
     }
 
     /// Everything else a `for...of` walks, inserted a step at a time.
@@ -495,7 +496,7 @@ impl FuncBuilder<'_> {
             let element = self.walk_element(walk, source, at, stepped, origin)?;
             let ty = self.values[element.0 as usize].ty.clone();
             let pair = filling
-                .is_a_map()
+                .takes_pairs()
                 .then(|| self.pair_shape(sequence, &ty))
                 .transpose()?;
             return Ok(self.insertion_arguments(element, pair.as_ref(), written, origin));

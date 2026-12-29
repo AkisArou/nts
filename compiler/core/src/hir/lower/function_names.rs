@@ -66,6 +66,7 @@ pub(super) fn written(probe: &FuncBuilder, closure: &ClosureInfo) -> Written {
         ClosureSource::Job { .. }
         | ClosureSource::Resolving { .. }
         | ClosureSource::Reaction
+        | ClosureSource::Gathering
         | ClosureSource::ModuleJob { .. } => Written::Is(String::new()),
     }
 }

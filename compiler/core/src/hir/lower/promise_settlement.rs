@@ -1,9 +1,9 @@
 //! Construct and settle promises and capabilities, including static combinators and the foreign rejection helper.
 
 use super::{
-    Absent, ArrayFill, AsyncResult, ClosureSource, Copy, Diagnostic, Facts, Func, FuncBuilder,
-    HirType, LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NO_FOREIGN, NodeId, NodeKind,
-    OpKind, Param, ParamShape, SemanticSnapshot, Shared, Terminator, TypeKind, ValueId,
+    Absent, AsyncResult, ClosureSource, Copy, Diagnostic, Facts, Func, FuncBuilder, HirType,
+    LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NO_FOREIGN, NodeId, NodeKind, OpKind,
+    Param, ParamShape, SemanticSnapshot, Shared, Terminator, TypeKind, ValueId,
     call_site::CallSite, provided, representation, syntax,
 };
 
@@ -260,94 +260,6 @@ impl FuncBuilder<'_> {
             "withResolvers" => self.promise_capability(id, arguments),
             _ => return None,
         })
-    }
-
-    /// `Promise.all(xs)` and `Promise.race(xs)`.
-    ///
-    /// One function because they are one machine with two dials, which is the
-    /// same claim the runtime makes: both subscribe to every element in order
-    /// before returning, and both settle their result once. What differs is
-    /// whether the values are kept.
-    ///
-    /// `collecting` is `all`. The result array is allocated *here* rather than
-    /// in the runtime: whether a payload is a double or a pointer is a fact
-    /// about the type, and an array carries its own descriptor, so allocating
-    /// it on this side says that fact once instead of passing it separately.
-    ///
-    /// A heterogeneous tuple -- `Promise.all([Promise<number>, Promise<string>])`,
-    /// whose result is `Promise<[number, string]>` -- needs no rule here. A
-    /// tuple whose elements do not share a representation has none either, so
-    /// the type is refused before this is reached.
-    fn combinator(
-        &mut self,
-        id: NodeId,
-        arguments: &[NodeId],
-        collecting: bool,
-    ) -> Result<ValueId, Diagnostic> {
-        let [only] = arguments else {
-            // `Promise.all()` and `Promise.all(a, b)` are both type errors, so
-            // arriving here means the shape is not what this reads.
-            return Err(self.unsupported(id, "a `Promise` combinator with these arguments"));
-        };
-        let promises = self.lower_expression(*only)?;
-        let HirType::Managed(ManagedType::Array(element)) =
-            self.values[promises.0 as usize].ty.clone()
-        else {
-            // An iterable that is not an array: legal JavaScript, and it needs
-            // the iteration protocol rather than a length and an index.
-            return Err(self.unsupported(id, "a `Promise` combinator over a non-array"));
-        };
-        let HirType::Managed(ManagedType::Promise(settles)) = *element else {
-            // `Promise.all([1, 2])` is legal and fulfils with the values
-            // unchanged. Supporting it means a per-element test for whether a
-            // value is a promise at all, which is a different mechanism from
-            // this one rather than a bigger version of it.
-            return Err(self.unsupported(id, "a `Promise` combinator over non-promises"));
-        };
-        // Asked of the promises, before the result type: a promise of a C
-        // handle settles outside the value `all` collects
-        // (`NtsPromise::native`), and the runtime's collector reads values.
-        // Not left to `Array<NativePointer>` being unrepresentable -- the day
-        // it represents, this still refuses.
-        if collecting && matches!(*settles, HirType::NativePointer(_)) {
-            return Err(self.unsupported(id, "`Promise.all` over promises of C handles, which settle outside the value it collects"));
-        }
-        let ty = self
-            .type_of(id)
-            .ok_or_else(|| self.unrepresentable(id, "a `Promise` combinator result"))?;
-        let HirType::Managed(ManagedType::Promise(payload)) = ty.clone() else {
-            return Err(self.unrepresentable(id, "a `Promise` combinator result"));
-        };
-        let origin = self.origin(id);
-        if !collecting {
-            if *payload != *settles {
-                return Err(self.unrepresentable(id, "a `Promise.race` result"));
-            }
-            return Ok(self.runtime_call("nts_promise_race", vec![promises], ty, origin));
-        }
-        // The checker's answer is `Promise<T[]>`; the argument's is `Promise<T>[]`.
-        // They agree by construction, and disagreeing means this read one of
-        // them wrong rather than that the program is unusual.
-        let HirType::Managed(ManagedType::Array(collected)) = &*payload else {
-            return Err(self.unrepresentable(id, "a `Promise.all` result"));
-        };
-        if **collected != *settles {
-            return Err(self.unrepresentable(id, "a `Promise.all` result"));
-        }
-        let length = self.push(OpKind::Length(promises), HirType::NUMBER, origin.clone());
-        let values = self.push(
-            // Zeroed, because a rejection leaves it partly filled and a
-            // collector that walked the rest would follow whatever was there.
-            OpKind::ArrayNew {
-                length,
-                // Filled: the `Promise.all` result: the runtime fills it as the promises settle, and the program receives it only once every one has; a rejection delivers the reason instead.
-                fill: ArrayFill::Filled,
-                region: None,
-            },
-            HirType::Managed(ManagedType::Array(collected.clone())),
-            origin.clone(),
-        );
-        Ok(self.runtime_call("nts_promise_all", vec![promises, values], ty, origin))
     }
 
     /// Whether this expression is a `PromiseWithResolvers<T>`.
@@ -696,6 +608,12 @@ impl FuncBuilder<'_> {
         });
         self.switch_to(settles);
         if self.settle_through_thenables(id, result, value)?.is_none() {
+            // Neither a promise nor a thenable, so what the union has left: a
+            // value of the payload.
+            let value = match &result.payload {
+                HirType::Void => value,
+                payload => self.push(OpKind::unerase(value), payload.clone(), origin.clone()),
+            };
             self.fulfil(id, result, Some(value))?;
         }
         self.terminate(Terminator::Jump {
@@ -940,7 +858,10 @@ impl FuncBuilder<'_> {
             let ty = self
                 .type_of(parameter)
                 .ok_or_else(|| self.unrepresentable(parameter, "an executor's parameter"))?;
-            let function = self.coerce(function, &ty, parameter)?;
+            // Held as that type and not as the closure's own: a closure that
+            // captures the parameter reads its field at the parameter's type.
+            let function = self.erased(function, Absent::Impossible, &origin);
+            let function = self.push(OpKind::unerase(function), ty, origin);
             self.bindings.insert(*symbol, function);
         }
         Ok(())

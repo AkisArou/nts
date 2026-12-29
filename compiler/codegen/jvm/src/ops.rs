@@ -1195,7 +1195,7 @@ fn collection_external(name: &str) -> Option<(&'static str, &'static str, &'stat
             "adopt",
             "(Lnts/rt/NtsPromise;Lnts/rt/NtsPromise;)V",
         ),
-        "nts_enqueue_job" => (RUNTIME, "enqueueJob", "(Lnts/rt/NtsCallback;D)V"),
+        "nts_enqueue_job" => (RUNTIME, "enqueueJob", "(Lnts/rt/NtsResumable;D)V"),
         "nts_promise_claim" => (types::PROMISE, "claim", "(Lnts/rt/NtsPromise;I)Z"),
         "nts_promise_pair" => (types::PROMISE, "pair", "(Lnts/rt/NtsPromise;)I"),
         "nts_promise_is_rejected" => (types::PROMISE, "isRejected", "(Lnts/rt/NtsPromise;)Z"),

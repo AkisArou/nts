@@ -901,6 +901,7 @@ impl Shared {
         ));
         // And for the same reason: a reaction captures nothing a copy could re-type.
         reactions(&probe, &mut closures);
+        promise_combinators::gatherings(&probe, &mut closures);
         bound_functions(&probe, &mut closures);
         module_jobs(snapshot, &module.roles, &mut closures);
         Self {
@@ -2770,6 +2771,7 @@ mod primitive_conversion;
 mod printed;
 pub(in crate::hir) use printed::errors_can_refuse;
 mod project_semantics;
+mod promise_combinators;
 mod promise_reactions;
 mod promise_settlement;
 mod property_keys;
@@ -2785,6 +2787,7 @@ mod regexp_builtins;
 mod representations;
 mod returns;
 mod scopes;
+mod set_operations;
 mod signature_entries;
 mod snapshot_queries;
 mod stack_checks;
@@ -2800,7 +2803,6 @@ mod structural_copies;
 mod supplied_calls;
 mod suspended_bodies;
 mod symbol_builtins;
-mod set_operations;
 mod table_contents;
 mod table_methods;
 mod thenable_jobs;

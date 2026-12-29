@@ -300,30 +300,12 @@ public final class NtsRuntime {
      * what it takes, which is the same guarantee arriving early enough to be
      * useful.
      */
-    /** A closure as a microtask; see {@code nts_enqueue_job}. */
-    public static void enqueueJob(NtsCallback callback, double slot) {
-        NtsEnv.microtask(NtsEnv.current(), new Job(callback));
-    }
-
-    /**
-     * The queued closure. A class rather than a method reference, because the
-     * runtime compiles to no {@code invokedynamic}: see
-     * {@code nothing_in_the_runtime_needs_a_feature_android_lacks}.
-     */
-    private static final class Job implements NtsResumable {
-        private final NtsCallback callback;
-
-        Job(NtsCallback callback) {
-            this.callback = callback;
-        }
-
-        @Override
-        public void @@RESUME@@() {
-            callback.call();
-        }
-    }
     public static double setTimeout(NtsCallback callback, double slot, double delayMs, boolean repeating) {
         return NtsEnv.postDelayed(NtsEnv.current(), callback, delayMs, repeating);
+    }
+    /** A closure as a microtask; see {@code nts_enqueue_job}. */
+    public static void enqueueJob(NtsResumable job, double slot) {
+        NtsEnv.microtask(NtsEnv.current(), job);
     }
     public static void clearTimeout(double id) { NtsEnv.cancelDelayed(NtsEnv.current(), id); }
     public static void cellReady(boolean ready, String name) {

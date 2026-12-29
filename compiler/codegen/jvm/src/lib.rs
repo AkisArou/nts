@@ -1378,17 +1378,23 @@ fn callable_root(
     })
 }
 
-/// The types a promise reaction is posted at: each `PromiseSubscribe`'s
-/// reaction operand, by the object type it holds. Their classes become
-/// `NtsResumable`; see `reaction_resume`.
+/// The types a microtask is posted at: each `PromiseSubscribe`'s reaction
+/// operand and each `nts_enqueue_job`'s closure, by the object type it holds.
+/// Their classes become `NtsResumable`; see `reaction_resume`.
 fn reaction_types(program: &JvmProgram<'_>) -> rustc_hash::FxHashSet<nts_semantic_schema::TypeId> {
     let mut found = rustc_hash::FxHashSet::default();
     for func in &program.funcs {
         for op in &func.values {
-            let nts_core::hir::OpKind::PromiseSubscribe { reaction, .. } = op.kind else {
-                continue;
+            let posted = match &op.kind {
+                nts_core::hir::OpKind::PromiseSubscribe { reaction, .. } => Some(*reaction),
+                nts_core::hir::OpKind::Call {
+                    callee: nts_core::hir::Callee::External(name),
+                    args,
+                    ..
+                } if name == "nts_enqueue_job" => args.first().copied(),
+                _ => None,
             };
-            if let Some(held) = func.values.get(reaction.0 as usize)
+            if let Some(held) = posted.and_then(|posted| func.values.get(posted.0 as usize))
                 && let nts_core::hir::HirType::Managed(nts_core::hir::ManagedType::Object(id)) =
                     held.ty
             {

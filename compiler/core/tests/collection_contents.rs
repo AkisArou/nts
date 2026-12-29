@@ -346,9 +346,12 @@ fn cast_away_iterable_type_does_not_authorize_an_assumed_writer() {
     for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
         let options = hir::Options::new(backend, hir::EntryUnwind::Terminal);
         let prepared = hir::prepare_unverified(&snapshot, &options);
-        assert!(prepared.diagnostics.iter().any(|diagnostic| {
-            format!("{diagnostic:?}").contains("a `for...of` over")
-        }));
+        assert!(
+            prepared
+                .diagnostics
+                .iter()
+                .any(|diagnostic| { format!("{diagnostic:?}").contains("a `for...of` over") })
+        );
         assert!(
             prepared
                 .program
