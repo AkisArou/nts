@@ -991,14 +991,7 @@ impl FuncBuilder<'_> {
                 "a copied struct whose object type has fields the struct does not",
             ));
         }
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            ty.clone(),
-            origin.clone(),
-        );
+        let object = self.allocate(ty.clone(), &origin);
         for native in &record.fields {
             let Some(field) = layout.index_of(&native.name) else {
                 return Err(self.unsupported(

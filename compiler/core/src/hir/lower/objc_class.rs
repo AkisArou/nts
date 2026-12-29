@@ -626,14 +626,7 @@ impl FuncBuilder<'_> {
         let origin = self.origin(class);
         self.this = None;
         self.returns = ty.clone();
-        let state = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            ty.clone(),
-            origin.clone(),
-        );
+        let state = self.allocate(ty.clone(), &origin);
         let chain = self.objc_chain(class_ty);
         self.initialize_declared_fields(class, state, &chain, &layout)?;
         self.terminate(Terminator::Return(Some(state)));

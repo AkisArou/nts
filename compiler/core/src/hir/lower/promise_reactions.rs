@@ -355,13 +355,9 @@ impl FuncBuilder<'_> {
             fields[1].ty.clone(),
             origin.clone(),
         );
-        let reaction = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
+        let reaction = self.allocate(
             HirType::Managed(ManagedType::Object(closure_type(index))),
-            origin.clone(),
+            &origin,
         );
         for (field, value) in [source, result].into_iter().chain(handlers).enumerate() {
             self.field_set(

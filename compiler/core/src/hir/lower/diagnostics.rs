@@ -1374,6 +1374,17 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
+    /// End the block by stopping the program, naming `what` it cannot do.
+    pub(super) fn stop_by_name(&mut self, what: &str, origin: &Origin) {
+        let what = self.push(
+            OpKind::ConstString(what.to_owned().into()),
+            HirType::Managed(ManagedType::String),
+            origin.clone(),
+        );
+        self.runtime_call("nts_refused", vec![what], HirType::Void, origin.clone());
+        self.terminate(Terminator::Unreachable);
+    }
+
     /// `x instanceof C`.
     ///
     /// # The answer is a comparison, not a walk

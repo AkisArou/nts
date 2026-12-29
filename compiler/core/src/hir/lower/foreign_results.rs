@@ -202,15 +202,7 @@ impl FuncBuilder<'_> {
             );
         };
         let layout = self.layout_of(id, type_id)?;
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            HirType::Managed(ManagedType::Object(type_id)),
-            origin.clone(),
-        );
-        self.required_presence(object, type_id, &origin);
+        let object = self.allocate(HirType::Managed(ManagedType::Object(type_id)), &origin);
         for (field, read) in fields {
             let Some(index) = layout.index_of(&field) else {
                 return Err(self.unsupported(

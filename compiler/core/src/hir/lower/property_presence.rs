@@ -2,9 +2,10 @@
 
 use super::{
     Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
-    MemberKind, NodeData, NodeId, OpKind, Origin, PropertyKey, PropertyRecord, SemanticSnapshot,
-    Terminator, TypeId, TypeKind, UnOp, ValueId, access, class_symbol, compound_operator,
-    logical_assignment, own_keys::enumerated_optional_keys, property_keys, syntax,
+    MemberKind, NodeData, NodeId, Op, OpKind, Origin, PropertyKey, PropertyRecord,
+    SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, access, class_symbol,
+    closure_values::cell_type, compound_operator, logical_assignment,
+    own_keys::enumerated_optional_keys, property_keys, syntax,
 };
 
 /// The property names a write may add to an object after it was made.
@@ -663,9 +664,13 @@ impl FuncBuilder<'_> {
         // `Object.hasOwn(o, "someMethod")` is false in JavaScript and a layout's
         // field list is what says so.
         let origin = self.origin(id);
-        let present = if let HirType::Managed(ManagedType::Object(ty)) =
-            self.values[table.0 as usize].ty
-        {
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[table.0 as usize].ty else {
+            return Err(self.unsupported(
+                id,
+                "an `Object` static over something that is not an object here",
+            ));
+        };
+        let present = {
             let layout = self.layout_of(id, ty)?;
             // An own **accessor** is a property and has no field, so the layout
             // alone answers `false` for `Object.hasOwn({ get a() {} }, "a")`.
@@ -681,17 +686,6 @@ impl FuncBuilder<'_> {
                 .iter()
                 .any(|field| field.name.is_name(&wanted))
                 || self.own_accessor(ty, &wanted)
-        } else {
-            let (owner, layout) = self.own_layout(id, argument)?;
-            if self.declares(owner, &PropertyKey::Name(wanted.clone())) == Declares::Optionally {
-                return Err(self.unsupported(
-                    id,
-                    &format!("`Object.hasOwn` naming the optional property `{wanted}` here"),
-                ));
-            }
-            self.enumerable_fields(owner, &layout)
-                .iter()
-                .any(|(_, name)| *name == wanted)
         };
         Ok(self.push(OpKind::ConstBool(present), HirType::Bool, origin))
     }
@@ -909,12 +903,53 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// A new object of type `ty`, its fields unwritten: how lowering makes
+    /// every object.
+    ///
+    /// The one place, so that what an object says of itself from the start
+    /// ([`Self::required_presence`]) cannot be forgotten by a new way to make
+    /// one. `every_object_is_allocated_in_one_place` holds that.
+    pub(super) fn allocate(&mut self, ty: HirType, origin: &Origin) -> ValueId {
+        let made = match ty {
+            HirType::Managed(ManagedType::Object(made)) => Some(made),
+            _ => None,
+        };
+        let object = self.push(
+            OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            ty,
+            origin.clone(),
+        );
+        if let Some(made) = made {
+            self.required_presence(object, made, origin);
+        }
+        object
+    }
+
+    /// A captured variable's cell, made before the first statement so that it
+    /// dominates every use. A cell has no properties to record.
+    pub(super) fn allocate_cell_at_entry(&mut self, index: usize, origin: Origin) -> ValueId {
+        let cell = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));
+        self.values.push(Op {
+            kind: OpKind::ObjectNew {
+                frame: false,
+                region: None,
+            },
+            ty: HirType::Managed(ManagedType::Object(cell_type(index))),
+            origin,
+        });
+        self.blocks[0].ops.insert(0, cell);
+        cell
+    }
+
     /// Record on a new object the keys its type always has and a type of the
     /// same shape may lack, which every write of the object fills.
     ///
     /// Its own type is not asked for them. A value of it reaching a place typed
     /// at the other is, and one bit has to answer there for both.
-    pub(super) fn required_presence(&mut self, object: ValueId, ty: TypeId, origin: &Origin) {
+    fn required_presence(&mut self, object: ValueId, ty: TypeId, origin: &Origin) {
         let Some(layout) = self
             .layouts
             .iter()

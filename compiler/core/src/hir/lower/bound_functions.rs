@@ -488,13 +488,9 @@ impl FuncBuilder<'_> {
             }
         }
         self.used_closures.push(index);
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
+        let object = self.allocate(
             HirType::Managed(ManagedType::Object(closure_type(index))),
-            origin.clone(),
+            &origin,
         );
         self.field_set(object, 0, function, &origin);
         self.field_set(object, 1, this, &origin);
@@ -1181,14 +1177,7 @@ impl FuncBuilder<'_> {
 
         let origin = self.origin(id);
         let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            ty.clone(),
-            origin.clone(),
-        );
+        let object = self.allocate(ty.clone(), &origin);
         let held = self.values[receiver.0 as usize].ty.clone();
         self.field_set(object, 0, receiver, &origin);
         self.layouts.push(self.closure_layout(

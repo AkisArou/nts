@@ -11,9 +11,9 @@
 //! optional: its presence bit ([`crate::hir::presence`]).
 
 use super::{
-    ArrayFill, BinOp, Declares, Diagnostic, Enumerated, FuncBuilder, HirType, Layout, ManagedType,
-    NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, Terminator, TypeId, TypeKind, ValueId,
-    interfaces, object_builtins::property_order, syntax,
+    Absent, ArrayFill, BinOp, ClassTest, Declares, Diagnostic, Enumerated, FuncBuilder, HirType,
+    Layout, ManagedType, NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, Terminator, TypeId,
+    TypeKind, ValueId, interfaces, object_builtins::property_order, syntax,
 };
 
 /// One own enumerable key.
@@ -24,6 +24,17 @@ pub(super) struct OwnKey {
     /// type does not.
     bit: Option<u32>,
 }
+
+/// The own enumerable keys of an object, and the type it is laid out as.
+pub(super) struct OwnKeys {
+    pub(super) owner: TypeId,
+    pub(super) layout: Layout,
+    pub(super) keys: Vec<OwnKey>,
+}
+
+/// A type an object may be laid out as, with its own keys or why they cannot be
+/// listed.
+type HeldAs = (TypeId, Result<OwnKeys, Diagnostic>);
 
 /// The keys of an array index, which come first and ascending whatever the
 /// order they were added in.
@@ -73,21 +84,179 @@ pub(super) fn enumerated_optional_keys(
 }
 
 impl FuncBuilder<'_> {
-    /// The own enumerable keys of `argument`, in the order JavaScript lists
-    /// them.
-    pub(super) fn own_keys(
+    /// What `read` makes of the own enumerable keys of `object`, the value of
+    /// `argument`, whichever object it is.
+    ///
+    /// The type an object is held at is a lower bound on it: an instance of a
+    /// subclass, or of a class an interface admits, has that class's keys. So
+    /// where an object that reaches the type has others
+    /// ([`Self::held_with_other_keys`]) its layout is tested, and it is read at
+    /// its own. An object that cannot be read there stops by name.
+    pub(super) fn over_own_keys(
+        &mut self,
+        (id, argument): (NodeId, NodeId),
+        object: ValueId,
+        what: &str,
+        ty: &HirType,
+        mut read: impl FnMut(&mut Self, ValueId, OwnKeys) -> Result<ValueId, Diagnostic>,
+    ) -> Result<ValueId, Diagnostic> {
+        let own = self.own_keys(id, argument, object)?;
+        let others = self.held_with_other_keys(id, object, &own)?;
+        if others.is_empty() {
+            return read(self, object, own);
+        }
+        let origin = self.origin(id);
+        let join = self.new_block();
+        let erased = self.erased(object, Absent::Impossible, &origin);
+        for (owner, keys) in others {
+            let is = self.push(
+                OpKind::InstanceOf {
+                    value: erased,
+                    classes: vec![owner],
+                    test: ClassTest::Layout,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            let (arm, next) = (self.new_block(), self.new_block());
+            self.terminate(Terminator::Branch {
+                cond: is,
+                then_target: arm,
+                then_args: Vec::new(),
+                else_target: next,
+                else_args: Vec::new(),
+            });
+            self.switch_to(arm);
+            let made = keys.and_then(|own| {
+                let held = self.push(
+                    OpKind::unerase(erased),
+                    HirType::Managed(ManagedType::Object(owner)),
+                    origin.clone(),
+                );
+                read(self, held, own)
+            });
+            match made {
+                Ok(made) => self.terminate(Terminator::Jump {
+                    target: join,
+                    args: vec![made],
+                }),
+                Err(why) => {
+                    let held = super::describe(self.snapshot, owner);
+                    self.stop_by_name(&format!("{what} of {held}: {}", why.message), &origin);
+                }
+            }
+            self.switch_to(next);
+        }
+        let made = read(self, object, own)?;
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: vec![made],
+        });
+        let answer = self.push_block_param(join, ty.clone(), origin);
+        self.switch_to(join);
+        Ok(answer)
+    }
+
+    /// The types an object held as `own.owner` may be laid out as whose own
+    /// keys are not `own`'s, each with its keys or why they cannot be listed.
+    /// A class is before the class it extends: the JVM's test of a class passes
+    /// a subclass's object.
+    ///
+    /// By name and order alone. An object with the same keys keeps their
+    /// presence bits from its allocation, so `own` reads it too.
+    fn held_with_other_keys(
+        &mut self,
+        id: NodeId,
+        object: ValueId,
+        own: &OwnKeys,
+    ) -> Result<Vec<HeldAs>, Diagnostic> {
+        if self.known_allocation(object).is_some() {
+            return Ok(Vec::new());
+        }
+        let mut reaching = self
+            .hierarchy
+            .access_families
+            .structural_owners(self, own.owner);
+        reaching.sort_unstable();
+        let mut found: Vec<HeldAs> = Vec::new();
+        for owner in reaching {
+            if owner == own.owner {
+                continue;
+            }
+            // One whose layout is refused is never built.
+            let Ok(layout) = self.layout_of(id, owner) else {
+                continue;
+            };
+            let names = self
+                .without_an_errors_own(owner, self.enumerable_fields(owner, &layout))
+                .map_or_else(
+                    |_| Vec::new(),
+                    |fields| {
+                        property_order(fields.iter().map(|(_, name)| name.as_str()))
+                            .into_iter()
+                            .map(|(_, name)| name)
+                            .collect()
+                    },
+                );
+            if names.iter().eq(own.keys.iter().map(|key| &key.name)) {
+                continue;
+            }
+            // One layout is one descriptor, which no test tells apart.
+            if own
+                .layout
+                .same_shape(&layout.fields, &layout.methods, layout.base)
+            {
+                return Err(self.unsupported(
+                    id,
+                    &format!(
+                        "the own keys of objects of two types laid out alike that have different \
+                         ones ({} and {})",
+                        super::describe(self.snapshot, own.owner),
+                        super::describe(self.snapshot, owner)
+                    ),
+                ));
+            }
+            let keys = self.keys_laid_out(id, None, owner, layout);
+            let at = found
+                .iter()
+                .position(|(earlier, _)| self.hierarchy.descends(owner, *earlier))
+                .unwrap_or(found.len());
+            found.insert(at, (owner, keys));
+        }
+        Ok(found)
+    }
+
+    /// The own enumerable keys of `object`, the value of `argument`, as the
+    /// type it is held at has them.
+    fn own_keys(
         &mut self,
         id: NodeId,
         argument: NodeId,
-    ) -> Result<(TypeId, Layout, Vec<OwnKey>), Diagnostic> {
-        let (owner, layout) = self.own_layout(id, argument)?;
+        object: ValueId,
+    ) -> Result<OwnKeys, Diagnostic> {
+        let (owner, layout) = self.own_layout(id, argument, object)?;
+        self.keys_laid_out(id, Some(argument), owner, layout)
+    }
+
+    /// The own enumerable keys of an object laid out as `owner`, in the order
+    /// JavaScript lists them.
+    fn keys_laid_out(
+        &mut self,
+        id: NodeId,
+        argument: Option<NodeId>,
+        owner: TypeId,
+        layout: Layout,
+    ) -> Result<OwnKeys, Diagnostic> {
         let enumerable = self.enumerable_fields(owner, &layout);
         let enumerable = self
             .without_an_errors_own(owner, enumerable)
             .map_err(|why| {
                 self.unsupported(id, &format!("an `Object` static or `for...in` over {why}"))
             })?;
-        let enumerable = self.as_that_literal_writes_them(argument, enumerable);
+        let enumerable = match argument {
+            Some(argument) => self.as_that_literal_writes_them(argument, enumerable),
+            None => enumerable,
+        };
         let optional = |name: &str| {
             self.declares(owner, &PropertyKey::Name(name.to_owned())) == Declares::Optionally
         };
@@ -111,7 +280,11 @@ impl FuncBuilder<'_> {
                 bit,
             });
         }
-        Ok((owner, layout, keys))
+        Ok(OwnKeys {
+            owner,
+            layout,
+            keys,
+        })
     }
 
     /// `enumerable` without the members `Error` itself declares, where `owner`

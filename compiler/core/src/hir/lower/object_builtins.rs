@@ -3,7 +3,7 @@
 use super::{
     ArrayFill, BinOp, Branch, Callee, Declares, Diagnostic, Enumerated, FuncBuilder, HirType,
     Layout, ManagedType, MemberKind, MethodAccessor, NodeId, OpKind, Origin, PropertyKey,
-    PropertyRecord, Terminator, TypeId, TypeKind, ValueId, Written, syntax,
+    PropertyRecord, Terminator, TypeId, TypeKind, ValueId, Written, own_keys::OwnKeys, syntax,
 };
 
 /// Own property names in the order the language enumerates them, with the slot
@@ -138,7 +138,6 @@ impl FuncBuilder<'_> {
         // Lowered for its effects before anything else, exactly as
         // `Object.keys` does: `Object.values(f())` calls `f`.
         let object = self.lower_expression(argument)?;
-        let (owner, layout, keys) = self.own_keys(id, argument)?;
         let what = if pairs {
             "`Object.entries`"
         } else {
@@ -150,60 +149,81 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Array(element)) = ty.clone() else {
             return Err(self.unsupported(id, &format!("{what} answering something not an array")));
         };
-        let element = (*element).clone();
         let origin = self.origin(id);
-        let made = origin.clone();
-        self.array_of_own_keys(object, keys, ty, &origin, move |lower, from, name| {
-            let read = match from {
-                // Its value is a function object. `bound_method` builds one and
-                // wants a property-access node to read the member off, which
-                // this does not have --- so the name enumerates and the value
-                // is refused, rather than the array quietly coming back one
-                // element short, which is what it did before.
-                Enumerated::Method => {
-                    return Err(lower.unsupported(
+        self.over_own_keys((id, argument), object, what, &ty, |lower, object, own| {
+            let OwnKeys {
+                owner,
+                layout,
+                keys,
+            } = own;
+            lower.array_of_own_keys(object, keys, ty.clone(), &origin, |lower, from, name| {
+                let read = lower.own_value(
+                    (id, argument),
+                    object,
+                    (owner, &layout),
+                    (from, &name),
+                    (what, &element),
+                )?;
+                if pairs {
+                    lower.object_entry(id, &element, &name, read)
+                } else {
+                    lower.coerce(read, &element, id)
+                }
+            })
+        })
+    }
+
+    /// The value `object`, laid out as `owner`, holds at its own key `name`.
+    fn own_value(
+        &mut self,
+        (id, argument): (NodeId, NodeId),
+        object: ValueId,
+        (owner, layout): (TypeId, &Layout),
+        (from, name): (Enumerated, &str),
+        (what, element): (&str, &HirType),
+    ) -> Result<ValueId, Diagnostic> {
+        match from {
+            // Its value is a function object. `bound_method` builds one and
+            // wants a property-access node to read the member off, which
+            // this does not have --- so the name enumerates and the value
+            // is refused, rather than the array quietly coming back one
+            // element short, which is what it did before.
+            Enumerated::Method => Err(self.unsupported(
+                id,
+                &format!(
+                    "`{name}`, a method of an object literal, in {what} -- it enumerates and its value is a function object"
+                ),
+            )),
+            Enumerated::Slot(slot) => {
+                // TypeScript types the values without the `undefined` an
+                // optional property may be written with.
+                if self.declares(owner, &PropertyKey::Name(name.to_owned()))
+                    == Declares::Optionally
+                    && !self.holds_undefined(element)
+                {
+                    return Err(self.unsupported(
                         id,
                         &format!(
-                            "`{name}`, a method of an object literal, in {what} -- it enumerates and its value is a function object"
+                            "the optional property `{name}` in {what} -- it may be there and `undefined`, which an array of the others' type cannot hold"
                         ),
                     ));
                 }
-                Enumerated::Slot(slot) => {
-                    // TypeScript types the values without the `undefined` an
-                    // optional property may be written with.
-                    if lower.declares(owner, &PropertyKey::Name(name.clone()))
-                        == Declares::Optionally
-                        && !lower.holds_undefined(&element)
-                    {
-                        return Err(lower.unsupported(
-                            id,
-                            &format!(
-                                "the optional property `{name}` in {what} -- it may be there and `undefined`, which an array of the others' type cannot hold"
-                            ),
-                        ));
-                    }
-                    let field = layout.fields[slot].clone();
-                    lower.push(
-                        OpKind::FieldGet {
-                            object,
-                            field: u32::try_from(slot).unwrap_or(u32::MAX),
-                        },
-                        field.ty.clone(),
-                        made.clone(),
-                    )
-                }
-                // The same call a property read makes, which is what a getter
-                // *is*. `Object.values` runs them, in the order it reports them.
-                Enumerated::Getter => {
-                    lower.enumerated_getter(id, argument, object, (owner, &name), (what, &element))?
-                }
-            };
-            if pairs {
-                lower.object_entry(id, &element, &name, read)
-            } else {
-                lower.coerce(read, &element, id)
+                let origin = self.origin(id);
+                Ok(self.push(
+                    OpKind::FieldGet {
+                        object,
+                        field: u32::try_from(slot).unwrap_or(u32::MAX),
+                    },
+                    layout.fields[slot].ty.clone(),
+                    origin,
+                ))
             }
-        })
+            // The same call a property read makes, which is what a getter
+            // *is*. `Object.values` runs them, in the order it reports them.
+            Enumerated::Getter => {
+                self.enumerated_getter(id, argument, object, (owner, name), (what, element))
+            }
+        }
     }
 
     /// The value of the own accessor `name`, which reading it runs.
@@ -313,14 +333,7 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, "a pair held as a tuple of other than two"));
         };
         let slots = [first.ty.clone(), second.ty.clone()];
-        let built = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            element.clone(),
-            origin.clone(),
-        );
+        let built = self.allocate(element.clone(), &origin);
         for (field, (value, slot)) in (0u32..).zip(pair.into_iter().zip(slots)) {
             let value = self.coerce(value, &slot, id)?;
             self.field_set(built, field, value, &origin);
@@ -328,39 +341,35 @@ impl FuncBuilder<'_> {
         Ok(built)
     }
 
+    /// The type `object`, the value of `argument`, is laid out as.
+    ///
+    /// Asked of the value: what allocated it, or else the type it is held at.
+    /// In a function's copy for one argument's class that is the class, where
+    /// the parameter's written type is an interface with keys of its own.
     pub(super) fn own_layout(
         &mut self,
         id: NodeId,
         argument: NodeId,
+        object: ValueId,
     ) -> Result<(TypeId, Layout), Diagnostic> {
-        let own = self
-            .node(argument)
-            .symbol
-            // A cell is this function's own allocation too, and holds the
-            // object rather than being it.
-            .filter(|symbol| self.cell_of(symbol.0).is_none())
-            .and_then(|symbol| self.bindings.get(&symbol.0).copied())
-            .and_then(|value| self.known_allocation(value));
+        let own = self.known_allocation(object);
         let type_id = if let Some(owner) = own {
             owner
         } else {
-            let ty = self
-                .snapshot
-                .node_types
-                .get(&argument)
-                .copied()
-                .map(|ty| self.class_behind(ty))
-                .ok_or_else(|| self.unsupported(id, "a static over a value with no type"))?;
-            let HirType::Managed(ManagedType::Object(type_id)) = self
-                .represent(ty)
-                .ok_or_else(|| self.unrepresentable(id, "the argument of an `Object` static"))?
+            let HirType::Managed(ManagedType::Object(held)) = self.values[object.0 as usize].ty
             else {
+                if self.type_of(argument).is_none() {
+                    return Err(self.unrepresentable(id, "the argument of an `Object` static"));
+                }
                 return Err(self.unsupported(
                     id,
                     "an `Object` static over something that is not an object here",
                 ));
             };
-            type_id
+            match self.represent(self.class_behind(held)) {
+                Some(HirType::Managed(ManagedType::Object(behind))) => behind,
+                _ => held,
+            }
         };
         if own.is_none()
             && self.hierarchy.access_families.changes_transport(type_id)
@@ -963,18 +972,24 @@ impl FuncBuilder<'_> {
                 origin,
             ));
         }
-        let (_, _, keys) = self.own_keys(id, argument)?;
         let origin = self.origin(id);
         let element = HirType::Managed(ManagedType::String);
         let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
-        let made = origin.clone();
-        self.array_of_own_keys(table, keys, ty, &origin, move |lower, _, name| {
-            Ok(lower.push(
-                OpKind::ConstString(name.into()),
-                element.clone(),
-                made.clone(),
-            ))
-        })
+        self.over_own_keys(
+            (id, argument),
+            table,
+            "`Object.keys`",
+            &ty,
+            |lower, object, own| {
+                lower.array_of_own_keys(object, own.keys, ty.clone(), &origin, |lower, _, name| {
+                    Ok(lower.push(
+                        OpKind::ConstString(name.into()),
+                        element.clone(),
+                        origin.clone(),
+                    ))
+                })
+            },
+        )
     }
 
     /// `Object.assign(target, ...sources)`, where all of them are dictionaries.

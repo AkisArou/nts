@@ -1246,15 +1246,7 @@ impl FuncBuilder<'_> {
             self.switch_to(present);
         }
         let object_ty = HirType::Managed(ManagedType::Object(ty));
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            object_ty,
-            origin.clone(),
-        );
-        self.required_presence(object, ty, origin);
+        let object = self.allocate(object_ty, origin);
         for (member, found) in members.iter().zip(&found) {
             let after = self.new_block();
             if !member.required {

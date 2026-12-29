@@ -1760,7 +1760,13 @@ impl FuncBuilder<'_> {
             // `"1"`. That is a different list from the layout's field names and
             // is not built here, so it is refused rather than answered with the
             // wrong list.
-            Over::Keys => self.decide_object_keys(id, sequence).map_err(|_| {
+            Over::Keys => self.decide_object_keys(id, sequence).map_err(|why| {
+                if matches!(
+                    self.type_of(sequence),
+                    Some(HirType::Managed(ManagedType::Object(_)))
+                ) {
+                    return why;
+                }
                 self.unsupported(id, "a `for...in` over something without named fields")
             })?,
         };

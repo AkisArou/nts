@@ -304,13 +304,7 @@ impl FuncBuilder<'_> {
 
     /// Stop by name, ending the block.
     pub(super) fn json_stop(&mut self, what: &str, cx: &Cx) {
-        let what = self.push(
-            OpKind::ConstString(what.to_owned().into()),
-            STRING,
-            cx.origin.clone(),
-        );
-        self.runtime_call("nts_refused", vec![what], HirType::Void, cx.origin.clone());
-        self.terminate(Terminator::Unreachable);
+        self.stop_by_name(what, &cx.origin);
     }
 
     /// `body`, with `container` open while it runs where the writer walks;

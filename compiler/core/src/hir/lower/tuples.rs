@@ -187,14 +187,7 @@ impl FuncBuilder<'_> {
             }
             HirType::Managed(ManagedType::Object(layout_ty)) => {
                 let layout = self.layout_of(id, layout_ty)?;
-                let object = self.push(
-                    OpKind::ObjectNew {
-                        frame: false,
-                        region: None,
-                    },
-                    represented,
-                    origin.clone(),
-                );
+                let object = self.allocate(represented, &origin);
                 for (at, value) in values.into_iter().enumerate() {
                     let want = layout
                         .fields
@@ -240,14 +233,7 @@ impl FuncBuilder<'_> {
             ));
         }
         let origin = self.origin(id);
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            ty.clone(),
-            origin.clone(),
-        );
+        let object = self.allocate(ty.clone(), &origin);
         for (at, element) in elements.into_iter().enumerate() {
             let want = layout.fields[at].ty.clone();
             // At the position's type, not the tuple's: `[null, 0]` lowered

@@ -884,14 +884,7 @@ impl FuncBuilder<'_> {
             return Ok(());
         }
         let origin = self.origin(member);
-        let environment = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            HirType::Managed(ManagedType::Object(ty)),
-            origin.clone(),
-        );
+        let environment = self.allocate(HirType::Managed(ManagedType::Object(ty)), &origin);
         let fields = self.store_captures(environment, &info, &origin)?;
         self.layouts.push(layout(ty, fields));
         self.field_set(receiver, field, environment, &origin);

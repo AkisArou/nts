@@ -1122,14 +1122,7 @@ impl FuncBuilder<'_> {
             };
             slots.push(slot);
         }
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            ty,
-            origin.clone(),
-        );
+        let object = self.allocate(ty, &origin);
         for (value, (field, slot)) in values.into_iter().zip(slots) {
             let value = self.coerce(value, &slot, name_node)?;
             self.field_set(object, field, value, &origin);

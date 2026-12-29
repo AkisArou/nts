@@ -516,13 +516,9 @@ impl FuncBuilder<'_> {
         pair: ValueId,
         origin: &Origin,
     ) -> ValueId {
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
+        let object = self.allocate(
             HirType::Managed(ManagedType::Object(closure_type(index))),
-            origin.clone(),
+            origin,
         );
         self.field_set(object, 0, promise, origin);
         self.field_set(object, 1, pair, origin);
@@ -1059,13 +1055,9 @@ impl FuncBuilder<'_> {
         // See `erased_promise`: the job holds the promise without its payload.
         let erased = self.erased(promise, Absent::Impossible, origin);
         let promise = self.push(OpKind::unerase(erased), erased_promise(), origin.clone());
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
+        let object = self.allocate(
             HirType::Managed(ManagedType::Object(closure_type(job))),
-            origin.clone(),
+            origin,
         );
         self.field_set(object, 0, thenable, origin);
         self.field_set(object, 1, promise, origin);

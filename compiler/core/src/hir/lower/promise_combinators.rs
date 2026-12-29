@@ -535,13 +535,9 @@ impl FuncBuilder<'_> {
         self.layouts.push(self.closure_layout(index, fields));
         self.used_closures.push(index);
         for source in sources {
-            let reaction = self.push(
-                OpKind::ObjectNew {
-                    frame: false,
-                    region: None,
-                },
+            let reaction = self.allocate(
                 HirType::Managed(ManagedType::Object(closure_type(index))),
-                origin.clone(),
+                &origin,
             );
             for (field, value) in [
                 (SOURCE, source),
@@ -730,14 +726,7 @@ impl FuncBuilder<'_> {
                 });
             values.push(self.coerce(value, &slot.ty, site)?);
         }
-        let built = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            HirType::Managed(ManagedType::Object(tuple)),
-            origin.clone(),
-        );
+        let built = self.allocate(HirType::Managed(ManagedType::Object(tuple)), origin);
         for (field, value) in (0u32..).zip(values) {
             self.field_set(built, field, value, origin);
         }

@@ -558,14 +558,7 @@ impl FuncBuilder<'_> {
             element,
             origin.clone(),
         );
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            HirType::Managed(ManagedType::Object(result)),
-            origin.clone(),
-        );
+        let object = self.allocate(HirType::Managed(ManagedType::Object(result)), &origin);
         self.field_set(object, 0, done, &origin);
         let value = self.coerce(yielded, &layout.fields[1].ty.clone(), member)?;
         self.field_set(object, 1, value, &origin);

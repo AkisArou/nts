@@ -604,14 +604,7 @@ impl FuncBuilder<'_> {
             self.materialize(name_node, &object_ty)?;
             let layout = self.layout_of(name_node, type_id)?;
             let origin = self.origin(name_node);
-            let object = self.push(
-                OpKind::ObjectNew {
-                    frame: false,
-                    region: None,
-                },
-                object_ty,
-                origin.clone(),
-            );
+            let object = self.allocate(object_ty, &origin);
             for (key, value) in values {
                 let field = layout
                     .index_of(&key)

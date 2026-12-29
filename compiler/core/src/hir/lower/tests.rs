@@ -1021,3 +1021,33 @@ pub(super) fn assert_member_fillers_unchanged(
         }
     }
 }
+
+/// An object's presence bits are written where it is allocated, so every
+/// allocation goes through `property_presence`: one made anywhere else reads
+/// as an object that has none of its keys.
+#[test]
+fn every_object_is_allocated_in_one_place() {
+    let mut folders = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/hir/lower"
+    ))];
+    let mut makers = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("lowering's sources") {
+            let path = entry.expect("a source").path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("a source is text");
+            // A pattern names it on one line; making one gives its fields.
+            if source
+                .lines()
+                .any(|line| line.trim_end().ends_with("OpKind::ObjectNew {"))
+            {
+                makers.push(path.file_name().expect("a file").to_owned());
+            }
+        }
+    }
+    assert_eq!(makers, ["property_presence.rs"]);
+}

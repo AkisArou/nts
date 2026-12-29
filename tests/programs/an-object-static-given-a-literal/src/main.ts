@@ -3,9 +3,9 @@
 // out as that table has no field for the walk to read.
 
 export function entries(n: number): string {
-  return Object.entries({ first: n, second: n + 1 })
-    .map(([key, value]) => `${key}=${value}`)
-    .join();
+  let text = "";
+  for (const [key, value] of Object.entries({ first: n, second: n + 1 })) text += `${key}=${value};`;
+  return text;
 }
 
 export function values(n: number): string {
@@ -17,9 +17,9 @@ export function chosen(n: number): string {
 }
 
 export function nested(n: number): string {
-  return Object.entries({ outer: { inner: n } })
-    .map(([key, value]) => `${key}=${value.inner}`)
-    .join();
+  let text = "";
+  for (const [key, value] of Object.entries({ outer: { inner: n } })) text += `${key}=${value.inner};`;
+  return text;
 }
 
 /** Control: the literal is held first, so no call is its destination. */
@@ -27,5 +27,3 @@ export function held(n: number): string {
   const object = { first: n, second: n + 1 };
   return Object.values(object).join();
 }
-
-console.log(entries(1), values(1), chosen(1), chosen(3), nested(4), held(1));

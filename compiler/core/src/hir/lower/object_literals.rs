@@ -279,15 +279,7 @@ impl FuncBuilder<'_> {
         let ty = HirType::Managed(ManagedType::Object(type_id));
         let layout = self.layout_of(id, type_id)?;
         let origin = self.origin(id);
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            ty,
-            origin.clone(),
-        );
-        self.required_presence(object, type_id, &origin);
+        let object = self.allocate(ty, &origin);
 
         // Source order, since an initializer may have effects and they happen
         // where the author wrote them. The *field index* is what puts them in
@@ -596,6 +588,18 @@ impl FuncBuilder<'_> {
                 continue;
             };
             if copied.contains(&target) {
+                continue;
+            }
+            // A class's accessor is its prototype's: where the copy may lack
+            // the key, it does.
+            let optional = into
+                .types
+                .iter()
+                .any(|&ty| self.declares(ty, &want.name) == Declares::Optionally);
+            if optional
+                && matches!(&want.name, PropertyKey::Name(name)
+                    if !self.own_accessor(from_type, name))
+            {
                 continue;
             }
             let Some(callee) =

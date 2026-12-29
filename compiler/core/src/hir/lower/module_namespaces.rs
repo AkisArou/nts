@@ -716,13 +716,9 @@ impl FuncBuilder<'_> {
             promise_ty.clone(),
             origin.clone(),
         );
-        let job = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
+        let job = self.allocate(
             HirType::Managed(ManagedType::Object(closure_type(index))),
-            origin.clone(),
+            &origin,
         );
         self.field_set(job, 0, promise, &origin);
         self.layouts
