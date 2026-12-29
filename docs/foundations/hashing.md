@@ -261,9 +261,11 @@ Both are in the [log](../records/notebooks/decisions-log.md#objects-10-22).
 - `jetstream-hash-map`
 - `map-and-set`
 - `map-entries-top-k`
+- `map-from-pairs`
 - `map-literal-keys`
 - `map-word-counts`
 - `record-word-counts`
+- `set-operations`
 - `str-map-keys`
 - `symbol-keyed-map`
 - `symbol-keys`

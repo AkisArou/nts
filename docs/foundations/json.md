@@ -147,6 +147,8 @@ generated parsers.
 - `json-serialize`
 - `json-stringify-builtin`
 - `json-stringify-doc`
+- `json-stringify-erased`
 - `json-stringify-fused`
+- `json-stringify-indent`
 - `json-stringify-inline`
 - `json-stringify-typed`
