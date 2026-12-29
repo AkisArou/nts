@@ -12,7 +12,8 @@
 
 use super::facts::Facts;
 use super::flow::Analysis;
-use super::{BinOp, Func, HirType, OpKind, ValueId};
+use super::{BinOp, BlockId, Callee, Func, HirType, OpKind, ValueId, simplify};
+use rustc_hash::FxHashMap;
 
 /// Replace pure operations of known result with constants, and report how many.
 pub fn fold(func: &mut Func, analysis: &Analysis) -> usize {
@@ -81,6 +82,71 @@ pub fn fold(func: &mut Func, analysis: &Analysis) -> usize {
         folded += 1;
     }
     folded
+}
+
+/// Drop a `ToIndex` of a number already proved to be an index, and report how
+/// many.
+///
+/// `ToIndex` of a whole number at or above zero is that number, and the
+/// lowering has refused what is negative or too large before it converts. So
+/// the conversion of a proven whole number is no work -- and it is worse than
+/// unread work, because it hides that a length and a bound are one value:
+///
+/// ```ts
+/// const v = new Uint8Array(n);
+/// for (let i = 0; i < n; i++) v[i] = i;
+/// ```
+///
+/// `i < n` proves the store in range only while the length *is* `n`.
+///
+/// The operand is asked where the call is, past the guard that refused what is
+/// below zero. A number that may be `-0` keeps its call: the call answers `+0`.
+pub fn whole_indices(func: &mut Func, analysis: &Analysis) -> usize {
+    let mut whole: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for (index, block) in func.blocks.iter().enumerate() {
+        let here = BlockId(u32::try_from(index).unwrap_or(0));
+        for &id in &block.ops {
+            let OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } = &func.value(id).kind
+            else {
+                continue;
+            };
+            let [operand] = args.as_slice() else {
+                continue;
+            };
+            let facts = analysis.get_at(here, *operand);
+            if name == "nts_to_index"
+                && func.value(*operand).ty == func.value(id).ty
+                && facts.integral()
+                && !facts.maybe_nan
+                && !facts.maybe_negative_zero
+                && facts.lo >= 0.0
+            {
+                whole.insert(id, *operand);
+            }
+        }
+    }
+    if whole.is_empty() {
+        return 0;
+    }
+    // An index of an index is two calls, so an answer is followed to its end.
+    let of = |mut value: ValueId| {
+        while let Some(&operand) = whole.get(&value) {
+            value = operand;
+        }
+        value
+    };
+    for value in &mut func.values {
+        simplify::substitute(&mut value.kind, of);
+    }
+    for block in &mut func.blocks {
+        block.ops.retain(|id| !whole.contains_key(id));
+        simplify::substitute_terminator(&mut block.terminator, of);
+    }
+    whole.len()
 }
 
 /// Machine numeric comparisons of proven singleton values. String facts can

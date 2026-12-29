@@ -296,6 +296,10 @@ impl FuncBuilder<'_> {
         // IR, so the backend that checks is the one that noticed.
         let count = self.coerce(count, &HirType::NUMBER, id)?;
         self.guard_buffer_length(id, count, "Invalid typed array length")?;
+        // `new Uint8Array(3.5)` has three elements. The count is converted here
+        // because the bounds analysis reads it as the view's length: 3.5 would
+        // put an index of 3 in range.
+        let count = self.guarded_index(count, &origin);
         let width_value = self.push(
             OpKind::ConstFloat(shape.width),
             HirType::NUMBER,
@@ -367,8 +371,7 @@ impl FuncBuilder<'_> {
                 // program node accepts, because `8.7 > 8` and `8 > 8` differ;
                 // and `(0, 8.9)` and `(7.9, 1)` refused for the same reason one
                 // addition later.
-                let value =
-                    self.call_runtime("nts_to_index", vec![value], HirType::NUMBER, &origin);
+                let value = self.guarded_index(value, &origin);
                 self.guard_aligned_offset(id, value, width)?;
                 value
             }
@@ -398,8 +401,7 @@ impl FuncBuilder<'_> {
                 let value = self.lower_expression(*node)?;
                 let value = self.coerce(value, &HirType::NUMBER, id)?;
                 self.guard_buffer_length(id, value, "Invalid typed array length")?;
-                let value =
-                    self.call_runtime("nts_to_index", vec![value], HirType::NUMBER, &origin);
+                let value = self.guarded_index(value, &origin);
                 // The window has to fit: `offset + length * width` bytes. Both
                 // operands are indices, so the sum is the one the runtime will
                 // actually lay out rather than the one the arguments spell.

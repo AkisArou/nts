@@ -9540,6 +9540,7 @@ fn specialize_numbers_of(
         // specialize and because a coercion of a known value should never
         // reach the backend as a call.
         fold::fold(func, analysis);
+        fold::whole_indices(func, analysis);
     }
 
     // Re-analyzed, since folding changed what the operations are — and a
@@ -9573,6 +9574,10 @@ fn specialize_numbers_of(
     guards::install(program, &outward);
 
     let analyses = interprocedural::analyze_program(program, roots);
+    // A copy taking whole numbers proves a count of one to be a count.
+    for (func, analysis) in program.funcs.iter_mut().zip(&analyses) {
+        fold::whole_indices(func, analysis);
+    }
     signatures::specialize(program, &analyses, &outward);
     // A test that bought nothing is a test and a copy for nothing. Whether
     // it bought anything is only knowable now.

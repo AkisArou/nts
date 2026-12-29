@@ -84,9 +84,8 @@ impl FuncBuilder<'_> {
         // way every comparison with NaN is false, and the `RangeError` node
         // raises simply did not happen. The same helper decides the allocation
         // size, so the two cannot drift apart about what a length is.
-        let length_index =
-            self.call_runtime("nts_to_index", vec![length], HirType::NUMBER, &origin);
-        let max_index = self.call_runtime("nts_to_index", vec![max], HirType::NUMBER, &origin);
+        let length_index = self.guarded_index(length, &origin);
+        let max_index = self.guarded_index(max, &origin);
         let over = self.push(
             OpKind::Binary {
                 op: BinOp::Gt,
@@ -158,6 +157,27 @@ impl FuncBuilder<'_> {
                 _ => None,
             }
         })
+    }
+
+    /// `ToIndex` of a number [`guard_buffer_length`](Self::guard_buffer_length)
+    /// has let through: the whole number it names, `NaN` naming zero.
+    ///
+    /// A machine integer, a length and a whole constant are that number
+    /// already, so nothing is called. A count proved whole only later loses its
+    /// call then (`fold::whole_indices`).
+    pub(super) fn guarded_index(&mut self, value: ValueId, origin: &Origin) -> ValueId {
+        let whole = match self.values[value.0 as usize].kind {
+            OpKind::Length(_) => true,
+            OpKind::ConstFloat(number) => number.fract() == 0.0 && number.is_sign_positive(),
+            OpKind::Convert(from) => {
+                matches!(self.values[from.0 as usize].ty, HirType::Int { .. })
+            }
+            _ => false,
+        };
+        if whole {
+            return value;
+        }
+        self.call_runtime("nts_to_index", vec![value], HirType::NUMBER, origin)
     }
 
     /// `ToIndex`, as the two comparisons that decide it.
@@ -291,7 +311,7 @@ impl FuncBuilder<'_> {
                     value,
                     "Start offset is outside the bounds of the buffer",
                 )?;
-                self.call_runtime("nts_to_index", vec![value], HirType::NUMBER, &origin)
+                self.guarded_index(value, &origin)
             }
             None => self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone()),
         };
@@ -300,7 +320,7 @@ impl FuncBuilder<'_> {
             let length = self.lower_expression(*node)?;
             let length = self.coerce(length, &HirType::NUMBER, id)?;
             self.guard_buffer_length(id, length, "Invalid DataView length")?;
-            let length = self.call_runtime("nts_to_index", vec![length], HirType::NUMBER, &origin);
+            let length = self.guarded_index(length, &origin);
             self.guard_view_window(id, buffer, offset, Some(length))?;
             self.call_runtime(
                 "nts_dataview_part",
@@ -501,7 +521,7 @@ impl FuncBuilder<'_> {
         // Same boundary as the constructor's: `getUint8(-0.5)` reads element
         // zero and `getUint8(-1)` is a `RangeError`.
         self.guard_buffer_length(id, at, "Offset is outside the bounds of the DataView")?;
-        let at = self.call_runtime("nts_to_index", vec![at], HirType::NUMBER, &origin);
+        let at = self.guarded_index(at, &origin);
 
         // **No endianness argument for a one-byte access.** A single byte has
         // no byte order, `getInt8` takes no such parameter in the language, and
