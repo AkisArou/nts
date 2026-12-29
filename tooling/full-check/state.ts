@@ -14,6 +14,7 @@ import { basename, dirname, join } from "node:path";
 import type { Job } from "./background.ts";
 import type { GreenBoundary, Probe, ProbeVerdict, Reach } from "./culprit.ts";
 import type { MeasurementJob } from "./measure.ts";
+import type { Finding } from "./revert.ts";
 import type { LandingAnswer } from "./queue.ts";
 import type { HoldExpectation } from "../landing/queue.ts";
 import { readSummaryStart, readSummaryStepFacts, summaryScalar } from "./summary-facts.ts";
@@ -366,18 +367,24 @@ type WideSearch = SearchProgress & { part: "wide"; probeNext?: true; displaced?:
  * main's first parents that turns `steps` red, through `red`. bisect.ts adds
  * and withdraws it; the controller answers it with `result` (a culprit, not
  * reproduced, or could not measure) and, with `revert`, reverts a proved
- * culprit that is still on main.
+ * culprit (its `finding`) that is still on main, saying so in `reverted`.
  */
-export type BisectRequest = { key: string; steps: string[]; green: string; red: string; revert?: true; asked: string; result?: string; at?: string };
+export type BisectRequest = { key: string; steps: string[]; green: string; red: string; revert?: true; asked: string;
+  result?: string; at?: string; finding?: Finding; reverted?: string };
+
+/** A request the controller still owes: its search, or the revert of the culprit it found. */
+export const bisectDue = (request: BisectRequest): boolean =>
+  !request.result || (request.revert === true && request.finding !== undefined && request.reverted === undefined);
 
 /**
  * A step a wide run, or the core's count step, found red, while it stays
  * red: the newest red run, the last green commit to search from, its first
  * failing names (a count red's rows with their change), and the command
- * that searches it. `news` moves only when a name appears that the previous
- * red run did not show: a watcher wakes on it alone.
+ * that searches it. `seen` holds every name its red runs have shown, and
+ * `news` moves only when a name outside it appears: a watcher wakes on it alone.
  */
-export type Red = { step: string; at: string; run: string; green: string | null; failing: string[]; count: number; rows?: string[]; news: string; command: string };
+export type Red = { step: string; at: string; run: string; green: string | null; failing: string[]; count: number; rows?: string[];
+  seen: string[]; news: string; command: string };
 
 /**
  * A core search can suspend a wide search and restore it with its receipts on completion.
@@ -572,19 +579,31 @@ export function writeState(file: string, state: State, requests: "ask" | "answer
     if (state.task_history_since) state.tasks = state.tasks.filter(task => !task.answer || task.answer.at >= state.task_history_since!);
     if (requests === "answer") {
       const answered = new Map(state.bisects?.map(request => [request.key, request]));
-      state.bisects = current.bisects?.map(request => answered.get(request.key) ?? request);
+      // An answered request goes with the task history of the same age.
+      state.bisects = current.bisects?.map(request => answered.get(request.key) ?? request)
+        .filter(request => !request.at || !state.task_history_since || request.at >= state.task_history_since);
     }
     durableRecord(file,state);
   });
 }
 
-/** bisect.ts's request: asking again for the same steps, green and red returns the one already asked. */
+/**
+ * bisect.ts's request: asking again for the same steps, green and red
+ * returns the one already asked. Asking with --revert adds the revert to it,
+ * and a search that could not measure is tried again.
+ */
 export function askBisect(file: string, ask: Pick<BisectRequest, "steps" | "green" | "red" | "revert">, now: Date): BisectRequest {
   const steps = [...new Set(ask.steps)].sort();
   const key = createHash("sha256").update(JSON.stringify([steps, ask.green, ask.red])).digest("hex").slice(0, 12);
   return withStateWrite(file, STATE_VERSION, () => {
     const state = readState(file, true), known = state.bisects?.find(request => request.key === key);
-    if (known) return known;
+    if (known) {
+      const retry = known.result?.startsWith("could not measure") === true, upgrade = ask.revert === true && !known.revert;
+      if (retry) { delete known.result; delete known.at; }
+      if (upgrade) known.revert = true;
+      if (retry || upgrade) writeState(file, state, "ask");
+      return known;
+    }
     const request: BisectRequest = { ...ask, key, steps, asked: now.toISOString() };
     (state.bisects ??= []).push(request);
     writeState(file, state, "ask");

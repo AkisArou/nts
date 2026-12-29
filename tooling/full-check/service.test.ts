@@ -49,7 +49,7 @@ import {createRecorder, RECORDING_SUPERSEDED} from "../records/recorder-core.ts"
 import {RECORD_FAMILIES, recordsCheckpoint} from "../records/record-pending.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, scopedRevertPaths, type Gh} from "./revert.ts";
-import {askBisect, emptyState, probeKey, readCount, readState, withdrawBisect, writeState, newTask, type CountRecord, type Part, type RunRecord, type State} from "./state.ts";
+import {askBisect, emptyState, probeKey, readCount, readState, retainTaskHistory, withdrawBisect, writeState, newTask, type CountRecord, type Part, type RunRecord, type State} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName, UNIT_SLICE, unitText} from "./unit.ts";
 import {rebaseOnto} from "../landing/git.ts";
 import {Pool, pruneLines} from "../landing/pool.ts";
@@ -2095,7 +2095,50 @@ test("a requested search is one request however often it is asked, names its cul
   const revert = state.culprits[0]!.revertCommit!;
   assert.equal(repo.git.run(["rev-parse", `${revert}^`]), d, "the revert is made on main");
   assert.deepEqual(fx.submitted, [{ commit: revert, first: true }]);
-  assert.match(ask().result ?? "", new RegExp(`^culprit ${b}`), "asking again prints the answer");
+  assert.equal(state.bisects?.[0]?.reverted, `reverted on main ${d.slice(0, 12)}`);
+  assert.equal(ask().result, `culprit ${b}`, "asking again prints the answer");
+});
+
+test("asking again with --revert reverts the culprit already found, without a new search", async t => {
+  const { repo, fx, b, ask, wideProbes } = await wideRedLine(t);
+  ask();
+  await cycle(fx);
+  assert.equal(readState(repo.layout.state).bisects?.[0]?.result, `culprit ${b}`);
+  assert.deepEqual(fx.submitted, [], "a request without --revert reverts nothing");
+  const searched = wideProbes().length;
+  assert.equal(ask(true).revert, true, "the request takes the revert on");
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.deepEqual(state.culprits.map(c => c.commit), [b]);
+  assert.equal(fx.submitted.length, 1);
+  assert.equal(wideProbes().length, searched, "the proved culprit is reverted as it was found");
+});
+
+test("a request that could not measure is tried again when asked again; a found answer stays", async t => {
+  const { repo, fx, b, ask } = await wideRedLine(t);
+  repo.commit({ "HELD/integrity": "" }, "e: integrity cannot be measured");
+  await cycle(fx);
+  const request = ask();
+  await cycle(fx);
+  assert.match(readState(repo.layout.state).bisects?.[0]?.result ?? "", /^could not measure: /);
+  repo.commit({ "HELD/integrity": null }, "f: integrity measures again");
+  await cycle(fx);
+  assert.equal(ask().result, undefined, "asking again starts a new attempt");
+  await cycle(fx);
+  assert.equal(readState(repo.layout.state).bisects?.[0]?.result, `culprit ${b}`);
+  assert.equal(ask().key, request.key);
+  assert.equal(ask().result, `culprit ${b}`, "a culprit is not searched again");
+});
+
+test("an answered request goes with the task history of its age; an open one stays", async t => {
+  const { repo, fx, good, a, ask } = await wideRedLine(t);
+  ask();
+  await cycle(fx);
+  const open = askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: a }, new Date());
+  const state = readState(repo.layout.state);
+  retainTaskHistory(state, new Date(Date.parse(state.bisects![0]!.at!) + 400 * 24 * 3_600_000));
+  writeState(repo.layout.state, state);
+  assert.deepEqual(readState(repo.layout.state).bisects?.map(request => request.key), [open.key]);
 });
 
 test("a requested search ends with a named result when the red commit passes or the green one fails", async t => {
@@ -2161,13 +2204,17 @@ test("a red wide step is noted with the search that finds it, kept in place whil
   const note = (commit: string, ...names: string[]) => (noteReds(fx, state, "wide", run(commit, ...names), ["integrity", "interop"]), state.reds);
   const [first] = note("a".repeat(40), "x", "y")!;
   assert.deepEqual(first, { step: "integrity", at: "a".repeat(40), run: join(repo.layout.runs, "wide-1"), green: "0".repeat(40),
-    failing: [JSON.stringify(["listing", "x"]), JSON.stringify(["listing", "y"])], count: 2, news: "2026-12-29T00:00:00.000Z",
+    failing: [JSON.stringify(["listing", "x"]), JSON.stringify(["listing", "y"])], count: 2,
+    seen: [JSON.stringify(["listing", "x"]), JSON.stringify(["listing", "y"])], news: "2026-12-29T00:00:00.000Z",
     command: `node tooling/full-check/bisect.ts --step integrity --green ${"0".repeat(40)} --red ${"a".repeat(40)}` });
-  const news = first!.news, fewer = note("b".repeat(40), "x")!;
+  const news = first!.news;
+  rmSync(join(repo.layout.runs, "wide-1"), { recursive: true });
+  const fewer = note("b".repeat(40), "x")!;
   assert.equal(fewer.length, 1, "updated in place");
   assert.equal(fewer[0]!.news, news, "a name gone wakes nobody");
   assert.equal(fewer[0]!.at, "b".repeat(40));
   assert.match(fewer[0]!.command, new RegExp(`--green ${"0".repeat(40)} `), "the search still starts from the last green commit");
+  assert.equal(note("c".repeat(40), "x", "y")![0]!.news, news, "a name seen before, its run gone, wakes nobody");
   assert.notEqual(note("c".repeat(40), "x", "z")![0]!.news, news, "a new name wakes the watcher");
   assert.deepEqual(note("d".repeat(40)), [], "a green run of the step clears it");
 });

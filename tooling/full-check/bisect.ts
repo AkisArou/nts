@@ -70,6 +70,8 @@ runAsCommand(import.meta.url, async () => {
   if (!steps.length || !good || !bad || !main) throw Error("usage: bisect.ts --step <step>... --green <commit> --red <commit> [--revert] | --withdraw <key>");
   if (!git.isAncestor(good, bad) || !onFirstParent(git, bad, main)) throw Error(`${red} is not on main's first parents after ${green}`);
   const request = askBisect(file, { steps, green: good, red: bad, ...(revert ? { revert } : {}) }, new Date());
-  console.log(`${request.key}: ${request.steps.join(", ")} from ${good.slice(0, 12)} to ${bad.slice(0, 12)}${request.revert ? ", reverting a culprit" : ""}: ${request.result ?? "waiting for the full check"}`);
+  const answer = !request.result ? "waiting for the full check" : request.revert && request.finding && !request.reverted
+    ? `${request.result}; its revert waits for the full check` : [request.result, request.reverted].filter(Boolean).join("; ");
+  console.log(`${request.key}: ${request.steps.join(", ")} from ${good.slice(0, 12)} to ${bad.slice(0, 12)}${request.revert ? ", reverting a culprit" : ""}: ${answer}`);
   return 0;
 });

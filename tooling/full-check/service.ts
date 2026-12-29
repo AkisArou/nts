@@ -60,7 +60,7 @@ import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, nightlyMayStart, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, WIDE_OFF, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type BisectRequest, type Red, type ToolingCoverage, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, bisectDue, type BisectRequest, type Red, type ToolingCoverage, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -252,7 +252,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
       }
     }
     if (search.request) {
-      const request = state.bisects?.find(request => request.key === search.request && !request.result);
+      const request = state.bisects?.find(request => request.key === search.request && bisectDue(request));
       if (request) await runBisect(fx, state, request);
       else { delete state.searching; writeState(fx.layout.state, state); }
       return "wide";
@@ -338,7 +338,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
     if (part === "wide" && (benchmark || wideOff)) continue;
     if (await retryCulprit(fx, state, part, now)) return part;
   }
-  const request = benchmark ? undefined : state.bisects?.find(request => !request.result);
+  const request = benchmark ? undefined : state.bisects?.find(bisectDue);
   if (request) {
     await runBisect(fx, state, request);
     return "wide";
@@ -932,6 +932,7 @@ function recordCulpritSearch(fx: Effects, state: State, search: Searching | unde
  * it always ends with a named result.
  */
 async function runBisect(fx: Effects, state: State, request: BisectRequest): Promise<void> {
+  beforeWideMeasurement(fx, state);
   await reconcileCulpritReverts(fx, state);
   const search = state.searching?.request === request.key ? state.searching : openSearch(fx, state,
     { part: "wide", request: request.key, commit: request.red, run: "", probes: {}, start: fx.git.commit("refs/heads/main") ?? request.red });
@@ -941,33 +942,36 @@ async function runBisect(fx: Effects, state: State, request: BisectRequest): Pro
     if (!readState(fx.layout.state).bisects?.some(asked => asked.key === request.key)) throw new SearchYield(`the search ${request.key} was withdrawn`);
     return probes.measure(base, reverts, steps, fresh, undefined, tooling, blockers);
   };
-  let result: SearchResult;
-  try {
-    result = await bisect({ good: green, red, steps, pending: [], start: search.start! }, measure,
-      { git: fx.git, reaches: fx.reaches, reach: (base, commits) => fx.reachEach(base, commits.at(-1)!, commits) });
-  } catch (error) {
-    if (error instanceof SearchYield || error instanceof ControllerRestart || error instanceof WideBenchmarkWait) throw error;
-    result = { kind: "held", reason: message(error), probes: [] };
+  if (!request.result) {
+    let result: SearchResult;
+    try {
+      result = await bisect({ good: green, red, steps, pending: [], start: search.start! }, measure,
+        { git: fx.git, reaches: fx.reaches, reach: (base, commits) => fx.reachEach(base, commits.at(-1)!, commits) });
+    } catch (error) {
+      if (error instanceof SearchYield || error instanceof ControllerRestart || error instanceof WideBenchmarkWait) throw error;
+      result = { kind: "held", reason: message(error), probes: [] };
+    }
+    const greenFails = result.probes.some(p => p.base === green && !p.reverts.length && p.verdict === "red");
+    request.result = result.kind === "culprit" ? `culprit ${result.commit}`
+      : result.kind === "flaky" || result.kind === "explained" ? `not reproduced: ${short(red)} passes`
+      : result.kind === "fixed-forward" ? `not reproduced: main ${short(result.commit)} passes`
+      : greenFails ? `not reproduced: ${short(green)} fails` : `could not measure: ${"reason" in result ? result.reason
+      : `one of ${result.commits.map(short).join(" ")}`}`;
+    if (result.kind === "culprit" && result.main) request.finding = { part: "wide", culprit: result.commit, subject: fx.git.subject(result.commit),
+      steps: result.failed, run: result.proof.red.run, tip: red, good: green, candidates: result.range?.candidates ?? 0,
+      probes: result.probes.map(p => p.run).filter(Boolean), main: result.main };
   }
-  const greenFails = result.probes.some(p => p.base === green && !p.reverts.length && p.verdict === "red");
-  request.result = result.kind === "culprit" ? `culprit ${result.commit}`
-    : result.kind === "flaky" || result.kind === "explained" ? `not reproduced: ${short(red)} passes`
-    : result.kind === "fixed-forward" ? `not reproduced: main ${short(result.commit)} passes`
-    : greenFails ? `not reproduced: ${short(green)} fails` : `could not measure: ${"reason" in result ? result.reason
-    : `one of ${result.commits.map(short).join(" ")}`}`;
-  const main = fx.git.commit("refs/heads/main");
-  if (request.revert && result.kind === "culprit" && result.main && main) {
-    // Main measured red at the start; a newer main is measured again, and a green one has fixed it.
-    const fixed = main !== search.start && (await measure(main, [], result.failed, true)).verdict === "green";
-    const deferred = fixed ? { reason: `fixed at main ${short(main)}` } : prepareRevert(fx, state, { part: "wide", culprit: result.commit,
-      subject: fx.git.subject(result.commit), steps: result.failed, run: result.proof.red.run, tip: red, good: green,
-      candidates: result.range?.candidates ?? 0, probes: result.probes.map(p => p.run).filter(Boolean), main: result.main });
-    if (deferred) request.result += `; not reverted: ${deferred.reason}`;
+  const { finding } = request, main = fx.git.commit("refs/heads/main");
+  if (request.revert && finding && request.reverted === undefined && main) {
+    // Main measured red when the search started; a newer main is measured again, and a green one has fixed it.
+    const fixed = main !== finding.main.commit && (await measure(main, [], finding.steps, true)).verdict === "green";
+    const deferred = fixed ? { reason: `fixed at main ${short(main)}` } : prepareRevert(fx, state, finding);
+    request.reverted = deferred ? `not reverted: ${deferred.reason}` : `reverted on main ${short(main)}`;
   }
   request.at = fx.now().toISOString();
   if (state.searching === search) delete state.searching;
   writeState(fx.layout.state, state);
-  fx.log(`requested search ${request.key} (${steps.join(", ")} from ${short(green)} to ${short(red)}): ${request.result}`);
+  fx.log(`requested search ${request.key} (${steps.join(", ")} from ${short(green)} to ${short(red)}): ${request.result}${request.reverted ? `; ${request.reverted}` : ""}`);
   await followCulpritAction(fx, state);
 }
 
@@ -979,10 +983,11 @@ export function noteReds(fx: Pick<Effects, "layout" | "now">, state: State, part
   const reds = (state.reds ?? []).filter(red => !watched.includes(red.step) || record.failed.includes(red.step));
   for (const step of record.failed.filter(step => watched.includes(step))) {
     const failing = names(record.run, step), red = reds.find(one => one.step === step);
-    const before = new Set(red ? names(red.run, step) : []), green = red?.green ?? state[part].last_green?.commit ?? null;
+    const seen = new Set(red?.seen), green = red?.green ?? state[part].last_green?.commit ?? null;
     const entry: Red = { step, at: record.commit, run: record.run, green, failing: failing.slice(0, 10), count: failing.length,
       ...(step === NATIVE_COUNTS ? { rows: counted(record.run).slice(0, 10).map(line => `${line.path} ${line.text}`) } : {}),
-      news: red && failing.every(name => before.has(name)) ? red.news : fx.now().toISOString(),
+      seen: [...new Set([...seen, ...failing])].sort(),
+      news: red && failing.every(name => seen.has(name)) ? red.news : fx.now().toISOString(),
       command: green ? `node tooling/full-check/bisect.ts --step ${step} --green ${green} --red ${record.commit}` : "no green run to search from" };
     if (red) Object.assign(red, entry); else reds.push(entry);
   }
