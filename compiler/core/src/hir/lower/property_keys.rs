@@ -927,7 +927,9 @@ impl FuncBuilder<'_> {
             .flatten()
     }
 
-    /// Which class a brand check belongs to, or `None` for an ordinary key.
+    /// Which class a brand check belongs to, or `None` for an ordinary key:
+    /// the innermost enclosing class that declares the name, as for an access
+    /// ([`Self::private_declaration_at`]).
     ///
     /// Refused rather than answered when a private name has no enclosing class:
     /// that cannot parse, and guessing would be a silent wrong receiver test.
@@ -939,7 +941,11 @@ impl FuncBuilder<'_> {
         if !is_private {
             return Ok(None);
         }
-        match self.enclosing_class_instance(lhs) {
+        let declaring = self
+            .private_name_key(lhs)
+            .and_then(|name| self.private_declaration_at(lhs, &name))
+            .and_then(|(class, _)| self.declared_instance_type(class));
+        match declaring.or_else(|| self.enclosing_class_instance(lhs)) {
             // The declaration has no layout for the backend's class test.
             // #1605 gives all instantiations the declaration's private brand.
             Some(owner) if is_a_generic_declaration(self.snapshot, owner) => Err(self.unsupported(

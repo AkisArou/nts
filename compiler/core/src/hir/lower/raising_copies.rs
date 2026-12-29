@@ -97,6 +97,7 @@ pub(super) fn raising_member_slots(
     probe.throwing = &naming.throwing;
     probe.printers = naming.printers.clone();
     probe.iterators = naming.iterators.clone();
+    probe.brands = naming.brands.clone();
     probe.initialization = naming.initialization.clone();
 
     let mut selection = RaisingSelection::default();

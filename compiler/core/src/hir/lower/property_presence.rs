@@ -839,7 +839,7 @@ impl FuncBuilder<'_> {
         // the name is in scope. Subclasses stay: `Derived extends Holder` does
         // carry `#list`, and node agrees.
         if let Some(owner) = owner {
-            declaring.retain(|ty| *ty == owner || self.descends_from(*ty, owner));
+            self.carrying_the_brand(owner, &mut declaring);
             // Refused rather than folded to `false`. For a public key an empty
             // set is the honest answer -- nothing declares it. A private name is
             // always declared by the class it is written in, so an empty set

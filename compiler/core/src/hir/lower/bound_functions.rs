@@ -648,6 +648,33 @@ impl FuncBuilder<'_> {
                 "a function used as a value whose parameters are not plain names",
             ));
         }
+        // **`self.returns` is what a raise path returns a zero of**, and a
+        // wrapper has no `return` of its own to set it: the raise test after
+        // its call, and a `this` its entry proves (`receive_this`, which can
+        // throw a brand check's `TypeError`), each emitted `Return(None)` at
+        // the wrapper's type -- `ReturnType { func: "Closure364#call@raises",
+        // expected: Float { bits: 64 }, found: None }`, 111 invalid-HIR modules
+        // across the corpora from one unset field. Saved and restored, because
+        // closures nest.
+        let outer = std::mem::replace(&mut self.returns, return_type.clone());
+        let forwarded = self.forward_wrapped(id, info, (this_argument, forwarded), &return_type);
+        self.returns = outer;
+        let call = forwarded?;
+        let carried = (!matches!(return_type, HirType::Void)).then_some(call);
+        self.terminate(Terminator::Return(carried));
+        Ok(self.finish(name, params, return_type, origin, false))
+    }
+
+    /// A wrapper's one call, with its raise carried: see
+    /// [`Self::lower_wrapper_body`].
+    fn forward_wrapped(
+        &mut self,
+        id: NodeId,
+        info: &ClosureInfo,
+        (this_argument, forwarded): (Option<ValueId>, Vec<ValueId>),
+        return_type: &HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
         let (callee, args) = self.wrapped_call(id, info, this_argument, forwarded)?;
         // **A wrapper has to carry its callee's raise too, and nothing did it.**
         // Its body is one call *built* here rather than lowered from source, so
@@ -673,22 +700,9 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         if names_a_raising_copy {
-            // **`self.returns` is what the raise path returns a zero of**, and the
-            // wrapper path never set it: the non-wrapper body below saves and
-            // restores it, because a wrapper had no `return` of its own to type.
-            // Without this the test's no-handler branch took whatever the last body
-            // left there and emitted `Return(None)` at a `double` --
-            // `ReturnType { func: "Closure364#call@raises", expected: Float { bits:
-            // 64 }, found: None }`, 111 invalid-HIR modules across the corpora from
-            // one unset field. Saved and restored on the same terms, because
-            // closures nest.
-            let outer = std::mem::replace(&mut self.returns, return_type.clone());
             self.emit_the_raise_test(&origin);
-            self.returns = outer;
         }
-        let carried = (!matches!(return_type, HirType::Void)).then_some(call);
-        self.terminate(Terminator::Return(carried));
-        Ok(self.finish(name, params, return_type, origin, false))
+        Ok(call)
     }
 
     /// The callee a wrapper's forwarding call names inside a **raising** variant:

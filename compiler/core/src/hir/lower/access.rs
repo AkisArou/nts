@@ -20,10 +20,26 @@ pub(super) struct Pending {
     raw: Option<(NodeId, ValueId)>,
 }
 
+/// What an access checks of its receiver once its operands have run: that it
+/// is present, where its type lets it be absent, and that it carries a private
+/// name's brand, where [`super::brand_checks::Plan`] says it may not.
 #[derive(Debug, Clone)]
 pub(super) struct Guard {
+    presence: Option<Presence>,
+    brand: Option<Brand>,
+}
+
+#[derive(Debug, Clone)]
+struct Presence {
     absent: ValueId,
     null: ValueId,
+}
+
+#[derive(Debug, Clone)]
+struct Brand {
+    access: NodeId,
+    receiver: ValueId,
+    check: super::brand_checks::Check,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +171,25 @@ pub(super) fn receiver(
     builder: &mut FuncBuilder<'_>,
     node: NodeId,
 ) -> Result<(ValueId, Option<Guard>), Diagnostic> {
+    let (value, presence) = present_receiver(builder, node)?;
+    let brand = builder
+        .syntactic_parent(node)
+        .and_then(|access| Some((access, builder.brands.check_at(access)?.clone())))
+        .map(|(access, check)| Brand {
+            access,
+            receiver: value,
+            check,
+        });
+    Ok((
+        value,
+        (presence.is_some() || brand.is_some()).then_some(Guard { presence, brand }),
+    ))
+}
+
+fn present_receiver(
+    builder: &mut FuncBuilder<'_>,
+    node: NodeId,
+) -> Result<(ValueId, Option<Presence>), Diagnostic> {
     if !nullable(builder, node) {
         return Ok((builder.lower_expression(node)?, None));
     }
@@ -191,7 +226,7 @@ pub(super) fn receiver(
             .is_some_and(|absent| absent.contains(&tags::NULL));
         builder.push(OpKind::ConstBool(null), HirType::Bool, origin)
     };
-    Ok((value, Some(Guard { absent, null })))
+    Ok((value, Some(Presence { absent, null })))
 }
 
 pub(super) fn protect(place: Place, guard: Option<Guard>, key: Key) -> Place {
@@ -208,6 +243,9 @@ pub(super) fn protect(place: Place, guard: Option<Guard>, key: Key) -> Place {
 /// Computed record membership never treats a null table as an empty object.
 /// The absent branch needs its own `TypeError` protocol in a later slice.
 pub(super) fn require_record_membership(builder: &mut FuncBuilder<'_>, at: NodeId, guard: &Guard) {
+    let Some(guard) = &guard.presence else {
+        return;
+    };
     let rejected = builder.new_block();
     let accepted = builder.new_block();
     builder.terminate(Terminator::Branch {
@@ -238,6 +276,9 @@ pub(super) fn require_delete(
     at: NodeId,
     guard: &Guard,
 ) -> Result<(), Diagnostic> {
+    let Some(guard) = &guard.presence else {
+        return Ok(());
+    };
     let rejected = builder.new_block();
     let accepted = builder.new_block();
     builder.terminate(Terminator::Branch {
@@ -263,6 +304,22 @@ pub(super) fn require(
     builder: &mut FuncBuilder<'_>,
     at: NodeId,
     guard: &Guard,
+    key: &Key,
+    write: bool,
+) -> Result<(), Diagnostic> {
+    if let Some(presence) = &guard.presence {
+        require_presence(builder, at, presence, key, write)?;
+    }
+    if let Some(brand) = &guard.brand {
+        builder.require_brand(brand.access, brand.receiver, &brand.check, write)?;
+    }
+    Ok(())
+}
+
+fn require_presence(
+    builder: &mut FuncBuilder<'_>,
+    at: NodeId,
+    guard: &Presence,
     key: &Key,
     write: bool,
 ) -> Result<(), Diagnostic> {

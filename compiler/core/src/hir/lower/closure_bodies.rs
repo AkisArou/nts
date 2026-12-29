@@ -838,10 +838,6 @@ impl FuncBuilder<'_> {
         }
 
         self.start_bound_body(id)?;
-        // **The body's `this` is the call's**, proven at the declared type.
-        if !authored_entry && let Some(this_argument) = this_argument {
-            self.this = Some(self.receive_this(id, this_argument)?);
-        }
 
         // `x => x * 2` and `x => { return x * 2; }` are the same function, and
         // the first is much the more common. The body is the last child either
@@ -858,9 +854,8 @@ impl FuncBuilder<'_> {
         // closure returning an array, inside a void function, dropped it.
         //
         // Saved and restored rather than assigned, because closures nest.
-        let enclosing = std::mem::replace(&mut self.returns, return_type.clone());
-        let elements = self.written_tuple_return(id);
-        let enclosing_elements = std::mem::replace(&mut self.return_elements, elements);
+        let (enclosing, enclosing_elements) =
+            self.enter_closure_body(id, &return_type, this_argument.filter(|_| !authored_entry))?;
         let lowered = if self.kind_of(body) == Some(syntax::BLOCK) {
             let outcome = self.lower_block(body);
             if outcome.is_ok() {
@@ -941,6 +936,32 @@ impl FuncBuilder<'_> {
         func.result_absent = self.result_absent(id);
         func.written_return_elements = self.written_tuple_return(id);
         Ok(func)
+    }
+
+    /// Gives a closure's body its own return state, handing back the
+    /// enclosing one, and then its `this`: the call's, proven at the declared
+    /// type. In that order, because a brand check's throw on the way in reads
+    /// `returns`; a refusal puts the enclosing state back.
+    fn enter_closure_body(
+        &mut self,
+        id: NodeId,
+        return_type: &HirType,
+        this_argument: Option<ValueId>,
+    ) -> Result<(HirType, Vec<Option<crate::hir::native::Scalar>>), Diagnostic> {
+        let enclosing = std::mem::replace(&mut self.returns, return_type.clone());
+        let elements = self.written_tuple_return(id);
+        let enclosing_elements = std::mem::replace(&mut self.return_elements, elements);
+        if let Some(this_argument) = this_argument {
+            match self.receive_this(id, this_argument) {
+                Ok(this) => self.this = Some(this),
+                Err(error) => {
+                    self.returns = enclosing;
+                    self.return_elements = enclosing_elements;
+                    return Err(error);
+                }
+            }
+        }
+        Ok((enclosing, enclosing_elements))
     }
 
     /// A closure whose body the compiler makes rather than the program

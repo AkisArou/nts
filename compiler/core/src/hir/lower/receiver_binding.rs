@@ -522,7 +522,10 @@ impl FuncBuilder<'_> {
     ///   fails the program **stops, by name**, rather than throwing a
     ///   `TypeError` JavaScript would not: TypeScript's object types are
     ///   structural, so `bump.call({ count: 0 }, 1)` type-checks and runs in
-    ///   node, and this compiler cannot read an object at a layout it is not;
+    ///   node, and this compiler cannot read an object at a layout it is not.
+    ///   Where the body's first effect is a private-name access on `this`
+    ///   that the failed test decides, it throws that access's `TypeError`
+    ///   instead (`FuncBuilder::brand_failure_on_entry`);
     /// - anything else (a union, a primitive) has no such test, and is refused
     ///   by name.
     ///
@@ -561,6 +564,18 @@ impl FuncBuilder<'_> {
                 ));
             }
         };
+        // A brand check reads this `this` only where the plan foresaw it
+        // arriving from another object (`brand_checks`).
+        if !self.brands.foresees(self, class) {
+            return Err(self.unsupported(
+                id,
+                &format!(
+                    "a `function` whose `this` is {}, reached where no private brand check \
+                     was planned",
+                    describe(self.snapshot, declared)
+                ),
+            ));
+        }
         let origin = self.origin(id);
         let classes = self.classes_under(class);
         let is = self.push(
@@ -583,19 +598,23 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(refused);
-        let what = self.push(
-            OpKind::ConstString(
-                format!(
-                    "a `function` called with a `this` that is not {named}, which its body is \
-                 read at"
-                )
-                .into(),
-            ),
-            HirType::Managed(ManagedType::String),
-            origin.clone(),
-        );
-        self.runtime_call("nts_refused", vec![what], HirType::Void, origin.clone());
-        self.terminate(Terminator::Unreachable);
+        if let Some(message) = self.brand_failure_on_entry(id, class) {
+            self.throw_provided_error(id, "TypeError", &message)?;
+        } else {
+            let what = self.push(
+                OpKind::ConstString(
+                    format!(
+                        "a `function` called with a `this` that is not {named}, which its body \
+                         is read at"
+                    )
+                    .into(),
+                ),
+                HirType::Managed(ManagedType::String),
+                origin.clone(),
+            );
+            self.runtime_call("nts_refused", vec![what], HirType::Void, origin.clone());
+            self.terminate(Terminator::Unreachable);
+        }
         self.switch_to(carry_on);
         Ok(self.push(
             OpKind::unerase(this),

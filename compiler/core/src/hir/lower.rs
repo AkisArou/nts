@@ -296,6 +296,9 @@ impl FuncBuilder<'_> {
             .indexed_absence
             .extend(self.arrivals.indexed_absence.drain());
         arrivals
+            .brand_tests
+            .extend(self.arrivals.brand_tests.drain());
+        arrivals
             .cut_replay_facts
             .extend(self.arrivals.cut_replay_facts.drain());
     }
@@ -309,6 +312,9 @@ impl FuncBuilder<'_> {
         }
         if let Some(values) = self.arrivals.indexed_absence.remove(from) {
             self.arrivals.indexed_absence.insert(to.to_owned(), values);
+        }
+        if let Some(values) = self.arrivals.brand_tests.remove(from) {
+            self.arrivals.brand_tests.insert(to.to_owned(), values);
         }
         if let Some(facts) = self.arrivals.cut_replay_facts.remove(from) {
             self.arrivals.cut_replay_facts.insert(to.to_owned(), facts);
@@ -336,6 +342,9 @@ pub struct Arrivals {
     /// Values tested for undefined before representation-based folding.
     indexed_absence: rustc_hash::FxHashMap<String, Vec<ValueId>>,
     pending_indexed_absence: Vec<ValueId>,
+    /// Private-member brand tests, by function, for [`brand_checks::settle`].
+    brand_tests: rustc_hash::FxHashMap<String, Vec<ValueId>>,
+    pending_brand_tests: Vec<ValueId>,
     /// Conversions elided by ordinary lowering and synthetic raising exits.
     cut_replay_facts: rustc_hash::FxHashMap<String, module_cut_writes::ReplayFacts>,
     pending_cut_replay_facts: module_cut_writes::ReplayFacts,
@@ -560,6 +569,9 @@ pub const MODULE_INIT: &str = "module#init";
 struct Naming {
     printers: std::rc::Rc<printed::Plan>,
     iterators: std::rc::Rc<iterator_calls::Plan>,
+    /// Which private-member accesses test their receiver's brand. See
+    /// [`brand_checks`].
+    brands: std::rc::Rc<brand_checks::Plan>,
     parameter_entries: std::rc::Rc<rustc_hash::FxHashSet<NodeId>>,
     initialization: std::rc::Rc<initialization::Analysis>,
     /// Which declarations a [raising copy](FuncBuilder::raises) is emitted for.
@@ -758,6 +770,8 @@ fn naming(
     probe.printers = std::rc::Rc::new(printed::Plan::new(&probe));
     let generators = generator_indices(snapshot);
     probe.iterators = std::rc::Rc::new(iterator_calls::Plan::new(&probe, &generators));
+    // Before raising reachability, which asks it which accesses can throw.
+    probe.brands = std::rc::Rc::new(brand_checks::Plan::new(&probe));
     let class_tokens = class_token_indices(snapshot);
     let written_order = written_field_orders(snapshot, &probe);
 
@@ -765,6 +779,7 @@ fn naming(
     let mut naming = Naming {
         printers: probe.printers.clone(),
         iterators: probe.iterators.clone(),
+        brands: probe.brands.clone(),
         parameter_entries: probe.closures.parameter_entries(),
         initialization: probe.initialization.clone(),
         qualified,
@@ -1008,6 +1023,7 @@ impl Shared {
 fn wire_naming<'a>(builder: &mut FuncBuilder<'a>, naming: &'a Naming) {
     builder.printers = naming.printers.clone();
     builder.iterators = naming.iterators.clone();
+    builder.brands = naming.brands.clone();
     builder.initialization = naming.initialization.clone();
     builder.qualified = &naming.qualified;
     builder.generators = &naming.generators;
@@ -1499,6 +1515,7 @@ pub fn lower_within(
         .extend(hierarchy.cast_faces.iter().copied());
     canonicalize_objects(&mut lowered.program);
     expand_layout_tests(&mut lowered.program);
+    brand_checks::settle(&mut lowered.program, &lowered.arrivals.brand_tests);
     printed::decide(
         snapshot,
         hierarchy,
@@ -2023,6 +2040,9 @@ struct FuncBuilder<'a> {
     /// The descriptor's implicit call edges, shared with throwing analysis.
     printers: std::rc::Rc<printed::Plan>,
     iterators: std::rc::Rc<iterator_calls::Plan>,
+    /// Which private-member accesses test their receiver's brand. See
+    /// [`brand_checks`].
+    brands: std::rc::Rc<brand_checks::Plan>,
     /// The declarations a raising copy exists for. See [`raising_copies`](fn@raising_copies).
     raising: &'a rustc_hash::FxHashSet<NodeId>,
     /// For a `(root, member)` family whose raising slot was **withheld**: the member
@@ -2190,6 +2210,7 @@ impl<'a> FuncBuilder<'a> {
             throwing: &context.naming.throwing,
             printers: std::rc::Rc::default(),
             iterators: std::rc::Rc::default(),
+            brands: std::rc::Rc::default(),
             presence_keys: &context.naming.presence_keys,
             omitted_keys: &context.naming.omitted_keys,
             class_tokens: &context.naming.class_tokens,
@@ -2405,6 +2426,12 @@ impl<'a> FuncBuilder<'a> {
         exported: bool,
     ) -> Func {
         self.argument_sources.clear();
+        if !self.arrivals.pending_brand_tests.is_empty() {
+            self.arrivals.brand_tests.insert(
+                name.clone(),
+                std::mem::take(&mut self.arrivals.pending_brand_tests),
+            );
+        }
         if !self.arrivals.pending_indexed_absence.is_empty() {
             self.arrivals.indexed_absence.insert(
                 name.clone(),
@@ -2722,6 +2749,7 @@ mod binding_calls;
 mod body_entries;
 mod bound_functions;
 mod branch_values;
+mod brand_checks;
 mod buffers;
 mod built_literals;
 mod call_expression;
