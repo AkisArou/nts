@@ -345,6 +345,9 @@ pub fn support_files(needs: UnicodeNeeds) -> Vec<Support<'static>> {
 pub struct UnicodeNeeds {
     pub lower: bool,
     pub upper: bool,
+    /// The `az`/`tr`, `lt` and `el` rules a locale-sensitive conversion
+    /// applies, over the direction it converts in.
+    pub locale_case: bool,
     pub normalization: Normalization,
     /// `RegExp` sets generated from the UCD (`\p{…}`), printed into the
     /// program's own matcher tables: they link no runtime file, and owe only
@@ -368,12 +371,14 @@ impl UnicodeNeeds {
     pub const NONE: Self = Self {
         lower: false,
         upper: false,
+        locale_case: false,
         normalization: Normalization::None,
         regexp_sets: false,
     };
     pub const ALL: Self = Self {
         lower: true,
         upper: true,
+        locale_case: true,
         normalization: Normalization::Compatibility,
         regexp_sets: true,
     };
@@ -407,13 +412,14 @@ impl UnicodeNeeds {
         Self {
             lower: self.lower || other.lower,
             upper: self.upper || other.upper,
+            locale_case: self.locale_case || other.locale_case,
             normalization: self.normalization.max(other.normalization),
             regexp_sets: self.regexp_sets || other.regexp_sets,
         }
     }
 
     /// Every helper that reaches the tables, with what it needs of them.
-    const HELPERS: [(&'static str, Self); 10] = {
+    const HELPERS: [(&'static str, Self); 12] = {
         let lower = Self {
             lower: true,
             ..Self::NONE
@@ -435,6 +441,20 @@ impl UnicodeNeeds {
             ("nts_str_to_lower_case_changed", lower),
             ("nts_str_to_upper_case", upper),
             ("nts_str_to_upper_case_changed", upper),
+            (
+                "nts_str_to_locale_lower_case",
+                Self {
+                    locale_case: true,
+                    ..lower
+                },
+            ),
+            (
+                "nts_str_to_locale_upper_case",
+                Self {
+                    locale_case: true,
+                    ..upper
+                },
+            ),
             ("nts_str_normalize_nfc", canonical),
             ("nts_str_normalize_nfd", canonical),
             ("nts_str_normalization_form", canonical),

@@ -74,7 +74,7 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
                     "concat" | "endsWith" | "includes" | "indexOf" | "lastIndexOf" | "split"
                     | "startsWith" => "\"a\"",
                     "isWellFormed" | "toWellFormed" | "toLowerCase" | "toUpperCase" | "trim"
-                    | "trimEnd" | "trimStart" => "",
+                    | "trimEnd" | "trimStart" | "toLocaleLowerCase" | "toLocaleUpperCase" => "",
                     _ => panic!("missing string witness: {member}"),
                 };
                 return method("\"ab\"", member, args);

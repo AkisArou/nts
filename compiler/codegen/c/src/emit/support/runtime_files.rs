@@ -163,6 +163,10 @@ pub(crate) const TOPICS: &[(&str, &str)] = &[
         include_str!("../../../../../../runtime/c/nts_runtime_part_process_host.h"),
     ),
     (
+        "nts_runtime_part_locale.h",
+        include_str!("../../../../../../runtime/c/nts_runtime_part_locale.h"),
+    ),
+    (
         "nts_runtime_part_promises.h",
         include_str!("../../../../../../runtime/c/nts_runtime_part_promises.h"),
     ),

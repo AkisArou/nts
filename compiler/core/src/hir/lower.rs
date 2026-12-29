@@ -2792,6 +2792,7 @@ mod statement_branches;
 mod static_builtins;
 mod string_builtins;
 mod string_lengths;
+mod string_locale_case;
 mod string_normalize;
 mod string_positions;
 mod string_split;

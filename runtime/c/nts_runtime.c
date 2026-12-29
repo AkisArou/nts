@@ -213,6 +213,7 @@ NTS_RUNTIME_SYMBOLS_BEGIN
 #include "nts_runtime_part_checkpoint.h"
 #include "nts_runtime_part_stack.h"
 #include "nts_runtime_part_process_host.h"
+#include "nts_runtime_part_locale.h"
 #include "nts_runtime_part_promises.h"
 #include "nts_runtime_part_timers.h"
 #undef NTS_RUNTIME_ROOT

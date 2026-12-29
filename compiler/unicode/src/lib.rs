@@ -20,14 +20,22 @@
 //! Stage 3 adds normalization ([`normalization`]): the canonical and
 //! compatibility tries, their pools, and a reference `normalize` over the
 //! same tables that the run-time algorithm mirrors.
+//!
+//! Stage 4 adds what the locale case rules read ([`greek_letters`], the
+//! combining-class ranges and `Soft_Dotted`).
 
 mod folding;
+mod locale_case;
 pub mod normalization;
 mod properties;
 
 pub use folding::{
     Canonicalization, FoldRange, canonicalize, case_closure, case_orbit, fold_ranges, simple_fold,
     simple_fold_fixed_points,
+};
+pub use locale_case::{
+    COMBINING_ABOVE_RANGES, COMBINING_OTHER_RANGES, GREEK_BLOCKS, GREEK_LETTER, greek_letters,
+    soft_dotted_ranges,
 };
 pub use properties::{StringProperty, property_escape, string_property};
 

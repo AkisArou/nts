@@ -9,10 +9,11 @@
  * `examples/hello` from 81 KB to 162 KB, which is a doubling to carry tables
  * the program never reads.
  *
- * Case conversion is `toLowerCase` and `toUpperCase`. The locale forms are
- * deliberately absent rather than aliased: `toLocaleLowerCase` in Turkish is a
- * different answer for `I`, and answering it with the locale-independent
- * mapping would be wrong rather than approximate.
+ * Case conversion is `toLowerCase` and `toUpperCase`. The locale forms take
+ * the NTS_CASING_* of a language with rules of its own (nts_runtime.h):
+ * Azerbaijani and Turkish, Lithuanian, or Greek. Any other language converts by
+ * the default mappings, which NTS_CASING_ROOT also asks for; the compiler calls
+ * the default entries itself where it knows the language.
  *
  * Normalization is one entry per form, chosen by the compiler when the form is
  * a constant (only NFKC and NFKD carry the compatibility tables), and
@@ -37,6 +38,10 @@ NtsString *nts_str_to_upper_case(const NtsString *s);
  * or NULL when the caller can keep using its input. */
 NtsString *nts_str_to_lower_case_changed(const NtsString *s);
 NtsString *nts_str_to_upper_case_changed(const NtsString *s);
+
+/* Owned, and the argument itself, retained, when nothing changes. */
+NtsString *nts_str_to_locale_lower_case(const NtsString *s, double casing);
+NtsString *nts_str_to_locale_upper_case(const NtsString *s, double casing);
 
 NtsString *nts_str_normalize_nfc(const NtsString *s);
 NtsString *nts_str_normalize_nfd(const NtsString *s);

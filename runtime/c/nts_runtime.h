@@ -2878,6 +2878,23 @@ double nts_value_to_number(NtsValue value);
  * reaches the abort above and keeps `NTS_READS_ONLY`. */
 NTS_READS_ONLY double nts_value_to_number_explicit(NtsValue value);
 
+/* The languages whose letters change case by rules of their own, for
+ * `toLocaleLowerCase` and `toLocaleUpperCase` (nts_unicode.h): Azerbaijani and
+ * Turkish, Lithuanian, and Greek. NTS_CASING_ROOT is every other language, and
+ * the mappings `toLowerCase` and `toUpperCase` apply. */
+enum {
+  NTS_CASING_ROOT = 0,
+  NTS_CASING_TURKIC = 1,
+  NTS_CASING_LITHUANIAN = 2,
+  NTS_CASING_GREEK = 3
+};
+
+/* The casing of a locale's language: one of the above, or -1 for a tag that is
+ * not a well-formed one, which the lowering makes a RangeError. */
+NTS_READS_ONLY double nts_casing_of_locale(const NtsString *tag);
+/* The casing of the host's own locale, which an omitted one means. */
+double nts_casing_of_host(void);
+
 NtsString *nts_str_trim(const NtsString *s);
 /* `padStart` and `padEnd`. The pad is never empty here: an omitted one is the
  * single space the specification gives it, supplied by the lowering so that

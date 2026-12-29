@@ -518,12 +518,34 @@ fn main() {
     emit_direction(&mut out, "UPPER", &upper, &upper_shaped);
     emit_ranges(&mut out, "CASED_RANGES", &cased);
     emit_ranges(&mut out, "CASE_IGNORABLE_RANGES", &ignorable);
+    let ucd = normalization::Ucd::parse(&unicode_data);
+    // The combining classes the locale rules' contexts ask about: Above (230),
+    // which stops a scan with an answer, and every other nonzero class, which
+    // a scan passes over.
+    let marks = |keep: fn(u8) -> bool| {
+        properties::normalize(
+            ucd.ccc
+                .iter()
+                .filter(|&(_, &class)| keep(class))
+                .map(|(&cp, _)| (cp, cp))
+                .collect(),
+        )
+    };
+    emit_ranges(
+        &mut out,
+        "COMBINING_ABOVE_RANGES",
+        &marks(|class| class == 230),
+    );
+    emit_ranges(
+        &mut out,
+        "COMBINING_OTHER_RANGES",
+        &marks(|class| class != 230),
+    );
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let dest = out_dir.join("case_tables.rs");
     std::fs::write(&dest, out).unwrap_or_else(|e| panic!("cannot write {}: {e}", dest.display()));
 
-    let ucd = normalization::Ucd::parse(&unicode_data);
     let exclusions = normalization::parse_exclusions(&read_ucd("CompositionExclusions.txt"));
     let shaped = normalization::build(&ucd, &exclusions);
     let mut out = String::new();

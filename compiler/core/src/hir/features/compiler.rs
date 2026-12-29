@@ -309,6 +309,8 @@ const ROOTS: &[Root] = &[
             "split",
             "startsWith",
             "substring",
+            "toLocaleLowerCase",
+            "toLocaleUpperCase",
             "toLowerCase",
             "toUpperCase",
             "toWellFormed",
@@ -316,7 +318,7 @@ const ROOTS: &[Root] = &[
             "trimEnd",
             "trimStart",
         ],
-        limits: "Primitive strings; string separators and patterns, no RegExp or locale overloads; no boxed String construction.",
+        limits: "Primitive strings; string separators and patterns, no RegExp overloads; a locale is a string, undefined or an array of strings; no boxed String construction.",
     },
     Root {
         global: "Symbol",

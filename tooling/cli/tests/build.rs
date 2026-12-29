@@ -2464,6 +2464,77 @@ export default defineConfig({ products: { runner: app.cli({ entry: "./src/main.t
     );
 }
 
+/// `toLocaleLowerCase` and `toLocaleUpperCase` read the host's locale for an
+/// empty list and for nothing else, as V8 does; ECMA-402 would read it for an
+/// absent argument too. Each run names its own locale, so no answer is the
+/// machine's, and the control is a host whose language has no casing rules.
+#[test]
+fn the_host_locale_answers_only_an_empty_list() {
+    if !cfg!(target_os = "linux") || !available() || !jdk() {
+        skip("Linux, node, clang and a JDK");
+        return;
+    }
+    let project = fixture(
+        "build-host-locale",
+        r"
+import { defineConfig, app, target } from '@nts/config';
+const program = (on) => app({ kind: 'executable', entry: './src/main.ts', targets: [on] });
+export default defineConfig({ products: {
+  c: program(target.linux({ backend: 'c' })),
+  llvm: program(target.linux({ backend: 'llvm' })),
+  jvm: program(target.jvm({ release: 8 })),
+} });
+",
+    );
+    std::fs::write(
+        project.join("src/main.ts"),
+        r#"const none: string[] = [];
+console.log("absent " + "Ii".toLocaleLowerCase() + "Ii".toLocaleUpperCase());
+console.log("undefined " + "Ii".toLocaleLowerCase(undefined) + "Ii".toLocaleUpperCase(undefined));
+console.log("empty " + "Ii\u0307".toLocaleLowerCase(none) + "Ii\u0307\u03ac".toLocaleUpperCase(none));
+"#,
+    )
+    .expect("entry");
+    let run = build(&project, &[]);
+    assert!(run.ok, "{}{}", run.stdout, run.stderr);
+    let answers = |command: &mut Command, locale: &str| {
+        let ran = command.env("LC_ALL", locale).output().expect("a run");
+        assert!(ran.status.success(), "{locale}: {ran:?}");
+        String::from_utf8(ran.stdout).expect("UTF-8")
+    };
+    let mut answered = BTreeSet::new();
+    for language in ["tr", "lt", "el", "en"] {
+        let locale = format!("{language}.UTF-8");
+        let want = answers(
+            Command::new("node").arg(project.join("src/main.ts")),
+            &locale,
+        );
+        assert!(want.starts_with("absent iiII\nundefined iiII\n"), "{want}");
+        for product in ["c", "llvm"] {
+            let program = project.join(format!(".nts/build/{product}/linux-gnu-x86_64/{product}"));
+            assert_eq!(
+                answers(&mut Command::new(program), &locale),
+                want,
+                "{product} {locale}"
+            );
+        }
+        // The JVM finds its locale through the C library, which knows only
+        // the locales installed, so this one is named to it.
+        let mut java = nts_codegen_jvm::toolchain::command("java");
+        java.arg(format!("-Duser.language={language}"))
+            .arg("-Dfile.encoding=UTF-8")
+            .arg("-jar")
+            .arg(project.join(".nts/build/jvm/java-8/jvm.jar"));
+        assert_eq!(answers(&mut java, &locale), want, "jvm {locale}");
+        answered.insert(want);
+    }
+    assert_eq!(
+        answered.len(),
+        4,
+        "each language's rules show: {answered:?}"
+    );
+}
+
 /// Refusals need an explicit experimental build, on every shipping backend.
 #[test]
 fn a_refused_build_needs_an_explicit_partial_request() {

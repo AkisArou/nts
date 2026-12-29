@@ -110,6 +110,8 @@ pub(super) const MAKES_A_STRING: &[&str] = &[
     "nts_str_slice_into",
     "nts_str_substring",
     "nts_str_substring_into",
+    "nts_str_to_locale_lower_case",
+    "nts_str_to_locale_upper_case",
     "nts_str_to_lower_case",
     "nts_str_to_upper_case",
     "nts_str_trim",

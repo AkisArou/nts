@@ -1,7 +1,8 @@
 # Unicode and text data
 
 **Status:** decided (D1–D6 below). Stage 1, case mapping on C and LLVM, and
-stage 3, `normalize` on C, LLVM and the JVM, are built; the others are not.
+stage 3, `normalize` on C, LLVM and the JVM, and the locale case forms of
+stage 4 on the same three are built; the others are not.
 
 JavaScript needs Unicode knowledge in more places than it looks:
 `toLowerCase`/`toUpperCase`, `normalize`, RegExp's `i`, `u` and `v` flags and
@@ -32,14 +33,15 @@ file generated from QuickJS's `libunicode` (vendored under
 `runtime/ecmascript/third_party`, read only at build time) for the RegExp
 engine; the JDK's tables for case conversion on the JVM; and the checker's
 identifier tables in the frontend. Most other Unicode features are
-refused (`localeCompare`, the locale case forms, `Intl.Segmenter`).
+refused (`localeCompare`, `Intl.Segmenter`).
 
 Answers that are wrong today:
 
 | defect | backends | evidence |
 |---|---|---|
 | JDK 21 carries Unicode 15.0, so a Unicode 16 letter such as `Ɤ` does not lowercase | JVM | probe on JDK 21.0.5 |
-| the JDK mishandles Final_Sigma after a supplementary combining mark | JVM | a recorded test262 failure |
+| the JDK mishandles Final_Sigma after a supplementary combining mark, and after the iota subscript mark (U+0345) | JVM | a recorded test262 failure; `"ό\u0345Σ".toLowerCase()` |
+| the JDK keeps the combining dot of `ϳ` (U+03F3), a soft-dotted letter it does not know, in Lithuanian uppercase | JVM | `"ϳ\u0307".toLocaleUpperCase("lt")` |
 | the checker knows identifiers by Unicode 15.1, so a name starting with a Unicode 16 letter such as `Ɤ` is a syntax error (TS1127) that node accepts | every backend: it is the frontend's | a probe; upstream's tables, reported and not edited |
 
 `case-convert` is all ASCII and never reads a Unicode table, so it cannot
@@ -183,7 +185,11 @@ checker's lag recorded as known gaps.
 - **Behaviour before the tables:** what happens before a lookup must match V8
   too. `"I".toLocaleLowerCase({ 0: "tr", length: 1 })` is `"ı"` (an array-like
   locale list). `"I".toLocaleLowerCase(["en", "bad_tag"])` is `"i"` in node:
-  V8 reads only the first locale for casing. The Intl wrappers in
+  V8 reads only the first locale for casing. **An absent or `undefined` locale
+  is not the host's.** ECMA-402 reads the default locale for it, and for an
+  empty list. V8 reads it only for the list: on a Turkish host node answers
+  `"I".toLocaleLowerCase()` with `"i"` and `"I".toLocaleLowerCase([])` with
+  `"ı"`. nts answers as node does. The Intl wrappers in
   `runtime/ecmascript` (locale-list conversion, coercion and getter order,
   invalid tags, the default locale) are audited against node before they are
   bound.
@@ -216,7 +222,7 @@ on four backends, its fixtures with controls, and its test262 records.
 | 1. Case mapping (*built* on C and LLVM; the JVM's tables remain) | `compiler/unicode`; the C table emitter; rewritten case conversion with its exception records (expansions, context state, lone surrogates); the new "may return argument zero" contract in the memory passes; libunicode no longer emitted; JVM tables | `case-convert` stays ahead of node and Bun; the four new rows (`-unchanged` is ahead; `-latin1`, `-greek` and `-cjk` still lose) |
 | 2. RegExp data | character sets compiled for literal patterns; tables for dynamic ones; the 191 KB TypeScript data goes | `\p{L}` matching, case-insensitive Unicode matching, dynamic patterns |
 | 3. Normalization and URL hosts (`normalize` *built* on C, LLVM and the JVM; URL hosts remain) | `normalize`; URL hosts by the full UTS #46 processing the WHATWG URL standard specifies (nontransitional, with its bidi, joiner and hyphen settings, and Punycode validation), with the mapping data vendored; QuickJS leaves `runtime/c` | `normalize` on ASCII, Latin-1, Greek and mixed text; URL host conversion. Node rejects `a‍b.com` and `́a.com`, which today's approximation accepts |
-| 4. Locale case, graphemes, widths | `toLocale*Case` for `az`/`tr`, `lt`, `el`; grapheme segmentation; terminal widths | locale case, grapheme segmentation |
+| 4. Locale case (*built* on C, LLVM and the JVM), graphemes, widths | `toLocale*Case` for `az`/`tr`, `lt`, `el`; grapheme segmentation; terminal widths | locale case, grapheme segmentation |
 | 5. ICU for locale services | ICU4C 78.3 with per-program data; collator fast paths | sorting and comparing strings, number and date formatting, word segmentation |
 | 6. Unicode 18 | with the next node pin | every row above, against the previous run |
 
@@ -250,6 +256,8 @@ sources, is [in the records](../records/notebooks/studies/unicode.md).
 - `case-convert-latin1`
 - `case-convert-unchanged`
 - `case-convert-unchanged-greek`
+- `locale-case-greek`
+- `locale-case-turkish`
 - `normalize-ascii`
 - `normalize-greek`
 - `normalize-latin1`

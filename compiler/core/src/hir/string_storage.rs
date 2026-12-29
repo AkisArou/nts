@@ -146,6 +146,8 @@ fn inline_values(func: &Func) -> FxHashSet<ValueId> {
                         name.as_str(),
                         "nts_str_append_char_at"
                             | "nts_str_append_slice"
+                            | "nts_str_to_locale_lower_case"
+                            | "nts_str_to_locale_upper_case"
                             | "nts_str_to_lower_case"
                             | "nts_str_to_upper_case"
                     ) && let Some(&source) = args.first()

@@ -34,6 +34,15 @@
  * ordinary change followed by a wide identity span already gives both size
  * facts, so it can copy the source and replace the changed unit.
  *
+ * # The languages with rules of their own
+ *
+ * `toLocaleLowerCase` and `toLocaleUpperCase` differ from the default only for
+ * Azerbaijani and Turkish (`i` keeps its dot), Lithuanian (`i` keeps its dot
+ * under an accent) and Greek (uppercase drops accents). Text holding nothing
+ * such a rule reads takes the paths above. The rest is converted one code
+ * point at a time, twice: a count that also notes the storage width and
+ * whether anything changed, then a write into the exact allocation.
+ *
  * No context but one. The default (locale-insensitive) conversion is
  * per-character except `Final_Sigma`: a capital sigma lowercases to the
  * final form ς when a cased character precedes it and none follows, skipping
@@ -226,11 +235,11 @@ static uint32_t nts_code_point_at(const NtsString *s, uint32_t at,
   return unit;
 }
 
-#ifdef __nts_UNICODE_LOWER
+#if defined(__nts_UNICODE_LOWER) || defined(__nts_UNICODE_LOCALE)
 /* The code point ending just before `at`, and where it starts: the backward
- * twin of `nts_code_point_at`, for `Final_Sigma`'s look-behind (its only
- * caller, hence the guard). A lone low surrogate (or a high one with nothing
- * after it) is its own unit value, as forward. */
+ * twin of `nts_code_point_at`, for `Final_Sigma`'s look-behind and the locale
+ * rules' (its only callers, hence the guard). A lone low surrogate (or a high
+ * one with nothing after it) is its own unit value, as forward. */
 static uint32_t nts_code_point_before(const NtsString *s, uint32_t at,
                                       uint32_t *start) {
   *start = at - 1u;
@@ -282,7 +291,7 @@ static int nts_case_lookup(const __nts_case_tables *tables, uint32_t c,
   return 1;
 }
 
-#ifdef __nts_UNICODE_LOWER
+#if defined(__nts_UNICODE_LOWER) || defined(__nts_UNICODE_LOCALE)
 /* Membership in a sorted list of inclusive ranges: `Cased` and
  * `Case_Ignorable`, the two properties `Final_Sigma` reads. A surrogate's
  * unit value is in neither (they are not characters), which is what makes a
@@ -314,6 +323,22 @@ static int nts_is_case_ignorable(uint32_t c) {
                          __nts_CASE_IGNORABLE_RANGES_COUNT, c);
 }
 
+/* Whether the first character from `scan` that is not case-ignorable is a
+ * cased one. */
+static int nts_cased_follows(const NtsString *s, uint32_t scan) {
+  while (scan < s->length) {
+    uint32_t width = 1;
+    const uint32_t c = nts_code_point_at(s, scan, &width);
+    if (!nts_is_case_ignorable(c)) {
+      return nts_is_cased(c);
+    }
+    scan += width;
+  }
+  return 0;
+}
+#endif
+
+#ifdef __nts_UNICODE_LOWER
 /* `Final_Sigma`: the capital sigma at `at` (of `width` units) takes the
  * final form when a cased character precedes it and none follows, skipping
  * case-ignorable characters on both sides. Read from the original string,
@@ -333,16 +358,7 @@ static int nts_is_final_sigma(const NtsString *s, uint32_t at, uint32_t width) {
   if (!before_cased) {
     return 0;
   }
-  scan = at + width;
-  while (scan < s->length) {
-    uint32_t next_width = 1;
-    uint32_t c = nts_code_point_at(s, scan, &next_width);
-    if (!nts_is_case_ignorable(c)) {
-      return !nts_is_cased(c);
-    }
-    scan += next_width;
-  }
-  return 1;
+  return !nts_cased_follows(s, at + width);
 }
 #endif
 
@@ -903,6 +919,363 @@ NtsString *nts_str_to_upper_case_changed(const NtsString *s) {
   NTS_NOT_REFUSED(s);
   return nts_str_case_convert(s, &__nts_case_upper_tables, 0, true);
 }
+#endif
+
+#ifdef __nts_UNICODE_LOCALE
+/* Where the walks below send each code point they produce. The count notes
+ * the length and the bits that decide the storage width, and compares the
+ * result with the input as it goes, so an unchanged text is found before
+ * anything is allocated. The write fills that allocation. */
+typedef struct NtsCaseSink {
+  const NtsString *source;
+  unsigned char *narrow;
+  uint16_t *units;
+  uint64_t length;
+  uint32_t wide;
+  int changed;
+} NtsCaseSink;
+
+static void nts_sink_unit(NtsCaseSink *sink, uint32_t unit) {
+  const uint64_t at = sink->length++;
+  if (sink->units != NULL) {
+    sink->units[at] = (uint16_t)unit;
+  } else if (sink->narrow != NULL) {
+    sink->narrow[at] = (unsigned char)unit;
+  } else {
+    sink->wide |= unit;
+    sink->changed |= at >= sink->source->length ||
+                     nts_unit(sink->source, (uint32_t)at) != unit;
+  }
+}
+
+static void nts_sink_point(NtsCaseSink *sink, uint32_t cp) {
+  if (cp > 0xffffu) {
+    nts_sink_unit(sink, 0xd800u + ((cp - 0x10000u) >> 10));
+    nts_sink_unit(sink, 0xdc00u + ((cp - 0x10000u) & 0x3ffu));
+  } else {
+    nts_sink_unit(sink, cp);
+  }
+}
+
+/* What a mark is to the contexts of SpecialCasing.txt: a scan passes over
+ * MARK_OTHER, and stops at a base character or a mark above. */
+enum { NTS_MARK_NONE, NTS_MARK_ABOVE, NTS_MARK_OTHER };
+
+static int nts_mark(uint32_t c) {
+  if (c < 0x0300u) {
+    return NTS_MARK_NONE;
+  }
+  if (nts_in_property(__nts_case_above_ranges, __nts_CASE_ABOVE_RANGES_COUNT,
+                      c)) {
+    return NTS_MARK_ABOVE;
+  }
+  return nts_in_property(__nts_case_other_mark_ranges,
+                         __nts_CASE_OTHER_MARK_RANGES_COUNT, c)
+             ? NTS_MARK_OTHER
+             : NTS_MARK_NONE;
+}
+
+enum { NTS_COMBINING_DOT = 0x0307 };
+
+#ifdef __nts_UNICODE_LOWER
+/* The mark above that applies to the character ending at `scan`, or 0:
+ * `More_Above` asks whether there is one, `Before_Dot` whether it is a dot. */
+static uint32_t nts_mark_above_after(const NtsString *s, uint32_t scan) {
+  while (scan < s->length) {
+    uint32_t width = 1;
+    const uint32_t c = nts_code_point_at(s, scan, &width);
+    const int mark = nts_mark(c);
+    if (mark != NTS_MARK_OTHER) {
+      return mark == NTS_MARK_ABOVE ? c : 0u;
+    }
+    scan += width;
+  }
+  return 0;
+}
+#endif
+
+/* The character a combining dot at `at` is on, or 0 where another mark above
+ * comes between: `After_I` and `After_Soft_Dotted` ask what it is. */
+static uint32_t nts_dotted_base(const NtsString *s, uint32_t at) {
+  while (at > 0) {
+    uint32_t start = at;
+    const uint32_t c = nts_code_point_before(s, at, &start);
+    const int mark = nts_mark(c);
+    if (mark != NTS_MARK_OTHER) {
+      return mark == NTS_MARK_NONE ? c : 0u;
+    }
+    at = start;
+  }
+  return 0;
+}
+
+/* The conditional mappings of `az`/`tr` and `lt` for the character at `at`,
+ * whose end is `after`: how many code points it becomes, or -1 where the
+ * default mapping holds. */
+static int nts_case_tailored(const NtsString *s, uint32_t at, uint32_t after,
+                             uint32_t c, int casing, int lower,
+                             uint32_t out[3]) {
+#ifdef __nts_UNICODE_UPPER
+  if (!lower) {
+    if (casing == NTS_CASING_TURKIC && c == 'i') {
+      out[0] = 0x0130u;
+      return 1;
+    }
+    if (casing == NTS_CASING_LITHUANIAN && c == NTS_COMBINING_DOT &&
+        nts_in_property(__nts_case_soft_dotted_ranges,
+                        __nts_CASE_SOFT_DOTTED_RANGES_COUNT,
+                        nts_dotted_base(s, at))) {
+      return 0;
+    }
+    return -1;
+  }
+#endif
+#ifdef __nts_UNICODE_LOWER
+  if (casing == NTS_CASING_TURKIC) {
+    if (c == 0x0130u) {
+      out[0] = 'i';
+      return 1;
+    }
+    if (c == 'I' && nts_mark_above_after(s, after) != NTS_COMBINING_DOT) {
+      out[0] = 0x0131u;
+      return 1;
+    }
+    return c == NTS_COMBINING_DOT && nts_dotted_base(s, at) == 'I' ? 0 : -1;
+  }
+  out[1] = NTS_COMBINING_DOT;
+  switch (c) {
+  case 'I':
+  case 'J':
+  case 0x012eu: /* I with ogonek */
+    if (nts_mark_above_after(s, after) == 0) {
+      return -1;
+    }
+    out[0] = c == 0x012eu ? 0x012fu : c + 0x20u;
+    return 2;
+  case 0x00ccu: /* I with grave, acute, tilde: the accent moves off */
+  case 0x00cdu:
+  case 0x0128u:
+    out[0] = 'i';
+    out[2] = c == 0x00ccu ? 0x0300u : c == 0x00cdu ? 0x0301u : 0x0303u;
+    return 3;
+  default:
+    return -1;
+  }
+#else
+  (void)after;
+  (void)lower;
+  return -1;
+#endif
+}
+
+static void nts_case_tailored_walk(const NtsString *s,
+                                   const __nts_case_tables *tables, int casing,
+                                   int lower, NtsCaseSink *sink) {
+  uint32_t at = 0;
+  while (at < s->length) {
+    NtsCaseMapping mapped = nts_case_cold(s, at, tables, lower);
+    uint32_t tailored[3];
+    const int count = nts_case_tailored(s, at, at + mapped.width, mapped.point,
+                                        casing, lower, tailored);
+    const uint32_t *values = count < 0 ? mapped.values : tailored;
+    const int length = count < 0 ? mapped.count : count;
+    for (int each = 0; each < length; each++) {
+      nts_sink_point(sink, values[each]);
+    }
+    at += mapped.width;
+  }
+}
+
+#ifdef __nts_UNICODE_UPPER
+/* Greek uppercase: CLDR's `el-Upper` as ICU applies it. Accents and breathings
+ * go; a dialytika stays, and is added to an iota or upsilon whose separation
+ * from the vowel before it an accent showed; an iota subscript becomes a
+ * capital iota; and a lone eta with an accent, the word "or", keeps it. */
+static uint32_t nts_greek_letter(uint32_t c) {
+  if (c >= __nts_GREEK_FIRST_LO && c <= __nts_GREEK_FIRST_HI) {
+    return __nts_case_greek[c - __nts_GREEK_FIRST_LO];
+  }
+  if (c >= __nts_GREEK_SECOND_LO && c <= __nts_GREEK_SECOND_HI) {
+    return __nts_case_greek[c - __nts_GREEK_SECOND_LO + __nts_GREEK_FIRST_HI -
+                            __nts_GREEK_FIRST_LO + 1u];
+  }
+  /* OHM SIGN, which is a capital omega. */
+  return c == 0x2126u ? nts_greek_letter(0x03a9u) : 0u;
+}
+
+/* A dialytika written as its own mark, which stays one unless the letter has a
+ * precomposed form to take it. Apart from the letter table's sixteen bits. */
+#define NTS_GREEK_COMBINING_DIALYTIKA 0x10000u
+/* A mark that is dropped and says nothing about the letter. */
+#define NTS_GREEK_DROPPED 0x20000u
+
+static uint32_t nts_greek_mark(uint32_t c) {
+  switch (c) {
+  case 0x0300: /* varia */
+  case 0x0301: /* tonos */
+  case 0x0342: /* perispomeni, and three marks written for it */
+  case 0x0302:
+  case 0x0303:
+  case 0x0311:
+    return __nts_GREEK_ACCENT;
+  case 0x0308: /* dialytika */
+    return NTS_GREEK_COMBINING_DIALYTIKA;
+  case 0x0344: /* dialytika and tonos */
+    return NTS_GREEK_COMBINING_DIALYTIKA | __nts_GREEK_ACCENT;
+  case 0x0345: /* iota subscript */
+    return __nts_GREEK_YPOGEGRAMMENI;
+  case 0x0304: /* macron, breve, breathings, koronis */
+  case 0x0306:
+  case 0x0313:
+  case 0x0314:
+  case 0x0343:
+    return NTS_GREEK_DROPPED;
+  default:
+    return 0;
+  }
+}
+
+static void nts_case_greek_walk(const NtsString *s, NtsCaseSink *sink) {
+  enum { ETA = 0x0397, IOTA = 0x0399, UPSILON = 0x03a5 };
+  int after_cased = 0;
+  /* The dialytika an iota or upsilon owes the accented vowel before it: the
+   * precomposed flag where that accent was, the combining one otherwise. */
+  uint32_t owed = 0;
+  uint32_t at = 0;
+  while (at < s->length) {
+    const NtsCaseMapping mapped =
+        nts_case_cold(s, at, &__nts_case_upper_tables, 0);
+    const uint32_t c = mapped.point;
+    const int cased = nts_is_case_ignorable(c) ? after_cased : nts_is_cased(c);
+    uint32_t facts = nts_greek_letter(c);
+    uint32_t next_owed = 0;
+    at += mapped.width;
+    if (facts == 0) {
+      for (int each = 0; each < mapped.count; each++) {
+        nts_sink_point(sink, mapped.values[each]);
+      }
+    } else {
+      uint32_t capital = facts & __nts_GREEK_CAPITAL;
+      const int dialytic = capital == IOTA || capital == UPSILON;
+      const uint32_t precomposed = facts & __nts_GREEK_ACCENT;
+      uint32_t iotas = (facts & __nts_GREEK_YPOGEGRAMMENI) != 0;
+      facts |= dialytic ? owed : 0u;
+      while (at < s->length) {
+        const uint32_t mark = nts_greek_mark(nts_unit(s, at));
+        if (mark == 0) {
+          break;
+        }
+        facts |= mark;
+        iotas += (mark & __nts_GREEK_YPOGEGRAMMENI) != 0;
+        at++;
+      }
+      if ((facts &
+           (__nts_GREEK_VOWEL | __nts_GREEK_ACCENT | __nts_GREEK_DIALYTIKA)) ==
+          (__nts_GREEK_VOWEL | __nts_GREEK_ACCENT)) {
+        next_owed =
+            precomposed ? __nts_GREEK_DIALYTIKA : NTS_GREEK_COMBINING_DIALYTIKA;
+      }
+      int tonos = 0;
+      if (capital == ETA && (facts & __nts_GREEK_ACCENT) != 0 && iotas == 0 &&
+          !after_cased && !nts_cased_follows(s, at)) {
+        capital = precomposed ? 0x0389u : capital;
+        tonos = !precomposed;
+      } else if ((facts & __nts_GREEK_DIALYTIKA) != 0 && dialytic) {
+        capital = capital == IOTA ? 0x03aau : 0x03abu;
+        facts &= ~(__nts_GREEK_DIALYTIKA | NTS_GREEK_COMBINING_DIALYTIKA);
+      }
+      nts_sink_unit(sink, capital);
+      if ((facts & (__nts_GREEK_DIALYTIKA | NTS_GREEK_COMBINING_DIALYTIKA)) !=
+          0) {
+        nts_sink_unit(sink, 0x0308u);
+      }
+      if (tonos) {
+        nts_sink_unit(sink, 0x0301u);
+      }
+      for (; iotas > 0; iotas--) {
+        nts_sink_unit(sink, IOTA);
+      }
+    }
+    after_cased = cased;
+    owed = next_owed;
+  }
+}
+#endif
+
+/* Whether a language's rules read anything in the text. Every other text has
+ * the default conversion's answer. */
+static int nts_case_is_tailored(const NtsString *s, int casing, int lower) {
+  if (casing == NTS_CASING_ROOT) {
+    return 0;
+  }
+  for (uint32_t at = 0; at < s->length; at++) {
+    const uint32_t c = nts_unit(s, at);
+    int read = 0;
+    if (casing == NTS_CASING_GREEK) {
+#ifdef __nts_UNICODE_UPPER
+      read = !lower && nts_greek_letter(c) != 0;
+#endif
+    } else if (!lower) {
+      read = c == (casing == NTS_CASING_TURKIC ? 'i' : NTS_COMBINING_DOT);
+    } else if (casing == NTS_CASING_TURKIC) {
+      read = c == 'I' || c == 0x0130u;
+    } else {
+      read = c == 'I' || c == 'J' || c == 0x00ccu || c == 0x00cdu ||
+             c == 0x0128u || c == 0x012eu;
+    }
+    if (read) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void nts_case_locale_walk(const NtsString *s,
+                                 const __nts_case_tables *tables, int casing,
+                                 int lower, NtsCaseSink *sink) {
+#ifdef __nts_UNICODE_UPPER
+  if (casing == NTS_CASING_GREEK) {
+    nts_case_greek_walk(s, sink);
+    return;
+  }
+#endif
+  nts_case_tailored_walk(s, tables, casing, lower, sink);
+}
+
+static NtsString *nts_str_locale_case(const NtsString *s,
+                                      const __nts_case_tables *tables,
+                                      int casing, int lower) {
+  NTS_NOT_REFUSED(s);
+  if (!nts_case_is_tailored(s, casing, lower)) {
+    return nts_str_case_convert(s, tables, lower, false);
+  }
+  NtsCaseSink sink = {.source = s};
+  nts_case_locale_walk(s, tables, casing, lower, &sink);
+  if (!sink.changed && sink.length == s->length) {
+    return nts_case_unchanged(s, false);
+  }
+  NtsString *out = nts_case_allocate(sink.length, sink.wide > 0xffu);
+  if (sink.wide > 0xffu) {
+    sink.units = NTS_ELEMENTS(out, uint16_t);
+  } else {
+    sink.narrow = NTS_ELEMENTS(out, unsigned char);
+  }
+  sink.length = 0;
+  nts_case_locale_walk(s, tables, casing, lower, &sink);
+  return out;
+}
+
+#ifdef __nts_UNICODE_LOWER
+NtsString *nts_str_to_locale_lower_case(const NtsString *s, double casing) {
+  return nts_str_locale_case(s, &__nts_case_lower_tables, (int)casing, 1);
+}
+#endif
+
+#ifdef __nts_UNICODE_UPPER
+NtsString *nts_str_to_locale_upper_case(const NtsString *s, double casing) {
+  return nts_str_locale_case(s, &__nts_case_upper_tables, (int)casing, 0);
+}
+#endif
 #endif
 
 NTS_RUNTIME_SYMBOLS_END

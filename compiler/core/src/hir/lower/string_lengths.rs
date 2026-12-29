@@ -1,5 +1,6 @@
 //! String length checks belong to the operation that could create the string.
 
+use super::string_locale_case::LocaleCase;
 use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator, TypeKind,
     syntax,
@@ -51,7 +52,8 @@ pub(super) fn an_operator_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId)
 }
 
 /// Whether call `at` can build a string past the limit and throw there: a
-/// string method that builds one, an array's `join`, `JSON.stringify` (its
+/// string method that builds one, a locale case form given a locale (which
+/// throws for a malformed tag, naming it), an array's `join`, `JSON.stringify` (its
 /// writers carry a refusal to the call, which tests it), a console call that
 /// joins its arguments into one line, or a conversion of a value that may be
 /// an object, whose printer can answer the refused string to the conversion
@@ -76,7 +78,11 @@ pub(super) fn a_call_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) -> b
         .as_ref()
         .and_then(|text| text.as_utf8());
     match probe.type_of(member.receiver) {
-        Some(STRING) => matches!(name, Some("concat" | "repeat" | "padStart" | "padEnd")),
+        Some(STRING) => {
+            matches!(name, Some("concat" | "repeat" | "padStart" | "padEnd"))
+                || (name.is_some_and(|name| LocaleCase::named(name).is_some())
+                    && !probe.arguments_of(at).is_empty())
+        }
         Some(HirType::Managed(ManagedType::Array(_) | ManagedType::View(_))) => {
             name == Some("join")
         }

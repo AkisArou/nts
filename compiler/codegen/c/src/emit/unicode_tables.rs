@@ -7,7 +7,7 @@
 //! descriptor each direction ends in.
 
 use std::fmt::Write as _;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 use rustc_hash::FxHashMap;
 
@@ -37,33 +37,21 @@ struct PackedTables {
 pub(super) const HEADER_NAME: &str = "nts_unicode_tables.h";
 
 /// The generated header for one program's recorded needs: only the called
-/// directions' tables, so the unused direction is compiled out of the
-/// runtime with them. Fixed per needs for a compiler build (the model is),
-/// so each shape is generated once per process.
+/// directions' tables, and the locale rules' only for a program that applies
+/// them, so what a program does not reach is compiled out of the runtime with
+/// its tables. Fixed per needs for a compiler build (the model is), so each
+/// shape is generated once per process.
 pub(super) fn header(needs: UnicodeNeeds) -> &'static str {
-    static LOWER: LazyLock<String> = LazyLock::new(|| {
-        generate(UnicodeNeeds {
-            lower: true,
-            upper: false,
-            ..UnicodeNeeds::NONE
-        })
-    });
-    static UPPER: LazyLock<String> = LazyLock::new(|| {
-        generate(UnicodeNeeds {
-            lower: false,
-            upper: true,
-            ..UnicodeNeeds::NONE
-        })
-    });
-    static BOTH: LazyLock<String> = LazyLock::new(|| generate(UnicodeNeeds::ALL));
+    static SHAPES: [OnceLock<String>; 8] = [const { OnceLock::new() }; 8];
     #[cfg(test)]
     super::notices::TABLES_RENDERED.with(|count| count.set(count.get() + 1));
-    match (needs.lower, needs.upper) {
-        (true, true) => &BOTH,
-        (true, false) => &LOWER,
-        (false, true) => &UPPER,
-        (false, false) => "",
+    if !needs.case() {
+        return "";
     }
+    let shape = usize::from(needs.lower)
+        | usize::from(needs.upper) << 1
+        | usize::from(needs.locale_case) << 2;
+    SHAPES[shape].get_or_init(|| generate(needs))
 }
 
 fn generate(needs: UnicodeNeeds) -> String {
@@ -128,7 +116,9 @@ fn generate(needs: UnicodeNeeds) -> String {
     );
     if needs.lower {
         direction(&mut out, "lower", Direction::Lower);
-        // Final_Sigma's context is a lowercase concern only.
+    }
+    if needs.lower || needs.locale_case {
+        // What Final_Sigma reads, and Greek uppercase's standalone eta.
         property_ranges(
             &mut out,
             "__nts_case_cased_ranges",
@@ -143,8 +133,69 @@ fn generate(needs: UnicodeNeeds) -> String {
     if needs.upper {
         direction(&mut out, "upper", Direction::Upper);
     }
+    if needs.locale_case {
+        locale_tables(&mut out, needs.upper);
+    }
     let _ = writeln!(out, "#endif");
     out
+}
+
+/// The data the `az`/`tr`, `lt` and `el` rules read beyond a direction's own.
+fn locale_tables(out: &mut String, upper: bool) {
+    let _ = writeln!(out);
+    let _ = writeln!(out, "#define __nts_UNICODE_LOCALE 1");
+    property_ranges(
+        out,
+        "__nts_case_above_ranges",
+        nts_unicode::COMBINING_ABOVE_RANGES,
+    );
+    property_ranges(
+        out,
+        "__nts_case_other_mark_ranges",
+        nts_unicode::COMBINING_OTHER_RANGES,
+    );
+    if !upper {
+        return;
+    }
+    property_ranges(
+        out,
+        "__nts_case_soft_dotted_ranges",
+        nts_unicode::soft_dotted_ranges(),
+    );
+    let letters = nts_unicode::GREEK_LETTER;
+    for (name, value) in [
+        ("VOWEL", letters.vowel),
+        ("ACCENT", letters.accent),
+        ("DIALYTIKA", letters.dialytika),
+        ("YPOGEGRAMMENI", letters.ypogegrammeni),
+        ("CAPITAL", letters.capital),
+    ] {
+        let _ = writeln!(out, "#define __nts_GREEK_{name} {value:#06x}u");
+    }
+    // Both blocks in one array; the runtime indexes it by these bounds.
+    let [(first_lo, first_hi), (second_lo, second_hi)] = nts_unicode::GREEK_BLOCKS;
+    for (name, value) in [
+        ("FIRST_LO", first_lo),
+        ("FIRST_HI", first_hi),
+        ("SECOND_LO", second_lo),
+        ("SECOND_HI", second_hi),
+    ] {
+        let _ = writeln!(out, "#define __nts_GREEK_{name} {value:#06x}u");
+    }
+    let table = nts_unicode::greek_letters();
+    let _ = writeln!(
+        out,
+        "static const uint16_t __nts_case_greek[{}] = {{",
+        table.len()
+    );
+    for chunk in table.chunks(12) {
+        let _ = write!(out, "  ");
+        for value in chunk {
+            let _ = write!(out, "{value:#06x}u, ");
+        }
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "}};");
 }
 
 // Runs never cross the storage-width boundary or contain surrogate pages.
@@ -447,6 +498,33 @@ mod tests {
         assert!(!upper.contains("__nts_case_lower"));
         assert!(!upper.contains("__nts_case_cased_ranges"));
         assert_eq!(super::header(UnicodeNeeds::NONE), "");
+    }
+
+    #[test]
+    fn the_locale_rules_carry_their_tables_and_no_other_program_does() {
+        let plain = super::header(UnicodeNeeds {
+            upper: true,
+            ..UnicodeNeeds::NONE
+        });
+        assert!(!plain.contains("__nts_UNICODE_LOCALE"));
+        assert!(!plain.contains("__nts_case_greek"));
+        let upper = super::header(UnicodeNeeds {
+            upper: true,
+            locale_case: true,
+            ..UnicodeNeeds::NONE
+        });
+        assert!(upper.contains("__nts_UNICODE_LOCALE"));
+        assert!(upper.contains("__nts_case_greek"));
+        assert!(upper.contains("__nts_case_cased_ranges"));
+        assert!(!upper.contains("__nts_case_lower_tables"));
+        let lower = super::header(UnicodeNeeds {
+            lower: true,
+            locale_case: true,
+            ..UnicodeNeeds::NONE
+        });
+        assert!(lower.contains("__nts_case_above_ranges"));
+        assert!(!lower.contains("__nts_case_greek"));
+        assert!(!lower.contains("__nts_case_soft_dotted_ranges"));
     }
     #[test]
     fn identity_runs_match_every_real_page_and_exclude_cold_domains() {

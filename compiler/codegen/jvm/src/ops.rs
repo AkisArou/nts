@@ -25,6 +25,9 @@ use crate::builder::slots::WriteBack;
 use crate::program_runtime::{NORMALIZE, NORMALIZE_COMPAT};
 use crate::types::{self, ArrayGrowth};
 
+/// The runtime class holding `toLocaleLowerCase` and `toLocaleUpperCase`.
+const LOCALE_CASE: &str = "nts/rt/NtsLocaleCase";
+
 /// A map call re-spelled to take its key, and a value it stores, unboxed: the
 /// arguments to push, and the owner, member and descriptor to invoke. See
 /// `Emitter::unboxed_call`.
@@ -1062,6 +1065,10 @@ fn math_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         "nts_str_normalize_nfkc" => (NORMALIZE_COMPAT, "nfkc", STRING_TO_STRING),
         "nts_str_normalize_nfkd" => (NORMALIZE_COMPAT, "nfkd", STRING_TO_STRING),
         "nts_str_normalize" => (NORMALIZE_COMPAT, "normalize", STRING_D_TO_STRING),
+        "nts_str_to_locale_lower_case" => (LOCALE_CASE, "lower", STRING_D_TO_STRING),
+        "nts_str_to_locale_upper_case" => (LOCALE_CASE, "upper", STRING_D_TO_STRING),
+        "nts_casing_of_locale" => (LOCALE_CASE, "ofLocale", "(Ljava/lang/String;)D"),
+        "nts_casing_of_host" => (LOCALE_CASE, "ofHost", "()D"),
         "nts_str_normalization_form" => (RUNTIME, "strNormalizationForm", "(Ljava/lang/String;)D"),
         "nts_str_is_well_formed" => (RUNTIME, "strIsWellFormed", "(Ljava/lang/String;)Z"),
         "nts_math_sinh" => (RUNTIME, "mathSinh", "(D)D"),

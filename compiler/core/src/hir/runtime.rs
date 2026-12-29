@@ -982,6 +982,18 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_cancel_delayed", None, None, Raising::NoRaise),
+    (
+        "nts_casing_of_host",
+        Some(&[]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_casing_of_locale",
+        Some(&[None]),
+        Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
     ("nts_cell_unready", None, None, Raising::Diverges),
     (
         "nts_census_frame",
@@ -3090,6 +3102,18 @@ static SIGNATURES: &[Declared] = &[
     ),
     ("nts_str_terminate", None, None, Raising::NoRaise),
     (
+        "nts_str_to_locale_lower_case",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_str_to_locale_upper_case",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_str_to_lower_case",
         Some(&[None]),
         None,
@@ -4148,6 +4172,8 @@ fn returns_acyclic_string(name: &str) -> bool {
             | "nts_str_pad_start"
             | "nts_str_pad_end"
             | "nts_str_to_well_formed"
+            | "nts_str_to_locale_lower_case"
+            | "nts_str_to_locale_upper_case"
             | "nts_str_to_lower_case"
             | "nts_str_to_lower_case_changed"
             | "nts_str_to_upper_case"
@@ -4508,6 +4534,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_buffer_is_marked_as_untransferable",
     "nts_buffer_max_byte_length",
     "nts_buffer_resizable",
+    "nts_casing_of_locale",
     // A view reads its buffer and does not retain it: `byteOffset` is a
     // field, and `byteLength` and the out-of-bounds test read the buffer's
     // length, which only `resize` and `transfer` (not pure) write.
@@ -4729,7 +4756,9 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         | "nts_promise_new"
         | "nts_set_new"
         | "nts_table_new" => MemoryEffect::FreshAllocation,
-        "nts_str_to_lower_case"
+        "nts_str_to_locale_lower_case"
+        | "nts_str_to_locale_upper_case"
+        | "nts_str_to_lower_case"
         | "nts_str_to_upper_case"
         | "nts_str_normalize"
         | "nts_str_normalize_nfc"

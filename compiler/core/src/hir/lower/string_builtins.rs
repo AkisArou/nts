@@ -856,6 +856,10 @@ impl FuncBuilder<'_> {
             return self.lower_string_normalize(id, receiver, arguments);
         }
 
+        if let Some(case) = super::string_locale_case::LocaleCase::named(&name) {
+            return self.lower_string_locale_case(id, receiver, case, arguments);
+        }
+
         // `s.concat()` concatenates nothing: `s` itself, which is immutable.
         if name == "concat" && arguments.is_empty() {
             return Ok(receiver);
@@ -884,11 +888,8 @@ impl FuncBuilder<'_> {
             "toWellFormed" => ("nts_str_to_well_formed", 0, string.clone()),
 
             // Case conversion, which is a table rather than an algorithm -- see
-            // `compiler/unicode`. The locale forms are deliberately *not*
-            // aliased onto these: `toLocaleUpperCase` of `i` in Turkish is
-            // `\u0130` and not `I`, so answering it with the
-            // locale-independent mapping would be wrong rather than
-            // approximate, and a wrong answer is worse than a named refusal.
+            // `compiler/unicode`. The locale forms are `string_locale_case`:
+            // `toLocaleUpperCase` of `i` in Turkish is `\u0130`, not `I`.
             "toLowerCase" => ("nts_str_to_lower_case", 0, string.clone()),
             "toUpperCase" => ("nts_str_to_upper_case", 0, string.clone()),
 
