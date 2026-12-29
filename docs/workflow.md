@@ -1729,6 +1729,10 @@ the tooling strict checker owns the source's type checking.
   A held task's worker presence says only who holds the tree: `pool.ts detach
   <branch>` records that the worker has gone without giving back the checkout;
   `pool.ts attach <branch>` and taking an already-held branch attach it again.
+  A task that renames or switches its tree's branch by hand leaves the record
+  naming the old one, and every pool command on that tree then refuses;
+  `pool.ts record <tree>` makes the record follow the branch, and repairs
+  nothing else.
   Agent hosts call detach after their worker ends or parks, and attach before
   recovery/resume; a host that only reads status must attach separately. Hosts
   without these hooks leave trees attached. Detach is recorded at once and

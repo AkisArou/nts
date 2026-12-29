@@ -529,6 +529,30 @@ test('a branch switch leaves a detached record immutable and protected, with its
   assert.equal(readFileSync(file,'utf8'),bytes);
 });
 
+test('record makes a tree\'s record follow the branch switched to there, and repairs nothing else',async t=>{
+  const f=pool(t,4),{p,s}=f,tree=p.take('1031'),other=p.take('1032');
+  const file=workerPresenceFile(tree.path),bytes=()=>readFileSync(file,'utf8'),before=bytes();
+  const refused=async(asked:string,why:RegExp)=>{
+    const seen=bytes(),result=await poolCli(f,'record',asked);
+    assert.equal(result.status,1,result.stdout);assert.match(result.stderr,why);assert.equal(bytes(),seen);
+  };
+  assert.equal(p.record('1031').presence!.state,'attached');assert.equal(bytes(),before,'a record that agrees is left as it is');
+  s.git(['switch','-q','-c','1031-resumed'],tree.path);
+  assert.match(workerPresence(tree.path,'1031-resumed').diagnostic!,new RegExp('`pool.ts record '+tree.path+'`'));
+  const done=await poolCli(f,'record',tree.name);
+  assert.equal(done.status,0,done.stderr);assert.equal(done.stdout,'pool tree 1, task 1031-resumed: attached');
+  assert.deepEqual([JSON.parse(bytes()).branch,p.take('1031-resumed').path],['1031-resumed',tree.path]);
+  assert.equal(p.detach('1031-resumed').presence!.state,'detached');
+  // The branch another task's tree is recorded for, though that tree left it.
+  s.git(['switch','-q','--detach','main'],other.path);s.git(['switch','-q','1032'],tree.path);
+  await refused(tree.path,/pool tree 2's record names 1032 too/);
+  s.git(['switch','-q','--detach','main'],tree.path);
+  await refused(tree.path,/HEAD is detached/);
+  s.git(['switch','-q','1031'],tree.path);writeFileSync(file,'{broken');
+  await refused(tree.path,/worker\.json: /);
+  await refused('9',/no pool tree is 9/);
+});
+
 test('v1 presence is what detach writes; corrupt, future and malformed records fail closed without repair',t=>{
   const {p}=pool(t,1),tree=p.take('1031'),file=workerPresenceFile(tree.path),row=JSON.parse(readFileSync(file,'utf8'));
   assert.equal(row.version,1);assert.equal(workerPresence(tree.path,'1031').state,'attached');

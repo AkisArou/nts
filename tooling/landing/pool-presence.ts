@@ -13,6 +13,8 @@ import {lstatSync,readFileSync,rmSync} from 'node:fs';
 import {durableRecord} from '../gate/durable-record.ts';
 import {assertStateVersion} from '../gate/state-version.ts';
 
+/** `diagnostic` with `recordedBranch`: the record is sound and names another
+ * branch than the one checked out. `pool.ts record` repairs only that. */
 export type WorkerPresence={state:'attached'|'detached';detachedAt:number|null;diagnostic?:string;recordedBranch?:string;unpublished?:true};
 type PresenceRecord={version:1;branch:string;dev:number;ino:number;state:'attached'|'detached';detachedAt:number|null};
 /** The version-2 record, read only to be migrated. */
@@ -53,7 +55,7 @@ function read(tree:string,branch:string|null,store:PresenceStore):Read{
     const recorded=branch===row.branch?{}:{recordedBranch:row.branch};
     if(branch!==null&&row.branch!==branch){
       recordedBranch=row.branch;
-      throw Error('branch changed without presence publication: record names '+row.branch+', tree holds '+branch);
+      throw Error('branch changed without presence publication: record names '+row.branch+', tree holds '+branch+'; `pool.ts record '+tree+'` makes the record follow it');
     }
     if(row.state==='detach-pending'){
       // A detach its requester asked for: it no longer waits on anything.

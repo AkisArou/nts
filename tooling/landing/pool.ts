@@ -14,6 +14,9 @@ import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 //   node tooling/landing/pool.ts take <branch>          a tree on the task's branch at the newest main
 //   node tooling/landing/pool.ts take --issue <N> [--slug <words>]   the same, on issue N's branch (tooling/tasks/branch.ts)
 //   node tooling/landing/pool.ts attach <branch> | detach <branch>   worker presence; keep the task's checkout
+//   node tooling/landing/pool.ts record <tree|path|branch>
+//                                                       the tree's record follows the branch it holds, after
+//                                                       `git switch` or `git branch -m` there
 //   node tooling/landing/pool.ts give <branch|tree> [--discard]
 //                                                       give a tree back, detached at main and warm;
 //                                                       --discard drops the task: its uncommitted work
@@ -576,6 +579,27 @@ export class Pool {
   }
   attach(branch:string):PoolTree{return this.presence(branch,'attached');}
   detach(branch:string):PoolTree{return this.presence(branch,'detached');}
+  /**
+   * After a task renamed or switched its tree's branch by hand: the record
+   * names the branch the tree holds, its worker attached. Nothing else is
+   * repaired: an unreadable record, a detached HEAD, or a branch another
+   * tree's record names is refused.
+   */
+  record(asked:string):PoolTree{
+    return this.locked(()=>{
+      const trees=this.inventory(),found=trees.find(tree=>tree.name===asked||tree.path===resolve(asked)||tree.branch===asked);
+      if(!found)throw Error('no pool tree is '+asked);
+      return this.pinned(found.path,false,()=>{
+        const tree=this.inventory([found.name])[0]!,{branch,presence}=tree;
+        if(branch===null)throw Error(`pool tree ${tree.name} holds no branch, HEAD is detached: switch to the task's branch there first`);
+        if(presence?.diagnostic&&!presence.recordedBranch)throw Error(presence.diagnostic);
+        const other=trees.find(row=>row.name!==tree.name&&row.presence?.recordedBranch===branch&&(row.branch!==null||row.presence.state==='attached'));
+        if(other)throw Error(`pool tree ${other.name}'s record names ${branch} too: give that tree back, or switch it back, first`);
+        if(presence?.diagnostic||presence?.unpublished)this.publishPresence(tree.path,branch,'attached');
+        return this.inventory([tree.name])[0]!;
+      });
+    });
+  }
   private presence(branch:string,state:'attached'|'detached'):PoolTree{
     const previous=state==='attached'?this.prepareAdmission(branch):undefined;
     return this.locked(()=>{
@@ -901,7 +925,7 @@ function livePool(dir:string):Pool {
 }
 
 const POOL_USAGE = [
-  "usage: pool.ts status [--json [--details]] | take <branch> | take --issue <N> [--slug <words>] | attach <branch> | detach <branch> | give <branch|tree> [--discard] | init <n> | prune [--pool <dir>]",
+  "usage: pool.ts status [--json [--details]] | take <branch> | take --issue <N> [--slug <words>] | attach <branch> | detach <branch> | record <tree|path|branch> | give <branch|tree> [--discard] | init <n> | prune [--pool <dir>]",
   "status --json (version 3) runs nothing in a tree: uncommitted, users and target_bytes are null, and a free tree may have changes.",
   "Use --details for the full version 2 JSON, which measures them.",
 ].join("\n");
@@ -925,6 +949,7 @@ export function runPoolCommand(argv: string[], open:(dir:string)=>Pool=livePool,
       return 0;
     } else if (command === "take" && target) { const t = pool.take(target); output.log(`${t.path}\n  task ${taskOf(t)}, at ${t.head.slice(0, 12)}`); }
     else if((command==='attach'||command==='detach')&&target){const t=pool[command](target);output.log(`pool tree ${t.name}, task ${target}: ${t.presence!.state}`);}
+    else if (command === "record" && target) { const t = pool.record(target); output.log(`pool tree ${t.name}, task ${t.branch}: ${t.presence!.state}`); }
     else if (command === "give" && target) {
       const given = pool.give(target, { discard: args.includes("--discard") });
       output.log(`pool tree ${given.tree.name} is free, at main ${given.tree.head.slice(0, 12)}`);
