@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,9 +10,7 @@ import { durableRecord } from "../gate/durable-record.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { hostEnvironment } from "../gate/host-environment.ts";
 import type { HostObservationFixture } from "../gate/host-observations.ts";
-import { admitJob } from "../gate/job-admission.ts";
-import { lineView, lockLine } from "../gate/live-admission.ts";
-import { measurementQueue } from "../gate/measurement-admission.ts";
+import { lineView } from "../gate/live-admission.ts";
 import { copyModuleClosure } from "../gate/module-closure-fixture.ts";
 import { fixtureInput } from "../gate/reader-inputs/main.ts";
 import { discardRunTemporary, removable } from "../gate/run-temporary.ts";
@@ -28,7 +26,6 @@ import { GENERATOR } from "./oracle-record-paths.ts";
 import { oracleWorkspaceFixture } from "./oracle-workspace-fixture.ts";
 
 const RECORDER = fixtureInput(new URL("./record-oracles.ts", import.meta.url), { dataNamespaces: {} });
-const WRAPPER = fixtureInput(new URL("../gate/with-lock.sh", import.meta.url), { dataNamespaces: {} });
 const ADMIT = fixtureInput(new URL("../gate/admit.ts", import.meta.url), { dataNamespaces: {} });
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const FIXTURE = "tests/programs/hold-measurement";
@@ -36,7 +33,7 @@ const GiB_KIB = 2 ** 20;
 const RECORDER_PEAK = 3_196_223_488;
 const PLANNER_SAMPLE = 256 * 2 ** 20;
 
-test("a named recording releases planning before the CPU wait and borrows its measurement forecast", async t => {
+test("a named recording releases planning, then records through the machine's line with its borrowed forecast while another holds the measurement CPUs", async t => {
   if (process.platform !== "linux") { t.skip("Linux measurement admission"); return; }
   const root = newTestScratch("record-oracles-admission");
   const source = fixtureEnvironment(t), home = join(root, "home"), lock = join(root, "lock.d"), tree = join(root, "tree");
@@ -72,14 +69,11 @@ test("a named recording releases planning before the CPU wait and borrows its me
     }
   });
   const { cache } = oracleWorkspaceFixture(t, tree, { mode: "private", coldInstall: true });
-  copyModuleClosure([RECORDER, WRAPPER, ADMIT], tree);
+  copyModuleClosure([RECORDER, ADMIT], tree);
   const recorder = join(tree, relative(REPO, fileURLToPath(RECORDER.url)));
-  const wrapper = join(tree, relative(REPO, fileURLToPath(WRAPPER.url)));
-  // Use the real joint lock and recorder entry. The private fixture skips
-  // quiet-core sampling and gives recordAll a whole-program answer on this CPU.
-  const wrapperScript = readFileSync(wrapper, "utf8");
-  assert.match(wrapperScript, /^    quiet_arg=$/m);
-  writeFileSync(wrapper, wrapperScript.replace(/^    quiet_arg=$/m, "    quiet_arg=--measurement-no-quiet"));
+  // The real recorder entry and admit.ts; the private fixture gives recordAll
+  // a whole-program answer. The measurement mutex stays held by this test
+  // throughout: recording must not wait for it.
   const recorderScript = readFileSync(recorder, "utf8");
   const measureCall = "await recordAll(resolve(first), resolve(second))";
   assert.ok(recorderScript.includes(measureCall));
@@ -143,72 +137,17 @@ export async function measureWhole() {
   observeMemory(20, { ...resident, processes: { [planning.started[0]!.owner_pid]: PLANNER_SAMPLE } });
   writeFileSync(plan, "");
 
-  const tickets = measurementQueue(lock, ledger);
-  await waitFor("the recorder's live CPU ticket", () => existsSync(tickets) && parseLineStatus(status(true)).measurement_waiting.length === 1, options);
-  const waiting = parseLineStatus(status(true));
-  assert.match(waiting.measurement_waiting[0]!.what, /^measurement record-oracles:/);
-  assert.deepEqual(waiting.started, [], "the CPU waiter has no started entry or growth");
-  assert.deepEqual(waiting.line, [], "the CPU ticket does not order memory starts");
-  assert.match(status(false), /waiting for measurement CPUs \(1\):\n.*measurement record-oracles:/);
-  assert.deepEqual(planning.measurement_waiting, []);
-
-  observeMemory(0);
-  const ordinaryEnv = { ...env };
-  const landingEnv = { ...env, NTS_MEMORY_PRIORITY: "landing" };
-  const cancel = new AbortController();
-  const started: string[] = [];
-  const ordinary = admitJob({ key: "ordinary", what: "ordinary beside recorder" }, { env: ordinaryEnv, signal: cancel.signal })
-    .then(job => { started.push("ordinary"); return job; });
-  const landing = admitJob({ key: "landing-control", what: "landing beside recorder" }, { env: landingEnv, signal: cancel.signal })
-    .then(job => { started.push("landing"); return job; });
-  const completed = Promise.allSettled([ordinary, landing]);
-  try {
-    await waitFor("landing and ordinary memory waiters", () => lineView(ledger).waiting.length === 2, options);
-    assert.deepEqual(parseLineStatus(status(true)).line.map(job => job.rank), ["landing", "agent"]);
-    observeMemory(5);
-    await waitFor("landing and ordinary starts", () => started.length === 2, options);
-    const jobs = await completed;
-    for (const result of jobs) if (result.status === "rejected") throw result.reason;
-    assert.deepEqual(started, ["landing", "ordinary"]);
-    assert.equal(parseLineStatus(status(true)).measurement_waiting[0]!.id, waiting.measurement_waiting[0]!.id);
-  } finally {
-    cancel.abort();
-    for (const result of await completed) if (result.status === "fulfilled") {
-      try { result.value.release(); } finally { await result.value.closed; }
-    }
-  }
-
-  const probe = launch("liveness", ["sh", wrapper, "--wait", "--key", "record-oracles-liveness", "true"]);
-  await waitFor("second CPU waiter", () => parseLineStatus(status(true)).measurement_waiting.length === 2, { ...options, stopped: probe.running.stopped });
-  const doomed = parseLineStatus(status(true)).measurement_waiting.find(job => job.what.startsWith("measurement record-oracles-liveness:"));
-  assert.ok(doomed);
-  // Keep the live recorder's next poll from pruning the dead ticket before
-  // status reads it. This lock belongs to the test's memory line.
-  const held = { line: lockLine(ledger) };
-  await waitFor("the fixture line lock", () => (held.line ??= lockLine(ledger)) !== null, options);
-  assert.ok(held.line);
-  try {
-    testUserManager("systemctl", ["kill", "--signal=SIGKILL", "--kill-whom=all", probe.unit], { env: source });
-    assert.notEqual((await probe.running.ended).status, 0);
-    assert.ok(existsSync(join(tickets, `${doomed.id}.json`)), "abrupt death leaves ticket bytes for the liveness check");
-    const dead = parseLineStatus(status(true));
-    assert.deepEqual(dead.measurement_waiting.map(job => job.id), [waiting.measurement_waiting[0]!.id], "the dead waiter vanishes from status");
-    assert.deepEqual(dead.started, []);
-  } finally { held.line.release(); }
-
-  unlinkSync(join(lock, "pid"));
-  rmdirSync(lock);
-  await waitFor("the recorder takes the CPU lock and enters measurement", () => existsSync(measuring), options);
+  await waitFor("the recorder enters recording beside a held measurement mutex", () => existsSync(measuring), options);
   const active = parseLineStatus(status(true));
   assert.equal(active.started.length, 1, "one admission during measurement");
   const [job] = active.started;
   assert.ok(job);
-  assert.equal(job.id, JSON.parse(readFileSync(measuring, "utf8")).job, "the recorder inherits the joint admission");
+  assert.equal(job.id, JSON.parse(readFileSync(measuring, "utf8")).job, "the recorder inherits its line admission");
   assert.equal(job.key, "record-oracles");
   assert.equal(job.peak_bytes, RECORDER_PEAK, "planning must not shadow the borrowed recording forecast");
   assert.equal(job.to_come_bytes, RECORDER_PEAK);
   assert.deepEqual(job.borrowed, { "record-oracles": [borrowed] });
-  assert.deepEqual(active.measurement_waiting, []);
+  assert.deepEqual(active.measurement_waiting, [], "recording holds no CPU ticket");
   assert.equal(planning.started[0]!.key, "record-oracles-plan");
   const local = readCostHistory(historyFile(memory));
   assert.deepEqual([...local.jobs.keys()], ["record-oracles-plan"], "the planner writes only to its own history key");
@@ -218,6 +157,6 @@ export async function measureWhole() {
   writeFileSync(finish, "");
   const result = await running.ended;
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(existsSync(lock), false, "measurement releases its mutex");
+  assert.equal(readFileSync(join(lock, "pid"), "utf8"), String(process.pid), "recording never touched the measurement mutex");
   assert.deepEqual(lineView(ledger), { waiting: [], started: [] });
 });

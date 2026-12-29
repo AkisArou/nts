@@ -19,9 +19,10 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {historyFile,writeCostHistory} from "./step-scheduling.ts";
-import { lineView, WAITERS_DIR } from "./live-admission.ts";
+import { lineView, lockLine, WAITERS_DIR } from "./live-admission.ts";
 import { admitJob } from "./job-admission.ts";
-import { waitFor } from "./test-wait.ts";
+import { spawnTest, waitFor } from "./test-wait.ts";
+import { parseLineStatus } from "./admit.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { ownMemory } from "./test-memory.ts";
 import {gateEnvironment} from './canonical-environment.ts';
@@ -187,6 +188,43 @@ test("a CPU waiter is not in the line, so ordinary work starts beside it; cancel
   const next = f.withLock(["--no-quiet-wait", "--key", "perf-next", "true"]);
   assert.equal(next.status, 0, next.stderr);
   assert.equal(readdirSync(tickets).filter(name => name.endsWith(".json")).length, 0);
+});
+
+test("an abruptly killed CPU waiter vanishes from --status while its ticket file is still there, and the live waiter stays", async t => {
+  const f = fixture(t), ledger = f.memory.NTS_MEMORY_LEDGER;
+  mkdirSync(f.lock); writeFileSync(join(f.lock, "pid"), String(process.pid));
+  const tickets = measurementQueue(f.lock, ledger);
+  const status = () => {
+    const result = spawnTest(process.execPath, [ADMIT, "--status", "--json"], { env: f.env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return parseLineStatus(result.stdout);
+  };
+  const waiter = (key: string) => {
+    const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", key, "true"]);
+    return { unit: args.find(arg => arg.startsWith("--unit="))!.slice(7), ...startTestUnit(args.slice(1), { env: fixtureEnvironment(t) }) };
+  };
+  const live = waiter("perf-live");
+  await waitFor("the live CPU waiter", () => status().measurement_waiting.length === 1, { stopped: live.stopped });
+  const doomed = waiter("perf-doomed");
+  await waitFor("the second CPU waiter", () => status().measurement_waiting.length === 2, { stopped: doomed.stopped });
+  const waiting = status().measurement_waiting;
+  const victim = waiting.find(job => job.what.startsWith("measurement perf-doomed:")), survivor = waiting.find(job => job.what.startsWith("measurement perf-live:"));
+  assert.ok(victim && survivor);
+  // Keep the live waiter's next poll from pruning the dead ticket before
+  // status reads it. This lock belongs to the fixture's own line.
+  const held = { line: lockLine(ledger) };
+  await waitFor("the fixture line lock", () => (held.line ??= lockLine(ledger)) !== null, { stopped: live.stopped });
+  assert.ok(held.line);
+  try {
+    testUserManager("systemctl", ["kill", "--signal=SIGKILL", "--kill-whom=all", doomed.unit], { env: fixtureEnvironment(t) });
+    assert.notEqual((await doomed.ended).status, 0);
+    assert.ok(existsSync(join(tickets, `${victim.id}.json`)), "abrupt death leaves ticket bytes for the liveness check");
+    const after = status();
+    assert.deepEqual(after.measurement_waiting.map(job => job.id), [survivor.id], "the dead waiter vanishes from status");
+    assert.deepEqual(after.started, []);
+  } finally { held.line.release(); }
+  unlinkSync(join(f.lock, "pid")); rmdirSync(f.lock);
+  assert.equal((await live.ended).status, 0);
 });
 
 test("CPU tickets retain arrival order within rank", async t => {

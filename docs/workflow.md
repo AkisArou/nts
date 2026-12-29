@@ -2945,6 +2945,13 @@ the first node task.
 
 ## Decisions
 
+- **Oracle recording runs through the machine's line, not on the measurement
+  CPUs.** It records node's answers, counts and whether a run used more than
+  half of its CPU-seconds bound, none of which needs a quiet core. Its runs go
+  anywhere in the job's mask, as the gate's oracle runs do, so the margin is
+  judged where the gate will run it rather than on the fastest core.
+  [Decision record](records/notebooks/decisions-log.md#oracle-recording-runs-through-the-machines-line-12-29)
+
 - **AGENTS.md holds the rules, and this page their detail.** By default Codex
   reads only the first 32 KiB of AGENTS.md, so the `records` step bounds it there, and the
   machine's safety rules come before landing.
@@ -3760,8 +3767,7 @@ death; an absent timestamp remains explicit after forced termination.
   the CPU mutex outside the line; it starts when it can take the mutex
   nonblocking and the line lets it start, under the line's lock. Waiting for
   memory, another measurement or quiet CPUs holds neither. The wrapper is
-  the entry point. `record-oracles.ts` releases its named run's planning
-  admission before starting the wrapper. A measurement inside an ancestor's job is that job's
+  the entry point. A measurement inside an ancestor's job is that job's
   ([log](records/notebooks/decisions-log.md#measurement-admission-takes-memory-and-cpus-together-11-10)).
 - **Case retirement is asynchronous cleanup.** A worker retains its scope
   until its final peak reaches the broker, and its parent retains the worker.
@@ -3804,8 +3810,9 @@ death; an absent timestamp remains explicit after forced termination.
   `tooling/conformance/refusal-diff.ts` starts each project as its own
   `hir-compare` job, so a run holds only its running projects.
   `record-oracles-plan` measures oracle planning, including a named run's
-  planner build and preparation. `record-oracles` measures oracle recording
-  under the CPU lock.
+  planner build and preparation. `record-oracles` measures oracle recording,
+  which `record-oracles.ts` starts through `admit.ts` once it has released its
+  planning admission.
 - **Memory limits guard against runaways only.** A step's supervisor and
   workers have separate sibling boundaries, each with only a MemoryMax, twice
   what the step was measured to hold, at least a block, with no MemoryHigh and

@@ -151,25 +151,20 @@ test("author paths and CPU observations do not change a published promise", () =
 
 test("a later shortfall publishes none of a recording's rows", async () => {
   const dir = mkdtempSync(join(tmpdir(), "nts-recorder-atomic-"));
-  const saved = process.env.NTS_BENCH_CPUS;
   try {
-    process.env.NTS_BENCH_CPUS = "4";
     const output = join(dir, "counts.json"), original = '{"version":1,"rows":[]}\n';
     writeFileSync(output, original);
     writeFileSync(join(dir, "plans.json"), JSON.stringify({version:1,failures:[],plans:[plan,{...plan,source:"bad.ts",driver:"different"}]}));
-    // Inject measurement results, so a unit test never uses the reserved core.
+    // Inject measurement results, so a unit test runs no node arm.
     await assert.rejects(recordAll(dir, output, async p => ({cpu:[0.1,0.2],count:p.source === "bad.ts" ? 1 : 2})), /recording incomplete/);
     assert.equal(readFileSync(output,"utf8"), original);
   } finally {
-    if (saved === undefined) delete process.env.NTS_BENCH_CPUS; else process.env.NTS_BENCH_CPUS = saved;
     rmSync(dir,{recursive:true,force:true});
   }
 });
 
 test('an oracle compile timeout or memory cap records a budget failure without publishing a count',async t=>{
-  const root=testScratch(t,'oracle-record-budget'),saved=process.env.NTS_BENCH_CPUS;
-  t.after(()=>{if(saved===undefined)delete process.env.NTS_BENCH_CPUS;else process.env.NTS_BENCH_CPUS=saved;});
-  process.env.NTS_BENCH_CPUS='4';
+  const root=testScratch(t,'oracle-record-budget');
   t.mock.method(console,'log',()=>{});
   for(const outcome of ['timeout','memory-cap'] as const){
     const output=join(root,'counts.json'),original='{"version":1,"rows":[]}\n';writeFileSync(output,original);
@@ -192,9 +187,7 @@ test('an oracle compile timeout or memory cap records a budget failure without p
 });
 
 test('a large producer dump is retained once and never echoed into the recording report',async t=>{
-  const root=testScratch(t,'oracle-record-dump'),saved=process.env.NTS_BENCH_CPUS;
-  t.after(()=>{if(saved===undefined)delete process.env.NTS_BENCH_CPUS;else process.env.NTS_BENCH_CPUS=saved;});
-  process.env.NTS_BENCH_CPUS='4';
+  const root=testScratch(t,'oracle-record-dump');
   const lines:string[]=[];t.mock.method(console,'log',(...args:unknown[])=>{lines.push(args.join(' '));});
   const dump='runtime: out of memory\n'+'goroutine dump detail\n'.repeat(100_000);
   const plans=['c','llvm','jvm'].map(backend=>({...plan,backend}));
@@ -213,9 +206,7 @@ test('a large producer dump is retained once and never echoed into the recording
 // An arm runs here as the recorder's do, but on the test's own CPUs, not the
 // measurement core, and in a resident scope its test chooses.
 function recordingArm(t:{after(fn:()=>void):void},name:string,driver:string){
-  const root=testScratch(t,name),saved=process.env.NTS_BENCH_CPUS;
-  t.after(()=>{if(saved===undefined)delete process.env.NTS_BENCH_CPUS;else process.env.NTS_BENCH_CPUS=saved;});
-  process.env.NTS_BENCH_CPUS='4';
+  const root=testScratch(t,name);
   const source='tests/programs/arm/main.ts';mkdirSync(join(root,'tests/programs/arm'),{recursive:true});writeFileSync(join(root,source),'export const x=1;');
   writeFileSync(join(root,'plans.json'),JSON.stringify({version:1,failures:[],plans:[{...plan,source,source_digest:'a'.repeat(32),repository_root:root,driver}]}));
   return {root,source,output:join(root,'counts.json'),
@@ -260,9 +251,7 @@ test('an oracle run that measured nothing keeps the end of its stderr, in whole 
 
 const answer={stdout_sha256:'c'.repeat(64),stdout_bytes:6,exit_code:0};
 test('a plan of no cases is a whole program: its program row records node\'s answer, and a no-oracle row stays its exception',async t=>{
-  const root=testScratch(t,'oracle-record-empty'),saved=process.env.NTS_BENCH_CPUS;
-  t.after(()=>{if(saved===undefined)delete process.env.NTS_BENCH_CPUS;else process.env.NTS_BENCH_CPUS=saved;});
-  process.env.NTS_BENCH_CPUS='4';
+  const root=testScratch(t,'oracle-record-empty');
   const lines:string[]=[];t.mock.method(console,'log',(...args:unknown[])=>{lines.push(args.join(' '));});
   const source='tests/programs/empty/main.ts';mkdirSync(join(root,'tests/programs/empty'),{recursive:true});writeFileSync(join(root,source),'export const x=1;');
   const empty={...plan,source,source_digest:'a'.repeat(32),repository_root:root,case_count:0,cases:[],driver:'empty driver'};
@@ -323,13 +312,9 @@ function recordLaunchPlans(root:string,plans:object[]){
 }
 const launchPlan=(root:string,name:string,change:object={})=>({...plan,source:`benchmarks/cases/${name}/case.ts`,source_digest:'b'.repeat(32),repository_root:root,case_count:0,cases:[],driver:`driver of ${name}`,...change});
 const launchSummary=(root:string)=>JSON.parse(readFileSync(join(root,'measurement-summary.json'),'utf8')).findings as {outcome:string;error:string}[];
-function withMeasurementCpu(t:{after(fn:()=>void):void}){
-  const saved=process.env.NTS_BENCH_CPUS;t.after(()=>{if(saved===undefined)delete process.env.NTS_BENCH_CPUS;else process.env.NTS_BENCH_CPUS=saved;});
-  process.env.NTS_BENCH_CPUS='4';
-}
 
 test('a launch row is a whole program by construction: every metric records a program row, and a work export is measured as before',async t=>{
-  const root=testScratch(t,'oracle-record-launch');withMeasurementCpu(t);launchCases(root);
+  const root=testScratch(t,'oracle-record-launch');launchCases(root);
   t.mock.method(console,'log',()=>{});
   const work=launchPlan(root,'work',{case_count:2,cases:plan.cases});
   const {output,measured,whole,run}=recordLaunchPlans(root,[launchPlan(root,'startup'),launchPlan(root,'rss-work'),work]);
@@ -346,7 +331,7 @@ test('a launch row is a whole program by construction: every metric records a pr
 });
 
 test('control: a whole program without a launch marker is recorded the same way, since the population routes it, not the marker',async t=>{
-  const root=testScratch(t,'oracle-record-launch-control');withMeasurementCpu(t);launchCases(root);
+  const root=testScratch(t,'oracle-record-launch-control');launchCases(root);
   t.mock.method(console,'log',()=>{});
   const {output,measured,whole,run}=recordLaunchPlans(root,[launchPlan(root,'plain')]);
   await run();
@@ -355,7 +340,7 @@ test('control: a whole program without a launch marker is recorded the same way,
 });
 
 test('a launch row whose marker is malformed, or which plans cases, is not measured and says why',async t=>{
-  const root=testScratch(t,'oracle-record-launch-refused');withMeasurementCpu(t);launchCases(root);
+  const root=testScratch(t,'oracle-record-launch-refused');launchCases(root);
   t.mock.method(console,'log',()=>{});
   const {output,measured,run}=recordLaunchPlans(root,[launchPlan(root,'broken'),launchPlan(root,'startup',{case_count:2,cases:plan.cases})]);
   await assert.rejects(run(),/recording incomplete/);
@@ -430,9 +415,7 @@ process.exit(1);
 });
 
 test("runs past half their CPU bound persist a stable margin, retain raw CPU evidence, and never claim a count",async t=>{
-  const root=testScratch(t,'oracle-record-margin'),saved=process.env.NTS_BENCH_CPUS;
-  t.after(()=>{if(saved===undefined)delete process.env.NTS_BENCH_CPUS;else process.env.NTS_BENCH_CPUS=saved;});
-  process.env.NTS_BENCH_CPUS='4';
+  const root=testScratch(t,'oracle-record-margin');
   const lines:string[]=[];t.mock.method(console,'log',(...args:unknown[])=>{lines.push(args.join(' '));});
   // A test program's oracle has 15 CPU seconds, so a count needs each run within 7.5.
   const near='tests/programs/margin/near.ts',under='tests/programs/margin/under.ts';
@@ -564,9 +547,7 @@ finally{closeMemoryRun();}
 });
 
 test("a plan budget is one record for its entry: planned backends leave it, a measured population is never replaced by it, and rows stay as they were",async t=>{
-  const root=testScratch(t,'oracle-record-unplanned'),saved=process.env.NTS_BENCH_CPUS;
-  t.after(()=>{if(saved===undefined)delete process.env.NTS_BENCH_CPUS;else process.env.NTS_BENCH_CPUS=saved;});
-  process.env.NTS_BENCH_CPUS='4';
+  const root=testScratch(t,'oracle-record-unplanned');
   const lines:string[]=[];t.mock.method(console,'log',(...args:unknown[])=>{lines.push(args.join(' '));});
   programs(root,['slow','fine']);
   const slow='tests/programs/slow/src/main.ts',fine='tests/programs/fine/src/main.ts';
@@ -668,7 +649,7 @@ test("two records-route refreshes keep jetstream bytes and accept no delta when 
         await recordAll(root,output,async plan=>({cpu:${JSON.stringify(cpu)},count:plan.case_count}));
         writeRecords(root,parseLegacyTable(JSON.parse(readFileSync(output))),new Set([${JSON.stringify(fixture)}]));
       `;
-      const run=spawnTest(process.execPath,['--input-type=module','-e',script],{cwd:root,env:{...fixtureEnvironment(t),NTS_BENCH_CPUS:'4'},encoding:'utf8'});
+      const run=spawnTest(process.execPath,['--input-type=module','-e',script],{cwd:root,env:fixtureEnvironment(t),encoding:'utf8'});
       assert.equal(run.status,0,run.stdout+run.stderr);return run.status??1;
     },line=>lines.push(line),new Map([['oracle-counts',[{kind:'oracle-counts',name:fixture,record:recordPath(fixture)}]]]),delta);
     assert.equal(status,0,lines.join('\n'));assert.equal(runs,1);

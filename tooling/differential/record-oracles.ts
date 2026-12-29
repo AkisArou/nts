@@ -422,8 +422,12 @@ export async function runOracleArm(dir: string, arm: number, command: string, ar
 /** One run of a plan's driver, as the recorder sees it. */
 type Arm = { results: string; stdout: Buffer; status: number; cpu: number };
 /**
- * Run `plan`'s driver twice on CPU 4, each under its own prepared image, with
- * a CPU stamp at every line it emits; `read` turns each run into its answer.
+ * Run `plan`'s driver twice, each under its own prepared image, with a CPU
+ * stamp at every line it emits; `read` turns each run into its answer. A run
+ * goes where the gate runs an oracle, anywhere in the job's mask: the margin
+ * asks whether a slower run there could reach the bound, so a quiet fast core
+ * would only make the recorder more optimistic than the gate, and what a
+ * process used in CPU seconds needs no core to itself.
  */
 async function measureArms(plan: Plan, evidence: string, identity: string, preparation: OraclePreparation[] | undefined, anyStatus: boolean): Promise<Arm[]> {
   const dir = join(evidence, identity);
@@ -446,7 +450,7 @@ async function measureArms(plan: Plan, evidence: string, identity: string, prepa
     atomic(join(dir, `${arm}.oracle.json`), prepared);
     const env: NodeJS.ProcessEnv = { ...process.env, ...prepared.env, NTS_DIFF_RESULTS: results, NTS_CPU_EVENTS: timings, NO_COLOR: "1" };
     delete env.FORCE_COLOR; delete env.CLICOLOR_FORCE;
-    const status = await runOracleArm(dir, arm, "taskset", ["-c", "4", process.execPath, ...prepared.args, script], {source:plan.source,env,anyStatus}, () => {
+    const status = await runOracleArm(dir, arm, process.execPath, [...prepared.args, script], {source:plan.source,env,anyStatus}, () => {
       finish();
       const loader=oracleLoaderReady(oracle);
       if(!loader.ready)throw new Error(`oracle not measured: ${plan.source}: ${loader.why}`);
@@ -483,7 +487,6 @@ export function programAnswerOf(source: string, arms: readonly { results: string
   return answers[0]!;
 }
 export async function recordAll(evidence: string, output: string, measure = measureDriver, measureWhole = measureProgram) {
-  if (process.env.NTS_BENCH_CPUS !== "4") throw new Error("record under tooling/gate/with-lock.sh --wait --key record-oracles; measured children use CPU 4");
   const manifest = json(join(evidence, "plans.json")) as Manifest;
   let table: Table = existsSync(output) ? json(output) : { version: 1, rows: [] };
   const measured = new Map<string, { cpu: number[]; count: number }>();
@@ -590,7 +593,7 @@ export function fixtureConfig(root: string, evidence: string, name: string): str
 
 const ORACLE_ENTRY = {entry:import.meta.url};
 const PLANNING_KEY = "record-oracles-plan";
-const entryOptions = () => oracleCommandOptions(process.env,{CARGO_BUILD_JOBS:'integer',NTS_BENCH_CPUS:'measurement-cpu',NTS_CPU_EVENTS:'text',NTS_ORACLE_PLAN_BIN:'text'});
+const entryOptions = () => oracleCommandOptions(process.env,{CARGO_BUILD_JOBS:'integer',NTS_CPU_EVENTS:'text',NTS_ORACLE_PLAN_BIN:'text'});
 
 async function planNamed(root: string, cache: string, evidence: string, names: string[], env: NodeJS.ProcessEnv) {
   let binary = env.NTS_ORACLE_PLAN_BIN;
@@ -649,9 +652,12 @@ async function recordNamed(names: string[]) {
   const stage = join(evidence, "recorded-table.json");
   writeTable(stage, before);
   const script = fileURLToPath(import.meta.url);
-  // The joint wrapper owns the next admission. Pass the seal on without the
-  // expired planning token, preserving any live admission from our caller.
-  const measure = spawnSync("sh", [fileURLToPath(new URL("../gate/with-lock.sh", import.meta.url)), "--wait", "--key", "record-oracles", process.execPath, script, "record", evidence, stage], {
+  // Recording takes its own place in the machine's line: it records answers,
+  // counts and CPU seconds, none of which needs the measurement CPUs. Pass the
+  // seal on without the expired planning token, preserving any live admission
+  // from our caller.
+  const measure = spawnSync(process.execPath, [fileURLToPath(new URL("../gate/admit.ts", import.meta.url)), "--key", "record-oracles",
+    "--what", `record-oracles ${names.join(" ")}`, "--", process.execPath, script, "record", evidence, stage], {
     cwd: root, stdio: "inherit", env: { ...prepared, [JOB_ENV]: process.env[JOB_ENV] },
   });
   if (measure.status !== 0) throw new Error(`recording refused; checked-in records unchanged; evidence: ${evidence}`);

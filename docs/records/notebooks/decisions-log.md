@@ -7063,3 +7063,27 @@ it cut shortfalls from 16 to 8. It did not prevent the largest, 0.97 GiB,
 and none was beyond the 4 GiB start floor. It over-forecast by
 0.88 GiB on average against 0.33 GiB without it.
 [Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
+
+## Oracle recording runs through the machine's line (12-29)
+
+For #1866. `record-oracles.ts` recorded under `with-lock.sh`, the measurement
+CPUs' mutex and quiet-core wait, and pinned each node run to CPU 4. On 12-29
+three recordings waited more than five minutes for CPUs 4-5 while kswapd kept
+them busy. What a recording keeps is node's answer, its count, and whether a
+run used more than half of its CPU-seconds bound (15 s for a test, 60 s for a
+benchmark); a row keeps no CPU figure. CPU seconds are what the process used,
+not wall time, so waiting for another job adds nothing to them; the core they
+run on does. They rise on an efficiency core or beside a busy hyperthread
+sibling: `benchmarks/cases/jetstream-lazy-collections` records 32-40 s on CPU 4
+and over 60 s in the gate. A quiet core is therefore not needed, and the
+margin must be judged where the gate runs the oracle: anywhere in its mask,
+efficiency cores included, so CPU 4, the machine's fastest core, was the least
+careful place to judge it. The 31 drivers recorded in the 26 recordings still
+in `~/.cache/nts-oracle-record` used at most 0.101 s, against a margin of 7.5 s
+(`~/.cache/nts-scratch/keep/nts-scratch/1866-oracle-recording-cpu.tsv`, SHA-256
+`4fc22f803ad1a6b5f11d724239d561b70bde273b7acf7bd506121682cc4b2546`).
+Recording now starts through `admit.ts --key record-oracles`, keeping its
+memory forecast and its place in the line, and its runs inherit the job's mask.
+Rejected: pinning the runs to the efficiency cores, which ties the recorder to
+one machine's layout when the job's mask is already where the gate runs.
+[Workflow](../../workflow.md#decisions)
