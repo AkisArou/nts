@@ -129,6 +129,17 @@ test('a fixture retains canonical compiler and resource capabilities with a nest
   assert.equal(testEnvironment({},parent).NTS_TOOLING_SLICE,'current-runtime-slice');
 });
 
+test('nothing a fixture starts uses the compile cache, a canonical run inside it included; a run outside one does',t=>{
+  const root=testScratch(t,'compile-cache'),fixture=fixtureEnvironment(t),outside=gateEnvironment({PATH:process.env.PATH},{run:join(root,'outside')}).env;
+  const directory=(env:NodeJS.ProcessEnv)=>{
+    const child=spawnSync(process.execPath,['-p',"require('node:module').getCompileCacheDir()??'none'"],{env,encoding:'utf8'});
+    assert.equal(child.status,0,child.stderr);return child.stdout.trim();
+  };
+  assert.equal(directory(fixture),'none');
+  assert.equal(directory(gateEnvironment(fixture,{run:join(fixture.TMPDIR!,'nested')}).env),'none');
+  assert.ok(directory(outside).startsWith(outside.NODE_COMPILE_CACHE!+'/'));
+});
+
 test('generated CommonJS and ESM shims forward only named fixture handoffs',()=>{
   const env=testEnvironment({FIXTURE_READY:'owned',UNRELATED_POISON:'hidden',NTS_MACHINE_JOB:'explicit-job'});
   const expression=testEnvironmentHandoff(['FIXTURE_READY','NTS_MACHINE_JOB']);

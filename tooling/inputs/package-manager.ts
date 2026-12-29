@@ -8,7 +8,7 @@ import {dirname,isAbsolute,join,relative,resolve,sep} from "node:path";
 import {setTimeout as pause} from "node:timers/promises";
 import {activeCommand} from "../gate/active-command.ts";
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
-import {hostEnvironment,FIXED_AMBIENT,ownedCacheEnvironment} from '../gate/host-environment.ts';
+import {hostEnvironment,FIXED_AMBIENT,NO_COMPILE_CACHE,ownedCacheEnvironment,type OwnedCache} from '../gate/host-environment.ts';
 import {ToolingInstrumentError} from "../gate/step-result.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {durableRecord} from "../gate/durable-record.ts";
@@ -45,8 +45,8 @@ export function verifiedManagerBytes(pin:ManagerPin,cache=toolchains()):Buffer {
   if(actual!==pin.sha512)throw failure(`cache hash mismatch for ${pin.spec}: ${archive}; observed sha512.${actual}`);
   return bytes;
 }
-async function command(tree:string,program:string,args:string[],storage:{TMPDIR:string;NODE_COMPILE_CACHE:string},workers?:1):Promise<string> {
-  const env:NodeJS.ProcessEnv={...hostEnvironment(process.env),...FIXED_AMBIENT,...storage,CI:"true"};
+async function command(tree:string,program:string,args:string[],storage:OwnedCache,workers?:1):Promise<string> {
+  const env:NodeJS.ProcessEnv={...hostEnvironment(process.env),...FIXED_AMBIENT,...storage,...NO_COMPILE_CACHE,CI:"true"};
   // Pinned pnpm's PNPM_WORKERS counts idle CPUs, not workers. This owned
   // one-worker mode fits bounded oracle preparation without widening its limit.
   if(workers===1)env.PNPM_WORKERS=String(availableParallelism());

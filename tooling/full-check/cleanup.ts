@@ -85,12 +85,13 @@ function cited(unit: string, cache: string, guards: Guards): string | null {
 /** The newest change under `path` and its allocated bytes, never through a
  * link; null as soon as something changed after `since`. Names are bytes: one
  * that is not UTF-8 would name nothing. A folder closed to its owner is
- * judged by its own times, since nothing entered it while it was closed. */
-function settled(path: string, since: number): {newest: number; bytes: number} | null {
+ * judged by its own times, since nothing entered it while it was closed. With
+ * `reads`, reading a file counts too; this walk reads folders only. */
+function settled(path: string, since: number, reads = false): {newest: number; bytes: number} | null {
   const device = lstatSync(path).dev, seen = new Set<number>();
   let newest = 0, bytes = 0;
   const walk = (entry: Buffer): boolean => {
-    const info = lstatSync(entry), changed = Math.max(info.mtimeMs, info.ctimeMs);
+    const info = lstatSync(entry), changed = Math.max(info.mtimeMs, info.ctimeMs, reads && info.isFile() ? info.atimeMs : 0);
     if (info.dev !== device || info.uid !== process.getuid?.()) throw Error(`${entry.toString()} is on another device or another user's`);
     if (changed > since) return false;
     newest = Math.max(newest, changed);
@@ -129,13 +130,13 @@ export function cleanup(cache: string, keep: Record<string, Keep>, guards: Guard
         const path = join(root, unit);
         if (worktrees.some(tree => tree === path || tree.startsWith(path + '/'))) continue;
         try {
-          const old = settled(path, now - rule.days * DAY);
+          const old = settled(path, now - rule.days * DAY, rule.reads);
           if (!old) continue;
           const citation = cited(join(name, unit), cache, guards);
           if (citation) throw Error(citation);
           guards.assertUnused(path);
           if (!dryRun) {
-            if (!settled(path, now - rule.days * DAY)) continue;
+            if (!settled(path, now - rule.days * DAY, rule.reads)) continue;
             const going = join(root, REMOVING + unit);
             renameSync(path, going);
             discard(going);

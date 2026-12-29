@@ -49,6 +49,16 @@ test("one recent change deep inside keeps the whole folder", t => {
   assert.ok(f.there("7/old") && f.there("7/a/b/recent"));
 });
 
+test("in a cache's root, a file read lately keeps its folder", t => {
+  for (const reads of [true, undefined]) {
+    const f = fixture(t, { kind: "aged", days: 14, ...reads && { reads }, why: "fixture" });
+    f.file("unread/lib.a");
+    const read = f.file("read/lib.a"), { mtime, ctimeMs } = lstatSync(read);
+    utimesSync(read, new Date(ctimeMs + 10 * DAY), mtime);
+    assert.deepEqual(f.run(false).removed.map(row => row.path), [...reads ? [] : [join(f.root, "read")], join(f.root, "unread")]);
+  }
+});
+
 test("an open issue's folder, a recently closed one's, the keep folder and a worktree stay; a date is no issue", t => {
   const f = fixture(t);
   for (const unit of ["8", "8-more", "7-and-8", "9", "keep", "tree-7", "50", "run-20261201"]) f.file(`${unit}/file`);

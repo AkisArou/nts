@@ -414,6 +414,7 @@ test("keep.json is well formed, and a malformed row is refused by name", t => {
     ["nts-x", { kind: "tidy", why: "z" }, /nts-x has an unknown kind tidy/],
     ["nts-x", { kind: "aged", why: "z" }, /has no whole number of days/],
     ["nts-x", { kind: "aged", why: "z", days: 14, names: "moon" }, /unknown source moon/],
+    ["nts-x", { kind: "aged", why: "z", days: 14, reads: false }, /has reads false; it is true or absent/],
     ["../x", { kind: "aged", why: "z", days: 14 }, /not a path inside ~\/\.cache/],
     [".", { kind: "aged", why: "z", days: 14 }, /not a path inside ~\/\.cache/],
     ["nts-x", { kind: "kept", why: "w", targets: { "../target": "tree" } }, /both must be relative paths inside its folder/],

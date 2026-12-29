@@ -6,7 +6,7 @@ import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {userInfo} from 'node:os';
 import {delimiter,dirname,join} from 'node:path';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
-import {FIXED_AMBIENT,HOST_CAPABILITIES,ownTemporary} from './host-environment.ts';
+import {FIXED_AMBIENT,HOST_CAPABILITIES,NO_COMPILE_CACHE,ownTemporary} from './host-environment.ts';
 import type {GateEnvironmentContext} from './environment-types.ts';
 import {ownMemory} from './test-host-observations.ts';
 import {HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT,type HostObservationFixture} from './host-observations.ts';
@@ -25,7 +25,7 @@ const RUN_HANDOFF = ['NTS_TOOLING_SLICE','NTS_MACHINE_JOB','NTS_MEMORY_PRIORITY'
 // to per-PID files. A fixture may explicitly own its own observation directory.
 const FIXTURE_GIT={GIT_CONFIG_COUNT:'2',GIT_CONFIG_KEY_0:'maintenance.auto',GIT_CONFIG_VALUE_0:'false',
   GIT_CONFIG_KEY_1:'gc.auto',GIT_CONFIG_VALUE_1:'0'} as const;
-const WRITABLE = ['HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_DATA_HOME','XDG_STATE_HOME','TMPDIR','NODE_COMPILE_CACHE',
+const WRITABLE = ['HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_DATA_HOME','XDG_STATE_HOME','TMPDIR','NODE_COMPILE_CACHE','NODE_DISABLE_COMPILE_CACHE',
   'GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM','GIT_CONFIG_NOSYSTEM','GIT_TERMINAL_PROMPT',
   'GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL',...Object.keys(FIXTURE_GIT)] as const;
 const roots=new Set<string>();
@@ -92,7 +92,7 @@ export function testEnvironment(owned:NodeJS.ProcessEnv={},source:NodeJS.Process
     env[ENVIRONMENT_CONTEXT]=JSON.stringify(context);env.TMPDIR=context.temporary.path;
   }
   ownTemporary(root,env);
-  assignTestValues(env,{NTS_GATE_RUN_DIR:root,...FIXTURE_GIT});
+  assignTestValues(env,{NTS_GATE_RUN_DIR:root,...FIXTURE_GIT,...NO_COMPILE_CACHE});
   assignTestValues(env,owned);
   if(owned.PATH===undefined)env.PATH=[...toolchainDirectories(process.execPath,env),...(env.PATH?[env.PATH]:[])].join(delimiter);
   if(context){

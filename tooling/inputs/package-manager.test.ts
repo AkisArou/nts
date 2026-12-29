@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {availableParallelism,userInfo,tmpdir} from "node:os";
 import {dirname,isAbsolute,join,relative} from "node:path";
+import {constants} from "node:module";
 import {test} from "node:test";
 import {spawnTest} from "../gate/test-wait.ts";
 import {HISTORICAL_PACKAGE_MANAGERS,managerArchive,packageManagerPin,withPackageManager} from "./package-manager.ts";
@@ -44,8 +45,7 @@ test("offline manager is private, runs with this Node and is deleted after use",
     const temporaryFromCache=relative(join(userInfo().homedir,".cache"),first.temporary);
     assert.ok(temporaryFromCache!==".."&&!temporaryFromCache.startsWith("../")&&!isAbsolute(temporaryFromCache));
     assert.equal(first.compileCache,declaredCache??join(userInfo().homedir,".cache/nts/node-compile-cache/v1"));
-    // Node reports the base on first enable, and its version directory when already enabled.
-    assert.ok(first.enabledCache.directory===first.compileCache||first.enabledCache.directory.startsWith(first.compileCache+"/"),JSON.stringify(first.enabledCache));
+    assert.equal(first.enabledCache.status,constants.compileCacheStatus.DISABLED,'a manager unpacked for one run writes no compile cache');
     const second=JSON.parse(await manager.run(["--probe"]));assert.equal(second.file,executed);
     assert.equal(second.temporary,first.temporary);assert.equal(second.compileCache,first.compileCache);
   });

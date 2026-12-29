@@ -37,7 +37,8 @@ const HEAP_BOUND = 80 * 2 ** 20;
 test("a waiting admit.ts's closure runs lean: same pid, lean flags, the cache, no type stripper, and its heap bounded, cold cache or warm", t => {
   const dir = testScratch(t, "lean-process"), entry = join(dir, "waiter.ts"), cache = join(dir, "cache");
   writeFileSync(entry, FIXTURE);
-  const env = testEnvironment();
+  // A fixture runs with the cache off (test-environment.ts); this one tests the cache, so it owns one.
+  const { NODE_DISABLE_COMPILE_CACHE: _off, ...env } = testEnvironment();
   for (const run of ["cold cache", "warm cache"]) {
     // The cold run strips every file once, keeps them and starts again from the cache.
     const child = spawnSync(process.execPath, [entry], { env: { ...env, NODE_COMPILE_CACHE: cache }, encoding: "utf8" });
@@ -50,4 +51,18 @@ test("a waiting admit.ts's closure runs lean: same pid, lean flags, the cache, n
     assert.equal(seen.stripper, false, `${run}: nothing was stripped in the process that runs`);
     assert.ok(seen.heapLimit <= HEAP_BOUND, `${run}: heap limit ${seen.heapLimit}, above ${HEAP_BOUND}`);
   }
+});
+
+test("with the compile cache off, as in a fixture, it still becomes lean, keeps its pid and runs its command", t => {
+  const dir = testScratch(t, "lean-process-off"), entry = join(dir, "waiter.ts");
+  writeFileSync(entry, FIXTURE);
+  const env = testEnvironment();
+  assert.equal(env.NODE_DISABLE_COMPILE_CACHE, "1");
+  const child = spawnSync(process.execPath, [entry], { env, encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  const seen = JSON.parse(child.stdout) as { pid: number; execArgv: string[]; restarted: string | null; stripper: boolean };
+  assert.equal(seen.pid, child.pid);
+  for (const flag of [...LEAN_FLAGS, ...ADMIT_HEAP_FLAGS]) assert.ok(seen.execArgv.includes(flag), flag);
+  assert.equal(seen.restarted, null, "one more start, never a loop");
+  assert.equal(seen.stripper, true, "without the cache every start strips");
 });

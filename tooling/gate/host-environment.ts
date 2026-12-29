@@ -76,9 +76,14 @@ export function assertCacheTemporaryHandoff(launcher:NodeJS.ProcessEnv,home:stri
   }catch(error){throw Error(`owned Node cache temporary: ${(error as Error).message}`);}
 }
 
-/** Storage is owned by the caller's lifetime; shell cache overrides choose neither path. */
-export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{temporary:string},storage=liveStorage):{TMPDIR:string;NODE_COMPILE_CACHE:string} {
-  let result:{TMPDIR:string;NODE_COMPILE_CACHE:string};
+/** For a child that runs modules from a folder made for this run. Node keys
+ * an entry by the module's path, so no later run could read what it writes. */
+export const NO_COMPILE_CACHE={NODE_DISABLE_COMPILE_CACHE:'1'} as const;
+export type OwnedCache={TMPDIR:string;NODE_COMPILE_CACHE:string;NODE_DISABLE_COMPILE_CACHE?:string};
+/** Storage is owned by the caller's lifetime; shell cache overrides choose neither path.
+ * A fixture runs copies of modules, so nothing inside one uses the compile cache. */
+export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{temporary:string},storage=liveStorage):OwnedCache {
+  let result:OwnedCache;
   let home:string;
   try {
     const cache=nodeCompileCacheRoot(launcher,storage.home);
@@ -90,7 +95,7 @@ export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{tempor
     if(!stat.isDirectory()||stat.isSymbolicLink()||stat.uid!==storage.uid())throw new Error(`not an owned real directory: ${temporary}`);
     const actual=storage.realpath(temporary);
     if(roots.some(root=>storage.exists(root)&&storage.realpath(root)===actual)||!roots.some(root=>storage.exists(root)&&under(storage.realpath(root),actual)))throw new Error(`directory escapes the home cache: ${temporary}`);
-    result={TMPDIR:temporary,NODE_COMPILE_CACHE:cache};
+    result={TMPDIR:temporary,NODE_COMPILE_CACHE:cache,...launcher[FIXTURE_ENVIRONMENT]!==undefined&&NO_COMPILE_CACHE};
   }catch(error){throw new Error(`owned Node cache temporary: ${(error as Error).message}`);}
   assertCacheTemporaryHandoff(launcher,home,storage.assert);
   return result;

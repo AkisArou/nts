@@ -2072,7 +2072,8 @@ the tooling strict checker owns the source's type checking.
   it has changed for that long, by modification or change time. It is never
   thinned file by file, and nothing outside an `aged` row is looked at.
   - **Ages.** 14 days. `nts-full-check/runs` and `nts-gate/runs` have three,
-    because they grow by gigabytes a day.
+    because they grow by gigabytes a day. In a row with `reads`, a cache whose
+    hits write nothing, reading a file inside counts as a change.
   - **What stays, whatever its age:** a folder its row's `except` names
     (`nts-scratch/keep`, the coordinator's); the scratch of an open issue, or
     of one closed for less than the row's days, by any issue number in the
@@ -2403,7 +2404,9 @@ the tooling strict checker owns the source's type checking.
   objects, case roots, JVM CDS and Node compile caches. A fixture marker travels
   with the declared bundle. Nested fixtures inherit only declared caches; a
   missing cache fails by name before its production resolver runs. Node compile
-  caches resolve lazily. Caches are never discovered through the
+  caches resolve lazily, and are off inside a fixture and for a package manager
+  unpacked for one run: Node keys an entry by the module's path, so nothing
+  later would read what a private copy writes. Caches are never discovered through the
   fixture's private HOME. A fixture testing cache behavior declares its own
   cache capability. A generated shim declares any additional protocol fields
   or descriptors it forwards.
