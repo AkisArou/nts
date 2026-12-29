@@ -455,10 +455,7 @@ fn provided_representation(
     // state rather than representation -- `ArrayBuffer` is one TypeScript type
     // whether or not `maxByteLength` was passed, so a parameter declared
     // `ArrayBuffer` may be either and the type cannot say which.
-    if provided(snapshot, ty) == Some("ArrayBuffer") {
-        return Some(HirType::Managed(ManagedType::Buffer));
-    }
-
+    //
     // **A `SharedArrayBuffer` is the same bytes**, and the same representation.
     //
     // It was in no list at all -- the name appears nowhere else in this
@@ -488,7 +485,7 @@ fn provided_representation(
     //
     // Both refused before this too, because the type had no representation at
     // all, so nothing that used to compile changes.
-    if provided(snapshot, ty) == Some("SharedArrayBuffer") {
+    if let Some("ArrayBuffer" | "SharedArrayBuffer") = provided(snapshot, ty) {
         return Some(HirType::Managed(ManagedType::Buffer));
     }
 

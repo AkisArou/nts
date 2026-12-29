@@ -238,19 +238,7 @@ impl FuncBuilder<'_> {
             if initializer.is_some() {
                 self.oblige_local(symbol.0, value, declaration);
             }
-            let declared = self
-                .retyped_symbols
-                .get(&symbol.0)
-                .cloned()
-                .or_else(|| self.type_of(name))
-                .or_else(|| self.evolving_storage(symbol.0))
-                .map(|declared| {
-                    if claimed_reads::holds_a_claim(self, declaration) {
-                        HirType::Erased
-                    } else {
-                        declared
-                    }
-                });
+            let declared = self.declared_storage(declaration, name, symbol.0);
             let value = self.coerce_declared(
                 value,
                 declared.clone(),
@@ -277,6 +265,26 @@ impl FuncBuilder<'_> {
             self.mark_initialized(declaration, symbol.0);
         }
         Ok(())
+    }
+
+    /// The representation a local declaration holds its value at.
+    fn declared_storage(
+        &mut self,
+        declaration: NodeId,
+        name: NodeId,
+        symbol: u32,
+    ) -> Option<HirType> {
+        let declared = self
+            .retyped_symbols
+            .get(&symbol)
+            .cloned()
+            .or_else(|| self.type_of(name))
+            .or_else(|| self.evolving_storage(symbol))?;
+        Some(if claimed_reads::holds_a_claim(self, declaration) {
+            HirType::Erased
+        } else {
+            declared
+        })
     }
 
     /// The binding a `var` declaration writes when it is not a new one -- its

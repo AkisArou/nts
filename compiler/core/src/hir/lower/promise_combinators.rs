@@ -431,6 +431,38 @@ impl FuncBuilder<'_> {
             .collect()
     }
 
+    /// The elements a `Promise.all` of a tuple of `count` collects.
+    fn gathered_values(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+        count: usize,
+        origin: &Origin,
+    ) -> Result<Vec<ValueId>, Diagnostic> {
+        Ok(match self.combined_elements(id, argument)? {
+            Elements::Each(values) => values,
+            Elements::Array(array, element) => (0..count)
+                .map(|at| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let at = self.push(
+                        OpKind::ConstFloat(at as f64),
+                        HirType::NUMBER,
+                        origin.clone(),
+                    );
+                    self.push(
+                        OpKind::ArrayGet {
+                            array,
+                            index: at,
+                            checked: true,
+                        },
+                        element.clone(),
+                        origin.clone(),
+                    )
+                })
+                .collect(),
+        })
+    }
+
     /// `Promise.all` of a tuple: a promise of each element, and one reaction on
     /// each.
     fn gather(
@@ -459,28 +491,7 @@ impl FuncBuilder<'_> {
         for field in &fields {
             self.materialize(id, &field.ty)?;
         }
-        let values = match self.combined_elements(id, argument)? {
-            Elements::Each(values) => values,
-            Elements::Array(array, element) => (0..payloads.len())
-                .map(|at| {
-                    #[allow(clippy::cast_precision_loss)]
-                    let at = self.push(
-                        OpKind::ConstFloat(at as f64),
-                        HirType::NUMBER,
-                        origin.clone(),
-                    );
-                    self.push(
-                        OpKind::ArrayGet {
-                            array,
-                            index: at,
-                            checked: true,
-                        },
-                        element.clone(),
-                        origin.clone(),
-                    )
-                })
-                .collect(),
-        };
+        let values = self.gathered_values(id, argument, payloads.len(), &origin)?;
         let mut sources = Vec::with_capacity(values.len());
         for (value, payload) in values.into_iter().zip(&payloads) {
             let promise = self.as_a_promise(argument, value, payload)?;

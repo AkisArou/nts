@@ -192,21 +192,18 @@ impl FuncBuilder<'_> {
                     let alike = planned.iter().find(|(_, laid, _)| {
                         laid.same_shape(&layout.fields, &layout.methods, layout.base)
                     });
-                    match alike {
-                        Some((arm, _, written)) => {
-                            if !super::same_members(written, &members) {
-                                arms[*arm].1 = Err(format!(
-                                    "objects of two types laid out alike that write differently \
-                                     ({} and {})",
-                                    crate::hir::lower::describe(self.snapshot, arms[*arm].0),
-                                    crate::hir::lower::describe(self.snapshot, owner)
-                                ));
-                            }
+                    if let Some((arm, _, written)) = alike {
+                        if !super::same_members(written, &members) {
+                            arms[*arm].1 = Err(format!(
+                                "objects of two types laid out alike that write differently \
+                                 ({} and {})",
+                                crate::hir::lower::describe(self.snapshot, arms[*arm].0),
+                                crate::hir::lower::describe(self.snapshot, owner)
+                            ));
                         }
-                        None => {
-                            planned.push((arms.len(), layout, members));
-                            arms.push((owner, Ok(named)));
-                        }
+                    } else {
+                        planned.push((arms.len(), layout, members));
+                        arms.push((owner, Ok(named)));
                     }
                 }
                 Err(why) => arms.push((owner, Err(why))),

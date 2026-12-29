@@ -15,6 +15,9 @@ use crate::hir::runtime::STRING_JOIN_LIMIT_TYPE;
 /// The longest gap there is (25.5.2.1, steps 7 and 8).
 const LONGEST: f64 = 10.0;
 
+/// [`LONGEST`] of them.
+const SPACES: &str = "          ";
+
 impl FuncBuilder<'_> {
     /// The gap `space` asks for, evaluated here: `None` where it is absent.
     ///
@@ -30,11 +33,7 @@ impl FuncBuilder<'_> {
         let origin = self.origin(space);
         let (text, end) = match self.values[value.0 as usize].ty.clone() {
             HirType::Int { .. } | HirType::Float { .. } => {
-                let spaces = self.push(
-                    OpKind::ConstString(" ".repeat(LONGEST as usize).into()),
-                    STRING,
-                    origin.clone(),
-                );
+                let spaces = self.push(OpKind::ConstString(SPACES.into()), STRING, origin.clone());
                 (spaces, self.coerce(value, &HirType::NUMBER, space)?)
             }
             ty if ty == STRING

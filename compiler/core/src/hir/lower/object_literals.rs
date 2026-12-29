@@ -544,7 +544,7 @@ impl FuncBuilder<'_> {
             let Ok(at) = u32::try_from(at) else { continue };
             // A property the source does not have is not copied: what the
             // literal wrote before the spread stays, and the key with it.
-            let after = self.where_the_source_has(value, from_type, &field.name, &origin);
+            let after = self.where_the_source_has(value, from_type, &field.name, origin);
             let read = self.push(
                 OpKind::FieldGet {
                     object: value,

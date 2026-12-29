@@ -1626,6 +1626,44 @@ impl FuncBuilder<'_> {
         self.lower_expression(sequence)
     }
 
+    /// The symbol of each name a head binds in order, a hole's `None`.
+    fn in_order_symbols(&self, head: &Head) -> Result<Vec<Option<u32>>, Diagnostic> {
+        let Head::InOrder(names) = head else {
+            return Ok(Vec::new());
+        };
+        names
+            .iter()
+            .map(|name| {
+                let Some(name) = *name else {
+                    return Ok(None);
+                };
+                let symbol = self
+                    .node(name)
+                    .symbol
+                    .ok_or_else(|| self.unsupported(name, "a `for...of` name with no symbol"))?;
+                Ok(Some(symbol.0))
+            })
+            .collect()
+    }
+
+    /// The names the patterns of a head declare.
+    fn declared_by_the_head(&self, head: &Head, declared: &mut Vec<u32>) {
+        match head {
+            Head::Pattern(pattern) => self.pattern_symbols(*pattern, declared),
+            Head::Halves(halves) => {
+                for half in halves.iter().flatten() {
+                    match self.node(*half).symbol {
+                        Some(symbol) if self.kind_of(*half) == Some(syntax::IDENTIFIER) => {
+                            declared.push(symbol.0);
+                        }
+                        _ => self.pattern_symbols(*half, declared),
+                    }
+                }
+            }
+            Head::InOrder(_) | Head::Assign(_) => {}
+        }
+    }
+
     pub(super) fn lower_for_of(&mut self, id: NodeId, over: Over) -> Result<(), Diagnostic> {
         // `for await` carries the keyword as a **fourth child**, so the shape
         // here is four rather than three.
@@ -1682,21 +1720,7 @@ impl FuncBuilder<'_> {
             })?,
         };
         let head = self.head_for_the_sequence(head, initializer, sequence_value, forced);
-        let mut element_symbols = Vec::new();
-        if let Head::InOrder(names) = &head {
-            for name in names {
-                let Some(name) = *name else {
-                    element_symbols.push(None);
-                    continue;
-                };
-                element_symbols.push(Some(
-                    self.node(name)
-                        .symbol
-                        .ok_or_else(|| self.unsupported(name, "a `for...of` name with no symbol"))?
-                        .0,
-                ));
-            }
-        }
+        let element_symbols = self.in_order_symbols(&head)?;
         // A pattern reads one value and takes it apart; the names in it are not
         // what the walk hands over.
         let wanted = match &head {
@@ -1758,20 +1782,7 @@ impl FuncBuilder<'_> {
         self.assigned_symbols(body, &mut carried);
         self.carry_what_the_head_assigns(&head, &mut carried);
         let mut declared: Vec<u32> = element_symbols.iter().flatten().copied().collect();
-        match &head {
-            Head::Pattern(pattern) => self.pattern_symbols(*pattern, &mut declared),
-            Head::Halves(halves) => {
-                for half in halves.iter().flatten() {
-                    match self.node(*half).symbol {
-                        Some(symbol) if self.kind_of(*half) == Some(syntax::IDENTIFIER) => {
-                            declared.push(symbol.0);
-                        }
-                        _ => self.pattern_symbols(*half, &mut declared),
-                    }
-                }
-            }
-            Head::InOrder(_) | Head::Assign(_) => {}
-        }
+        self.declared_by_the_head(&head, &mut declared);
         self.declared_symbols(body, &mut declared);
         carried.retain(|symbol| Some(*symbol) == index || !declared.contains(symbol));
 

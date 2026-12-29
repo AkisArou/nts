@@ -191,7 +191,7 @@ impl FuncBuilder<'_> {
             (Some(syntax::NUMERIC_LITERAL), LiteralValue::Number(held)) => self
                 .literal_name(value)
                 .and_then(|text| text.parse::<f64>().ok())
-                .is_none_or(|written| written == *held),
+                .is_none_or(|written| written.to_bits() == held.to_bits()),
             _ => false,
         };
         let stated = matches!(

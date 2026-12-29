@@ -129,10 +129,6 @@ impl FuncBuilder<'_> {
     /// be erased on the way in. Storing the field's own representation was the
     /// first version and `verify` rejected it, which is the check earning its
     /// keep at the only place that could have got this wrong.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep semantic text and key projection beside its existing dispatch"
-    )]
     pub(super) fn decide_object_columns(
         &mut self,
         id: NodeId,

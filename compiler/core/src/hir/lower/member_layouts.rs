@@ -324,7 +324,7 @@ impl WrittenOrders {
     /// `names` in an order every literal writing a subset of them agrees with,
     /// and otherwise as they were: the first name no unplaced one precedes, at
     /// each step. Empty where the literals agree on none.
-    fn merged(&self, names: Vec<&str>) -> Vec<String> {
+    fn merged(&self, names: &[&str]) -> Vec<String> {
         let position = |name: &str| names.iter().position(|held| *held == name);
         // `(before, after)`, by position in `names`.
         let mut follows: Vec<(usize, usize)> = Vec::new();
@@ -896,12 +896,11 @@ impl FuncBuilder<'_> {
         let written = if let Some(written) = self.written_order.agreed.get(&signature) {
             written
         } else if omits && !self.written_order.disputed.contains(&signature) {
-            merged = self.written_order.merged(
-                fields
-                    .iter()
-                    .filter_map(|field| field.name.public_name())
-                    .collect(),
-            );
+            let names: Vec<&str> = fields
+                .iter()
+                .filter_map(|field| field.name.public_name())
+                .collect();
+            merged = self.written_order.merged(&names);
             &merged
         } else {
             return fields;
