@@ -452,8 +452,14 @@ impl FuncBuilder<'_> {
         else {
             return Err(self.unsupported(sequence, "a `for...of` over a type with no iterator"));
         };
-        let (callee, raises) =
-            self.implicit_method(sequence, ty, &MemberKey::method(iterator_member.clone()))?;
+        let iterator_key = MemberKey::method(iterator_member.clone());
+        let (callee, raises) = self.implicit_method(sequence, ty, &iterator_key)?;
+        if self.is_unimplemented(ty, &iterator_key, &callee) {
+            return Err(self.unsupported(
+                sequence,
+                "a walk of an interface whose `[Symbol.iterator]()` nothing in this program implements",
+            ));
+        }
         // **A generator `[Symbol.iterator]()` hands back its frame**, and
         // `member_returns` reads the declared `Generator<T, …>`, which has no
         // representation because this compiler does not build that object. The

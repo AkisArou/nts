@@ -451,6 +451,24 @@ impl FuncBuilder<'_> {
         Ok((self.method_callee(at, receiver, key, suffix)?, raises))
     }
 
+    /// Whether `callee`, which calls `key` through `receiver`, reaches no body:
+    /// no class and no literal of the program has one for it. `receiver` is an
+    /// interface then, the library's own included, which nothing implements.
+    pub(super) fn is_unimplemented(
+        &self,
+        receiver: TypeId,
+        key: &super::MemberKey,
+        callee: &Callee,
+    ) -> bool {
+        (matches!(callee, Callee::Direct(_)) || self.hierarchy.faces.contains(&receiver))
+            && Method::resolve(self, receiver, key).is_none_or(|method| {
+                !method
+                    .targets
+                    .iter()
+                    .any(|target| self.has_a_body(target.declaration))
+            })
+    }
+
     /// Poll before any result is consumed, then use the language's own throw
     /// boundary so enclosing finally/iterator actions run in lexical order.
     pub(super) fn implicit_raise_test(
