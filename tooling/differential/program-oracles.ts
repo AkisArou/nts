@@ -1,7 +1,11 @@
-import {runAsCommand} from "./command-entry/main.ts";
+import {isCommandExit,runAsCommand} from "./command-entry/main.ts";
 import {withPreparedOracle} from '../gate/canonical-environment.ts';
 // One producer owns the SDK; consumers read authenticated answers after it
 // exits. A bounded warm pool amortizes SDK startup without retaining its heaps.
+//
+// A run someone starts to check a change first takes the answers this machine
+// kept (program-kept-answers.ts) and measures the rest. Every other run
+// measures each program, and holds what was kept to it.
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {dirname,isAbsolute,join} from 'node:path';
@@ -14,12 +18,15 @@ import {readRecords,fixtureOf,generatedBenchmarkProject,type OracleTable} from '
 import {createProgramOracleResults} from './oracle-result-publisher.ts';
 import {resultHash,type ProgramAnswer,type ProgramCapture} from './oracle-results.ts';
 import {programOracleDirectory} from './oracle-result-scope.ts';
+import {keptAnswersDirectory} from './kept-answers.ts';
+import {openKeptPrograms,programAnswersRuleFrom,NOT_KEPT,PROGRAM_ANSWERS_REPORT,type Asked,type NotKept,type ProgramAnswersReport,type ProgramAnswersRule} from './program-kept-answers.ts';
 export {programOracleDirectory} from './oracle-result-scope.ts';
 import {OUTCOMES,outcomeFixtures,runMode,materialise} from '../conformance/outcomes-project.ts';
 import {ownCensusScratch} from '../census/census-scratch.ts';
 import {memoryRun,closeMemoryRun,workerCapBytes} from '../census/worker-memory.ts';
 import {runMemoryWorkers} from '../census/worker-pool.ts';
 import {ToolingInstrumentError,publishToolingFailure} from '../gate/step-result.ts';
+import {readsProgram} from '../gate/program-oracle-consumers.ts';
 
 /**
  * What a program holds, measured as it runs: its worker's scope over the
@@ -113,41 +120,95 @@ export function programOracleTasks(directory:string):ProgramOracleTask[]{
   return tasks;
 }
 
-export async function produceProgramOracles({directory,jobs=Math.min(2,availableParallelism()),tasks:provided}: {directory:string;jobs?:number;tasks?:ProgramOracleTask[]}):Promise<void>{
+/** How many workers may hold an SDK at once, and how many may plan what kept answers
+ * are for: a plan is short and small, and the run's tokens still bound them all. */
+export const PROGRAM_WORKERS=2,PLAN_WORKERS=8;
+type Row={path:string;bucket:string;why?:string;question?:string;driverSha256?:string;answer?:ProgramAnswer;capture?:ProgramCapture;memory?:ProgramMemory};
+
+export async function produceProgramOracles({directory,jobs=Math.min(PROGRAM_WORKERS,availableParallelism()),tasks:provided,rule={take:false,why:'its caller names no rule'},kept:keptDirectory}:
+  {directory:string;jobs?:number;tasks?:ProgramOracleTask[];rule?:ProgramAnswersRule;/** Where this machine keeps answers; without it, none are kept. */kept?:string}):Promise<ProgramAnswersReport>{
   if(typeof directory!=='string'||!isAbsolute(directory))throw Error('program oracle publication requires an explicit absolute root');
   const inputs=join(directory,'tasks'),results=join(directory,'results');
   mkdirSync(inputs,{recursive:true});mkdirSync(results,{recursive:true});
-  const tasks=provided??programOracleTasks(directory);
+  // Someone checking a change needs the programs of the steps they named.
+  const tasks=provided??programOracleTasks(directory).filter(({subject})=>!rule.take||readsProgram(rule.steps,subject));
   const {path:scratch,cleanup}=ownCensusScratch(closeMemoryRun);
   try{
     const {acquireToken}=await import('../gate/tokens.mjs');
     if(!Number.isSafeInteger(jobs)||jobs<1)throw Error('invalid program oracle worker count');
-    const subjects=new Map<string,string>();
-    const paths=tasks.map(task=>{const file=join(inputs,resultHash(task.subject)+'.json');writeFileSync(file,JSON.stringify(task));subjects.set(file,task.subject);return file;});
+    const files=new Map(tasks.map(task=>[join(inputs,resultHash(task.subject)+'.json'),task]));
+    for(const [file,task] of files)writeFileSync(file,JSON.stringify(task));
     const writer=createProgramOracleResults(results,oracleRecipeIdentity()),errors:string[]=[];
-    let done=0,budgets=0;
     const report=(message:string)=>process.stderr.write('  '+message+'\n');
     // Every worker keeps the case's hard budget; its lease separately sizes
     // admission from measured peaks or live use, at every pool width.
-    const memory=memoryRun(),workers=Math.min(jobs,paths.length);
-    await runMemoryWorkers({paths,jobs:workers,memory,workerBytes:workerCapBytes(),recycleAfterCases:16,recycleAboveBytes:PROGRAM_WORKER_RECYCLE_BYTES,
+    const pool=(worker:string,paths:string[],width:number,onRow:(row:Row)=>void,recycle={})=>paths.length?runMemoryWorkers({paths,jobs:Math.min(width,paths.length),memory:memoryRun(),workerBytes:workerCapBytes(),...recycle,
       key:'program-oracles',what:'program oracle references',
-      token:(path,signal)=>acquireToken({project:subjects.get(path)!,backend:'node'},signal),
-      args:index=>[fileURLToPath(new URL('./program-oracle-worker.ts',import.meta.url)),join(scratch,'w'+index),join(directory,'executables')],report,
-      onRow:(row:{path:string;bucket:string;why?:string;answer?:ProgramAnswer;capture?:ProgramCapture;memory?:ProgramMemory})=>{
-        if(row.bucket!=='oracle-reference'||!row.answer||!row.capture)errors.push(row.path+': '+(row.why??row.bucket));
-        else {writer.add(row.answer,row.capture);if(row.answer.kind==='budget')budgets++;}
-        if(++done%100===0)report(`${done}/${paths.length} program answers finalized`);
-      }});
+      token:(path,signal)=>acquireToken({project:files.get(path)!.subject,backend:'node'},signal),
+      args:index=>[fileURLToPath(new URL(worker,import.meta.url)),join(scratch,'w'+index),join(directory,'executables')],report,onRow}):undefined;
+
+    // What was kept is an aid: a fault in it is said, and node is asked instead.
+    let store:ReturnType<typeof openKeptPrograms>|undefined;
+    const aided=<T>(what:string,use:(store:ReturnType<typeof openKeptPrograms>)=>T):T|undefined=>{
+      if(!store)return undefined;
+      try{return use(store);}
+      catch(error){if(isCommandExit(error))throw error;store=undefined;report(`kept answers are not used any more in this run: ${what}: ${String(error)}`);return undefined;}
+    };
+    if(keptDirectory!==undefined)try{store=openKeptPrograms(keptDirectory);}catch(error){if(isCommandExit(error))throw error;report('kept answers are not used in this run: '+String(error));}
+    const take=(file:string,asked:Asked)=>{
+      const found=aided('taking one',store=>store.take(files.get(file)!,asked));
+      if(!found)return false;
+      writer.add(found.answer,found.capture);
+      if(found.answer.kind==='budget'){budgets++;overBound++;report('ORACLE BUDGET: '+found.answer.subject+': '+JSON.stringify(found.answer.budget));}
+      return true;
+    };
+    const missing=new Set(files.keys());
+    let done=0,budgets=0,overBound=0,compared=0;
+    if(rule.take&&store){
+      const planning:string[]=[];
+      for(const [file,task] of files){
+        if(!store?.has(task.subject))continue;
+        if(task.mode==='calls')planning.push(file);
+        else if(take(file,store.asks(task)))missing.delete(file);
+      }
+      // A plan that fails is the measuring worker's to report.
+      await pool('./program-plan-worker.ts',planning,PLAN_WORKERS,row=>{if(row.bucket==='oracle-plan'&&take(row.path,row))missing.delete(row.path);});
+    }
+    const taken=files.size-missing.size;
+    const differed:string[]=[],unkept=new Map<NotKept,string[]>();
+    await pool('./program-oracle-worker.ts',[...missing],jobs,row=>{
+      const task=files.get(row.path)!,{answer,capture}=row;
+      if(row.bucket!=='oracle-reference'||!answer||!capture)errors.push(row.path+': '+(row.why??row.bucket));
+      else{
+        writer.add(answer,capture);if(answer.kind==='budget')budgets++;
+        aided('keeping '+task.subject,store=>{
+          const wrong=store.differs(task,row,answer);
+          if(wrong!==undefined)compared++;
+          if(wrong)differed.push(task.subject);
+          const why=store.keep(task,row,answer,capture,row.path);
+          if(why)unkept.set(why,[...unkept.get(why)??[],task.subject]);
+        });
+      }
+      if(++done%100===0)report(`${done}/${missing.size} program answers finalized`);
+    },{recycleAfterCases:16,recycleAboveBytes:PROGRAM_WORKER_RECYCLE_BYTES});
     if(errors.length)throw new ToolingInstrumentError('tooling-setup','program oracle references were not measured:\n'+errors.join('\n'));
-    if(done!==paths.length)throw Error(`program oracle references incomplete: ${done}/${paths.length}`);
+    if(done!==missing.size)throw Error(`program oracle references incomplete: ${done}/${missing.size}`);
     cleanup();const root=writer.publish();
-    process.stdout.write(`  Program oracle references: ${root.count-budgets} measured once, ${budgets} loud budget outcomes; SDK workers drained before native execution\n`);
+    aided('saving them',store=>store.save());
+    const say=(line:string)=>process.stdout.write('  '+line+'\n');
+    say(`Program oracle references: ${root.count-budgets} answered once, ${budgets} loud budget outcomes; SDK workers drained before native execution`);
+    say(rule.take?`node's answers: ${taken} kept by this machine${overBound?` (${overBound} of them over its bound, not run again)`:''}, ${done} measured`:`node's answers: 0 kept by this machine, ${done} measured: ${rule.why}`);
+    for(const [why,subjects] of unkept)say(`measured every time, ${NOT_KEPT[why]}: ${subjects.length}: ${subjects.toSorted().join(', ')}`);
+    if(compared)say(`kept answers held to this run's: ${compared}, ${differed.length} differ`);
+    for(const subject of differed)say('KEPT ANSWER DIFFERS: '+subject+': node now answers the same question otherwise; it is measured again');
+    const answers:ProgramAnswersReport={taken,measured:done,compared,differed,rule:rule.take?'takes kept answers':rule.why};
+    writeFileSync(join(results,PROGRAM_ANSWERS_REPORT),JSON.stringify(answers)+'\n');
+    return answers;
   }finally{cleanup();}
 }
 
 runAsCommand(import.meta.url,async()=>{
   await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true});
-  try{const at=process.argv.indexOf('--jobs');await produceProgramOracles({directory:programOracleDirectory(),jobs:at<0?undefined:Number(process.argv[at+1])});}
+  try{const at=process.argv.indexOf('--jobs');await produceProgramOracles({directory:programOracleDirectory(),jobs:at<0?undefined:Number(process.argv[at+1]),rule:programAnswersRuleFrom(),kept:keptAnswersDirectory('program')});}
   catch(error){const failure=error instanceof ToolingInstrumentError?error:new ToolingInstrumentError('tooling-setup',String(error instanceof Error?error.stack:error));publishToolingFailure(failure);process.stderr.write(failure.message+'\n');process.exitCode=2;}
 });

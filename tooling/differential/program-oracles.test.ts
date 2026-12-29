@@ -108,7 +108,11 @@ test('program consumers read completed answers from an nts-dev planner after the
   writeFileSync(join(observed,'tsconfig.json'),readFileSync(join(project,'tsconfig.json')));
   writeFileSync(join(observedSources,'value.mjs'),'export const value=23;\n');
   writeFileSync(join(observedSources,'main.ts'),"import {value} from './value.mjs';console.log(value);\n");
+  const printing=join(root,'printing');mkdirSync(join(printing,'src'),{recursive:true});
+  for(const file of ['package.json','tsconfig.json'])writeFileSync(join(printing,file),readFileSync(join(project,file)));
+  writeFileSync(join(printing,'src/main.ts'),'export function answer(x:number):number{console.log(x);return x+19;}\n');
   const tasks:ProgramOracleTask[]=[{subject:'tests/programs/private-producer',project:join(project,'tsconfig.json'),entry:join(source,'main.ts'),mode:'calls',program:false,observations:[]},
+    {subject:'tests/programs/printing-producer',project:join(printing,'tsconfig.json'),entry:join(printing,'src/main.ts'),mode:'calls',program:false,observations:[]},
     {subject:'tests/outcomes/private-producer',project:join(observed,'tsconfig.json'),entry:join(observedSources,'main.ts'),mode:'observation',program:false,observations:[]}];
   const binary=resolve(process.env.NTS_BIN??join(REPOSITORY,'target/release/nts'));
   const profile=join(root,'target/nts-dev'),calls=join(root,'planner-calls');mkdirSync(profile,{recursive:true});
@@ -138,18 +142,22 @@ await produceProgramOracles({directory:process.argv[1],jobs:1,tasks:JSON.parse(p
     assert.equal(produced.status,0,produced.stdout+produced.stderr);
     assert.equal(openProgramOracleResults(programOracleHandoff(join(directory,'results')),oracleRecipeIdentity()).get(tasks[0]!.subject).kind,'calls');
   }
-  assert.deepEqual(readFileSync(calls,'utf8').trim().split('\n'),[planner,planner,planner,planner]);
+  assert.deepEqual(readFileSync(calls,'utf8').trim().split('\n'),Array(8).fill(planner));
   const handoff=programOracleHandoff(join(fixturePublication,'results'));
   const reader=openProgramOracleResults(handoff,oracleRecipeIdentity()),answer=reader.get(tasks[0]!.subject);
   assert.equal(answer.kind,'calls');if(answer.kind!=='calls')throw Error('missing calls');
-  assert.ok(answer.count>1);assert.equal(answer.rows.length,answer.count);assert.ok(answer.replay);
-  const observation=reader.get(tasks[1]!.subject);assert.equal(observation.kind,'observation');
+  assert.ok(answer.count>1);assert.equal(answer.rows.length,answer.count);
+  assert.equal(answer.replay,undefined,'no window of silent calls prints anything');
+  const printed=reader.get(tasks[1]!.subject);assert.equal(printed.kind,'calls');
+  if(printed.kind!=='calls')throw Error('missing calls');
+  assert.ok(printed.stdout.length>0);assert.ok(printed.replay,'a backend may ask what some of the calls print');
+  const observation=reader.get(tasks[2]!.subject);assert.equal(observation.kind,'observation');
   if(observation.kind!=='observation')throw Error('missing observation');
   assert.equal(observation.observation.result,'exit 0');assert.equal(observation.observation.printed.stdout,'23\n');
-  const ran=spawnSync(binary,['check',tasks[0]!.project],{encoding:'utf8',maxBuffer:8*1024**2,
+  for(const task of tasks.slice(0,2)){const ran=spawnSync(binary,['check',task.project],{encoding:'utf8',maxBuffer:8*1024**2,
     env:{...privateEnv,NTS_PROGRAM_ORACLE:JSON.stringify(handoff),NTS_ORACLE_TYPESCRIPT:join(root,'there-is-no-sdk-here'),NODE_OPTIONS:'--no-experimental-strip-types',NTS_BACKEND:'c'}});
   assert.equal(ran.status,0,ran.stdout+ran.stderr);
-  assert.match(ran.stdout,/agreed on/);
+  assert.match(ran.stdout,/agreed on/);}
   writeFileSync(join(source,'main.ts'),'export function answer(x:number):number{return x+23;}\n');
   assert.throws(()=>reader.get(tasks[0]!.subject),/filesystem .* changed/);
 });

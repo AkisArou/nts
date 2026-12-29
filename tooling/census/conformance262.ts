@@ -47,7 +47,7 @@ import {cacheLocation} from '../gate/cache-capabilities.ts';
 // `--kept-answers` is for checking a change by hand, on the TypeScript suite:
 // node answers each case once per machine rather than once per backend and run.
 // An answer is taken again only while its source, node, harness and input facts
-// are unchanged (kept-answers.ts). The gate's steps and every record writer
+// are unchanged (differential/kept-answers.ts). The gate's steps and every record writer
 // measure node themselves, so both refuse it.
 //
 // `--record-pending <tsv>` is the full check's writer, after landing

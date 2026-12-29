@@ -168,11 +168,41 @@ runs after landing until a row names it.
 **Fixtures.** An outcomes fixture runs `jvm-verifies`: a fixture the JVM
 declines needs its `jvm-declines.known` row in the same commit. The program
 steps (`examples`, `llvm`, `llvm-rc`, `jvm`, `rc`, `outcomes`) need
-`program-oracles`, which captures the whole corpus and takes longer than a
+`program-oracles`, which asks node about the whole corpus and takes longer than a
 landing alone, so they run in the full check. A worker adding a
 `tests/programs/` or `tests/outcomes/` fixture runs those steps itself, with
 their policy rows (`verdict-policy.ts`, `jvm-declines.known`), before it
 reports the change.
+
+**Kept program answers.** A run someone starts by hand to check a change
+(`node tooling/gate/run.mjs outcomes jvm`) answers only the programs its steps
+read, and takes each answer this machine already has from node, in
+`~/.cache/nts/program-answers`, if nothing it rests on has changed: the plan
+this compiler makes of the program (its generated cases and driver) and the
+code that runs it, node's build and options, the oracle and its harness, and
+every file, link, listing and failed lookup the program's run read. Anything
+else is measured. `program-oracles` says how many answers were kept and how
+many measured. It measures some programs every time, and names them:
+
+- one whose source may read the clock, chance, a timer, the collector, the
+  machine or the network (`READS_THE_HOST`). An imported package brings in
+  every package installed beside it;
+- one that prints beside its calls, because a backend may ask node for part of
+  what it printed, which needs that run's own image;
+- one whose answer names the folder it ran in, or whose planner passed its
+  bound.
+
+A program over its CPU or memory bound has no answer. What is kept is that it
+passed that bound, so a run by hand reports the budget as loudly without
+running it again; under another bound node is asked again, and an answer is
+never replaced by a budget.
+
+A run whose verdict others rely on measures node itself and prints the rule
+that says so (`programAnswersRule`): any run at the landing's, the full check's
+or a culprit search's rank, a canonical run, and one that records step times.
+It also holds what was kept to what it measured, and prints
+`KEPT ANSWER DIFFERS` with the program's name if node now answers the same
+question otherwise. Its summary lists them under the step's `program_answers`.
 
 **The slowest tooling tests run only in the full check.**
 `tooling/gate/tooling-slow.json` lists them with their measured seconds. A

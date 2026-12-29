@@ -1,20 +1,19 @@
 import {requireSealedOracleRun} from '../gate/host-environment.ts';
 // The pool owns admission, tokens and this process's complete resident group.
 import {writeFileSync,mkdirSync} from 'node:fs';
-import {dirname,join,resolve} from 'node:path';
+import {dirname,join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {OracleWorker,finishOracleSnapshot,oracleSnapshotReady,type OraclePrepared} from './oracle-emit.ts';
 import {REPOSITORY} from './oracle-services.ts';
+import {programPlanner} from './program-planner.ts';
 import {removeOracleSnapshot} from './oracle-snapshot.ts';
 import {requestOracleImprovement} from './oracle-records.ts';
-import {runOraclePlanner} from './oracle-execution.ts';
 import {type OracleBudget} from './oracle-runtime.ts';
 import {resultHash,type ProgramAnswer} from './oracle-results.ts';
 import {OracleFilesystem} from './oracle-filesystem.ts';
 import type {ProgramMemory,ProgramOracleTask} from './program-oracles.ts';
 import {captureProgramOracle} from './oracle-result-capture.ts';
 import {compileSync,inResidentWorker} from '../census/worker-memory.ts';
-import {gateEnvironment} from '../gate/canonical-environment.ts';
 import {oracleToolchainLocation} from '../gate/host-environment.ts';
 import {hostObservations,HostObservationError} from '../gate/host-observations.ts';
 import {observeOutcomeNode} from '../conformance/outcomes-oracle.ts';
@@ -25,10 +24,8 @@ if(!scratch||!executables)throw Error('program oracle worker has no owned scratc
 if(!inResidentWorker())throw Error('program oracle worker requires its bounded scope');
 requireSealedOracleRun(process.env);
 mkdirSync(scratch,{recursive:true});mkdirSync(executables,{recursive:true});
-// The run builds and pins siblings together, in its chosen Cargo profile.
-const planner=join(dirname(resolve(process.env.NTS_BIN??join(process.env.CARGO_TARGET_DIR??join(REPOSITORY,'target'),'release/nts'))),'oracle-plan');
+const {planner,env:plannerEnv,plan,question}=programPlanner(scratch);
 const tools={nts:process.env.NTS_BIN??'',cc:'cc',memoryCapKb:6_000_000};
-const plannerEnv=gateEnvironment(process.env,{run:process.env.NTS_GATE_RUN_DIR??scratch,owned:{NTS_BACKEND:'c'}}).env;
 // The plan's supervisor bounds the Node execution it runs (oracle-execution.ts).
 function execute(args:string[]){
   const result=compileSync(tools,planner,['--execute',...args],{encoding:'utf8',maxBuffer:64*1024**2,env:plannerEnv});
@@ -54,22 +51,23 @@ try{for await(const path of createInterface({input:process.stdin,crlfDelay:Infin
     const request={project:task.project,entry:task.entry,directory,observations:[...task.observations,...taskFiles.captured()],
       ...(task.mode==='observation'?{preloads:[...OUTCOME_ORACLE_PRELOADS],sourceAssets:outcomeSourceAssets()}:{} )};
     owner=await (task.program?worker.prepare(request):worker.prepareTranspiled(request));
-    let answer:ProgramAnswer;
+    let answer:ProgramAnswer,asked=task.mode==='observation'?question(task):undefined;
     if(task.mode==='calls'){
-      const planned=await runOraclePlanner(planner,[task.project],{env:plannerEnv});
+      const planned=await plan(task);
       if('budget' in planned)answer={version:1,subject:task.subject,project:task.project,entry:task.entry,kind:'budget',budget:planned.budget};
       else{
-        const planText=planned.plan,plan=JSON.parse(planText) as {driver:string;case_count:number};
-        const file=join(scratch,'plan.json');writeFileSync(file,planText);
-        const result=JSON.parse(execute([file,resultHash(planText),owner.manifest,scratch])) as
+        const file=join(scratch,'plan.json');writeFileSync(file,planned.text);asked=planned.question;
+        const result=JSON.parse(execute([file,resultHash(planned.text),owner.manifest,scratch])) as
           {version:number;provisional:boolean;rows:string[];stdout:number[];stderr:number[];program?:{stdout:number[];exitCode:number};budget?:OracleBudget&{phase:'prepare'|'execute'};residentPeakBytes?:number|null};
         if(Number.isSafeInteger(result.residentPeakBytes)&&result.residentPeakBytes!>0)oraclePeakBytes=result.residentPeakBytes!;
         if(result.version!==1||result.provisional!==true)throw Error('program oracle supervisor returned no provisional answer');
-        const identity={version:1 as const,subject:task.subject,project:task.project,entry:task.entry,driverSha256:resultHash(plan.driver)};
+        const identity={version:1 as const,subject:task.subject,project:task.project,entry:task.entry,driverSha256:planned.driverSha256};
         // A plan of no cases ran whole: its answer is what it printed and its status.
         answer=result.budget?{...identity,kind:'budget',budget:result.budget}
-          :plan.case_count===0?{...identity,kind:'program',stdout:result.program!.stdout,exitCode:result.program!.exitCode}
-          :{...identity,kind:'calls',count:plan.case_count,rows:result.rows,stdout:result.stdout,stderr:result.stderr,replay:owner};
+          :planned.cases===0?{...identity,kind:'program',stdout:result.program!.stdout,exitCode:result.program!.exitCode}
+          :{...identity,kind:'calls',count:planned.cases,rows:result.rows,stdout:result.stdout,stderr:result.stderr,
+            // A build that names no supervisor asks for the image whatever was printed.
+            ...(result.stdout.length||result.stderr.length||!asked?{replay:owner}:{})};
       }
     }else{
       const observation=observeOutcomeNode(owner,task.entry,dirname(task.project));
@@ -81,13 +79,14 @@ try{for await(const path of createInterface({input:process.stdin,crlfDelay:Infin
     const capture=captureProgramOracle(owner);
     if(answer.kind==='calls')requestOracleImprovement(REPOSITORY,task.entry);
     if(answer.kind==='budget')console.error('ORACLE BUDGET: '+task.subject+': '+JSON.stringify(answer.budget));
-    // Only executable data needed by rare selected-window replays survives.
-    // The warm SDK and its captured package bytes are never retained here.
-    keep=answer.kind==='calls';
+    // A backend may ask what some of the calls print, once it has seen all they
+    // print: only then does the executable data survive. The warm SDK and its
+    // captured package bytes are never retained here.
+    keep=answer.kind==='calls'&&answer.replay!==undefined;
     if(!keep)removeOracleSnapshot(directory);
     const scopePeakBytes=peak.read();
     const memory:ProgramMemory|undefined=Number.isSafeInteger(scopePeakBytes)&&scopePeakBytes>0?{scopePeakBytes,oraclePeakBytes}:undefined;
-    process.stdout.write(JSON.stringify({path,bucket:'oracle-reference',answer,capture,...(memory?{memory}:{})})+'\n');
+    process.stdout.write(JSON.stringify({path,bucket:'oracle-reference',answer,capture,...(asked?{question:asked}:{}),...(memory?{memory}:{})})+'\n');
   }catch(error){process.stdout.write(JSON.stringify({path,bucket:'infrastructure-error',why:error instanceof Error?error.stack:String(error)})+'\n');}
   finally{if(directory&&!keep)removeOracleSnapshot(directory);}
 }}finally{peak.close();worker.close();}

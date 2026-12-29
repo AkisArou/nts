@@ -75,7 +75,7 @@ if [ "$1" = --call ]; then
   waitfor() { node --input-type=module -e '${WAIT_FOR}' "$@"; }
   instrument() { printf '{"version":1,"verdict":"%s","kind":"%s","step":"%s","attempt":"%s","reason":"%s"}\\n' "$1" "$2" "$step" "$NTS_GATE_STEP_ATTEMPT" "$3" > "$NTS_GATE_STEP_RESULT"; exit 75; }
   if [ "$step" = program-oracles ]; then
-    node --input-type=module -e 'import {createProgramOracleResults} from ${JSON.stringify(new URL("../differential/oracle-result-publisher.ts",import.meta.url).href)};import {programOracleDirectory} from ${JSON.stringify(new URL("../differential/oracle-result-scope.ts",import.meta.url).href)};import {oracleRecipeIdentity} from ${JSON.stringify(new URL("../differential/oracle-runtime.ts",import.meta.url).href)};import {join} from "node:path";createProgramOracleResults(join(programOracleDirectory(),"results"),oracleRecipeIdentity()).publish();' || exit $?
+    node --input-type=module -e 'import {createProgramOracleResults} from ${JSON.stringify(new URL("../differential/oracle-result-publisher.ts",import.meta.url).href)};import {programOracleDirectory} from ${JSON.stringify(new URL("../differential/oracle-result-scope.ts",import.meta.url).href)};import {oracleRecipeIdentity} from ${JSON.stringify(new URL("../differential/oracle-runtime.ts",import.meta.url).href)};import {join} from "node:path";import {writeFileSync} from "node:fs";const results=join(programOracleDirectory(),"results");createProgramOracleResults(results,oracleRecipeIdentity()).publish();writeFileSync(join(results,"answers.json"),JSON.stringify({taken:0,measured:0,compared:0,differed:[],rule:"a fixture"}));' || exit $?
   fi
   echo "$step $NTS_TEST_PROFILE $NTS_BIN $CARGO_INCREMENTAL" >> "$controls/calls"
   case $control in

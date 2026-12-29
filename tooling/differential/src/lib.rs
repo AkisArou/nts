@@ -1069,6 +1069,7 @@ pub fn oracle_plan_naming(
         "generator_version":1,"generator_digest":oracle_generator_digest(),
         "case_key":key,"case_count":cases.len(),"cases":cases,"signature":signature,
         "source_exports":checked.source_exports,
+        "supervisor":oracle_run::supervisor_identity()?,
         "driver":driver(&format!("file://{absolute}"), &checked.testable, Engine::Node)});
     if let Some(domain) = checked.input_domain {
         plan["input_domain"] = serde_json::to_value(domain)?;

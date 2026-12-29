@@ -16,6 +16,7 @@ export const COMPILER_TOOLING_TESTS: ReadonlySet<string> = new Set([
   "tooling/census/output-checkpoint.test.ts",
   "tooling/census/sampling-cli.test.ts",
   "tooling/census/test262-census.test.ts",
+  "tooling/differential/program-kept-answers.test.ts",
   "tooling/differential/program-oracles.test.ts",
   "tooling/gate/artifact-reuse.test.ts",
   "tooling/gate/oracle-entry-sessions.test.ts",

@@ -28,7 +28,7 @@ const identityInputs={
 const referenceInputs=[
   ['../typescript-oracles.ts',fileInput(new URL('../typescript-oracles.ts',import.meta.url))],
   ['../typescript-oracle-results.ts',fileInput(new URL('../typescript-oracle-results.ts',import.meta.url))],
-  ['../kept-answers.ts',fileInput(new URL('../kept-answers.ts',import.meta.url))],
+  ['../../differential/kept-answers.ts',fileInput(new URL('../../differential/kept-answers.ts',import.meta.url))],
   ['../typescript-oracle-capture.ts',fileInput(new URL('../typescript-oracle-capture.ts',import.meta.url))],
 ] as const;
 

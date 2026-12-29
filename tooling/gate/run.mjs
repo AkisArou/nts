@@ -141,6 +141,7 @@ import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {typeScriptOracleDirectory} from '../census/typescript-oracle-capture.ts';
 import {typeScriptOracleHandoff} from '../census/typescript-oracle-results.ts';
 import {programOracleHandoff} from '../differential/oracle-results.ts';
+import {PROGRAM_ANSWERS,PROGRAM_ANSWERS_REPORT,programAnswersRule} from '../differential/program-kept-answers.ts';
 import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
 import {TreeAuditError,TreeWriteAudit,knownWriteLines,sanctionedOutputs,sharedWriteLines,stepWriteLines,stepWriteReason} from './tree-writes.ts';
@@ -502,6 +503,11 @@ function stepEnv(step, slots, scope, startupDirectory) {
   if(PROGRAM_ORACLE_CONSUMERS.includes(step.name)){
     if(results.get('program-oracles')?.verdict!=='PASS'||!programOracleReference)throw new ToolingInstrumentError('tooling-setup','program oracle reference prerequisite did not pass');
     owned.NTS_PROGRAM_ORACLE=JSON.stringify(programOracleReference);
+  }
+  if(step.name==='program-oracles'){
+    // Asked for alone, it answers every program: no step it names itself for reads fewer.
+    const readers=plan.filter(name=>PROGRAM_ORACLE_CONSUMERS.includes(name));
+    Object.assign(owned,{[PROGRAM_ANSWERS]:JSON.stringify(programAnswersRule({canonical:normalized.report.canonical,rank:PRIORITY,recordsTimes:RECORD_TIMES,steps:readers.length?readers:[step.name]}))});
   }
   const e = gateEnvironment(env, { run: RUN_DIR, owned }).env;
   const before={...e};
@@ -1705,7 +1711,11 @@ async function start(step, slots, rider = false, signal) {
       }catch(error){if(isCommandExit(error))throw error;instrument={kind:'tooling-setup',reason:'TypeScript oracle reference publication failed: '+error.message};}
     }
     if(!instrument&&step.name==='program-oracles'&&code===0&&!signal){
-      try{programOracleReference=programOracleHandoff(join(programOracleDirectory(env),'results'));extra.oracle_reference=programOracleReference;}
+      try{
+        const results=join(programOracleDirectory(env),'results');
+        programOracleReference=programOracleHandoff(results);extra.oracle_reference=programOracleReference;
+        Object.assign(extra,{program_answers:JSON.parse(readFileSync(join(results,PROGRAM_ANSWERS_REPORT),'utf8'))});
+      }
       catch(error){if(isCommandExit(error))throw error;instrument={kind:'tooling-setup',reason:'program oracle reference publication failed: '+error.message};}
     }
     if (cleanupError || spawnError) {

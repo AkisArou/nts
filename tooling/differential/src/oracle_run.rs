@@ -63,6 +63,15 @@ pub(super) fn execution_identity() -> Result<String> {
     Ok(super::oracle_emit::digest(&serde_json::to_vec(&hashes)?))
 }
 
+/// This package's own sources: what plans a program and runs node for it.
+pub(super) fn supervisor_identity() -> Result<String> {
+    let files: Vec<_> = SUPERVISOR_FILES
+        .iter()
+        .map(|&(name, bytes)| (name, super::oracle_emit::digest(bytes)))
+        .collect();
+    Ok(super::oracle_emit::digest(&serde_json::to_vec(&files)?))
+}
+
 fn source_root() -> Result<camino::Utf8PathBuf> {
     let raw = std::env::var("NTS_ORACLE_DEPENDENCIES")
         .context("oracle has no owned dependency capability")?;

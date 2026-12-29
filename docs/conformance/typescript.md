@@ -109,7 +109,10 @@ no SDK or preparation heaps. They authenticate the answer and replay every
 recorded original observation on use. A native refusal may require another
 execution of a selected case window: that uses the producer's authenticated
 JavaScript image, with the ordinary byte, domain and finalization checks, and
-does not start an SDK. Answers and replay images belong only to this run.
+does not start an SDK. Only a program that printed beside its calls has such an
+image: with no output, no window has any. The published answers and images
+belong only to this run, though a run started by hand may publish answers its
+machine kept ([kept program answers](../workflow.md#landing-the-landing-check)).
 
 The target is one constant for the pinned Node 26. The permanent syntax
 controls in `tooling/differential/oracle-emit-resolution.test.ts` run the

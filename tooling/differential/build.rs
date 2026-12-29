@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 #[path = "oracle-recipe-paths.rs"]
@@ -37,7 +37,31 @@ fn main() {
     for path in paths {
         println!("cargo:rerun-if-changed={path}");
     }
+
+    // The code that runs node for a plan. The plan names it by this text, so an
+    // answer kept from another build is taken only where that code is the same.
+    let mut sources = BTreeSet::new();
+    rust_sources(&root.join("src"), &mut sources);
+    rust.push_str("pub(super) const SUPERVISOR_FILES: &[(&str, &[u8])] = &[\n");
+    for path in sources {
+        let asset = path.strip_prefix(&root).expect("a source of this package");
+        let asset = asset.to_str().expect("a source path in UTF-8");
+        writeln!(rust, "    {},", embedded(asset)).expect("write Rust source");
+    }
+    rust.push_str("];\n");
+    println!("cargo:rerun-if-changed=src");
     fs::write(output.join("oracle_inputs.rs"), rust).expect("write generated oracle inputs");
+}
+
+fn rust_sources(directory: &Path, found: &mut BTreeSet<PathBuf>) {
+    for entry in fs::read_dir(directory).expect("list this package's sources") {
+        let path = entry.expect("list this package's sources").path();
+        if path.is_dir() {
+            rust_sources(&path, found);
+        } else {
+            found.insert(path);
+        }
+    }
 }
 
 fn embedded(asset: &str) -> String {

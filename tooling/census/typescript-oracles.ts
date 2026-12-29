@@ -9,9 +9,9 @@ import {dataDirectory} from '../gate/reader-inputs/main.ts';
 // Two owners measure through here: the gate's `typescript-oracles` step, whose
 // answers always come from node in that run, and `conformance262.ts
 // --kept-answers`, outside the gate, which first takes the answers its machine
-// kept (kept-answers.ts) and measures only the cases those do not answer.
+// kept (differential/kept-answers.ts) and measures only the cases those do not answer.
 import { mkdirSync,readFileSync } from 'node:fs';
-import {join,relative} from 'node:path';
+import {join,relative,sep} from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { availableParallelism } from 'node:os';
 import {REPOSITORY} from '../differential/oracle-services.ts';
@@ -26,7 +26,7 @@ import { runMemoryWorkers } from './worker-pool.ts';
 import { createTypeScriptOracleResults,oracleResultHash,type TypeScriptOracleResult,type TypeScriptOracleResults } from './typescript-oracle-results.ts';
 import { typeScriptOracleDirectory } from './typescript-oracle-capture.ts';
 import { removeOracleSnapshot } from '../differential/oracle-snapshot.ts';
-import { keptAnswersDirectory,openKeptAnswers,sealedRun } from './kept-answers.ts';
+import { keptAnswersDirectory,openKeptAnswers,sealedRun } from '../differential/kept-answers.ts';
 import type { NodeResolutionSession } from '../differential/oracle-runtime.ts';
 const TYPESCRIPT_CASES=dataDirectory(new URL('../../tests/typescript/',import.meta.url));
 
@@ -42,6 +42,7 @@ export function typeScriptOraclePopulation(records:Selected[],named:{backend:str
   return records.filter(row=>wanted.has(row.path)).map(row=>row.path);
 }
 
+type TypeScriptAnswer=Omit<TypeScriptOracleResult,'observations'|'dependencyObservations'>;
 /** Answer these cases once, in this run's own reference. `kept` also offers
  * this machine's earlier answers, and keeps the ones measured now. */
 export async function measureTypeScriptAnswers({paths,jobs,scratch,kept=false}:{paths:string[];jobs:number;scratch:string;kept?:boolean}):Promise<TypeScriptOracleResults&{measured:number}>{
@@ -49,12 +50,12 @@ export async function measureTypeScriptAnswers({paths,jobs,scratch,kept=false}:{
   mkdirSync(inputs,{recursive:true});mkdirSync(results,{recursive:true});
   const identity=oracleResultHash(JSON.stringify(typescriptOracleIdentity())),writer=createTypeScriptOracleResults(results,identity);
   const current=kept?sealedRun():undefined;
-  const answers=current&&openKeptAnswers(keptAnswersDirectory(),{identity,...current,repository:REPOSITORY,inputs});
+  const answers=current&&openKeptAnswers<TypeScriptAnswer>(keptAnswersDirectory('typescript'),{identity,...current,repository:REPOSITORY});
   const sources=new Map(paths.map(path=>[path,readFileSync(join(REPOSITORY,path),'utf8')]));
   const missing=paths.filter(path=>{
-    const answer=answers?.take(path,oracleResultHash(sources.get(path)!));
-    if(answer)writer.add(answer,current!.session);
-    return !answer;
+    const kept=answers?.take(path,oracleResultHash(sources.get(path)!));
+    if(kept)writer.add({...kept.answer,observations:kept.observations},current!.session);
+    return !kept;
   });
   // These are small original program inputs, not snapshots. Make their
   // namespace stable before any captured directory listing is consulted.
@@ -67,7 +68,12 @@ export async function measureTypeScriptAnswers({paths,jobs,scratch,kept=false}:{
     args:index=>[fileURLToPath(new URL('./attempt262-worker.ts',import.meta.url)),join(scratch,'w'+index),'','',REPOSITORY,'0','','c','roots','oracle',inputs],
     report,onRow:(row:{path:string;bucket:string;why?:string;result?:TypeScriptOracleResult;session?:NodeResolutionSession})=>{
       if(row.bucket!=='oracle-reference'||!row.result||!row.session)errors.push(row.path+': '+(row.why??row.bucket));
-      else{writer.add(row.result,row.session);answers?.keep(row.result);}
+      else{
+        writer.add(row.result,row.session);
+        // Its generated project is left out: the source and the harness, both checked, are all it is made from.
+        const {observations,dependencyObservations=[],...answer}=row.result,project=join(inputs,oracleResultHash(row.path));
+        answers?.keep(row.path,answer.sourceSha256,answer,[...observations,...dependencyObservations].filter(({path})=>path!==project&&!path.startsWith(project+sep)));
+      }
       if(++done%500===0)report(`${done}/${missing.length} oracle references finalized`);
     },
   });

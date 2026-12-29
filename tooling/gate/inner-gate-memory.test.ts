@@ -61,7 +61,7 @@ cat <<'NAMES'
 ${listed.stdout.trim()}
 NAMES
 elif [ "$2" = program-oracles ]; then
-  node --input-type=module -e 'import {createProgramOracleResults} from ${JSON.stringify(new URL("../differential/oracle-result-publisher.ts",import.meta.url).href)};import {programOracleDirectory} from ${JSON.stringify(new URL("../differential/oracle-result-scope.ts",import.meta.url).href)};import {oracleRecipeIdentity} from ${JSON.stringify(new URL("../differential/oracle-runtime.ts",import.meta.url).href)};import {join} from "node:path";createProgramOracleResults(join(programOracleDirectory(),"results"),oracleRecipeIdentity()).publish();'
+  node --input-type=module -e 'import {createProgramOracleResults} from ${JSON.stringify(new URL("../differential/oracle-result-publisher.ts",import.meta.url).href)};import {programOracleDirectory} from ${JSON.stringify(new URL("../differential/oracle-result-scope.ts",import.meta.url).href)};import {oracleRecipeIdentity} from ${JSON.stringify(new URL("../differential/oracle-runtime.ts",import.meta.url).href)};import {join} from "node:path";import {writeFileSync} from "node:fs";const results=join(programOracleDirectory(),"results");createProgramOracleResults(results,oracleRecipeIdentity()).publish();writeFileSync(join(results,"answers.json"),JSON.stringify({taken:0,measured:0,compared:0,differed:[],rule:"a fixture"}));'
 else
   exec bash "$(dirname "$0")/token.sh" --step -- touch ${JSON.stringify(started)}
 fi

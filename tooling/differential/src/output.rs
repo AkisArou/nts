@@ -160,6 +160,11 @@ impl<'a> Oracle<'a> {
                 let reference = reference
                     .as_ref()
                     .context("missing program oracle reference")?;
+                // A complete answer with no output gives each window none, so its
+                // producer publishes no image to replay.
+                if reference.stdout.is_empty() && reference.stderr.is_empty() {
+                    return Ok(Printed::default());
+                }
                 anyhow::ensure!(
                     reference
                         .replay
@@ -357,6 +362,44 @@ mod tests {
             stderr: 0..0,
             native_decline: true,
         }
+    }
+
+    #[test]
+    fn a_shared_answer_without_output_gives_each_window_none_and_replays_nothing() {
+        let coverage = crate::oracle_coverage::Coverage {
+            count: 2,
+            key: String::new(),
+            budget: None,
+        };
+        let compiled = [crate::Testable {
+            name: "f".into(),
+            binding: None,
+            returns: nts_core::hir::HirType::NUMBER,
+            result_absent: nts_core::hir::Absent::Undefined,
+            params: Vec::new(),
+            input_pools: None,
+            excluded_tuples: Vec::new(),
+        }];
+        let shared = |stdout: &str| Oracle {
+            dir: "unused".into(),
+            entry: "unused".into(),
+            project: "unused".into(),
+            prepared: std::cell::RefCell::new(None),
+            reference: std::cell::RefCell::new(Some(
+                serde_json::from_value(serde_json::json!({"stdout":stdout.as_bytes()})).unwrap(),
+            )),
+            shared: true,
+            compiled: &compiled,
+            coverage: &coverage,
+        };
+        let native = run(b"extra\n", vec![stop(0..6, 0..1), stop(6..6, 0..1)]);
+        let compared = shared("")
+            .compare(&native, &run(b"", Vec::new()), &[])
+            .unwrap();
+        assert_eq!(compared.rejected_declines, 1);
+        // An answer that printed is never compared without its image.
+        let printed = shared("before\n").compare(&native, &run(b"before\n", Vec::new()), &[]);
+        assert!(format!("{:#}", printed.err().unwrap()).contains("no executable replay"));
     }
 
     #[test]
