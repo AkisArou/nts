@@ -11,10 +11,9 @@
 //! optional: its presence bit ([`crate::hir::presence`]).
 
 use super::{
-    Absent, ArrayFill, BinOp, ClassTest, Declares, Diagnostic, Enumerated, FuncBuilder, HirType,
-    Layout, ManagedType, NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, Terminator, TypeId,
-    TypeKind, ValueId, copied_keys::AN_ERRORS_KEYS, interfaces, object_builtins::property_order,
-    syntax,
+    Absent, ArrayFill, BinOp, Declares, Diagnostic, Enumerated, FuncBuilder, HirType, Layout,
+    ManagedType, NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, Terminator, TypeId, TypeKind,
+    ValueId, interfaces, object_builtins::property_order, syntax,
 };
 
 /// One own enumerable key.
@@ -110,11 +109,12 @@ impl FuncBuilder<'_> {
         let join = self.new_block();
         let erased = self.erased(object, Absent::Impossible, &origin);
         for (owner, keys) in others {
+            let (classes, test) = self.keys_test(owner);
             let is = self.push(
                 OpKind::InstanceOf {
                     value: erased,
-                    classes: vec![owner],
-                    test: ClassTest::Layout,
+                    classes,
+                    test,
                 },
                 HirType::Bool,
                 origin.clone(),
@@ -174,22 +174,14 @@ impl FuncBuilder<'_> {
         if self.known_allocation(object).is_some() {
             return Ok(Vec::new());
         }
-        let mut reaching = self
-            .hierarchy
-            .access_families
-            .structural_owners(self, own.owner);
-        reaching.sort_unstable();
         let mut found: Vec<HeldAs> = Vec::new();
-        for owner in reaching {
-            if owner == own.owner {
-                continue;
-            }
+        for owner in self.held_as(own.owner) {
             // One whose layout is refused is never built.
             let Ok(layout) = self.layout_of(id, owner) else {
                 continue;
             };
             let names = self
-                .without_an_errors_own(owner, self.enumerable_fields(owner, &layout))
+                .keys_of_an_error(owner, &layout, self.enumerable_fields(owner, &layout))
                 .map_or_else(
                     |_| Vec::new(),
                     |fields| {
@@ -202,10 +194,11 @@ impl FuncBuilder<'_> {
             if names.iter().eq(own.keys.iter().map(|key| &key.name)) {
                 continue;
             }
-            // One layout is one descriptor, which no test tells apart.
-            if own
-                .layout
-                .same_shape(&layout.fields, &layout.methods, layout.base)
+            // One layout is one descriptor, but for a class of errors.
+            if !self.hierarchy.is_an_error(owner)
+                && own
+                    .layout
+                    .same_shape(&layout.fields, &layout.methods, layout.base)
             {
                 return Err(self.unsupported(
                     id,
@@ -218,12 +211,20 @@ impl FuncBuilder<'_> {
                 ));
             }
             let keys = self.keys_laid_out(id, None, owner, layout);
+            // An error is what a type that names errors holds, and no accident
+            // of its structure: one whose keys cannot be listed is refused here.
+            let keys = if self.hierarchy.names_an_error(own.owner) {
+                Ok(keys?)
+            } else {
+                keys
+            };
             let at = found
                 .iter()
-                .position(|(earlier, _)| self.hierarchy.descends(owner, *earlier))
+                .position(|(earlier, _)| self.hierarchy.descends_from(owner, *earlier))
                 .unwrap_or(found.len());
             found.insert(at, (owner, keys));
         }
+        self.errors_first(&mut found, |(owner, _)| *owner);
         Ok(found)
     }
 
@@ -236,12 +237,6 @@ impl FuncBuilder<'_> {
         object: ValueId,
     ) -> Result<OwnKeys, Diagnostic> {
         let (owner, layout) = self.own_layout(id, argument, object)?;
-        if self.hierarchy.names_an_error(owner) {
-            return Err(self.unsupported(
-                id,
-                &format!("an `Object` static or `for...in` over {AN_ERRORS_KEYS}"),
-            ));
-        }
         self.keys_laid_out(id, Some(argument), owner, layout)
     }
 
@@ -260,7 +255,7 @@ impl FuncBuilder<'_> {
             })?;
         let enumerable = self.enumerable_fields(owner, &layout);
         let enumerable = self
-            .without_an_errors_own(owner, enumerable)
+            .keys_of_an_error(owner, &layout, enumerable)
             .map_err(|why| {
                 self.unsupported(id, &format!("an `Object` static or `for...in` over {why}"))
             })?;
@@ -296,44 +291,6 @@ impl FuncBuilder<'_> {
             layout,
             keys,
         })
-    }
-
-    /// `enumerable` without the members `Error` itself declares, where `owner`
-    /// is an error: its constructor makes `message`, `cause`, `errors` and
-    /// `stack` its instance's own and not enumerable, and `name` is its
-    /// prototype's. An assignment can make one of them an ordinary own
-    /// property, and a class can declare one; `Err` says so.
-    pub(super) fn without_an_errors_own(
-        &self,
-        owner: TypeId,
-        mut enumerable: Vec<(Enumerated, String)>,
-    ) -> Result<Vec<(Enumerated, String)>, String> {
-        if !self.hierarchy.is_an_error(owner) {
-            return Ok(enumerable);
-        }
-        let own = crate::hir::builtin::error_fields("AggregateError");
-        let is_own = |name: &str| {
-            name == "stack"
-                || own
-                    .iter()
-                    .any(|field| field.name.public_name() == Some(name))
-        };
-        for (_, name) in enumerable.iter().filter(|(_, name)| is_own(name)) {
-            let written =
-                super::interfaces::property(self.snapshot, owner, &PropertyKey::Name(name.clone()))
-                    .and_then(|property| property.declaration)
-                    .is_some_and(|at| self.node(at).flags & syntax::NODE_FLAGS_AMBIENT == 0);
-            if written {
-                return Err(format!("an error whose class declares `{name}` itself"));
-            }
-            if self.added_keys.unknown || self.added_keys.assigned.contains(name) {
-                return Err(format!(
-                    "an error whose `{name}` the program may assign, which can make it a key"
-                ));
-            }
-        }
-        enumerable.retain(|(_, name)| !is_own(name));
-        Ok(enumerable)
     }
 
     /// The presence bit of the optional property `name`, which every write of

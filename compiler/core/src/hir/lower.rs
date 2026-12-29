@@ -1172,7 +1172,10 @@ pub fn lower_within(
     // here, not read from the checker: they never proved their ancestry.
     let original_types = snapshot.types.len();
     let materialised = super::instantiate::materialise(snapshot);
-    let mut indexed = LoweringSnapshot::new(materialised.as_ref().unwrap_or(snapshot));
+    let snapshot = materialised.as_ref().unwrap_or(snapshot);
+    let (corrected, copies) = error_copies::corrected(snapshot).unzip();
+    let mut indexed = LoweringSnapshot::new(corrected.as_ref().unwrap_or(snapshot));
+    indexed.error_copies = copies.unwrap_or_default();
     indexed.rebound_static_calls = rebound_sites;
     indexed.string_limit = limit;
     let snapshot = &indexed;
@@ -2702,6 +2705,7 @@ mod body_entries;
 mod bound_functions;
 mod branch_values;
 mod buffers;
+mod built_literals;
 mod call_expression;
 mod call_site;
 mod callable_fields;
@@ -2725,6 +2729,8 @@ mod destructuring;
 mod diagnostics;
 mod elision_patterns;
 mod equality;
+mod error_copies;
+mod error_keys;
 mod exceptions;
 mod expression_types;
 mod field_initialization;

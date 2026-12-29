@@ -13,10 +13,7 @@ use super::{
     Absent, Enumerated, Held, HirType, Layout, ManagedType, Member, Named, Plan, Shape, Value,
     Writer, quoted, same_members, walk,
 };
-use crate::hir::lower::{
-    self, FuncBuilder,
-    copied_keys::{AN_ERRORS_KEYS, Lister},
-};
+use crate::hir::lower::{self, FuncBuilder, copied_keys::Lister};
 use nts_semantic_schema::{MemberKind, NodeId, TupleElementKind, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -213,12 +210,11 @@ impl FuncBuilder<'_> {
                 planning.request(super::QUOTE, Shape::Quote);
                 Value::String
             }
-            ManagedType::Object(object) if self.hierarchy.names_an_error(*object) => {
-                return Err(Why::Refused(AN_ERRORS_KEYS.to_owned()));
-            }
             // `object`, or a function's type: what it holds is whatever was
             // put there.
-            ManagedType::Object(object) if !self.json_has_members(*object) => {
+            ManagedType::Object(object)
+                if !self.json_has_members(*object) && !self.hierarchy.is_an_error(*object) =>
+            {
                 if held == Held::OrEither {
                     return Err(Why::refused(
                         "a value of a type a generic computes, whose members the type does not say",
@@ -494,9 +490,7 @@ impl FuncBuilder<'_> {
         // The type's own layout first: a literal written where the type is
         // wanted is laid out as the type, interface or not.
         let mut owners = vec![face];
-        let mut reaching = self.hierarchy.access_families.structural_owners(self, face);
-        reaching.sort_unstable();
-        owners.extend(reaching.into_iter().filter(|owner| *owner != face));
+        owners.extend(self.held_as(face));
         let mut arms = Vec::with_capacity(owners.len());
         for &owner in &owners {
             arms.push((owner, self.json_owner(planning, owner)?));
@@ -560,9 +554,10 @@ impl FuncBuilder<'_> {
                 })
                 .collect();
             for (at, (owner, layout, members)) in written.iter().enumerate() {
-                if let Some((other, ..)) = written[..at].iter().find(|(_, laid, wrote)| {
+                if let Some((other, ..)) = written[..at].iter().find(|(laid_as, laid, wrote)| {
                     laid.same_shape(&layout.fields, &layout.methods, layout.base)
                         && !same_members(wrote, members)
+                        && !self.keys_told_apart(*laid_as, *owner)
                 }) {
                     return Err(Why::Refused(format!(
                         "objects of two types laid out alike that write differently ({} and {})",
@@ -698,7 +693,7 @@ impl FuncBuilder<'_> {
             .map_err(Why::Refused)?;
         let enumerable = self.enumerable_fields(object, layout);
         let enumerable = self
-            .without_an_errors_own(object, enumerable)
+            .keys_of_an_error(object, layout, enumerable)
             .map_err(Why::Refused)?;
         self.keys_in_layout_order(object, layout, &enumerable)?;
         let mut members = Vec::new();

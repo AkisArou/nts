@@ -109,7 +109,7 @@ impl Ready {
     }
 }
 
-fn parameter_property(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+pub(super) fn parameter_property(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     let modifiers = probe.node(at).modifiers;
     [
         Modifiers::PUBLIC,
@@ -121,7 +121,9 @@ fn parameter_property(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     .any(|modifier| modifiers.contains(*modifier))
 }
 
-fn unconditional_write(
+/// The property `statement` assigns on `this`, where it is such an assignment
+/// and nothing else.
+pub(super) fn unconditional_write(
     probe: &FuncBuilder<'_>,
     statement: NodeId,
 ) -> Option<nts_semantic_schema::PropertyKey> {
@@ -213,7 +215,7 @@ fn contains_receiver(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
 /// appearance, a `super` that is not the base constructor's call, and an arrow
 /// capturing it anywhere else, is a publication. A nested function or class
 /// has its own receiver and is not this evaluation.
-fn exposes_receiver(probe: &FuncBuilder<'_>, root: NodeId) -> bool {
+pub(super) fn exposes_receiver(probe: &FuncBuilder<'_>, root: NodeId) -> bool {
     let mut pending = vec![root];
     while let Some(at) = pending.pop() {
         match probe.kind_of(at) {

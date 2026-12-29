@@ -3,9 +3,10 @@
 use super::{
     Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
     MemberKind, NodeData, NodeId, Op, OpKind, Origin, PropertyKey, PropertyRecord,
-    SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, access, class_symbol,
-    closure_values::cell_type, compound_operator, copied_keys, logical_assignment,
-    own_keys::enumerated_optional_keys, property_keys, syntax,
+    SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, access,
+    built_literals::Literals, class_symbol, closure_values::cell_type, compound_operator,
+    copied_keys, error_keys::ErrorWrites, logical_assignment, own_keys::enumerated_optional_keys,
+    property_keys, syntax,
 };
 
 /// The property names a write may add to an object after it was made.
@@ -32,7 +33,9 @@ pub(super) struct AddedKeys {
     pub(super) deleted: rustc_hash::FxHashSet<String>,
     pub(super) unknown: bool,
     /// The object literals that take another object's keys.
-    pub(super) copies: std::rc::Rc<[NodeId]>,
+    pub(super) copies: Literals,
+    /// What the writes say of the keys of an error.
+    pub(super) errors: ErrorWrites,
 }
 
 impl AddedKeys {
@@ -42,7 +45,8 @@ impl AddedKeys {
         let target = probe.through_parentheses(target);
         match probe.kind_of(target) {
             Some(syntax::PROPERTY_ACCESS_EXPRESSION) => {
-                if let Some((_, name)) = probe.member_access(target) {
+                if let Some((object, name)) = probe.member_access(target) {
+                    self.errors.written(probe, target, (object, &name));
                     self.assigned.insert(name);
                 }
             }
@@ -52,6 +56,7 @@ impl AddedKeys {
                     return;
                 };
                 if let Some(name) = probe.literal_key(*key) {
+                    self.errors.written(probe, target, (*object, &name));
                     self.assigned.insert(name);
                     return;
                 }
@@ -73,6 +78,7 @@ impl AddedKeys {
                     });
                 for property in properties.into_iter().flatten() {
                     if let Some(name) = property.name.public_name() {
+                        self.errors.changed(probe, *object, name);
                         self.assigned.insert(name.to_owned());
                     }
                 }
@@ -118,6 +124,7 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                     | syntax::DELETE_EXPRESSION
                     | syntax::FOR_IN_STATEMENT
                     | syntax::FOR_OF_STATEMENT
+                    | syntax::OBJECT_LITERAL_EXPRESSION
             )
         ) && probe.call_site(id).is_none()
         {
@@ -154,12 +161,14 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                     added.written_by(probe, *operand);
                 }
             }
+            Some(syntax::OBJECT_LITERAL_EXPRESSION) => added.errors.literal(probe, id),
             Some(syntax::DELETE_EXPRESSION) => {
                 let mut deleted = AddedKeys::default();
                 if let Some(operand) = children.first() {
                     deleted.written_by(probe, *operand);
                 }
                 added.deleted.extend(deleted.assigned);
+                added.errors.extend(deleted.errors);
             }
             _ => {
                 let Some(site) = probe.call_site(id) else {
@@ -191,11 +200,15 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                                     _ => None,
                                 });
                             match properties {
-                                Some(properties) => added.assigned.extend(
-                                    properties
+                                Some(properties) => {
+                                    for name in properties
                                         .iter()
-                                        .filter_map(|p| p.name.public_name().map(str::to_owned)),
-                                ),
+                                        .filter_map(|property| property.name.public_name())
+                                    {
+                                        added.errors.changed(probe, arguments[0], name);
+                                        added.assigned.insert(name.to_owned());
+                                    }
+                                }
                                 None => added.unknown = true,
                             }
                         }
@@ -675,6 +688,9 @@ impl FuncBuilder<'_> {
                 "an `Object` static over something that is not an object here",
             ));
         };
+        if wanted == "name" && self.hierarchy.names_an_error(ty) {
+            return self.an_error_has_its_own_name(id, table, ty);
+        }
         let present = {
             let layout = self.layout_of(id, ty)?;
             // An own **accessor** is a property and has no field, so the layout
@@ -1813,6 +1829,9 @@ impl FuncBuilder<'_> {
             ));
         };
         self.lower_selected_public_key(*argument, &key)?;
+        if key == "name" && self.hierarchy.names_an_error(type_id) {
+            return self.an_error_has_its_own_name(id, receiver, type_id);
+        }
         let ty = crate::hir::generics::concrete(self.snapshot, type_id);
         let properties = match self.snapshot.types.get(ty.0 as usize).map(|it| &it.kind) {
             Some(TypeKind::Object { properties }) => properties.clone(),

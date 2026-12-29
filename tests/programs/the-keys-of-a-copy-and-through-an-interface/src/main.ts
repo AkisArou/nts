@@ -1,8 +1,7 @@
 // The keys of a class's object through the interface it implements, and of a
-// copy of it. `tests/refusals/the-keys-of-a-copy-of-an-error`,
-// `the-keys-of-an-error-through-its-interface` and
-// `json-of-a-copy-of-an-error` are the same three with a class that extends
-// `Error`, which are refused.
+// copy of it. `the-keys-of-an-error-through-its-interface` and
+// `the-keys-of-a-copy-of-an-error` are the same with a class that extends
+// `Error`.
 //
 // The control reads one property and lists nothing, of an error's copy.
 

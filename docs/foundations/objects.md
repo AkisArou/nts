@@ -69,11 +69,21 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   header records; the bit is kept only for the properties some code asks about.
   Refused by name where one order cannot be every object's: literals that
   disagree, or a key other than the last that the program adds or deletes after
-  construction (`hir/lower/own_keys.rs`). Refused, too, for an error, whose
-  `message` is its own and not enumerable, and for a copy (`{ ...o }`) that has
-  not the keys, in the order, that JavaScript's has: of an error, of an object
-  with more keys than its type names, or written in another order
+  construction (`hir/lower/own_keys.rs`). Refused, too, for a copy (`{ ...o }`)
+  that has not the keys, in the order, that JavaScript's has: of an object with
+  more keys than its type names, or written in another order
   (`hir/lower/copied_keys.rs`).
+- **An error's own keys** are its classes' fields. `message`, `cause`, `errors`
+  and `stack` are its own and not enumerable. `name` is inherited, and is a key
+  where a class declares it, at the field's place, or where a constructor always
+  assigns `this.name`, after that class's fields. Both are read from the program,
+  so nothing is recorded in the object (`hir/lower/error_keys.rs`). Refused by
+  name where another write of one of them may reach an error of the class.
+- **A copy of an error** (`{ ...error }`) has those keys and no others, with what
+  its literal writes. The checker gives its type the error's `message` and
+  `name` as well, so the type is corrected before anything reads it: the copy
+  has no such field, and a read of one is refused by name, being `undefined`
+  where the type says a string (`hir/lower/error_copies.rs`).
 - **Presence** (`"k" in o`, `Object.hasOwn`, a key's place in the list above,
   and `{ k: 1, ...o }`, which keeps its own `k` where `o` has none) reads the
   same bit. Its position is a fact about the layout, so every type of one shape

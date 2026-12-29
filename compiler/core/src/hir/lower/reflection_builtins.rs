@@ -521,7 +521,7 @@ impl FuncBuilder<'_> {
         Some(reference)
     }
 
-    fn const_initializer(&self, at: NodeId) -> Option<(SymbolId, NodeId)> {
+    pub(super) fn const_initializer(&self, at: NodeId) -> Option<(SymbolId, NodeId)> {
         let symbol = self.reference_start(at)?;
         let [declaration] = self.snapshot.symbols[symbol.0 as usize]
             .declarations

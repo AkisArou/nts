@@ -636,6 +636,26 @@ impl Hierarchy {
         })
     }
 
+    /// Whether `ty` descends from one of `ancestors`
+    /// ([`Self::descends_from`]), however many there are.
+    pub(super) fn descends_from_any(
+        &self,
+        ty: TypeId,
+        ancestors: &rustc_hash::FxHashSet<TypeId>,
+    ) -> bool {
+        !ancestors.is_empty()
+            && self.ancestors(ty).any(|here| {
+                ancestors.contains(&here)
+                    || self
+                        .inherited_interfaces(here)
+                        .any(|face| ancestors.contains(&face))
+                    || self.provided_errors.contains_key(&here)
+                        && self.provided_errors.keys().any(|provided| {
+                            ancestors.contains(provided) && self.descends_from(here, *provided)
+                        })
+            })
+    }
+
     /// Every interface `ty` implements, transitively and in a stable order.
     pub(super) fn interfaces_of(&self, ty: TypeId) -> Vec<TypeId> {
         let mut found: Vec<_> = self.inherited_interfaces(ty).collect();

@@ -278,6 +278,7 @@ impl FuncBuilder<'_> {
         self.check_the_other_members(id, member_owner)?;
         let type_id = self.as_its_own_record(id, member_owner)?;
         let ty = HirType::Managed(ManagedType::Object(type_id));
+        self.a_copy_fits_its_type(id, type_id)?;
         let layout = self.layout_of(id, type_id)?;
         let origin = self.origin(id);
         let object = self.allocate(ty, &origin);
@@ -528,7 +529,9 @@ impl FuncBuilder<'_> {
         let from = self.layout_of(source, from_type)?;
         let mut copied: Vec<u32> = Vec::new();
         for (at, field) in from.fields.iter().enumerate() {
-            if super::literal_environments::internal_field(field) {
+            if super::literal_environments::internal_field(field)
+                || !self.a_copy_takes(source, from_type, &field.name)
+            {
                 continue;
             }
             let Some(target) = into.index_of_key(&field.name) else {

@@ -22,8 +22,8 @@ use super::{
     json_param,
 };
 use crate::hir::lower::{
-    Absent, BinOp, BlockId, Callee, ClassTest, Diagnostic, FuncBuilder, NodeId, OpKind, Origin,
-    Terminator, TypeId, ValueId,
+    Absent, BinOp, BlockId, Callee, Diagnostic, FuncBuilder, NodeId, OpKind, Origin, Terminator,
+    TypeId, ValueId,
 };
 use crate::hir::{ArrayFill, SYNTHETIC_TYPE_FLOOR, claims, made_class, tags};
 use nts_semantic_schema::TypeKind;
@@ -183,15 +183,16 @@ pub(super) fn erasable(builder: &FuncBuilder<'_>, lowered: &Lowered) -> Vec<Type
 impl FuncBuilder<'_> {
     /// Each of `owners` with its writer, or why it has none. Two laid out
     /// alike are one layout once objects merge: one arm, which refuses where
-    /// they would write differently.
+    /// they would write differently. A class of errors has an arm of its own.
     pub(super) fn json_arms(&mut self, at: NodeId, owners: &[TypeId]) -> Vec<Arm> {
         let mut arms: Vec<Arm> = Vec::with_capacity(owners.len());
         let mut planned: Vec<(usize, crate::hir::Layout, Vec<super::Member>)> = Vec::new();
         for &owner in owners {
             match self.json_owner_plan(at, owner) {
                 Ok((named, layout, members)) => {
-                    let alike = planned.iter().find(|(_, laid, _)| {
+                    let alike = planned.iter().find(|(arm, laid, _)| {
                         laid.same_shape(&layout.fields, &layout.methods, layout.base)
+                            && !self.keys_told_apart(arms[*arm].0, owner)
                     });
                     if let Some((arm, _, written)) = alike {
                         if !super::same_members(written, &members) {
@@ -618,16 +619,18 @@ impl FuncBuilder<'_> {
         for arm in arms {
             let at = ordered
                 .iter()
-                .position(|(earlier, _)| self.hierarchy.descends(arm.0, *earlier))
+                .position(|(earlier, _)| self.hierarchy.descends_from(arm.0, *earlier))
                 .unwrap_or(ordered.len());
             ordered.insert(at, arm);
         }
+        self.errors_first(&mut ordered, |(owner, _)| *owner);
         for (owner, writer) in ordered {
+            let (classes, test) = self.keys_test(*owner);
             let is = self.push(
                 OpKind::InstanceOf {
                     value: erased,
-                    classes: vec![*owner],
-                    test: ClassTest::Layout,
+                    classes,
+                    test,
                 },
                 HirType::Bool,
                 cx.origin.clone(),

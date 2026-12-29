@@ -468,6 +468,9 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn absent_member(&self, id: NodeId, ty: TypeId, member: &str) -> Diagnostic {
+        if let Some(missing) = self.missing_from_a_copy(id, ty, member) {
+            return missing;
+        }
         let on_an_error = provided(self.snapshot, ty).is_some_and(crate::hir::builtin::is_error)
             || self.provided_error_base(ty).is_some();
         match crate::hir::builtin::omitted(member).filter(|_| on_an_error) {

@@ -14,6 +14,8 @@ pub(super) struct LoweringSnapshot<'a> {
     probe_context: std::cell::OnceCell<super::ProbeContext>,
     pub(super) scopes: super::scopes::Index,
     pub(super) rebound_static_calls: FxHashSet<NodeId>,
+    /// The types of the program's copies of errors (`error_copies`).
+    pub(super) error_copies: FxHashSet<super::TypeId>,
     implementations: ImplementationIndex,
     /// Every node carrying a symbol, in snapshot order. Shared by probes and
     /// body builders so evolving declarations read only their own mentions.
@@ -40,6 +42,7 @@ impl<'a> LoweringSnapshot<'a> {
             probe_context: std::cell::OnceCell::new(),
             scopes: super::scopes::Index::new(semantic),
             rebound_static_calls: FxHashSet::default(),
+            error_copies: FxHashSet::default(),
             implementations: ImplementationIndex::build(semantic),
             mentions: OnceLock::new(),
             written: OnceLock::new(),
