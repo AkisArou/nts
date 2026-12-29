@@ -9,15 +9,13 @@
  * "what `isspace` says": it includes NBSP, the BOM, and the Unicode space
  * separators, and excludes nothing an ASCII test would have caught. Written out
  * because the set is small, closed, and worth being able to read.
+ *
+ * Everything below NBSP is answered inline, before the call: the scans that
+ * ask (`trim`, `parseInt`, `parseFloat`, `Number`) mostly meet ASCII, and each
+ * stops at the first unit that is not a space.
  */
-static bool nts_str_is_space(uint32_t unit) {
+static bool nts_str_is_unicode_space(uint32_t unit) {
   switch (unit) {
-  case 0x0009: /* TAB */
-  case 0x000A: /* LF  */
-  case 0x000B: /* VT  */
-  case 0x000C: /* FF  */
-  case 0x000D: /* CR  */
-  case 0x0020: /* SP  */
   case 0x00A0: /* NBSP */
   case 0x1680:
   case 0x2028: /* LS */
@@ -30,6 +28,15 @@ static bool nts_str_is_space(uint32_t unit) {
   default:
     return unit >= 0x2000u && unit <= 0x200Au;
   }
+}
+
+static inline bool nts_str_is_space(uint32_t unit) {
+  if (unit <= 0x20u) {
+    /* TAB, LF, VT, FF, CR and SP. */
+    return unit == 0x20u || unit - 0x09u <= 0x0Du - 0x09u;
+  }
+  /* Nothing from `!` up to NBSP is a space: a digit leaves here. */
+  return unit >= 0xA0u && nts_str_is_unicode_space(unit);
 }
 
 /* StringIntegerLiteral, with magnitude retained only through 2^127. Past that
