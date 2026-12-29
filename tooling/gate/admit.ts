@@ -36,8 +36,8 @@
 // runs short, the line's eviction watch (eviction.ts), which every admit.ts
 // in the line takes its turn at, kills the newest such run's scope. That is
 // recorded as `evicted`, never as a failure, and the command waits its turn
-// again in its first place. After EVICTIONS_MAX evictions it starts only when
-// its whole forecast fits and is not evicted again.
+// again in its first place, by the same rule as every job. After EVICTIONS_MAX
+// evictions it is not evicted again.
 //
 // Started inside another job (JOB_ENV, set for a gate step's tools and an
 // admit.ts command's), it runs at once inside that one, attaches its growth
@@ -394,8 +394,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       try {
         joint = measurement();
         start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id: attempt, report: say, signal: waiting.signal, forecast,
-          commit: start => writeStarted(dir, { ...entry, ...start }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }),
-          ...(evictions >= EVICTIONS_MAX ? { strict: { peakBytes: forecast.peakBytes } } : {}) });
+          commit: start => writeStarted(dir, { ...entry, ...start }), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
       } catch (error) {
         if (waiting.signal.aborted) return undefined;
         if (retryStatus === undefined) throw error;
@@ -432,7 +431,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
           return statusOf(result);
         }
         say(`admit: ${options.what} was evicted to free memory (${evictions} of ${EVICTIONS_MAX}); it waits its turn and runs again`
-          + (evictions >= EVICTIONS_MAX ? ", starting only when its whole forecast fits, and is not evicted again" : ""));
+          + (evictions >= EVICTIONS_MAX ? ", and is not evicted again" : ""));
         await retire();
         forgetDrained();
         retryStatus = statusOf(result);

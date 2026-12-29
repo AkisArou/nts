@@ -27,9 +27,8 @@
 // The control is the counted figure itself, the room as the line saw it: it
 // starts nothing unless a state's figures contradict its logged refusal. A
 // state whose share no split reaches, or that names no gate run's share, is
-// unclassifiable. The pressure check is not in the log (a room refusal is
-// decided first); the replay takes it as low. Nothing in the window was
-// logged waiting for pressure.
+// unclassifiable. Memory pressure holds no start in the line's rule, so the
+// replay reads none.
 //
 // Before #1678 a summary kept only the most tokens an elastic step held at
 // any time, not those it held at its peak: the replay qualifies those runs'

@@ -6972,3 +6972,20 @@ itself on main, since a red that needs another change is not its fault. The
 rest is always checked again as a whole, which costs a second run after each
 red. A jar conflict in the JVM runtime is built away in the replay.
 [Workflow](../../workflow.md#decisions)
+
+## Pressure alone neither holds a start nor evicts, and no job waits for its whole forecast (12-29)
+
+For #1864 the coordinator, under the owner's approval of direct workflow
+changes, had memory pressure count only with memory short. On 12-29 the
+watch evicted 30 jobs for pressure alone with 3.8 to 12.5 GiB available,
+throwing away 4,047 s of runs, and the same bound held landing steps and
+agents' starts for minutes with up to 15.7 GiB free. Pressure now evicts
+only with available memory below the 4 GiB start floor (one of the 30
+remains), and holds no start, since below the floor the floor already holds
+it. The pressure with memory free came from reclaim and refaults spread over
+the machine's work. A job evicted twice had waited for room for its whole
+forecast, in strict order: from 07:57Z one with a 19.5 GiB forecast held 13
+jobs behind it, the longest 22 minutes, with 10.8 GiB free. It now starts
+by the same rule as every job and is not evicted again; a kernel kill of it
+is recorded as any other.
+[Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)

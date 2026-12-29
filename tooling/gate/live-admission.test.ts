@@ -14,7 +14,7 @@ import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingP90, landingPeaks, landingProtection, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
-  readLine, readStarted, recordRunPeak, jobAge, YOUNG_MS, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
+  readLine, readStarted, recordRunPeak, jobAge, YOUNG_MS, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
   countedGrowth, gib, apportion, LINE_RULE_VERSION, UNMEASURED_GROWTH, waiterOrder, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type PendingStart, type StartedJob, type Waiter,
   attachNested, countedJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
   diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
@@ -40,7 +40,7 @@ import { spawnTest, waitFor } from "./test-wait.ts";
 import { PRIORITIES, RANK_SLICE, RANK_SLICES } from "./ranks.ts";
 import { createHash } from "node:crypto";
 import { afterEviction, chooseVictim, EVICT_MARK_BYTES, EVICT_SETTLE_MS, EVICT_SUSTAIN_MS, EVICTABLE_RANKS, EVICTIONS_MAX, evictionDue, LANDING_WAIT_MS, landingWait,
-  newerWatcher } from "./eviction.ts";
+  newerWatcher, PRESSURE_FULL_MAX } from "./eviction.ts";
 import { gateEnvironment } from "./canonical-environment.ts";
 import { FIXTURE_ENVIRONMENT } from "./cache-environment.ts";
 import { DiskCapacity } from "./disk-capacity.ts";
@@ -65,7 +65,7 @@ const machine = (fields: Partial<AdmissionObservation> = {}): AdmissionObservati
  * eviction (`ruleDigest`): a change to that code is a new version, so a
  * reader of the new rule skips the old copies' waiters (`LINE_RULE_VERSION`).
  */
-const RULE_DIGESTS: Readonly<Record<number, string>> = { 1: "97bc0a29cda07c22" };
+const RULE_DIGESTS: Readonly<Record<number, string>> = { 1: "97bc0a29cda07c22", 2: "7d612a7088ff4283" };
 
 /** The deciding functions' text, whitespace folded (type annotations strip to blanks), and the constants they read. */
 function ruleDigest(): string {
@@ -103,12 +103,16 @@ test("a job starts at the start floor and not below it; nothing knows its size",
   assert.match(below.reason!, /below the 4\.0 GiB start floor/);
 });
 
-test("memory pressure at the threshold holds every start; just under it does not", () => {
-  const self = waiter("self", "landing", 1);
-  assert.equal(decideStart(self, [], machine({ memoryFullAvg10: PRESSURE_FULL_MAX - 0.01 })).start, true);
-  const held = decideStart(self, [], machine({ memoryFullAvg10: PRESSURE_FULL_MAX }));
-  assert.equal(held.start, false);
-  assert.match(held.reason!, /memory pressure \(full avg10 5%\)/);
+// 12-29 07:52:02 to 07:54:18Z: a landing's tests step and three agents' jobs
+// waited 120 to 157 s for pressure alone, and started with 14.7 to 15.7 GiB available.
+test("memory pressure holds no start: at its bound with room a landing's step and an agent's job start; below the floor the floor holds them", () => {
+  for (const self of [waiter("tests", "landing", 1), waiter("build", "agent", 1)]) {
+    assert.equal(decideStart(self, [], machine({ availableBytes: 14 * GiB, memoryFullAvg10: 2 * PRESSURE_FULL_MAX })).start, true, `${self.id} starts beside pressure with 14 GiB`);
+    // Control: the same pressure below the floor holds it, for room.
+    const held = decideStart(self, [], machine({ availableBytes: START_FLOOR_BYTES - 1, memoryFullAvg10: 2 * PRESSURE_FULL_MAX }));
+    assert.equal(held.start, false);
+    assert.match(held.reason!, /below the 4\.0 GiB start floor/);
+  }
 });
 
 test("a landing's young growth holds every rank's start, its own steps' too, and nothing more is kept for a landing", () => {

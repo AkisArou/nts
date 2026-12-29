@@ -302,3 +302,56 @@ twice and now wait for a strict start. Available memory was lowest at the
 evictions, 5.79 GiB; no job of the landing was killed, and the kernel's 33
 kills in that window were all at a cgroup's own limit (the landing's OOM
 tests and agents' `--memory-max`), none of the machine's.
+
+## Step 5: pressure alone neither holds a start nor evicts, and no job waits for its whole forecast (12-29)
+
+The rule's second version (`LINE_RULE_VERSION` 2) stops counting memory
+pressure on its own. Its PSI `full` average was meant to show a machine
+short of memory, but on 12-29 it reached the 5% bound with several GiB free:
+
+- **Evictions.** All 30 evictions up to 08:08Z were for pressure, with 3.84
+  to 12.53 GiB available (median 7.51), and threw away 4,047 s of runs.
+  Between 07:51Z and 07:56Z jobs started at 4.5 to 4.96%, were evicted at
+  5.05 to 6.26% with 5.8 to 12.5 GiB free, and started again. Under the new
+  rule (pressure evicts only below the 4 GiB start floor) one of the 30
+  remains: 07:39:27Z, 3.84 GiB available, a 40 s release build. This counts
+  first-order only: a kept job is assumed to finish without a later eviction.
+  Available memory never went under 3.91 GiB in the 2 s samples from 07:27Z,
+  and the kernel made no machine-wide OOM kill this boot (all its December
+  kills were at a cgroup's own limit).
+- **An average still high after an eviction.** avg10 decays over tens of
+  seconds, so the old watch evicted the next job 5 s later on the same
+  episode. The new condition needs no reading of its own: an eviction frees
+  memory, so a stale average evicts again only while memory is still under
+  the floor, when the machine is short and the next eviction is due.
+- **Starts.** Starts are held by the same bound: on 12-29 the landing's
+  `tests` step waited 136 s from 07:52:02Z, and three agents 120 to 157 s,
+  with 14.7 to 15.7 GiB available. Across the 29 waits from 07:30Z (3,186 s,
+  1,098 s of them with both readings), pressure held the head for 166 s
+  with at least 4 GiB available, 135 s with 8 GiB and 62 s with 12 GiB;
+  landing steps 32 s with 4 GiB. No level between the floor and 12 GiB
+  removes a distinct part of these: every held second had more than the
+  floor. The replay of the day's log (both rules, every level from 4 to
+  12 GiB) gave identical waits, 2,412 job-minutes, because pressure flapping
+  around 5% within a second is not in a 1 Hz log; so the level is the start
+  floor, where pressure adds nothing the floor does not already hold, and
+  pressure holds no start.
+- **What makes the pressure with memory free.** Reclaim and refaults spread
+  over the machine's work, not a job at its own limit: over one minute the
+  system's `full` time grew 1.57 s, shared by agents' jobs and `app.slice`
+  (an agent's survey, tmux, the Signalbox host), with no `memory.max` event
+  in that minute; cumulatively the Signalbox slice had 1,280 s of `full`
+  with about 1.3e9 file refaults, and zram held 7.8 GiB of swap. `full` is
+  counted per CPU, so one task stalled on a refault counts as a full stall.
+
+- **A job evicted twice.** It waited for room for its whole forecast, and
+  the line's strict order held every job behind it: from 07:57Z `1850 jB`
+  (forecast 19.5 GiB) stood at the head, and at 08:14Z 13 jobs waited
+  behind it, the longest 22 minutes, with 10.8 GiB free. It now starts by
+  the same rule as every job and is not evicted again; with evictions only
+  at a real shortage a third is rare, and a kernel kill of it is recorded as
+  any other.
+
+The evidence, with today's line log and both samplers, is kept in
+`~/.cache/nts-scratch/keep/nts-scratch/1864-pressure.tar.zst`
+(SHA-256 `7bb94953c48db2ea0770a2a4d4384cbd67ff161eec2dc66c693119c49651e0c6`).

@@ -443,7 +443,7 @@ An oracle test's supplied canonical environment is already sealed with
   landing check first, then the full check's culprit-search probes and core
   runs advancing stale `verified`, then agents' work, then the full check's
   other runs; arrival orders a rank. A job starts when the room left covers
-  one start floor and memory pressure is low. That room is available memory,
+  one start floor; memory pressure holds no start. That room is available memory,
   less the growth still to come of the jobs of its rank or higher, a
   landing's included, that started in the last three minutes (`YOUNG_MS`);
   an older job's growth shows in available memory, and a machine that runs
@@ -469,17 +469,18 @@ An oracle test's supplied canonical environment is already sealed with
   waits its turn again and runs it once more. A second such kill, or a kill
   at its own `--memory-max`, ends with the command's status. **A short
   machine evicts an agent's job:** when available memory stays below 3 GiB
-  for 3 s, pressure reaches the line's bound, or a landing's step first in
-  line has waited 30 s for room while available memory is below the 4 GiB
-  start floor (not for pressure, nor its own young run's growth), the
+  for 3 s, pressure reaches the line's bound while available memory is
+  below the 4 GiB start floor (pressure alone never evicts), or a landing's
+  step first in line has waited 30 s for room while available memory is
+  below that floor (not for its own young run's growth), the
   eviction watch
   (`tooling/gate/eviction.ts`, run by whichever admit.ts holds its lock)
   kills the newest admit.ts job of the full check's rank, else of an
   agent's, by its scope's unit name, one at a time, and the next 5 s later
   if the machine is still short. Its admit.ts records it
-  as `evicted`, not a failure, and runs it again in its first place; after
-  two evictions it starts only when its whole forecast fits and is not
-  evicted again until it ends. A landing's work, a measurement under the CPU
+  as `evicted`, not a failure, and runs it again in its first place, by the
+  same rule as every job; after two evictions it is not evicted again until
+  it ends. A landing's work, a measurement under the CPU
   lock, a nested job and a gate or full-check run are never evicted. The
   line's log gives every admit.ts run's time (`job-run`). A job started
   inside another (`NTS_MACHINE_JOB` set: a gate step's tools, an admit.ts

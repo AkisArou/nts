@@ -20,14 +20,16 @@
 // leaves it to that copy (`newerWatcher`), so an old tree's process never
 // keeps the watch's choices.
 // Available memory below EVICT_MARK_BYTES for EVICT_SUSTAIN_MS, memory
-// pressure (PSI full avg10) at or above the line's PRESSURE_FULL_MAX, or a
-// landing's step first in line that has waited LANDING_WAIT_MS for room
-// while available memory is below the start floor (`landingWait`) makes an
-// eviction due (`evictionDue`). A landing takes what
-// it needs this way, without any memory kept free for it: its wait counts
-// only while the line's own decision holds it for room, never for pressure,
-// and the victims are never a landing's jobs or a measurement, so a landing
-// short beside only those evicts nothing.
+// pressure (PSI full avg10) at or above PRESSURE_FULL_MAX while available
+// memory is below the start floor, or a landing's step first in line that has
+// waited LANDING_WAIT_MS for room while available memory is below the start
+// floor (`landingWait`) makes an eviction due (`evictionDue`). Pressure alone
+// never does: with memory available it comes from reclaim and refaults spread
+// over the machine's work, and on 12-29 it evicted 29 jobs with 3.8 to 13.5
+// GiB available. A landing takes what it needs this way, without any memory
+// kept free for it: its wait counts only while the line's own decision holds
+// it for room, and the victims are never a landing's jobs or a measurement,
+// so a landing short beside only those evicts nothing.
 //
 // **Whom.** Under the line's lock, the newest started evictable job of the
 // lowest rank (the full check's before agents', the kernel's order;
@@ -39,10 +41,11 @@
 //
 // **What it costs the job.** admit.ts finds the marker beside a run that
 // ended by SIGKILL, records nothing as a failure, and waits its turn again in
-// its first place, as after an OOM kill (admit.ts). A job evicted
-// EVICTIONS_MAX times waits for a strict start (`Waiter.strict`), which needs
-// room for its own whole forecast, and is not evicted again until it ends,
-// so nothing starves. A due eviction that finds no evictable job is logged
+// its first place, as after an OOM kill (admit.ts), and starts by the same
+// rule as every job: none waits for its whole forecast, which held the line
+// behind one job for over twenty minutes on 12-29. A job evicted
+// EVICTIONS_MAX times is not evicted again until it ends, so nothing starves;
+// the kernel's own kill of it is recorded as any other. A due eviction that finds no evictable job is logged
 // once (`evict-skipped`), and the kernel's own order stands.
 //
 // Chosen by replaying 2026-12-26 to 12-29's line log
@@ -52,7 +55,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileLockDeadline, lockFileSync, type FileLock } from "../differential/file-lock.ts";
 import { HostObservationError, type HostObservations } from "./host-observations.ts";
-import { alive, appendLog, decideStart, gib, LINE_RULE_VERSION, liveObservation, lockLine, PRESSURE_FULL_MAX, processIdentity, readLine, readStarted, START_FLOOR_BYTES, waiterOrder,
+import { alive, appendLog, decideStart, gib, LINE_RULE_VERSION, liveObservation, lockLine, processIdentity, readLine, readStarted, START_FLOOR_BYTES, waiterOrder,
   type AdmissionObservation, type ProcessIdentity, type StartedJob, type Waiter } from "./live-admission.ts";
 import { durableRecord } from "./durable-record.ts";
 import { userManager, userManagerFailure } from "./user-manager.ts";
@@ -62,6 +65,12 @@ import type { Priority } from "./ranks.ts";
 export const EVICT_MARK_BYTES = 3 * 2 ** 30;
 export const EVICT_SUSTAIN_MS = 3_000;
 /**
+ * Memory PSI `full` avg10 (percent) at or above which, with available memory
+ * below the start floor, a job is evicted at once. Across 43,756 samples of
+ * 30 landing runs from 2026-11-27, its p99 was 0.74 and its largest 5.73.
+ */
+export const PRESSURE_FULL_MAX = 5;
+/**
  * How long after an eviction the watcher waits before it may evict again.
  * Replayed over 12-26 to 12-29 from 3 to 8 s, the work thrown away moved by
  * under 1% and the one moment out of memory stayed, a burst of starts within
@@ -70,7 +79,7 @@ export const EVICT_SUSTAIN_MS = 3_000;
 export const EVICT_SETTLE_MS = 5_000;
 /** How long a landing's step first in line waits for room before the watch makes it. */
 export const LANDING_WAIT_MS = 30_000;
-/** Evictions a job takes before it waits for a strict start and is never evicted again. */
+/** Evictions a job takes before it is never evicted again. */
 export const EVICTIONS_MAX = 2;
 /** The ranks whose admit.ts jobs may be evicted, the first evicted first. */
 export const EVICTABLE_RANKS: readonly Priority[] = ["full-check", "agent"];
@@ -119,17 +128,16 @@ export const watchStart = (): EvictionWatch => ({ lowSince: null, landingSince: 
 /**
  * The landing's step at the head of `line` while the line's decision holds it
  * for room and memory is short now: available memory itself below the start
- * floor, with pressure under the line's bound. Null when the head is no
- * landing's, when it would start, when it waits for pressure, which eviction
- * does not free, or when only its own young jobs' growth holds it, which ends
- * by itself within YOUNG_MS while the memory is there. A pure function.
+ * floor. Null when the head is no landing's, when it would start, or when
+ * only its own young jobs' growth holds it, which ends by itself within
+ * YOUNG_MS while the memory is there. A pure function.
  */
 export function landingWait(line: readonly Waiter[], observation: AdmissionObservation): LandingWait | null {
   const head = [...line].sort(waiterOrder)[0];
   if (head === undefined || head.rank !== "landing") return null;
   const decision = decideStart(head, line, observation);
   const forRoom = !decision.start && decision.head === null && decision.roomBytes < decision.floorBytes
-    && observation.availableBytes < START_FLOOR_BYTES && observation.memoryFullAvg10 < PRESSURE_FULL_MAX;
+    && observation.availableBytes < START_FLOOR_BYTES;
   return forRoom ? { id: head.id, what: head.what } : null;
 }
 
@@ -141,7 +149,10 @@ export function evictionDue(watch: EvictionWatch, reading: EvictionReading): { w
   const landingSince = waiting === null ? null : watch.landingSince?.id === waiting.id ? watch.landingSince : { id: waiting.id, since: reading.now };
   const next = { ...watch, lowSince, landingSince };
   if (reading.now < watch.settledAt) return { watch: next, why: null };
-  if (reading.memoryFullAvg10 >= PRESSURE_FULL_MAX) return { watch: next, why: `memory pressure (full avg10 ${reading.memoryFullAvg10}%) is at or above ${PRESSURE_FULL_MAX}%` };
+  // A reading after an eviction sees the memory it freed: a pressure average
+  // still high from before evicts again only if memory is still short.
+  if (reading.memoryFullAvg10 >= PRESSURE_FULL_MAX && reading.availableBytes < START_FLOOR_BYTES)
+    return { watch: next, why: `memory pressure (full avg10 ${reading.memoryFullAvg10}%) is at or above ${PRESSURE_FULL_MAX}% with ${gib(reading.availableBytes)} available, below the ${gib(START_FLOOR_BYTES)} start floor` };
   if (lowSince !== null && reading.now - lowSince >= EVICT_SUSTAIN_MS)
     return { watch: next, why: `${gib(reading.availableBytes)} available, below the ${gib(EVICT_MARK_BYTES)} mark for ${Math.round((reading.now - lowSince) / 1000)} s` };
   if (waiting !== null && landingSince !== null && reading.now - landingSince.since >= LANDING_WAIT_MS)

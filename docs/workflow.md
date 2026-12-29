@@ -2992,22 +2992,29 @@ the tooling strict checker owns the source's type checking.
   - The line is one file per waiter, ordered by rank and then arrival; a dead
     waiter's file is dropped. The head starts when MemAvailable less the
     growth still to come from started jobs at its rank or higher, a
-    landing's included, meets the start floor, and memory PSI `full` avg10
-    is under its threshold. One rule holds for every rank: a job waits only
+    landing's included, meets the start floor. Memory pressure holds no
+    start: with memory available it comes from reclaim and refaults spread
+    over the machine's work, not from a shortage. One rule holds for every rank: a job waits only
     while memory is short now, and nothing is kept for a landing, running or
     waiting. What protects a landing is its first place in the line, the
     eviction watch, which never stops a landing's job, the landing slice's
     `memory.low` (below), so the kernel reclaims from lower ranks first, and
     the OOM order. The watch (`eviction.ts`) stops the newest admit.ts job
     (the one that started last) of the full check's rank, else of an agent's, when available memory stays
-    below its 3 GiB mark for 3 s, when pressure reaches the line's bound, or
-    when a landing's step first in line has waited 30 s for room by the
-    line's own decision while available memory is below the start floor
-    (`landingWait`; a wait for pressure, or for the landing's own young
-    growth with the memory there, does not count).
+    below its 3 GiB mark for 3 s, when memory PSI `full` avg10 reaches its
+    5% bound while available memory is below the start floor, or when a
+    landing's step first in line has waited 30 s for room by the line's own
+    decision while available memory is below the start floor
+    (`landingWait`; a wait for the landing's own young growth with the
+    memory there does not count). Pressure alone never evicts, so an
+    average still high after an eviction stops another job only if memory
+    is still short.
     It stops one job at a time, and the next 5 s later (`EVICT_SETTLE_MS`)
     if the machine is still short; with only a landing's jobs and
-    measurements holding the memory it stops nothing.
+    measurements holding the memory it stops nothing. An evicted job waits
+    again in its first place and starts by the same rule as every job; after
+    two evictions it is not evicted again. No job waits for its whole
+    forecast.
   - A started job is registered in the line's `started/` folder until it
     ends; a dead owner's entry is dropped. The start is decided again under
     the line's lock, and the job's entry is written before its waiter leaves
@@ -4622,6 +4629,16 @@ death; an absent timestamp remains explicit after forced termination.
   pressure reaches its bound, and runs it again in its first place. The
   forecast rule it replaced, and an hour-old job's own-run bound, are gone
   ([log](records/notebooks/decisions-log.md#only-young-jobs-count-and-a-short-machine-evicts-an-agents-job-12-29)).
+
+- **Pressure alone neither holds a start nor evicts, and no job waits for
+  its whole forecast** (12-29). Memory PSI counts only in the eviction
+  watch, and only with available memory below the start floor; below the
+  floor the floor already holds every start. A job evicted twice starts by
+  the same rule as every job and is not evicted again. On 12-29 pressure
+  alone evicted 30 jobs with 3.8 to 12.5 GiB available and held starts with
+  up to 15.7 GiB, and a twice-evicted job waiting for its 19.5 GiB forecast
+  held 13 jobs behind it for up to 22 minutes with 10.8 GiB free
+  ([log](records/notebooks/decisions-log.md#pressure-alone-neither-holds-a-start-nor-evicts-and-no-job-waits-for-its-whole-forecast-12-29)).
 
 - **A core runs the tooling tests its range reaches, and every file once a
   day** (12-29). The core's tooling step held up to 16.6 GiB and 2.6

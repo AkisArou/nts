@@ -3,8 +3,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { afterEviction, chooseVictim, evictableEntry, evictionDue, evictOne, EVICTED_DIR, EVICTIONS_MAX, EVICT_MARK_BYTES, EVICT_SETTLE_MS, EVICT_SUSTAIN_MS,
-  LANDING_WAIT_MS, landingWait, newerWatcher, takeEviction, watchEvictions, watchStart, type EvictionReading } from "./eviction.ts";
-import { decideStart, LINE_RULE_VERSION, LOG_DIR, PRESSURE_FULL_MAX, processIdentity, START_FLOOR_BYTES, STARTED_DIR, STARTED_VERSION, startedGrowth, startedProblem, writeStarted, YOUNG_MS,
+  LANDING_WAIT_MS, landingWait, newerWatcher, PRESSURE_FULL_MAX, takeEviction, watchEvictions, watchStart, type EvictionReading } from "./eviction.ts";
+import { decideStart, LINE_RULE_VERSION, LOG_DIR, processIdentity, START_FLOOR_BYTES, STARTED_DIR, STARTED_VERSION, startedGrowth, startedProblem, writeStarted, YOUNG_MS,
   type AdmissionObservation, type StartedJob, type Waiter } from "./live-admission.ts";
 import { durableRecord } from "./durable-record.ts";
 import { testScratch } from "./test-scratch.ts";
@@ -19,7 +19,7 @@ const job = (id: string, rank: StartedJob["rank"], since: number, evictable = tr
   measure: { cgroup: `/jobs/${id}` }, drain: true, peakBytes: GiB, toCome: null, since: new Date(since).toISOString(),
   ...(evictable ? { evictable: { scope: `nts-job-${id}.scope`, evictions: 0 } } : {}) });
 
-test("an eviction is due once memory stays below the mark for EVICT_SUSTAIN_MS, or at once at the pressure bound, and not while settling", () => {
+test("an eviction is due once memory stays below the mark for EVICT_SUSTAIN_MS, or at once at the pressure bound below the start floor, and not while settling", () => {
   const low = EVICT_MARK_BYTES - 1;
   let watch = watchStart();
   const at = (now: number, availableBytes: number, memoryFullAvg10 = 0) => { const due = evictionDue(watch, { now, availableBytes, memoryFullAvg10 }); watch = due.watch; return due.why; };
@@ -28,7 +28,7 @@ test("an eviction is due once memory stays below the mark for EVICT_SUSTAIN_MS, 
   assert.match(at(EVICT_SUSTAIN_MS, low)!, /below the 3\.0 GiB mark for 3 s/);
   assert.equal(at(EVICT_SUSTAIN_MS + 1, EVICT_MARK_BYTES), null, "back at the mark ends the low");
   assert.equal(at(EVICT_SUSTAIN_MS + 2, low), null, "a new low counts from its own start");
-  assert.match(at(EVICT_SUSTAIN_MS + 3, 20 * GiB, PRESSURE_FULL_MAX)!, /memory pressure/, "pressure at its bound is due at once");
+  assert.match(at(EVICT_SUSTAIN_MS + 3, START_FLOOR_BYTES - 1, PRESSURE_FULL_MAX)!, /memory pressure .* below the 4\.0 GiB start floor/, "pressure at its bound below the floor is due at once");
   watch = { lowSince: null, landingSince: null, settledAt: 100_000 };
   assert.equal(at(99_999, 0, 50), null, "nothing is due while the last eviction settles");
   assert.notEqual(at(100_000, 0, 50), null);
@@ -54,13 +54,13 @@ test("a machine still short when the last eviction settles, EVICT_SETTLE_MS late
   assert.notEqual(at(2_500 + EVICT_SUSTAIN_MS, low), null, "...until its own EVICT_SUSTAIN_MS");
 });
 
-test("a landing's step first in line that the line holds for room LANDING_WAIT_MS is due; not for pressure, behind another, when it would start, or for its own young growth", () => {
+test("a landing's step first in line that the line holds for room LANDING_WAIT_MS is due, pressure or not; not behind another, when it would start, or for its own young growth", () => {
   const landing: Waiter = { id: "records", rank: "landing", arrived: 1, ...me, what: "records of gate run x" };
   const agent: Waiter = { id: "build", rank: "agent", arrived: 0, ...me, what: "an agent build" };
   const short: AdmissionObservation = { availableBytes: 3.5 * GiB, memoryFullAvg10: 0, growth: [] };
   assert.deepEqual(landingWait([agent, landing], short), { id: "records", what: "records of gate run x" }, "first in line, below its floor");
   // Controls: each wait eviction does not answer.
-  assert.equal(landingWait([agent, landing], { ...short, memoryFullAvg10: PRESSURE_FULL_MAX }), null, "a wait for pressure");
+  assert.deepEqual(landingWait([agent, landing], { ...short, memoryFullAvg10: PRESSURE_FULL_MAX })?.id, "records", "pressure beside it changes nothing");
   assert.equal(landingWait([agent, landing], { ...short, availableBytes: START_FLOOR_BYTES }), null, "it would start");
   assert.equal(landingWait([agent], short), null, "no landing waits");
   // Control: 10 GiB available, held only by the landing's own young run's growth: the memory is there, and the wait ends within YOUNG_MS.
@@ -147,29 +147,29 @@ test("one eviction marks and kills the chosen job's scope under the line's lock,
   assert.equal(existsSync(join(dir, EVICTED_DIR, "newer.json")), false, "and leaves no marker");
 });
 
-test("a job evicted EVICTIONS_MAX times starts only when its own forecast fits, and is never named evictable again", () => {
+test("a job evicted EVICTIONS_MAX times starts by the same rule as every job, holds nobody behind it, and is never named evictable again", () => {
   assert.deepEqual(evictableEntry("agent", false, 0, "nts-job-a.scope"), { evictable: { scope: "nts-job-a.scope", evictions: 0 } });
   assert.deepEqual(evictableEntry("agent", false, EVICTIONS_MAX - 1, "nts-job-a.scope"), { evictable: { scope: "nts-job-a.scope", evictions: EVICTIONS_MAX - 1 } });
   assert.deepEqual(evictableEntry("agent", false, EVICTIONS_MAX, "nts-job-a.scope"), {}, "evicted twice: not evicted again until it ends");
   assert.deepEqual(evictableEntry("full-check", true, 0, "nts-job-a.scope"), {}, "a measurement under the CPU lock is never evictable");
   for (const rank of ["landing", "culprit-search"] as const) assert.deepEqual(evictableEntry(rank, false, 0, "nts-job-a.scope"), {}, rank);
-  const observation: AdmissionObservation = { availableBytes: 20 * GiB, memoryFullAvg10: 0,
-    growth: [{ id: "a", what: "a", rank: "agent", bytes: 6 * GiB }] };
-  const self = (fields: Partial<Waiter> = {}): Waiter => ({ id: "s", rank: "agent", arrived: 1, ...me, what: "s", ...fields });
-  assert.equal(decideStart(self(), [], observation).start, true, "14 GiB of room is past the start floor");
-  assert.equal(decideStart(self({ strict: { peakBytes: 14 * GiB } }), [], observation).start, true, "and holds a 14 GiB forecast");
-  const big = decideStart(self({ strict: { peakBytes: 15 * GiB } }), [], observation);
-  assert.equal(big.start, false);
-  assert.match(big.reason!, /below its own 15\.0 GiB forecast/);
-  assert.equal(decideStart(self({ strict: { peakBytes: null } }), [], { ...observation, availableBytes: 6 * GiB + START_FLOOR_BYTES }).start, true, "never measured: the start floor");
-  // A forecast no room this machine offers can hold: alone, it starts at the start floor rather than hold its rank forever.
-  const alone = { ...observation, growth: [{ id: "landing", what: "landing", rank: "landing" as const, bytes: 6 * GiB }, { id: "probe", what: "probe", rank: "culprit-search" as const, bytes: 0 }] };
-  const huge = decideStart(self({ strict: { peakBytes: 40 * GiB } }), [], alone);
-  assert.deepEqual([huge.start, huge.floorBytes], [true, START_FLOOR_BYTES], "no other agent's or full check's job runs");
-  const beside = decideStart(self({ strict: { peakBytes: 40 * GiB } }), [], { ...alone, growth: [...alone.growth, { id: "old", what: "old", rank: "full-check", bytes: 0 }] });
-  assert.deepEqual([beside.start, beside.floorBytes], [false, 40 * GiB], "an old full-check job, counting nothing, still runs beside it");
+  // 12-29 08:14Z: a twice-evicted job with a 19.5 GiB forecast at the head, 10.8 GiB free, 13 jobs behind it.
+  const waiter = (id: string, arrived: number): Waiter => ({ id, rank: "agent", arrived, ...me, what: id, rule: LINE_RULE_VERSION });
+  const twice = waiter("1850 jB, evicted twice, forecast 19 GiB", 1), next = waiter("next", 2), line = [twice, next];
+  const idle: AdmissionObservation = { availableBytes: 10 * GiB, memoryFullAvg10: 0, growth: [] };
+  const head = decideStart(twice, line, idle);
+  assert.deepEqual([head.start, head.floorBytes], [true, START_FLOOR_BYTES], "10 GiB available and nothing young: it starts at the start floor");
+  // Once it has started it is no waiter: the next one starts if the room left after its young growth covers the floor.
+  const started = (toCome: number): AdmissionObservation => ({ ...idle, growth: [{ id: twice.id, what: twice.what, rank: "agent", bytes: toCome }] });
+  assert.equal(decideStart(next, [next], started(5 * GiB)).start, true, "5 GiB to come leaves 5 GiB of room: the next starts");
+  const held = decideStart(next, [next], started(19 * GiB));
+  assert.equal(held.start, false, "control: its 19 GiB still to come leaves no room");
+  assert.match(held.reason!, /below the 4\.0 GiB start floor/);
+  // Control: while it waits at the head (below the floor), the next waits behind it, as every waiter does.
+  const short: AdmissionObservation = { ...idle, availableBytes: START_FLOOR_BYTES - 1 };
+  assert.equal(decideStart(twice, line, short).start, false);
+  assert.match(decideStart(next, line, short).reason!, /1 ahead of it/);
 });
-
 test("a gate run's own nested jobs are never evicted: only a top-level evictable job is, and with it everything in its scope", t => {
   const dir = testScratch(t, "eviction-nested");
   const run: StartedJob = { ...job("gate-run", "agent", 1, false), key: null, toCome: 4 * GiB, peakBytes: null };
@@ -213,4 +213,16 @@ test("an older copy leaves the eviction watch to a live copy of a newer rule, wh
     await waitFor("the newer copy to take it", taken);
   } finally { for (const watcher of watchers) watcher.stop(); }
   assert.equal(newerWatcher(dir, older), null, "a stopped copy is no longer among the watchers");
+});
+
+// 12-29: 29 evictions for pressure alone, with 3.8 to 13.5 GiB available,
+// threw away 172 minutes of work; 07:51:42 to 07:56:12Z stopped eleven jobs.
+test("pressure alone never evicts: at its bound with 10 GiB available the job is kept; the same pressure below the start floor evicts at once", () => {
+  const reading = (availableBytes: number) => ({ now: 0, availableBytes, memoryFullAvg10: 2 * PRESSURE_FULL_MAX });
+  assert.equal(evictionDue(watchStart(), reading(10 * GiB)).why, null, "10 GiB available: kept");
+  assert.equal(evictionDue(watchStart(), reading(START_FLOOR_BYTES)).why, null, "at the floor: kept");
+  assert.match(evictionDue(watchStart(), reading(START_FLOOR_BYTES - 1)).why!, /memory pressure \(full avg10 10%\)/, "the control: below the floor, at once");
+  // After an eviction the reading sees the memory it freed: a stale average evicts nothing more.
+  const settled = afterEviction(watchStart(), 0);
+  assert.equal(evictionDue(settled, { ...reading(9 * GiB), now: EVICT_SETTLE_MS }).why, null);
 });

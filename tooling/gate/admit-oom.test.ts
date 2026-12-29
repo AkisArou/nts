@@ -513,7 +513,7 @@ watch(${JSON.stringify(root)},released);released();
   assert.equal(done.status, 0, output);
   assert.equal(ranTimes(), 3);
   assert.deepEqual(records.filter(row => row.kind === "evicted").map(row => row.evictions), [0, 1]);
-  assert.match(output, /\(2 of 2\); it waits its turn and runs again, starting only when its whole forecast fits, and is not evicted again/);
+  assert.match(output, /\(2 of 2\); it waits its turn and runs again, and is not evicted again/);
   assert.deepEqual(records.filter(row => row.kind === "job-run").map(row => row.end), ["evicted", "evicted", "exit"], "every run's time is logged");
   assert.ok(records.filter(row => row.kind === "job-run").every(row => typeof row.run_s === "number" && row.run_s >= 0));
 });

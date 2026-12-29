@@ -9,8 +9,12 @@
 // (`decideStart`), by one rule for every rank, a landing's included:
 //
 //   room = MemAvailable - growth still to come of the young started jobs
-//   start when room >= START_FLOOR_BYTES and memory PSI full avg10 < PRESSURE_FULL_MAX
+//   start when room >= START_FLOOR_BYTES
 //
+// Memory pressure holds no start. With memory available it comes from reclaim
+// and refaults spread over the machine's work, not from a shortage, and
+// below the floor the floor already holds every start; pressure counts only
+// in the eviction watch, and only with available memory below the floor.
 // The floor is the same for every job, and nothing here charges the starting
 // job's own size or keeps memory free for a job not yet started: a job waits
 // only while memory is short now. What protects a landing is its place first
@@ -110,12 +114,6 @@ import { durableRecord } from "./durable-record.ts";
 
 /** Room every job needs to start: the 2 GiB the system keeps, and 2 GiB to begin in. */
 export const START_FLOOR_BYTES = 4 * 2 ** 30;
-/**
- * Memory PSI `full` avg10 (percent) at or above which nothing starts. Across
- * 43,756 samples of 30 landing runs since 2026-11-27, its p99 was 0.74 and its
- * largest 5.73: only a machine thrashing reaches it.
- */
-export const PRESSURE_FULL_MAX = 5;
 /** The landing peaks the protection's p90 is taken over, and how many it needs before it is a p90. */
 export const LANDING_PEAK_SAMPLES = 20;
 export const LANDING_MIN_SAMPLES = 5;
@@ -140,7 +138,7 @@ export const YOUNG_MS = 3 * 60_000;
  * (eviction.ts). live-admission.test.ts holds a digest of the deciding code
  * per version and fails with "bump the rule" when the code moves without it.
  */
-export const LINE_RULE_VERSION = 1;
+export const LINE_RULE_VERSION = 2;
 const WAIT_REPORT_MS = 300_000;
 const LOCK_RETRY_MS = 20;
 export const WAITERS_DIR = "waiters";
@@ -187,14 +185,7 @@ export const newJobId = (dir: string): string => `${randomUUID()}.${lineIdentity
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string; resumes?: string;
   placed?: { pid: number }; entered?: number;
   /** The rule its copy decides by (`LINE_RULE_VERSION`); absent from a copy that predates it. */
-  rule?: number;
-  /**
-   * A job evicted EVICTIONS_MAX times (eviction.ts) starts only when the room
-   * left holds its own forecast peak (`peakBytes`; the start floor when never
-   * measured), or at the start floor once no other agent's or full check's
-   * job runs, and is not evicted again.
-   */
-  strict?: { peakBytes: number | null } };
+  rule?: number };
 
 /** A start's place in its line: its arrival, then the pid and id that order equal arrivals (`waiterOrder`). */
 export type LinePlace = { arrived: number; pid: number; id: string };
@@ -233,7 +224,7 @@ export type GrowthPart = { name: string; bytes: number };
 /** What a decision reads of the machine. */
 export type AdmissionObservation = {
   availableBytes: number;
-  /** Memory PSI `full` avg10 of the whole machine, in percent. */
+  /** Memory PSI `full` avg10 of the whole machine, in percent: logged with each start, which it does not hold. */
   memoryFullAvg10: number;
   /** Every started job's growth still to come (`countedJobGrowth`: zero once it is no longer young). */
   growth: readonly AdmittedGrowth[];
@@ -244,7 +235,7 @@ export type StartDecision = {
   /** Why it waits; null when it starts. */
   reason: string | null;
   roomBytes: number;
-  /** The room this start needs: the start floor, or a strict start's own forecast (`Waiter.strict`). */
+  /** The room this start needs: the start floor. */
   floorBytes: number;
   /** The started jobs' growth still to come this decision counted, and the largest of them. */
   growthBytes: number; largestGrowth: AdmittedGrowth | null;
@@ -293,10 +284,8 @@ export function decideStart(self: Waiter, waiters: readonly Waiter[], observatio
   const counted = countedGrowth(self.rank, observation.growth);
   const growthBytes = counted.reduce((sum, job) => sum + job.bytes, 0), largestGrowth = counted[0] ?? null;
   const roomBytes = observation.availableBytes - growthBytes;
-  // A strict start needs room for its own forecast, unless no other agent's or full check's job runs:
-  // then the room it sees is all this machine will offer, and waiting longer would hold its rank forever.
-  const alone = !observation.growth.some(job => job.id !== self.id && (job.rank === "agent" || job.rank === "full-check"));
-  const floorBytes = Math.max(START_FLOOR_BYTES, self.strict && !alone ? self.strict.peakBytes ?? 0 : 0);
+  // Every job starts at the start floor: none waits for its whole forecast, however often it was evicted.
+  const floorBytes = START_FLOOR_BYTES;
   const head = before[0] ?? null;
   const common = { roomBytes, floorBytes, growthBytes, largestGrowth, ahead: before.length, head };
   if (head !== null) return { start: false, reason: `${before.length} ahead of it, first ${head.what} (${head.rank})`, ...common };
@@ -304,9 +293,6 @@ export function decideStart(self: Waiter, waiters: readonly Waiter[], observatio
     const jobs = `${counted.length} started job${counted.length === 1 ? "" : "s"}`;
     const growing = largestGrowth === null ? "" : `, ${gib(growthBytes)} still to come for ${jobs}, most for ${describeGrowth(largestGrowth)}`;
     return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${growing}) is below ${floorBytes > START_FLOOR_BYTES ? `its own ${gib(floorBytes)} forecast, which a start after its evictions needs` : `the ${gib(START_FLOOR_BYTES)} start floor`}`, ...common };
-  }
-  if (observation.memoryFullAvg10 >= PRESSURE_FULL_MAX) {
-    return { start: false, reason: `memory pressure (full avg10 ${observation.memoryFullAvg10}%) is at or above ${PRESSURE_FULL_MAX}%`, ...common };
   }
   return { start: true, reason: null, ...common };
 }
@@ -370,8 +356,7 @@ function validWaiter(value: unknown): value is Waiter {
   return typeof w === "object" && w !== null && typeof w.id === "string" && (PRIORITIES as readonly string[]).includes(w.rank)
     && Number.isSafeInteger(w.arrived) && Number.isSafeInteger(w.pid) && w.pid > 0 && typeof w.boot === "string" && typeof w.start === "string" && typeof w.what === "string"
     && (w.resumes === undefined || typeof w.resumes === "string") && (w.placed === undefined || validPlace({ arrived: w.arrived, id: w.id, pid: w.placed.pid }))
-    && (w.entered === undefined || Number.isSafeInteger(w.entered)) && (w.rule === undefined || Number.isSafeInteger(w.rule))
-    && (w.strict === undefined || (typeof w.strict === "object" && w.strict !== null && (w.strict.peakBytes === null || Number.isSafeInteger(w.strict.peakBytes))));
+    && (w.entered === undefined || Number.isSafeInteger(w.entered)) && (w.rule === undefined || Number.isSafeInteger(w.rule));
 }
 
 const validPlace = (place: unknown): place is LinePlace => {
@@ -1245,8 +1230,6 @@ export type LiveAdmissionOptions = {
   id?: string;
   /** The arrival of an earlier place in line, kept by a job that waits again (admit.ts's OOM retry and eviction). */
   arrived?: number;
-  /** A strict start (`Waiter.strict`): a job evicted EVICTIONS_MAX times. */
-  strict?: { peakBytes: number | null };
   /** What the starting job is forecast to hold at most, and the other trees' histories that forecast came from: its start record says both. */
   forecast?: StartForecast;
   /**
@@ -1289,7 +1272,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const kept = options.resumes?.place, now = host.wallNow();
   const waiter: Waiter = { id: kept?.id ?? options.id ?? randomUUID(), rank, arrived: kept?.arrived ?? options.arrived ?? now, pid: self.pid, boot: self.boot, start: self.start, what, rule: LINE_RULE_VERSION,
     ...(options.resumes === undefined ? {} : { resumes: options.resumes.id, placed: { pid: kept!.pid } }),
-    ...(kept !== undefined || options.arrived !== undefined ? { entered: now } : {}), ...(options.strict ? { strict: options.strict } : {}) };
+    ...(kept !== undefined || options.arrived !== undefined ? { entered: now } : {}) };
   const observe = options.observe ?? (() => liveObservation(host, dir));
   const protectionCheck = options.protectionCheck ?? (dir === LINE_DIR ? machineProtectionCheck : undefined);
   // The landing's protection has one writer; a line only tells it what it read.
@@ -1329,9 +1312,9 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const reportWait = (attempt: ReturnType<typeof decide>) => {
     if (typeof attempt === "string") say("unread", attempt);
     else if (!attempt.decision.start) {
-      const { head, roomBytes, reason } = attempt.decision;
+      const { head, reason } = attempt.decision;
       // A new head is said at once: a resume after a disk wait can enter ahead of a waiter already held behind another.
-      say(head !== null ? `ahead ${head.id}` : roomBytes < attempt.decision.floorBytes ? "room" : "pressure", reason!);
+      say(head !== null ? `ahead ${head.id}` : "room", reason!);
     }
   };
   try {
