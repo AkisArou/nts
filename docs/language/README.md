@@ -161,7 +161,7 @@ The marks are features, not tests. The measured state is in `results/`
 | `number`, `boolean`, `string`, `symbol`, `null`, `undefined` | compiled | `null` and `undefined` are two values |
 | `bigint` | partly | exact to 128 bits, then stops by name ([numbers.md](numbers.md#bigint)) |
 | arrays, tuples, objects | compiled | |
-| `Map`, `Set` | partly | built empty or from an array; walked by `for...of`, `forEach` and `Array.from` |
+| `Map`, `Set` | partly | built from anything `for...of` walks; walked by `for...of`, `forEach` and `Array.from` |
 | `ArrayBuffer`, including resizable and transferable; `DataView` | compiled | |
 | typed arrays | partly | the eight numeric kinds; `Uint8ClampedArray`, `Float16Array`, `BigInt64Array` and `BigUint64Array` are not provided |
 | `Date` | partly | the time value only: `new Date(ms)`, `getTime`, `valueOf` |
@@ -175,16 +175,16 @@ that replaces it is [foundations/builtins.md](../foundations/builtins.md).
 
 | Feature | Mark | Notes |
 |---|---|---|
-| `Math` | partly | all but `random`, `clz32`, `asinh`, `acosh`, `atanh` and `f16round`; not yet bit-identical to node |
+| `Math` | partly | all but `random`, `clz32`, `asinh`, `acosh` and `atanh`; not yet bit-identical to node |
 | `Number`, `parseInt`, `parseFloat`, the URI functions | partly | `toPrecision` and `toExponential` compile on primitive number receivers on C, LLVM and JVM ([numbers as text](numbers.md#numbers-as-text-and-text-as-numbers)) |
 | `String` and its methods | partly | `fromCharCode` and `fromCodePoint` take one argument |
-| `JSON.stringify` | partly | one argument, of a stated type |
+| `JSON.stringify` | partly | any value and an indent; a replacer is refused ([json.md](../foundations/json.md)) |
 | `JSON.parse` | not yet | |
 | `RegExp`: literals, `new RegExp`, string methods taking a pattern | not yet | the TypeScript engine in `runtime/ecmascript` is not wired in |
 | `Promise` | partly | `allSettled`, `any` and `try` are not provided |
 | the error classes | partly | eight classes and `cause`; `SuppressedError` and `stack` are refused ([errors.md](errors.md)) |
 | `Symbol`, `Symbol.for`, `description` | partly | a well-known symbol works as a key, not as a value |
-| `Object.keys`, `values`, `entries`, `is`, `hasOwn`, `assign` | partly | `fromEntries` and `groupBy` are not provided |
+| `Object.keys`, `values`, `entries`, `fromEntries`, `is`, `hasOwn`, `assign` | partly | `groupBy` is not provided |
 | `Array.isArray`, `Array.from` | partly | `Array.of` and `fromAsync` are not provided; an array-like is refused |
 | `console.log` and its siblings | partly | primitive values only; decided: values formatted as node's `util.inspect` does ([builtins](../foundations/builtins.md#decisions)) |
 | the clock and randomness: `Date.now`, `new Date()`, `Math.random` | not yet | designed in [builtins](../foundations/builtins.md#the-clock-and-randomness) |

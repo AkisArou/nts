@@ -110,8 +110,10 @@ to it is a checkpoint too.
 
 The tick queue exists on every runtime, ahead of the microtasks, as node's
 `process.nextTick` queue is. Nothing a compiled program writes reaches it yet:
-`process.nextTick` is not provided, and neither is `queueMicrotask`, except in
-a Chromium program, which takes it from Blink.
+`process.nextTick` is not provided.
+
+`queueMicrotask(f)` puts `f` in the microtask queue behind the promise
+reactions already there. A Chromium program takes it from Blink.
 
 ## The event loop on each target
 

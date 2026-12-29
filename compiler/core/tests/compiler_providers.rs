@@ -227,6 +227,7 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
             match member {
                 "hasOwn" => "{ a: 1 }, \"a\"",
                 "is" => "1, 1",
+                "fromEntries" => "[[\"a\", 1]]",
                 "entries" | "keys" | "values" => "{ a: 1 }",
                 _ => panic!("missing Object witness: {member}"),
             },

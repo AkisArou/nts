@@ -87,7 +87,8 @@ Windows UI, which share one C runtime; *JVM* covers desktop and Android.
 | timers | C on the platform's loop | node's loop | B | J | W, host timers | ○ |
 | URL, fetch, streams, Blob, AbortController, EventTarget | R · TS | R | B (URL, fetch, Blob, events) | R · TS | R · ◐ host | ◐ |
 | TextEncoder, TextDecoder | R · TS | R | R | R | R · ◐ host | ◐ |
-| crypto, performance, structuredClone, atob, queueMicrotask | R | R | B (`randomUUID`, `performance`, `queueMicrotask`) | R | R | ◐ |
+| queueMicrotask | C | = | = | J | R | ◐ |
+| crypto, performance, structuredClone, atob | R | R | B (`randomUUID`, `performance`) | R | R | ◐ |
 | WebSocket | R · TS | R | R | R · TS | R | ◐ |
 | DOM | none | none | B (most of lib.dom; the rest is listed in `tooling/chromium/bindgen/report.json`) | none | R · ◐ (Wasm milestone M3) | none |
 

@@ -285,6 +285,7 @@ impl FuncBuilder<'_> {
             ("Object", "entries", [argument]) => {
                 Some(self.decide_object_columns(id, *argument, true))
             }
+            ("Object", "fromEntries", [entries]) => Some(self.lower_from_entries(id, *entries)),
             // `Object.create(null)` is a **dictionary**, and the refusal beside
             // this has said so all along: "a fixed layout has nowhere to put"
             // the prototype argument, and "`Object.create(null)` is a dictionary

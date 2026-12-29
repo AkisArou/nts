@@ -1,8 +1,9 @@
-//! What `new Map(contents)` and `new Set(contents)` put in the table they make.
+//! What `new Map(contents)`, `new Set(contents)` and `Object.fromEntries` put
+//! in the table they make.
 //!
-//! The constructors take any iterable, and an insertion has no effect a program
-//! can see before the constructor answers. So the contents are read by the way
-//! that costs least for what they are, in the order the language reads them:
+//! Each takes any iterable, and an insertion has no effect a program can see
+//! before the table is answered. So the contents are read by the way that costs
+//! least for what they are, in the order the language reads them:
 //!
 //! * **Pairs written out**, `[[k, v], ...]`: each half goes to the table from
 //!   where it is written, and no pair is ever built.
@@ -11,14 +12,15 @@
 //!   generator, a type with `[Symbol.iterator]`, or the `keys`, `values` or
 //!   `entries` of one.
 //!
-//! Every way ends in `nts_map_set` and `nts_set_add`, which `m.set(k, v)` and
-//! `s.add(v)` call (`table_methods`).
+//! Every way ends in what `m.set(k, v)`, `s.add(v)` or `o[k] = v` calls
+//! (`table_methods`, `property_keys`).
 
 use nts_semantic_schema::syntax;
 
 use super::{
     Absent, ArrayFill, BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
-    OpKind, Origin, Pair, Step, Terminator, TypeId, TypeKind, ValueId, Walk, walks_pairs,
+    OpKind, Origin, Pair, Step, Terminator, TypeId, TypeKind, ValueId, Walk, property_keys,
+    walks_pairs,
 };
 
 /// The most written-out pairs inserted one by one. An insertion is inlined
@@ -26,33 +28,35 @@ use super::{
 /// inserted by one loop.
 const INSERTED_IN_PLACE: usize = 8;
 
-/// The table being filled: its value, its type, and how it is inserted into.
+/// The table being filled: the expression that makes it, its value and its
+/// type, which decide how it is inserted into.
 #[derive(Clone, Copy)]
 struct Filling<'a> {
+    at: NodeId,
     table: ValueId,
     ty: &'a HirType,
 }
 
 impl<'a> Filling<'a> {
-    fn is_a_map(self) -> bool {
-        matches!(self.ty, HirType::Managed(ManagedType::Map(_, _)))
+    /// Whether an element is a `[key, value]` pair, as a `Set`'s is not.
+    fn takes_pairs(self) -> bool {
+        !matches!(self.ty, HirType::Managed(ManagedType::Set(_)))
     }
 
-    fn helper(self) -> &'static str {
-        if self.is_a_map() {
-            "nts_map_set"
-        } else {
-            "nts_set_add"
-        }
+    /// Whether its keys are property keys, which an insertion converts.
+    fn is_a_record(self) -> bool {
+        matches!(self.ty, HirType::Managed(ManagedType::Table(_, _)))
     }
 
-    /// A `Map`'s key and value types, or a `Set`'s member twice: what its
-    /// `entries()` holds.
+    /// The types its two halves are read back at: a `Map`'s key and value, a
+    /// `Set`'s member twice, which is what its `entries()` holds, and a
+    /// record's value beside a key that may be anything until it is converted.
     fn halves(self) -> [&'a HirType; 2] {
         match self.ty {
             HirType::Managed(ManagedType::Map(key, value)) => [key, value],
+            HirType::Managed(ManagedType::Table(_, value)) => [&HirType::Erased, value],
             HirType::Managed(ManagedType::Set(member)) => [member, member],
-            _ => unreachable!("only a `Map` or a `Set` is filled"),
+            _ => unreachable!("only a table is filled"),
         }
     }
 }
@@ -104,7 +108,47 @@ impl FuncBuilder<'_> {
         let Some(contents) = contents.filter(|&node| !self.is_a_written_absence(node)) else {
             return Ok(table);
         };
-        self.fill_table_from(id, contents, Filling { table, ty }, &origin)?;
+        self.fill_table_from(contents, Filling { at: id, table, ty }, &origin)?;
+        Ok(table)
+    }
+
+    /// `Object.fromEntries(entries)`: the record `o[k] = v` for each pair makes.
+    pub(super) fn lower_from_entries(
+        &mut self,
+        id: NodeId,
+        entries: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let ty = self
+            .type_of(id)
+            .filter(property_keys::string_record_type)
+            .ok_or_else(|| {
+                self.unsupported(
+                    id,
+                    "an `Object.fromEntries` whose values have no type, so nothing says what \
+                     record it makes",
+                )
+            })?;
+        let origin = self.origin(id);
+        let kind = self.push(
+            OpKind::ConstFloat(f64::from(crate::hir::tables::STRING)),
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let table = self.push(
+            OpKind::Call {
+                callee: Callee::External("nts_table_new".to_owned()),
+                args: vec![kind],
+                frame: None,
+            },
+            ty.clone(),
+            origin.clone(),
+        );
+        let filling = Filling {
+            at: id,
+            table,
+            ty: &ty,
+        };
+        self.fill_table_from(entries, filling, &origin)?;
         Ok(table)
     }
 
@@ -112,22 +156,27 @@ impl FuncBuilder<'_> {
     /// reads them.
     fn fill_table_from(
         &mut self,
-        id: NodeId,
         contents: NodeId,
         filling: Filling<'_>,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
-        if filling.is_a_map()
+        if filling.takes_pairs()
             && let Some(pairs) = self.written_pairs(contents)
         {
-            return if pairs.len() <= INSERTED_IN_PLACE {
+            // A record's key is converted as it is inserted, which may run code
+            // and comes after every pair was evaluated.
+            let converts = filling.is_a_record()
+                && !pairs.iter().all(|[key, _]| {
+                    self.type_of(*key) == Some(HirType::Managed(ManagedType::String))
+                });
+            return if pairs.len() <= INSERTED_IN_PLACE && !converts {
                 self.insert_pairs(&pairs, filling, origin)
             } else {
                 self.insert_columns(&pairs, filling, origin)
             };
         }
         let (sequence, forced) = self.sequence_source(contents);
-        let source = if filling.is_a_map() || forced.is_some() {
+        let source = if filling.takes_pairs() || forced.is_some() {
             self.lower_expression(sequence)?
         } else {
             // **At the array the contents are going to be walked as.** `new
@@ -143,7 +192,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Array(element)) if forced.is_none() => {
                 self.insert_elements(contents, (source, *element), filling, origin)
             }
-            _ => self.insert_a_walk(id, (sequence, source), forced, filling, origin),
+            _ => self.insert_a_walk((sequence, source), forced, filling, origin),
         }
     }
 
@@ -182,18 +231,12 @@ impl FuncBuilder<'_> {
     ) -> Result<(), Diagnostic> {
         let types = filling.halves();
         for pair in pairs {
-            let mut args = vec![filling.table];
+            let mut halves = Vec::with_capacity(2);
             for (&node, ty) in pair.iter().zip(types) {
                 let value = self.lower_expecting(node, ty)?;
-                args.push(self.erased_into(value, ty, node, origin)?);
+                halves.push(self.erased_into(value, ty, node, origin)?);
             }
-            self.keyed_call(
-                filling.helper(),
-                filling.ty,
-                args,
-                HirType::Void,
-                origin.clone(),
-            );
+            self.insert(filling, halves, origin);
         }
         Ok(())
     }
@@ -312,7 +355,7 @@ impl FuncBuilder<'_> {
             .is_a_map()
             .then(|| self.pair_shape(contents, &element))
             .transpose()?;
-        let written = self.written_halves(contents, filling.is_a_map());
+        let written = self.written_halves(contents, filling.takes_pairs());
         let length = self.push(OpKind::Length(source), HirType::NUMBER, origin.clone());
         self.insert_counted(length, filling, origin, |lower, index| {
             // Checked, not because it can fail but because `bounds.rs` is where
@@ -392,38 +435,37 @@ impl FuncBuilder<'_> {
     ///
     /// A table's walk reads its entries as its view's types, which is a claim
     /// (`hir::claims`): the entry a wider alias put there is inserted as what
-    /// it is, under a key that is asked what it is.
+    /// it is, under a key that is asked what it is. A record's key is read as
+    /// what it is, since its conversion asks.
     fn insert_a_walk(
         &mut self,
-        id: NodeId,
         (sequence, source): (NodeId, ValueId),
         forced: Option<&'static str>,
         filling: Filling<'_>,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
         let binds = Self::pair_walk(&self.values[source.0 as usize].ty, forced).map_or(1, |_| 2);
-        let walk = self.walk_of(sequence, source, forced, binds)?;
+        let mut walk = self.walk_of(sequence, source, forced, binds)?;
+        if let Walk::Entries { key, .. } = &mut walk
+            && filling.is_a_record()
+        {
+            *key = HirType::Erased;
+        }
         let (source, cursor, lent) = self.walk_start(&walk, source, origin)?;
         let carried: Vec<u32> = cursor.into_iter().collect();
         let steps = !matches!(walk, Walk::Protocol { .. } | Walk::Generator { .. });
-        let record = self.begin_loop(id, &carried, steps, origin)?;
+        let record = self.begin_loop(filling.at, &carried, steps, origin)?;
         let (stepped, at) = if let Some(cursor) = cursor {
             (None, self.bindings[&cursor])
         } else {
-            let (step, done) = self.protocol_step(id, &walk, origin)?;
+            let (step, done) = self.protocol_step(filling.at, &walk, origin)?;
             (Some(step), done)
         };
         let more = self.walk_condition(&walk, at, source, origin)?;
         self.test_loop(more, &record);
 
         self.switch_to(record.body);
-        let halves = self.walked_halves(
-            (id, sequence),
-            &walk,
-            (source, at, stepped),
-            filling,
-            origin,
-        )?;
+        let halves = self.walked_halves(sequence, &walk, (source, at, stepped), filling, origin)?;
         self.insert(filling, halves, origin);
         let step = cursor.map_or(Step::None, |cursor| Step::Walk {
             cursor,
@@ -440,7 +482,7 @@ impl FuncBuilder<'_> {
     /// element is one.
     fn walked_halves(
         &mut self,
-        (id, sequence): (NodeId, NodeId),
+        sequence: NodeId,
         walk: &Walk,
         (source, at, stepped): (ValueId, ValueId, Option<ValueId>),
         filling: Filling<'_>,
@@ -448,7 +490,7 @@ impl FuncBuilder<'_> {
     ) -> Result<Vec<ValueId>, Diagnostic> {
         // An element has no node of its own, so what a null pointer of it means
         // is what the table's own type arguments say.
-        let written = self.table_arguments(id);
+        let written = self.table_arguments(filling);
         if !walks_pairs(walk) {
             let element = self.walk_element(walk, source, at, stepped, origin)?;
             let ty = self.values[element.0 as usize].ty.clone();
@@ -459,7 +501,7 @@ impl FuncBuilder<'_> {
             return Ok(self.insertion_arguments(element, pair.as_ref(), written, origin));
         }
         let read = self.read_element(walk, source, at, origin)?;
-        if filling.is_a_map() {
+        if filling.takes_pairs() {
             return Ok(read
                 .into_iter()
                 .zip(written)
@@ -474,25 +516,37 @@ impl FuncBuilder<'_> {
         Ok(vec![self.erased(built, Absent::Impossible, origin)])
     }
 
+    /// The one insertion, of a key and a value or of a member.
     fn insert(&mut self, filling: Filling<'_>, halves: Vec<ValueId>, origin: &Origin) {
+        if let (true, &[key, value]) = (filling.is_a_record(), halves.as_slice()) {
+            let set = property_keys::Action::Set(value);
+            property_keys::apply(self, filling.at, filling.table, key, set);
+            return;
+        }
+        let helper = if filling.takes_pairs() {
+            "nts_map_set"
+        } else {
+            "nts_set_add"
+        };
         let mut args = vec![filling.table];
         args.extend(halves);
-        self.keyed_call(
-            filling.helper(),
-            filling.ty,
-            args,
-            HirType::Void,
-            origin.clone(),
-        );
+        self.keyed_call(helper, filling.ty, args, HirType::Void, origin.clone());
     }
 
-    /// The type arguments a `new Map` or `new Set` was checked at.
-    fn table_arguments(&self, id: NodeId) -> [Option<TypeId>; 2] {
-        let arguments = self
-            .snapshot
-            .node_types
-            .get(&id)
-            .and_then(|ty| self.snapshot.type_arguments.get(ty));
+    /// The checker types a table's two halves were written at: the type
+    /// arguments of a `new Map` or `new Set`, and a record's value.
+    fn table_arguments(&self, filling: Filling<'_>) -> [Option<TypeId>; 2] {
+        let Some(ty) = self.snapshot.node_types.get(&filling.at) else {
+            return [None, None];
+        };
+        if filling.is_a_record() {
+            let signatures = self.snapshot.index_signatures.get(ty);
+            return [
+                None,
+                signatures.and_then(|all| all.first()).map(|one| one.value),
+            ];
+        }
+        let arguments = self.snapshot.type_arguments.get(ty);
         [0, 1].map(|at| arguments.and_then(|arguments| arguments.get(at)).copied())
     }
 

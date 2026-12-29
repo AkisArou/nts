@@ -138,7 +138,7 @@ impl FuncBuilder<'_> {
     /// is the representation rather than the calendar.
     ///
     /// `None` for the members that are simply not written yet -- `freeze`,
-    /// `fromEntries` -- which keep the generic sentence, because for those it is
+    /// `groupBy` -- which keep the generic sentence, because for those it is
     /// true: they are absent and a fixed layout can answer them.
     ///
     /// # Why this is a category and not a list of members
