@@ -480,7 +480,10 @@ fn a_region_holding_a_suspension_stays() {
         },
         HirType::NUMBER,
     ));
-    assert!(stays_with(OpKind::Yield { value: input }, HirType::Void));
+    assert!(stays_with(
+        OpKind::Yield { value: Some(input) },
+        HirType::Void
+    ));
     assert!(stays_with(
         OpKind::Suspend {
             promise: Some(input),

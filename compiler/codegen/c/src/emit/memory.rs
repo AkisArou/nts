@@ -501,7 +501,7 @@ pub(super) fn memory_op(
             field,
             value: stored,
         } => field_store(func, op, *object, *field, *stored, context)?,
-        OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. } => {
+        OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::OwnFrame | OpKind::Suspend { .. } => {
             suspension(op, &name, context.program)?
         }
         OpKind::ArrayNew {

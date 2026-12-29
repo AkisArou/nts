@@ -365,11 +365,7 @@ impl FuncBuilder<'_> {
         let entry = self.bindings.clone();
         self.exits.push(exit);
         self.breakables[depth].continues_at = self.exits.len();
-        self.exits.push(Exit::Handler(Handler {
-            block: None,
-            edges: Vec::new(),
-            rejections: Vec::new(),
-        }));
+        self.exits.push(Exit::Handler(Handler::empty()));
         let lowered = lower(self);
         let Some(Exit::Handler(frame)) = self.exits.pop() else {
             unreachable!("pushed above")
@@ -416,11 +412,7 @@ impl FuncBuilder<'_> {
         close: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
     ) -> Result<(), Diagnostic> {
         let entry = self.bindings.clone();
-        self.exits.push(Exit::Handler(Handler {
-            block: None,
-            edges: Vec::new(),
-            rejections: Vec::new(),
-        }));
+        self.exits.push(Exit::Handler(Handler::empty()));
         let closed = close(self);
         let Some(Exit::Handler(frame)) = self.exits.pop() else {
             unreachable!("pushed above")

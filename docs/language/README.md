@@ -199,10 +199,11 @@ that replaces it is [foundations/builtins.md](../foundations/builtins.md).
 | `for...of` over arrays, strings (by code point), `Map`, `Set` and their `keys`, `values` and `entries` | compiled | nothing allocated per element; a `Map`'s entry is bound as `[key, value]` |
 | `for...of` over a user iterable (`[Symbol.iterator]()`) or a generator | compiled | |
 | `yield*` | compiled | as a statement |
-| iterator closing: `return()` on an early exit | partly | a user iterator's `return()` is called; a generator left early is not closed, a generator's `finally` around a `yield` is refused, and a `break` out of `for await` leaves its generator open |
-| a generator stepped by hand with `next()` | compiled | its `return()` and `throw()` are refused |
+| iterator closing: `return()` on an early exit | compiled | a user iterator's `return()` is called, a generator's `finally` runs, and an async generator is waited for |
+| a generator stepped by hand with `next()` or closed with `return()` | compiled | its `throw()` is refused |
 | the value of a `yield`, which `next(v)` hands in | not yet | |
 | `for await` over an async generator | compiled | |
+| an async generator asked by hand: `next()`, `return()`, `throw()` | compiled | requests queue; the value of a `yield` too |
 | `for await` over an `AsyncIterable` object or a synchronous sequence | not yet | |
 | iterator helpers (`map`, `filter`, `take`, `Iterator.from`) | not yet | |
 

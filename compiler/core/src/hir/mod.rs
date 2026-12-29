@@ -888,6 +888,13 @@ pub struct GeneratorFrame {
     /// declaration's modifiers and the pass would read the ops, and a body that
     /// yields without awaiting looks synchronous from the ops alone.
     pub kind: GeneratorKind,
+    /// Whether an async generator serves requests made by hand -- `next()`,
+    /// `return()` and `throw()`, each answered with a promise of its own and
+    /// queued behind the ones before it ([`suspend::queued_generator_prefix`])
+    /// -- rather than being stepped by one `for await` at a time. Decided for
+    /// the class `declared` names, so every frame extending it agrees
+    /// (`lower::queued_generators`).
+    pub queued: bool,
     /// What `yield` produces, at the representation the field holds.
     pub yields: HirType,
     /// The checker's own id for the declared `Generator<T, TReturn, TNext>`.
@@ -2185,15 +2192,27 @@ pub enum OpKind {
     /// another element. So there is no subscription and no promise, and the
     /// suspension is an ordinary `return`.
     ///
-    /// Produces nothing. `yield` is an expression in TypeScript -- it evaluates
-    /// to whatever is passed to the next `next(v)` -- and that value is refused
-    /// by name, because supplying it means the walk has something to say and
-    /// `for...of` never does.
+    /// Typed `Bool` where the body reads how it was resumed: whether a close
+    /// resumed it to return. Otherwise it produces nothing.
+    ///
+    /// Without a value it only stops: an `async function*` has delivered its
+    /// element to whoever asked before it gets here
+    /// ([`super::lower::async_generators`]).
     ///
     /// It survives only as far as [`super::suspend`].
     Yield {
-        value: ValueId,
+        value: Option<ValueId>,
     },
+    /// The frame the enclosing `async function*` runs in, typed as the
+    /// abstract generator it extends.
+    ///
+    /// An async generator answers its caller through its frame -- the promise
+    /// of the request it is serving is a field there -- so its body names the
+    /// frame, which does not exist until [`super::suspend`] makes it. That pass
+    /// replaces this with the resumption's one parameter; it survives no
+    /// further, and it is never spilled, being what everything else is spilled
+    /// into.
+    OwnFrame,
     /// Suspend: subscribe `frame` to `promise`, to be resumed by `resume`.
     ///
     /// One operation rather than a function-pointer *value* plus a call. A
@@ -3096,16 +3115,40 @@ pub const SYNTHETIC_GENERATOR_FRAMES: u32 = SYNTHETIC_FRAMES + (1 << 17);
 pub fn generator_frame(index: usize) -> TypeId {
     let id = SYNTHETIC_GENERATOR_FRAMES + u32::try_from(index).unwrap_or(0);
     debug_assert!(
-        id < SYNTHETIC_CLOSURES,
+        id < SYNTHETIC_GENERATOR_REQUESTS,
         "more generators than the synthetic id space holds"
     );
     TypeId(id)
 }
 
+/// The upper half of the generators' space, for a **request** waiting on an
+/// async generator that is busy ([`suspend::queued_request_fields`]): one type
+/// per abstract generator, since the promise in it is of that class's result.
+pub const SYNTHETIC_GENERATOR_REQUESTS: u32 = SYNTHETIC_GENERATOR_FRAMES + (1 << 16);
+
+/// The request type of the `n`th abstract generator.
+#[must_use]
+pub fn generator_request(index: usize) -> TypeId {
+    let id = SYNTHETIC_GENERATOR_REQUESTS + u32::try_from(index).unwrap_or(0);
+    debug_assert!(
+        id < SYNTHETIC_GENERATOR_REQUESTS + (1 << 15),
+        "more abstract generators than the synthetic id space holds"
+    );
+    TypeId(id)
+}
+
+/// The `IteratorResult` of the `n`th abstract generator, where the program
+/// makes requests of it answer and never reads one: the upper half of the
+/// requests' space.
+#[must_use]
+pub fn generator_result(index: usize) -> TypeId {
+    TypeId(generator_request(index).0 + (1 << 15))
+}
+
 /// Whether a type id is a generator's frame, one [`generator_frame`] reserved.
 #[must_use]
 pub fn is_generator_frame(ty: TypeId) -> bool {
-    (SYNTHETIC_GENERATOR_FRAMES..SYNTHETIC_CLOSURES).contains(&ty.0)
+    (SYNTHETIC_GENERATOR_FRAMES..SYNTHETIC_GENERATOR_REQUESTS).contains(&ty.0)
 }
 
 /// Whether a type id names a closure's class.
@@ -10980,6 +11023,7 @@ mod tests {
             BOXED_RECORD,
             SYNTHETIC_FRAMES,
             SYNTHETIC_GENERATOR_FRAMES,
+            SYNTHETIC_GENERATOR_REQUESTS,
             SYNTHETIC_CLOSURES,
             SYNTHETIC_CLASS_TOKENS,
             CONSTRUCTOR_TOKENS,

@@ -378,6 +378,7 @@ pub(super) fn emit_op(
         | OpKind::ArraySet { .. }
         | OpKind::Await { .. }
         | OpKind::Yield { .. }
+        | OpKind::OwnFrame
         | OpKind::Suspend { .. } => return memory_op(writer, func, value, context),
         OpKind::OpenFieldGet { object, arms } => {
             return open_field_chain(writer, func, value, *object, arms, None, context);

@@ -3648,6 +3648,7 @@ fn quiet(kind: &OpKind) -> bool {
         | OpKind::ConstHandle(_)
         | OpKind::ConstFloat(_)
         | OpKind::DispatchSlot(_)
+        | OpKind::OwnFrame
         | OpKind::ConstBool(_)
         | OpKind::ConstString(_)
         | OpKind::ConstTemplate { .. }

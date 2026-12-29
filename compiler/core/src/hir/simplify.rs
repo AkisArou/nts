@@ -514,6 +514,7 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         | OpKind::ConstHandle(_)
         | OpKind::ConstFloat(_)
         | OpKind::DispatchSlot(_)
+        | OpKind::OwnFrame
         | OpKind::ConstBool(_)
         | OpKind::ConstString(_)
         | OpKind::RegExpMatcher(_)
@@ -532,7 +533,6 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         | OpKind::DelegateInvoke { .. } => {}
         OpKind::OptionalDefined(value)
         | OpKind::OptionalPayload(value)
-        | OpKind::Yield { value }
         | OpKind::GlobalSet { value, .. } => *value = of(*value),
         OpKind::StringUnitAt { string, index, .. } => {
             *string = of(*string);
@@ -552,7 +552,7 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
                 *arg = of(*arg);
             }
         }
-        OpKind::Return(value) => {
+        OpKind::Yield { value } | OpKind::Return(value) => {
             if let Some(value) = value {
                 *value = of(*value);
             }
@@ -824,6 +824,7 @@ const fn leaves_fields_alone(kind: &OpKind) -> bool {
             | OpKind::ConstInt(_)
             | OpKind::ConstFloat(_)
             | OpKind::DispatchSlot(_)
+            | OpKind::OwnFrame
             | OpKind::ConstBool(_)
             | OpKind::ConstString(_)
             | OpKind::RegExpMatcher(_)

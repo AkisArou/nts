@@ -66,28 +66,49 @@ live in a frame object, so nothing is held on a suspended native stack:
 
 `function*`, `yield` and `yield*` (as a statement), generator methods (including
 `*[Symbol.iterator]()`) and a generator read through `Generator<T>` compile,
-and so does stepping one by hand with `next()`. A `for...of` over a generator
-allocates nothing per element. A loop left early does not close the
-generator: its `return()` is not called. Refused, by name:
+and so do stepping one by hand with `next()` and closing it with `return()`. A
+`for...of` over a generator allocates nothing per element, and one left early
+closes the generator, which runs every `finally` around the `yield` it stopped
+at. Refused, by name:
 
 - the value of a `yield` (`const v = yield x`, a two-way generator, and the
   `next(v)` that sends it) and the value of a `yield*`;
-- calling a generator's `return()` or `throw()` by hand;
-- a `finally` that spans a `yield`, which needs iterator closing;
+- calling a generator's `throw()` by hand;
 - a `for...of` inside a `try` over a generator another function made.
 
 ## Async generators and `for await`
 
-An `async function*` walked by `for await...of` compiles. Refused:
+An `async function*` compiles, walked by `for await...of` or asked by hand:
+`next()`, `return()` and `throw()` each answer a promise of their own, and a
+request made while another is being served waits its turn. `yield` awaits its
+operand and `return` its value, and `yield*` over another async generator hands
+every request on to it.
+
+Which of two shapes a generator's frame takes is decided per `AsyncGenerator`
+type, before any body is lowered (`hir::lower::queued_generators`):
+
+| | where | a step |
+|---|---|---|
+| direct | everything that holds one can only walk it, one walk at a time | the walk makes a promise, the body settles it with *done*, and the element stays in the frame |
+| queued | something calls `next()`, `return()` or `throw()`, or the generator escapes | a request: its own promise and its own `IteratorResult`, served in order |
+
+The body settles, not whoever resumes it: nothing is standing around a
+resumption when it ends. A `for await` left early closes its generator and
+waits for it, as `return()` does.
+
+A `yield*` over a **synchronous** sequence walks it as `for...of` does and
+spends the microtasks the language's `AsyncFromSyncIterator` would
+(`hir::lower::for_await`). It makes no object for one.
+
+Awaiting a value that is no promise costs its microtask and no promise
+(`hir::settled`). Refused, by name:
 
 - `for await` over an `AsyncIterable` object, as ``NTS1001 a `for...of` over `AsyncIterable` ``;
 - `for await` over a synchronous sequence, which awaits every element;
-- calling `next()` on an async generator by hand, whose result is a promise.
-
-A `break` out of a `for await` does not close the generator
-(`tests/outcomes/an-early-async-generator-exit-leaves-the-frame-open`). The
-whole iteration protocol, with `using`, is decided as phase 3 work
-([Decisions](#decisions)).
+- the value of a `yield*`, and the value a finished generator returned;
+- a `throw()` that `yield*` would hand to a synchronous iterator, and a `yield*`
+  in an async generator over a synchronous iterator with a `return`;
+- a request of a generic async generator with more than one element type.
 
 ## The checkpoint
 

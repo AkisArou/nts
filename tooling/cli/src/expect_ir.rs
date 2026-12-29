@@ -247,6 +247,7 @@ pub(crate) fn op_word(kind: &OpKind) -> &'static str {
         OpKind::NativeBlock { .. } => "native.block",
         OpKind::DelegateInvoke { .. } => "native.delegate.invoke",
         OpKind::Param(_) => "param",
+        OpKind::OwnFrame => "frame.own",
         OpKind::BlockParam(_) => "blockparam",
         OpKind::ConstInt(_)
         | OpKind::ConstFloat(_)

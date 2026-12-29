@@ -605,7 +605,11 @@ impl FuncBuilder<'_> {
         {
             self.initialize_own_fields(member, receiver)?;
         }
-        if let Some(body) = body {
+        if generated.is_some()
+            && let Some(body) = body
+        {
+            self.lower_generator_block(member, body)?;
+        } else if let Some(body) = body {
             self.lower_block(body)?;
             self.end_made_constructor(member, made.is_some())?;
             // Falling off the end of an `extends null` constructor returns a
@@ -613,16 +617,7 @@ impl FuncBuilder<'_> {
             if is_constructor && !self.is_terminated() && self.this_is_never_bound(body) {
                 self.throw_unbound_this(member)?;
             }
-            if generated.is_some() {
-                // Falling off the end is the end of the walk, and `return e` is
-                // the `TReturn` a `for...of` discards, so both are one exit.
-                // `end_method_body` settles a promise and a generator has none.
-                if !self.is_terminated() {
-                    self.terminate(Terminator::Return(None));
-                }
-            } else {
-                self.end_method_body(member, asynchronous.as_ref(), &return_type)?;
-            }
+            self.end_method_body(member, asynchronous.as_ref(), &return_type)?;
         }
 
         // A method is reachable from outside exactly when its class is, so the
@@ -801,7 +796,11 @@ impl FuncBuilder<'_> {
         {
             self.this = Some(self.receive_this(id, this_argument)?);
         }
-        self.lower_block(body)?;
+        if generated.is_some() {
+            self.lower_generator_block(id, body)?;
+        } else {
+            self.lower_block(body)?;
+        }
 
         if let Some(result) = asynchronous {
             // Falling off the end of an `async` function resolves it with
@@ -810,15 +809,7 @@ impl FuncBuilder<'_> {
             if !self.is_terminated() {
                 self.settle_and_return(id, &result, None)?;
             }
-        } else if generated.is_some() {
-            // Falling off the end of a generator is the end of the walk, and
-            // `return e` in one is the `TReturn` of `Generator<T, TReturn>`,
-            // which a `for...of` discards. So both are the same exit, and
-            // `hir::suspend` turns it into the *done* the resumption answers.
-            if !self.is_terminated() {
-                self.terminate(Terminator::Return(None));
-            }
-        } else {
+        } else if generated.is_none() {
             self.close_body(id, &return_type)?;
         }
 

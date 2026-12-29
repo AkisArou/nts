@@ -802,6 +802,9 @@ impl FuncBuilder<'_> {
     #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     pub(super) fn lower_return(&mut self, id: NodeId) -> Result<(), Diagnostic> {
         let expression = self.children(id).first().copied();
+        if self.async_body.is_some() && self.callback_returns.is_empty() {
+            return self.return_from_async_generator(id, expression);
+        }
         // **At the type the signature declares**, where that is this
         // function's own return. A local declaration lowers its
         // initializer at its annotation and a call argument at its

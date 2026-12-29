@@ -3280,7 +3280,7 @@ fn reads_call_or_continuation(kind: &OpKind) -> Reads<'_> {
                 .as_ref()
                 .map_or(&[][..], |rejection| rejection.args.as_slice()),
         ),
-        OpKind::Yield { value } => Reads::One(*value),
+        OpKind::Yield { value } => value.map_or(Reads::None, Reads::One),
         OpKind::Suspend { promise, frame, .. } => {
             promise.map_or(Reads::One(*frame), |promise| Reads::Two(promise, *frame))
         }
@@ -3330,6 +3330,7 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::ConstHandle(_)
         | OpKind::ConstFloat(_)
         | OpKind::DispatchSlot(_)
+        | OpKind::OwnFrame
         | OpKind::ConstBool(_)
         | OpKind::ConstString(_)
         | OpKind::RegExpMatcher(_)

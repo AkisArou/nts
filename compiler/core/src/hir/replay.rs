@@ -83,15 +83,15 @@ impl Stamp {
             OpKind::ConstNull
             | OpKind::ConstUndefined
             | OpKind::RefusedString
-            | OpKind::ClosureStatic => {}
+            | OpKind::ClosureStatic
+            | OpKind::OwnFrame => {}
             OpKind::Convert(value)
             | OpKind::Length(value)
             | OpKind::Release(value)
             | OpKind::Retain(value)
             | OpKind::OptionalDefined(value)
             | OpKind::OptionalPayload(value)
-            | OpKind::TagOf { value }
-            | OpKind::Yield { value } => value.hash(&mut self.0),
+            | OpKind::TagOf { value } => value.hash(&mut self.0),
             OpKind::Optional { defined, payload } => (defined, payload).hash(&mut self.0),
             OpKind::ObjectNew { frame, region } => (frame, region).hash(&mut self.0),
             OpKind::ArrayNew {
@@ -111,7 +111,7 @@ impl Stamp {
             } => (value, failure, licence).hash(&mut self.0),
             OpKind::Unary { op, operand } => (op, operand).hash(&mut self.0),
             OpKind::Binary { op, lhs, rhs } => (op, lhs, rhs).hash(&mut self.0),
-            OpKind::Return(value) => value.hash(&mut self.0),
+            OpKind::Yield { value } | OpKind::Return(value) => value.hash(&mut self.0),
             OpKind::FieldGet { object, field } => (object, field).hash(&mut self.0),
             OpKind::FieldSet {
                 object,

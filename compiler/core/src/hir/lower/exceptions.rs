@@ -28,6 +28,15 @@ pub(super) enum Exit {
     /// A generator walked here, which a way out closes
     /// ([`super::generator_iteration::GeneratorClose`]).
     Generator(super::generator_iteration::GeneratorClose),
+    /// An async generator a `for await` steps, which a way out closes and
+    /// awaits.
+    AsyncGenerator(super::async_generators::AsyncClose),
+    /// A synchronous sequence a `for await` walks, which a way out closes and
+    /// awaits.
+    FromSync(super::for_await::FromSync),
+    /// One microtask on the way out: a throw that arrives through a rejected
+    /// promise the source never sees.
+    Tick(NodeId),
 }
 
 /// One `await` inside a `try`, whose rejection is an edge into the handler.
@@ -59,6 +68,17 @@ pub(super) struct Handler {
     pub(super) edges: Vec<Edge>,
     /// One per `await` in the body, whose rejection reaches this handler.
     pub(super) rejections: Vec<PendingRejection>,
+}
+
+impl Handler {
+    /// A handler nothing has reached yet.
+    pub(super) fn empty() -> Self {
+        Self {
+            block: None,
+            edges: Vec::new(),
+            rejections: Vec::new(),
+        }
+    }
 }
 
 /// One `throw`'s jump into a handler, before the handler has parameters.
@@ -98,15 +118,12 @@ impl FuncBuilder<'_> {
     /// reason, and **89 occurrences across 17 sites** in `runtime/node` wait on
     /// it — `try { await reader.close() } catch {}` is the shape.
     ///
-    /// The nearest `catch` and no `finally` between: a `finally` that spans an
-    /// `await` is still refused, because it has to run on the path where the
-    /// function suspended and was resumed with an exception, and that is the
-    /// exception state machine rather than this edge. So a rejection is
-    /// recorded only where the innermost exit is a handler.
-    pub(super) fn record_rejection(&mut self, awaited: ValueId) {
-        if !matches!(self.exits.last(), Some(Exit::Handler(_))) {
-            return;
-        }
+    /// Recorded where the innermost exit is a handler, which a rejection
+    /// reaches with nothing to run on the way.
+    ///
+    /// [`Self::record_rejection`] takes every other place inside a `try` or a
+    /// walk.
+    fn record_at_the_handler(&mut self, awaited: ValueId) {
         // The handler block, created here if no `throw` has made one.
         //
         // It is created lazily so that a `try` around code that cannot throw
@@ -133,6 +150,44 @@ impl FuncBuilder<'_> {
             at: awaited,
             bindings,
         });
+    }
+
+    /// Send an `await`'s rejection where a `throw` written there would go.
+    ///
+    /// Outside every `try` and every walk it rejects the function's own
+    /// promise, through the exit [`crate::hir::suspend`] shares. Directly
+    /// inside a handler it is an edge into it. Anywhere else something runs
+    /// first -- a `finally`, an iterator's close -- so the reason is caught here
+    /// and thrown on, and [`Self::unwind_to`] runs what a `throw` would.
+    pub(super) fn record_rejection(
+        &mut self,
+        at: NodeId,
+        awaited: ValueId,
+    ) -> Result<(), Diagnostic> {
+        match self.exits.last() {
+            None => return Ok(()),
+            Some(Exit::Handler(_)) => {
+                self.record_at_the_handler(awaited);
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+        let entry = self.bindings.clone();
+        let origin = self.origin(at);
+        self.exits.push(Exit::Handler(Handler::empty()));
+        self.record_at_the_handler(awaited);
+        let Some(Exit::Handler(frame)) = self.exits.pop() else {
+            unreachable!("pushed immediately above")
+        };
+        let handler = frame.block.expect("a recorded rejection opens its handler");
+        let settled = self.current;
+        self.lower_arm(|this| {
+            let thrown = this.open_handler(handler, &frame, &entry, &origin);
+            this.switch_to(handler);
+            this.throw_erased(at, thrown)
+        })?;
+        self.switch_to(settled);
+        Ok(())
     }
 
     pub(super) fn lower_throw(&mut self, id: NodeId) -> Result<(), Diagnostic> {
@@ -200,9 +255,7 @@ impl FuncBuilder<'_> {
         if let Some(at) = caught_at {
             let mut target = match &self.exits[at] {
                 Exit::Handler(frame) => frame.block,
-                Exit::Finally(_) | Exit::Iterator(_) | Exit::Generator(_) => {
-                    unreachable!("rposition found a handler")
-                }
+                _ => unreachable!("rposition found a handler"),
             };
             if target.is_none() {
                 let block = self.new_block();
@@ -631,6 +684,13 @@ impl FuncBuilder<'_> {
                 Exit::Finally(body) => self.lower_statement(*body),
                 Exit::Iterator(action) => self.close_iterator(*action, pending_throw),
                 Exit::Generator(close) => self.close_walked_generator(close, pending_throw),
+                Exit::AsyncGenerator(close) => self.close_async_walk(close, pending_throw),
+                Exit::FromSync(from) => self.close_from_sync(from, pending_throw),
+                Exit::Tick(at) => {
+                    let origin = self.origin(*at);
+                    self.await_nothing(&origin);
+                    Ok(())
+                }
                 Exit::Handler(_) => unreachable!("skipped above"),
             };
             self.exits.extend(above);

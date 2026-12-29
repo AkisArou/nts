@@ -241,7 +241,9 @@ impl<'p> Views<'p> {
             // A value handed out to a consumer this program does not type, and
             // the value it resumes with: the same as an erasure and its return.
             OpKind::Yield { value } => {
-                self.erase(ty(value));
+                if let Some(value) = value {
+                    self.erase(ty(value));
+                }
                 self.unerase(&op.ty);
             }
             OpKind::Suspend { promise, .. } => {
@@ -285,6 +287,7 @@ impl<'p> Views<'p> {
             | OpKind::ConstInt(_)
             | OpKind::ConstFloat(_)
             | OpKind::DispatchSlot(_)
+            | OpKind::OwnFrame
             | OpKind::ConstBool(_)
             | OpKind::ConstString(_)
             | OpKind::RegExpMatcher(_)

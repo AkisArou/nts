@@ -636,6 +636,7 @@ pub(super) fn may_move_a_length(kind: &OpKind) -> bool {
         | OpKind::ConstInt(..)
         | OpKind::ConstFloat(..)
         | OpKind::DispatchSlot(..)
+        | OpKind::OwnFrame
         | OpKind::ConstBool(..)
         | OpKind::ConstString(..)
         | OpKind::RegExpMatcher(_)

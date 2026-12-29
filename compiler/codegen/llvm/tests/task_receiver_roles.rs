@@ -23,13 +23,20 @@ export function start(): void { result=0; void collect(); }
 export function answer(): number { return result; }
 ";
 
+/// The same walk over a generator no promise resumes: its resumption is a
+/// dispatch target and nothing else. An async one always has both roles, since
+/// its `yield` awaits the value.
+fn control() -> String {
+    SUBJECT
+        .replace("async function* source", "function* source")
+        .replace("AsyncGenerator<", "Generator<")
+        .replace("await Promise.resolve(7)", "7")
+}
+
 #[test]
 fn task_and_dispatch_roles_share_the_definition_and_call_type() {
     let mut failures = Vec::new();
-    for (case, source) in [
-        ("control", SUBJECT.replace("await Promise.resolve(7)", "7")),
-        ("dual-role", SUBJECT.to_owned()),
-    ] {
+    for (case, source) in [("control", control()), ("dual-role", SUBJECT.to_owned())] {
         for provider in [hir::Memory::NoGc, hir::Memory::ReferenceCounting] {
             failures.extend(execute(case, &source, provider));
         }

@@ -47,9 +47,8 @@ use self::destructuring::{Enumerated, PatternScope};
 pub use self::diagnostics::describe;
 use self::diagnostics::{
     ambiguous_name, an_uninstantiated_generic, attribute_nested_to_their_refused_outer,
-    drop_refusals_the_program_contradicts, member_name_of, note_a_refused_function, note_member,
-    note_uncompiled, refusal_by_name, refused_by_name, report_unaccounted, representation_mismatch,
-    representation_word, short, spell, spelling,
+    drop_refusals_the_program_contradicts, member_name_of, note_member, note_uncompiled,
+    report_unaccounted, representation_mismatch, representation_word, short, spell, spelling,
 };
 use self::exceptions::{Edge, Exit, Handler, has_finally};
 use self::expression_types::collect_view_classes;
@@ -271,6 +270,9 @@ impl FuncBuilder<'_> {
         arrivals.conversions.append(&mut self.conversions);
         arrivals.json_writers.append(&mut self.json_writers);
         arrivals.json_readers.append(&mut self.json_readers);
+        for (class, at) in std::mem::take(&mut self.arrivals.async_generators) {
+            arrivals.async_generators.entry(class).or_insert(at);
+        }
         arrivals
             .uniform_sites
             .append(&mut self.arrivals.uniform_sites);
@@ -368,6 +370,10 @@ pub struct Arrivals {
     /// The readers a typed `JSON.parse` calls, one per type. See
     /// [`json_parse::Reader`].
     json_readers: Vec<json_parse::Reader>,
+    /// The async generator classes whose requests something makes or serves,
+    /// each with a node that does: [`async_generators::lower_queue_functions`]
+    /// writes their functions.
+    async_generators: std::collections::BTreeMap<TypeId, NodeId>,
     /// Calls through a signature's erased entry, each named by its function
     /// once that function is finished. See [`UniformSite`].
     pub uniform_sites: Vec<UniformSite>,
@@ -682,6 +688,9 @@ struct Naming {
     /// the rest of this struct is for.
     generators: rustc_hash::FxHashMap<NodeId, usize>,
 
+    /// Which async generators' requests queue, by their abstract class.
+    queued_generators: queued_generators::Queued,
+
     /// Every property name some `in` in this program asks about.
     ///
     /// A presence bit is only worth maintaining where something reads it. The
@@ -785,6 +794,7 @@ fn naming(
         qualified,
         ambiguous,
         class_tokens,
+        queued_generators: queued_generators::queued_generators(&probe),
         ..Naming::default()
     };
     let throwing = throwing_symbols(snapshot, &probe);
@@ -1027,6 +1037,7 @@ fn wire_naming<'a>(builder: &mut FuncBuilder<'a>, naming: &'a Naming) {
     builder.initialization = naming.initialization.clone();
     builder.qualified = &naming.qualified;
     builder.generators = &naming.generators;
+    builder.queued_generators = &naming.queued_generators;
     builder.throwing = &naming.throwing;
     builder.raising = &naming.raising;
     builder.withheld = &naming.withheld;
@@ -1279,22 +1290,6 @@ pub fn lower_within(
         // representation and a suspension is a transformation of the function,
         // and neither exists yet; until they do, saying so is the whole of what
         // this compiler can honestly do.
-        // The shapes that are refused *by name*, ahead of the blanket refusal
-        // below.
-        //
-        // Ordered this way on purpose. While `async` is refused wholesale these
-        // three are refused with it, so a specific diagnostic added afterwards
-        // would be a rule with no case reaching it -- and the day the blanket
-        // comes off, each of these would silently start compiling as though the
-        // hard part were not there. Checking them first means they are live and
-        // testable now, and stay so.
-        if let Some(what) = refused_by_name(snapshot, id) {
-            refused_functions.insert(id);
-            let diagnostic = refusal_by_name(snapshot, id, what);
-            note_a_refused_function(snapshot, &shared, foreign, &mut lowered, id, diagnostic);
-            continue;
-        }
-
         // `declare function f(): number` has no body because it is *external*,
         // not because this lowering failed to understand it. Refusing it says
         // the opposite, and -- since a caller of a refused function is refused
@@ -2026,6 +2021,10 @@ struct FuncBuilder<'a> {
     generator: Option<super::GeneratorFrame>,
     /// Which generator each `function*` is, decided once by [`naming`].
     generators: &'a rustc_hash::FxHashMap<NodeId, usize>,
+    /// [`Naming::queued_generators`].
+    queued_generators: &'a queued_generators::Queued,
+    /// The `async function*` whose body this is, which answers for itself.
+    async_body: Option<async_generators::AsyncBody>,
     /// The values in this function that are a generator frame *this call site
     /// made*, and so whose resumption is named after the callee.
     ///
@@ -2206,6 +2205,8 @@ impl<'a> FuncBuilder<'a> {
             async_result: None,
             generator: None,
             generators: &context.naming.generators,
+            queued_generators: &context.naming.queued_generators,
+            async_body: None,
             generator_calls: rustc_hash::FxHashSet::default(),
             throwing: &context.naming.throwing,
             printers: std::rc::Rc::default(),
@@ -2744,6 +2745,7 @@ mod array_ranges;
 mod array_sort;
 mod assertions;
 mod assignments;
+mod async_generators;
 mod bigint;
 mod binding_calls;
 mod body_entries;
@@ -2780,6 +2782,7 @@ mod error_keys;
 mod exceptions;
 mod expression_types;
 mod field_initialization;
+mod for_await;
 mod foreign_arguments;
 mod foreign_callbacks;
 mod foreign_results;
@@ -2849,6 +2852,7 @@ mod promise_settlement;
 mod property_keys;
 mod property_presence;
 mod provided_errors;
+mod queued_generators;
 mod raising_calls;
 mod raising_copies;
 mod raising_reachability;

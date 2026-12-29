@@ -9493,7 +9493,7 @@ fn unsupported(kind: &OpKind) -> String {
                 .to_owned()
         }
         OpKind::Await { .. } | OpKind::Suspend { .. } => "an `await`".to_owned(),
-        OpKind::Yield { .. } => "a `yield`".to_owned(),
+        OpKind::Yield { .. } | OpKind::OwnFrame => "a `yield`".to_owned(),
         OpKind::Return(_) => "a return operation".to_owned(),
         other => format!("{other:?}"),
     }

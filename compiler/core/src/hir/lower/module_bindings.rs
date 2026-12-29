@@ -9,7 +9,7 @@ use super::{
     ambient_handle, closure_typed_global, declaration_is_exported, declared_literal,
     declared_string_literal, global_object, instance_type_of, literal_text,
     no_initializer_for_an_erased_slot, nominal_or_stand_in, settle_by_binding, settled_global_type,
-    storable, syntax, unshared_name,
+    storable, syntax, unshared_name, wire_naming,
 };
 
 /// A binding's constant outside JavaScript's floating-point evaluator.
@@ -396,8 +396,7 @@ fn module_scope_probe<'a>(
 ) -> FuncBuilder<'a> {
     let mut probe = FuncBuilder::new(snapshot, foreign);
     probe.hierarchy = hierarchy;
-    probe.initialization = naming.initialization.clone();
-    probe.written_order = &naming.written_order;
+    wire_naming(&mut probe, naming);
     probe
 }
 
@@ -438,7 +437,9 @@ pub(super) fn collect_module_scope(
     // layout; this is the same sentence about a different input, and the site had
     // one of the two. `wire_naming`'s doc predicted exactly that: *a site that
     // copies two of the four has that same problem for the other two, and says
-    // nothing about it.*
+    // nothing about it.* So it takes all of them: an async generator held in a
+    // module-scope variable was laid out here without the queue every function
+    // gives it.
 
     scope.global_object = global_object(&probe);
     let mut exported_symbols = None;

@@ -362,6 +362,13 @@ pub(super) fn lower_wanted_closures(
     json::lower_writers(layout_collector, snapshot, shared, lowered, wanted);
     super::json_parse::lower_readers(layout_collector, snapshot, shared, lowered, wanted);
     super::array_sort::lower_helpers(layout_collector, snapshot, shared, lowered, wanted);
+    super::async_generators::lower_queue_functions(
+        layout_collector,
+        snapshot,
+        shared,
+        lowered,
+        wanted,
+    );
 }
 
 /// The `const` aliases a closure's body reads, which both of its builders need.
@@ -857,7 +864,11 @@ impl FuncBuilder<'_> {
         let (enclosing, enclosing_elements) =
             self.enter_closure_body(id, &return_type, this_argument.filter(|_| !authored_entry))?;
         let lowered = if self.kind_of(body) == Some(syntax::BLOCK) {
-            let outcome = self.lower_block(body);
+            let outcome = if generated.is_some() {
+                self.lower_generator_block(id, body)
+            } else {
+                self.lower_block(body)
+            };
             if outcome.is_ok() {
                 if let Some(result) = &asynchronous {
                     // Falling off the end of an `async` arrow resolves it with
@@ -867,15 +878,7 @@ impl FuncBuilder<'_> {
                         let result = result.clone();
                         self.settle_and_return(id, &result, None)?;
                     }
-                } else if generated.is_some() {
-                    // Falling off the end of a generator is the end of the walk,
-                    // and `hir::suspend` turns it into the *done* a resumption
-                    // answers -- the same exit `lower_function` gives one, for
-                    // the same reason and in the same words.
-                    if !self.is_terminated() {
-                        self.terminate(Terminator::Return(None));
-                    }
-                } else {
+                } else if generated.is_none() {
                     // `close_body` rather than an unconditional `Return(None)`:
                     // a block reaching its end returns nothing only when
                     // nothing is what it owes, and `FellThrough` is what says

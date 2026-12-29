@@ -255,6 +255,11 @@ pub(super) enum Walk {
         /// by an unrelated call, so two arms of one program reported each
         /// other's outcome.
         raises: bool,
+        /// How requests of it queue, where its class is stepped by hand
+        /// somewhere: each step is then a request like any other, and
+        /// `stepped` is the `IteratorResult` it answered -- whose `value` is
+        /// the field a frame keeps its element in.
+        queue: Option<std::rc::Rc<super::async_generators::Queue>>,
     },
     /// The code points of a string, which are one or two units wide.
     ///
@@ -1797,14 +1802,13 @@ impl FuncBuilder<'_> {
         //
         // The keyword does not choose the step -- the sequence's type does,
         // because an `async function*` is what makes a walk asynchronous. What
-        // it chooses is whether a *synchronous* sequence is allowed, and that
-        // is a separate question with a measured answer. This comment said the
-        // keyword need not be read at all, on the argument that it would be a
-        // second derivation of one fact; the two facts are different, and the
-        // check below is what the measurement asked for.
+        // it chooses is whether a *synchronous* sequence is allowed.
         let Some((awaiting, [initializer, sequence, body])) = for_each_parts(self, id) else {
             return Err(self.unsupported(id, "a `for...of` of unexpected shape"));
         };
+        if awaiting {
+            self.carry_the_throws_of(&[id]);
+        }
 
         // What the head binds: one name, the two of `[key, value]`, or a
         // pattern taken apart from the single value the walk produces. Refined
@@ -1924,19 +1928,19 @@ impl FuncBuilder<'_> {
                 (_, read) => read.map_or_else(|one| one, Vec::from),
             }
         };
+        let each = |this: &mut Self| {
+            this.bind_head(id, &head, &element_symbols, values)?;
+            this.lower_statement(body)
+        };
         if let Walk::Protocol { iterator, .. } = &walk {
-            self.lower_iterator_body(id, *iterator, record.depth, &[initializer, body], |this| {
-                this.bind_head(id, &head, &element_symbols, values)?;
-                this.lower_statement(body)
-            })?;
+            let regions = [initializer, body];
+            self.lower_iterator_body(id, *iterator, record.depth, &regions, each)?;
+        } else if let Some(close) = Self::async_close_of(&walk, id) {
+            self.lower_async_walk_body(close, record.depth, each)?;
         } else if let Some(close) = Self::generator_close_of(&walk, id) {
-            self.lower_generator_body(close, record.depth, |this| {
-                this.bind_head(id, &head, &element_symbols, values)?;
-                this.lower_statement(body)
-            })?;
+            self.lower_generator_body(close, record.depth, each)?;
         } else {
-            self.bind_head(id, &head, &element_symbols, values)?;
-            self.lower_statement(body)?;
+            each(self)?;
         }
         let step = match index {
             // Nothing between iterations: the header is the latch, and the
@@ -1977,15 +1981,7 @@ impl FuncBuilder<'_> {
         awaiting: bool,
         walk: &Walk,
     ) -> Result<(), Diagnostic> {
-        if awaiting
-            && !matches!(
-                walk,
-                Walk::Generator {
-                    asynchronous: true,
-                    ..
-                }
-            )
-        {
+        if awaiting && Self::async_close_of(walk, id).is_none() {
             return Err(self.unsupported(
                 id,
                 "a `for await` over a synchronous sequence, which awaits every element",

@@ -1706,11 +1706,15 @@ impl FuncBuilder<'_> {
 
     /// Whether a `try` in this function would catch a throw from here: a
     /// handler other than the one a walk pushes over its body to close what it
-    /// walks ([`Self::lower_closing_body`]), which rethrows once it has.
+    /// walks ([`Self::lower_closing_body`]), which rethrows once it has, and the
+    /// one around an async generator's whole body, where a throw becomes a
+    /// rejection. A step that cannot carry its throw ends the program there, as
+    /// it does in any `async` function.
     pub(super) fn a_try_in_this_function_would_catch(&self) -> bool {
         self.exits
             .iter()
             .enumerate()
+            .skip(usize::from(self.async_body.is_some()))
             .any(|(at, exit)| matches!(exit, Exit::Handler(_)) && self.closes_at(at).is_none())
     }
 
@@ -1721,6 +1725,8 @@ impl FuncBuilder<'_> {
     pub(super) fn a_walk_closed_from_here_runs_code(&self) -> bool {
         (0..self.exits.len()).any(|at| match self.closes_at(at) {
             Some(Exit::Generator(close)) => self.closing_runs_code(close.frame),
+            Some(Exit::AsyncGenerator(close)) => self.closing_runs_code(close.frame),
+            Some(Exit::FromSync(from)) => self.closing_from_sync_runs_code(from),
             Some(_) => true,
             None => false,
         })
@@ -1733,7 +1739,15 @@ impl FuncBuilder<'_> {
         }
         at.checked_sub(1)
             .map(|before| &self.exits[before])
-            .filter(|exit| matches!(exit, Exit::Iterator(_) | Exit::Generator(_)))
+            .filter(|exit| {
+                matches!(
+                    exit,
+                    Exit::Iterator(_)
+                        | Exit::Generator(_)
+                        | Exit::AsyncGenerator(_)
+                        | Exit::FromSync(_)
+                )
+            })
     }
 
     /// The test itself, given an origin: the half a body this compiler *builds*
@@ -1791,9 +1805,7 @@ impl FuncBuilder<'_> {
             let thrown = self.runtime_call("nts_raise_take", Vec::new(), HirType::Erased, origin);
             let mut target = match &self.exits[at] {
                 Exit::Handler(frame) => frame.block,
-                Exit::Finally(_) | Exit::Iterator(_) | Exit::Generator(_) => {
-                    unreachable!("rposition found a handler")
-                }
+                _ => unreachable!("rposition found a handler"),
             };
             if target.is_none() {
                 let block = self.new_block();

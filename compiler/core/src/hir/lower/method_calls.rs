@@ -1021,6 +1021,18 @@ impl FuncBuilder<'_> {
             );
         }
 
+        // Any of the three on an **async** generator is a request, which its
+        // class queues and answers with a promise.
+        if let Some(class) = self.async_generator_class(receiver)
+            && let Some(kind) = match member_name.as_str() {
+                "next" => Some(crate::hir::suspend::REQUEST_NEXT),
+                "return" => Some(crate::hir::suspend::REQUEST_RETURN),
+                "throw" => Some(crate::hir::suspend::REQUEST_THROW),
+                _ => None,
+            }
+        {
+            return self.async_generator_request(id, receiver, class, kind, arguments);
+        }
         // `g.next()` on a generator **held as a value** rather than walked.
         if member_name == "next"
             && self

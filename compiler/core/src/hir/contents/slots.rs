@@ -884,6 +884,7 @@ fn effect(kind: &OpKind) -> Effect {
         | OpKind::ConstInt(_)
         | OpKind::ConstFloat(_)
         | OpKind::DispatchSlot(_)
+        | OpKind::OwnFrame
         | OpKind::ConstBool(_)
         | OpKind::ConstString(_)
         | OpKind::RegExpMatcher(_)

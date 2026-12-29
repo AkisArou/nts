@@ -38,6 +38,10 @@
 //!   and nothing else reads the promise -- not a store, not a closure, not a
 //!   reaction. The variant then answers the value that fulfilment carried.
 //!
+//! An `await` whose operand is no promise at all -- what an async generator's
+//! `yield` and `return` do with a plain value -- is the same one microtask, and
+//! takes the same shape.
+//!
 //! And of the call: its promise is read by that one `await` and nothing else.
 //! A promise stored, raced or awaited twice is a promise the program holds,
 //! and it keeps one.
@@ -215,6 +219,15 @@ pub(super) fn settle_awaits(
             let OpKind::Await { promise, .. } = &func.values[value.0 as usize].kind else {
                 continue;
             };
+            // An async generator awaits what it yields and returns, and a plain
+            // value there is in hand as it stands (`lower::async_generators`).
+            if !matches!(
+                func.values[promise.0 as usize].ty,
+                HirType::Managed(ManagedType::Promise(_))
+            ) {
+                settled.insert(*value);
+                continue;
+            }
             let OpKind::Call {
                 callee: Callee::Direct(callee),
                 args,

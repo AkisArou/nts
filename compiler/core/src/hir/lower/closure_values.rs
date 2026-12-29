@@ -1187,6 +1187,9 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Object(want)),
         ) = (&have, &held)
             && have != want
+            // A generator's frame is one of the class it is read as, which it
+            // extends on every backend.
+            && self.generator_declared(*have) != Some(*want)
         {
             return Err(self.unsupported(
                 capture.at,

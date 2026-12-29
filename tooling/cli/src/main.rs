@@ -3738,6 +3738,9 @@ fn render(ty: &HirType) -> String {
         {
             let (what, base) = if nts_core::hir::is_closure_type(*id) {
                 ("closure", nts_core::hir::SYNTHETIC_CLOSURES)
+            } else if id.0 >= nts_core::hir::SYNTHETIC_GENERATOR_REQUESTS {
+                // Two of each class, and the results half a space above.
+                ("request", nts_core::hir::SYNTHETIC_GENERATOR_REQUESTS)
             } else if id.0 >= nts_core::hir::SYNTHETIC_GENERATOR_FRAMES {
                 ("generator", nts_core::hir::SYNTHETIC_GENERATOR_FRAMES)
             } else if id.0 >= nts_core::hir::SYNTHETIC_FRAMES {
@@ -3990,7 +3993,8 @@ fn suspension(index: usize, op: &nts_core::hir::Op) -> String {
             });
             format!("%{index} = await %{} : {ty}{caught}", promise.0)
         }
-        OpKind::Yield { value } => format!("yield %{}", value.0),
+        OpKind::Yield { value: Some(value) } => format!("yield %{}", value.0),
+        OpKind::Yield { value: None } => "yield".to_owned(),
         OpKind::Suspend {
             promise,
             frame,
@@ -4155,6 +4159,7 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
         } => format!("native.store %{}[%{}], %{}", pointer.0, index.0, value.0),
         OpKind::Param(n) => format!("%{index} = param {n} : {ty}"),
         OpKind::BlockParam(n) => format!("%{index} = blockparam {n} : {ty}"),
+        OpKind::OwnFrame => format!("%{index} = frame.own : {ty}"),
         OpKind::Provided(helper) => format!("%{index} = provided {helper} : {ty}"),
         OpKind::ConstInt(_)
         | OpKind::ConstFloat(_)

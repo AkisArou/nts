@@ -125,11 +125,12 @@ impl FuncBuilder<'_> {
     /// it until the subscription fires, and `give_the_frame_back` returns the
     /// reference at every exit that is not a suspension -- each `yield`
     /// included, because a yield ends the step.
-    fn async_generator_step(
+    pub(super) fn async_generator_step(
         &mut self,
         id: NodeId,
         frame: ValueId,
         resume: Callee,
+        queue: Option<&super::async_generators::Queue>,
         origin: &Origin,
     ) -> Result<(ValueId, ValueId), Diagnostic> {
         if self.async_result.is_none()
@@ -143,34 +144,12 @@ impl FuncBuilder<'_> {
                 "a `for await` outside an `async` function, whose step has nowhere to suspend",
             ));
         }
-        let promise = self.push(
-            OpKind::Call {
-                callee: Callee::External("nts_promise_new".to_owned()),
-                args: Vec::new(),
-                frame: None,
-            },
-            crate::hir::suspend::step_promise(),
-            origin.clone(),
-        );
-        self.push(
-            OpKind::FieldSet {
-                object: frame,
-                field: crate::hir::suspend::FIELD_STEP_RESULT,
-                value: promise,
-            },
-            HirType::Void,
-            origin.clone(),
-        );
-        self.push(OpKind::Retain(frame), HirType::Void, origin.clone());
-        self.push(
-            OpKind::Call {
-                callee: resume,
-                args: vec![frame],
-                frame: None,
-            },
-            HirType::Void,
-            origin.clone(),
-        );
+        // One whose requests queue is asked for its next element as anybody
+        // else asks, and answers with an `IteratorResult`.
+        if let Some(queue) = queue {
+            return self.queued_step(id, frame, queue, origin);
+        }
+        let promise = self.start_step(frame, resume, origin);
         let settled = self.push(
             OpKind::Await {
                 promise,
@@ -179,7 +158,7 @@ impl FuncBuilder<'_> {
             HirType::NUMBER,
             origin.clone(),
         );
-        self.record_rejection(settled);
+        self.record_rejection(id, settled)?;
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
         let done = self.push(
             OpKind::Binary {
@@ -205,10 +184,11 @@ impl FuncBuilder<'_> {
             frame,
             resume,
             asynchronous: true,
+            queue,
             ..
         } = walk
         {
-            return self.async_generator_step(id, *frame, resume.clone(), origin);
+            return self.async_generator_step(id, *frame, resume.clone(), queue.as_deref(), origin);
         }
         if let Walk::Generator {
             frame,
@@ -353,6 +333,16 @@ impl FuncBuilder<'_> {
         let raises = made_here
             .as_deref()
             .is_some_and(|name| !without_the_raising_suffix(name).1.is_empty());
+        // From the *type*, which is where the answer already is: a concrete
+        // frame names the abstract generator it extends, and that is either a
+        // `Generator<T, …>` or an `AsyncGenerator<T, …>`. Reading the loop's
+        // `await` keyword instead would be a second derivation of a fact the
+        // declaration settled, and the two would disagree exactly where it
+        // matters -- `for await` over a synchronous generator is legal.
+        let asynchronous = abstract_generator_kind(
+            self.snapshot,
+            self.generator_declared(frame).unwrap_or(frame),
+        ) == Some(GeneratorKind::Async);
         let resume = match made_here {
             // Made **here**, so the resumption is known and the call is direct.
             //
@@ -386,7 +376,7 @@ impl FuncBuilder<'_> {
             // would be width paid for a dispatch the corpora never make, and the refusal costs
             // them nothing. The JVM lane cleared the design and it is in the plan; what it
             // waits on is a population that dispatches there.
-            None if self.a_try_in_this_function_would_catch() => {
+            None if !asynchronous && self.a_try_in_this_function_would_catch() => {
                 return Err(self.unsupported(
                     sequence,
                     "a `for...of` inside a `try` over a generator this site did not make -- it \
@@ -395,7 +385,7 @@ impl FuncBuilder<'_> {
                      `throw` from it would end the program rather than reach this handler",
                 ));
             }
-            None if self.a_walk_closed_from_here_runs_code() => {
+            None if !asynchronous && self.a_walk_closed_from_here_runs_code() => {
                 return Err(self.unsupported(
                     sequence,
                     "a `for...of` over a generator this site did not make, inside a walk whose \
@@ -422,22 +412,17 @@ impl FuncBuilder<'_> {
         // be read out of an uninhabited slot, and giving it a width here would
         // disagree with the field `suspend.rs` actually built (measured:
         // `expected Int { bits: 32 }, found Float { bits: 64 }`).
-        // From the *type*, which is where the answer already is: a concrete
-        // frame names the abstract generator it extends, and that is either a
-        // `Generator<T, …>` or an `AsyncGenerator<T, …>`. Reading the loop's
-        // `await` keyword instead would be a second derivation of a fact the
-        // declaration settled, and the two would disagree exactly where it
-        // matters -- `for await` over a synchronous generator is legal.
-        let asynchronous = abstract_generator_kind(
-            self.snapshot,
-            self.generator_declared(frame).unwrap_or(frame),
-        ) == Some(GeneratorKind::Async);
+        let queue = match self.async_generator_class(value) {
+            Some(class) => self.queue_of(sequence, class)?,
+            None => None,
+        };
         Ok(Walk::Generator {
             frame: value,
             resume,
             element: layout,
             asynchronous,
             raises,
+            queue,
         })
     }
 
@@ -470,7 +455,7 @@ impl FuncBuilder<'_> {
     /// and both compilers refuse the same program -- and it is recorded rather
     /// than half-fixed here. `generator_next` handles its own case, where the
     /// result object's slot is the compiler's own and can hold a zero.
-    fn generator_element(&self, frame: TypeId) -> Option<HirType> {
+    pub(super) fn generator_element(&self, frame: TypeId) -> Option<HirType> {
         // A concrete frame names its declaration; the abstract generator *is*
         // the declaration, and carries the same type argument directly.
         let declared = self.generator_declared(frame).unwrap_or(frame);
@@ -530,20 +515,11 @@ impl FuncBuilder<'_> {
         // type the snapshot has never heard of, so `const g = upto(n);
         // g.next()` refused with `an object type that is not in the snapshot`.
         let Walk::Generator {
-            resume,
-            element,
-            asynchronous,
-            ..
+            resume, element, ..
         } = self.generator_walk(member, frame)?
         else {
             return Err(self.unsupported(id, "a generator whose walk is not a frame"));
         };
-        if asynchronous {
-            return Err(self.unsupported(
-                id,
-                "a `next()` on an async generator, whose result is a promise",
-            ));
-        }
         let Some(HirType::Managed(ManagedType::Object(result))) = self.type_of(id) else {
             return Err(self.unrepresentable(id, "a `next()` result"));
         };
@@ -723,9 +699,6 @@ impl FuncBuilder<'_> {
         })
     }
 
-    /// What closes the generator a walk steps, where a way out of the walk has
-    /// to: a synchronous frame. An async generator's close is a promise step of
-    /// its own, which nothing here builds, so it answers `None`.
     /// Whether closing `frame` runs code: whether a generator that can be
     /// behind it has a `finally` around a `yield`, which a close resumes into.
     /// A frame of one generator answers for it; one typed as an abstract
@@ -759,6 +732,9 @@ impl FuncBuilder<'_> {
         })
     }
 
+    /// What closes the generator a walk steps, where a way out of the walk has
+    /// to: a synchronous frame. An async generator's close is a promise the walk
+    /// awaits ([`Self::async_close_of`]), so it answers `None`.
     pub(super) fn generator_close_of(walk: &Walk, at: NodeId) -> Option<GeneratorClose> {
         match walk {
             Walk::Generator {
@@ -799,10 +775,7 @@ impl FuncBuilder<'_> {
         }
         let walk = self.generator_walk(member, frame)?;
         let Some(close) = Self::generator_close_of(&walk, id) else {
-            return Err(self.unsupported(
-                id,
-                "a `return()` on an async generator, whose result is a promise",
-            ));
+            return Err(self.unsupported(id, "a `return()` on a value that is not a generator"));
         };
         let Walk::Generator { element, .. } = walk else {
             unreachable!("a close is made only for a generator walk");
@@ -843,7 +816,11 @@ impl FuncBuilder<'_> {
         Ok(object)
     }
 
-    fn generator_dispatch(&mut self, id: NodeId, ty: TypeId) -> Result<Callee, Diagnostic> {
+    pub(super) fn generator_dispatch(
+        &mut self,
+        id: NodeId,
+        ty: TypeId,
+    ) -> Result<Callee, Diagnostic> {
         let slot = self
             .hierarchy
             .generator_slot

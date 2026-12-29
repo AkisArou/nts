@@ -162,6 +162,7 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         | OpKind::ConstInt { .. }
         | OpKind::ConstFloat { .. }
         | OpKind::DispatchSlot { .. }
+        | OpKind::OwnFrame
         | OpKind::ConstBool { .. }
         | OpKind::ConstString { .. }
         | OpKind::RegExpMatcher { .. }

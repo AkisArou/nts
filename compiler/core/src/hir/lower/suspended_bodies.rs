@@ -34,7 +34,7 @@ pub(super) fn generator_indices(
 /// representation and the layout have to agree about which ids are abstract
 /// generators, and the cheapest way to make them agree is to derive both from
 /// the same scan.
-fn abstract_generators(snapshot: &SemanticSnapshot) -> Vec<TypeId> {
+pub(super) fn abstract_generators(snapshot: &SemanticSnapshot) -> Vec<TypeId> {
     (0..snapshot.types.len())
         .map(|index| TypeId(u32::try_from(index).unwrap_or(u32::MAX)))
         .filter(|ty| abstract_generator_kind(snapshot, *ty).is_some())
@@ -293,6 +293,7 @@ impl FuncBuilder<'_> {
             parameter_entry: None,
             ty: crate::hir::generator_frame(index),
             kind,
+            queued: self.queued_generators.contains_key(&declared),
             yields,
             declared,
         };
@@ -447,6 +448,10 @@ impl FuncBuilder<'_> {
                 .ok_or_else(|| self.unsupported(id, "a `yield*` of nothing"))?;
             return self.lower_yield_star(id, operand);
         }
+        if self.async_body.is_some() {
+            let operand = self.children(id).first().copied();
+            return self.lower_async_yield(id, operand);
+        }
         if !self.is_a_statement(id) {
             return Err(self.unsupported(id, "the value of a `yield`"));
         }
@@ -479,18 +484,15 @@ impl FuncBuilder<'_> {
     /// with nothing around it answers nothing, and a closed generator stopped
     /// there just finishes ([`crate::hir::suspend::FIELD_STATE`]).
     ///
-    /// An `async function*` is closed through its own protocol, which a walk
-    /// does not reach here, so its `yield` answers nothing.
+    /// An `async function*` answers and stops elsewhere
+    /// ([`Self::answer_with_an_element`]).
     fn suspend_at_yield(&mut self, value: ValueId, origin: &Origin) -> Result<ValueId, Diagnostic> {
-        let synchronous = self
-            .generator
-            .as_ref()
-            .is_some_and(|frame| frame.kind == GeneratorKind::Sync);
+        let value = Some(value);
         let runs_on_the_way_out = self
             .exits
             .iter()
             .any(|exit| !matches!(exit, Exit::Handler(_)));
-        if !(synchronous && runs_on_the_way_out) {
+        if !runs_on_the_way_out {
             return Ok(self.push(OpKind::Yield { value }, HirType::Void, origin.clone()));
         }
         let closed = self.push(OpKind::Yield { value }, HirType::Bool, origin.clone());
@@ -553,6 +555,16 @@ impl FuncBuilder<'_> {
         let sequence_value = self.lower_expression(sequence)?;
         let walk = self.walk_of(sequence, sequence_value, forced, 1)?;
         let origin = self.origin(id);
+        if self.async_body.is_some() {
+            if let (Some(inner), Walk::Generator { element, .. }) =
+                (Self::async_close_of(&walk, id), &walk)
+            {
+                self.delegate_to_async(id, &inner, element, &yields)?;
+            } else {
+                self.delegate_from_sync(id, walk, sequence_value, &yields)?;
+            }
+            return Ok(self.push(OpKind::ConstFloat(0.0), HirType::Void, origin));
+        }
 
         let (sequence_value, index, lent) = self.walk_start(&walk, sequence_value, &origin)?;
         let carried: Vec<u32> = index.into_iter().collect();
@@ -579,13 +591,12 @@ impl FuncBuilder<'_> {
         // and coercing at one end only is how they come to disagree.
         let element = self.coerce(element, &yields, sequence)?;
         // Closing this generator at the `yield` closes the one it delegates to.
-        match Self::generator_close_of(&walk, id) {
-            Some(close) => self.lower_generator_body(close, record.depth, |this| {
-                this.suspend_at_yield(element, &origin).map(|_| ())
-            })?,
-            None => {
-                self.suspend_at_yield(element, &origin)?;
-            }
+        if let Some(close) = Self::generator_close_of(&walk, id) {
+            self.lower_generator_body(close, record.depth, |this| {
+                this.suspend_at_yield(element, &origin).map(drop)
+            })?;
+        } else {
+            self.suspend_at_yield(element, &origin)?;
         }
 
         let step = match index {
@@ -676,7 +687,7 @@ impl FuncBuilder<'_> {
             *payload,
             origin.clone(),
         );
-        self.record_rejection(awaited);
+        self.record_rejection(id, awaited)?;
         // A cast to a promise of `unknown` hides which absence a null pointer
         // is from whoever reads the `await`; the promise it casts says.
         let cast = self.through_assertions(operand);
@@ -741,7 +752,9 @@ impl FuncBuilder<'_> {
             // the end.
             fields: match kind {
                 GeneratorKind::Sync => crate::hir::suspend::generator_prefix(&element),
-                GeneratorKind::Async => crate::hir::suspend::async_generator_prefix(&element),
+                GeneratorKind::Async => self
+                    .queued_prefix(ty)
+                    .unwrap_or_else(|| crate::hir::suspend::async_generator_prefix(&element)),
             },
             methods,
             // The abstract generator is the root: a frame extends it, and it

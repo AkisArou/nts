@@ -139,7 +139,16 @@ enum Mode {
     /// runtime helper reds every backend that has not learned it yet -- with
     /// `bench-agree` having no allowance list, that is a landing blocked on
     /// another lane rather than a line of C.
-    AsyncGenerator,
+    ///
+    /// `queued`: whether its class answers requests made by hand
+    /// ([`super::GeneratorFrame::queued`]), whose frame begins with
+    /// [`queued_generator_prefix`] and whose promises carry an
+    /// `IteratorResult`. Either way the *body* settles, where it stops and
+    /// where it ends (`lower::async_generators`); what is left here is the
+    /// state machine.
+    AsyncGenerator {
+        queued: bool,
+    },
 }
 
 impl Mode {
@@ -152,7 +161,9 @@ impl Mode {
             // `state` and `yielded`, and nothing else.
             Self::Generator => 2,
             // `state`, `yielded`, `awaited`, `result`.
-            Self::AsyncGenerator => 4,
+            Self::AsyncGenerator { queued: false } => 4,
+            // `state`, `sent`, `awaited`, `result`, `kind`, `head`, `tail`.
+            Self::AsyncGenerator { queued: true } => 7,
         }
     }
 
@@ -168,21 +179,21 @@ impl Mode {
         match self {
             Self::Async { .. } => Some(FIELD_RESULT),
             Self::Generator => None,
-            Self::AsyncGenerator => Some(FIELD_STEP_RESULT),
+            Self::AsyncGenerator { .. } => Some(FIELD_STEP_RESULT),
         }
     }
 
     /// Where the thing most recently awaited lives.
     fn awaited(self) -> Option<u32> {
         match self {
-            Self::Async { awaits: true } | Self::AsyncGenerator => Some(FIELD_AWAITED),
+            Self::Async { awaits: true } | Self::AsyncGenerator { .. } => Some(FIELD_AWAITED),
             Self::Async { awaits: false } | Self::Generator => None,
         }
     }
 
     /// Whether this mode's resumption answers its caller or settles a promise.
     fn settles(self) -> bool {
-        matches!(self, Self::Async { .. } | Self::AsyncGenerator)
+        matches!(self, Self::Async { .. } | Self::AsyncGenerator { .. })
     }
 }
 
@@ -260,7 +271,8 @@ fn crossing(func: &Func) -> Result<rustc_hash::FxHashSet<ValueId>, super::livene
             }
             let later: rustc_hash::FxHashSet<ValueId> = block.ops[at..].iter().copied().collect();
             let mut consider = |operand: ValueId| {
-                if !later.contains(&operand) {
+                // The frame is the resumption's own parameter on every side.
+                if !later.contains(&operand) && !is_own_frame(func, operand) {
                     crossing.insert(operand);
                 }
             };
@@ -325,6 +337,12 @@ fn crossing(func: &Func) -> Result<rustc_hash::FxHashSet<ValueId>, super::livene
         }
     }
     Ok(crossing)
+}
+
+/// Whether a value is the frame the function itself runs in
+/// ([`OpKind::OwnFrame`]), which the resumption is handed.
+fn is_own_frame(func: &Func, value: ValueId) -> bool {
+    matches!(func.values[value.0 as usize].kind, OpKind::OwnFrame)
 }
 
 /// Whether a function needs a frame, including generators with no yields.
@@ -783,6 +801,28 @@ fn held_at(
     held
 }
 
+/// The fields a generator's frame begins with, and none for an `async`
+/// function's.
+///
+/// A queued one begins with exactly the class it extends, whose fields name the
+/// class's own `IteratorResult` and request; the others are built from the
+/// element alone.
+fn frame_prefix(func: &Func, layouts: &[Layout], mode: Mode) -> Result<Vec<Field>, Diagnostic> {
+    let Some(frame) = func.frame.as_ref() else {
+        return Ok(Vec::new());
+    };
+    match mode {
+        Mode::AsyncGenerator { queued: true } => layouts
+            .iter()
+            .find(|layout| layout.types.contains(&frame.declared))
+            .map(|layout| layout.fields.clone())
+            .filter(|fields| u32::try_from(fields.len()).ok() == Some(mode.fixed()))
+            .ok_or_else(|| refuse(func, "an async generator whose class was not laid out")),
+        Mode::AsyncGenerator { queued: false } => Ok(async_generator_prefix(&frame.yields)),
+        Mode::Generator | Mode::Async { .. } => Ok(generator_prefix(&frame.yields)),
+    }
+}
+
 fn rewrite(
     func: &Func,
     index: usize,
@@ -811,7 +851,9 @@ fn rewrite(
     // has to re-derive a fact the source stated.
     let mode = match generator.map(|frame| frame.kind) {
         Some(super::GeneratorKind::Sync) => Mode::Generator,
-        Some(super::GeneratorKind::Async) => Mode::AsyncGenerator,
+        Some(super::GeneratorKind::Async) => Mode::AsyncGenerator {
+            queued: generator.is_some_and(|frame| frame.queued),
+        },
         None => Mode::Async {
             awaits: points.iter().any(|(_, _, value)| {
                 matches!(func.values[value.0 as usize].kind, OpKind::Await { .. })
@@ -827,7 +869,7 @@ fn rewrite(
         // An async generator settles one promise per *step*, and the consumer
         // makes it. There is no value in this function to map to a slot: the
         // field is written from outside and read here.
-        Mode::Generator | Mode::AsyncGenerator => None,
+        Mode::Generator | Mode::AsyncGenerator { .. } => None,
     };
 
     // What goes in the frame. Order is fixed rather than incidental: the fixed
@@ -895,11 +937,12 @@ fn rewrite(
             (Some(frame.declared), methods)
         },
     );
+    let prefix = frame_prefix(func, layouts, mode)?;
     let layout = Layout {
         types: vec![frame_id],
         name: frame_name,
         interfaces: Vec::new(),
-        fields: frame_fields(func, &spilled, mode, generator.map(|frame| &frame.yields)),
+        fields: frame_fields(func, &spilled, mode, prefix),
         methods,
         base,
     };
@@ -987,16 +1030,13 @@ pub(super) fn step_promise() -> HirType {
     HirType::Managed(ManagedType::Promise(Box::new(HirType::Float { bits: 64 })))
 }
 
-/// Settle the step in progress: `done`, or another element in `yielded`.
-fn settle_step(build: &mut Build, frame: ValueId, mode: Mode, done: bool) {
+/// Settle the step in progress as *done*.
+fn settle_finished_step(build: &mut Build, frame: ValueId, mode: Mode) {
     let Some(slot) = mode.result() else {
         return;
     };
     let promise = build.get(frame, slot, step_promise());
-    let flag = build.push(
-        OpKind::ConstFloat(if done { 1.0 } else { 0.0 }),
-        HirType::Float { bits: 64 },
-    );
+    let flag = build.push(OpKind::ConstFloat(1.0), HirType::Float { bits: 64 });
     build.push(
         OpKind::Call {
             callee: super::Callee::External("nts_promise_fulfill_number".to_owned()),
@@ -1091,7 +1131,7 @@ fn entry_function(
             );
             build.get(frame, FIELD_RESULT, func.return_type.clone())
         }
-        Mode::Generator | Mode::AsyncGenerator => frame,
+        Mode::Generator | Mode::AsyncGenerator { .. } => frame,
     };
 
     Func {
@@ -1213,6 +1253,15 @@ pub enum FrameField {
     Yielded,
     Awaited,
     Result,
+    /// What the request being served sent: `next(v)`'s value, `throw`'s reason.
+    Sent,
+    /// Which of the three it is ([`REQUEST_NEXT`] and its neighbours).
+    Kind,
+    /// The first request made while another was being served, and the last.
+    Head,
+    Tail,
+    /// The request after one, in that queue.
+    Next,
     Spill(usize),
 }
 impl FrameField {
@@ -1223,6 +1272,11 @@ impl FrameField {
             Self::Yielded => "@frame:yielded".to_owned(),
             Self::Awaited => "@frame:awaited".to_owned(),
             Self::Result => "@frame:result".to_owned(),
+            Self::Sent => "@frame:sent".to_owned(),
+            Self::Kind => "@frame:kind".to_owned(),
+            Self::Head => "@frame:head".to_owned(),
+            Self::Tail => "@frame:tail".to_owned(),
+            Self::Next => "@frame:next".to_owned(),
             Self::Spill(index) => format!("@frame:held{index}"),
         };
         nts_semantic_schema::PropertyKey::Private(name)
@@ -1345,6 +1399,85 @@ pub fn async_generator_prefix(yields: &HirType) -> Vec<Field> {
     fields
 }
 
+/// What a queued async generator was asked for: `next`, `return` or `throw`.
+pub const REQUEST_NEXT: i32 = 0;
+pub const REQUEST_RETURN: i32 = 1;
+pub const REQUEST_THROW: i32 = 2;
+
+/// A queued async generator's own fields, by number: `sent` is where the
+/// others keep the element, which travels in the request's `IteratorResult`
+/// here, and `result` is [`FIELD_STEP_RESULT`].
+pub const FIELD_SENT: u32 = 1;
+pub const FIELD_KIND: u32 = 4;
+pub const FIELD_HEAD: u32 = 5;
+pub const FIELD_TAIL: u32 = 6;
+
+/// A waiting request's fields.
+pub const REQUEST_FIELD_NEXT: u32 = 0;
+pub const REQUEST_FIELD_KIND: u32 = 1;
+pub const REQUEST_FIELD_SENT: u32 = 2;
+pub const REQUEST_FIELD_PROMISE: u32 = 3;
+
+const I32: HirType = HirType::Int {
+    bits: 32,
+    signed: true,
+};
+
+fn frame_field(name: FrameField, ty: HirType) -> Field {
+    Field {
+        name: name.key(),
+        ty,
+        readonly: false,
+        declared_by: None,
+        written: None,
+    }
+}
+
+/// The prefix of an async generator the program steps **by hand**, and the
+/// whole of its abstract class's layout.
+///
+/// The specification's generator answers each `next()`, `return()` and
+/// `throw()` with a promise of its own and serves them in the order they were
+/// made. The request being served is the frame's own three fields -- `kind`,
+/// `sent` and `result`, whose null says the generator is idle -- so a
+/// generator stepped one request at a time queues nothing. One asked while it
+/// is still busy waits in a list from `head` to `tail`
+/// ([`queued_request_fields`]).
+///
+/// `state` first, as everywhere, and `result` and `awaited` where every async
+/// generator keeps them.
+#[must_use]
+pub fn queued_generator_prefix(promise: &HirType, request: TypeId) -> Vec<Field> {
+    let request = HirType::Managed(ManagedType::Object(request));
+    vec![
+        state_field(),
+        frame_field(FrameField::Sent, HirType::Erased),
+        frame_field(
+            FrameField::Awaited,
+            HirType::Managed(ManagedType::Promise(Box::new(HirType::Void))),
+        ),
+        frame_field(FrameField::Result, promise.clone()),
+        frame_field(FrameField::Kind, I32),
+        frame_field(FrameField::Head, request.clone()),
+        frame_field(FrameField::Tail, request),
+    ]
+}
+
+/// A request waiting for the ones before it: the next one, what it asks, what
+/// it sends and the promise it was answered with.
+#[must_use]
+pub fn queued_request_fields(promise: &HirType, request: TypeId) -> Vec<Field> {
+    vec![
+        frame_field(
+            FrameField::Next,
+            HirType::Managed(ManagedType::Object(request)),
+        ),
+        frame_field(FrameField::Kind, I32),
+        frame_field(FrameField::Sent, HirType::Erased),
+        frame_field(FrameField::Result, promise.clone()),
+    ]
+}
+
 /// The frame's fields: the fixed three, then one per parameter, then one for
 /// every value that has to survive a suspension.
 ///
@@ -1352,12 +1485,7 @@ pub fn async_generator_prefix(yields: &HirType) -> Vec<Field> {
 /// suspension. In the resume function they are not parameters at all -- its one
 /// argument is the frame -- so code *before* the first suspension has nowhere
 /// else to read them from.
-fn frame_fields(
-    func: &Func,
-    spilled: &[ValueId],
-    mode: Mode,
-    yields: Option<&HirType>,
-) -> Vec<Field> {
+fn frame_fields(func: &Func, spilled: &[ValueId], mode: Mode, prefix: Vec<Field>) -> Vec<Field> {
     let mut fields = match mode {
         Mode::Async { awaits } => {
             let mut fields = vec![
@@ -1385,13 +1513,11 @@ fn frame_fields(
             }
             fields
         }
-        Mode::Generator => generator_prefix(yields.unwrap_or(&HirType::Void)),
-        // The generator prefix **first**, unchanged, and the async fields after
-        // it. That order is the whole of why an async generator can be walked
-        // through the same slot a synchronous one is: `state` and `yielded` sit
-        // where every frame keeps them, so the abstract generator's layout is
-        // still a structural prefix of this one.
-        Mode::AsyncGenerator => async_generator_prefix(yields.unwrap_or(&HirType::Void)),
+        // The class the frame extends, unchanged and **first**, so that class's
+        // layout is a structural prefix of this one: a walk holding only a
+        // `Generator<T, …>` reads its fields by number off whichever frame
+        // arrives.
+        Mode::Generator | Mode::AsyncGenerator { .. } => prefix,
     };
     for param in &func.params {
         fields.push(Field {
@@ -1437,7 +1563,14 @@ fn resume_function(
     awaits: &InHand<'_>,
 ) -> Func {
     let settled = awaits.settled;
-    let shift = resume_value;
+    // The function's own frame is what the resumption is handed, as value zero.
+    let shift = |value: ValueId| {
+        if is_own_frame(func, value) {
+            ValueId(0)
+        } else {
+            resume_value(value)
+        }
+    };
     let values = shifted_arena(func, frame_ty, mode.fixed());
     let moved: rustc_hash::FxHashMap<ValueId, u32> = slot_of
         .iter()
@@ -1487,6 +1620,9 @@ fn resume_function(
                 .map(|(_, op, value)| (*op, shift(*value)));
             let stop = next.map_or(block.ops.len(), |(op, _)| op);
             for original in &block.ops[from..stop] {
+                if is_own_frame(func, *original) {
+                    continue;
+                }
                 let original = shift(*original);
                 // A parameter and the result promise are computed once, in the
                 // entry function, and stored. Replaying their definitions here
@@ -1622,6 +1758,7 @@ fn resume_function(
 
 /// Finish a generator exactly once; later resumptions observe completed state.
 /// As with for...of, the return payload is discarded and only done is reported.
+/// An async generator's body has settled the step already, where it ended.
 fn complete_generator(
     build: &mut Build,
     frame: ValueId,
@@ -1638,10 +1775,7 @@ fn complete_generator(
             let done = build.push(OpKind::ConstBool(true), HirType::Bool);
             Terminator::Return(Some(done))
         }
-        Mode::AsyncGenerator => {
-            settle_step(build, frame, mode, true);
-            Terminator::Return(None)
-        }
+        Mode::AsyncGenerator { .. } => Terminator::Return(None),
         Mode::Async { .. } => unreachable!("async returns are unchanged"),
     }
 }
@@ -1709,15 +1843,15 @@ fn pause(
             Terminator::Return(None)
         }
         OpKind::Yield { value } => {
-            let value = reload(build, frame, slot_of, value);
-            build.set(frame, FIELD_YIELDED, value);
+            if let Some(value) = value {
+                let value = reload(build, frame, slot_of, value);
+                build.set(frame, FIELD_YIELDED, value);
+            }
             let marker = build.constant(marker);
             build.set(frame, FIELD_STATE, marker);
-            if mode == Mode::AsyncGenerator {
-                // Nobody is standing here to be answered: the walk holds this
-                // step's promise and is suspended on it, so *not done* is a
-                // settlement rather than a return value.
-                settle_step(build, frame, mode, false);
+            if matches!(mode, Mode::AsyncGenerator { .. }) {
+                // Nobody is standing here to be answered: whoever asked holds
+                // this step's promise, which the body settled before it stopped.
                 return Terminator::Return(None);
             }
             let unfinished = build.push(OpKind::ConstBool(false), HirType::Bool);
@@ -1758,7 +1892,7 @@ fn assembled_resume(
         // the walk needs to decide whether to go round again; the element it
         // left in the frame.
         return_type: match mode {
-            Mode::Async { .. } | Mode::AsyncGenerator => HirType::Void,
+            Mode::Async { .. } | Mode::AsyncGenerator { .. } => HirType::Void,
             Mode::Generator => HirType::Bool,
         },
         values: build.values,
@@ -1905,9 +2039,17 @@ fn shifted_arena(func: &Func, frame_ty: &HirType, fixed: u32) -> Vec<Op> {
                 object: ValueId(0),
                 field: fixed + at,
             },
+            // The frame itself, which every use names directly.
+            OpKind::OwnFrame => OpKind::Convert(ValueId(0)),
             ref kind => {
                 let mut kind = kind.clone();
-                super::simplify::substitute(&mut kind, resume_value);
+                super::simplify::substitute(&mut kind, |value| {
+                    if is_own_frame(func, value) {
+                        ValueId(0)
+                    } else {
+                        resume_value(value)
+                    }
+                });
                 kind
             }
         };
@@ -2437,8 +2579,13 @@ fn dispatch_chain(
             let done = build.push(OpKind::ConstBool(true), HirType::Bool);
             Terminator::Return(Some(done))
         }
-        Mode::AsyncGenerator => {
-            settle_step(build, frame, mode, true);
+        Mode::AsyncGenerator { queued } => {
+            // A step of a finished generator, which a walk may still take. A
+            // request made by hand is answered before it gets here
+            // (`lower::async_generators`' `#drain`).
+            if !queued {
+                settle_finished_step(build, frame, mode);
+            }
             Terminator::Return(None)
         }
     };

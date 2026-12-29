@@ -235,6 +235,7 @@ pub(super) fn has_effects(op: &Op) -> bool {
         | OpKind::ConstHandle(_)
         | OpKind::ConstFloat(_)
         | OpKind::DispatchSlot(_)
+        | OpKind::OwnFrame
         | OpKind::ConstBool(_)
         | OpKind::ConstString(_)
         | OpKind::RegExpMatcher(_)

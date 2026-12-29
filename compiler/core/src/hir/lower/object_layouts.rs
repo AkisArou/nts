@@ -1098,6 +1098,7 @@ impl FuncBuilder<'_> {
         // object this compiler does not build. What it is here is the class
         // every frame that yields `T` extends.
         if let Some(layout) = self.abstract_generator_layout(ty) {
+            self.lay_out_queue(id, ty, &layout)?;
             self.layouts.push(layout.clone());
             return Ok(LayoutProgress::Ready(layout));
         }

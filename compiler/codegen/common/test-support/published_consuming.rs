@@ -33,7 +33,9 @@ pub(super) fn refused_body(backend: hir::backend::Backend) -> hir::Program {
     // A yield must have been transformed before backend emission. Insert one
     // here to force the real backend's refusal inside the materialized body.
     body.values.push(Op {
-        kind: OpKind::Yield { value: parameter },
+        kind: OpKind::Yield {
+            value: Some(parameter),
+        },
         ty: HirType::Void,
         origin: body.origin.clone(),
     });
