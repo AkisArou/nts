@@ -633,8 +633,8 @@ they cannot poison the reusable baseline for unchanged artifacts.
   two hours before the nightly slot whatever the gap, so the benchmarks
   measure a `verified` that covers the day's `main`. The status names a
   waiting core and the time it may start. While the cadence says `wideOff`,
-  as the sprint's does, the controller starts no wide run and no wide culprit
-  search; an open wide search stays saved and goes on once the field is gone.
+  as the sprint's does, the controller starts no wide run; a search a person
+  asks for with `bisect.ts` still runs.
   A core's `tooling` step runs only the test files the changes since the
   last green core reach, by the landing's own table
   (`rangeToolingReach`), the slow list in `tooling/gate/tooling-slow.json`
@@ -704,11 +704,11 @@ they cannot poison the reusable baseline for unchanged artifacts.
   at most two hours after the nightly slot, then enters normal full-check
   admission even while higher-ranked work waits. The line's ranks still
   put landings and agents first. When nightly benchmarks reach their start
-  deadline, an active wide culprit search finishes its current probe and
-  yields before starting another. A due culprit-search-ranked core keeps its
-  turn. The search keeps its probes across the benchmark run and controller
-  restarts, then resumes when measurement ends, including after a failed or
-  held attempt. Wide probes and nightly benchmark measurement run separately.
+  deadline, a requested search finishes its current probe and yields before
+  starting another, after every owed core. The search keeps its probes
+  across the benchmark run and controller restarts, then resumes when
+  measurement ends, including after a failed or held attempt. Its probes
+  and nightly benchmark measurement run separately.
   Daytime wide runs remain idle-only.
   A due core eligible for the stale-verified rank goes before a due wide
   run on the verified it would supersede. The owed wide yields once for that
@@ -814,17 +814,9 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   measured at; and its net instructions with the repetitions they bracket.
   A count binary not built from the measured commit's sources is refused.
 - **The base rule.** The controller declares `NTS_COUNT_PROTOCOL=1` and names
-  the step's base in `NTS_COUNT_BASE`. The core and every culprit probe use
-  verified's snapshot. Cached and resumed count probes bind the digest of
-  the two backend snapshots and verdict they read, along with the pinned
-  controller revision and any parsed approval entries at that revision.
-  A different base digest at execution holds the probe. The search checks
-  active approvals' evidence bytes again before reusing a verdict. Missing or
-  mismatched evidence holds the search at the probe that observed it. The
-  controller rechecks the policy inputs between cycles and starts another
-  probe when they validate. The controller retains the runner's evidence
-  with the held search in the same state write that consumes the measurement.
-  The verdict is excluded from the probe cache and search replay.
+  the step's base in `NTS_COUNT_BASE`. The core uses verified's snapshot.
+  A core red only in approval evidence that is missing or changed is
+  measured again on the same tip once the evidence validates.
   A base whose files name another revision, or whose rows were measured off its history,
   is refused. Verified with no usable snapshot (never accepted, lost or
   unreadable) is measured again first, explicitly seeded, never compared
@@ -835,18 +827,17 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   and executable digests. The verified checkout supplies the count step,
   which checks the count binary's embedded source identity against that
   revision. A core uses the candidate's preparation recipe and runner.
-  Culprit count probes use the pinned controller's count driver, bands and
-  comparison against the candidate's compiler, runtime and benchmark
-  sources. The count driver identity includes the controller's actual driver
-  blob and the candidate's linked benchmark harness. An incompatible driver
-  holds the probe with both identities. An older harness has a private Node
-  launcher that redirects only its exact count-driver command. Its benchmark
-  root, working directory and other Node calls use the candidate checkout.
-  The report records both driver blobs, the launcher digest and its redirect
-  count. A reported native count requires evidence of its redirect. Other
-  culprit steps use the candidate's runner, including tooling tests that
-  exercise its landing selection rules. A mixed probe keeps both runs
-  together so their evidence follows the retained verdict.
+  Culprit probes use the candidate's runner, including tooling tests that
+  exercise its landing selection rules.
+- **A count red is counted by hand, never searched.** A count is
+  deterministic and takes no lock, so no culprit probe counts. A red count
+  step keeps the core red until it is fixed, reverted or approved; the
+  controller neither searches it nor reverts anything for it, and the core's
+  other red steps are searched as always. `state.reds` names its rows with
+  their change, the newest core whose count step passed (else the last
+  green core) and the command that counts those rows at both ends
+  (`nts-bench --count`); its `news` moves the first time it appears and when
+  a new row does. `bisect.ts` refuses the count step with that command.
   Every release workspace build includes `nts-bench`, including the nightly
   benchmark preparation. The gate leases it beside `nts` and records its
   digest as a bundle member. Before anything is verified, the first core
@@ -1010,6 +1001,23 @@ What follows from a run:
   with the aimed steps, measured commit and probe receipt. The next full
   core checks current main, and only a green full core advances `verified`.
 
+  The controller searches a core red by itself. A wide red is a person's:
+  `state.reds` keeps each red wide step, with its failing names, the last
+  green commit and the command that asks for its search, and its `news`
+  moves only when a name it has not shown before appears.
+  `bisect.ts --step <step>... --green <commit> --red <commit> [--revert]`
+  asks the controller for a search, keyed by its steps, green and red:
+  asking again returns the same request, with its result once it has one,
+  and `bisect.ts --withdraw <key>` is the only way to drop it. The
+  controller runs it between its other work, as part `wide`: every owed
+  core and a deadline benchmark go first, at each probe boundary, and a core
+  culprit search displaces it and restores it with its probes. A restart
+  resumes it from its receipts. It ends with a named result: a culprit, not
+  reproduced, or could not measure, which asking again retries. With
+  `--revert`, asked then or later, a proved culprit still on main, not
+  reverted and not fixed at a newer main, is reverted. An answered request
+  ages out with the task history.
+
   The search bisects the first-parent range from the last green commit
   (`verified` for the core) to the starting tip. The initial probe extends
   the original red run's range only if the new tip extends that history and
@@ -1061,22 +1069,6 @@ What follows from a run:
   the range, the unmeasured step and its reason. Nothing is reverted or
   reopened.
 
-  An open wide search looks at main again once the wide minimum gap has
-  passed since its last look: its start, or its last tip check. A start
-  with no recorded look counts from its red run. The look runs when the
-  search is entered and at a probe boundary. The commits since the last
-  look are judged per searched step by the owed rules. The reached steps are
-  measured fresh at main, as it is. A step that completed PASS in that run
-  is fixed forward there and leaves the search. Reused, held and interrupted
-  results do not count, and neither does a run with a target subject
-  unmeasured. The log and the search's result name the tip run. A step that
-  is red, unmeasured or unreached goes on from the pinned range with every
-  receipt kept. A search whose steps are all fixed forward ends with no
-  culprit. A fixed step's run is a green boundary for later searches, never
-  a green run of the part: the next wide run measures the step as always.
-  The check is saved before it measures, so a restart adopts that probe and
-  never measures it twice.
-
   The selected range, its revert composition and the starting tip's
   failure evidence stay pinned through reach filtering, bisection and proof.
   The culprit must measure red and its first parent green on their respective
@@ -1084,7 +1076,7 @@ What follows from a run:
   and are keyed by base commit, sorted revert composition and step. Ordinary
   probes can reuse those observations in a later cycle. Fresh confirmations
   still execute. The historical proof stays valid when main advances, for a
-  core or a wide culprit still on main. The controller judges what landed
+  culprit still on main. The controller judges what landed
   after the pin per failed step, by the owed rules: a commit whose reach is
   unknown reaches every step. If any landing reaches a proved failure's
   step, it probes the reached steps alone, once, at the captured newer tip,
@@ -1501,8 +1493,8 @@ locked session on CPU 4 and keep the wall-time floor below.
   measures. When the previous slot ended without a measured
   record, benchmarks on the newest `verified` start before the controller
   starts another core, wide or records run. A running run finishes; culprit
-  probes keep their rank. At a wide search's probe boundary, a due
-  culprit-search-ranked core goes before the benchmark. The overdue state
+  probes keep their rank. At a requested search's probe boundary, every
+  owed core goes before the benchmark. The overdue state
   survives restarts and unsuccessful attempts, and clears only when a record
   is measured. A stored due slot after
   an unmeasured prior night derives a missing overdue marker on read; explicit
@@ -3543,17 +3535,22 @@ death; an absent timestamp remains explicit after forced termination.
   main or publishing a conflict under the landing publication lock
   ([log](records/notebooks/decisions-log.md#a-proved-core-culprit-survives-an-advance-of-main-12-07)).
 
-- **A proved wide culprit survives an advance of main, and an adopted probe
-  decides as a live one** (12-10). The core rule above holds for wide
-  culprits too. Reach is judged per failed step, never per part, and an
-  unknown reach counts as reaching. The revert and the issue comment name
-  the pin, the proof's pair, each later commit's reach and the deciding
-  recheck. A restarted controller replays a finished starting probe at its
-  pin
+- **An adopted probe decides as a live one** (12-10). Reach is judged per
+  failed step, never per part, and an unknown reach counts as reaching. The
+  revert and the issue comment name the pin, the proof's pair, each later
+  commit's reach and the deciding recheck. A restarted controller replays a
+  finished starting probe at its pin
   ([log](records/notebooks/decisions-log.md#a-proved-wide-culprit-survives-an-advance-of-main-12-10)).
   A step that starting probe left unmeasured waits for the next run; it does
   not hold the search of the measured red steps
   ([log](records/notebooks/decisions-log.md#an-unmeasured-step-waits-and-the-measured-reds-are-searched-12-10)).
+
+- **The controller searches core reds; a person asks for the rest**
+  (12-29). A wide red is searched only when `bisect.ts` asks, and a count
+  red is counted by hand at both ends of the narrowest range the core's
+  counts show. Each is kept in `state.reds` with its command, and its
+  `news` wakes a watcher the first time
+  ([log](records/notebooks/decisions-log.md#the-controller-searches-core-reds-a-person-asks-for-the-rest-12-29)).
 
 - **A search aims at the red tip's subjects** (12-05). On a step whose
   identity rows are stable subjects, a probe counts as red only when it
@@ -3730,13 +3727,9 @@ death; an absent timestamp remains explicit after forced termination.
   which a restarted controller adopts by name, and its record is published
   on the newest `main` by `main`'s own renderer and followed as records are
   ([log](records/notebooks/decisions-log.md#the-nightly-benchmarks-run-in-a-unit-and-land-on-the-newest-main-11-09)).
-- **A deadline benchmark takes a wide search's next probe boundary.** A
-  due culprit-search-ranked core starts first. Wide resumes from its saved
-  probes after the benchmark attempt. A due night waiting on a wide probe
-  carries across one slot, and one attempt serves both slots. If the probe
-  is still active at the following slot, the newest slot replaces the
-  carried night and the controller reports which night went unrun.
-  ([log](records/notebooks/decisions-log.md#a-wide-probe-can-carry-one-benchmark-night-12-21)).
+- **A deadline benchmark takes a requested search's next probe boundary.**
+  Every owed core starts first. The search resumes from its saved probes
+  after the benchmark attempt.
 - **One line for the machine, and no reservations** (12-01): every heavy job
   waits in one line, in rank order (a landing's work, a culprit search's or
   stale-verified core's, agents' work, the full check's other runs), and
@@ -3981,22 +3974,9 @@ death; an absent timestamp remains explicit after forced termination.
   before using the existing count band. New rows and changed identities
   calibrate their work
   ([log](records/notebooks/decisions-log.md#native-count-comparisons-replay-equal-work-12-02)).
-- **Culprit count probes use the pinned controller's instrument.** The
-  controller supplies the count driver, bands and comparison policy. The
-  candidate supplies the compiler, runtime and benchmark sources and runs
-  every other culprit step. The count probe key binds the declared closure of
-  the count instrument as sorted path and blob pairs, the controller's build
-  recipe digest, the verified snapshot digest and the approval fingerprint.
-  The controller revision identifies the execution. A controller restart
-  with the same inputs can reuse a finished verdict. Compile outcome tables
-  belong to the compile recorder
-  ([log](records/notebooks/decisions-log.md#culprit-count-probes-use-the-pinned-controllers-instrument-12-03),
-  [reuse](records/notebooks/decisions-log.md#culprit-count-probe-reuse-follows-instrument-inputs-12-03)).
 - **Owner approvals rebase native counts one cell at a time.** A reviewed
-  count, identity and evidence binding applies in both the core and its culprit
-  probes. Reusing a probe also requires the same approval record and matching
-  evidence for its active entries. An evidence failure holds the search
-  until the inputs validate. A verified snapshot absorbs the approval before
+  count, identity and evidence binding applies in the core. An evidence
+  failure holds the core red until the inputs validate. A verified snapshot absorbs the approval before
   its entry is removed
   ([log](records/notebooks/decisions-log.md#owner-approved-native-count-rises-12-03)).
 - **A count driver change settles its approvals.** The change that moves the

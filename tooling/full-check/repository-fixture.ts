@@ -63,7 +63,7 @@ export function repository(t: TestContext): Repository {
 
 export type FakeGate = Gate & {
   forLayout: (layout: Pick<Layout, "tree" | "target">) => Gate;
-  measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[]; countBase?: string; countController?: string }[];
+  measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[]; countBase?: string }[];
 };
 
 /**
@@ -87,8 +87,7 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
     steps: () => ({ all, wide }),
     run(commit, steps, label, _lastGreen, options): Measurement {
       measured.push({ commit, steps: [...steps], label, rank: options?.rank ?? FULL_CHECK_RANK, ...(options?.tooling ? { tooling: [...options.tooling] } : {}),
-        ...(options?.countBase ? { countBase: options.countBase } : {}),
-        ...(options?.countController ? { countController: options.countController } : {}) });
+        ...(options?.countBase ? { countBase: options.countBase } : {}) });
       if (repo.git.ok(["-C", tree, "rev-parse", "--git-dir"])) new Git(tree, repo.git.env).run(["checkout", "--detach", "-q", "--force", commit]);
       else repo.git.run(["worktree", "add", "--detach", "-q", tree, commit]);
       const release = join(target, "release");

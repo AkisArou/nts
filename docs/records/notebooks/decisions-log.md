@@ -7100,3 +7100,30 @@ memory forecast and its place in the line, and its runs inherit the job's mask.
 Rejected: pinning the runs to the efficiency cores, which ties the recorder to
 one machine's layout when the job's mask is already where the gate runs.
 [Workflow](../../workflow.md#decisions)
+
+## The controller searches core reds; a person asks for the rest (12-29)
+
+For #1866. The automatic wide culprit search and the culprit count probes
+are removed. On the full check's journal since 12-26, the wide search ran 8
+probes over 2.2 hours and was still open when the controller stopped: its
+base had been held back past the last green wide run, so its range was 1,493
+commits instead of 115, and it was set up 82 times, 79 of them refused by the
+benchmark unit (`~/.cache/nts-scratch/1866/compare/table.md`, SHA-256
+`0a2cebfacd64dd2e4a414db2e411f1530c668b07b6d74002da5c95dede0da1b8`). Its tip
+check, carried benchmark nights and stale-rank yielding existed only for it.
+A count is deterministic and takes no lock, and the core's own count runs
+already narrow a count red's range, so a pinned-controller count probe in a
+historical checkout measured what one `nts-bench --count` at each end shows.
+Now the controller searches a core red's other steps as before. Each red wide
+step and a red count step is kept in `state.reds` with its names, its range
+and the command that follows it up, and `news` moves when a name first
+appears. `bisect.ts` asks the controller for a search, keyed by steps, green
+and red, which waits for every owed core and a deadline benchmark at each
+probe boundary, survives restarts from its receipts, ends with a named
+result, reverts only a proved culprit still on main when asked, and is
+dropped only by `--withdraw`. A count red keeps the core red until it is
+fixed, reverted or approved; nothing reverts it by itself, and `bisect.ts`
+refuses the count step with the counting command.
+Rejected: keeping the pinned-instrument count probes for the controller's
+search, which cost about 170 lines for an answer two counts give.
+[Workflow](../../workflow.md#decisions)

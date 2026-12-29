@@ -16,7 +16,6 @@ import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSy
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripVTControlCharacters } from "node:util";
 import {candidateCommand} from '../landing/candidate-environment.ts';
 import {launcherEnvironment} from '../landing/run.ts';
 import {nodePin} from '../bootstrap/node.ts';
@@ -34,14 +33,15 @@ import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start,
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, type CountInput, type CountResult, type Stoppable } from "./count.ts";
-import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach, type SearchResult } from "./culprit.ts";
+import { aim, aimedAt, rejudge, reachesAny, type Probe, type Reach, type SearchResult } from "./culprit.ts";
 import { bisect } from "./bisect.ts";
 import { changeSteps, readTree, type Tree } from '../gate/change-steps.ts';
 import { STEPS } from '../gate/step-table.mjs';
 import {isToolingTest} from "../gate/tooling-discovery.ts";
 import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, RevertExecutionError, revertedBy, revertsIn, type RevertSpan } from "./git.ts";
 import { partsOwed, partsReceipt } from "./landing-verdict.ts";
-import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
+import { stripVTControlCharacters } from "node:util";
+import { FULL_CHECK_RANK, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { MACHINE_DISK_RECLAIM, measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeFullCheckDiskWait } from "./disk-wait.ts";
@@ -60,7 +60,7 @@ import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, nightlyMayStart, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, WIDE_OFF, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, bisectDue, type BisectRequest, type Red, type ToolingCoverage, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, bisectDue, type BisectRequest, type Red, type ToolingCoverage, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -215,7 +215,7 @@ function benchmarkBusy(fx:Pick<Effects,'units'>,state:State):string|null{
   const retained = state.benchmarks_due?.measuring;
   if (!retained) return null;
   const unit = retained.job?.unit ?? BENCH_UNIT;
-  // An existing wide search can continue beside an inactive benchmark job whose retry waits for the search.
+  // A requested search can continue beside an inactive benchmark job whose retry waits for the search.
   if (state.searching?.part === "wide" && (unit === BENCH_UNIT || !running(unit))) return null;
   return block(unit);
 }
@@ -225,15 +225,14 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   if (await followRecords(fx, state)) return "records";
   if (await followBenchmarks(fx, state)) return "benchmarks";
   const { wideOff } = fx.schedule.cadence, search = state.searching;
-  // While wide work is off, an open wide search stays as it is saved; a requested one runs.
-  if (search && !(wideOff && search.part === "wide" && !search.request)) {
+  if (search) {
     const now = fx.now();
     const due = verifiedWorkDue(fx, state, now);
     if (due) {
-      fx.log(`wide culprit search at ${short(search.commit)} waits, its probes kept: ${due.why}`);
+      fx.log(`requested search ${search.request} waits, its probes kept: ${due.why}`);
       if (due.kind === "search") {
         holds(state, "the core culprit search goes first");
-        await findCulprit(fx, state, "core", due.red);
+        await findCulprit(fx, state, due.red);
       } else {
         holds(state, `the core on main ${short(due.main)} goes first`);
         await runPart(fx, state, "core", due.main, () => {
@@ -243,25 +242,16 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
       return "core";
     }
     if (search.part === "wide") {
-      refreshNightly(fx, state, now);
-      const bench = wideSearchBenchmark(fx, state, now);
-      if (bench) {
-        state.benchmarks_due!.wideSearch = search.commit;
-        const started = startDueBenchmarks(fx, state, bench.verified, now, bench.reason);
-        if (started === "started" || started === "done") return "benchmarks";
-      }
-    }
-    if (search.request) {
+      if (deadlineBenchmarks(fx, state, now)) return "benchmarks";
       const request = state.bisects?.find(request => request.key === search.request && bisectDue(request));
       if (request) await runBisect(fx, state, request);
       else { delete state.searching; writeState(fx.layout.state, state); }
       return "wide";
     }
-    const { part, commit, run } = search;
-    const red = state[part].last_run;
-    if (red?.commit !== commit || red.run !== run || red.verdict !== "red") throw Error("the unfinished culprit search has no matching red run");
-    await findCulprit(fx, state, part, red);
-    return part;
+    const red = state.core.last_run;
+    if (red?.commit !== search.commit || red.run !== search.run || red.verdict !== "red") throw Error("the unfinished culprit search has no matching red run");
+    await findCulprit(fx, state, red);
+    return "core";
   }
   let now = fx.now();
   refreshNightly(fx, state, now);
@@ -271,7 +261,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
     const priority = benchmarkStartPriority(state, now);
     const canTryEarly = priority && verified && !benchmarkBusy(fx, state);
     // Let a due core search submit its ranked probe before trying the benchmark build.
-    if (canTryEarly && await retryCulprit(fx, state, "core", now)) return "core";
+    if (canTryEarly && await retryCulprit(fx, state, now)) return "core";
     earlyBench = canTryEarly ? startDueBenchmarks(fx, state, verified, now, priority.reason) : null;
     if (earlyBench === "started" || earlyBench === "done") return "benchmarks";
     if (earlyBench !== "waiting") break;
@@ -334,10 +324,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
     return "core";
   }
   // A search that could not finish is taken up again; what it measured is kept.
-  for (const part of ["core", "wide"] as const) {
-    if (part === "wide" && (benchmark || wideOff)) continue;
-    if (await retryCulprit(fx, state, part, now)) return part;
-  }
+  if (await retryCulprit(fx, state, now)) return "core";
   const request = benchmark ? undefined : state.bisects?.find(bisectDue);
   if (request) {
     await runBisect(fx, state, request);
@@ -356,34 +343,19 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   return bench === "started" || bench === "done" ? "benchmarks" : "idle";
 }
 
-async function retryCulprit(fx: Effects, state: State, part: Part, now: Date): Promise<boolean> {
-  const red = culpritRetryDue(fx, state, part, now);
+async function retryCulprit(fx: Effects, state: State, now: Date): Promise<boolean> {
+  const red = culpritRetryDue(state, now);
   if (!red) return false;
-  holds(state, `the ${part} culprit search goes first`);
-  await findCulprit(fx, state, part, red);
+  holds(state, "the core culprit search goes first");
+  await findCulprit(fx, state, red);
   writeState(fx.layout.state, state);
   return true;
 }
 
-/** A held culprit search is due when its approval inputs validate or half an hour has passed. */
-function culpritRetryDue(fx: Effects, state: State, part: Part, now: Date) {
-  const red = state[part].last_run;
-  if (!heldCulpritSearch(red)) return undefined;
-  const approvalSite = HELD_APPROVAL_SITE.exec(red.search.result)?.[1];
-  if (approvalSite) {
-    const inputs = probeCountInputs(fx, approvalSite);
-    if ("reason" in inputs) {
-      const result = `held: ${approvalHoldReason(approvalSite, inputs.reason)}`;
-      if (result !== red.search.result) {
-        red.search.result = result;
-        writeState(fx.layout.state, state);
-      }
-      return undefined;
-    }
-  } else if (!(now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS)) {
-    return undefined;
-  }
-  return red;
+/** A held core culprit search is due again half an hour after it was held. */
+function culpritRetryDue(state: State, now: Date) {
+  const red = state.core.last_run;
+  return heldCulpritSearch(red) && now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS ? red : undefined;
 }
 
 /** The steps a part runs at a commit, from that commit's own all.sh and step table. */
@@ -451,7 +423,7 @@ function coreCadenceWait(fx: Effects, state: State, main: string, now: Date): Da
   return until;
 }
 
-/** A reserved wide turn has priority when the probe can run beside the benchmark state. */
+/** What a requested search waits for at its probe boundary: every due core, and a held core search's retry. */
 function verifiedWorkDue(fx: Effects, state: State, now: Date):
   { kind: "search"; red: RunRecord; why: string } | { kind: "core"; main: string; why: string } | undefined {
   const search = state.searching;
@@ -459,39 +431,48 @@ function verifiedWorkDue(fx: Effects, state: State, now: Date):
   const newest = fx.git.commit("refs/heads/main"), verified = fx.git.commit("refs/heads/verified");
   const main = newest && coreCommit(fx, state, newest, verified, now);
   if (main && (coreConfirmationAt(fx, state, main) || coreOwed(fx, state, main, verified, now))) {
-    const { rank, why } = coreRankReason(fx, main);
-    if (rank === CULPRIT_SEARCH_RANK) return { kind: "core", main, why: `core at ${short(main)} takes ${rank} rank: ${why}` };
-    if (search.request) return { kind: "core", main, why: `a requested search waits for every core, here at ${short(main)}` };
+    return { kind: "core", main, why: `a requested search waits for every core, here at ${short(main)}` };
   }
   // As in the ordinary schedule, run an owed core before a held search retry.
-  const red = culpritRetryDue(fx, state, "core", now);
+  const red = culpritRetryDue(state, now);
   if (red) {
     return { kind: "search", red, why: `the held core culprit search at ${short(red.commit)} is due for its retry (${red.search.result})` };
   }
   return undefined;
 }
 
-/** Thrown at a wide search's probe boundary; the search keeps its probes and resumes after the work. */
+/** Thrown at a requested search's probe boundary; the search keeps its probes and resumes after the work. */
 class SearchYield extends Error {}
 function yieldAtProbeBoundary(fx: Effects, state: State): void {
   const search = state.searching;
   if (search?.part !== "wide") return;
-  const now = fx.now();
-  const due = verifiedWorkDue(fx, state, now);
-  const bench = wideSearchBenchmark(fx, state, now);
-  if (bench) state.benchmarks_due!.wideSearch = search.commit;
-  const why = due?.why ?? (bench && `nightly benchmarks go first (${bench.reason})`);
-  if (why) throw new SearchYield(`wide culprit search at ${short(search.commit)} yields at its probe boundary: ${why}`);
+  const now = fx.now(), due = verifiedWorkDue(fx, state, now), bench = deadlineBenchmark(fx, state, now);
+  const why = due?.why ?? (bench && `nightly benchmarks go first (${bench})`);
+  if (why) throw new SearchYield(`requested search ${search.request} yields at its probe boundary: ${why}`);
+}
+
+/** Why the nightly benchmarks must start now, near their deadline, when nothing stops them. */
+function deadlineBenchmark(fx: Effects, state: State, now: Date): string | undefined {
+  const priority = benchmarkStartPriority(state, now);
+  return priority?.nearDeadline && !benchmarkStartHold(state, now) && !benchmarkBusy(fx, state) ? priority.reason : undefined;
+}
+
+/** A requested search lets the nightly benchmarks start first near their deadline. */
+function deadlineBenchmarks(fx: Effects, state: State, now: Date): boolean {
+  refreshNightly(fx, state, now);
+  const reason = deadlineBenchmark(fx, state, now), verified = fx.git.commit("refs/heads/verified");
+  const started = reason && verified ? startDueBenchmarks(fx, state, verified, now, reason) : null;
+  return started === "started" || started === "done";
 }
 
 /**
- * Make `search` the open one. A core search displaces an open wide search,
- * which resumes with its probes when the core search ends (recordCulpritSearch).
+ * Make `search` the open one. A core search displaces an open requested
+ * search, which resumes with its probes when the core search ends (recordCulpritSearch).
  */
 function openSearch(fx: Effects, state: State, search: Searching): Searching {
   const open = state.searching;
   if (open?.part === "wide" && search.part === "core") {
-    fx.log(`core culprit search at ${short(search.commit)} displaces the wide culprit search at ${short(open.commit)}, which resumes after it`);
+    fx.log(`core culprit search at ${short(search.commit)} displaces the requested search ${open.request}, which resumes after it`);
     open.probeNext = true;
     search.displaced = open;
   }
@@ -663,27 +644,23 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     return;
   }
   state[part].last_run = record;
+  if (part === "core" && m.steps[NATIVE_COUNTS] === "PASS") state.core.counts_passed = commit;
   noteReds(fx, state, part, record, steps);
   // A red or green core has used its parts' receipt up; the run's own landing-verdict.json keeps it.
   if (part === "core") rmSync(partsReceipt(fx.layout, commit), { force: true });
-  const completed = part === "wide" ? completedWide(record) : undefined;
-  if (completed) {
-    state.wide.last_completed = completed;
-    const standing = state.culprits.filter(c => c.part === "wide" && c.revert === null && !c.reservation && !c.cleared);
+  if (part === "wide") {
+    const completed = state.wide.last_completed = completedWide(record);
+    const standing = state.culprits.filter(culprit => culprit.part === "wide" && culprit.revert === null && !culprit.reservation && !culprit.cleared);
     for (const culprit of standing) await recoverWideCulprit(fx, state, culprit, completed);
   }
   if (m.verdict === "green") {
     // Read once: the status counts them, and the records are written from them.
     const listed = listedIn(m.run);
     record.listed = { pending: listed.pending.length, accepted: listed.accepted.length,...(listed.refresh.length?{refresh:listed.refresh.length}:{}) };
-    if (completed && steps.includes("interop") && !completed.full_interop) {
-      state.wide.search_base ??= state.wide.last_green?.commit;
-      if (Object.keys(completed.coverage).length) rememberWideBoundary(fx, state, completed);
-    } else {
-      if (part === "wide") delete state.wide.search_base;
-      const remaining = state[part].green_boundaries?.filter(boundary => !fx.git.isAncestor(boundary.commit, commit));
-      if (remaining?.length) state[part].green_boundaries = remaining;
-      else delete state[part].green_boundaries;
+    if (part === "core") {
+      const remaining = state.core.green_boundaries?.filter(boundary => !fx.git.isAncestor(boundary.commit, commit));
+      if (remaining?.length) state.core.green_boundaries = remaining;
+      else delete state.core.green_boundaries;
     }
     state[part].last_green = record;
     if (part === "core" && tooling?.mode === "complete") state.core.tooling_complete = record;
@@ -706,7 +683,10 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
       record.reason = `${NATIVE_COUNTS}: ${fault.reason}`;
     }
   }
-  if (fx.measurement && !record.approval_evidence_retry) openSearch(fx, state, beginSearch(fx, part, record));
+  // The core's other red steps are searched by themselves. A wide red and a
+  // count red are a person's to search, from state.reds (bisect.ts).
+  const searched = part === "core" && !record.approval_evidence_retry && failed.some(step => step !== NATIVE_COUNTS);
+  if (searched && fx.measurement) openSearch(fx, state, beginSearch(fx, record));
   consumeMeasurement(state);
   writeState(fx.layout.state, state);
   fx.log(`${part} RED at ${short(commit)}: ${failed.join(", ")}; logs ${m.run}`);
@@ -714,11 +694,8 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     fx.log(`the core at ${short(commit)} will retry when approval evidence validates: ${record.reason}`);
     return;
   }
-  if (part === "wide" && fx.schedule.cadence.wideOff) {
-    fx.log(`the wide culprit search at ${short(commit)} is saved, and starts once the cadence lets wide work run`);
-    return;
-  }
-  await findCulprit(fx, state, part, record);
+  if (!searched) return;
+  await findCulprit(fx, state, record);
   writeState(fx.layout.state, state);
 }
 
@@ -828,79 +805,20 @@ function task(fx: Effects, state: State, line: string): string {
   return report.id;
 }
 
-/**
- * Whether an open wide search owes main a look: main has moved past the
- * newest main it judged (its start, or its last tip check), and the wide
- * minimum gap has passed since that judgment, the cadence at which the wide
- * steps measure a new tip outside a search. A search judged at no recorded
- * time counts from its red run, which its start followed.
- */
-function tipCheckDue(fx: Effects, state: State, main = fx.git.commit("refs/heads/main")): boolean {
-  const search = state.searching, red = state.wide.last_run;
-  if (search?.part !== "wide" || !search.start || search.decision || search.tip?.measuring) return false;
-  if (red?.commit !== search.commit || red.run !== search.run || !main || main === (search.tip?.commit ?? search.start)) return false;
-  return !(fx.now().getTime() - Date.parse(search.tip?.at ?? red.at) < WIDE_MIN_GAP_MS);
-}
-
-/**
- * Before a resumed wide search measures history, the red steps the landings
- * since its last look may reach are measured fresh at main, as it is. A step
- * that completed PASS in that run (never a reused, held or interrupted
- * result, and never with a target subject unmeasured) is fixed forward there
- * and leaves the search; the rest go on from the pinned range with every
- * receipt kept. Its result is a green boundary for later searches, not a
- * green wide run: the next wide run measures the step as always. The check
- * is saved before it measures, so a restart resumes that one probe.
- */
-async function checkTip(fx: Effects, state: State, search: Searching, main: string, aimed: { steps: string[]; targets: Record<string, string[]> },
-  measure: ReturnType<typeof probe>["measure"], reach: (base: string, commits: string[]) => Reach[]): Promise<SearchTip["fixed"] | { held: string }> {
-  let tip = search.tip;
-  if (!tip?.measuring) {
-    if (!tipCheckDue(fx, state, main)) return [];
-    const since = tip?.commit ?? search.start!;
-    // A main that does not descend from the last look may reach every step.
-    const between = fx.git.isAncestor(since, main) ? firstParents(fx.git, since, main) : [];
-    const reached = between.length ? reach(since, between) : [];
-    const steps = between.length ? aimed.steps.filter(step => reached.some(one => reachesAny(one, [step]))) : aimed.steps;
-    search.tip = tip = { commit: main, at: fx.now().toISOString(), fixed: tip?.fixed ?? [], ...(steps.length ? { measuring: steps } : {}) };
-    writeState(fx.layout.state, state);
-    if (!steps.length) {
-      fx.log(`tip check: what landed from ${short(since)} to main ${short(main)} reaches none of ${aimed.steps.join(", ")}; the search keeps its pin`);
-      return [];
-    }
-    fx.log(`tip check: what landed from ${short(since)} to main ${short(main)} may reach ${steps.join(", ")}; measuring them there first`);
-  }
-  const { measuring, ...judged } = tip;
-  const steps = measuring!.filter(step => aimed.steps.includes(step));
-  const p = steps.length ? await measure(tip.commit, [], steps, true) : undefined;
-  if (p?.verdict === "held") return { held: `the tip check at ${short(tip.commit)} is held: ${p.reason ?? "no reason"}` };
-  const passed = new Set(!p?.run ? [] : p.verdict === "green" ? p.greenCoverage?.steps ?? [] : p.passed ?? []);
-  const unrun = (step: string) => aimed.targets[step]?.some(row => subjectWasUnmeasured(p, step, row));
-  const fixed = steps.filter(step => passed.has(step) && !unrun(step));
-  if (p) fx.log(`tip check at ${short(tip.commit)} (probe ${p.run || "none"}): ${steps.map(step =>
-    `${step} ${fixed.includes(step) ? "green" : p.failed.includes(step) ? "red" : `without a verdict${p.reason ? ` (${p.reason})` : ""}`}`).join(", ")}`);
-  const rows = fixed.map(step => ({ step, commit: tip.commit, run: p!.run }));
-  search.tip = { ...judged, fixed: [...judged.fixed, ...rows] };
-  if (rows.length) rememberWideBoundary(fx, state, { commit: tip.commit, run: p!.run,
-    coverage: Object.fromEntries(fixed.map(step => [step, aimed.targets[step] ?? null])) });
-  writeState(fx.layout.state, state);
-  return rows;
-}
-
-/** The red's culprit, its revert submitted first, and the task line. */
-async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
+/** The core red's culprit, its revert submitted first, and the task line. */
+async function findCulprit(fx: Effects, state: State, red: RunRecord): Promise<void> {
   await reconcileCulpritReverts(fx, state);
   const main = fx.git.commit("refs/heads/main") ?? red.commit;
   const open = state.searching;
-  const search = open?.part === part && open.commit === red.commit && open.run === red.run ? open
-    : open || fx.measurement ? openSearch(fx, state, { part, commit: red.commit, run: red.run, probes: {} }) : undefined;
-  const outcome = await searchAndRevert(fx, state, part, red, main, search ? search.reach ??= {} : {}).catch(error => {
+  const search = open?.part === "core" && open.commit === red.commit && open.run === red.run ? open
+    : open || fx.measurement ? openSearch(fx, state, { part: "core", commit: red.commit, run: red.run, probes: {} }) : undefined;
+  const outcome = await searchAndRevert(fx, state, red, main, search ? search.reach ??= {} : {}).catch(error => {
     if (!(error instanceof RevertExecutionError)) throw error;
     fx.log(`culprit search held: ${error.message}`);
     return { result: `held: ${error.message}`, confirmation: undefined, heldRuns: undefined };
   });
   const attempted = state.core.confirmation_attempted;
-  // The confirmation's own search cannot displace wide again, even if it proves a newer main.
+  // The confirmation's own search cannot be confirmed again, even if it proves a newer main.
   if (outcome.confirmation && red.commit !== attempted && outcome.confirmation.commit !== attempted) {
     state.core.confirmation = outcome.confirmation;
   }
@@ -920,7 +838,7 @@ function recordCulpritSearch(fx: Effects, state: State, search: Searching | unde
     const displaced = current.displaced;
     if (displaced) {
       state.searching = displaced;
-      fx.log(`the wide culprit search at ${short(displaced.commit)} resumes with its ${Object.keys(displaced.probes).length} kept probe(s)`);
+      fx.log(`the requested search ${displaced.request} resumes with its ${Object.keys(displaced.probes).length} kept probe(s)`);
     } else delete state.searching;
   }
   writeState(fx.layout.state, state);
@@ -975,7 +893,13 @@ async function runBisect(fx: Effects, state: State, request: BisectRequest): Pro
   await followCulpritAction(fx, state);
 }
 
-/** The reds a person searches with bisect.ts: each red step of a wide run, and the core's count step. */
+/**
+ * The reds a person follows up: each red step of a wide run, searched with
+ * bisect.ts, and the core's count step, whose rows are counted by hand at
+ * the narrowest range the core's counts show. Nothing searches or reverts a
+ * count red by itself; it holds the core red until it is fixed, reverted or
+ * accepted.
+ */
 export function noteReds(fx: Pick<Effects, "layout" | "now">, state: State, part: Part, record: RunRecord, steps: readonly string[]): void {
   const watched = part === "wide" ? steps : steps.filter(step => step === NATIVE_COUNTS);
   const counted = (run: string) => nativeCountsStatus(fx.layout, null, run).last?.red ?? [];
@@ -983,19 +907,26 @@ export function noteReds(fx: Pick<Effects, "layout" | "now">, state: State, part
   const reds = (state.reds ?? []).filter(red => !watched.includes(red.step) || record.failed.includes(red.step));
   for (const step of record.failed.filter(step => watched.includes(step))) {
     const failing = names(record.run, step), red = reds.find(one => one.step === step);
-    const seen = new Set(red?.seen), green = red?.green ?? state[part].last_green?.commit ?? null;
+    const counts = step === NATIVE_COUNTS;
+    const seen = new Set(red?.seen), green = red?.green ?? (counts ? state.core.counts_passed : undefined) ?? state[part].last_green?.commit ?? null;
+    const cases = [...new Set(failing.map(path => path.slice(path.lastIndexOf("/") + 1)))];
     const entry: Red = { step, at: record.commit, run: record.run, green, failing: failing.slice(0, 10), count: failing.length,
-      ...(step === NATIVE_COUNTS ? { rows: counted(record.run).slice(0, 10).map(line => `${line.path} ${line.text}`) } : {}),
+      ...(counts ? { rows: counted(record.run).slice(0, 10).map(line => `${line.path} ${line.text}`) } : {}),
       seen: [...new Set([...seen, ...failing])].sort(),
       news: red && failing.every(name => seen.has(name)) ? red.news : fx.now().toISOString(),
-      command: green ? `node tooling/full-check/bisect.ts --step ${step} --green ${green} --red ${record.commit}` : "no green run to search from" };
+      command: !green ? "no green run to search from" : counts ? countCommand(green, record.commit, cases)
+        : `node tooling/full-check/bisect.ts --step ${step} --green ${green} --red ${record.commit}` };
     if (red) Object.assign(red, entry); else reds.push(entry);
   }
   state.reds = reds;
 }
 
-function beginSearch(fx: Effects, part: Part, red: RunRecord): Searching {
-  return {part, commit: red.commit, run: red.run, probes: {}, start: fx.git.commit("refs/heads/main") ?? red.commit};
+/** Count rows at both ends of a range, by hand: a count is deterministic and takes no lock. */
+export const countCommand = (green: string, red: string, cases: readonly string[]) =>
+  `at ${green} and at ${red}: target/release/nts-bench --count ${cases.join(" ")}`;
+
+function beginSearch(fx: Effects, red: RunRecord): Searching {
+  return {part: "core", commit: red.commit, run: red.run, probes: {}, start: fx.git.commit("refs/heads/main") ?? red.commit};
 }
 
 /**
@@ -1003,40 +934,38 @@ function beginSearch(fx: Effects, part: Part, red: RunRecord): Searching {
  * the range reaches this red run's searches have selected, kept across its
  * stand-downs.
  */
-async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, main: string, asked: Record<string, Reach[]>):
+async function searchAndRevert(fx: Effects, state: State, red: RunRecord, main: string, asked: Record<string, Reach[]>):
   Promise<{ result: string; heldRuns?: string[]; confirmation?: CoreConfirmation }> {
   // A reached-only core leaves files out: a tooling red is searched from the last green core that ran every file.
-  const good = (part === "wide" ? state.wide.search_base : undefined)
-    ?? (part === "core" && red.failed.includes("tooling") ? state.core.tooling_complete?.commit : undefined)
-    ?? state[part].last_green?.commit;
+  const good = (red.failed.includes("tooling") ? state.core.tooling_complete?.commit : undefined) ?? state.core.last_green?.commit;
   if (!good) {
-    task(fx, state, `- The full check's ${part} run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
+    task(fx, state, `- The full check's core run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
     return { result: "no green run" };
   }
   if (!fx.git.isAncestor(good, red.commit)) {
-    fx.log(`no culprit search: the last green ${part} commit ${short(good)} is not an ancestor of ${short(red.commit)}`);
+    fx.log(`no culprit search: the last green core commit ${short(good)} is not an ancestor of ${short(red.commit)}`);
     return { result: "no search: the last green run is not an ancestor" };
   }
-  const forward = fixedForward(fx, state, part, red.commit);
+  const forward = fixedForward(fx, state, "core", red.commit);
   const releaseLinked = () => {
     if (forward.size) state.culprits = state.culprits.filter(culprit => !forward.has(culprit));
   };
   const failures = readFailureIdentities(red.run, red.failed);
-  const boundaries = state[part].green_boundaries?.filter(boundary => fx.git.isAncestor(boundary.commit, red.commit)) ?? [];
-  await rejudgeStanding(fx, state, part, red.commit);
-  const standing = state.culprits.filter(c => c.part === part && c.revert === null && !c.reservation && !c.cleared &&
+  const boundaries = state.core.green_boundaries?.filter(boundary => fx.git.isAncestor(boundary.commit, red.commit)) ?? [];
+  await rejudgeStanding(fx, state, "core", red.commit);
+  const standing = state.culprits.filter(c => c.part === "core" && c.revert === null && !c.reservation && !c.cleared &&
     !forward.has(c) && fx.git.isAncestor(c.commit, red.commit));
   const blockerBoundary = boundaries.some(boundary => boundary.coverage.blockers != null);
-  const blockerWait = part === "core" && (forward.size > 0 || standing.some(c => c.steps.includes("blockers")));
+  const blockerWait = (forward.size > 0 || standing.some(c => c.steps.includes("blockers")));
   const knownBlockers = red.failed.includes("blockers") && (blockerWait || blockerBoundary) ? readBlockerFailures(red.run) : undefined;
   if (knownBlockers) failures.blockers = knownBlockers.failed;
   const subjectSteps = knownBlockers || blockerBoundary ? new Set([...SUBJECT_IDENTITY_STEPS, "blockers"]) : SUBJECT_IDENTITY_STEPS;
   const rememberBlockers = (commit: string, run: string, cases: string[]) => {
     const boundary = { commit, run, coverage: { blockers: cases } };
     boundaries.push(boundary);
-    (state[part].green_boundaries ??= []).push(boundary);
+    (state.core.green_boundaries ??= []).push(boundary);
   };
-  if (part === "core" && knownBlockers) for (const culprit of standing) {
+  if (knownBlockers) for (const culprit of standing) {
     if (!culprit.steps.includes("blockers")) continue;
     const proof = state.probes.findLast(p => p.key === probeKey(culprit.commit, []) && p.step === "blockers" && p.verdict === "red");
     const cases = culprit.failures?.blockers ?? readBlockerFailures(proof?.run)?.failed;
@@ -1051,31 +980,18 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     if (!culprit.steps.length) state.culprits = state.culprits.filter(c => c !== culprit);
     fx.log(`${short(culprit.commit)} no longer awaits blockers: ${cases.join(" ")} passed at ${short(red.commit)} (${red.run})`);
   }
-  const failed = knownBlockers && !knownBlockers.failed.length ? red.failed.filter(step => step !== "blockers") : red.failed;
+  // A count red is a person's to search (state.reds): its rows are counted, not probed.
+  const failed = red.failed.filter(step => step !== NATIVE_COUNTS && !(step === "blockers" && knownBlockers && !knownBlockers.failed.length));
   const aimed = aim(failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })), subjectSteps);
   if (!failed.length) return { result: "held: blockers named no measured failure" };
   if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
   if (!aimed.steps.length) return { result: `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}` };
-  if (part === "wide" && aimed.steps.includes("interop") && !aimed.targets.interop) {
-    const lastGreen = state.wide.last_green?.commit;
-    const acrossPartial = (commit: string) => commit !== good && fx.git.isAncestor(good, commit) &&
-      !boundaries.some(boundary => boundary.coverage.interop === null && fx.git.isAncestor(commit, boundary.commit));
-    const partialGreen = lastGreen && fx.git.isAncestor(lastGreen, red.commit) && acrossPartial(lastGreen);
-    const partialBoundary = boundaries.some(boundary =>
-      Array.isArray(boundary.coverage.interop) && acrossPartial(boundary.commit));
-    if (partialGreen || partialBoundary) {
-      const reason = "interop has no failure identity across a wide run with only project-level interop evidence";
-      fx.log(`culprit search held for interop: ${reason}`);
-      aimed.steps = aimed.steps.filter(step => step !== "interop");
-      if (!aimed.steps.length) return { result: `held: ${reason}` };
-    }
-  }
   // The reverts already on the searched line, as bisect reads them.
   const landedReverts = new Map<string, string>();
   const pendingOwners = state.culprits.filter(c => foreignRevert(fx, c) ||
     (c.revertCommit && c.revert && fx.queue.answer(c.revert) === "waiting"));
   const pendingReverts = savedPendingReverts(fx.git, pendingOwners);
-  const probes = probe(fx, state, part, Boolean(aimed.targets.blockers), landedReverts, pendingReverts);
+  const probes = probe(fx, state, "core", Boolean(aimed.targets.blockers), landedReverts, pendingReverts);
   const search = state.searching;
   const reach = (base: string, commits: string[]): Reach[] => {
     // One selection per range for this red run, its stand-down searches included.
@@ -1106,16 +1022,6 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     fx.log(`${decision}. The next core checks main again`);
   };
   const outcome = (result: string, heldRuns?: string[]) => ({ result: [result, ...fixed].filter(Boolean).join("; "), heldRuns });
-  // The steps a completed PASS at a newer tip fixed forward have left the search.
-  const tipSearch = part === "wide" && search?.part === "wide" && search.commit === red.commit && search.run === red.run ? search : undefined;
-  const leaveFixed = () => {
-    const gone = new Set(tipSearch?.tip?.fixed.map(row => row.step));
-    aimed.steps = aimed.steps.filter(step => !gone.has(step));
-    for (const step of gone) delete aimed.targets[step];
-  };
-  for (const row of tipSearch?.tip?.fixed ?? []) fixed.push(`${row.step} fixed forward at ${short(row.commit)} (probe ${row.run})`);
-  leaveFixed();
-  if (tipSearch?.tip?.fixed.length && !aimed.steps.length) return outcome("");
   let start = main;
   let replay: ReturnType<typeof probes.initialReceipt>;
   if (search?.start && search.start !== main) {
@@ -1127,21 +1033,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   if (search && search.start !== start) {
     search.start = start;
     delete search.decision;
-    // A newly pinned start is the search's newest measurement of main.
-    if (tipSearch) tipSearch.tip = { commit: start, at: fx.now().toISOString(), fixed: tipSearch.tip?.fixed ?? [] };
     writeState(fx.layout.state, state);
-  }
-  if (tipSearch && replay && !tipSearch.decision) {
-    const decided = await checkTip(fx, state, tipSearch, main, aimed, probes.measure, reach);
-    if ("held" in decided) return outcome(`held: ${decided.held}`);
-    for (const row of decided) {
-      fixedForwardAt([row.step], row.commit, row.run);
-    }
-    if (decided.length) {
-      leaveFixed();
-      if (!aimed.steps.length) return outcome("");
-      replay = probes.initialReceipt(start, aimed.steps);
-    }
   }
   for (const [step, rows] of Object.entries(aimed.targets)) {
     fx.log(standing.some(c => c.steps.includes(step)) ? `${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`
@@ -1152,7 +1044,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const linkedFixes = new Set(forward.values());
   const fix = candidates.findLast(commit => commit !== red.commit && linkedFixes.has(commit));
   const blockerTargets = aimed.targets.blockers;
-  if (part === "core" && fix && blockerTargets?.length && !pending.length) {
+  if (fix && blockerTargets?.length && !pending.length) {
     const checked = await probes.measure(fix, [], ["blockers"], false, undefined, undefined, blockerTargets);
     const observed = checked.failures?.blockers;
     if (checked.run && observed && !checked.unmeasured?.includes("blockers")) {
@@ -1205,7 +1097,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const evidence = result.main;
   if (evidence) fx.log(`fix-forward decision: main ${short(evidence.commit)}, valid through ${short(evidence.through)}; probe ${evidence.run}`);
   let confirmation: CoreConfirmation | undefined;
-  if (part === "core" && (result.kind === "flaky" || result.kind === "fixed-forward") && evidence &&
+  if ((result.kind === "flaky" || result.kind === "fixed-forward") && evidence &&
       evidence.commit === fx.git.commit("refs/heads/main") && evidence.commit !== fx.git.commit("refs/heads/verified")) {
     const initial = result.probes[0];
     const coverage = initial?.greenCoverage;
@@ -1224,13 +1116,13 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       return { ...outcome(""), confirmation };
     }
     case "flaky":
-      task(fx, state, `- ${result.steps.join(", ")} went red once in the full check's ${part} run at ${short(red.commit)} (${red.run}) and green when measured again: a flaky step.`);
+      task(fx, state, `- ${result.steps.join(", ")} went red once in the full check's core run at ${short(red.commit)} (${red.run}) and green when measured again: a flaky step.`);
       return { ...outcome("flaky"), confirmation };
     case "explained":
       fx.log(`the red at ${short(red.commit)} is explained: it is green with the pending reverts taken out`);
       return outcome("explained by pending reverts");
     case "held":
-      fx.log(`culprit search held: ${result.reason}${result.reason.startsWith(APPROVAL_HOLD) ? "; it resumes when approval inputs validate" : "; it is taken up again in half an hour"}`);
+      fx.log(`culprit search held: ${result.reason}; it is taken up again in half an hour`);
       return outcome(`held: ${result.reason}`, runs);
     case "blocked": {
       fx.log(`culprit search stopped: ${result.reason}; nothing is measured around ${short(result.culprit)}`);
@@ -1246,7 +1138,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
           () => scopedRevertPaths(prior), revertSpans(blocker.commit, prior));
         if ("conflict" in onMain) {
           if (!await standDown(fx, state, blocker, main, onMain.conflict)) return outcome(`blocked: ${result.reason}`);
-          const next = await searchAndRevert(fx, state, part, red, start, asked);
+          const next = await searchAndRevert(fx, state, red, start, asked);
           if (next.result.startsWith("held:")) return next;
           return { ...next, result: `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${next.result}` };
         }
@@ -1254,7 +1146,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       // Blocked only at an older commit: nothing the search can decide. A
       // person is told once, and the steps wait for a green run or a person.
       fx.log(`blocked in the search from ${red.run}`);
-      taskOnce(fx, state, `- The full check's ${part} culprit search for ${aimed.steps.join(", ")} cannot take ${short(result.culprit)} out at ${short(result.at)}: ${result.reason}. Find the culprit by hand, or fix ${short(result.culprit)} forward; the full check's log names each red run it stopped in.`);
+      taskOnce(fx, state, `- The full check's core culprit search for ${aimed.steps.join(", ")} cannot take ${short(result.culprit)} out at ${short(result.at)}: ${result.reason}. Find the culprit by hand, or fix ${short(result.culprit)} forward; the full check's log names each red run it stopped in.`);
       return outcome(`blocked: ${result.reason}`);
     }
     case "ambiguous": {
@@ -1263,13 +1155,13 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       const skipped = result.probes.filter(p => p.verdict === "skip" && within.has(p.base));
       const reasons = [...new Set(skipped.map(p => p.reason ?? "no verdict"))];
       const unmeasured = skipped.length ? `, ${skipped.length} of them could not be measured (${reasons.join("; ")})` : "";
-      task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's ${part} run (${red.run}); the search could not measure between them${unmeasured}: find and revert it by hand.`);
+      task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's core run (${red.run}); the search could not measure between them${unmeasured}: find and revert it by hand.`);
       return outcome(`ambiguous: ${result.commits.map(short).join(" ")}${skipped.length ? `; unmeasured: ${reasons.join("; ")}` : ""}`);
     }
     case "culprit": {
       if (!evidence) return outcome("held: the culprit has no newest-main probe", runs);
       const finding: Finding = {
-        part, culprit: result.commit, subject: fx.git.subject(result.commit), steps: result.failed,
+        part: "core", culprit: result.commit, subject: fx.git.subject(result.commit), steps: result.failed,
         run: result.range && result.range.tip !== red.commit ? evidence.run : red.run,
         tip: result.range?.tip ?? red.commit, good, candidates: result.range?.candidates ?? candidates.length,
         probes: runs, main: evidence, ...(result.note ? { note: result.note } : {}),
@@ -1324,8 +1216,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
             if (next.run) {
               const coverage: Record<string, string[] | null> = Object.fromEntries(fixed.map(step => [step, targets[step] ?? null]));
               if (atCheck && fixed.includes("tooling")) coverage.tooling = [...toolingNamesOn(fx.git, atCheck, check).named.values()];
-              if (part === "wide") rememberWideBoundary(fx, state, { commit: check, run: next.run, coverage });
-              else (state.core.green_boundaries ??= []).push({ commit: check, run: next.run, coverage });
+              (state.core.green_boundaries ??= []).push({ commit: check, run: next.run, coverage });
             }
             fixedForwardAt(fixed, check, next.run);
             if (fixed.length === result.failed.length) {
@@ -2055,14 +1946,7 @@ export function toolingNamesSince(chain: ToolingChain): string[] {
   return [...new Set([...chain.before ? [chain.before] : [], ...chain.events.flatMap(one => one.name ? [one.name] : [])])].filter(name => name !== chain.file).sort();
 }
 
-const APPROVAL_HOLD = "native-counts approval policy at ";
-const HELD_APPROVAL_SITE = new RegExp(`^held: ${APPROVAL_HOLD}([0-9a-f]{40}): `);
-const approvalHoldReason = (commit: string, reason: string) => `${APPROVAL_HOLD}${commit}: ${reason}`;
-type CountProbeInputs = Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals">;
-type PinnedCountProbeInputs = CountProbeInputs & { countController: string; countSnapshot: string };
-type ProbeOwner = ProbeMeasurement & { count?: { key: string; identity: CountProbeIdentity }; scopeKey?: string; contract?: string };
-type CountProbeRequest = { options: CountProbeInputs; count?: ProbeOwner["count"] } | { verdict: "skip" | "held"; reason: string };
-const COUNT_PROBE_IDENTITY = "count-probe-inputs.json";
+type ProbeOwner = ProbeMeasurement & { scopeKey?: string; contract?: string };
 
 /** Recheck the approvals of the revision that owns the count policy. */
 function countApprovalPolicy(fx: Effects, policy: string, candidate: string, snapshot: ReturnType<typeof readSnapshots> | null):
@@ -2092,20 +1976,6 @@ function coreApprovalEvidenceReady(fx: Effects, commit: string, verified: string
   return "key" in countApprovalPolicy(fx, commit, commit, snapshot);
 }
 
-/** Recheck pinned policy data without preparing or running a candidate. */
-function probeCountInputs(fx: Effects, candidate: string): { options: PinnedCountProbeInputs } | { verdict: "skip" | "held"; reason: string } {
-  const verified = fx.git.commit("refs/heads/verified");
-  const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
-  const countController = fx.measurement?.code() ?? fx.git.commit("HEAD");
-  if (!countBase || !countController) return { verdict: "skip", reason: "no verified snapshot or pinned controller for the probe" };
-  let snapshot: ReturnType<typeof readSnapshots>;
-  try { snapshot = readSnapshots(countBase); }
-  catch (error) { return { verdict: "skip", reason: `comparison base ${countBase} cannot be read: ${message(error)}` }; }
-  const policy = countApprovalPolicy(fx, countController, candidate, snapshot);
-  if ("reason" in policy) return { verdict: "held", reason: policy.reason };
-  return { options: { countBase, countController, countSnapshot: snapshot.fingerprint, ...(policy.key ? { countApprovals: policy.key } : {}) } };
-}
-
 /**
  * The search's probes and their receipts. `toolingAt`, the chains of the
  * red run's failed tooling test files,
@@ -2117,29 +1987,9 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
   pendingReverts = savedPendingReverts(fx.git, state.culprits)) {
   const occurrences = new Map<string, number>();
   const subjects = (p: Probe, blockerRun = p.run) => blockerSubjects && p.steps.includes("blockers") ? withBlockerSubjects(p, blockerRun) : p;
-  let instrument: { controller: string; inputs: CountInstrument; key: string } | undefined;
-  function countRequest(commit: string): CountProbeRequest {
-    const inputs = probeCountInputs(fx, commit);
-    if ("reason" in inputs) return { verdict: inputs.verdict,
-      reason: inputs.verdict === "held" ? approvalHoldReason(commit, inputs.reason) : `native-counts: ${inputs.reason}` };
-    const { countController: controller, countSnapshot: snapshot, countApprovals: approvals } = inputs.options;
-    if (!instrument || instrument.controller !== controller) {
-      try {
-        const source = fx.git.commit("HEAD") === controller ? fx.git.cwd : fx.measurement?.source(controller) ?? fx.git.cwd;
-        const inputs = countInstrumentAt(fx.git, controller, source);
-        instrument = { controller, inputs, key: countInstrumentKey(inputs) };
-      } catch (error) {
-        if (error instanceof RevertExecutionError) throw error;
-        return { verdict: "skip", reason: `native-counts: cannot identify the pinned count instrument: ${message(error)}` };
-      }
-    }
-    return { options: inputs.options, count: { key: countProbeKey(instrument.key, snapshot, approvals),
-      identity: { instrument: instrument.inputs, snapshot, ...(approvals !== undefined ? { approvals } : {}) } } };
-  }
-
-  const requestKey = (base: string, reverts: string[], steps: string[], fresh: boolean, count?: ProbeOwner["count"],
+  const requestKey = (base: string, reverts: string[], steps: string[], fresh: boolean,
     toolingScope?: readonly string[], blockers?: readonly string[], scopeKey?: string) =>
-    JSON.stringify([base, reverts, steps, fresh, count?.key ?? null, ...(toolingScope ? [[...toolingScope].sort()] : []),
+    JSON.stringify([base, reverts, steps, fresh, ...(toolingScope ? [[...toolingScope].sort()] : []),
       ...(blockers?.length ? [{ blockers: [...blockers].sort() }] : []), ...(scopeKey ? [{ scopeKey }] : [])]);
   function savedProbe(slot: string, decision = false): Probe | undefined {
     const saved = state.searching?.probes[slot];
@@ -2159,10 +2009,8 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
   }
   function initialReceipt(base: string, steps: string[]) {
     if (!state.searching || !Object.keys(state.searching.probes).length) return undefined;
-    const request: CountProbeRequest = steps.includes(NATIVE_COUNTS) ? countRequest(base) : { options: {} };
-    if ("reason" in request) return undefined;
-    const key = requestKey(base, [], steps, true, request.count);
-    const saved = savedProbe(`${key}:1`) ?? widerStartReceipt(base, steps, request.count?.key ?? null);
+    const key = requestKey(base, [], steps, true);
+    const saved = savedProbe(`${key}:1`);
     if (!saved) return undefined;
     return { consume() {
       if (part === "wide") beforeWideMeasurement(fx, state);
@@ -2170,26 +2018,6 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
       occurrences.set(key, 1);
       return saved;
     } };
-  }
-
-  /**
-   * The start's receipt for more steps than the search now asks of it (a
-   * step fixed forward at a newer tip has left the search), narrowed to the
-   * steps it asks: those steps were measured in that run all the same.
-   */
-  function widerStartReceipt(base: string, steps: readonly string[], countKey: string | null): Probe | undefined {
-    for (const slot of Object.keys(state.searching?.probes ?? {})) {
-      if (!slot.endsWith(":1")) continue;
-      let request: unknown;
-      try { request = JSON.parse(slot.slice(0, -2)); } catch { continue; }
-      if (!Array.isArray(request) || request.length !== 5) continue;
-      const [at, reverts, saved, fresh, count] = request as [unknown, unknown, unknown, unknown, unknown];
-      if (at !== base || !Array.isArray(reverts) || reverts.length || fresh !== true || !Array.isArray(saved)) continue;
-      if (!steps.every(step => saved.includes(step)) || (steps.includes(NATIVE_COUNTS) && count !== countKey)) continue;
-      const receipt = savedProbe(slot);
-      if (receipt) return narrowedProbe(receipt, steps);
-    }
-    return undefined;
   }
 
   const measure = async (base: string, reverts: string[], steps: string[], fresh: boolean,
@@ -2209,20 +2037,9 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
       }
     }
     const scopeKey = reverts.length ? JSON.stringify({ inventories: "current", scopes: [...scopes], spans: [...spans] }) : undefined;
-    // Count evidence is scoped to the clean composition, including cases restored or removed by a revert.
-    const compose = () => reverts.length
-      ? composeReverts(fx.git, base, reverts, (culprit, commits) =>
-        `full check: ${short(base)} without ${short(culprit)}\n\n${commits.map(commit => `This reverts commit ${commit}.\n`).join("")}`,
-        culprit => scopes.get(culprit), spans)
-      : { commit: base, inverses: [] };
-    const countLine = steps.includes(NATIVE_COUNTS) ? compose() : undefined;
-    if (countLine && "conflict" in countLine) return { ...result("blocked", "", [], countLine.conflict), blockedBy: countLine.culprit };
-    const request: CountProbeRequest = countLine ? countRequest(countLine.commit) : { options: {} };
-    if ("reason" in request) return result(request.verdict, "", [], request.reason);
-    const { count, options: countProbe } = request;
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = requestKey(base, reverts, steps, fresh, count, toolingScope, blockers, scopeKey);
+    const key = requestKey(base, reverts, steps, fresh, toolingScope, blockers, scopeKey);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
@@ -2233,7 +2050,11 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     // One whose revert does not apply blocks it, and nothing is measured:
     // measuring with that culprit left in named one innocent commit after
     // another on 2026-11-26/27.
-    const composed = countLine ?? compose();
+    const composed = reverts.length
+      ? composeReverts(fx.git, base, reverts, (culprit, commits) =>
+        `full check: ${short(base)} without ${short(culprit)}\n\n${commits.map(commit => `This reverts commit ${commit}.\n`).join("")}`,
+        culprit => scopes.get(culprit), spans)
+      : { commit: base, inverses: [] };
     if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
     const commit = composed.commit;
     const tooling = steps.includes("tooling") ? toolingAt?.(base)?.filter(chain => !toolingScope || toolingScope.includes(chain.file)) : undefined;
@@ -2243,16 +2064,15 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     const files = named ? [...new Set(named.values())].sort() : undefined;
     // What a skip was measured under. A saved skip in this slot replays only
     // under the same contract, as `git bisect skip` keeps its skips: any
-    // other contract (the line, the revert scope, the steps, the count
-    // instrument or the tooling files the controller runs) is measured again.
-    const contract = JSON.stringify([base, reverts, scopeKey ?? null, steps, count?.key ?? null, files ?? null]);
+    // other contract (the line, the revert scope, the steps or the tooling
+    // files the controller runs) is measured again.
+    const contract = JSON.stringify([base, reverts, scopeKey ?? null, steps, files ?? null]);
     const skipped = search?.probes[slot];
     if (skipped?.verdict === "skip" && skipped.run && skipped.contract === contract) return skipped;
-    const owner: ProbeOwner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}), ...(count ? { count } : {}),
-      ...(scopeKey ? { scopeKey } : {}), contract };
+    const owner: ProbeOwner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}), ...(scopeKey ? { scopeKey } : {}), contract };
     if (!fresh) {
       const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step }
-        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files, count?.key, scopeKey) && p.step === step));
+        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files, scopeKey) && p.step === step));
       if (cached.every(Boolean)) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
         const unrun: Record<string, string[]> = Object.assign({}, ...cached.filter(p => p!.run && SUBJECT_IDENTITY_STEPS.has(p!.step))
@@ -2272,9 +2092,8 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     // A step the commit does not have is not red there: a step added red is
     // found at the commit that added it. So is a red tooling file the line
     // has under no name, which a later commit added.
-    const present = steps.filter(step => (all.includes(step) || step === NATIVE_COUNTS) && !(step === "tooling" && files && !files.length));
+    const present = steps.filter(step => all.includes(step) && !(step === "tooling" && files && !files.length));
     if (!present.length) return result("green", "", []);
-    if (count) logChangedCountInputs(fx, state, base, reverts, count);
     // A probe outranks agents' work, below a landing (ranks.ts): the search
     // exists to restore verified, which records, benchmarks and every later
     // search wait on. The rank is this run's alone and ends with it.
@@ -2282,10 +2101,9 @@ export function probe(fx: Effects, state: State, part: Part, blockerSubjects = f
     if (part === "wide") {
       beforeWideMeasurement(fx, state);
       yieldAtProbeBoundary(fx, state);
-      if (tipCheckDue(fx, state)) throw new SearchYield(`wide culprit search at ${short(state.searching!.commit)} yields at its probe boundary: main has moved past its last tip check, which comes first`);
     }
     const options = { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
-      ...(files?.length ? { tooling: files } : {}), ...(blockers?.length ? { blockers } : {}), ...countProbe };
+      ...(files?.length ? { tooling: files } : {}), ...(blockers?.length ? { blockers } : {}) };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
       lastGreen: state[part].last_green, options }, { probePart: part });
     return subjects(finishProbe(fx, state, owner, present, options, m));
@@ -2314,24 +2132,9 @@ export function narrowedProbe(p: Probe, steps: readonly string[]): Probe {
 }
 
 /** A cached probe verdict's key: a count's also binds its verified snapshot and approval policy. */
-function probeCacheKey(base: string, reverts: string[], step: string, files?: readonly string[], countKey?: string, scopeKey?: string): string {
+function probeCacheKey(base: string, reverts: string[], step: string, files?: readonly string[], scopeKey?: string): string {
   const composition = probeKey(base, reverts) + (scopeKey ? ` scope:${scopeKey}` : "");
-  return step === "tooling" && files ? `${composition} tooling:${files.join(",")}`
-    : step === NATIVE_COUNTS ? `${composition} counts:${countKey}` : composition;
-}
-
-function logChangedCountInputs(fx: Effects, state: State, base: string, reverts: string[], count: NonNullable<ProbeOwner["count"]>): void {
-  const prefix = `${probeKey(base, reverts)} counts:`;
-  const previous = state.probes.findLast(p => p.step === NATIVE_COUNTS && p.key.startsWith(prefix));
-  if (!previous || previous.key === prefix + count.key) return;
-  let reasons: string[];
-  try {
-    const identity = JSON.parse(readFileSync(join(previous.run, COUNT_PROBE_IDENTITY), "utf8")) as CountProbeIdentity;
-    reasons = changedCountInputs(identity, count.identity);
-  } catch {
-    reasons = ["previous count instrument identity is unavailable"];
-  }
-  if (reasons.length) fx.log(`native-counts at ${short(base)}: remeasuring because ${reasons.join(", ")}`);
+  return step === "tooling" && files ? `${composition} tooling:${files.join(",")}` : composition;
 }
 
 function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Probe["failures"] {
@@ -2342,24 +2145,18 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
 }
 
 function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: readonly string[], options: MeasurementRequest["options"], m: Measurement, adopted = false): Probe {
-  const { base, reverts, steps, slot, count, scopeKey, contract } = owner;
+  const { base, reverts, steps, slot, scopeKey, contract } = owner;
   const at = fx.now().toISOString();
   const runHold = m.verdict === "held" ? m.reason : undefined;
-  const approvalFault = !runHold && options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
-    ? countApprovalFault(m.run, m.commit, options.countBase) : undefined;
   for (const step of runHold ? [] : present) {
-    if (step === NATIVE_COUNTS && (approvalFault || !count)) continue;
-    const key = probeCacheKey(base, reverts, step, options.tooling, count?.key, scopeKey);
+    const key = probeCacheKey(base, reverts, step, options.tooling, scopeKey);
     // Imported observations are revalidated against the candidate's contract
     // on the next search, so they cannot become unqualified cached probes.
     const reused = m.reused?.includes(step);
     const verdict = m.steps[step] === "PASS" ? "green" : m.steps[step] === "FAIL" ? "red" : null;
     if (!verdict && !reused) continue;
     state.probes = state.probes.filter(p => !(p.key === key && p.step === step));
-    if (verdict && !reused) {
-      if (step === NATIVE_COUNTS && count) durableRecord(join(m.run, COUNT_PROBE_IDENTITY), count.identity, { compact: true });
-      state.probes.push({ key, step, verdict, run: m.run, at });
-    }
+    if (verdict && !reused) state.probes.push({ key, step, verdict, run: m.run, at });
   }
   const failed = present.filter(step => m.steps[step] === "FAIL");
   const unmeasured = present.filter(step => m.steps[step] === "HELD");
@@ -2369,8 +2166,6 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   const probe = { base, reverts, steps, failed, run: m.run, ...(failed.length && unmeasured.length ? { unmeasured } : {}),
     ...(Object.keys(unrun).length ? { unmeasuredSubjects: unrun } : {}) };
   const result: Probe = runHold ? { ...probe, failed: [], verdict: "held", reason: runHold }
-    : approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
-    ? approvalHoldReason(m.commit, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
     : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures), ...(passed.length ? { passed } : {}) }
     : m.verdict === "green" ? { ...probe, verdict: "green", greenCoverage: {
       steps: present.filter(step => m.steps[step] === "PASS" && !m.reused?.includes(step)),
@@ -2385,11 +2180,7 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   const search = state.searching;
   // The turn lasts for one measured probe. A hold or interruption leaves
   // no conclusive receipt and the next attempt checks priority afresh.
-  if (search?.part === "wide") {
-    delete search.probeNext;
-    const due = state.benchmarks_due;
-    if (due?.wideSearch === search.commit && due.waiting === benchmarkWaitsForWideProbe(search.commit, due.until)) delete due.waiting;
-  }
+  if (search?.part === "wide") delete search.probeNext;
   const main = result.verdict === "held" && search && adopted ? fx.git.commit("refs/heads/main") : null;
   const decision = search?.decision === base;
   if (result.verdict === "held" && search && !search.request && !decision && (!main || main === (search.start ?? search.commit))) {
@@ -2996,23 +2787,8 @@ function refreshNightly(fx: Effects, state: State, now = fx.now()): boolean {
   const due = state.benchmarks_due;
   if (due?.measuring || (!night && !due)) return false;
   if (!nightlyMayStart(fx.schedule, now)) return passNight(fx, state, now);
-  const probe = state.measurement?.request.label === "wide-probe" ? state.searching : undefined;
-  const verified = fx.git.commit("refs/heads/verified");
-  const carry = due && verified && !benchmarkStartHold(state, now)
-    && (due.wideSearch ?? (probe?.part === "wide" && benchmarkStartPriority(state, now)?.nearDeadline ? probe.commit : undefined));
-  // Give the probe one slot to finish. A second rollover replaces the carried
-  // night and gives the newest due night the same boundary, without a queue.
-  if (due && carry && (!night || night < nextNightly(fx.schedule, new Date(due.until)))) {
-    if (probe && due.wideSearch !== carry) {
-      const claim = wideProbeClaim(carry, due.until);
-      Object.assign(due, claim);
-      fx.log(claim.waiting);
-      writeState(fx.layout.state, state);
-    }
-    return false;
-  }
   if (!night) return false;
-  answerNightly(fx, state, night, verified, now, probe && carry ? carry : undefined);
+  answerNightly(fx, state, night, fx.git.commit("refs/heads/verified"), now);
   return true;
 }
 
@@ -3053,24 +2829,6 @@ function benchmarkStartPriority(state: State, now: Date): { nearDeadline: boolea
   return { nearDeadline, reason: `${why}, deadline ${due.until}, expected duration ${(duration.milliseconds / 60_000).toFixed(1)} min (${duration.source})` };
 }
 
-const benchmarkWaitsForWideProbe = (commit: string, deadline: string) =>
-  `nightly benchmarks due until ${deadline} wait for the probe boundary of the wide culprit search at ${short(commit)}`;
-
-const wideProbeClaim = (commit: string, deadline: string) => ({
-  wideSearch: commit, waiting: benchmarkWaitsForWideProbe(commit, deadline),
-});
-
-const wideSearchWaitsForBenchmark = (commit: string, deadline: string) =>
-  `wide culprit search at ${short(commit)} yielded at its probe boundary and waits for nightly benchmarks due until ${deadline}; its probes are kept`;
-
-/** A runnable deadline benchmark can take a wide search's next probe boundary. */
-function wideSearchBenchmark(fx: Effects, state: State, now: Date): { verified: string; reason: string } | undefined {
-  const priority = benchmarkStartPriority(state, now);
-  if (!priority || (!priority.nearDeadline && !state.benchmarks_due?.wideSearch) || benchmarkStartHold(state, now) || benchmarkBusy(fx, state)) return undefined;
-  const verified = fx.git.commit("refs/heads/verified");
-  return verified ? { verified, reason: priority.reason } : undefined;
-}
-
 /** A core probe has its own ranked unit before the controller builds the benchmark beside it. */
 async function followBenchmarksDuringProbe(fx: Effects, state: State, part: Part): Promise<void> {
   if (part === "wide") return refreshNightlyDuringWideProbe(fx, state);
@@ -3108,34 +2866,26 @@ function startDueBenchmarks(fx: Effects, state: State, verified: string | null, 
     if (due.waiting !== waiting) { due.waiting = waiting; writeState(fx.layout.state, state); }
     return "waiting";
   }
-  // One attempt serves both the carried night and the slot crossed while
-  // waiting for its probe. A failed attempt can give the search its turn back.
-  if (due.wideSearch && now >= new Date(due.until)) state.nightly = now.toISOString();
   delete due.waiting;
-  if (due.wideSearch && state.searching?.commit === due.wideSearch) fx.log(wideSearchWaitsForBenchmark(due.wideSearch, due.until));
   if (priority) fx.log(`benchmarks at ${short(verified)} go first: ${priority}`);
   return startBenchmarks(fx, state, verified);
 }
 
-function answerNightly(fx: Effects, state: State, night: Date, verified: string | null, observedAt: Date, wideSearch?: string): void {
+function answerNightly(fx: Effects, state: State, night: Date, verified: string | null, observedAt: Date): void {
   const now = observedAt.toISOString(), left = state.benchmarks_due;
   const previousSlotEnd = nextNightly(fx.schedule, lastNightly(fx.schedule, new Date(state.nightly!)));
   if (left || (state.bench && !state.bench.measured) || night.getTime() > previousSlotEnd.getTime()) state.benchmarks_overdue = true;
   state.nightly = now;
   if (left) {
-    const search = left.wideSearch ?? wideSearch;
-    const waiting = search ? benchmarkWaitsForWideProbe(search, left.until) : left.waiting ?? "no cycle reached them";
+    const waiting = left.waiting ?? "no cycle reached them";
     setNightResult(fx, state, { commit: verified ?? "", at: now, run: "", outcome: "not-run",
       result: `not run: ${waiting}; the nightly slot at ${night.toISOString()} replaced the night` });
   }
   if (verified && state.bench?.measured && state.bench.commit === verified) fx.log(`benchmarks: nts-bench already measured verified ${short(verified)}`);
   else {
     const until = nextNightly(fx.schedule, night).toISOString();
-    // The slot and its claim on the current probe boundary survive together.
-    const claim = wideSearch ? wideProbeClaim(wideSearch, until) : undefined;
-    state.benchmarks_due = { since: now, until, ...claim };
+    state.benchmarks_due = { since: now, until };
     fx.log(`benchmarks due until ${until}: nts-bench measures the newest verified ${state.benchmarks_overdue ? "at the next available start (the previous night has no measured record)" : "once the core has nothing to do or the deadline requires a start"}, once the measurement lock admits it`);
-    if (claim) fx.log(claim.waiting);
   }
   writeState(fx.layout.state, state);
 }
@@ -3176,7 +2926,6 @@ function endNight(fx: Effects, state: State, bench: NightResult): "done" {
 /** The benchmarks stay due, asked again BENCH_ASK_AGAIN_MS later, and the status says what held this attempt. */
 function askLater(fx: Effects, state: State, commit: string, why: string): "waiting" {
   const due = state.benchmarks_due!;
-  delete due.wideSearch;
   Object.assign(due, { waiting: why, asked: fx.now().toISOString() });
   fx.log(`benchmarks at ${short(commit)}: ${why}; still due, and asked again in ${BENCH_ASK_AGAIN_MS / 60_000} min`);
   writeState(fx.layout.state, state);
@@ -3339,7 +3088,7 @@ async function followBenchmarks(fx: Effects, state: State, publication: "all" | 
       : recoverLostBenchmark(fx.layout.bench, measuring.run, ended) ?? ended;
     if (!outcome && seen.state === "lost" && seen.again && nightlyMayStart(fx.schedule, fx.now())) {
       if (state.searching?.part === "wide" && !fx.schedule.cadence.wideOff) {
-        const waiting = `${seen.why}. Retry waits for the wide culprit search at ${short(state.searching.commit)}`;
+        const waiting = `${seen.why}. Retry waits for the requested search at ${short(state.searching.commit)}`;
         if (due.waiting !== waiting) {
           due.waiting = waiting;
           fx.log(`benchmarks at ${short(measuring.commit)}: ${waiting}`);
@@ -3707,27 +3456,10 @@ function rememberCompletedWide(state: State): State["wide"]["last_completed"] {
   return wide.last_completed;
 }
 
-/** Keep the newest proof for each covered step or named subject on this line. */
-function rememberWideBoundary(fx: Effects, state: State, { commit, run, coverage }: GreenBoundary): void {
-  const boundaries = state.wide.green_boundaries ?? [];
-  for (const boundary of boundaries) {
-    if (!fx.git.isAncestor(boundary.commit, commit)) continue;
-    for (const [step, subjects] of Object.entries(coverage)) {
-      if (subjects === null) { delete boundary.coverage[step]; continue; }
-      const prior = boundary.coverage[step];
-      if (!prior) continue;
-      const remaining = prior.filter(row => !subjects.includes(row));
-      if (remaining.length) boundary.coverage[step] = remaining;
-      else delete boundary.coverage[step];
-    }
-  }
-  state.wide.green_boundaries = [...boundaries.filter(boundary => Object.keys(boundary.coverage).length), { commit, run, coverage: { ...coverage } }];
-}
-
 /** Returns true when every step has recovered and the culprit was cleared. */
 async function recoverWideCulprit(fx: Effects, state: State, culprit: Culprit, run: WidePassEvidence): Promise<boolean> {
   if (!fx.git.isAncestor(culprit.commit, run.commit)) return false;
-  const coverage: GreenBoundary["coverage"] = {}, remaining: string[] = [];
+  const coverage: WidePassEvidence["coverage"] = {}, remaining: string[] = [];
   const failuresByStep = culprit.failures;
   for (const step of culprit.steps) {
     const passed = run.coverage[step];
@@ -3751,8 +3483,6 @@ async function recoverWideCulprit(fx: Effects, state: State, culprit: Culprit, r
   }
   if (!Object.keys(coverage).length) return false;
   const evidence = `the wide run at ${short(run.commit)} (${run.run})`;
-  const searchCoverage = run.full_interop && coverage.interop ? { ...coverage, interop: null } : coverage;
-  rememberWideBoundary(fx, state, { ...run, coverage: searchCoverage });
   if (remaining.length) {
     culprit.steps = remaining;
     writeState(fx.layout.state, state);
@@ -3770,8 +3500,6 @@ async function recoverWideCulprit(fx: Effects, state: State, culprit: Culprit, r
 async function clearCulprits(fx: Effects, state: State, part: Part, green: string): Promise<void> {
   for (const culprit of state.culprits) {
     if (culprit.part !== part || !fx.git.isAncestor(culprit.commit, green)) continue;
-    // Standing wide culprits recover at result intake and legacy ones at stand-down.
-    if (part === "wide" && (!culprit.revert || !culprit.revertCommit)) continue;
     const answer = culprit.revert ? fx.queue.answer(culprit.revert, { wake: false }) : null;
     const main = fx.git.commit("refs/heads/main");
     if (!main || clearLandedCulprit(fx, state, culprit, main, answer) || (culprit.cleared && culprit.revert)) continue;
@@ -4222,10 +3950,6 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     ...(p.last_reverted && { last_reverted: p.last_reverted }),
   });
   const oldest = inputs.unverified?.length ? inputs.unverified.map(inputs.landedAt).sort()[0]! : null;
-  const due = state.benchmarks_due;
-  const search = state.searching;
-  const yielded = due && search?.part === "wide" && search.commit === due.wideSearch && state.measurement?.request.label !== "wide-probe"
-    ? wideSearchWaitsForBenchmark(search.commit, due.until) : null;
   return {
     version: 2, kind: "full-check", at: inputs.now.toISOString(),
     controller: { pid: inputs.controller?.pid ?? null, running, selection: inputs.selection ?? null },
@@ -4239,7 +3963,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     behind: inputs.unverified === null ? null
       : { commits: inputs.unverified.length, oldest_landed_at: oldest, delay_s: oldest === null ? null : Math.round((now - Date.parse(oldest)) / 1000) },
     core: { ...part(state.core), confirmation: state.core.confirmation ?? null, ...(state.core.waiting && { waiting: state.core.waiting }) },
-    wide: { ...part(state.wide), waiting: yielded ?? state.wide.waiting ?? null },
+    wide: { ...part(state.wide), waiting: state.wide.waiting ?? null },
     culprits: state.culprits,
     withheld_records: (state.withheld_records ?? []).map(row => ({...row, age_s: Math.max(0, Math.floor((now - Date.parse(row.at)) / 1000))})),
     benchmarks: { last: lastBench ?? null, slower: lastBench?.slower ?? [], coverage: lastBench?.coverage ?? null,
@@ -4277,11 +4001,9 @@ export function liveMeasurement(runs: string, commit: string | undefined, active
   try { names = readdirSync(runs); } catch { return null; }
   let found: { run: string; progress: MeasurementProgress } | null = null;
   for (const name of names.filter(name => name.includes(`-${commit.slice(0, 12)}-`))) {
-    const root = join(runs, name);
-    for (const run of [root, join(root, MIXED_PROBE_CANDIDATE)]) {
-      const progress = readMeasurementProgress(run);
-      if (progress && active(progress) && (!found || progress.updated_at > found.progress.updated_at)) found = { run, progress };
-    }
+    const run = join(runs, name);
+    const progress = readMeasurementProgress(run);
+    if (progress && active(progress) && (!found || progress.updated_at > found.progress.updated_at)) found = { run, progress };
   }
   return found;
 }

@@ -12,6 +12,7 @@ import {createHash} from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Job } from "./background.ts";
+import { NATIVE_COUNTS } from "./counts.ts";
 import type { GreenBoundary, Probe, ProbeVerdict, Reach } from "./culprit.ts";
 import type { MeasurementJob } from "./measure.ts";
 import type { Finding } from "./revert.ts";
@@ -288,8 +289,6 @@ export type Measuring = { commit: string; at: string; run: string; job?: Job };
  */
 export type BenchmarksDue = {
   since: string; until: string; waiting?: string; asked?: string;
-  /** The wide search whose probe boundary this night is waiting for or has taken. */
-  wideSearch?: string;
   measuring?: Measuring;
   nestedDrain?: { unit: string; since: string; reported?: boolean; stopRequested?: boolean };
 };
@@ -348,19 +347,13 @@ const STATE_VERSION = 3;
  * the pin (either part), so a restart resumes that one recheck.
  */
 type SearchProgress = { commit: string; run: string; probes: Record<string, Probe>;
-  start?: string; decision?: string; reach?: Record<string, Reach[]>; tip?: SearchTip };
+  start?: string; decision?: string; reach?: Record<string, Reach[]> };
 
 /**
- * A wide search's view of main past its pin (service.ts `checkTip`): the
- * newest main it judged, by the owed rules or by measuring, and when; the
- * steps a completed PASS there fixed forward, which have left the search;
- * and the tip measurement in progress, kept so a restart resumes that one
- * probe rather than measuring again.
+ * A search bisect.ts asked for, under its request's key. Its probes run in
+ * the wide lane, and it gets one measurement before it may yield again.
  */
-export type SearchTip = { commit: string; at: string; fixed: { step: string; commit: string; run: string }[]; measuring?: string[] };
-
-/** A wide search gets one measurement before it may yield again. A requested search runs as one, under its request's key. */
-type WideSearch = SearchProgress & { part: "wide"; probeNext?: true; displaced?: never; request?: string };
+type RequestedSearch = SearchProgress & { part: "wide"; request: string; probeNext?: true; displaced?: never };
 
 /**
  * A culprit search bisect.ts asked for: the first commit after `green` on
@@ -380,17 +373,15 @@ export const bisectDue = (request: BisectRequest): boolean =>
  * A step a wide run, or the core's count step, found red, while it stays
  * red: the newest red run, the last green commit to search from, its first
  * failing names (a count red's rows with their change), and the command
- * that searches it. `seen` holds every name its red runs have shown, and
+ * that follows it up: bisect.ts for a wide step, counting the rows at both
+ * ends for the count step. `seen` holds every name its red runs have shown, and
  * `news` moves only when a name outside it appears: a watcher wakes on it alone.
  */
 export type Red = { step: string; at: string; run: string; green: string | null; failing: string[]; count: number; rows?: string[];
   seen: string[]; news: string; command: string };
 
-/**
- * A core search can suspend a wide search and restore it with its receipts on completion.
- * Older controllers ignore displaced state. Their next red wide run starts a new search.
- */
-export type Searching = WideSearch | (SearchProgress & { part: "core"; displaced?: WideSearch; request?: never });
+/** A core search can suspend a requested search and restore it with its receipts on completion. */
+export type Searching = RequestedSearch | (SearchProgress & { part: "core"; displaced?: RequestedSearch; request?: never });
 
 export type WidePassEvidence = GreenBoundary & { full_interop?: true };
 
@@ -403,14 +394,12 @@ export type State = {
     confirmation_attempted?: string;
     /** The last green core that ran every tooling test file: the daily mark and a tooling red's search start from it. */
     tooling_complete?: RunRecord;
+    /** The newest core whose count step passed: a count red is counted by hand from it. */
+    counts_passed?: string;
   };
   wide: PartState & {
     /** Step and subject PASS evidence from the latest completed wide run, retained across holds. */
     last_completed?: WidePassEvidence;
-    /** Recovered steps enter a later red search after the run that passed them. */
-    green_boundaries?: GreenBoundary[];
-    /** Keep earlier search history when a green wide run has only project-level interop evidence. */
-    search_base?: string;
     /** Verified pin whose owed wide has the next eligible turn over an ordinary stale core. */
     postponed_for_verified?: string;
     /** A confirmation used the postponement, so the owed wide also precedes later confirmations. */
@@ -483,6 +472,10 @@ export function readState(file: string, required = false): State {
   if (rest.wide) delete (rest.wide as PartState & { slot?: string }).slot;
   // The count the cycle kept, from before the count had a timer and a file of its own.
   delete (rest as { count?: unknown }).count;
+  // A wide search the controller started by itself, and its evidence, before wide reds were a person's to search.
+  if (rest.searching?.part === "wide" && !rest.searching.request) delete rest.searching;
+  if (rest.searching?.displaced && !rest.searching.displaced.request) delete rest.searching.displaced;
+  if (rest.wide) for (const key of ["green_boundaries", "search_base"]) delete (rest.wide as Record<string, unknown>)[key];
   for (const bench of [rest.bench, rest.bench_publication]) if (bench?.coverage !== undefined && bench.coverage !== null) {
     try { bench.coverage = parseCoverage(bench.coverage); }
     catch (error) { throw new Error(`${source}: invalid benchmark own-best coverage`, { cause: error }); }
@@ -590,13 +583,17 @@ export function writeState(file: string, state: State, requests: "ask" | "answer
 /**
  * bisect.ts's request: asking again for the same steps, green and red
  * returns the one already asked. Asking with --revert adds the revert to it,
- * and a search that could not measure is tried again.
+ * and a search that could not measure is tried again. A count step is
+ * refused with the command that counts its rows.
  */
 export function askBisect(file: string, ask: Pick<BisectRequest, "steps" | "green" | "red" | "revert">, now: Date): BisectRequest {
   const steps = [...new Set(ask.steps)].sort();
   const key = createHash("sha256").update(JSON.stringify([steps, ask.green, ask.red])).digest("hex").slice(0, 12);
   return withStateWrite(file, STATE_VERSION, () => {
     const state = readState(file, true), known = state.bisects?.find(request => request.key === key);
+    // A count is deterministic and takes no lock: its rows are counted by hand at both ends, never searched.
+    if (steps.includes(NATIVE_COUNTS)) throw Error(`no search for ${NATIVE_COUNTS}: count its rows at both ends instead: ${
+      state.reds?.find(red => red.step === NATIVE_COUNTS)?.command ?? "at <green> and at <red>: target/release/nts-bench --count <case>..."}`);
     if (known) {
       const retry = known.result?.startsWith("could not measure") === true, upgrade = ask.revert === true && !known.revert;
       if (retry) { delete known.result; delete known.at; }
