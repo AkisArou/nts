@@ -929,7 +929,10 @@ impl FuncBuilder<'_> {
             Shape::Quote | Shape::Walk(_) => (STRING, false),
         };
         let mut params = vec![
-            json_param("out", &STRING, &origin),
+            Param {
+                shape: ParamShape::TextDestination,
+                ..json_param("out", &STRING, &origin)
+            },
             json_param("value", &value_ty, &origin),
         ];
         let out = self.push(OpKind::Param(0), STRING, origin.clone());

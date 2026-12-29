@@ -195,7 +195,7 @@ fn analyze_using<const LIMITED: bool>(
         &|root| appended.contains(&root) && !refused.contains(&root),
         control,
     )?;
-    let policy = carrier_policy(func, calls, incoming, &roots, &uses, control)?;
+    let policy = carrier_policy(func, calls, incoming, &roots, &uses, &seeds, control)?;
     accumulating.extend(policy.forced);
     refused.extend(policy.forbidden);
     // A straight line is held only if nothing reads it but its return.
@@ -319,13 +319,15 @@ struct CarrierPolicy {
 }
 
 /// Carrier safety is distinct from a backend's local profitability heuristic.
-/// Compute published roots once, rather than rescan all uses at every call.
+/// A private destination remains unpublished through its writer. A caller's
+/// own seeded destination may materialize once, after its last append.
 fn carrier_policy<const LIMITED: bool>(
     func: &Func,
     calls: &impl Fn(&str) -> Option<u32>,
     incoming: Option<u32>,
     roots: &[u32],
     uses: &FxHashMap<ValueId, Vec<Site>>,
+    seeds: &Seeds,
     control: &mut Control<'_, LIMITED>,
 ) -> Option<CarrierPolicy> {
     control.take(func.values.len())?;
@@ -356,15 +358,73 @@ fn carrier_policy<const LIMITED: bool>(
     if policy.forced.is_empty() {
         return Some(policy);
     }
+    let mut observations = FxHashMap::default();
     for (value, sites) in uses {
         control.take(sites.len().saturating_add(1))?;
         let root = roots[value.0 as usize];
-        if policy.forced.contains(&root) && sites.iter().any(|site| site.does == Use::Materialises)
+        if !policy.forced.contains(&root) {
+            continue;
+        }
+        for site in sites.iter().filter(|site| site.does == Use::Materialises) {
+            if !seeds.contains_key(&root) || observations.insert(root, site).is_some() {
+                policy.forbidden.insert(root);
+            }
+        }
+    }
+    for (root, site) in observations {
+        if !policy.forbidden.contains(&root)
+            && !terminal_materialisation(func, calls, roots, root, site, control)?
         {
             policy.forbidden.insert(root);
         }
     }
     Some(policy)
+}
+
+/// A later seed starts a different lifetime. Until then, follow every
+/// successor, including raising branches. A return of the held value would
+/// materialize it again at the ordinary String ABI.
+fn terminal_materialisation<const LIMITED: bool>(
+    func: &Func,
+    calls: &impl Fn(&str) -> Option<u32>,
+    roots: &[u32],
+    root: u32,
+    site: &Site,
+    control: &mut Control<'_, LIMITED>,
+) -> Option<bool> {
+    let mut pending = vec![(site.block, site.at)];
+    let mut entered = FxHashSet::default();
+    'path: while let Some((index, start)) = pending.pop() {
+        control.take(1)?;
+        if start == 0 && !entered.insert(index) {
+            continue;
+        }
+        let block = &func.blocks[index];
+        for &value in &block.ops[start..] {
+            control.take(1)?;
+            if roots[value.0 as usize] != root {
+                continue;
+            }
+            let kind = &func.value(value).kind;
+            if matches!(kind, OpKind::ConstString(_)) {
+                continue 'path;
+            }
+            if append_input(kind, calls).is_some() {
+                return Some(false);
+            }
+        }
+        if let Terminator::Return(Some(value)) = block.terminator
+            && roots[value.0 as usize] == root
+        {
+            return Some(false);
+        }
+        pending.extend(
+            outgoing(&block.terminator)?
+                .into_iter()
+                .map(|(target, _)| (target.0 as usize, 0)),
+        );
+    }
+    Some(true)
 }
 
 /// What a use does with the builder it reads; see the module note.

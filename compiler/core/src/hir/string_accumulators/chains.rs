@@ -7,11 +7,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir::{Callee, Func, HirType, ManagedType, OpKind, Program, Terminator, ValueId};
 
 mod continuations;
+mod destinations;
 
 /// Why a string-returning function with string parameters kept its normal ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct Plan<'a> {
     parameters: BTreeMap<String, u32>,
     rejected: BTreeMap<String, Rejection>,
     values: BTreeMap<String, (&'a Func, rustc_hash::FxHashSet<ValueId>)>,
+    destinations: BTreeMap<&'a str, FxHashSet<ValueId>>,
     graph_units: usize,
     graph_limit: usize,
 }
@@ -178,6 +180,15 @@ impl<'a> Plan<'a> {
         }
     }
 
+    /// Held values that share storage with a generated text destination.
+    #[must_use]
+    pub fn destinations_in(&self, func: &Func) -> Option<&FxHashSet<ValueId>> {
+        let (subject, _) = self.values.get(&func.name)?;
+        std::ptr::eq(*subject, func)
+            .then(|| self.destinations.get(func.name.as_str()))
+            .flatten()
+    }
+
     /// Conservative graph/set work reservations used and available, not CPU or instructions.
     #[must_use]
     pub const fn graph_work(&self) -> (usize, usize) {
@@ -278,12 +289,16 @@ impl<'a> Plan<'a> {
                         invalid.insert(func.name.clone(), Rejection::UnprovedChain);
                     }
                 }
-                frozen.insert(func.name.clone(), (func, analysis.held));
+                frozen.insert(func.name.as_str(), (func, analysis));
             }
             if invalid.is_empty() {
                 // This exact completed analysis proves callers and returns and
                 // becomes the render plan; freezing does not rerun the proof.
-                self.values = frozen;
+                self.destinations = destinations::select(&self, &frozen);
+                self.values = frozen
+                    .into_iter()
+                    .map(|(name, (func, analysis))| (name.to_owned(), (func, analysis.held)))
+                    .collect();
                 self.graph_units = graph.charged;
                 return self;
             }

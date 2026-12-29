@@ -21,8 +21,10 @@ unchanged (`compiler/core/src/hir/lower/json.rs`):
 - a reference that may be `null` writes `null`; absent or `undefined` members
   are omitted, and an `undefined` array element writes `null`.
 
-Each concatenation becomes an append in place, so the output is one string,
-written once.
+The writers pass their destination through the nested calls. Native writes
+into the result in place. The JVM starts with a compact builder, retains
+whole large string parts as the output grows, and joins the parts when an
+ordinary string is needed.
 
 **What the type leaves open is asked of the value.** An erased value (`any`,
 `unknown`, a union of unlike members) and a recursive type are written by a

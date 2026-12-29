@@ -31,6 +31,8 @@ use crate::Emitted;
 pub const NORMALIZE: &str = "nts/rt/NtsNormalize";
 /// NFKC, NFKD and a form chosen at run time, over both tables.
 pub const NORMALIZE_COMPAT: &str = "nts/rt/NtsNormalizeCompat";
+/// Exact string assembly and the text builders that use it.
+const TEXT: &str = "nts/rt/NtsText";
 pub(crate) const JSON_QUOTE: &str = "nts/rt/NtsJsonQuote";
 
 /// The classes of each group, by binary name; a nested class (`Outer$Inner`)
@@ -96,11 +98,19 @@ pub fn normalization(emitted: &Emitted) -> Normalization {
     RuntimeFeatures::of(emitted).normalization
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JsonRuntime {
+    None,
+    Builder,
+    /// The quote helper links the builder through an overload's signature.
+    Quote,
+}
+
 struct RuntimeFeatures {
     normalization: Normalization,
     regexp_set: bool,
     regexp_scratch: bool,
-    json_quote: bool,
+    json: JsonRuntime,
 }
 
 impl RuntimeFeatures {
@@ -109,7 +119,7 @@ impl RuntimeFeatures {
             normalization: Normalization::None,
             regexp_set: false,
             regexp_scratch: false,
-            json_quote: false,
+            json: JsonRuntime::None,
         };
         for class in &emitted.classes {
             let references = nts_jvm_emitter::read::class_references(&class.bytes)
@@ -127,7 +137,8 @@ impl RuntimeFeatures {
             NORMALIZE => self.normalization = self.normalization.max(Normalization::Canonical),
             crate::regexp::SET => self.regexp_set = true,
             crate::regexp::SCRATCH => self.regexp_scratch = true,
-            JSON_QUOTE => self.json_quote = true,
+            JSON_QUOTE => self.json = JsonRuntime::Quote,
+            crate::builder::TEXT_BUILDER => self.json = self.json.max(JsonRuntime::Builder),
             _ => {}
         }
     }
@@ -139,7 +150,8 @@ impl RuntimeFeatures {
         match entry.strip_suffix(".class") {
             Some(crate::regexp::SET) => self.regexp_set,
             Some(crate::regexp::SCRATCH) => self.regexp_scratch,
-            Some(JSON_QUOTE) => self.json_quote,
+            Some(TEXT | crate::builder::TEXT_BUILDER) => self.json != JsonRuntime::None,
+            Some(JSON_QUOTE) => self.json == JsonRuntime::Quote,
             _ => entry_group(entry) <= self.normalization,
         }
     }

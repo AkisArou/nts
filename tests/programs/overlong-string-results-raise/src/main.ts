@@ -466,7 +466,8 @@ export function refusedInAnInnerTry(over: boolean): string {
 export function stringified(over: boolean): string {
   const part = over ? halfPlusTwo() : units(3);
   try {
-    return String(JSON.stringify([part, part]).length);
+    const text = JSON.stringify([part, part]);
+    return text.endsWith('"]') ? String(text.length) : "missing closing quote or bracket";
   } catch (error) {
     return describe(error);
   }

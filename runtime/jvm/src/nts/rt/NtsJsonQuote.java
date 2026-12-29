@@ -41,6 +41,34 @@ public final class NtsJsonQuote {
         return appendEscaped(new StringBuilder(out.length() + size).append(out), value, first).toString();
     }
 
+    public static NtsText.Builder appendWithin(NtsText.Builder out, String value, int limit) {
+        if (out == null) {
+            return null;
+        }
+        int room = limit - out.length();
+        int size = value.length();
+        if (size > room - 2) {
+            return null;
+        }
+        int first = firstEscape(value, 0);
+        if (first == size) {
+            return out.append("\"").append(value).append("\"");
+        }
+        if (5L * (size - first) + size + 2 > room && quotedLength(value, first, room) < 0) {
+            return null;
+        }
+        out.shortWrite().append('"');
+        int plain = 0;
+        for (int at = first; at < size; at = firstEscape(value, plain)) {
+            out.appendSpan(value, plain, at);
+            appendEscape(out.shortWrite(), value.charAt(at));
+            plain = at + 1;
+        }
+        out.appendSpan(value, plain, size);
+        out.shortWrite().append('"');
+        return out;
+    }
+
     private static int firstEscape(String value, int position) {
         int size = value.length();
         for (int at = position; at < size; at++) {
@@ -77,21 +105,24 @@ public final class NtsJsonQuote {
         int size = value.length();
         for (int at = first; at < size; at = firstEscape(value, plain)) {
             out.append(value, plain, at);
-            char unit = value.charAt(at);
-            char escaped = shortEscape(unit);
-            out.append('\\');
-            if (escaped != 0) {
-                out.append(escaped);
-            } else {
-                out.append('u')
-                        .append(HEX.charAt(unit >>> 12))
-                        .append(HEX.charAt((unit >>> 8) & 15))
-                        .append(HEX.charAt((unit >>> 4) & 15))
-                        .append(HEX.charAt(unit & 15));
-            }
+            appendEscape(out, value.charAt(at));
             plain = at + 1;
         }
         return out.append(value, plain, size).append('"');
+    }
+
+    private static void appendEscape(StringBuilder out, char unit) {
+        char escaped = shortEscape(unit);
+        out.append('\\');
+        if (escaped != 0) {
+            out.append(escaped);
+        } else {
+            out.append('u')
+                    .append(HEX.charAt(unit >>> 12))
+                    .append(HEX.charAt((unit >>> 8) & 15))
+                    .append(HEX.charAt((unit >>> 4) & 15))
+                    .append(HEX.charAt(unit & 15));
+        }
     }
 
     private static char shortEscape(char unit) {

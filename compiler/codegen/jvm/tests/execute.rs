@@ -431,6 +431,80 @@ fn growth_follows_container_elements_and_concrete_receivers() {
 }
 
 #[test]
+fn json_writer_materializes_only_after_its_last_append() {
+    let Some((answer, classes)) = run_project(
+        &repository().join("tests/programs/overlong-string-results-raise"),
+        "json-observed",
+        "System.out.println(nts.gen.Program.stringified(false));",
+    ) else {
+        return;
+    };
+    assert_eq!(answer, "13\n");
+    assert!(uses_text_destination(&classes));
+
+    assert_json_observation_control(
+        "json-observed-before-append",
+        r#"return (ends ? 100 : 0) + (text + "!").length;"#,
+    );
+    assert_json_observation_control(
+        "json-observed-twice",
+        r#"return (ends ? 100 : 0) + (text.startsWith("[") ? 1 : 0);"#,
+    );
+}
+
+fn uses_text_destination(classes: &[Vec<u8>]) -> bool {
+    classes.iter().any(|bytes| {
+        nts_jvm_emitter::read::class_references(bytes)
+            .unwrap()
+            .iter()
+            .any(|class| class == "nts/rt/NtsText$Builder")
+    })
+}
+
+fn assert_json_observation_control(name: &str, body: &str) {
+    let project = crate::scratch::StdScratchDir::in_std_target(name);
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
+    )
+    .unwrap();
+    let source = project.join("case.ts");
+    std::fs::write(
+        &source,
+        format!(
+            r#"export function probe(value: string): number {{
+                 const text = JSON.stringify([value, value]);
+                 const ends = text.endsWith("]");
+                 {body}
+             }}"#
+        ),
+    )
+    .unwrap();
+    let (answer, classes) = run_project(
+        &project,
+        name,
+        r#"System.out.println((int) nts.gen.Program.probe("x"));"#,
+    )
+    .expect("the same JDK ran the positive case");
+    assert!(!uses_text_destination(&classes), "{name}");
+    let node = std::process::Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            "const {probe} = await import(process.argv[1]); console.log(probe('x'));",
+        ])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        node.status.success(),
+        "{}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    assert_eq!(answer.as_bytes(), node.stdout, "{name}");
+}
+
+#[test]
 fn mixed_array_helpers_keep_operand_types_and_element_identity() {
     let project = crate::scratch::StdScratchDir::in_std_target("mixed-array-helpers");
     std::fs::write(

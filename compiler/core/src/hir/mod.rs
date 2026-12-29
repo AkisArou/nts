@@ -1132,6 +1132,8 @@ pub enum ParamShape {
     /// `x: T = expr`. A compiled call supplies the initializer, or undefined
     /// where the callable owns its parameter environment and evaluates it.
     Defaulted,
+    /// The unpublished text argument of a compiler-generated JSON writer.
+    TextDestination,
 }
 
 /// One operation.
@@ -9141,7 +9143,10 @@ fn forward_identities(program: &mut Program, roots: reachable::Roots<'_>) -> (us
                 .ops
                 .iter()
                 .all(|op| matches!(func.value(*op).kind, OpKind::Param(_)))
-                && param.shape == ParamShape::Ordinary
+                && matches!(
+                    param.shape,
+                    ParamShape::Ordinary | ParamShape::TextDestination
+                )
                 && param.ty == func.return_type)
                 .then(|| (func.name.clone(), at as usize))
         })

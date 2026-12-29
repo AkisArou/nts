@@ -30,7 +30,7 @@ use nts_core::hir::{
 use nts_diagnostics::Diagnostic;
 use nts_jvm_emitter::code::{Code, Label};
 use nts_jvm_emitter::{Body, Compare, Kind, Pool, VType};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types;
 
@@ -436,7 +436,11 @@ struct Held {
 /// loaded as one representation and stored as another is not a wrong number --
 /// it is a frame the verifier rejects, and it took five separate sites tonight
 /// to learn that once.
-fn held_differently(plans: &Held, value: ValueId) -> Option<nts_jvm_emitter::VType> {
+fn held_differently(
+    plans: &Held,
+    destinations: Option<&FxHashSet<ValueId>>,
+    value: ValueId,
+) -> Option<nts_jvm_emitter::VType> {
     // `fuse` first: its values are declared `Erased` and held as a `double`,
     // and `unbox` would otherwise claim the same declaration for a reference.
     plans
@@ -445,7 +449,7 @@ fn held_differently(plans: &Held, value: ValueId) -> Option<nts_jvm_emitter::VTy
         .then_some(nts_jvm_emitter::VType::Double)
         .or_else(|| crate::unbox::held_as(&plans.unboxed, value))
         .or_else(|| crate::intcall::held_as(&plans.narrowed, value))
-        .or_else(|| crate::builder::held_as(&plans.accumulated, value))
+        .or_else(|| crate::builder::held_as(&plans.accumulated, destinations, value))
         .or_else(|| crate::closures::held_as(&plans.joined, value))
         .or_else(|| {
             plans
@@ -630,7 +634,7 @@ impl<'a> Emitter<'a> {
             }
             let held = slot_strings
                 .and_then(|body| body.held(value))
-                .or_else(|| held_differently(&plans, value));
+                .or_else(|| held_differently(&plans, program.strings.destinations(func), value));
             let Some(vtype) = held.or_else(|| {
                 types::vtype(
                     types::Shape::packaged(program, package).value(func, value),
@@ -702,7 +706,11 @@ impl<'a> Emitter<'a> {
         // Asked once, so `ops` and `block` cannot disagree about it; see
         // `builder::char_code_appends` for what happened when they did.
         let char_codes = crate::builder::char_code_appends(func, &uses, |value| {
-            plans.accumulated.contains(&value)
+            (plans.accumulated.contains(&value)
+                && !program
+                    .strings
+                    .destinations(func)
+                    .is_some_and(|held| held.contains(&value)))
                 || slot_strings.is_some_and(|body| body.loads.contains(&value))
         });
 
@@ -902,12 +910,12 @@ impl<'a> Emitter<'a> {
         value: ValueId,
     ) -> Result<(), Diagnostic> {
         self.load_held(code, pool, value)?;
-        if self.accumulated.contains(&value) {
+        if let Some(carrier) = self.carrier(value) {
             let origin = self.func.values[value.0 as usize].origin.clone();
             code.invoke_virtual(
                 &origin,
                 pool,
-                crate::builder::BUILDER,
+                carrier.class(),
                 "toString",
                 "()Ljava/lang/String;",
             );
@@ -999,7 +1007,13 @@ pub fn signature(package: &str, program: &JvmProgram<'_>, func: &Func) -> Option
     let mut params = Vec::new();
     for (index, param) in func.params.iter().enumerate() {
         if program.strings.parameter(func) == Some(index) {
-            params.push(crate::builder::DESCRIPTOR.to_owned());
+            params.push(
+                program
+                    .strings
+                    .parameter_carrier(func)?
+                    .descriptor()
+                    .to_owned(),
+            );
         } else {
             params.extend(crate::optional::parameters(
                 shape.parameter(func, index),
@@ -1013,8 +1027,8 @@ pub fn signature(package: &str, program: &JvmProgram<'_>, func: &Func) -> Option
     let borrowed: Vec<&str> = params.iter().map(String::as_str).collect();
     Some(nts_jvm_emitter::descriptor::method(
         &borrowed,
-        &if program.strings.parameter(func).is_some() {
-            crate::builder::DESCRIPTOR.to_owned()
+        &if let Some(carrier) = program.strings.parameter_carrier(func) {
+            carrier.descriptor().to_owned()
         } else {
             types::return_descriptor(shape.returned(func), &func.return_type)?
         },

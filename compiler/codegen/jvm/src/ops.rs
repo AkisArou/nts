@@ -5787,8 +5787,8 @@ impl Emitter<'_> {
     ) -> Result<(), Diagnostic> {
         let owner = if self.holds_slot_string(value) {
             crate::builder::slots::CLASS
-        } else if self.accumulated.contains(&value) {
-            crate::builder::BUILDER
+        } else if let Some(carrier) = self.carrier(value) {
+            carrier.class()
         } else {
             types::STRING
         };
@@ -5940,8 +5940,8 @@ impl Emitter<'_> {
                 // *from* the seed rather than appending the seed afterwards
                 // keeps the empty case, which is every case this has seen, to a
                 // bare `new`.
-                if self.accumulated.contains(&value) {
-                    code.new_object(origin, pool, crate::builder::BUILDER);
+                if let Some(carrier) = self.carrier(value) {
+                    code.new_object(origin, pool, carrier.class());
                     code.dup(origin);
                     if text.is_empty() {
                         // **A capacity was priced here and refused.** Java's
@@ -5968,13 +5968,13 @@ impl Emitter<'_> {
                         // the middle end knowing what the accumulator is built
                         // out of. If that ever exists, this is worth 19% of
                         // `node-utf8`'s allocation.
-                        code.invoke_special(origin, pool, crate::builder::BUILDER, "<init>", "()V");
+                        code.invoke_special(origin, pool, carrier.class(), "<init>", "()V");
                     } else {
                         code.const_text(origin, pool, text);
                         code.invoke_special(
                             origin,
                             pool,
-                            crate::builder::BUILDER,
+                            carrier.class(),
                             "<init>",
                             "(Ljava/lang/String;)V",
                         );
@@ -6025,8 +6025,8 @@ impl Emitter<'_> {
                     self.push_as(code, pool, *index, Kind::Int, origin)?;
                     let owner = if slot {
                         crate::builder::slots::CLASS
-                    } else if accumulated {
-                        crate::builder::BUILDER
+                    } else if let Some(carrier) = self.carrier(*string) {
+                        carrier.class()
                     } else {
                         types::STRING
                     };
@@ -6460,6 +6460,11 @@ impl Emitter<'_> {
                 // A successful append returns the same builder or slot carrier.
                 // A carrier stays in its field or module binding throughout.
                 let slot = self.slot_load(lhs);
+                if self.carrier(lhs) == Some(crate::builder::Carrier::Segmented) {
+                    return self
+                        .append_text(code, pool, lhs, rhs, within, &origin)
+                        .map(Some);
+                }
                 if self.accumulated.contains(&lhs) || slot {
                     // `out += String.fromCharCode(c)` builds a one-character
                     // string, appends it, and drops it. Where nothing else
@@ -8717,6 +8722,41 @@ impl Emitter<'_> {
         )
     }
 
+    fn append_text(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        out: ValueId,
+        part: ValueId,
+        within: bool,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        let owner = crate::builder::TEXT_BUILDER;
+        self.load_held(code, pool, out)?;
+        self.load(code, pool, part)?;
+        if within {
+            self.within_on(
+                code,
+                pool,
+                origin,
+                (
+                    owner,
+                    "appendWithin",
+                    "(Lnts/rt/NtsText$Builder;Ljava/lang/String;I)Lnts/rt/NtsText$Builder;",
+                ),
+            );
+        } else {
+            code.invoke_virtual(
+                origin,
+                pool,
+                owner,
+                "append",
+                "(Ljava/lang/String;)Lnts/rt/NtsText$Builder;",
+            );
+        }
+        Ok(Placed::OnStack)
+    }
+
     fn append_json_quoted(
         &mut self,
         code: &mut Code,
@@ -8725,16 +8765,18 @@ impl Emitter<'_> {
         input: ValueId,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<Placed, Diagnostic> {
-        let (form, descriptor) = if self.accumulated.contains(&out) {
-            self.load_held(code, pool, out)?;
-            (
+        let (form, descriptor) = match self.carrier(out) {
+            Some(crate::builder::Carrier::Segmented) => (
+                "appendWithin",
+                "(Lnts/rt/NtsText$Builder;Ljava/lang/String;I)Lnts/rt/NtsText$Builder;",
+            ),
+            Some(crate::builder::Carrier::Flat) => (
                 "appendWithin",
                 "(Ljava/lang/StringBuilder;Ljava/lang/String;I)Ljava/lang/StringBuilder;",
-            )
-        } else {
-            self.load(code, pool, out)?;
-            ("concatWithin", STRING_STRING_LIMIT_TO_STRING)
+            ),
+            None => ("concatWithin", STRING_STRING_LIMIT_TO_STRING),
         };
+        self.load_reference(code, pool, out)?;
         self.load(code, pool, input)?;
         self.within_on(
             code,

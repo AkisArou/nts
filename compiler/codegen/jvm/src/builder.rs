@@ -15,15 +15,47 @@ pub(crate) mod slots;
 #[must_use]
 pub(crate) fn held_as(
     accumulated: &FxHashSet<ValueId>,
+    destinations: Option<&FxHashSet<ValueId>>,
     value: ValueId,
 ) -> Option<nts_jvm_emitter::VType> {
     accumulated
         .contains(&value)
-        .then(|| nts_jvm_emitter::VType::Object(BUILDER.to_owned()))
+        .then(|| nts_jvm_emitter::VType::Object(carrier(destinations, value).class().to_owned()))
 }
 
 /// The class a string accumulator is held in.
 pub(crate) const BUILDER: &str = "java/lang/StringBuilder";
+pub(crate) const TEXT_BUILDER: &str = "nts/rt/NtsText$Builder";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Carrier {
+    Flat,
+    Segmented,
+}
+
+impl Carrier {
+    pub(crate) const fn class(self) -> &'static str {
+        match self {
+            Self::Flat => BUILDER,
+            Self::Segmented => TEXT_BUILDER,
+        }
+    }
+
+    pub(crate) const fn descriptor(self) -> &'static str {
+        match self {
+            Self::Flat => "Ljava/lang/StringBuilder;",
+            Self::Segmented => "Lnts/rt/NtsText$Builder;",
+        }
+    }
+}
+
+fn carrier(destinations: Option<&FxHashSet<ValueId>>, value: ValueId) -> Carrier {
+    if destinations.is_some_and(|values| values.contains(&value)) {
+        Carrier::Segmented
+    } else {
+        Carrier::Flat
+    }
+}
 
 /// One physical mode, selected before any method descriptor is written.
 #[derive(Debug)]
@@ -65,9 +97,31 @@ impl<'a> Plan<'a> {
             }),
         }
     }
-}
 
-pub(crate) const DESCRIPTOR: &str = "Ljava/lang/StringBuilder;";
+    pub(crate) fn destinations(&self, func: &Func) -> Option<&FxHashSet<ValueId>> {
+        match self {
+            Self::Legacy => None,
+            Self::Shared(proof) => proof.destinations_in(func),
+        }
+    }
+
+    pub(crate) fn parameter_carrier(&self, func: &Func) -> Option<Carrier> {
+        let slot = self.parameter(func)?;
+        Some(match self.destinations(func) {
+            Some(values)
+                if func
+                    .parameter_values()?
+                    .get(slot)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|value| values.contains(&value)) =>
+            {
+                Carrier::Segmented
+            }
+            _ => Carrier::Flat,
+        })
+    }
+}
 
 /// The same carrier slot defines both a descriptor and its initial frame local.
 pub(crate) fn parameter_type(
@@ -76,13 +130,20 @@ pub(crate) fn parameter_type(
     index: usize,
 ) -> Option<nts_jvm_emitter::VType> {
     if shape.program.strings.parameter(func) == Some(index) {
-        Some(nts_jvm_emitter::VType::Object(BUILDER.to_owned()))
+        let held = shape.program.strings.parameter_carrier(func)?;
+        Some(nts_jvm_emitter::VType::Object(held.class().to_owned()))
     } else {
         crate::types::vtype(shape, &func.params.get(index)?.ty)
     }
 }
 
 impl crate::body::Emitter<'_> {
+    pub(crate) fn carrier(&self, value: ValueId) -> Option<Carrier> {
+        self.accumulated
+            .contains(&value)
+            .then(|| carrier(self.program.strings.destinations(self.func), value))
+    }
+
     /// Transfer the exact admitted carrier; other arguments keep their normal ABI.
     pub(crate) fn string_argument(
         &self,
