@@ -11,6 +11,7 @@
  * observes a timer -- a timer's effect reaches a program only through a
  * promise its callback settles, and `new Promise` is not implemented.
  */
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -182,16 +183,32 @@ static void timers_give_their_callbacks_back(void) {
   }
 }
 
-/* Every platform treats a negative or absent delay as zero, and `setTimeout`
- * specifies it. Written so that NaN takes the same branch. */
-static void a_negative_delay_is_zero(void) {
+/* `setTimeout` reads anything under a millisecond as one, as node does, so a
+ * timer asked for 1 and one asked for 0 after it fire in that order. */
+static void a_delay_under_one_is_one(void) {
+  reset();
+  Closure *one = closure("one");
+  Closure *none = closure("none");
+  Closure *neither = closure("neither");
+  nts_set_timeout((NtsHeader *)one, 0, 1.0, false);
+  nts_set_timeout((NtsHeader *)none, 0, 0.0, false);
+  nts_set_timeout((NtsHeader *)neither, 0, NAN, false);
+  nts_test_host_run(64);
+  expect("a delay under one millisecond is one", "one -> none -> neither");
+  nts_release((NtsHeader *)one);
+  nts_release((NtsHeader *)none);
+  nts_release((NtsHeader *)neither);
+}
+
+/* A negative delay is as soon as possible. */
+static void a_negative_delay_is_soon(void) {
   reset();
   Closure *negative = closure("negative");
   Closure *later = closure("later");
   nts_set_timeout((NtsHeader *)negative, 0, -100.0, false);
   nts_set_timeout((NtsHeader *)later, 0, 5.0, false);
   nts_test_host_run(64);
-  expect("a negative delay is zero rather than never", "negative -> later");
+  expect("a negative delay is soon rather than never", "negative -> later");
   nts_release((NtsHeader *)negative);
   nts_release((NtsHeader *)later);
 }
@@ -271,7 +288,8 @@ int main(void) {
   clearing_an_unknown_id_is_a_no_op();
   a_cleared_timer_does_not_fire();
   an_interval_repeats_until_cleared();
-  a_negative_delay_is_zero();
+  a_delay_under_one_is_one();
+  a_negative_delay_is_soon();
   timers_give_their_callbacks_back();
   if (failures) {
     printf("%d failure(s)\n", failures);

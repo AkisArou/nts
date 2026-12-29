@@ -81,10 +81,20 @@ void nts_enqueue_job(NtsHeader *callback, double slot) {
   nts_enqueue_microtask(nts_callback_task(callback, slot, false));
 }
 
+/* The delay `setTimeout` and `setInterval` ask a host for, by node's rule: one
+ * millisecond for anything under it, `NaN` included, and for anything past
+ * 2^31 - 1. So timers asked for 1 and then 0 fire in that order.
+ *
+ * Here and not in `nts_delay`, which every other caller of the host also goes
+ * through and whose zero they may mean. */
+static double nts_timeout_delay(double delay_ms) {
+  return delay_ms >= 1.0 && delay_ms <= 2147483647.0 ? delay_ms : 1.0;
+}
+
 double nts_set_timeout(NtsHeader *callback, double slot, double delay_ms,
                        bool repeating) {
   return (double)nts_post_delayed(nts_callback_task(callback, slot, repeating),
-                                  delay_ms, repeating);
+                                  nts_timeout_delay(delay_ms), repeating);
 }
 
 void nts_clear_timeout(double id) {

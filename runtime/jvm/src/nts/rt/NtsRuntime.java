@@ -302,7 +302,7 @@ public final class NtsRuntime {
      * useful.
      */
     public static double setTimeout(NtsCallback callback, double slot, double delayMs, boolean repeating) {
-        return NtsEnv.postDelayed(NtsEnv.current(), callback, delayMs, repeating);
+        return NtsEnv.postDelayed(NtsEnv.current(), callback, NtsEnv.timeoutDelay(delayMs), repeating);
     }
     /** A closure as a microtask; see {@code nts_enqueue_job}. */
     public static void enqueueJob(NtsResumable job, double slot) {

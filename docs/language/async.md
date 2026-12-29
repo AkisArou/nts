@@ -182,12 +182,11 @@ C, LLVM and the JVM, and designed for Wasm.
   Either clearing function accepts a `Timeout` from either scheduling
   function. The Node source provider owns timer policy, including reference
   state and refresh, and drives its duration queues with one host timer.
-- **The numeric timer delay**, on native targets and the JVM, is truncated to whole
-  milliseconds, with `NaN` or a negative read as 0 and a cap at 2^53, by one
-  rule in the runtime (`nts_delay`) rather than in each host. There is no
-  floor of 1 ms, so `setTimeout(a, 1); setTimeout(b, 0)` runs `b` first, where
-  node runs `a` first; node's rule is decided for native
-  ([Decisions](#decisions)). Wasm, by design, hands the delay
+- **The numeric timer delay**, on native targets and the JVM, is node's: under
+  1 ms, `NaN` or past 2^31 - 1 is read as 1, so `setTimeout(a, 1);
+  setTimeout(b, 0)` runs `a` first (`nts_set_timeout`). The runtime truncates
+  what every host is given to whole milliseconds, by one rule (`nts_delay`)
+  rather than in each host. Wasm, by design, hands the delay
   to the JavaScript host, and Chromium applies HTML's rule.
 - **Equal deadlines** fire in the order the timers were created.
 - **Refused:** a timer that forwards arguments to its callback
@@ -258,7 +257,7 @@ decided to check every entry from a thread it does not own
 - **Native `setTimeout` clamps its delay as node does,** and browsers and
   Chromium as HTML does; a two-arm fixture pins both (C-6; 10-28,
   [log](../records/notebooks/decisions-log.md#memory-concurrency-and-interop-10-28)).
-  Not built.
+  Built for native and the JVM (`tests/programs/a-timer-delay-under-one`).
 - **Generators, the iteration protocol and `using`** get the full protocol,
   built in phase 3 (L16; 10-28,
   [log](../records/notebooks/decisions-log.md#language-10-28)).

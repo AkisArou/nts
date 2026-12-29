@@ -293,6 +293,15 @@ public final class NtsEnv {
         return milliseconds > 9007199254740991.0 ? 9007199254740991.0 : Math.floor(milliseconds);
     }
 
+    /**
+     * The delay {@code setTimeout} and {@code setInterval} ask for, by node's
+     * rule: one millisecond for anything under it, NaN included, and for
+     * anything past 2^31 - 1.
+     */
+    static double timeoutDelay(double milliseconds) {
+        return milliseconds >= 1.0 && milliseconds <= 2147483647.0 ? milliseconds : 1.0;
+    }
+
     public static double postDelayed(NtsEnv env, NtsCallback callback, double ms, boolean repeating) {
         if (env.nextId > 9007199254740991.0) { throw new NtsRefusal("timer id space exhausted"); }
         if (env.size == env.heap.length) {
