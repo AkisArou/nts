@@ -652,7 +652,7 @@ test("a run's wait in its own line says why it waits as its line decides it now,
   const inSlice=()=>group,live=()=>true;
   // The line's own figures beside the machine's: available memory and the landing's kept headroom.
   const seen=(available:number,kept=0)=>():AdmissionObservation=>({availableBytes:tenth(available),memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,
-    landingPeaks:{whole:0,legacy:0,wholeBytes:0,legacyBytes:0},landingProtectionBytes:tenth(kept),growth:startedGrowth(own,{cgroupCharge:()=>0,processCharge:()=>0},live)});
+    landingPeaks:{whole:0,legacy:0,wholeBytes:0,legacyBytes:0},landingProtectionBytes:tenth(kept),growth:startedGrowth(own,{cgroupCharge:()=>0,processCharge:()=>0,wallNow:()=>0},live)});
   assert.equal(runLineWait(own,group,seen(182),inSlice,live),null,"nothing waits");
   const leave=enterLine(own,{id:"native-counts",rank:"culprit-search",arrived:1,...me,what:`native-counts of ${gate}`});
   writeStarted(own,gateRunEntry(entry,steps(158),null,{}));

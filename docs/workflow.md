@@ -4935,6 +4935,12 @@ death; an absent timestamp remains explicit after forced termination.
   2027-01-05: ending it sets `CADENCE = STEADY_CADENCE`
   ([log](records/notebooks/decisions-log.md#cores-run-on-a-six-hour-cadence-during-the-sprint-12-29)).
 
+- **A long run's own holding bounds its growth** (12-29). A started job that
+  has run an hour counts at most the most it has held in this run, plus half,
+  less what it holds now; its key's peak decides before that. Counting the
+  largest growth whole and the others' at a share waits for eviction
+  ([log](records/notebooks/decisions-log.md#a-long-runs-own-holding-bounds-its-growth-12-29)).
+
 - **A core runs the tooling tests its range reaches, and every file once a
   day** (12-29). The core's tooling step held up to 16.6 GiB and 2.6
   CPU-hours on every core, compiler-only changes included. A missed tooling

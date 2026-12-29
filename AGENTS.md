@@ -437,7 +437,9 @@ An oracle test's supplied canonical environment is already sealed with
   registered before the job leaves the line, so two heavy starts never pass
   on one reading. Nothing is reserved or held. A started job's growth still
   to come is its key's measured peak, from its tree's scheduling history
-  (`tooling/gate/step-scheduling.ts`), less what it holds now. A key its tree
+  (`tooling/gate/step-scheduling.ts`), less what it holds now; once it has
+  run an hour, at most the most it has held in this run, plus half, less
+  what it holds now (`OWN_RUN_AGE_MS`, `OWN_RUN_MARGIN`). A key its tree
   never measured takes the largest peak any history on the machine has
   measured for it, and a key no history on the machine has measured counts a
   quarter of what it holds. Run a heavy command of your own

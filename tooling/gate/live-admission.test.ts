@@ -14,7 +14,7 @@ import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, placeOf, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
-  readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
+  readLine, readStarted, recordRunPeak, OWN_RUN_AGE_MS, OWN_RUN_MARGIN, jobAge, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, JOB_ENV, LOG_DIR, STARTED_VERSION, startedGrowth, startedJobCoversProcess, rankGroup, rankParentGroup,
   appendLog, countedGrowth, gib, landingForecast, describeLandingForecast, LANDING_MIN_SAMPLES, LANDING_PEAK_SAMPLES, apportion, gateRunEntry, gateRunWaiting, largestPart, nestedRunForecast, nestedRunForecaster, publishRunGrowth, startedProblem, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type LandingPeaks, type JointAdmission, type StartedJob, type Waiter,
   claimNestedGrowth, effectiveJobGrowth, lineDir, newJobId, parentClaim, SameKeyNesting,
   diskPauseHook, LINE_PARENT_FILE, outermostJob, readDiskPauses, removeLineParent, writeLineParent,
@@ -769,7 +769,7 @@ test("a drained landing step clears even subthreshold growth at once and admits 
   const landing = waiter("next-step", "landing", 1);
   const decide = () => decideStart(landing, [], machine({
     availableBytes: START_FLOOR_BYTES, landingChargeBytes: GiB,
-    growth: startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true),
+    growth: startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => 0 }, () => true),
   }));
   const at = (toCome: number) => ({ ...run, toCome });
   assert.equal(publishRunGrowth(dir, at(24 * MiB), at(96 * MiB), false) !== null, true, "one large sampled change publishes");
@@ -791,6 +791,24 @@ test("everyone behind a head held by growth is held too: the head counts no more
   const observation = machine({ availableBytes: 12 * GiB, landingP90Bytes: 0, growth });
   assert.equal(decideStart(head, [head, behind], observation).start, false);
   assert.equal(decideStart(behind, [behind], observation).start, false, "alone, the lower rank counts at least as much");
+});
+
+test("a job that has run OWN_RUN_AGE_MS counts at most the most it held, plus the margin, less its charge; before that its key's peak", () => {
+  const MiB = 2 ** 20, job = { peakBytes: 6 * GiB, toCome: null, sampledPeak: 1400 * MiB };
+  // bench-session on 12-29: a 6.1 GiB key, 1.4 GiB at most in 3.5 hours, 0.2 GiB now.
+  assert.equal(jobGrowth(job, 200 * MiB, OWN_RUN_AGE_MS - 1), 6 * GiB - 200 * MiB, "young: its key's peak less its charge");
+  assert.equal(jobGrowth(job, 200 * MiB, OWN_RUN_AGE_MS), Math.ceil((1 + OWN_RUN_MARGIN) * 1400 * MiB) - 200 * MiB, "its own run's most, plus the margin");
+  assert.equal(jobGrowth(job, 200 * MiB), 6 * GiB - 200 * MiB, "an age not given is a young job's");
+  // Never above its key's peak less its charge, and never below zero.
+  assert.equal(jobGrowth({ ...job, sampledPeak: 5 * GiB + 512 * MiB }, 5 * GiB, 2 * OWN_RUN_AGE_MS), GiB);
+  assert.equal(jobGrowth({ ...job, sampledPeak: undefined }, 0, 2 * OWN_RUN_AGE_MS), 0, "a long run that never held anything counts nothing more");
+  // Controls: a refuted peak, an unmeasured key and a published figure keep their rules at any age.
+  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null, sampledPeak: 12 * GiB }, 4 * GiB, 2 * OWN_RUN_AGE_MS), 8 * GiB);
+  assert.equal(jobGrowth({ peakBytes: null, toCome: null }, 4 * GiB, 2 * OWN_RUN_AGE_MS), GiB);
+  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: 2 * GiB }, 0, 2 * OWN_RUN_AGE_MS), 2 * GiB);
+  // The register's age is its registration's: since, against the host's wall clock.
+  assert.equal(jobAge({ since: new Date(0).toISOString() }, OWN_RUN_AGE_MS), OWN_RUN_AGE_MS);
+  assert.equal(jobAge({ since: new Date(OWN_RUN_AGE_MS).toISOString() }, 0), 0, "a clock behind the stamp is no age");
 });
 
 test("a started job's growth is its measured peak less its charge; never measured, a quarter of its charge; published, its holder's figure", () => {
@@ -819,6 +837,7 @@ const groupOf = (what: string) => `/jobs/${what.replace(/[^a-z0-9]+/gi, "-")}`;
 const charges = (used: ReadonlyMap<string, number>) => ({
   cgroupCharge: (group: string) => [...used].find(([what]) => groupOf(what) === group)?.[1] ?? 0,
   processCharge: () => 0,
+  wallNow: () => 0,
 });
 
 /** The line in `memory`'s owned directory: the machine as the owned reading says, the started jobs' charges as `used` says. */
@@ -1717,7 +1736,7 @@ test("a started job past its key's peak counts what it has shown it holds, and t
   const core: StartedJob = { version: STARTED_VERSION, id: "core-731beeb08de0", rank: "culprit-search", what: "full check run core-731beeb08de0", key: "full-check-core",
     owner: me, measure: { cgroup: "/fixture/core" }, peakBytes: tenth(135), toCome: null, since: "2026-12-03T21:08:54Z" };
   writeStarted(dir, core);
-  const charge = { cgroupCharge: () => tenth(124), processCharge: () => 0 };
+  const charge = { cgroupCharge: () => tenth(124), processCharge: () => 0, wallNow: () => 0 };
   const observe = () => machine({ availableBytes: tenth(85), growth: startedGrowth(dir, charge, () => true) });
   // Control: within its peak, the key's peak less the charge.
   writeSampledPeak(dir, core.id, tenth(130));
@@ -1737,7 +1756,7 @@ test("a job started again under the same key never inherits its earlier run's mo
   const dir = testScratch(t, "live-admission-sampled-restart");
   const run = (id: string): StartedJob => ({ version: STARTED_VERSION, id, rank: "culprit-search", what: "full check run", key: "full-check-core",
     owner: me, measure: { cgroup: "/fixture/core" }, peakBytes: 10 * GiB, toCome: null, since: new Date().toISOString() });
-  const charge = { cgroupCharge: () => 2 * GiB, processCharge: () => 0 };
+  const charge = { cgroupCharge: () => 2 * GiB, processCharge: () => 0, wallNow: () => 0 };
   writeStarted(dir, run("first"));
   writeSampledPeak(dir, "first", 15 * GiB);
   assert.equal(startedGrowth(dir, charge, () => true)[0]!.bytes, 13 * GiB);
@@ -1875,7 +1894,7 @@ async function replayDecember5(t: TestContext, history: "full-check" | "none") {
   const run: StartedJob = { version: STARTED_VERSION, id: "gate-run", rank: "landing", what: "gate run e01ce058d5eb-1796462948491", key: null,
     owner: me, measure: { cgroup: "/fixture/landing-run" }, peakBytes: null, toCome: DECEMBER_5.runToCome, since: "2026-12-05T09:30:42.429Z" };
   writeStarted(dir, run);
-  const growth = () => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true);
+  const growth = () => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => 0 }, () => true);
   const observe = (at: typeof DECEMBER_5.tooling) => machine({ availableBytes: at.availableBytes, landingChargeBytes: at.landingChargeBytes,
     landingP90Bytes: DECEMBER_5.p90, landingProtectionBytes: DECEMBER_5.protection, growth: growth() });
   const host = hostObservations(env);
@@ -2058,7 +2077,7 @@ test("a started entry's waiting step is a byte count, null or absent; any other 
   writeStarted(dir, { ...entry, waiting: -1 });
   assert.deepEqual(readStarted(dir, () => true), [], "a malformed entry is no started job");
   writeStarted(dir, entry);
-  assert.deepEqual(startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true).map(job => job.bytes), [2 * GiB], "its own line counts its toCome alone");
+  assert.deepEqual(startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => 0 }, () => true).map(job => job.bytes), [2 * GiB], "its own line counts its toCome alone");
 });
 
 // The core run core-1267d9908184-20261220T143046Z at 14:41:36Z (#1728): its
@@ -2074,7 +2093,7 @@ const AT_1441_STEPS = [{ name: "tests", peak: tenth(111), charge: tenth(10) }, {
 const noLanding = (fields: Partial<AdmissionObservation>) => machine({ landingP90Bytes: 0, landingPeaks: logPeaks(0, 0), ...fields });
 const runEntry1267 = (fields: Partial<StartedJob> = {}): StartedJob => ({ version: STARTED_VERSION, id: "core-1267d", rank: "culprit-search", what: RUN_1267, key: null,
   owner: me, measure: { cgroup: "/fixture/core-1267d" }, peakBytes: null, toCome: 0, since: "2026-12-20T14:30:59.488Z", ...fields });
-const lineGrowth = (dir: string) => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true);
+const lineGrowth = (dir: string) => startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0, wallNow: () => 0 }, () => true);
 
 test("the 14:41:36 core-1267d wait names the sibling step it waits behind, by the run's entry as its runner publishes it", t => {
   const dir = testScratch(t, "wait-names-step"), nativeCounts = waiter(`native-counts of ${RUN_1267}`, "culprit-search", 1);

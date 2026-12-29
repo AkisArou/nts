@@ -6824,6 +6824,21 @@ ending the sprint sets it back to `STEADY_CADENCE`. To be reviewed about
 2027-01-05.
 [Workflow](../../workflow.md#decisions)
 
+## A long run's own holding bounds its growth (12-29)
+
+For #1864 the coordinator asked the line to stop holding jobs for forecasts
+that do not come true: a job's key peak is the largest of its runs, and a
+long run that stays far below it kept others waiting with memory free. A
+started job that has run an hour now counts at most the most it has held in
+this run, plus half, less what it holds now. The setting is the one whose
+shortfall in eight days of the line's log stayed inside the start floor (2 of
+457 readings, 2.4 GiB at most); twenty minutes and a quarter more fell short
+at one reading in eight, by up to 10.5 GiB. Counting the largest growth whole
+and the others at half saved the most waiting in the replay but added the
+most moments out of memory, so it waits for eviction. Each start's log now
+records the counted jobs' charges.
+[Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
+
 ## A core runs the tooling tests its range reaches (12-29)
 
 For #1854 the coordinator, with the owner told of the plan and its cost,

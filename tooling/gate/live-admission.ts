@@ -138,6 +138,18 @@ export const LANDING_MIN_SAMPLES = 5;
 export const ADMISSION_POLL_MS = 1000;
 /** What a never-measured job is expected still to take, as a share of what it holds now. */
 export const UNMEASURED_GROWTH = 0.25;
+/**
+ * How long a job runs before its own run, not its key's history, bounds its
+ * growth: from then it counts at most the most it has held in this run, plus
+ * OWN_RUN_MARGIN of that, less what it holds now (`jobGrowth`). Chosen by
+ * replaying 2026-12-22 to 12-29's line log (docs/records/notebooks/
+ * admission-own-run-20261229.md): at 60 minutes and half again, the own-run
+ * figure fell short of what a job went on to take at 2 of 457 readings, by
+ * 2.4 GiB at most, inside the start floor; at 20 or 30 minutes, or a quarter
+ * more, it fell short at 2 to 12% of readings and by up to 10.5 GiB.
+ */
+export const OWN_RUN_AGE_MS = 60 * 60_000;
+export const OWN_RUN_MARGIN = 0.5;
 const WAIT_REPORT_MS = 300_000;
 const LOCK_RETRY_MS = 20;
 export const WAITERS_DIR = "waiters";
@@ -200,6 +212,8 @@ export const enteredAt = (waiter: Waiter): number => waiter.entered ?? waiter.ar
  * a wait says what it waits behind (`describeGrowth`).
  */
 export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number; borrowed?: StartedJob["borrowed"]; part?: GrowthPart; decided?: NestedDecision;
+  /** What it holds now and the most it has held in this run, as its growth read them: the log keeps both, so a replay reads the charges a rule decides on. */
+  chargeBytes?: number; mostBytes?: number;
   /** Its disk pause, while one holds its growth back: `bytes` is then zero and `heldBytes` what it would count. */
   diskPause?: HeldForDisk };
 
@@ -826,17 +840,28 @@ export function jobCharge(measure: JobMeasure, host: Pick<HostObservations, "cgr
 }
 
 /**
- * One started job's growth still to come, with what it holds now. A job
- * whose most held (its sampler's figure, or its charge) passed its key's
- * peak has refuted that peak: it counts as never measured, and never less
- * than what it has already shown it holds.
+ * One started job's growth still to come, with what it holds now and how
+ * long it has run. A job whose most held (its sampler's figure, or its
+ * charge) passed its key's peak has refuted that peak: it counts as never
+ * measured, and never less than what it has already shown it holds. Below
+ * its key's peak, a job that has run OWN_RUN_AGE_MS counts at most the most
+ * it has held, plus OWN_RUN_MARGIN of that, less its charge: a key's peak is
+ * the largest of its runs, and a long run that has stayed far below it is
+ * evidence of its own (bench-session counted 5.9 GiB to come on 12-29 after
+ * holding 1.4 GiB at most in 3.5 hours). A gate run publishes its own figure.
  */
-export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sampledPeak">, charge: number): number {
+export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome" | "sampledPeak">, charge: number, ageMs = 0): number {
   if (job.toCome !== null) return job.toCome;
   const held = Math.max(charge, job.sampledPeak ?? 0);
-  if (job.peakBytes !== null && held <= job.peakBytes) return Math.max(0, job.peakBytes - charge);
+  if (job.peakBytes !== null && held <= job.peakBytes) {
+    const byKey = Math.max(0, job.peakBytes - charge);
+    return ageMs < OWN_RUN_AGE_MS ? byKey : Math.min(byKey, Math.max(0, Math.ceil((1 + OWN_RUN_MARGIN) * held) - charge));
+  }
   return Math.max(held - charge, Math.ceil(UNMEASURED_GROWTH * charge));
 }
+
+/** How long a started job has run at `now` (wall milliseconds), from its registration. */
+export const jobAge = (job: Pick<StartedJob, "since">, now: number) => Math.max(0, now - Date.parse(job.since));
 
 const nestedDirectory = (dir: string, parent: string) => join(dir, STARTED_DIR, `${parent}.children`);
 /**
@@ -914,9 +939,9 @@ function nestedRemaining(children: readonly NestedChild[], host: Pick<HostObserv
 }
 
 /** Children spend a single pool of unused growth. Only the excess is new growth. */
-export function effectiveJobGrowth(dir: string, job: StartedJob, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
+export function effectiveJobGrowth(dir: string, job: StartedJob, host: Pick<HostObservations, "cgroupCharge" | "processCharge" | "wallNow">,
   charge: number): { bytes: number; excess: number } {
-  const own = jobGrowth(job, charge);
+  const own = jobGrowth(job, charge, jobAge(job, host.wallNow()));
   const children = nestedRemaining(nestedChildren(dir, job), host);
   return { bytes: Math.max(own, children), excess: Math.max(0, children - own) };
 }
@@ -1114,13 +1139,13 @@ export function nestedRunForecaster(peakBytes: number | null): (inner: Parameter
  * cannot be read counts its whole peak; a job its disk pause holds back
  * counts none (`pauseForDisk`).
  */
-export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
+export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupCharge" | "processCharge" | "wallNow">,
   isAlive: (owner: ProcessIdentity) => boolean = alive): AdmittedGrowth[] {
   return readStarted(dir, isAlive).map(job => {
     const charge = measuredCharge(job.measure, host);
     const part = largestPart(job.parts);
     const bytes = effectiveJobGrowth(dir, job, host, charge).bytes, pause = readDiskPauses(dir, job.id, isAlive)[0];
-    return { id: job.id, what: job.what, rank: job.rank, bytes: pause ? 0 : bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
+    return { id: job.id, what: job.what, rank: job.rank, bytes: pause ? 0 : bytes, chargeBytes: charge, mostBytes: Math.max(charge, job.sampledPeak ?? 0), ...(job.borrowed ? { borrowed: job.borrowed } : {}),
       ...(part ? { part } : {}), ...(job.decided ? { decided: job.decided } : {}),
       ...(pause ? { diskPause: { what: pause.what, since: pause.since, heldBytes: bytes } } : {}) };
   });
@@ -1523,6 +1548,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
           log_peaks: { whole: decision.landing.peaks.whole, legacy: decision.landing.peaks.legacy, whole_bytes: decision.landing.peaks.wholeBytes, legacy_bytes: decision.landing.peaks.legacyBytes },
           eligible_peaks: decision.landing.eligiblePeaks } } : {}),
         growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes, ...(job.borrowed ? { borrowed: job.borrowed } : {}),
+          ...(job.chargeBytes === undefined ? {} : { charge_bytes: job.chargeBytes }), ...(job.mostBytes === undefined ? {} : { most_bytes: job.mostBytes }),
           ...(job.part ? { part: job.part } : {}), ...(job.decided ? { decided: job.decided } : {}) })),
         available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
         landing_p90_bytes: observation.landingP90Bytes, landing_protection_bytes: observation.landingProtectionBytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}),
