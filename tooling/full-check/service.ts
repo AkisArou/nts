@@ -36,6 +36,7 @@ import { pruneNodeCompileCache } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountInput, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { aim, aimedAt, rejudge, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, subjectWasUnmeasured, type CountInstrument, type CountProbeIdentity, type GreenBoundary, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
+import {isToolingTest} from "../gate/tooling-discovery.ts";
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, onFirstParent, recordedRevertSpan, RevertExecutionError, revertedBy, revertsIn, type RevertSpan } from "./git.ts";
 import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, interopUnmeasuredSubjects, measurementResult, measurementUnit, newMeasurement, pinnedGate, readBlockerFailures, readFailureIdentities, readSummary, readUnmeasuredSubjects, RUN_LIFECYCLE_FLOOR_S, SUBJECT_IDENTITY_STEPS, withBlockerSubjects,
@@ -58,7 +59,7 @@ import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, legacyMeasurementUnits, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, type ToolingCoverage, type SearchTip, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -88,6 +89,8 @@ export type Effects = {
   reaches: (base: string, tip: string, steps: string[]) => boolean;
   /** What each of `commits` (first parents after `base`, up to `tip`) reaches by its own change (rangeReachEach). */
   reachEach: (base: string, tip: string, commits: string[]) => Reach[];
+  /** The tooling test files the changes from `base` to `tip` reach by the landing's selection (rangeToolingReach): none, some, or "all"; throws when the selection fails. */
+  toolingReach: (base: string, tip: string) => string[] | "all";
   /** The units the full check's independent work runs in. */
   units: Units;
   /** Request a stop by name for an owned benchmark measurement past its budget. */
@@ -508,9 +511,52 @@ async function runPart(fx: Effects, state: State, part: Part, commit: string, re
   beforeRun(fx);
   if(part==="wide")beforeWideMeasurement(fx,state);
   const rank = part === "core" ? coreRank(fx, commit, fx.log) : FULL_CHECK_RANK;
-  const m = await measureGate(fx, state, part, at, { commit, steps, label: part,
-    lastGreen: state[part].last_green, options: { reuseLanding: part === "core", rank, ...(countBase ? { countBase } : {}) } }, { reserveWideTurn });
-  await finishPart(fx, state, part, steps, at, m, countBase);
+  const tooling = part === "core" && steps.includes("tooling") ? coreToolingPlan(fx, state, commit) : undefined;
+  const run = tooling?.files?.length === 0 ? steps.filter(step => step !== "tooling") : steps;
+  if (tooling) fx.log(`core tooling: ${toolingCoverageText(tooling.coverage)}`);
+  const m = await measureGate(fx, state, part, at, { commit, steps: run, label: part,
+    lastGreen: state[part].last_green, options: { reuseLanding: part === "core", rank, ...(countBase ? { countBase } : {}),
+      ...(tooling?.files?.length ? { tooling: tooling.files } : {}) } }, { reserveWideTurn });
+  await finishPart(fx, state, part, run, at, m, countBase, tooling?.coverage);
+}
+
+/**
+ * Which tooling test files a core runs. Every file on the first core after
+ * the daily mark (the nightly slot), on a confirmation, after a tooling red
+ * or while a core culprit awaits tooling, and whenever the reach is unknown:
+ * no last green core, one that is not an ancestor, or a selection that fails
+ * or names no files. Otherwise only the files the changes since the last
+ * green core reach, by the landing's selection, the slow list included; none
+ * leaves the step out. A file no rule reaches (#1852: a test that stages
+ * modules by a plain path string) waits for the next complete run.
+ */
+function coreToolingPlan(fx: Effects, state: State, commit: string): { coverage: ToolingCoverage; files?: string[] } {
+  const complete = (why: string) => ({ coverage: { mode: "complete" as const, why } });
+  const every = state.core.tooling_complete, mark = lastNightly(fx.schedule, fx.now());
+  if (!every) return complete("no green core has run every file since the reach choice began");
+  if (Date.parse(every.at) < mark.getTime()) return complete(`the first core after the daily mark ${mark.toISOString()}`);
+  if (coreConfirmationAt(fx, state, commit)) return complete("a confirmation runs every file");
+  const last = state.core.last_run;
+  if (last?.failed.includes("tooling")) return complete(`the core after the tooling red at ${short(last.commit)}`);
+  if (state.culprits.some(c => c.part === "core" && !c.cleared && c.steps.includes("tooling"))) return complete("a core culprit awaits tooling");
+  const base = state.core.last_green?.commit;
+  if (!base || !fx.git.isAncestor(base, commit)) return complete(`the last green core ${base ? short(base) : "(none)"} is not an ancestor`);
+  let reach: string[] | "all";
+  try { reach = fx.toolingReach(base, commit); }
+  catch (error) { return complete(`the reach selection since ${short(base)} failed: ${String(error)}`); }
+  if (reach === "all") return complete(`the changes since ${short(base)} reach the whole suite`);
+  const files = [...new Set(reach)].sort();
+  return { files, coverage: { mode: "reached", base, ran: files.length, left_out: Math.max(0, toolingTestCount(fx.git, commit) - files.length), complete: every.commit } };
+}
+
+/** The tooling test files at `commit` (tooling-discovery.ts's isToolingTest). */
+function toolingTestCount(git: Git, commit: string): number {
+  return git.run(["ls-tree", "-r", "--name-only", commit, "--", "tooling"]).split("\n").filter(isToolingTest).length;
+}
+
+function toolingCoverageText(coverage: ToolingCoverage): string {
+  return coverage.mode === "complete" ? `every file (${coverage.why})`
+    : `${coverage.ran} file(s) reached since ${short(coverage.base)}, ${coverage.left_out} left out; every file last green at ${short(coverage.complete)}`;
 }
 
 async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["owner"], at: string,
@@ -582,7 +628,7 @@ function consumeMeasurement(state: State): void {
  * `native-counts` step compared with (its request's): a green core's own
  * snapshot is accepted only when it had one.
  */
-async function finishPart(fx: Effects, state: State, part: Part, steps: readonly string[], at: string, m: Measurement, countBase: string | undefined): Promise<void> {
+async function finishPart(fx: Effects, state: State, part: Part, steps: readonly string[], at: string, m: Measurement, countBase: string | undefined, tooling?: ToolingCoverage): Promise<void> {
   const { commit } = m;
   if (m.verdict !== "held") finishCoreConfirmation(fx, state, part, commit);
   if (m.verdict === "interrupted") {
@@ -596,7 +642,7 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
   }
   const end = part === "wide" ? state.measurement?.job.ended ?? fx.now().toISOString() : undefined;
   const failed = steps.filter(step => m.steps[step] === "FAIL");
-  const record: RunRecord = { commit, run: m.run, verdict: m.verdict, at, failed, ...(end?{ended_at:end}:{}) };
+  const record: RunRecord = { commit, run: m.run, verdict: m.verdict, at, failed, ...(end?{ended_at:end}:{}), ...(tooling ? { tooling } : {}) };
   if (m.verdict === "held") {
     record.reason = m.reason ?? steps.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ");
     consumeMeasurement(state);
@@ -624,6 +670,7 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
       else delete state[part].green_boundaries;
     }
     state[part].last_green = record;
+    if (part === "core" && tooling?.mode === "complete") state.core.tooling_complete = record;
     fx.log(`${part} green at ${short(commit)}; logs ${m.run}`);
     await clearCulprits(fx, state, part, commit);
     if (part === "core") {
@@ -879,7 +926,10 @@ function carriedCensus(git: Git, commit: string, message: string): boolean {
  */
 async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, main: string, asked: Record<string, Reach[]>):
   Promise<{ result: string; heldRuns?: string[]; confirmation?: CoreConfirmation }> {
-  const good = (part === "wide" ? state.wide.search_base : undefined) ?? state[part].last_green?.commit;
+  // A reached-only core leaves files out: a tooling red is searched from the last green core that ran every file.
+  const good = (part === "wide" ? state.wide.search_base : undefined)
+    ?? (part === "core" && red.failed.includes("tooling") ? state.core.tooling_complete?.commit : undefined)
+    ?? state[part].last_green?.commit;
   if (!good) {
     task(fx, state, `- The full check's ${part} run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
     return { result: "no green run" };
@@ -3738,6 +3788,12 @@ export function recordPending(tree: string, pin: string, run: string, part: Part
   return { status: r.status ?? 1, output: tail(log) };
 }
 
+/** The tooling test files a range reaches, as the landing selects them: none when it reaches no `tooling`, "all" when its rules name no files. */
+export function rangeToolingReach(git: Git, base: string, tip: string, select: typeof selectRange = selectRange): string[] | "all" {
+  const reach = selectionReach(select(git.cwd, `${base}..${tip}`));
+  return !reach.reached.includes("tooling") ? [] : reach.tooling ?? "all";
+}
+
 /** Both endpoint policies and their wide reach govern a probe's reuse. */
 export function rangeReaches(git: Git, base: string, tip: string, steps: string[], select: typeof selectRange = selectRange): boolean {
   if (!git.isAncestor(base, tip)) return true;
@@ -3799,6 +3855,7 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
     restartTarget: () => handoff.aborted ? String(handoff.reason) : null,
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),
     reachEach: (base, tip, commits) => rangeReachEach(git, base, tip, commits),
+    toolingReach: (base, tip) => rangeToolingReach(git, base, tip),
     // The measurement worker gets its own rank. All units exclude the measurement pair.
     units: systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank)),
     stopBenchmarkUnit: stopBenchmarkMeasurement,
@@ -4199,6 +4256,7 @@ export function statusText(s: FullCheckStatus): string {
         ? `; controller handoff exceeds the ${bounds ? "measurement inactivity bound" : "measurement lifecycle floor"} (${handoffBound} s)` : ""}`] : []),
     ...(s.measurement ? [`measuring: ${measurementText(s.measurement)}`] : []),
     `core: last ${run(s.core.last_run)}`, `      green ${run(s.core.last_green)}`,
+    ...(s.core.last_run?.tooling ? [`      tooling: ${toolingCoverageText(s.core.last_run.tooling)}`] : []),
     ...search(s.core.last_run),
     ...(s.core.last_reverted ? [`      ${revertedCulpritLine(s.core.last_reverted)}`] : []),
     ...(s.core.confirmation ? [`      confirmation pending after ${s.core.confirmation.reason} search at ${s.core.confirmation.commit}`] : []),

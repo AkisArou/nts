@@ -6823,3 +6823,16 @@ not delayed. Both values are `CADENCE` in `tooling/full-check/schedule.ts`;
 ending the sprint sets it back to `STEADY_CADENCE`. To be reviewed about
 2027-01-05.
 [Workflow](../../workflow.md#decisions)
+
+## A core runs the tooling tests its range reaches (12-29)
+
+For #1854 the coordinator, with the owner told of the plan and its cost,
+narrowed the core's tooling step. It held up to 16.6 GiB and 2.6 CPU-hours
+and ran every test file on every core. A core now runs the files the changes
+since the last green core reach, by the landing's selection, with the slow
+list under the same rule, and every file on the first core after the daily
+mark and whenever the reach is unknown. A tooling red is searched from the
+last green core that ran every file. The cost: a tooling break no rule
+reaches, such as #1852's tests that stage modules by a plain path string,
+can take up to a day to show.
+[Workflow](../../workflow.md#decisions)

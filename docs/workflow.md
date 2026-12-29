@@ -820,7 +820,22 @@ they cannot poison the reusable baseline for unchanged artifacts.
   (its revert or fix forward) are never delayed, and a core may start in the
   two hours before the nightly slot whatever the gap, so the benchmarks
   measure a `verified` that covers the day's `main`. The status names a
-  waiting core and the time it may start. For the exact commit
+  waiting core and the time it may start.
+  A core's `tooling` step runs only the test files the changes since the
+  last green core reach, by the landing's reach selection
+  (`rangeToolingReach`), the slow list in `tooling/gate/tooling-slow.json`
+  included under the same rule; when none is reached the step is left out.
+  It runs every file on the first core after the daily mark (the nightly
+  slot), on a confirmation, after a tooling red or while a core culprit
+  awaits tooling, and whenever the reach is unknown: no last green core, one
+  that is not an ancestor, or a selection that fails or names no files. The
+  run record and the status say which mode ran, how many files were left
+  out, and the last green core that ran every file; a file left out has no
+  verdict, though `verified` advances on a reached-only green. A tooling red
+  is searched from that last complete green core, so its range covers every
+  commit since. A test no rule reaches is caught only by the daily complete
+  run: until #1852 is fixed, that includes a test that stages modules by a
+  plain path string, so such a break can take up to a day to show. For the exact commit
   checked green by the landing service, it takes that landing's complete
   step verdicts under the same canonical environment contract and executes
   the remaining core steps. A missing or incompatible receipt executes the
@@ -4919,6 +4934,12 @@ death; an absent timestamp remains explicit after forced termination.
   benchmarks keep their timing. A sprint measure, to be reviewed about
   2027-01-05: ending it sets `CADENCE = STEADY_CADENCE`
   ([log](records/notebooks/decisions-log.md#cores-run-on-a-six-hour-cadence-during-the-sprint-12-29)).
+
+- **A core runs the tooling tests its range reaches, and every file once a
+  day** (12-29). The core's tooling step held up to 16.6 GiB and 2.6
+  CPU-hours on every core, compiler-only changes included. A missed tooling
+  problem can take up to a day to show, until the daily complete run
+  ([log](records/notebooks/decisions-log.md#a-core-runs-the-tooling-tests-its-range-reaches-12-29)).
 
 - **The landing check is a tooling change's tree and test proof** (12-29).
   The landing runs every owed tree check and the owed tooling files, which

@@ -147,7 +147,9 @@ explicit config uses `projectConfig`, from the shared reader-input owner.
 
 **After landing, the full check** (`nts-full-check`) runs the core on the
 newest `main` (during the sprint at most every six hours, by the cadence in
-`tooling/full-check/schedule.ts`) and the wide steps on `verified` a few times a day. A red there is
+`tooling/full-check/schedule.ts`; its tooling step runs the test files its
+range reaches, and every file once a day) and the wide steps on `verified` a
+few times a day. A red there is
 measured again at the tip and at the last green commit, then bisected to its
 first red commit, which is reverted ahead of other landings; the issue that
 commit names is reopened, with the red steps and their logs. Record, benchmark

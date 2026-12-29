@@ -98,7 +98,7 @@ type Harness = Effects & {
   bench: Bench;
 };
 
-function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effects["reachEach"]; now?: Date; recorder?: Recorder; applier?: Applier; queue?: StubQueue; units?: StubUnits; schedule?: Effects["schedule"]; idle?: boolean; memoryWaiter?: () => string | null; bench?: Bench; publisher?: Publisher; issue?: Effects["issue"]; landedTimes?: Effects["landedTimes"] } = {}): Harness {
+function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effects["reachEach"]; toolingReach?: Effects["toolingReach"]; now?: Date; recorder?: Recorder; applier?: Applier; queue?: StubQueue; units?: StubUnits; schedule?: Effects["schedule"]; idle?: boolean; memoryWaiter?: () => string | null; bench?: Bench; publisher?: Publisher; issue?: Effects["issue"]; landedTimes?: Effects["landedTimes"] } = {}): Harness {
   const lines: string[] = [], told: { n: number; comment: string }[] = [];
   const queue = options.queue ?? stubQueue();
   return {
@@ -113,6 +113,7 @@ function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effect
     restartTarget: () => null,
     reaches: () => true,
     reachEach: options.reachEach ?? ((_base, _tip, commits) => commits.map(() => null)),
+    toolingReach: options.toolingReach ?? (() => "all"),
     submitted: queue.submitted,
     withdrawn: queue.withdrawn,
     units: options.units ?? stubUnits(),
@@ -10357,4 +10358,106 @@ test("under the sprint cadence the stale-verified rank comes only beyond six hou
 test("the shipped schedule uses the sprint cadence", () => {
   assert.deepEqual(parseOptions([]).schedule.cadence, CADENCE);
   assert.deepEqual(CADENCE, SPRINT_CADENCE);
+});
+
+const TOOLING_TESTS = { "tooling/a.test.ts": "a", "tooling/b.test.ts": "b", "tooling/c.test.ts": "c" };
+
+test("a core runs the tooling files its range reaches, none leaves the step out, and the daily mark runs every file", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tooling"], wide: [] });
+  let reach: string[] | "all" = "all", now = new Date(2026, 10, 6, 12, 0);
+  const asked: string[][] = [];
+  const fx = harness(repo, gate, { toolingReach: (base, tip) => { asked.push([base, tip]); return reach; } });
+  fx.now = () => now;
+  const last = () => gate.measured.filter(p => p.label === "core").at(-1)!;
+  const first = repo.commit({ ...TOOLING_TESTS, "src.txt": "good" }, "good");
+  await cycle(fx);
+  assert.deepEqual([last().steps, last().tooling], [["build", "tooling"], undefined]);
+  assert.deepEqual(asked, [], "the first core runs every file without asking");
+  let state = readState(repo.layout.state);
+  assert.equal(state.core.tooling_complete?.commit, first);
+  assert.equal(state.core.last_green?.tooling?.mode, "complete");
+
+  reach = ["tooling/a.test.ts"];
+  const compiler = repo.commit({ "compiler/x.rs": "x" }, "compiler change");
+  now = new Date(2026, 10, 6, 13, 0);
+  await cycle(fx);
+  assert.deepEqual([last().commit, last().steps, last().tooling], [compiler, ["build", "tooling"], ["tooling/a.test.ts"]]);
+  assert.deepEqual(asked.at(-1), [first, compiler]);
+  state = readState(repo.layout.state);
+  assert.deepEqual(state.core.last_green?.tooling, { mode: "reached", base: first, ran: 1, left_out: 2, complete: first });
+  assert.equal(state.core.tooling_complete?.commit, first, "a reached-only green keeps the last complete one");
+  assert.equal(verified(repo), compiler, "verified advances on a reached-only run");
+  assert.ok(fx.lines.includes(`core tooling: 1 file(s) reached since ${first.slice(0, 12)}, 2 left out; every file last green at ${first.slice(0, 12)}`), fx.lines.join("\n"));
+
+  reach = [];
+  const other = repo.commit({ "compiler/y.rs": "y" }, "another compiler change");
+  now = new Date(2026, 10, 6, 14, 0);
+  await cycle(fx);
+  assert.deepEqual([last().commit, last().steps], [other, ["build"]], "no reached file leaves the step out");
+  state = readState(repo.layout.state);
+  assert.deepEqual(state.core.last_green?.tooling, { mode: "reached", base: compiler, ran: 0, left_out: 3, complete: first });
+  assert.equal(state.core.last_green?.failed.length, 0);
+
+  const morning = repo.commit({ "compiler/z.rs": "z" }, "after the daily mark");
+  now = new Date(2026, 10, 7, 3, 30);
+  await cycle(fx);
+  assert.deepEqual([last().commit, last().steps, last().tooling], [morning, ["build", "tooling"], undefined]);
+  state = readState(repo.layout.state);
+  assert.equal(state.core.tooling_complete?.commit, morning);
+  assert.match(state.core.last_green?.tooling?.mode === "complete" ? state.core.last_green.tooling.why : "", /^the first core after the daily mark /);
+  const status = statusText(fullCheckStatus(state, { main: morning, verified: morning, unverified: [], landedAt: () => "", controller: null, count: null, now }));
+  assert.ok(status.includes("      tooling: every file (the first core after the daily mark"), status);
+});
+
+test("a failed tooling selection or a last green core that is not an ancestor runs every file", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tooling"], wide: [] });
+  let fail = true;
+  const fx = harness(repo, gate, { toolingReach: () => { if (fail) throw new Error("selection unavailable"); return ["tooling/a.test.ts"]; } });
+  let now = new Date(2026, 10, 6, 12, 0);
+  fx.now = () => now;
+  const last = () => gate.measured.filter(p => p.label === "core").at(-1)!;
+  repo.commit({ ...TOOLING_TESTS, "src.txt": "good" }, "good");
+  await cycle(fx);
+  const second = repo.commit({ "compiler/x.rs": "x" }, "compiler change");
+  now = new Date(2026, 10, 6, 13, 0);
+  await cycle(fx);
+  assert.deepEqual([last().commit, last().steps, last().tooling], [second, ["build", "tooling"], undefined]);
+  assert.match(fx.lines.find(line => line.startsWith("core tooling:")  && line.includes("failed")) ?? "", /reach selection since .* failed: Error: selection unavailable/);
+
+  fail = false;
+  const side = repo.git.run(["commit-tree", `${second}^{tree}`, "-m", "not on main"]);
+  const state = readState(repo.layout.state);
+  state.core.last_green = { ...state.core.last_green!, commit: side };
+  writeState(repo.layout.state, state);
+  const third = repo.commit({ "compiler/y.rs": "y" }, "another compiler change");
+  now = new Date(2026, 10, 6, 14, 0);
+  await cycle(fx);
+  assert.deepEqual([last().commit, last().tooling], [third, undefined]);
+  assert.ok(fx.lines.includes(`core tooling: every file (the last green core ${side.slice(0, 12)} is not an ancestor)`), fx.lines.join("\n"));
+});
+
+test("a tooling red is searched from the last green core that ran every file, and the core after it runs every file", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tooling"], wide: [] });
+  const fx = harness(repo, gate, { toolingReach: () => ["tooling/a.test.ts"] });
+  let now = new Date(2026, 10, 6, 12, 0);
+  fx.now = () => now;
+  const complete = repo.commit({ ...TOOLING_TESTS, "src.txt": "good" }, "good");
+  await cycle(fx);
+  const reached = repo.commit({ "compiler/x.rs": "x" }, "compiler change");
+  now = new Date(2026, 10, 6, 13, 0);
+  await cycle(fx);
+  assert.equal(readState(repo.layout.state).core.last_green?.tooling?.mode, "reached");
+  const red = repo.commit({ "RED/tooling": "broken" }, "tooling goes red");
+  now = new Date(2026, 10, 6, 14, 0);
+  await cycle(fx);
+  const probes = gate.measured.filter(p => p.label === "core-probe").map(p => p.commit);
+  assert.ok(probes.includes(reached), `the search measures ${reached.slice(0, 12)}, past the reached-only green: ${probes.join(" ")}`);
+  const culprit = readState(repo.layout.state).culprits[0];
+  assert.equal(culprit?.commit, red);
+  assert.ok(!probes.includes(complete));
+  const fixed = repo.commit({ "RED/tooling": null }, "fix forward");
+  now = new Date(2026, 10, 6, 15, 0);
+  await cycle(fx);
+  const core = gate.measured.filter(p => p.label === "core").at(-1)!;
+  assert.deepEqual([core.commit, core.tooling], [fixed, undefined], "the core after a tooling red runs every file");
 });

@@ -98,7 +98,18 @@ export type RunRecord = {
   approval_evidence_retry?: true;
   /** A green run's pending cases, accepted changes and native refresh requests, as its checks listed them (tooling/records/pending.ts's listedIn). */
   listed?: { pending: number; accepted: number; refresh?:number };
+  /** Which tooling test files a core ran (service.ts `coreToolingPlan`); absent on runs before the choice existed, which ran every file. */
+  tooling?: ToolingCoverage;
 };
+
+/**
+ * A core's tooling test files: every file, and why; or only those the changes
+ * since the last green core (`base`) reach, `ran` of them with `left_out` of
+ * the commit's test files not run, beside the last green core that ran every
+ * file (`complete`). A file left out has no verdict in that run.
+ */
+export type ToolingCoverage = { mode: "complete"; why: string }
+  | { mode: "reached"; base: string; ran: number; left_out: number; complete: string };
 
 export const heldCulpritSearch = (run?: RunRecord): run is RunRecord & {search:NonNullable<RunRecord['search']>} =>
   run?.verdict==='red' && run.search?.result.startsWith('held')===true;
@@ -365,6 +376,8 @@ export type State = {
     green_boundaries?: GreenBoundary[];
     /** A full core already answered the confirmation at this pin, whatever its verdict. */
     confirmation_attempted?: string;
+    /** The last green core that ran every tooling test file: the daily mark and a tooling red's search start from it. */
+    tooling_complete?: RunRecord;
   };
   wide: PartState & {
     /** Step and subject PASS evidence from the latest completed wide run, retained across holds. */
