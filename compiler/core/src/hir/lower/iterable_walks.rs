@@ -1655,26 +1655,38 @@ impl FuncBuilder<'_> {
         self.pair_type_of(id, head).map(Some)
     }
 
-    /// Whether `sequence` names an `unknown` that the checker was told is an
-    /// array of something narrower: `Array.isArray` says nothing of what the
+    /// Whether `sequence` names something declared `unknown` that the checker was
+    /// told is an array of something narrower: `Array.isArray` says nothing of what the
     /// elements are, and nothing else tested one.
     fn claims_its_elements(&self, sequence: NodeId, value: ValueId) -> bool {
         let HirType::Managed(ManagedType::Array(element)) = &self.values[value.0 as usize].ty
         else {
             return false;
         };
+        let mut named = self.through_parentheses(sequence);
+        if self.kind_of(named) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+            && let Some(&member) = self.children(named).last()
+        {
+            named = member;
+        }
+        let declared = self
+            .node(named)
+            .symbol
+            .and_then(|symbol| self.snapshot.symbols.get(symbol.0 as usize))
+            .map_or(&[][..], |symbol| &symbol.declarations);
         **element != HirType::Erased
-            && self
-                .node(self.through_parentheses(sequence))
-                .symbol
-                .and_then(|symbol| self.snapshot.symbols.get(symbol.0 as usize)?.ty)
-                .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
-                .is_some_and(|record| {
-                    matches!(
-                        record.kind,
-                        TypeKind::Any | TypeKind::Unknown | TypeKind::NonPrimitive
-                    )
-                })
+            && declared.iter().any(|declaration| {
+                self.snapshot
+                    .node_types
+                    .get(declaration)
+                    .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+                    .is_some_and(|record| {
+                        matches!(
+                            record.kind,
+                            TypeKind::Any | TypeKind::Unknown | TypeKind::NonPrimitive
+                        )
+                    })
+            })
     }
 
     /// The symbol of each name a head binds in order, a hole's `None`.
