@@ -3,14 +3,16 @@
 // fixture's: a check reads the prepared landing tree and answers from the
 // files in it, so what it says of a combination is what that tree holds.
 import assert from "node:assert/strict";
-import { cpSync, existsSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { landedTimes } from "../full-check/queue.ts";
-import { waitFor } from "../gate/test-wait.ts";
+import { chooseJdk } from "../gate/jdk.ts";
+import { fileInput } from "../gate/reader-inputs/main.ts";
+import { spawnTest, waitFor } from "../gate/test-wait.ts";
 import { Git as FullCheckGit, matchesLandedRevertSpan, revertTree } from "../full-check/git.ts";
 import { failedStep, firstRedPrefix, rerunSteps, rerunVerdict, type Rerun } from "./attribution.ts";
-import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, inventoryCommit, INVENTORY_PATHS, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf } from "./git.ts";
+import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, inventoryCommit, INVENTORY_PATHS, isAncestor, landingReplay, pushedMain, pushMain, revParse, RUNTIME_JAR, treeOf } from "./git.ts";
 import { liveQueueEffects, Queue, readLandedSpan, type Entry, type Result } from "./queue.ts";
 import type { Ran, RunOptions, StepResult } from "./run.ts";
 import { testReservation } from "./run-observations-fixture.ts";
@@ -480,4 +482,74 @@ test("the failed step runs again with what it needs, of what the landing ran", (
   assert.equal(rerunVerdict({ state: "red", steps: [row("tests", "FAIL")] }, "tests"), "red");
   assert.equal(rerunVerdict({ state: "red", steps: [row("build", "FAIL")] }, "tests"), "unknown", "another step's red says nothing of this one");
   assert.equal(rerunVerdict({ state: "held", steps: [] }, "tests"), "unknown");
+});
+
+const RUNTIME = {
+  "runtime/jvm/build.sh": fileInput(new URL("../../runtime/jvm/build.sh", import.meta.url)),
+  "runtime/jvm/jdk.txt": fileInput(new URL("../../runtime/jvm/jdk.txt", import.meta.url)),
+  "runtime/jvm/jar-date.txt": fileInput(new URL("../../runtime/jvm/jar-date.txt", import.meta.url)),
+  "runtime/jvm/test-vm-flags.txt": fileInput(new URL("../../runtime/jvm/test-vm-flags.txt", import.meta.url)),
+  "compiler/unicode/data/LICENSE": fileInput(new URL("../../compiler/unicode/data/LICENSE", import.meta.url)),
+};
+/** A repository whose JVM runtime is two small classes, built by the real recipe and JDK. */
+function runtime(t: TestContext) {
+  const f = service(t);
+  /** The jar the sources in `at` build. */
+  const build = (at: string): Buffer => {
+    const jar = join(f.repo.dir, "built.jar"), env = { ...f.repo.env };
+    chooseJdk(env, f.repo.env, at);
+    const built = spawnTest("sh", [join(at, "runtime/jvm/build.sh"), jar], { env, encoding: "utf8" });
+    assert.equal(built.status, 0, built.stderr);
+    return readFileSync(jar);
+  };
+  const java = (name: string, body: string) => ({ [`runtime/jvm/src/${name}.java`]: `final class ${name} {\n  ${body}\n}\n` });
+  /** Commit sources in `at` with the jar they build, as a runtime change is committed. */
+  const commit = (at: string, sources: Record<string, string>, message: string) => {
+    for (const [path, text] of Object.entries(sources)) { mkdirSync(dirname(join(at, path)), { recursive: true }); writeFileSync(join(at, path), text); }
+    writeFileSync(join(at, RUNTIME_JAR), build(at));
+    f.repo.git(["add", "-A"], at);
+    f.repo.git(["commit", "-q", "-m", message], at);
+    return f.repo.git(["rev-parse", "HEAD"], at);
+  };
+  for (const [path, from] of Object.entries(RUNTIME)) { mkdirSync(dirname(join(f.repo.root, path)), { recursive: true }); copyFileSync(from, join(f.repo.root, path)); }
+  commit(f.repo.root, { ...java("Left", "static int left() { return 0; }"), ...java("Right", "static int right() { return 0; }") }, "the runtime");
+  const change = (branch: string, ...commits: Record<string, string>[]) => {
+    const at = join(f.repo.dir, "trees", branch);
+    f.repo.git(["worktree", "add", "-q", "-b", branch, at, "main"]);
+    for (const [n, sources] of commits.entries()) commit(at, sources, `${branch}, part ${n + 1}`);
+    f.repo.git(["checkout", "-q", "--detach"], at);
+    return f.queue.submit(f.repo.git(["rev-parse", "HEAD"], at), { branch });
+  };
+  /** Whether a landed commit's jar is the one its own sources build. */
+  const matches = (sha: string) => {
+    const at = join(f.repo.dir, "check", sha);
+    f.repo.git(["worktree", "add", "-q", "--detach", at, sha]);
+    return readFileSync(join(at, RUNTIME_JAR)).equals(build(at));
+  };
+  return { ...f, java, change, matches };
+}
+
+test("two changes to the JVM runtime land together, and at every commit the jar is its sources'", async t => {
+  const f = runtime(t);
+  const left = f.change("101-left", f.java("Left", "static int left() { return 1; }"));
+  const right = f.change("102-right", f.java("Right", "static int right() { return 2; }"), f.java("Right", "static int right() { return 2 + Left.left(); }"));
+  await drain(f.config);
+  assert.deepEqual(f.states(left, right), ["landed", "landed"], f.logs.join("\n"));
+  assert.deepEqual(f.answer(right).batch, [left.id, right.id]);
+  const commits = [left, right].flatMap(entry => f.answer(entry).commits!);
+  assert.equal(commits.length, 3);
+  for (const commit of commits) assert.ok(f.matches(commit), commitMessage(f.git, commit));
+  assert.match(commitMessage(f.git, commits[1]!), /^102-right, part 1\n+$/, "a rebuilt commit keeps its message");
+  assert.equal(f.repo.git(["log", "-1", "--format=%an", commits[1]!]), "Agent", "and its author");
+});
+
+test("a jar whose merged sources do not build, or that is not the only conflict, is refused as any conflict", async t => {
+  const f = runtime(t);
+  const renamed = f.change("101-renamed", f.java("Left", "static int moved() { return 1; }"));
+  const caller = f.change("102-caller", f.java("Right", "static int right() { return Left.left(); }"));
+  const other = f.change("103-other", f.java("Left", "static int left() { return 3; }"));
+  await drain(f.config);
+  assert.deepEqual(f.states(renamed, caller, other), ["landed", "refused", "refused"]);
+  assert.match(f.answer(caller).message, /does not rebase onto main [0-9a-f]{12}: [0-9a-f]{12} conflicts in runtime\/jvm\/nts-runtime\.jar, which does not build from the merged sources: [^]*Right\.java[^]*cannot find symbol/);
+  assert.match(f.answer(other).message, /conflicts with main [0-9a-f]{12} in runtime\/jvm\/nts-runtime\.jar, runtime\/jvm\/src\/Left\.java/);
 });

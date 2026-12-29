@@ -14,6 +14,7 @@ import { oracleOwnerFixActive, oracleOwnerFixes } from "../records/oracle-owner-
 import { issuesNamed, withFixes } from "../tasks/links.ts";
 import { issueOfBranch } from '../tasks/branch.ts';
 import { FULL_GATE_RECORD, retireFullGatePaths } from "../gate/full-gate-census.ts";
+import { chooseJdk } from "../gate/jdk.ts";
 import { TOOLING_DIAGNOSTICS } from "../gate/tooling-type-records.ts";
 import { inventoryDigest } from "../gate/landing-inventory-output.ts";
 
@@ -253,7 +254,12 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
     if(revParse(git,`${filtered.commit}^`)===tip){tip=filtered.commit;continue;}
     const replay = run(git, ["replay", "--onto", tip, "--ref", "refs/landing/replayed", "--ref-action", "print", `${filtered.commit}^..${filtered.commit}`]);
     const update = /^update \S+ ([0-9a-f]{40,64}) /m.exec(replay.stdout);
-    if (replay.status !== 0 || !update) return { conflict: commit, files: conflictedFiles(git, filtered.commit, tip) };
+    if (replay.status !== 0 || !update) {
+      const { files, tree } = picked(git, filtered.commit, tip);
+      const rebuilt = files.length === 1 && files[0] === RUNTIME_JAR ? rebuildRuntimeJar(git, filtered.commit, tip, tree) : undefined;
+      if (rebuilt && "tip" in rebuilt) { tip = rebuilt.tip; continue; }
+      return { conflict: commit, files, ...rebuilt };
+    }
     tip = update[1]!;
   }
   return {
@@ -317,14 +323,52 @@ export function landingReplay(git: Git, base: string, sha: string, branch: strin
   return { state: 'check', tip: issue === null ? rebased.tip : namingIssue(git, base, rebased.tip, issue) };
 }
 
+/** The JVM runtime the compiler embeds, committed beside its sources; `runtime_jar.rs` holds it to them byte for byte. */
+export const RUNTIME_JAR = "runtime/jvm/nts-runtime.jar";
+/** What its `runtime/jvm/build.sh` reads. */
+const RUNTIME_JAR_INPUTS = ["runtime/jvm", "compiler/unicode/data/LICENSE"];
+const RUNTIME_JAR_BUILD_MS = 5 * 60_000;
+
+/**
+ * `commit` on `onto` when `merged`, their tree, conflicts only in the runtime
+ * jar: two changes to the runtime never merge as bytes, though their sources do. The jar is
+ * built again from the merged sources, in a directory of its own under the
+ * JDK they declare. Undefined when a side removed the jar, which no build
+ * decides; a reason when the merged sources do not build.
+ */
+function rebuildRuntimeJar(git: Git, commit: string, onto: string, merged: string): { tip: string } | { reason: string } | undefined {
+  if (![commit, onto].every(side => run(git, ["cat-file", "-e", `${side}:${RUNTIME_JAR}`]).status === 0)) return undefined;
+  return privateIndex(git, "landing-jar-", index => {
+    const dir = dirname(index.GIT_INDEX_FILE!), sources = join(dir, "sources"), archive = join(dir, "sources.tar"), jar = join(dir, "runtime.jar");
+    mkdirSync(sources);
+    checked(git, ["archive", "--format=tar", `--output=${archive}`, merged, "--", ...RUNTIME_JAR_INPUTS]);
+    const { GIT_INDEX_FILE: _index, ...host } = index;
+    const env: NodeJS.ProcessEnv = { ...host, TMPDIR: dir };
+    const failed = (r: { status: number | null; error?: Error; stderr: string | null }) =>
+      ({ reason: `conflicts in ${RUNTIME_JAR}, which does not build from the merged sources: ${r.error?.message ?? (r.stderr?.trim() || `exit ${r.status}`)}` });
+    const unpacked = spawnSync("tar", ["-xf", archive, "-C", sources], { env, encoding: "utf8" });
+    if (unpacked.status !== 0) return failed(unpacked);
+    chooseJdk(env, host, sources);
+    const built = spawnSync("sh", [join(sources, "runtime/jvm/build.sh"), jar], { env, encoding: "utf8", timeout: RUNTIME_JAR_BUILD_MS });
+    if (built.status !== 0) return failed(built);
+    const blob = checked(git, ["hash-object", "-w", "--no-filters", "--", jar]);
+    checked(git, ["read-tree", merged], git.root, index);
+    checked(git, ["update-index", "--cacheinfo", "100644", blob, RUNTIME_JAR], git.root, index);
+    return { tip: copyCommit(git, commit, checked(git, ["write-tree"], git.root, index), onto, `${commitMessage(git, commit).trimEnd()}\n`) };
+  });
+}
+
 /** The files `commit` conflicts in when picked onto `onto`. */
-export function conflictedFiles(git: Git, commit: string, onto: string): string[] {
+export const conflictedFiles = (git: Git, commit: string, onto: string): string[] => picked(git, commit, onto).files;
+
+/** `commit` picked onto `onto`: the tree git writes, and the files it could not merge there. */
+function picked(git: Git, commit: string, onto: string): { tree: string; files: string[] } {
   const r = run(git, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "--merge-base", `${commit}^`, onto, commit]);
-  if (r.status !== 1) return [];
-  const lines = r.stdout.split("\n");
+  const lines = r.stdout.split("\n"), tree = lines[0]!;
+  if (r.status !== 1) return { tree, files: [] };
   const files: string[] = [];
   for (const line of lines.slice(1)) { if (line === "") break; files.push(line); }
-  return [...new Set(files)];
+  return { tree, files: [...new Set(files)] };
 }
 
 export type Worktree = { path: string; head: string; branch: string | null };

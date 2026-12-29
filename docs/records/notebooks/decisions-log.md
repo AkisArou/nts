@@ -6926,5 +6926,5 @@ waiting changes and checks the stack once, with the union of their steps. A
 red prefix only locates the change; the refusal comes from that change by
 itself on main, since a red that needs another change is not its fault. The
 rest is always checked again as a whole, which costs a second run after each
-red.
+red. A jar conflict in the JVM runtime is built away in the replay.
 [Workflow](../../workflow.md#decisions)

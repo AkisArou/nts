@@ -695,6 +695,15 @@ stays on its branch, marked landed in the pool's status, and the pool's next
 upkeep resets it once neither holds. Red: the change at fault goes back to its
 agent with the failing check's log.
 
+**A conflict in the JVM runtime's jar alone is no conflict.** Two changes to
+the runtime never merge as jar bytes, though their Java sources may. When
+`runtime/jvm/nts-runtime.jar` is the only path a commit conflicts in, the
+replay builds it again from the merged sources with `runtime/jvm/build.sh`,
+under the JDK they declare, in a directory of its own. The commit's jar is
+then its own sources', so nobody rebases for it. Sources that do not build
+together are refused, with the compiler's error; so is a conflict in any
+other path.
+
 **A landing ends at the first change that cannot join it.** No change passes
 another, so none is starved. These end it:
 
