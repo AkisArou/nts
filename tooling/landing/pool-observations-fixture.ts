@@ -72,9 +72,11 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
   const effects: PoolEffects = {
     folders: dir => ({ dir, ...(added ? { added: added.folder } : {}) }),
     run: (_git, args, cwd) => { const reply = s.command(args, cwd); return { ...reply, stdout: reply.stdout.trim(), stderr: reply.stderr.trim() }; },
-    runStatusGit: async (git, args, cwd) => effects.run(git, args, cwd),
     worktrees, revParse, deleteBranch,
-    list: files.readdirSync, exists: files.existsSync, mtime: path => files.statSync(path).mtimeMs, clock: () => now,
+    list: files.readdirSync, exists: files.existsSync, read: path => {
+      const moved = [...s.checkouts.values()].find(row => path === join(s.gitDir(row.path), "logs/HEAD"));
+      return moved ? `${"0".repeat(40)} ${moved.head} nts <nts@example.invalid> ${Math.floor(moved.movedAt / 1000)} +0200\tcheckout: moving > to a task\n` : files.readFileSync(path, "utf8");
+    }, mtime: path => files.statSync(path).mtimeMs, clock: () => now,
     pin: (path, create) => TreePin.open(path, create, pinEffects),
     treeResource: held,
     completedBuild: (tree, name) => completed(tree, name),

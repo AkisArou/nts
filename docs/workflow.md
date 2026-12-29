@@ -1720,11 +1720,10 @@ the tooling strict checker owns the source's type checking.
   of the pool's home, so the upkeep removes those at once and keeps none warm.
   Agents do not make worktrees of their own. The shared checkout
   `~/Projects/nts` stays on `main`.
-  The pool's `status --json` emits version 3. It skips target size scans and
-  Git status reads where the branch or worker record already determines the
-  tree's state, or the checkout is missing. In the report, null
-  `target_bytes` and `uncommitted` values indicate skipped measurements.
-  A measured clean checkout reports zero uncommitted changes.
+  The pool's `status --json` emits version 3, for a scheduler that asks every few
+  seconds: it runs nothing in a tree and looks at no process, so `uncommitted`,
+  `users` and `target_bytes` are null. There, `free` says only that no task
+  holds the tree; `take` decides whether it is clean and unused.
   Text status reports the full measurements, as does
   `status --json --details` in version 2 JSON.
   A held task's worker presence says only who holds the tree: `pool.ts detach

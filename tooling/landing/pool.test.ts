@@ -1,16 +1,18 @@
 import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as fs from "node:fs";
 import { join } from "node:path";
 import { assertStateVersion } from "../gate/state-version.ts";
 import { DISK_TRASH } from "../gate/disk-reclamation.ts";
 import { advanceMain } from "./git.ts";
-import { describePool, IDLE_LIMIT_MS, type Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM } from "./pool.ts";
+import { describePool, IDLE_LIMIT_MS, Pool, type PoolTree, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM } from "./pool.ts";
 import { observedPool, observedProcess, GB, DAY, FLOOR, NOW, type ObservedPool } from "./pool-observations-fixture.ts";
 import { workerPresence as readPresence, workerPresenceFile } from "./pool-presence.ts";
 import { TreePin } from "./tree-pin.ts";
 import { treeUsers, describeUsers, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
 import { missingCall } from "./run-observations-fixture.ts";
+import { scratchRepo } from "./scratch-repo.ts";
 import { issueOfBranch } from "../tasks/branch.ts";
 
 // Every case owns the same observation for the pool and the test's setup/assertions.
@@ -343,9 +345,9 @@ test('a landed hold still needs admission when taken again',t=>{
 /** The CLI's command parser, status output and exit mapping. */
 const poolCli=(f:ObservedPool,...args:string[])=>f.cli(...args);
 
-test("fast JSON measures dirtiness only on unassigned checkouts and leaves target sizes to details", async t => {
-  const measured:string[] = [];
-  const f = pool(t, 4, { targetBytes: tree => { measured.push(tree); return tree.endsWith("/1") ? 24 * GB : null; } });
+test("fast JSON runs nothing in a tree and looks at no process; the details do", async t => {
+  const measured:string[] = [], looked:string[] = [];
+  const f = pool(t, 4, { users: tree => { looked.push(tree); return []; }, targetBytes: tree => { measured.push(tree); return tree.endsWith("/1") ? 24 * GB : null; } });
   const {p,s,effects} = f;
   const held = p.take("1523-fast-status");
   p.detach("1523-fast-status");
@@ -354,24 +356,22 @@ test("fast JSON measures dirtiness only on unassigned checkouts and leaves targe
   writeFileSync(join(held.path,"pending.ts"),"export {};");
   writeFileSync(join(p.dir,"3","untracked.ts"),"export {};");
   mkdirSync(join(p.dir,"5"));
-  const read = effects.runStatusGit;
-  const checkoutReads:string[] = [];
-  t.mock.method(effects,"runStatusGit", (...args:Parameters<typeof read>) => {
-    if (args[1][0] === "status") checkoutReads.push(args[2]);
-    return read(...args);
-  });
+  const read = effects.run, ranIn:string[] = [];
+  t.mock.method(effects,"run", (...args:Parameters<typeof read>) => { ranIn.push(args[2]); return read(...args); });
+  looked.length = 0;
 
   const fast = await poolCli(f,"status","--json");
   assert.equal(fast.status,0,fast.stderr);
-  assert.deepEqual(checkoutReads,[join(p.dir,"3"),join(p.dir,"4")]);
+  assert.ok(ranIn.length > 0 && ranIn.every(cwd => cwd === s.root),ranIn.join("; "));
+  assert.deepEqual(looked,[]);
   assert.deepEqual(measured,[]);
   const summary = JSON.parse(fast.stdout) as ReturnType<typeof statusJson>;
   assert.equal(summary.version,3);
   assert.deepEqual(summary.trees.map(row => [row.name,row.path,row.state,row.task,row.uncommitted,row.target_bytes]), [
     ["1",held.path,"held","1523-fast-status",null,null],
     ["2",detached.path,"held-detached","1524-detached-head",null,null],
-    ["3",join(p.dir,"3"),"dirty",null,1,null],
-    ["4",join(p.dir,"4"),"free",null,0,null],
+    ["3",join(p.dir,"3"),"free",null,null,null],
+    ["4",join(p.dir,"4"),"free",null,null,null],
     ["5",join(p.dir,"5"),"missing",null,null,null],
   ]);
 
@@ -381,6 +381,8 @@ test("fast JSON measures dirtiness only on unassigned checkouts and leaves targe
   const full = JSON.parse(detail.stdout) as ReturnType<typeof statusJson>;
   assert.equal(full.version,2);
   assert.equal(full.trees[0]!.uncommitted,1);
+  assert.deepEqual(full.trees.map(row => row.state),["held","held-detached","dirty","free","missing"]);
+  assert.deepEqual(looked,[join(p.dir,"3"),join(p.dir,"4")]);
   assert.equal(full.trees[0]!.target_bytes,24 * GB);
   for (const payload of [summary,full]) {
     const lookup = (issue:number) => payload.trees.find(row => row.task !== null && issueOfBranch(row.task) === issue);
@@ -391,7 +393,7 @@ test("fast JSON measures dirtiness only on unassigned checkouts and leaves targe
   assert.deepEqual(summary,{
     ...full, version:3,
     trees:full.trees.map(row => ({
-      ...row, uncommitted:row.task !== null || row.state === "missing" ? null : row.uncommitted, target_bytes:null,
+      ...row, state:row.state === "dirty" ? "free" : row.state, uncommitted:null, users:null, target_bytes:null,
     })),
   });
   assert.equal(detail.stdout,JSON.stringify(statusJson(p.dir,p.measured(p.statusTrees()),p.room(),NOW,p.trash()),null,2));
@@ -400,46 +402,22 @@ test("fast JSON measures dirtiness only on unassigned checkouts and leaves targe
   assert.match(text.stdout,/task 1523-fast-status.*1 uncommitted.*target 24\.0 GB/);
 });
 
-for (const failing of [false,true]) test(`fast status bounds and drains its out-of-order Git observations (failure=${failing})`, async t => {
-  const f = pool(t, 6);
-  for (let issue = 1; issue <= 6; issue++) f.p.take(`fix/${issue}`);
-  const read = f.effects.runStatusGit, releaseFirst = Promise.withResolvers<void>();
-  const started:string[] = [], finished:string[] = [];
-  let active = 0, peak = 0;
-  t.mock.method(f.effects,"runStatusGit", async (...args:Parameters<typeof read>) => {
-    const name = args[2].slice(f.p.dir.length + 1);
-    if (args[1][0] !== "rev-list") return read(...args);
-    started.push(name);
-    peak = Math.max(peak,++active);
-    try {
-      if (name === "1") await releaseFirst.promise;
-      const observed = await read(...args);
-      if (failing && (name === "1" || name === "2"))
-        return {...observed,status:1,stderr:`cannot read tree ${name}`};
-      return observed;
-    } finally {
-      active--;
-      finished.push(name);
-      if (name === "3") releaseFirst.resolve();
-    }
-  });
-  const report = poolCli(f,"status","--json");
-  try { assert.deepEqual(started,["1","2","3","4"]); }
-  finally { if (started.length !== 4) releaseFirst.resolve(); }
-  const result = await report;
-  assert.equal(peak,4);
-  assert.equal(active,0);
-  assert.equal(finished.length,6);
-  assert.ok(finished.indexOf("3") < finished.indexOf("1"));
-  if (failing) {
-    assert.equal(result.status,1);
-    assert.equal(result.stdout,"");
-    assert.ok(result.stderr.includes(`in ${join(f.p.dir,"1")}: cannot read tree 1`),result.stderr);
-  } else {
-    assert.equal(result.status,0,result.stderr);
-    const rows = (JSON.parse(result.stdout) as ReturnType<typeof statusJson>).trees;
-    assert.deepEqual(rows.map(row => row.name),["1","2","3","4","5","6"]);
-  }
+test("the fast status says what the full one does of real checkouts, from their own files", t => {
+  const s = scratchRepo(t, "pool-status"), dir = join(s.dir, "pool");
+  fs.mkdirSync(dir);
+  for (const name of ["1", "2", "3"]) s.git(["worktree", "add", "-q", "--detach", join(dir, name), "main"]);
+  s.git(["switch", "-q", "-c", "884"], join(dir, "1"));
+  s.commit({ "task.ts": "export {};\n" }, "the task's work", join(dir, "1"));
+  s.commit({ "landed.ts": "export {};\n" }, "main moves on");
+  s.git(["switch", "-q", "--detach", "main"], join(dir, "3"));
+  const p = new Pool(dir, { root: s.root, env: s.env }, () => {}, { users: () => [] });
+  const known = (tree: PoolTree<string[] | null>) => [tree.name, tree.state, tree.branch, tree.head, tree.ahead, tree.behind, tree.movedAt];
+  const full = p.statusTrees();
+  assert.deepEqual(full.map(row => [row.state, row.ahead, row.behind]), [["held", 1, 1], ["free", 0, 1], ["free", 0, 0]]);
+  assert.ok(full.every(row => row.movedAt !== null && row.movedAt % 1000 === 0));
+  assert.deepEqual(p.summaryTrees().map(known), full.map(known));
+  fs.rmSync(join(s.git(["rev-parse", "--absolute-git-dir"], join(dir, "3")), "logs/HEAD"));
+  assert.equal(p.summaryTrees()[2]!.movedAt, p.statusTrees()[2]!.movedAt, "without a reflog both use HEAD's own change");
 });
 
 const inUse=(tree:string)=>(error:unknown)=>error instanceof TreeInUse&&error instanceof PoolRetry&&poolExit(error)===75&&error.tree===tree
@@ -791,7 +769,7 @@ test('read-only pool status names a failed ownership observation while reset sti
   assert.equal(fast.status,0,fast.stderr);
   const [landed]=(JSON.parse(fast.stdout) as ReturnType<typeof statusJson>).trees;
   assert.equal(landed!.state,'landed');
-  assert.equal(landed!.ownership_error,failure.message);
+  assert.deepEqual([landed!.users,landed!.ownership_error],[null,undefined],'the fast report looks at no process');
   assert.equal(s.git(['rev-parse','HEAD'],a.path),tip,'read-only reporting never resets the tree');
 });
 

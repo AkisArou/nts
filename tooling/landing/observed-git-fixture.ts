@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Git, GitResult, Rebased, Worktree } from "./git.ts";
 import { missingCall } from "./run-observations-fixture.ts";
 import { observedFiles } from "./observed-files-fixture.ts";
@@ -39,10 +39,11 @@ export function observedGit(dir: string, files: Files, clock: () => number) {
     const before = snapshot(from).files, after = snapshot(to).files;
     return [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path) !== after.get(path)).sort();
   };
+  const gitDir = (path: string) => join(root, ".git/worktrees", basename(path));
   const checkout = (path: string, head: string, branch: string | null, force = false) => {
     const before = checkouts.get(path);
     files.mkdirSync(path, { recursive: true });
-    if (!before) files.writeFileSync(join(path, ".git"), "observed checkout");
+    if (!before) files.writeFileSync(join(path, ".git"), `gitdir: ${gitDir(path)}\n`);
     const old = before ? snapshot(before.head).files : new Map();
     const next = snapshot(head).files;
     const affected = force ? new Set([...old.keys(), ...next.keys()]) : new Set([...old.keys(), ...next.keys()].filter(name => old.get(name) !== next.get(name)));
@@ -108,7 +109,8 @@ export function observedGit(dir: string, files: Files, clock: () => number) {
       case "for-each-ref": {
         const format = flags.find(arg => arg.startsWith("--format="))!;
         return success([...refs].filter(([name]) => name.startsWith(last)).sort().map(([name, id]) =>
-          format.slice(9).replace("%(refname)", name).replace("%(objectname)", id)).join("\n"));
+          format.slice(9).replace("%(refname)", name).replace("%(objectname)", id)
+            .replace("%(ahead-behind:refs/heads/main)", () => `${range(mainRef, id).length} ${range(id, mainRef).length}`)).join("\n"));
       }
       case "update-ref": {
         const [first, second, third] = flags;
@@ -243,7 +245,7 @@ export function observedGit(dir: string, files: Files, clock: () => number) {
     return { tip, replayed: count, skipped: 0, ...(pending.length ? { leftPending: pending } : {}),
       ...(dropped > 0 && dropped === commits.length ? { allOracleEditsDropped: true } : {}) };
   };
-  return { root, origin, git: run, gitView: git, command, commit, create, snapshot, resolve, checkout, checkouts, ancestor, dirty,
+  return { root, origin, git: run, gitView: git, command, commit, create, snapshot, resolve, checkout, checkouts, gitDir, ancestor, dirty,
     refs, remote, changes, main: () => must(mainRef), rebase, starting,
     pushAllowed: (allowed: boolean) => { pushAllowed = allowed; } };
 }

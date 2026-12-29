@@ -9,7 +9,7 @@ import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 // work, not a number chosen in advance.
 //
 //   node tooling/landing/pool.ts status                    full status in text
-//   node tooling/landing/pool.ts status --json              fast status with null for skipped measurements
+//   node tooling/landing/pool.ts status --json              fast status: runs nothing in a tree, null where it did not look
 //   node tooling/landing/pool.ts status --json --details    full status in JSON
 //   node tooling/landing/pool.ts take <branch>          a tree on the task's branch at the newest main
 //   node tooling/landing/pool.ts take --issue <N> [--slug <words>]   the same, on issue N's branch (tooling/tasks/branch.ts)
@@ -52,10 +52,10 @@ import {rebuildIndexArguments} from "../gate/worktree-index.ts";
 // tree, or one with work left in it, stays on its landed branch with a ref
 // naming the commit that landed (LANDED_REFS), and the next upkeep resets it
 // once nothing uses it and nothing is left in it.
-import { execFile, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
+import { runAsCommand } from "../differential/command-entry/main.ts";
 import { deleteBranch, revParse, sharedCheckout, worktrees, type BranchOutcome, type Git, type GitResult, type Worktree } from "./git.ts";
 import { linkTree } from "../inputs/linker.ts";
 import { issueBranch } from "../tasks/branch.ts";
@@ -86,7 +86,7 @@ export type PoolTree<Changes extends string[] | null = string[]> = {
   presence?:WorkerPresence;
 };
 /** A tree as status shows it, with its observed process users (tree-users.ts). */
-export type StatusTree<Changes extends string[] | null = string[]> = PoolTree<Changes> & {
+export type StatusTree = PoolTree & {
   users: TreeUser[];
   /** The observation could not establish ownership. Never an idle verdict. */
   ownershipError?: string;
@@ -164,21 +164,6 @@ function run(git: Git, args: readonly string[], cwd: string) {
   const r = spawnSync("git", gitArguments(args), { cwd, env: git.env ?? process.env, encoding: "utf8", maxBuffer: 64 << 20 });
   return { status: r.status ?? 1, stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim() };
 }
-function runStatusGit(git: Git, args: readonly string[], cwd: string, signal: AbortSignal): Promise<GitResult> {
-  signal.throwIfAborted();
-  return new Promise(resolve => {
-    let result: GitResult | undefined;
-    const child = execFile("git", gitArguments(args), { cwd, env: git.env ?? process.env, encoding: "utf8", maxBuffer: 64 << 20, signal },
-      (error, stdout, stderr) => {
-        result = {
-          status: error ? typeof error.code === "number" ? error.code : 1 : 0,
-          stdout: stdout.trim(), stderr: stderr.trim() || error?.message || "",
-        };
-      });
-    // execFile can report an abort before the child has released its cwd.
-    child.once("close", () => resolve(result ?? { status: 1, stdout: "", stderr: "Git closed without a result" }));
-  });
-}
 function checkedOutput(r: GitResult, args: readonly string[], cwd: string): string {
   if (r.status !== 0) throw new Error(`git ${args.join(" ")} in ${cwd}: ${r.stderr || `exit ${r.status}`}`);
   return r.stdout;
@@ -206,8 +191,6 @@ function checkoutRow<Changes extends string[]|null>(
   const state = held ?? (changes?.length ? "dirty" : "free");
   return { name, path, state, branch: tree.branch, head: tree.head, changes, ahead: ahead ?? 0, behind: behind ?? 0, movedAt, presence };
 }
-// Only the fast report overlaps read-only Git commands. Keep its pressure bounded even in a large pool.
-const STATUS_WORKERS = 4;
 const taskBranch = (branch: string) => /^[A-Za-z0-9._/-]+$/.test(branch) && branch !== "main" && !branch.startsWith("-") && !branch.includes("..");
 const taskOf = (tree: Pick<PoolTree,'branch'|'presence'>) => tree.branch ?? (tree.presence?.state === 'attached' ? tree.presence.recordedBranch ?? null : null);
 /** 1 for a tree with a cargo target, which a task reuses instead of building cold. */
@@ -233,12 +216,12 @@ export function registeredRunTrees(pool:PoolFolders,registered:readonly {path:st
 export type PoolEffects = {
   folders: typeof poolAt;
   run: typeof run;
-  runStatusGit: typeof runStatusGit;
   worktrees: typeof worktrees;
   revParse: typeof revParse;
   deleteBranch: typeof deleteBranch;
   list(path:string):string[];
   exists(path:string):boolean;
+  read(path:string):string;
   mtime(path:string):number;
   clock():number;
   capacity: (options: ConstructorParameters<typeof DiskCapacity>[0]) => DiskCapacity;
@@ -254,7 +237,7 @@ export type PoolEffects = {
 };
 
 const livePoolEffects: PoolEffects = {
-  folders:poolAt, run, runStatusGit, worktrees, revParse, deleteBranch, list:readdirSync, exists:existsSync, mtime:path=>statSync(path).mtimeMs,
+  folders:poolAt, run, worktrees, revParse, deleteBranch, list:readdirSync, exists:existsSync, read:path=>readFileSync(path,'utf8'), mtime:path=>statSync(path).mtimeMs,
   clock:Date.now, capacity: options=>new DiskCapacity(options),
   pin: (path,create)=>TreePin.open(path,create), treeResource:path=>GateResource.tryAcquire(path),
   completedBuild, presence:workerPresence, assertPresenceWritable:assertWorkerPresenceWritable, writePresence:writeWorkerPresence,
@@ -264,17 +247,17 @@ const livePoolEffects: PoolEffects = {
 export class Pool {
   readonly dir: string; readonly folders: PoolFolders; readonly git: Git; readonly inputs: Inputs; readonly remote: string | null;
   private readonly effects: PoolEffects;
-  readonly capacity:DiskCapacity;private readonly users:(tree:string,ownPin?:TreePin,runTrees?:readonly string[])=>TreeUser[];private readonly target: (tree: string) => number | null;
+  readonly capacity:DiskCapacity;private readonly users:(tree:string,ownPin?:TreePin)=>TreeUser[];private readonly target: (tree: string) => number | null;
   constructor(dir: string, git: Git, inputs: Inputs = () => {}, options: PoolOptions = {}) {
     this.effects=options.effects??livePoolEffects;
     this.folders = this.effects.folders(dir); this.dir = this.folders.dir; this.git = git; this.inputs = inputs; this.remote = options.remote === undefined ? "origin" : options.remote;
     this.capacity=this.effects.capacity({env:git.env,host:options.host,pool:{...this.folders,git},reclamation:options.reclamation});
     this.target = options.targetBytes ?? duTarget;
-    const users=options.users??((tree:string,ownPin?:TreePin,runTrees?:readonly string[])=>treeUsers(tree,{
-      ...options.processes,self:undefined,ownPin,runTrees:runTrees??registeredRunTrees(this.folders,this.effects.worktrees(this.git)),
+    const users=options.users??((tree:string,ownPin?:TreePin)=>treeUsers(tree,{
+      ...options.processes,self:undefined,ownPin,runTrees:registeredRunTrees(this.folders,this.effects.worktrees(this.git)),
     }));
-    this.users=(tree,ownPin,runTrees)=>{
-      try{const pins=TreePin.users(tree,ownPin);return pins.length?pins:users(tree,ownPin,runTrees);}
+    this.users=(tree,ownPin)=>{
+      try{const pins=TreePin.users(tree,ownPin);return pins.length?pins:users(tree,ownPin);}
       catch(error){if(error instanceof TreeOwnershipUnavailable)throw new PoolOwnershipUnavailable(error);throw error;}
     };
   }
@@ -332,9 +315,9 @@ export class Pool {
     });
   }
   /** A failed ownership observation keeps the tree and names the failure. */
-  private observeUsers<Changes extends string[]|null>(tree: PoolTree<Changes>, ownPin?:TreePin, runTrees?:readonly string[]): StatusTree<Changes> {
+  private observeUsers(tree: PoolTree, ownPin?:TreePin): StatusTree {
     const state=tree.branch===null?'held-detached':tree.state;
-    try { const users=this.users(tree.path,ownPin,runTrees); return { ...tree, state:users.length?state:tree.state, users }; }
+    try { const users=this.users(tree.path,ownPin); return { ...tree, state:users.length?state:tree.state, users }; }
     catch (error) { if (error instanceof PoolOwnershipUnavailable) return { ...tree, state, users: [], ownershipError: error.message }; throw error; }
   }
 
@@ -345,49 +328,41 @@ export class Pool {
   statusTrees(): StatusTree[] {
     return this.inventory().map(tree=>this.statusRow(tree));
   }
-  private statusRow<Changes extends string[]|null>(tree:PoolTree<Changes>,runTrees?:readonly string[]):StatusTree<Changes> {
+  private statusRow(tree:PoolTree):StatusTree {
     return tree.state==='free'||tree.state==='dirty'||tree.state==='landed'
-      ?this.observeUsers(tree,undefined,runTrees):{ ...tree, users: [] };
+      ?this.observeUsers(tree):{ ...tree, users: [] };
   }
 
-  /** Skip checkout walks when the branch or worker record already determines the state. */
-  async summaryTrees(signal:AbortSignal):Promise<StatusTree<string[]|null>[]> {
-    signal.throwIfAborted();
-    const main = this.effects.revParse(this.git, "refs/heads/main"), landed = this.landed();
-    const registered = this.effects.worktrees(this.git);
-    const rows = this.checkouts(this.names(),registered);
-    const runTrees = registeredRunTrees(this.folders,registered);
-    const observe = async (row:Checkout):Promise<PoolTree<string[]|null>> => {
+  /**
+   * The trees for a scheduler that asks every few seconds: no command runs in a
+   * tree and no process is looked at. What is left out is null. `free` says no
+   * task holds the tree; `take` decides whether it is clean and unused.
+   */
+  summaryTrees():PoolTree<null>[] {
+    const landed = this.landed(), distances = this.distances();
+    return this.checkouts(this.names()).map(row => {
       const {path,checkout:tree,presence} = row;
       if (!tree) return { ...missingCheckout(row), changes: null };
-      const run = (args:readonly string[]) => {
-        signal.throwIfAborted();
-        return this.effects.runStatusGit(this.git,args,path,signal);
-      };
-      const checked = async (args:readonly string[]) => checkedOutput(await run(args),args,path);
-      const held = heldState(tree,presence,landed);
-      const changes = held ? null : changeLines(await checked(STATUS_ARGS));
-      const distance = await checked(distanceArgs(main,tree.head));
-      const movedAt = reflogTime(await run(HEAD_LOG_ARGS)) ?? this.headMtime(await run(HEAD_PATH_ARGS));
-      return checkoutRow(row,tree,held,changes,distance,movedAt);
-    };
-
-    // Each worker awaits its child before taking another row. Drain the observations
-    // before reporting the earliest failure in the same numeric order as the rows.
-    const pending = rows.entries();
-    const results:PromiseSettledResult<PoolTree<string[]|null>>[] = [];
-    await Promise.all(Array.from({length:Math.min(STATUS_WORKERS,rows.length)}, async () => {
-      for (const [index,row] of pending) {
-        if (signal.aborted) return;
-        try { results[index] = {status:"fulfilled",value:await observe(row)}; }
-        catch (reason) { results[index] = {status:"rejected",reason}; }
-      }
-    }));
-    signal.throwIfAborted();
-    return results.map(result => {
-      if (result.status === "rejected") throw result.reason;
-      return this.statusRow(result.value,runTrees);
+      let distance = distances.get(tree.head);
+      if (distance === undefined) distances.set(tree.head,distance=this.checked(distanceArgs("refs/heads/main",tree.head),this.git.root));
+      return checkoutRow(row,tree,heldState(tree,presence,landed),null,distance,this.headMoved(path));
     });
+  }
+  /** Each branch tip's distance from main ("behind ahead"), by one command. */
+  private distances():Map<string,string> {
+    const listed=this.checked(['for-each-ref','--format=%(objectname) %(ahead-behind:refs/heads/main)','refs/heads'],this.git.root);
+    return new Map(listed.split('\n').filter(Boolean).map(line=>{const [sha,ahead,behind]=line.split(' ');return [sha!,`${behind} ${ahead}`];}));
+  }
+  /** `movedAt` from the checkout's own files: its reflog's last line, else its HEAD's change. */
+  private headMoved(path:string):number|null {
+    try {
+      const gitDir=/^gitdir: (.+)$/m.exec(this.effects.read(join(path,'.git')))?.[1];
+      if(gitDir===undefined)return null;
+      let log='';
+      try { log=this.effects.read(join(gitDir,'logs/HEAD')); } catch { /* a repository without reflogs */ }
+      const at=/> (\d+) [+-]\d{4}(?:\t.*)?\n?$/.exec(log)?.[1];
+      return at===undefined?this.effects.mtime(join(gitDir,'HEAD')):Number(at)*1000;
+    } catch { return null; }
   }
   /** Each tree, with its target measured. */
   measured<T extends PoolTree>(trees: readonly T[]): MeasuredTree<T>[] { return trees.map(t => ({ ...t, targetBytes: this.target(t.path) })); }
@@ -874,14 +849,14 @@ export function describeRoom(room: Room): string {
 }
 
 /** What the pool's status says, for a scheduler (`status --json`). */
-export function statusJson(dir: string, trees: readonly MeasuredTree<StatusTree<string[] | null>>[], room: Room, now = Date.now(),trash:readonly TrashEntry[]=[],version:2|3=2) {
+export function statusJson(dir: string, trees: readonly (MeasuredTree<PoolTree<string[] | null>> & Partial<Pick<StatusTree,'users'|'ownershipError'>>)[], room: Room, now = Date.now(),trash:readonly TrashEntry[]=[],version:2|3=2) {
   return {
     version, pool: dir, trash, idle_limit_ms: IDLE_LIMIT_MS, warm_minimum: WARM_MINIMUM,
     room: { ok: room.ok, free_bytes: room.freeBytes, floor_bytes: room.floorBytes, mount: room.mount, why: room.why },
     trees: trees.map(t => ({
       name: t.name, path: t.path, state: t.state, task: taskOf(t), head: t.head, ahead: t.ahead, behind: t.behind, uncommitted: t.changes?.length ?? null,
       moved_at: t.movedAt === null ? null : new Date(t.movedAt).toISOString(), idle_ms: t.movedAt === null ? null : Math.max(0, now - t.movedAt), target_bytes: t.targetBytes,
-      users: t.users.map(user => ({ pid: user.pid, command: user.command, where: user.where })),
+      users: t.users?.map(user => ({ pid: user.pid, command: user.command, where: user.where })) ?? null,
       ...(t.ownershipError?{ownership_error:t.ownershipError}:{}),
       ...(t.presence?{worker_presence:t.presence.diagnostic?'unknown':t.presence.state,detached_at:t.presence.detachedAt,
         presence_diagnostic:t.presence.diagnostic??null}:{}),
@@ -927,11 +902,11 @@ function livePool(dir:string):Pool {
 
 const POOL_USAGE = [
   "usage: pool.ts status [--json [--details]] | take <branch> | take --issue <N> [--slug <words>] | attach <branch> | detach <branch> | give <branch|tree> [--discard] | init <n> | prune [--pool <dir>]",
-  "status --json (version 3) returns null for unmeasured uncommitted counts and target_bytes.",
-  "Use --details for the full version 2 JSON, including measured counts and target sizes.",
+  "status --json (version 3) runs nothing in a tree: uncommitted, users and target_bytes are null, and a free tree may have changes.",
+  "Use --details for the full version 2 JSON, which measures them.",
 ].join("\n");
 
-export async function runPoolCommand(argv: string[], open:(dir:string)=>Pool=livePool, output:PoolOutput=console, now?:()=>number, signal=new AbortController().signal): Promise<number> {
+export function runPoolCommand(argv: string[], open:(dir:string)=>Pool=livePool, output:PoolOutput=console, now?:()=>number): number {
   if (argv.includes("--help")) { output.log(POOL_USAGE); return 0; }
   const value = (name: string) => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined; };
   const dir = value("--pool") ?? POOL_HOME;
@@ -945,7 +920,7 @@ export async function runPoolCommand(argv: string[], open:(dir:string)=>Pool=liv
     if (command === "status" || command === undefined) {
       const json = args.includes("--json"), at = now?.();
       if (!json || args.includes("--details")) return reportPoolStatus(pool,json,output,at);
-      const trees = (await pool.summaryTrees(signal)).map(tree => ({ ...tree, targetBytes: null }));
+      const trees = pool.summaryTrees().map(tree => ({ ...tree, targetBytes: null }));
       output.log(JSON.stringify(statusJson(pool.dir,trees,pool.room(),at,pool.trash(),3),null,2));
       return 0;
     } else if (command === "take" && target) { const t = pool.take(target); output.log(`${t.path}\n  task ${taskOf(t)}, at ${t.head.slice(0, 12)}`); }
@@ -959,23 +934,9 @@ export async function runPoolCommand(argv: string[], open:(dir:string)=>Pool=liv
     else { output.error(POOL_USAGE); return 2; }
     return 0;
   } catch (error) {
-    if (signal.aborted) return 1;
     output.error(`pool: ${(error as Error).message}`);
     return poolExit(error);
   }
 }
 
-runAsCommand(import.meta.url, async () => {
-  const abort = new AbortController();
-  const done = Promise.withResolvers<void>();
-  const unregister = registerCommandCloser("pool command", {
-    cancel: () => abort.abort(),
-    close: () => done.promise,
-  });
-  try {
-    return await runPoolCommand(process.argv.slice(2),livePool,console,undefined,abort.signal);
-  } finally {
-    done.resolve();
-    unregister();
-  }
-});
+runAsCommand(import.meta.url, () => runPoolCommand(process.argv.slice(2)));
