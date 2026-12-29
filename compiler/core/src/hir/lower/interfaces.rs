@@ -1509,37 +1509,6 @@ pub(super) fn declare_interface_methods(
             ));
             continue;
         };
-        // **Only a call that passes the packed array is refused.** A protocol
-        // walk (`for`-`of`, spread, `yield*`'s first step) calls `next` with
-        // the receiver alone, which every implementation takes; a call
-        // written through the interface packs its rest arguments into one
-        // array, which an implementation declaring no rest would read as its
-        // first argument (`CallArgumentCount` in `verify`).
-        if let Some(position) = rest_position(builder, *root, member)
-            && let Some(&at) = entries
-                .get(slot)
-                .into_iter()
-                .flatten()
-                .find(|&&at| !takes_the_rest_at(&program.funcs[at], position))
-        {
-            let reason = format!(
-                "a call that passes arguments to an interface method with a rest parameter, \
-                 implemented by `{}` without one: the call packs its rest arguments into one \
-                 array, and this implementation takes them one by one",
-                program.funcs[at].name
-            );
-            let mut names = vec![(*slot, declared.clone())];
-            if let Some(raising) = hierarchy.slots.get(&(*root, member.clone(), true)) {
-                names.push((*raising, format!("{declared}{RAISING_SUFFIX}")));
-            }
-            for (slot, name) in names {
-                let name = format!("{name}@packed-rest-refused");
-                packed_calls.insert(slot, (name.clone(), position + 1));
-                program
-                    .uncompiled
-                    .push(crate::hir::Uncompiled::refused(name, reason.clone()));
-            }
-        }
         let shell =
             self::declaration(builder, *root, member, body, &declared).unwrap_or_else(|| {
                 declaration_shell(
@@ -1548,6 +1517,25 @@ pub(super) fn declare_interface_methods(
                     HirType::Managed(ManagedType::Object(*root)),
                 )
             });
+        if let Some(position) = rest_position(builder, *root, member) {
+            let implementations = entries.get(slot).map_or(&[][..], Vec::as_slice);
+            let (takes, reason) = packed_rest_reach(program, implementations, position, &shell);
+            let mut slots = vec![(*slot, declared.clone())];
+            if let Some(raising) = hierarchy.slots.get(&(*root, member.clone(), true)) {
+                slots.push((*raising, format!("{declared}{RAISING_SUFFIX}")));
+            }
+            for (slot, name) in slots {
+                packed_calls.insert(
+                    slot,
+                    PackedRest {
+                        name: format!("{name}@packed-rest-refused"),
+                        bound: position + 1,
+                        takes: takes.clone(),
+                        reason: reason.clone(),
+                    },
+                );
+            }
+        }
         declare.push(shell);
     }
     refuse_packed_calls(program, &packed_calls);
@@ -1586,30 +1574,129 @@ fn takes_the_rest_at(implementation: &super::Func, position: usize) -> bool {
         )
 }
 
-/// Point each call through a slot in `refused` that passes more than its
-/// arguments' bound (the receiver and the positions before the rest) at the
-/// slot's refused name, so the cascade refuses its callers by name as it does
-/// any refused callee. A call within the bound keeps its dispatch.
-fn refuse_packed_calls(
-    program: &mut Program,
-    refused: &std::collections::BTreeMap<u32, (String, usize)>,
-) {
-    if refused.is_empty() {
+/// What a call through a slot whose method declares a rest parameter at
+/// `position` must pack to reach `implementations`: the array type they all
+/// take there (none when one takes no rest, or two take different arrays),
+/// and the reason a call packing anything else is refused.
+///
+/// **Only a call that packs the rest array is checked.** A protocol walk
+/// (`for`-`of`, spread, `yield*`'s first step) calls `next` with the receiver
+/// alone. A call written through the interface packs its rest arguments --
+/// none or some -- into one array typed as the interface declares the rest
+/// (`[] | [any]` for `Iterator<T>`'s `next`), and the slot was declared from
+/// an implementation's own parameters: one that takes no rest has no
+/// position for the array (`CallArgumentCount` in `verify`), and one that
+/// types it otherwise reads it as another array (`CallArgumentType`).
+fn packed_rest_reach(
+    program: &Program,
+    implementations: &[usize],
+    position: usize,
+    shell: &Func,
+) -> (Option<HirType>, String) {
+    let bound = position + 1;
+    if let Some(&at) = implementations
+        .iter()
+        .find(|&&at| !takes_the_rest_at(&program.funcs[at], position))
+    {
+        return (
+            None,
+            format!(
+                "a call through an interface method with a rest parameter, implemented by `{}` \
+                 without one: the call packs its rest arguments, none or some, into one array, \
+                 and this implementation has no position for it",
+                program.funcs[at].name
+            ),
+        );
+    }
+    let rest_of = |at: usize| program.funcs[at].params.get(bound).map(|param| &param.ty);
+    let first = implementations.first().copied();
+    let first_name = first.map_or(shell.name.as_str(), |at| program.funcs[at].name.as_str());
+    if let Some(&at) = implementations
+        .iter()
+        .find(|&&at| first.is_some_and(|first| rest_of(at) != rest_of(first)))
+    {
+        return (
+            None,
+            format!(
+                "a call through an interface method with a rest parameter, implemented by `{}` \
+                 with another array type than `{first_name}`: one packed array cannot be both",
+                program.funcs[at].name
+            ),
+        );
+    }
+    // The slot's own declaration, when it came from the interface rather
+    // than from an implementation, may type the rest otherwise: then no
+    // packed call reaches them.
+    let takes = shell
+        .params
+        .get(bound)
+        .map(|param| param.ty.clone())
+        .filter(|ty| first.is_none_or(|first| rest_of(first) == Some(ty)));
+    let reason = format!(
+        "a call through an interface method with a rest parameter, implemented by \
+         `{first_name}`: the call packs its rest arguments, none or some, into an array typed as \
+         the interface declares the rest, and the implementations take another array type"
+    );
+    (takes, reason)
+}
+
+/// How calls through an interface slot whose method declares a rest
+/// parameter reach its implementations.
+struct PackedRest {
+    /// The refused entry a call that cannot reach them names instead.
+    name: String,
+    /// The receiver and the positions before the rest: a call passing more
+    /// packs the rest array.
+    bound: usize,
+    /// The array type every implementation takes at the rest, when they all
+    /// take one and the same: a packed call of exactly that type reaches them.
+    takes: Option<HirType>,
+    reason: String,
+}
+
+/// Point each call through a slot in `rules` that packs a rest array its
+/// implementations do not take at the slot's refused name, so the cascade
+/// refuses its callers by name as it does any refused callee, and record the
+/// names that a call now names. A call within the bound keeps its dispatch.
+fn refuse_packed_calls(program: &mut Program, rules: &std::collections::BTreeMap<u32, PackedRest>) {
+    if rules.is_empty() {
         return;
     }
+    let mut named = std::collections::BTreeSet::new();
     for func in &mut program.funcs {
         for block in &func.blocks {
             for value in &block.ops {
-                if let super::OpKind::Call { callee, args, .. } =
-                    &mut func.values[value.0 as usize].kind
-                    && let super::Callee::Virtual { slot, .. } = callee
-                    && let Some((name, bound)) = refused.get(slot)
-                    && args.len() > *bound
+                let super::OpKind::Call { callee, args, .. } = &func.values[value.0 as usize].kind
+                else {
+                    continue;
+                };
+                let super::Callee::Virtual { slot, .. } = callee else {
+                    continue;
+                };
+                let Some(rule) = rules.get(slot) else {
+                    continue;
+                };
+                let reaches = args.len() <= rule.bound
+                    || (args.len() == rule.bound + 1
+                        && rule.takes.as_ref()
+                            == Some(&func.values[args[rule.bound].0 as usize].ty));
+                if reaches {
+                    continue;
+                }
+                named.insert(*slot);
+                if let super::OpKind::Call { callee, .. } = &mut func.values[value.0 as usize].kind
                 {
-                    *callee = super::Callee::Direct(name.clone());
+                    *callee = super::Callee::Direct(rule.name.clone());
                 }
             }
         }
+    }
+    for slot in named {
+        let rule = &rules[&slot];
+        program.uncompiled.push(crate::hir::Uncompiled::refused(
+            rule.name.clone(),
+            rule.reason.clone(),
+        ));
     }
 }
 

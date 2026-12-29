@@ -1,4 +1,4 @@
-// expect: a call that passes arguments to an interface method with a rest parameter, implemented by
+// expect: a call through an interface method with a rest parameter, implemented by `Quiet#step` without one
 //
 // A call through `Stepper` packs its arguments into the rest array, and `Quiet#step` takes none:
 // the slot's declaration came from one implementation's own parameters, so the call passed one
