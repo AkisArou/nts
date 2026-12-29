@@ -8396,6 +8396,19 @@ test("native counts: a count red holds the core red, searches and reverts nothin
   assert.equal(readState(repo.layout.state).bisects, undefined);
 });
 
+test("a count red is counted from the newest core whose count step passed, not the last green core", t => {
+  const repo = repository(t), state = emptyState();
+  const fx = { layout: repo.layout, now: () => new Date("2026-12-29T00:00:00Z") };
+  const [green, passed, red] = ["a", "b", "c"].map(c => c.repeat(40)) as [string, string, string];
+  state.core.last_green = { commit: green, run: "", verdict: "green", at: "", failed: [] };
+  state.core.counts_passed = passed;
+  const run = join(repo.layout.runs, "core-red");
+  mkdirSync(run, { recursive: true });
+  const m = countRose({ commit: red, run, verdict: "red", steps: { [NATIVE_COUNTS]: "FAIL" }, reasons: {} }, "nbody", "richards");
+  noteReds(fx, state, "core", { commit: red, run: m.run, verdict: "red", at: "", failed: [NATIVE_COUNTS] }, ["build", NATIVE_COUNTS]);
+  assert.deepEqual(state.reds?.map(entry => [entry.green, entry.command]), [[passed, countCommand(passed, red, ["nbody", "richards"])]]);
+});
+
 test("bisect.ts refuses a count step even with no count red noted", t => {
   const repo = repository(t);
   writeState(repo.layout.state, emptyState());
