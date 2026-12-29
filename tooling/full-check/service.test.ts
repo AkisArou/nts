@@ -6349,6 +6349,7 @@ test("a night by hand first publishes the night left over, then measures the com
     writeFileSync(record, JSON.stringify(partial));
     return { admitted: true, status: 0, record };
   } });
+  hand.schedule = { nightly: "03:00", cadence: SPRINT_CADENCE }; // by hand, whatever the cadence
   const done = await nightlyAt(hand, asked, async () => {
     const state = readState(repo.layout.state), publication = state.bench_publication;
     if (state.benchmarks_due?.measuring) return measureIn(hand);
@@ -6688,6 +6689,12 @@ test("a controller that restarts while nts-bench measures adopts its unit by nam
   // Stopped by hand part way: gone, with no outcome. Started once more, in its tree set up afresh.
   writeFileSync(join(repo.layout.bench, "half-run.txt"), "x\n");
   after.units.stop(BENCH_UNIT);
+  const steady = after.schedule;
+  after.schedule = { ...steady, cadence: { ...steady.cadence, coresOnly: true } };
+  assert.equal(await cycle(after), "idle");
+  assert.equal(after.units.specs.length, 1, "a cadence of cores only does not start it again");
+  assert.match(readState(repo.layout.state).benchmarks_due!.waiting!, /Retry waits while the cadence runs cores only/);
+  after.schedule = steady;
   assert.equal(await cycle(after), "idle");
   assert.equal(after.units.specs.length, 2, "started once more");
   assert.equal(existsSync(join(repo.layout.bench, "half-run.txt")), false);
@@ -9906,6 +9913,35 @@ test("a core culprit search displaces wide and never yields to a stale core", as
   }
 });
 
+test("a cadence of cores only runs the core past a wide search that holds the next turn, keeps the search, and starts no wide run", async t => {
+  for (const coresOnly of [true, false]) {
+    const f = await yieldFixture(t, STALE_MS + 1);
+    const state = readState(f.repo.layout.state);
+    const search = state.searching;
+    assert.ok(search?.part === "wide");
+    search.probeNext = true;
+    writeState(f.repo.layout.state, state);
+    f.fx.memoryWaiter = () => null;
+    f.fx.queue.busy = () => null;
+    if (coresOnly) f.fx.schedule = { ...f.fx.schedule, cadence: { ...f.fx.schedule.cadence, coresOnly } };
+
+    if (!coresOnly) {
+      await cycle(f.fx);
+      assert.equal(f.rows()[0]?.label, "wide-probe", "the control: the search takes its turn first");
+      continue;
+    }
+    assert.equal(await cycle(f.fx), "core");
+    assert.equal(verified(f.repo), f.next);
+    f.clock.now = new Date(f.clock.now.getTime() + 48 * HOUR_MS); // past the wide gap and two nightly slots
+    for (let i = 0; i < 4; i++) await cycle(f.fx);
+    assert.deepEqual(f.rows().filter(row => row.label !== "core"), []);
+    const after = readState(f.repo.layout.state);
+    assert.deepEqual(after.searching, search, "the search is kept with its probes and its turn");
+    assert.equal(after.benchmarks_due?.measuring, undefined);
+    assert.equal(after.wide.waiting, "off while the cadence runs cores only");
+  }
+});
+
 test("a restarted wide search gets one probe per turn even when each core leaves stale main", async t => {
   const f = await yieldFixture(t, STALE_MS + 1);
   const landDuringCore = () => {
@@ -10232,9 +10268,10 @@ test("a red core measured in parts moves nothing and is not taken again", async 
   assert.equal(repo.git.commit("refs/heads/verified"), fixed);
 });
 
-test("under the sprint cadence the core before the nightly benchmarks starts in their lead window", async t => {
+test("a spaced cadence starts the core before the nightly benchmarks in their lead window", async t => {
   const repo = repository(t), gate = fakeGate(repo, { all: ["tests"], wide: [] });
-  const fx = harness(repo, gate, { schedule: { nightly: "03:00", cadence: SPRINT_CADENCE } });
+  const { coresOnly: _, ...cadence } = SPRINT_CADENCE;
+  const fx = harness(repo, gate, { schedule: { nightly: "03:00", cadence } });
   let now = new Date(2026, 10, 6, 22, 0);
   fx.now = () => now;
   const cores = () => gate.measured.filter(p => p.label === "core").map(p => p.commit);

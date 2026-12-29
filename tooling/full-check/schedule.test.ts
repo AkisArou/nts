@@ -121,7 +121,8 @@ test('a hard wide exclusion survives the nightly deadline without consuming a st
 });
 
 test("the core cadence spaces core starts and opens the nightly lead window", () => {
-  const sprint: Schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
+  const { coresOnly, ...spaced } = SPRINT_CADENCE;
+  const sprint: Schedule = { nightly: "03:00", cadence: spaced };
   assert.equal(coreGapWait(schedule, at(6, 9), at(6, 10)), null, "the steady cadence never waits");
   assert.equal(coreGapWait(sprint, undefined, at(6, 10)), null);
   assert.deepEqual(coreGapWait(sprint, at(6, 9), at(6, 12)), at(6, 15));
@@ -131,4 +132,10 @@ test("the core cadence spaces core starts and opens the nightly lead window", ()
   assert.equal(coreGapWait(sprint, at(6, 22), at(7, 1, 30)), null);
   // Started inside the window: the window has served, and the gap holds.
   assert.deepEqual(coreGapWait(sprint, at(7, 1, 30), at(7, 2)), at(7, 7, 30));
+  // Cores only: no benchmark waits for a core, so no window opens.
+  assert.equal(coresOnly, true, "the sprint runs cores only");
+  assert.equal("coresOnly" in STEADY_CADENCE, false, "ending the sprint ends it");
+  const only: Schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
+  assert.deepEqual(coreGapWait(only, at(6, 22), at(7, 1, 30)), at(7, 4));
+  assert.equal(coreGapWait(only, at(6, 22), at(7, 4)), null);
 });

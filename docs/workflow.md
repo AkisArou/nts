@@ -592,7 +592,11 @@ they cannot poison the reusable baseline for unchanged artifacts.
   (its revert or fix forward) are never delayed, and a core may start in the
   two hours before the nightly slot whatever the gap, so the benchmarks
   measure a `verified` that covers the day's `main`. The status names a
-  waiting core and the time it may start.
+  waiting core and the time it may start. While the cadence says `coresOnly`,
+  as the sprint's does, the controller starts no wide run, wide culprit
+  search or nightly benchmark, and that two-hour window does not open. An open
+  wide search stays saved and goes on once the field is gone;
+  `service.ts --nightly <commit>` still measures by hand.
   A core's `tooling` step runs only the test files the changes since the
   last green core reach, by the landing's own table
   (`rangeToolingReach`), the slow list in `tooling/gate/tooling-slow.json`
@@ -4088,7 +4092,9 @@ death; an absent timestamp remains explicit after forced termination.
   `main` starts at least six hours after the last green core started, and an
   unverified `main` outranks agents only after six hours. Probes,
   confirmations, the cores after a red and the core before the nightly
-  benchmarks keep their timing. A sprint measure, to be reviewed about
+  benchmarks keep their timing. The same cadence says `coresOnly`: wide work
+  and nightly benchmarks are off, because each held the machine for an hour or
+  more after every green core. A sprint measure, to be reviewed about
   2027-01-05: ending it sets `CADENCE = STEADY_CADENCE`
   ([log](records/notebooks/decisions-log.md#cores-run-on-a-six-hour-cadence-during-the-sprint-12-29)).
 

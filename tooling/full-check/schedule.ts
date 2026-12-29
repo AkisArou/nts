@@ -16,18 +16,22 @@ export type NightlySlot = Pick<Schedule, "nightly">;
  * forward) and the core that serves the nightly benchmark are not delayed.
  * `staleVerifiedMs`: past this age of the oldest unverified main commit, the
  * core takes the culprit-search rank ahead of agents.
+ * `coresOnly`: the controller starts no wide run, wide culprit search or
+ * nightly benchmark. An open wide search and a due night stay saved, and go on
+ * once the cadence no longer says so. `--nightly` by hand is not affected.
  */
-export type Cadence = { coreMinGapMs: number; staleVerifiedMs: number };
+export type Cadence = { coreMinGapMs: number; staleVerifiedMs: number; coresOnly?: true };
 const HOUR_MS = 3_600_000;
 /** A core on every new main, promoted after two hours unverified. */
 export const STEADY_CADENCE: Cadence = { coreMinGapMs: 0, staleVerifiedMs: 2 * HOUR_MS };
 /**
  * Sprint measure (owner, 2026-12-29; review about 2027-01-05): a core holds
  * 16-22 GiB for about an hour, and seven to ten a day kept agents' compile
- * jobs waiting over 100 minutes. About four cores a day, and agents go first
- * for six hours. Ending the sprint is `CADENCE = STEADY_CADENCE`.
+ * jobs waiting over 100 minutes. About four cores a day, agents go first for
+ * six hours, and the machine runs cores only. Ending the sprint is
+ * `CADENCE = STEADY_CADENCE`.
  */
-export const SPRINT_CADENCE: Cadence = { coreMinGapMs: 6 * HOUR_MS, staleVerifiedMs: 6 * HOUR_MS };
+export const SPRINT_CADENCE: Cadence = { coreMinGapMs: 6 * HOUR_MS, staleVerifiedMs: 6 * HOUR_MS, coresOnly: true };
 export const CADENCE: Cadence = SPRINT_CADENCE;
 /** The nightly benchmark's core starts this long before the slot, whatever the gap, so verified can reach the day's main by then. */
 export const NIGHTLY_CORE_LEAD_MS = 2 * HOUR_MS;
@@ -51,6 +55,8 @@ function at(day: Date, clock: string): Date {
 }
 
 export type WideDecision = { due: "nightly" | "advanced" | null; waiting: string | null };
+/** The wide decision while the cadence runs cores only. */
+export const WIDE_OFF: WideDecision = { due: null, waiting: "off while the cadence runs cores only" };
 
 export function wideMemoryWaiter(waiting: readonly { rank: Priority; what: string }[]): string | null {
   const first = waiting.find(entry => entry.rank !== "full-check");
@@ -108,13 +114,15 @@ export function dueNightly(schedule: NightlySlot, lastAnswer: Date | undefined, 
  * Whether a core on a newer main may start now under `cadence`: once the
  * minimum gap since the last core's start has passed, or when the last core
  * started before the window of `NIGHTLY_CORE_LEAD_MS` ahead of the next
- * nightly slot and `now` is inside it. Null when it may; otherwise when.
+ * nightly slot and `now` is inside it. A cadence of cores only has no nightly
+ * benchmark, so no window. Null when it may; otherwise when.
  */
 export function coreGapWait(schedule: Schedule, lastStart: Date | undefined, now: Date): Date | null {
   const gap = schedule.cadence.coreMinGapMs;
   if (gap <= 0 || !lastStart || !Number.isFinite(lastStart.getTime())) return null;
   const free = new Date(lastStart.getTime() + gap);
   if (now.getTime() >= free.getTime()) return null;
+  if (schedule.cadence.coresOnly) return free;
   const slot = nextNightly(schedule, lastNightly(schedule, now));
   const window = new Date(slot.getTime() - NIGHTLY_CORE_LEAD_MS);
   if (now.getTime() >= window.getTime() && lastStart.getTime() < window.getTime()) return null;
