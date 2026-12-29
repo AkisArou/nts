@@ -109,7 +109,7 @@ Nothing reaches `main` except through the landing check
 ([`docs/workflow.md`](docs/workflow.md)). From your pool tree:
 
 ```sh
-node tooling/landing/check.ts <commit> --dry-run   # the steps, the deferred ones, the estimate; runs the owed tree checks
+node tooling/landing/check.ts <commit> --dry-run   # the steps, the deferred ones, the estimate; runs nothing
 node tooling/landing/check.ts <commit>             # queue it; run it in the background
 node tooling/landing/check.ts rerun <id> --step <name>   # run one step of a refused landing again, in your tree
 ```
@@ -132,19 +132,16 @@ call past its allowance) is a recorded `timeout`, a loud defect. Withdraw with `
 never by stopping a unit. `check.ts status` lists the queue, and
 `node tooling/full-check/service.ts --status` says what the full check is
 doing; with `--json`, each prints the same as JSON. Documentation and
-fixtures use the same queue. The full check runs the fallback census. A new gate step needs a
-`LANDING` row in `owed.mjs`, and a new tooling directory a rule, so that a
-change owes only what it reaches.
+fixtures use the same queue. One table maps
+folders to steps (`tooling/gate/change-steps.ts`). A new gate step runs only
+after landing until a row there names it, and a path no row matches runs
+everything.
 
-Modules declare the inputs they read (static imports,
-`new URL(asset, import.meta.url)` and reader descriptors); shell/Python
-text inference only adds checks. On
-2026-11-12 a fixture's glob literal placed unknown paths and discharged their
-full fallback. [The workflow](docs/workflow.md#landing-the-landing-check)
-defines anchors, directory claims and the `gate-inputs` ratchet. Quoted module
-text does not declare a reader. A staged fixture carries its private grants in
-`fixtureInput`; a discovered module set uses `moduleMembers`, and a compiler's
-explicit config uses `projectConfig`, from the shared reader-input owner.
+A staged fixture needs every file its modules read: static imports,
+`new URL(asset, import.meta.url)` and the descriptors in
+`tooling/gate/reader-inputs/main.ts` declare them
+([the workflow](docs/workflow.md#landing-the-landing-check)). Quoted module
+text declares nothing.
 
 **After landing, the full check** (`nts-full-check`) runs the core on the
 newest `main` (during the sprint at most every six hours, by the cadence in
@@ -229,7 +226,8 @@ fixtures, examples and blockers did not.
 
 A change owes the pre-submission TypeScript record proof exactly when it
 touches `compiler/`, `runtime/`, `tests/typescript/` or a Cargo file, regardless
-of the landing selection.
+of the landing selection. A Markdown file under `compiler/`, `runtime/` or
+`tests/` owes no records proof: nothing compiles or reads it.
 For tooling-only and docs-only changes, TypeScript record steps listed under
 `deferred to the full check` by `check.ts --dry-run` run after landing.
 
@@ -298,24 +296,15 @@ package's directory) is not. Its landing runs the tree checks and the tooling
 test files its folders own or its imports reach (every one for gate or landing
 code; [the table](docs/workflow.md#landing-the-landing-check)), less the slow
 list in `tooling/gate/tooling-slow.json`, which only the full check runs. Neither form ever moves to the full check, so
-the landing check is where they run: a worker does not owe
-`node tooling/landing/check.ts <commit> --dry-run` or `--owed-tests` before
-submitting, and a reviewer does not ask for them. Both stay as tools, run in
-your clean pool tree at the commit: the dry run prints the selection and its
-estimate and names every red tree check, and `--owed-tests` runs the
-landing's tooling step, which helps after a refused landing.
+the landing check is where they run: a worker does not owe a dry run before
+submitting, and a reviewer does not ask for one.
 
 Before a change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust
 crate lands, run `node tooling/gate/inner.ts --no-agree`. It uses the gate's
 formatting and Clippy commands, builds a fresh compiler, seals the oracle
-capability and runs the gate's own `tests` step over the Rust test targets the
-landing's reach selection owes for your work, committed or not: the landing's
-targets, from the same selection, never a list of its own. On 2026-12-05 two
-landings went red in `tooling/cli`'s harness, which reach owes for a core or
-runtime change and the touched crates did not include. Reach includes the
-backend crates (`nts-codegen-{c,llvm,jvm}`) for every change that can alter
-them: a core change that passes core's tests has broken a backend's more than
-once. A selection that fails runs every target, never fewer. The step sets
+capability and runs the gate's own `tests` step over every Rust test target,
+as the landing does: a core change that passes core's tests has broken a
+backend's more than once. The step sets
 `NTS_CHECKERS=1` to bound each test process's checker pool and memory, runs
 every selected binary past a failing one, and gives each its own scratch. It
 also runs `clang-format --style=file --dry-run -Werror` on edited `runtime/c`
@@ -343,9 +332,7 @@ in `release`.
 **Every tooling module is checked strictly by the gate.** `tooling/tsconfig.json`
 owns all tooling TypeScript and the remaining `.mjs` modules with `checkJs`.
 New modules have zero diagnostics; existing per-module counts may only fall.
-The landing regenerates the tooling diagnostic inventory. The dry run checks
-its ratchet without updating the checkout. The full check records the full-gate
-inventory from its core census.
+The landing regenerates the tooling diagnostic inventory.
 Never edit counts by hand or suppress module checking. On 2026-11-11, most
 tooling modules had no strict gate route while a base config's default glob
 made them appear covered, and unchecked code accumulated thousands of diagnostics.

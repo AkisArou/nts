@@ -6971,6 +6971,20 @@ red prefix only locates the change; the refusal comes from that change by
 itself on main, since a red that needs another change is not its fault. The
 rest is always checked again as a whole, which costs a second run after each
 red. A jar conflict in the JVM runtime is built away in the replay.
+## Nothing traces what a test reads (12-29)
+
+For #1866 the owner approved deleting the machinery behind the traced
+selection: the selector (`owed.mjs`), the recorded Rust reader inputs and
+their audits (the `rust-inputs`, `gate-inputs`, `rust-runtime-structure` and
+`cargo-watch-parity` steps), the file observer, the worker proofs, the
+artifact shadow and the tooling load experiment. The separate `doctests` step
+goes too: the `tests` step already runs every doc example in Cargo's first
+pass, and a failing one fails it. The landing's table and the full check's
+whole core replace all of it. The declared inputs stay, because fixtures, the
+oracle's dependency identity and the records runs read them; the descriptors
+and graph options only the selector used are gone. This supersedes the entries on
+undeclared Rust reads, Rust input captures, selector records, doctest
+preparation and the dry run's tree checks.
 [Workflow](../../workflow.md#decisions)
 
 ## Pressure alone neither holds a start nor evicts, and no job waits for its whole forecast (12-29)

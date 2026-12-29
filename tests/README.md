@@ -27,8 +27,8 @@ program, a refusal that now compiles becomes a program. Its tsconfig's
   same commit.
 - Run a new fixture against the previous compiler too: if it passes on both, it
   does not test the fix.
-- `node tooling/gate/owed.mjs --commit HEAD` says which steps the new fixture
-  owes.
+- `node tooling/landing/check.ts HEAD --dry-run` says which steps the new
+  fixture owes.
 
 ## Where these used to be
 

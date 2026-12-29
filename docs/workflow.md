@@ -178,236 +178,32 @@ landing says which it left out. The landing passes the files to run in
 `NTS_TOOLING_FILES` and the slow ones in `NTS_TOOLING_DEFERRED`, which only
 its code sets: a shell that sets either is refused.
 
-**A change outside the corpus region builds no corpus Program.** A
-compiled-program project (a corpus fixture or benchmark case) may read only
-the corpus region: `tests/`, `compiler/`, `benchmarks/`, `runtime/`, the root
-`tsconfig*.json` files, and the installation inputs and installed packages.
-`tooling/gate/corpus-region.ts` owns the region; it widens only there, from a
-measured run. A range's changes decide one mode for both endpoints. When no
-changed path lies in the region, is one of the installation catalog's pins,
-or is a shell or Python script, the mode is `declared`: each corpus config is
-parsed, and nothing else. Its include, references, resolution roots and
-mappings, and the directories it lists, must lie in the region. The one
-exception is a corpus project that may be new to the graph: its declaring
-reader is a changed path or anything a changed path reaches by the
-selector's own walk (module edges, and the modules a shell or Python script
-it reaches is inferred to launch), or the catalogue that lists it changed. A changed `rust-runtime-inputs.json` counts
-for every project it declares. Such a project's Program is built and checked
-as in the other mode. Otherwise the
-mode is `checked`: every corpus Program is built, and every path it reads
-must lie in the region. The full check's census is always `checked`. In
-either mode, a read outside the region refuses the change, naming the
-project and the path. Type-check projects (the tooling, wpt and JVM types)
-always build their Programs. The two endpoints run at once in separate
-process groups. Each has a five-minute inactivity guard. Output, a change in
-group CPU counters, or a runnable or uninterruptible thread restarts its
-window. An endpoint that stays silent and inactive is reported as an
-instrument failure naming its revision.
-
 **A tooling-only change proves with its focused tests**, without
-`inner.ts`. The landing runs every tree check it owes and its owed tooling
-files: both forms are fixed, so the selection never moves them to the full
-check, and a worker owes neither `check.ts <commit> --dry-run` nor
-`--owed-tests` before submitting. They remain tools for diagnosis: the dry
-run runs the owed tree checks (below), and the owed-tests command runs the
-selected landing tooling files with the landing's slow-list deferrals on the
-same candidate, at agent rank. `inner.ts --no-agree` is for a
-change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust crate.
+`inner.ts`, which is for a change to `compiler/`, `runtime/`, `tests/`, a
+Cargo file or a Rust crate. The landing runs the tree checks and the tooling
+tests its row gives, and neither ever moves to the full check.
 
 The decisions log is append-only: dated entries go at its end, and a correction
 or superseding decision adds a new entry referencing the old one. Its exact
 `.gitattributes` rule uses Git's built-in union merge driver, so concurrent
 appends keep both entries in landing order. Other documents use normal merges.
 
-Placement follows declared readers: canonical step inputs, collected tests,
-static module imports and module-relative `new URL("asset", import.meta.url)`
-expressions. A literal containing only `.` and `..` segments is an anchor and
-declares no input. A named asset declares the file it resolves to, or every
-tracked file beneath it when it resolves to a directory. The census names
-each directory declaration, its reader and its breadth. Module text, including
-printed commands and fixture paths, grants no reader reach. Conservative shell
-and Python path inference may add checks; it cannot place a path or remove its
-full fallback.
-`dataDirectory(new URL("directory/", import.meta.url))`, from
-`tooling/gate/reader-inputs/main.ts`, declares a data directory: its tracked members
-are inputs, not host modules to parse. Entry modules, imports and unbranded
-URL assets retain their own production bytes even inside a data directory.
-`fileInput(new URL("file", import.meta.url))` declares exact immutable bytes
-read as text or data. It retains byte ownership without entering the file's
-imports or launches. Only entered modules take part in host-reference traversal;
-data members and exact file inputs keep their input obligations without making
-their strings or imports into readers. A later real import enters a file even
-if an earlier reader reached it as data or exact bytes.
-`acceptedRevisionData(new URL("path", import.meta.url))`, from
-`tooling/gate/accepted-revision-data.ts`, declares data read only
-from captured accepted-main blobs. Its opaque value can be consumed only by
-`acceptedRevision(repo)`'s reads: `.show`, `.grep`, `.files`, `.within`,
-`.matches`, and `.listing`, which lists the tree entries (modes, blob ids and
-paths) under the descriptor; that owner resolves `refs/heads/main` once,
-exposes its read-only revision and always passes that commit to Git.
-It returns content or a named unavailable observation.
-The source audit refuses every other use of the descriptor. These reads create
-no candidate-tree byte, membership, placement or staging obligation. Independent
-working-tree readers of the same path retain all their own obligations.
-`inspectionDirectory(new URL("population/", import.meta.url))` declares immutable
-bytes that a guard inspects. It retains byte-reader obligations for current,
-added and deleted members, but inspection alone never places a member or
-removes its full fallback. The canonical snapshot keeps placement separate
-from byte ownership and module traversal; independent module, file, data and
-project declarations retain their placement in either discovery order.
-Inspection-owned bytes cannot be substituted by a fixture data grant. The
-census reports each directory's role. Declared byte readers survive both prose
-precision and explicit execution-reader overrides.
-`conservativeDirectory(new URL("types/", import.meta.url))` declares a
-deliberately wider dependency while a reader lacks a precise model. Its row
-keeps the conservative role and reader context. It owns immutable current
-regular bytes and recursive presence/type facts, including absent roots, but
-grants neither executable placement nor private data substitution. Symbolic or
-unsupported traversal refuses by name. The census lists tracked paths under
-these roots with their readers and steps, separately from full-gate fallback.
-An intersecting path can also have a precise reader. A conservative namespace
-never replaces an exact component kind/link check during runtime assessment.
-`optionalFile(new URL("candidate", import.meta.url))` declares immutable regular
-bytes when present and the exact negative dependency when absent. It grants no
-placement or substitution. `directoryMembership(new URL("directory/",
-import.meta.url))` declares immediate physical child names and types, including
-untracked children. It owns metadata only: it neither copies child bytes nor
-places them. Unsupported filesystem types refuse by name. These explicit
-metadata readers may name the repository root; ordinary dot-only URL anchors
-remain non-readers. The shared graph retains each reader's fixture context.
-The copier stages genuine inputs before verifying metadata, refuses symlink
-ancestors and validates absent candidates without creating them. A private data
-grant changes membership only within that already declared namespace and never
-substitutes immutable bytes. Selection compares complete before/after child
-membership, including first or last descendants and batched renames, before
-prose or records shortcuts. Parsed runner handovers propagate these obligations
-alongside byte readers.
-`optionalModule(new URL("driver.mjs", import.meta.url))` uses the same exact
-presence owner, then enters a present module's real imports under its enclosing
-host/context role. Rust command declarations retain their Cargo module
-authority; compiled-only visits cannot become host entries accidentally.
-`directoryCandidates(new URL("cases/", import.meta.url), candidates)` retains
-physical shallow membership and each child's followed directory test. Literal
-candidate rows keep optional bytes, followed path existence, regular-file tests
-and directory tests distinct. An empty list retains only the enumerator and its
-directory filter. These metadata reads supply no module placement.
-The `jvm-members` step owns generated JVM catalogue freshness and reserved-name
-exclusivity. Its strict tooling operation scans its declared compiler, JVM
-runtime and tooling populations; synthetic controls exercise that same operation.
-Rust tests retain member semantics without launching this repository-wide audit.
-`projectConfig(new URL("tsconfig.solution.json", import.meta.url))` selects the
-config named by a compiler command. The pinned parser supplies its actual reads,
-inherited configs, project references and roots. Configs remain leaf bytes;
-roots enter the module graph.
-The graph acquires one project API lazily and owns its close. Each request
-still gets a fresh filesystem transaction and full Program with the declared
-config's original options. The pinned Program owns per-usage import/require
-conditions, package goals, explicit resolution-mode attributes, ambient roots and actual source
-edges. Authenticated installed SDK observations remain capabilities, separate
-from repository ownership.
-Each Program transaction produces its context-free reader identities and pin
-facts once. A compiled-program request also captures the emitter's nearest-config
-lookups; other project roles keep their declared config semantics. Snapshots
-compose these detached facts under their own reader and namespace context,
-unioning causes and refusing conflicting answers. Composition performs no new
-physical identity capture. Projecting consumers retain their compact roles as
-each target arrives. The batch retains distinct replay answers and authority
-descriptors instead of complete target snapshots. Scope-end validation still
-replays every distinct answer under each authority and checks project matches,
-source ownership and populations before returning any projection. Failed scopes
-release their validation state. Full-snapshot callers retain independent mutable
-results. A later scope constructs fresh Programs and captures fresh identities.
-Only a declared config or generated Program can retain an absent `node_modules`
-on a strict ancestor of the source root as a host-environment observation.
-Its descriptor names the request, config and Program's unresolved imports and
-explicit types; it does not attribute a callback to one import. Every replay
-checks the exact negative answer and physical absence. These facts remain keyed
-but contribute no repository reach. Present external paths and ambient or
-untagged external observations refuse.
-`generatedProject(configURL, directory, include)` first honors a supplied case
-config; its fallback uses the declared extends file and exact directory or
-TypeScript-tree include recipe at a real private ConfigDir. Only the prepared
-config's known private facts are derived; other callbacks retain their original
-repository or SDK provenance. Cleanup preserves read and cleanup failures.
-The parser's filesystem callbacks retain their actual typed answers, including
-negative lookups, followed directory entries, real paths and stat mode, size
-and Date timestamp. Metadata facts grant no placement or content-open
-authority. Captured file reads retain immutable bytes; existence and stat alone
-never copy a child. Callback provenance retains the actual link chain and
-followed target facts without changing the original answer. Followed parser
-entries and physical `directoryMembership` retain their distinct semantics.
-Presence and type facts ignore content-only edits, while file reads and file
-stats retain byte sensitivity. Structural dependencies survive prose and
-records shortcuts and the runner's parsed output handovers.
-The graph distinguishes compiled module roots from host-entered modules in
-each fixture context. Clause-level type imports are erased runtime edges; explicit compiler projects
-own their type inputs. Named type-specifier lists retain their side-effect
-imports under Node stripping. Later host
-reach promotes a module and its nested fixtures without losing either role.
-An actual Node invocation owner may select the explicit Node 26 package-scope
-recipe for host entries, retaining logical and physical scope candidates. This
-recipe supplies no Bun resolution authority. The graph shares parsed source
-and successful source-file ownership checks only within its own lifetime;
-captured filesystem operations remain fresh.
-The copier validates original observations before staging and replays them in
-the destination after genuine inputs and fixture manifests are staged. A
-non-portable stat or other answer refuses with both values and its context;
-copying bytes does not certify the source timestamp on the destination. Typed
-observations carry no data substitution authority, even under a private
-namespace prefix that overlaps immutable inputs.
-`moduleMembers(new URL("population/", import.meta.url), "nts.config.ts")`
-selects recursively discovered modules with that literal basename, excluding
-hidden and dependency paths. The runtime walker consumes the same descriptor.
-Its current members enter imports; additions and deletions match only that
-basename. An explicit `{data:true}` also retains the population's data and
-metadata membership without treating other members as host modules.
-The config audit builds its workspace project in the run temporary. One input
-list combines its workspace data namespace with the exact external declaration
-files the project reads, and serves both discovery and staging. Staging copies
-current tracked bytes, including working edits, in repository-relative layout;
-ignored build output stays out. The compiler observes the private tree afresh.
-An external reference missing from that declaration fails the private build
-instead of silently reading outside the step's selected inputs. Diagnostics are
-captured inside the staged lifetime; staging and cleanup failures remain errors.
-`fixtureInput(new URL("entry.ts", import.meta.url), {dataNamespaces: {...}})`
-carries a fixture's actual private data grants to both selection and staging.
-Only that child's declared data directories may be granted. The graph tracks
-module plus namespace context, so independent production reach retains its
-production inputs regardless of traversal order. Entries, imports, exact
-file inputs and selected module members remain immutable production bytes.
-The declaration rows are independent of source language; other reader adapters
-can supply the same module and data edges. A shell or Python launch into
-JavaScript continues through the parsed module graph. An inferred launch adds
-reach without gaining authority to place unknown inputs.
-Canonical step directories declare tracked membership as data; their members
-are not host modules to parse. The selector shares parsed module references
-and input indexes only within one invocation, and reads fresh bytes next time.
-Generated outputs use path operations from positional anchors instead of
-declaring named module-relative input URLs.
-A traced area with no gate reader has a settled rule naming its standalone
-reader. An untraced path keeps the full fallback. `gate-inputs` holds the
-tool-written inventory in `results/gate/full-gate.json`. Its unplaced fallback
-set can only shrink: a newly unplaced path fails by name even if another leaves
-in the same change. Full-by-policy paths are listed separately with their
-rule names. Those rules govern their reach, and changing `owed.mjs` itself
-owes the full gate.
+**Declared inputs serve fixtures and identities, never the selection.** A
+fixture that stages real modules and the oracle's dependency identity both
+need the exact files a module reads. `tooling/gate/module-closure.ts` finds
+them from static imports and `new URL("asset", import.meta.url)`; the
+descriptors in `tooling/gate/reader-inputs/main.ts` name what those forms
+cannot: a data directory, a file read as bytes, a compiler's config, a
+discovered module set, or data read only from accepted main. A fixture's
+private data goes in `fixtureInput`. Text inside a module declares nothing.
 
 The landing checks `tooling-types` on the merged candidate against its
-accepted main base. Replay discards submitted edits to both generated
-inventories. After green, the landing verifies the writer's SHA-256 and commits
+accepted main base. Replay discards submitted edits to the generated
+inventory. After green, the landing verifies the writer's SHA-256 and commits
 changed diagnostics on top of the checked candidate. Publication and recovery
 verify the checked parent and the exact inventory bytes. The portable receipt
 names the published tree and omits the diagnostic step when its input changed.
 
-The core's `gate-inputs` step checks the fallback ratchet after landing. A green
-core passes the writer's output to the ordinary records route. While the
-accepted census is still the measured baseline, replay can carry forward
-fallback retirements from that output after main advances. That publication
-only removes fallback rows. Policy rows and other census changes require the
-measured source tree to remain current. A rise fails the core by path and
-enters culprit search. If the search attributes that rise to a records commit
-carrying earlier fallback retirements, it holds and names the measured source
-for investigation.
 A full-check-owned culprit revert can restore only allowances that fell
 between the culprit's parent and the culprit. The landing measures tooling
 diagnostics at both revisions in its private checkout, using the same current
@@ -419,9 +215,7 @@ completes. The read-only checker has a durable group receipt before it starts.
 The landing certifies its drain before releasing admission or reusing the
 checkout, including at restart. The landing's logs record both revisions, the
 checker identity, the measured inventories and elapsed time. An incomplete
-observation holds the revert and names the revision and step. The full check
-reuses the measured census delta by culprit SHA. The census allowance for a
-revision without its writer protocol is zero.
+observation holds the revert and names the revision and step.
 
 Generated-output provenance owns a freshness check, not execution of the
 generator by the suites consuming its output. `unicode-freshness` checks the
@@ -571,42 +365,9 @@ stall.
 
 **The estimate** adds each step's measured cost. It sets the ceiling a step is
 stopped at, and moves no step. `node tooling/landing/check.ts <commit>
---dry-run` prints the landing steps, the ones left to the full check and the
-estimate.
-
-**A dry run runs the owed tree checks.** It is optional: the landing runs
-the same steps. The landing steps a change owes
-whose step-table row is `treeOnly` run in the dry run. This includes the
-tooling diagnostic inventory check and the other checks that need no compiler build.
-Both worker proofs use accepted `main` to orchestrate replay, admission,
-selection and the landing runner. The gate and tooling tests come from the
-candidate itself. The landing's replay rules apply to each submission,
-including the filtering of generated inventories. The proof names conflicts
-and withdrawals before selecting any steps. A clean pool checkout whose
-tree matches the replayed candidate runs directly at its HEAD. A different
-candidate uses an owned private index and checkout in issue scratch, with its
-linked inputs and the pool's existing build target.
-The accepted launcher also works from pool trees whose local launcher
-predates this route. Keep the pool tree as the working directory.
-
-```sh
-node ~/Projects/nts/tooling/landing/check.ts <commit> --dry-run
-```
-
-The pool tree must be clean and at the submitted commit, with no live gate
-runner. Gate steps run at an agent's rank, with the caller's host capabilities,
-the candidate's current installation catalog, and the landing's ceiling.
-The diagnostic check uses the accepted base and leaves the pool checkout
-untouched. The dry run continues after a FAIL, names every red tree check
-and prints its log. If `main` advances during either worker proof, the
-proof is held and names the two revisions in its output. A proof that reached
-the runner also archives those revisions in its held receipt. The worker
-publishes the accepted step results, including any successful retries, and
-updates the shared latest link only after checking `main` at completion.
-A held run retains its measurements under diagnostic names. The step list marks the checks that
-run now and estimates the others. The last line gives the tree checks'
-wall time. It exits 0 when they run green, 1 for a replay refusal, withdrawal
-or red check, and 3 when the checks cannot run, with the reason.
+--dry-run` prints the landing steps, the tooling tests, the steps left to the
+full check and the estimate. It answers from the table in about a second,
+runs none of them, and a worker does not owe it.
 
 **A landing stops at its first red step.** The landing runs the gate with
 `NTS_GATE_FAIL_FAST=1`, a value the landing owns like its step ceiling. When
@@ -629,8 +390,7 @@ pool tree, at its HEAD and with its warm target. It never touches the queue
 and never lands anything; it writes only its own run directory beside the
 landing's runs. It runs the step as the landing ran it: the step must be one
 the landing ran, after the compiler's build when the landing built one, with
-the landing's narrowing (`landing.json`'s `scopes`: the interop projects and
-doc-test crates) and its ceiling. Its environment is the host capabilities
+the landing's tooling tests (`landing.json`'s `scopes`) and its ceiling. Its environment is the host capabilities
 the landing's runner recorded in `summary.json` (`JAVA_HOME`, `ANDROID_HOME`,
 `PATH` and the rest), never the caller's shell, so a unit that dropped them
 cannot drop them from the rerun; a landing whose build failed before any step
@@ -644,17 +404,6 @@ landing already landed or withdrawn, and a run already pruned (after
 refused out of a landing of several names the run that checked it by itself,
 so its rerun is of that check.
 
-**Choosing is heavy work, and it starts through the line.** Evaluating the
-rules at both endpoints holds a few GiB, so every selection is a job in the
-machine's line under one key, `landing-selection`, whose measured peak in the
-tree it selects for says what it still takes, at the rank its caller's code
-names (`tooling/landing/selection-memory.ts`): the service's is a landing's,
-`--dry-run`'s an agent's. A dry run therefore waits its turn like any agent
-job, says what it waits for as it starts waiting, and goes behind a waiting
-landing. The selection ends before the work it chose starts; that work is
-admitted on its own, first in line, and nothing is kept for the landing
-between them.
-
 **Installed packages are current before a step runs.** The landing service's
 tree preparation links each tip with its own linker, which republishes the
 tree's installation catalog. `rerun` reads its tree's catalog through its owner
@@ -667,7 +416,7 @@ no package graph owes no catalog.
 **A checkout's dependency namespace holds one receipt pair per checkout.**
 `~/.cache/nts-dependencies/<shared checkout>/trees/` keeps each installed
 checkout's catalog and importer inventory, replaced in place on every install;
-a transient owner (a selector's source tree) removes its own pair. A run-owned
+a transient owner removes its own pair. A run-owned
 image (an oracle dependency image) reads the shared store and publishes no
 receipt. Installs lock one of a fixed set of stripes in `locks/`, a tree's
 before an identity's, never an inode per key. An importer inventory written
@@ -781,7 +530,7 @@ they cannot poison the reusable baseline for unchanged artifacts.
   measure a `verified` that covers the day's `main`. The status names a
   waiting core and the time it may start.
   A core's `tooling` step runs only the test files the changes since the
-  last green core reach, by the landing's reach selection
+  last green core reach, by the landing's own table
   (`rangeToolingReach`), the slow list in `tooling/gate/tooling-slow.json`
   included under the same rule; when none is reached the step is left out.
   It runs every file on the first core after the daily mark (the nightly
@@ -1141,7 +890,7 @@ What follows from a run:
   or a count that does not match gives no identity.
 
   Where a step's identity rows are stable subjects with no verdict or
-  output detail (interop projects, tooling files, gate-inputs paths), the
+  output detail (interop projects, tooling files), the
   search aims at the red run's own rows. A probe that is red only on other
   subjects is green for it. A red probe whose identity cannot be read is
   skipped with its reason, never green. So is a probe, red elsewhere or
@@ -1151,7 +900,7 @@ What follows from a run:
   step's verdict. A step with no readable identity at the red tip does the
   same. A saved probe receipt with no identity for a failed step has it read
   from its run when a search replays it. A standing culprit recorded
-  without the identity of an interop or gate-inputs step is judged again
+  without the identity of an interop step is judged again
   once its red run and its own red probe have one. If they share no
   subject, the culprit's record is cleared in the same state write as a
   task line naming the issue its finding reopened. If they share some, the
@@ -1671,38 +1420,22 @@ paired timings at the relevant revisions.
 ### Rust test builds
 
 `tooling/gate/test-profile.ts` constructs and executes every Cargo test build.
-Its `workspace`, `inner`, `frontend` and `doctests` routes select the complete
-workspace, explicit crates, the frontend's ignored native invariants, and
-rustdoc respectively. Contributors use `node tooling/gate/inner.ts --no-agree`.
-It seals the canonical oracle environment, builds a fresh compiler, sets
-`NTS_BIN` and admits its heavy phases. Its tests are the gate's own `tests`
-step, the workspace replay, narrowed by `NTS_RUST_TARGETS` to the targets the
-landing's reach selection owes
-([`tooling/gate/inner-selection.ts`](../tooling/gate/inner-selection.ts)):
-`selectRange` over the merge base and the tree's work, uncommitted work
-included as one unreferenced commit, read through
-`rust-target-reach.ts`'s `owedRustTestTargets`, the landing's own derivation.
-The selection runs beside fmt, clippy and the build. One that fails, or runs
-past its bound, runs every target; a change it owes no `tests` step runs none.
-The shell frontend step, the workspace replay and the doctest step call the
-same invocation owner. An executing `inner` route invocation without prepared
-capabilities refuses before Cargo starts and names the contributor command.
-Compile-only `--no-run` invocations need no runtime preparation.
-The admitted compiler preparation builds selected doctest prerequisites in
-that same target and `nts-dev` profile with the doctest route's `-- --list`
-mode. It compiles Cargo libraries
-and dev dependencies while rustdoc only lists examples. The executing doctest
-step requires the successful build receipt for its working directory, selected
-crates, profile and target. Cargo's freshness check validates current inputs;
-the first non-fresh artifact stops the Cargo command. A doctests-only
-selection prepares those prerequisites without building compiler binaries or
-reporting an unselected build step; its doctest result retains preparation evidence.
-Pinned runs and landing prepare them inside their existing shared build
-lifetime. Direct selections use that same admitted build owner before taking
-step scopes; retries retain the receipt. The scheduled build and doctests
-reuse the prepared artifacts. A selection without doctests performs no
-doctest preparation. The
-build is admitted by statfs on its target's filesystem.
+Its `workspace`, `inner` and `frontend` routes select the complete workspace,
+explicit crates, and the frontend's ignored native invariants.
+
+The `tests` step runs every Rust test target. Cargo builds the workspace and
+runs the doc examples, and a failing example fails the step; then
+`tests.mjs` runs the test binaries side by side, each with Cargo's own
+arguments, directory and environment.
+
+Contributors use `node tooling/gate/inner.ts --no-agree`. It seals the
+canonical oracle environment, builds a fresh compiler, sets `NTS_BIN` and
+admits its heavy phases. Its tests are the gate's own `tests` step, over every
+target; a change the landing's table owes no Rust tests runs none. An
+executing `inner` route invocation without prepared capabilities refuses
+before Cargo starts and names the contributor command. Compile-only
+`--no-run` invocations need no runtime preparation.
+The build is admitted by statfs on its target's filesystem.
 The complete seal verifier is a node-only leaf, `differential/oracle-seal/main.ts`,
 so checking preparation adds no launcher dependencies to the Rust test steps.
 Rust and TypeScript oracle consumers require that inherited sealed image;
@@ -1779,201 +1512,6 @@ historical code runs. The parent never rewrites historical code.
 The shared source audit rejects direct Cargo test calls in other tooling,
 including shell calls; isolated cache-pruning controls are classified separately
 because they manufacture obsolete artifacts intentionally.
-
-The local Rust input census uses
-`node tooling/landing/check.ts rerun <id> --step tests --trace-rust-inputs`,
-so it needs a refused or held landing that ran `tests`; it traces that step
-at the caller's HEAD.
-Cargo's artifact report binds each executable to its target source. Temporary
-doctest executables run during the original Cargo/rustdoc lifetime; only
-profile-owned binaries are recorded for the workspace replay.
-
-`rust-runtime-inputs.json` binds Cargo source/name/kind identities to shared
-reader rows. The structural Rust module owner retains module directories and
-literal path attributes; every traversed reader needs a row. Compile-source
-edges alone grant no runtime-byte authority. Unit and library-doctest routes
-remain independent, including doctest-only libraries.
-The Cargo metadata reader tracks conventional target discovery and README
-metadata in the workspace packages. Conditional compiler, linker and JVM
-paths are declared by the targets that probe them.
-
-The wide `rust-inputs` step checks those declarations against what the tests
-actually open. It runs the workspace tests once more under the file observer,
-through `tests.mjs` and `test-profile.ts` like the `tests` step, and validates
-every capture against the canonical graph (`rust-input-coverage.ts`). Each
-attempt the validator cannot claim is then asked of selection as a change,
-through `owingByReach`, which counts every rule but the every-change policy: a
-tracked file must owe the tests when edited, a listed directory when an entry is
-added or removed, any other tracked directory through a tracked file beneath it, and an
-absent path a commit could add when it is added. A path that fails this is
-named and fails the step. Present untracked bytes (installed packages, output
-the validator could not attribute), absent paths the commit's own rules ignore
-and absent directories crossed toward another lookup are reported, never owed.
-An unclaimed test or doctest runtime endpoint on a tracked file in a tooling Cargo
-package fails by name even if another rule owes that Rust target. The audit
-runs in the full check's wide cycle on `verified`. The culprit search
-attributes a wide red to the change that introduced the read.
-The ignored namespace is the tracked `.gitignore` files' positive patterns
-alone, as `git check-ignore --verbose` names the deciding one: the
-repository's `info/exclude` and a user's excludes file are the host's, so a
-path only they ignore stays owed on its addition. The observer follows every
-descendant the tests start, orphans included, and records directory listings
-and failed lookups beside opens. A trace sees only the reads its run makes: a
-read taken only under another environment, host, OS or toolchain is unseen
-until a wide run makes it, and is red at that first run. A
-stale installation catalog owes every Rust target whatever changed, so it
-answers nothing about reach and is refused by name. The step is wide, never a
-landing's: its capture lives in its own temporary, in the run's registered
-temporary under ~/.cache, which the runner admits by statfs before the step's
-slots and memory (the step table's `ownTemporary`, above). The step proves
-its runner admitted exactly that temporary, and the capture is removed when the step ends
-whatever its verdict; `rust-inputs.coverage.json` in the run keeps the
-decision. The step validates each capture while its binary writes it, so its
-coverage ends about when its slowest binary does: `tests.mjs` announces each
-capture over an IPC channel (`rust-input-capture-events.ts`) with the receipt
-its replay was prepared under, and the step's coverage pool follows the
-observer's pending file beside the tests, below their CPU priority, starting a
-capture only while the step's live charge and the captures in flight stay
-within the forecast the line admitted the step with (the tree's own peak, else
-one borrowed from the machine's histories). The declared targets are read beside the tests too, and
-neither they nor the pool's workers hold the step's instrument. Once the tests
-end, the manifest's captures are taken in their order: one validated beside the
-tests is kept when it is the manifest's own capture (the same raw, observer,
-target, declarations, prepared receipt and finished receipt, which must be that
-prepared receipt's replay) and its validation succeeded; a followed capture not
-started by then, any other, or any capture never announced, is validated then
-from its file. A followed capture still waiting for its close takes the
-manifest's finished receipt; one the manifest has no receipt for fails then, by
-its name, since no close will come. A disk-full failure of a validation is the step's,
-never a capture's to validate again. A report binds its prepared receipt at its
-start and its finished receipt at its end, so it is the same bytes whenever its
-capture was read. After a red replay the step validates the manifest's captures
-the same way and hands those validations, with the declarations it read, to its
-separate reporter, which alone may publish a verdict: it validates only a
-capture it was not handed, reads the declarations only if none were handed, and
-decides. A signal to the step reaches `tests.mjs` and its replays, and the
-trace is removed only once they have drained. Each producer has a bound to
-drain in (`producer-stop.ts`): the traced Cargo build or a replay still running
-past it is killed, as is `tests.mjs` past twice that, and the drain fails naming
-it. An observer's image reader is joined after the observer, its only writer,
-within a bound of its own. A trace whose producers `tests.mjs` did not join is
-kept, and the step fails naming it. The pool's workers
-have a bound to exit in once the session finishes, past which the session fails
-naming their captures.
-A local capture from `check.ts rerun ... --trace-rust-inputs`
-holds Cargo's and each test binary's raw capture (`*.raw.gz`), the binaries'
-prepared and finished execution receipts and their manifest (`executions.json`), Cargo's artifact
-report, the doctest calls and the observer receipt, and no index. It is checked with `node tooling/gate/rust-input-coverage.ts <trace> <reports>`,
-and decided again from its reports with `--reports <reports>`.
-
-Selection consumes the same canonical graph as explicit post-run validation.
-Its writer, mandatory derivation, delta source-key check and gate-inputs Rust arm
-use the selector's clean committed-source owner and verified endpoint installation.
-Gate-inputs passes that source's tree and revision explicitly through its graph
-options and memo context; its non-Rust graph still observes the caller tree.
-Ignored working outputs never enter the Rust key; the candidate record body remains independently
-bounded and authenticated. The working-tree fence around a keyed assessment
-(pending, mandatory check, writer and delta source key) is bounded by the
-record's key: the declarations, content edits at paths the key observes, and
-membership changes beneath a declared membership or byte/alias ancestor, and
-Cargo input names. Structural changes also replay the key's typed filesystem
-queries and compiler project matches against fresh committed-source answers.
-An unchanged directory kind or identity grants no recursive membership reach;
-a nonmatching addition leaves the Program query unchanged.
-A tracked edit elsewhere, such as another record, is not a source change; hand
-dirt on a declared input refuses, as does a HEAD that moves during assessment.
-Gate-inputs, which has no key on its live path, fences the whole tracked tree
-except the selector record. Its tool-written selector record interns portable paths
-and consumed roles;
-the key validates source bytes/modes, engine, Cargo and SDK identities, exact
-typed answers, candidates, aliases and populations. Fast selection requires
-bytes identical to an independently acquired accepted main blob and a current
-key. The range selection owner acquires main's record blob once and passes it
-explicitly to both private endpoints. Reuse requires the endpoint's record blob
-to match and its working bytes to equal the bounded immutable Git body. Missing
-trust is explicit, never discovered from a candidate ref or environment. The
-trust blob is part of every memo key that depends on the record decision.
-Landing's range controls exercise the real selector with one Rust crate and
-its verified installation catalog. The wide `integrity` step owns the complete
-source-population control through the exact tooling-test ownership table and
-the ordinary scoped test runner; it is excluded from landing's tooling group.
-Missing or stale accepted records log their kind/path, remain pending and
-use a live projection. The full check refreshes pending records after landing.
-The owed CLI's self-test and requested selection share one committed Rust-source
-lifetime and trust context. Their JS graph still observes the working tree;
-the Rust graph observes that committed source. The source fence closes and its
-temporary drains before the selected work runs. Independent endpoints retain
-their own graph and source lifetimes.
-New record bytes require an actual rebuild comparison before gaining future
-authority; malformed payloads and unverified stale candidates refuse by name.
-The byte-bounded reader decodes untrusted material without acquiring a compiler.
-Key validation replays project discovery through one lazy, closed native
-parse-only session; it constructs no Program. Its identity hashes only the
-path bindings referenced by the key, in canonical order. The complete path
-table and selection roles remain bound by the payload hash and accepted blob.
-Acquisition-only observations stay in the live snapshot for race and native-claim
-validation; the shared selector role projection omits them before persistence.
-
-Interned paths, roles and two fixed levels of ordered blocks use content-derived routing IDs, so a
-new input cannot renumber existing references. Every ID is checked against its
-row and duplicate IDs refuse; these short IDs grant no authentication authority.
-Targets share blocks of block references as well as the leaf role blocks. Both
-levels are bounded, preserve order and multiplicity, and cannot recurse.
-The complete payload and key retain SHA256 authentication. The committed file
-bound has headroom over the measured stable format; packed history growth,
-rather than the uncompressed file size alone, determines this representation.
-
-Stopped exec capture retains argv and environment under one combined kernel
-string budget, with a separate per-string limit. Native storage grows only with
-observed bytes and lives through serialization. The shared protocol owner
-supplies native limits and finite hex-frame and raw row bounds. Raw
-observation version 7 accepts these larger rows; older versions retain their
-original row bound. Null, unreadable and truncated vectors remain explicit
-facts; an unavailable environment cannot certify a child loader receipt.
-
-The observer records attempted filesystem operations with fresh task image,
-cwd and process birth facts. Continuing a notification establishes neither its
-result nor a successful exec. Raw and attributed records keep outcomes unknown.
-Doctest runtime ownership requires an actual image observation bound to the
-recorded process identity. An input-free canceled exit may remain an explicitly
-unattributed terminal fact; it grants no image or input. Simultaneously live
-byte facts have independent bounded storage through serialization.
-
-Coverage derives each attempt's attribution once, in memory, straight from
-the raw: it groups the attempt's original pathname and descriptor subjects with
-its notification identity, scalar arguments and actual cwd, and writes no index.
-Pathnames retain their unnormalized spelling and pathname/dirfd argument
-positions; lexical normalization cannot replace kernel component order through
-symlinks. A cwd change updates subsequent anchors while preserving the source
-already bound to that invocation. Actual image or argv changes remain distinct
-observations, and an entered doctest is not entered again after a chdir.
-
-A test binary's execution receipt identifies its compressed raw artifact by
-digest and length; validation refuses a raw that differs from its receipt, and
-the validation report's footer repeats the raw's identity and terminal status.
-The prepared observer receipt identifies its executable, source digest and ELF
-ABI. A coverage consumer authenticates both receipts against retained evidence
-before interpreting platform flags. Missing or unsupported ABI evidence keeps
-the interpretation unknown. Scalar open/openat flags describe only the requested
-access; openat2's uncaptured structure remains unknown. Path-only and
-directory-only descriptor requests grant neither a later enumeration nor a
-content read, and temporary-file creation retains its write role.
-
-Raw artifacts are compressed and published after their output owners finish.
-The traced tests read only a raw's header and terminal record, in one streaming
-pass that also hashes the compressed bytes, to write its execution receipt. The
-coverage validator streams every bounded record once, and accepts the raw only
-after checking its version, attribution, attempt count, native drain and
-compressed-stream completion. Partial artifacts describe an incomplete census. An observation failure is INSTRUMENT and cannot erase a
-completed failed Rust assertion or Cargo's failed compile or doctest outcome.
-The census keeps the existing product and step bounds.
-
-The decision report counts setup attempts and subjects discharged by a declared
-input, literal argument or authenticated execution fact. It retains full
-normalized details for every uncovered subject and unresolved probe. Its footer
-accounts for retained and discharged subjects separately; the reader rejects
-inconsistent totals. The raw stream, bound to its execution receipt, retains every
-attempt, including those represented only by counts in the decision report.
 
 ## The machine
 
@@ -2052,7 +1590,6 @@ runtime export. Direct conformance probes use the same source through the
 pinned Node's strip-only loader. The runner owns that choice and binds the
 fixture accessor before loading a test. Non-erasable syntax refuses by source name;
 the tooling strict checker owns the source's type checking.
-
 
 - **An elastic pool of worktrees.** A task takes a free tree at the newest
   `main`, warm first: its build folder is kept, so the build is incremental
@@ -2147,7 +1684,7 @@ the tooling strict checker owns the source's type checking.
   `NTS_DISK_CAPACITY` namespace with their resource capability; an absent
   grant never discovers the account's pool. While the landing target's
   filesystem is below its floor, the landing service sets aside only a change
-  whose selection builds (`build` or `doctests`): it becomes a disk-held answer,
+  whose selection builds: it becomes a disk-held answer,
   holding no started job, and every other change lands past it. The
   service names the wait in its status and re-reads statfs every 30 s,
   reclaiming at most every `RECLAIM_AGAIN_MS`; held answers return at their
@@ -2610,8 +2147,8 @@ the tooling strict checker owns the source's type checking.
   without its tokens is evidence only for that extrapolation. Admission's growth still to come and the
   step's runaway bound (twice the forecast, at least a block,
   `runawayBound`) read the same forecast.
-- **Rust tests are sized by the units they run.** The workspace build and
-  doctests, each binary replay keyed by Cargo target root, and the native C
+- **Rust tests are sized by the units they run.** The workspace build with
+  its doctests, each binary replay keyed by Cargo target root, and the native C
   tests each retain their cgroup CPU work and kernel memory peak. A replay
   includes its descendant processes. The runner sums the largest recent CPU
   observations for the units it selects and applies the step safety factor.
@@ -2741,9 +2278,7 @@ the tooling strict checker owns the source's type checking.
   startup allowance never sizes later file scopes. Local budget and lost
   controller incidents drain the finite neighbouring work before surfacing.
   Completion retains the file's peak before the lease returns; a controller
-  may then accept another entry. The accepted-source selector self-test is an
-  explicit entry kind in the same pool, with its own stable source case lease
-  and authenticated completion. It runs alongside test entries.
+  may then accept another entry.
   Completed assertion failures survive an unfinished neighbour or an observation
   failure, with the separate diagnostic retained in the transcript.
 - **Case retirement has an owned lifetime.** Worker `close()` starts once;
@@ -2754,21 +2289,6 @@ the tooling strict checker owns the source's type checking.
   state. A slow live broker delays cleanup; a departed broker or a five-minute
   wedged-peer backstop is a named `tooling-cleanup` instrument failure carrying
   the lease and group. It is never a case outcome.
-- **Runner stalls have recorded observations.** `diagnostics.jsonl` retains
-  timestamped CPU, memory and IO PSI `some`/`full` avg10 and cumulative
-  microsecond counters for the machine, runner cgroup and worker accounting
-  root. Cgroup device/inode identity and monotonic counters bind each endpoint;
-  missing observations or resets fail the instrument. The worker window starts
-  when that root attaches, with no observation claimed before it exists.
-  `HostObservations` also owns the wall anchor and native event-loop meters.
-  Run, minute and active-step histograms report their own max and p99, with
-  count zero and unavailable percentiles for an empty histogram. Minute windows
-  close on the first sample after the minute, retaining their actual duration;
-  a blocked loop can delay that sample. Delay maxima above one second log their
-  detection time and sample window. Shared pressure endpoint deltas on steps
-  overlap and are exposure, not additive causal charges. Meters drain before
-  terminal publication and scope removal. Imported step diagnostics stay under
-  `origin` with their original source run, never as fresh measurements.
 - **Resource observations belong to the run.** `HostObservations`
   (`tooling/gate/host-observations.ts`) is the resource-reading boundary for
   admission, oracle dependency capture, temporary pruning, the machine's line,
@@ -2784,22 +2304,6 @@ the tooling strict checker owns the source's type checking.
   clock. A missing observation is a named failure; no field falls back to the
   host. Pure decisions use supplied observations. A kernel wiring control
   explicitly selects live sampling and waits for readiness in its own unit.
-- **Tooling contention is checked on demand.** Run
-  `node tooling/gate/tooling-load.ts --out <fresh kept-scratch directory>`
-  from a named agent unit. Each invocation admits one complete round, prepares
-  a fresh compiler and CLI test artifact through the existing Cargo and test
-  profile owners, and runs the complete tooling inventory and CLI integration
-  harness beside ready-signalled CPU load. One fresh owner-bound experiment
-  slice holds the load and collector workers under the same quota; this is
-  an experiment condition, never gate policy. Independent fixture units keep
-  their own ownership and are identified in the retained test output.
-  Completed test results decide the outcome. The tool retains full failure
-  output, resource and pressure samples, quota and throttling counters, and
-  waits for worker, scope and sampler drain before releasing admission or
-  publishing its terminal report. Inspect the first round before requesting
-  stability repeats. A loaded failure needs its actual output and resource
-  evidence before it is attributed to timing assumptions or resource limits.
-  Each round releases admission, so a waiting landing can go first.
 - **The gate checks test host ownership.** The `test-host` step audits every
   tooling tests and each entry's dependency and launch closure, including
   generated scripts, shell payloads and Rust fixture constructors. Only named
@@ -2835,19 +2339,10 @@ the tooling strict checker owns the source's type checking.
   status is a named tooling-setup instrument failure, never a case outcome
   or a reason to silently fall back. Each caller declares which ordinary
   exit codes it classifies. Fixtures replace the runner with supplied results.
-  Selector preflight uses this owner for Git and historical rule self-tests.
   Ordinary missing-content
   answers retain conservative precision fallback; a failed observation escapes
   that fallback. Compare-and-delete recovery independently confirms absence
   without hiding a failed absence probe.
-- **Selector endpoints are supervised independently.** Before a step clock
-  exists, the synchronous selector waits for a size-limited terminal reply
-  from a trusted fan-out. The fan-out uses `CommandLiveness` and the
-  owned-command sampler for each endpoint's inactivity guard. On
-  interruption it cancels and joins the groups before the source owner
-  releases their private trees and Git pins. An ordinary nonzero exit
-  refuses selection. Unavailable observations hold the landing and grant no
-  scope.
 - **Command supervision consumes observations.** `CommandLiveness` in
   `tooling/gate/command-liveness.ts` decides from output, CPU counters,
   busy/sleep state and monotonic time. `active-process.ts` owns the process
@@ -3281,7 +2776,7 @@ the first node task.
 - **One coarse table chooses a landing's steps.** Code runs every Rust test
   target, a tooling change its folder's and its importers' tests, and an
   unmapped path everything. Following what each test reads cost more time
-  and code than the runs it saved.
+  and code than the runs it saved, so nothing traces, records or audits it.
   [Decision record](records/notebooks/decisions-log.md#one-coarse-table-chooses-a-landings-steps-12-29)
 
 - **The landing is protected only while it runs, and the controller outlasts
@@ -3329,19 +2824,8 @@ the first node task.
   ([log](records/notebooks/decisions-log.md#cargo-data-follows-its-readers-11-30)).
 
 - **Derived gate inventories follow their check owners** (11-30). The landing
-  publishes strict diagnostic counts and the full check records the census
-  after its core run. Fallback retirements can carry forward while the
-  measured census baseline remains current.
+  publishes strict diagnostic counts with the change they were measured on.
   [Decision record](records/notebooks/decisions-log.md#derived-gate-inventories-follow-their-check-owners-11-30)
-
-- **A Rust test read that selection does not reach is a red.** Selection owes
-  the Rust tests only for what their declarations reach, so the wide
-  `rust-inputs` step traces the complete tests and fails on any path a test
-  opened that a commit could change without owing the tests. Coverage is asked
-  of selection per path; the validator's per-operation claims only propose
-  candidates. Untracked paths are reported, never owed. It is wide because tracing roughly doubles the tests' time; a red
-  bisects to the commit that added the read
-  ([log](records/notebooks/decisions-log.md#undeclared-rust-test-reads-are-red-11-17)).
 
 - **Presence says only who holds a tree** (11-28). Detach is recorded at once;
   it decides no disk admission, and reclamation proves a tree unused before
@@ -3363,7 +2847,6 @@ the first node task.
   only clean free trees offer those roots and the bounded legacy migration
   ([reclamation decision](records/notebooks/decisions-log.md#gate-disk-deletion-policies-11-25),
   [hourly survey decision](records/notebooks/decisions-log.md#the-hourly-survey-runs-outside-the-machine-line-12-20)).
-
 
 - **Service incremental state is an LRU counted in builds.** No current-unit
   set can be read back from a target (the directory name is a hash of
@@ -3387,13 +2870,6 @@ the first node task.
   long work without retaining that lock. Advisory phase records never decide
   ownership or a verdict.
   ([log](records/notebooks/decisions-log.md#pool-transactions-publish-state-never-scan-trees-11-24)).
-
-- Composed Rust selectors project targets inside one validated batch. Only
-  replay answers, authority and metadata facts survive a projection; full
-  snapshots do not. Every fact is revalidated before publication, and a later
-  call starts fresh. Step discovery releases its inference cache before Rust
-  selection; the final detached input graph remains memoized
-  ([log](records/notebooks/decisions-log.md#composed-selectors-project-within-one-validation-boundary-11-23)).
 
 - **A missed benchmark night gets the next controller start.** After a slot
   ends without a measured record, benchmarks start on the newest verified
@@ -3495,7 +2971,6 @@ the first node task.
   local inputs into absolute host names. A source change remains a source
   change; a trailing separator is not one.
 
-
 - **Withdrawal cancels and certifies the running check.** The queue owns one
   watch on its durable withdrawal directory, armed before taking entries and
   re-read after each subscription. Watch setup failures refuse service startup;
@@ -3524,7 +2999,6 @@ the first node task.
   begins it reports too late. A failed compare-and-swap returns to the
   cancellable phase. Existing cleanup guards remain unchanged
   ([log](records/notebooks/decisions-log.md#withdrawal-owns-the-live-landing-drain-11-16)).
-
 
 - **The token pool decides an aborted wait's grant.** A client whose wait
   aborts after its request is sent withdraws it rather than closing the
@@ -3586,8 +3060,6 @@ death; an absent timestamp remains explicit after forced termination.
   composition controls retain the complete production table
   ([log](records/notebooks/decisions-log.md#independent-record-families-11-16)).
 
-
-
 - **Resource acquisition and option identity share their real owner.** A Node
   resolution helper launches with the explicit environment that supplied its
   expected options and reports its actual arguments and `NODE_OPTIONS`.
@@ -3609,18 +3081,6 @@ death; an absent timestamp remains explicit after forced termination.
   member/default-config recipe; other populations retain normal discovery
   ([log](records/notebooks/decisions-log.md#2026-11-16-check-benchmark-compile-identities-at-landing-546)).
 
-- **Project reads belong to one selection run.** The canonical step graph and
-  the Rust declaration walk share physical answers within one source, installed
-  TypeScript and dependency catalog view. The complete project recipe keys each
-  read in that view, including its config or generated inputs, compiled-program
-  nearest-config lookups and corpus policy. Each Program has its own filesystem
-  transaction. Each reader validates the shared answer in its own scope and
-  attaches its own reader and target provenance. Batch dispatch uses the
-  caller's granted slots, with one slot running inline. Each lane lazily
-  authenticates its installed TypeScript once. The selection releases its
-  answers on success or failure. Standalone descriptions retain fresh reads
-  ([log](records/notebooks/decisions-log.md#selection-walks-share-physical-project-reads-12-27)).
-
 - **Rust publication belongs to one owner.** `nts-publication` stages files,
   links and immutable directories in an exclusively acquired sibling claim
   named by process ID and a process-wide serial. Collisions are retried without
@@ -3641,16 +3101,14 @@ death; an absent timestamp remains explicit after forced termination.
   confer no production exception
   ([log](records/notebooks/decisions-log.md#rust-publication-owns-each-writers-staging-11-15)).
 
-- **A superset race guard is an observation, not a selection input.** Landing,
-  pinned and full-check source trees are committed and clean. A guard that
+- **A superset race guard is an observation, not an input.** A guard that
   snapshots a candidate superset but compares only the eventual recipe members
-  cannot depend on a non-member's content or status. `dependency-source-inputs`
-  retains those reads in `runtimeFiles` and observation-only metadata for trace
-  claims and full source validation; ordinary module or data visits promote
-  actual members to selection `files` in either order. Installation-status
-  inputs remain selection inputs, as do the installed catalog's target recipes.
-  A dirty source is refused by the committed-source owner.
-
+  cannot depend on a non-member's content or status.
+  `dependency-source-inputs` keeps those reads as observation-only metadata,
+  for full source validation; an ordinary module or data visit makes an actual
+  member an input, in either order. Installation-status inputs and the
+  installed catalog's target recipes remain inputs. A dirty source is refused
+  by the committed-source owner.
 
 - **Affinity commands have their own entry.** Runner code imports the affinity
   library; shell launchers execute `tooling/gate/affinity/main.ts`. Fixtures
@@ -3695,7 +3153,6 @@ death; an absent timestamp remains explicit after forced termination.
   A pin edit reaches its benchmark readers through their data declarations
   ([log](records/notebooks/decisions-log.md#awfy-reference-corpus-is-pinned-11-15)).
 
-
 - **One graph owns three file roles.** Selection retains all input `files`;
   producer identity hashes `placingFiles`; fixture reproduction copies
   `stagingFiles`. The staging role includes modules, declared data and compiler
@@ -3706,14 +3163,12 @@ death; an absent timestamp remains explicit after forced termination.
   population cannot revive an inspection-only file's immutable ownership.
   Fixture staging finishes before private mutations.
 
-
 - **Runtime module edges follow Node stripping.** Clause-level `import type` and
   `export type` do not make runtime inputs; the tooling type project owns them.
   Named type-specifier lists retain the module's side effects. Parser-free
   population, identity data and host-environment utilities have independent
   owners, so consuming them does not acquire executable preparation or Git
   fence inputs. The fences retain their own observed populations.
-
 
 - **Load diagnosis uses the real test owners.** An on-demand tooling round
   shares one owner-bound quota between ready load and the real collector and
@@ -3779,40 +3234,6 @@ death; an absent timestamp remains explicit after forced termination.
   and non-green
   ([log](records/notebooks/decisions-log.md#owned-root-departure-11-14)).
 
-- **Conservative reach remains explicit and non-placing.** A declared wide
-  namespace may retain a harness's input obligations without pretending to be
-  an exact generated Program. Immutable bytes, recursive presence and reader
-  context survive records and handovers; the census identifies the wider paths.
-  Runtime identity components still require their captured kind/link facts
-  ([log](records/notebooks/decisions-log.md#conservative-runtime-inputs-remain-visible-11-14)).
-- **Fast selector records inherit derivation authority from accepted bytes.**
-  Current keys alone cannot authorize a narrowed payload. Accepted-byte equality
-  permits reuse after fresh input validation; stale accepted records use the
-  live graph, while new records must pass actual derivation checks
-  ([log](records/notebooks/decisions-log.md#selector-records-bind-accepted-derivation-11-14)).
-- **Derived reader facts preserve the operation and context.** Project callbacks
-  and explicitly selected Node scope discovery retain typed non-placing facts,
-  alias provenance and immutable byte reads in the canonical graph. Selection
-  respects byte, presence and type semantics; staging validates the source and
-  refuses non-portable destination answers
-  ([log](records/notebooks/decisions-log.md#derived-reader-facts-keep-their-operation-11-13)).
-- **Rust input observations separate attempts from outcomes.** Cargo supplies
-  source identity; the observer reads fresh task facts and joins native drain
-  and stream publication before accepting coverage. Notification continuation
-  proves neither a successful read nor exec
-  ([log](records/notebooks/decisions-log.md#rust-input-observations-keep-unknown-outcomes-11-13)).
-- **Runtime attempts keep their original anchors and ABI evidence.** Grouped
-  subjects retain cwd, process identity, scalar arguments and argument positions.
-  Cwd changes preserve the bound invocation source. Platform flag interpretation
-  requires authenticated raw and observer receipts; missing evidence stays unknown
-  ([log](records/notebooks/decisions-log.md#runtime-attempts-retain-their-own-anchors-and-abi-evidence-11-14)).
-- **A Rust input capture is read once, from its raw.** The raw capture is the
-  only authority: coverage validation derives its attributed rows straight from
-  it, and no index of them is written or read back. The traced tests read only
-  each raw's terminal record and digest, for its replay receipt; validation
-  holds the receipt to the raw it derives from
-  ([log](records/notebooks/decisions-log.md#a-rust-input-capture-is-read-once-from-its-raw-12-26)).
-
 - **Test event transport gets a turn before each case.** Queued child reports
   get a serialization opportunity before later synchronous work. Completion
   still requires the parent's actual test events. The shared test entry owns
@@ -3865,13 +3286,8 @@ death; an absent timestamp remains explicit after forced termination.
 
 - **Contributor proof uses the prepared inner loop.** `inner.ts` prepares the
   oracle seal and builds the compiler, then runs the gate's `tests` step over
-  the Rust test targets the landing's reach selection owes, from the same
-  derivation, so a change that passes it is not red in the landing's tests
-  step for a target it skipped. Reach includes the backend crates for every
-  change that can alter them, since a core change that passes core's tests
-  has broken a backend's more than once. A failed selection runs every
-  target
-  ([log](records/notebooks/decisions-log.md#the-inner-loop-tests-the-landings-reach-selection-12-06)).
+  every Rust test target, as the landing does, so a change that passes it is
+  not red there for a target it skipped.
 
 - **A proved core culprit survives an advance of main.** Red at the culprit
   and green at its parent stay valid at those commits. If later landings reach
@@ -3943,7 +3359,7 @@ death; an absent timestamp remains explicit after forced termination.
 
 - **Every Rust test route uses one profile owner.** The shared Cargo invocation
   uses incremental `nts-dev` without debug info; the manifest, invocation and
-  emitted artifact paths are checked. Inner, frontend, workspace and doctest
+  emitted artifact paths are checked. Inner, frontend and workspace
   routes have the same contract, and landing verdict reuse requires it
   ([log](records/notebooks/decisions-log.md#one-owner-for-rust-test-builds-11-12)).
 
@@ -3953,7 +3369,7 @@ death; an absent timestamp remains explicit after forced termination.
   token through final observation and worker drain
   ([log](records/notebooks/decisions-log.md#pooled-cases-own-memory-admission-11-12)).
 
-- **Tooling admission is per entry.** Test files and the selector self-test
+- **Tooling admission is per entry.** Test files
   use the common case leases and independent worker boundaries. A fresh Node
   test process preserves file isolation; resident controllers can be reused.
   The controller outside each file scope owns activity and inactivity. It
@@ -3970,109 +3386,18 @@ death; an absent timestamp remains explicit after forced termination.
   concurrent-run rule
   ([log](records/notebooks/decisions-log.md#persistent-worker-caps-and-measured-census-bounds-11-15)).
 
-- **Declared readers place inputs; inference only adds reach:** module assets
-  use parsed imports and named module-relative URLs. Anchors do not claim
-  trees, directory claims are visible, settled areas name their external
-  readers, and an unplaced-input inventory refuses silent expansion
-  ([log](records/notebooks/decisions-log.md#declared-readers-place-gate-inputs-11-12)).
 - **Generated provenance owes offline freshness:** one input catalog owns
   source URL, hash and version. Explicit acquisition publishes verified bytes;
   every consumer rechecks the payload without network access. Generated bytes
   are compared with the pinned oracle instead of treating a provenance string
   as execution reach
   ([log](records/notebooks/decisions-log.md#pinned-generator-inputs-are-offline-11-13)).
-- **Inspection does not establish placement:** `inspectionDirectory` keeps
-  immutable byte reads and their precision obligations while the shared graph
-  derives placing membership from independent module, file, data and project
-  declarations. Repository-wide JVM member checks belong to their declared
-  tooling step, with synthetic controls of the same operation
-  ([log](records/notebooks/decisions-log.md#inspection-does-not-place-inputs-11-13)).
-- **Accepted revision data stays outside candidate reach:** opaque descriptors
-  name only captured accepted-main blob reads through the shared Git owner.
-  Working-tree readers of those paths keep their independent obligations
-  ([log](records/notebooks/decisions-log.md#accepted-revision-data-is-not-candidate-data-11-15)).
 - **Wide completion answers its night:** a completed green or red run of the
   current verified answers every nightly slot through its actual end, while
   any verdict retains the existing post-slot start answer. A held straddling
   run can cause only one further nightly attempt on that verified. Start
   retains the minimum-gap origin
   ([log](records/notebooks/decisions-log.md#completed-wide-runs-answer-the-night-11-15)).
-- **Negative candidates and membership retain their own roles:** optional
-  immutable bytes and immediate names/types share the canonical reader graph
-  and fixture context without granting placement. Structural changes remain
-  owed through prose shortcuts and runner handovers; the copier verifies
-  metadata after genuine input staging
-  ([log](records/notebooks/decisions-log.md#metadata-readers-keep-structural-obligations-11-13)).
-- **Byte ownership and module traversal are separate:** an exact `fileInput`
-  keeps production bytes without entering their graph. Data-directory members
-  and exact byte inputs enter that graph only when an independent module edge
-  reaches them
-  ([log](records/notebooks/decisions-log.md#exact-input-bytes-do-not-enter-modules-11-13)).
-- **Fixture contexts and discovered members are explicit:** `fixtureInput`
-  carries the copier's private data grants into selection. `moduleMembers`
-  shares its literal basename with runtime discovery and future path matching;
-  a directly selected config uses `projectConfig`. Module text cannot infer
-  dependencies, and every module context retains its immutable inputs
-  ([log](records/notebooks/decisions-log.md#reader-contexts-replace-module-text-inference-11-13)).
-- **Compiled entries declare their project context:** selection and staging
-  consume the same explicit `projectConfig` descriptor. Discovery uses the
-  oracle's existing owner and parsed inputs, with no guessed neighbouring config or
-  separate copier option
-  ([log](records/notebooks/decisions-log.md#compiled-readers-name-their-config-11-14)).
-- **Project discovery selects the compiler-matched view.** Each native config
-  parse captures its request and ordered matched file names. Selection keys
-  replay those requests through the same pinned parser in one lazy, closed,
-  parse-only session. Generated requests retain their literal recipe and use
-  the generated-config owner. Raw matching directory reads and the metadata
-  they alone cause remain acquisition race guards and native claims; they do
-  not create selection reach. A read also used by an ordinary Program
-  operation keeps its selection obligation, in either acquisition order.
-  Compact accepted records retain this role distinction explicitly. Ignored,
-  nonmatching build output leaves the key unchanged; matching source changes
-  invalidate it. Step selection replays each current request at the committed
-  base to retain consumers of removed matched roots. The base Git tree and
-  link blobs bind logical and physical ownership names, including intermediate
-  aliases, independently of working or tip links. Chains stay inside the source;
-  outside or unsupported identities refuse by name. Unrelated and excluded
-  deletions add no reach. Config bytes, negative resolution and alias facts retain
-  their independent obligations. Compiled programs also retain the emitter's
-  actual nearest-config lookups for local non-declaration modules as ordinary
-  selection facts, including absent nearer configs. Queried Program modules
-  witness genuine ancestor config absences outside the source; a positive
-  external config refuses. Type-check-only inputs keep their declared config.
-  Within a snapshot, each reader and namespace context composes the detached
-  observations produced by its Program transactions. Equal answers retain the
-  union of their causes; conflicting answers refuse. Typed facts share a detached
-  authority descriptor
-  only when it is identical; different authority or Program provenance retains
-  separate rows and validation. No Program answer survives its graph scope.
-  The producer canonically orders capture owners, requests and role bags, and
-  consumes
-  snapshots in Cargo inventory order. The codec retains its ordered byte
-  contract; verification still requires exact output from that producer
-  ([alias log](records/notebooks/decisions-log.md#matched-source-deletions-use-committed-alias-identities-11-19),
-  [capture log](records/notebooks/decisions-log.md#reader-context-program-capture-11-19)).
-- **Installed Program inputs owe their repository pins:** a declared config's
-  installed reads must match the verified installation's finite package catalog,
-  including aliases, membership and content hashes. Selection retains package
-  identity and depends on the installation inputs and recipe closure; it neither
-  installs packages nor grants runtime byte or fixture-copy authority. The source
-  owner passes the catalog path and digest explicitly to private endpoints.
-  Installation snapshots Git index entries, per-path status and dirty file
-  hashes before parser acquisition. After the verified install it derives the
-  executable recipe modules, requires tracked regular code, and rechecks only
-  those members plus the input identity before publication. Clean members must
-  still equal their index blobs; dirty members must equal their captured bytes.
-  Unrelated data writes do not change the code generation. An unborn tree uses
-  its index, while executing producer code always requires a Git source.
-  Missing or stale catalogs owe all Rust targets with a structured reason;
-  malformed catalogs and uncataloged positive reads refuse by name. The census
-  retains that fallback separately from path reach.
-  ([log](records/notebooks/decisions-log.md#installed-programs-depend-on-cataloged-packages-and-repository-pins-11-14)).
-- **Unknown reach and explicit full policies have separate inventories:** only
-  the unplaced fallback set is ratcheted. Full-by-policy paths name their
-  governing rules, and a rule change owes the full gate
-  ([log](records/notebooks/decisions-log.md#unknown-reach-is-separate-from-full-policy-11-12)).
 
 - **Step CPU is versioned cgroup accounting:** final counters include descendants
   killed without reaping. GNU time stays a named comparison. CPU histories and
@@ -4251,12 +3576,6 @@ death; an absent timestamp remains explicit after forced termination.
   instrument failures. They preserve synchronous selection and artifact-key
   APIs. Fixtures supply runner results; per-case product bounds stay separate
   ([log](records/notebooks/decisions-log.md#infrastructure-probes-have-one-owner-11-12)).
-- **Selector preflight measures endpoint inactivity.** Git and historical
-  rule self-tests use the synchronous infrastructure probe. The fan-out
-  supervises each endpoint's own output, CPU counters and process state
-  before returning a size-limited reply. Classified nonzero answers retain
-  their meaning. Unavailable observations hold selection and grant no scope
-  ([log](records/notebooks/decisions-log.md#selector-preflight-measures-endpoint-inactivity-12-01)).
 
 - **Measurement admission takes memory and CPUs together**: a measurement
   ticket keeps its rank and arrival in the machine's line while it waits for
@@ -4298,18 +3617,6 @@ death; an absent timestamp remains explicit after forced termination.
   No job spans both, and the shell never passes the build's job to the gate. Preparation rusage starts
   after admission, so its duration excludes time waiting for memory
   ([log](records/notebooks/decisions-log.md#pinned-preparation-owns-only-its-build-11-13)).
-- **Doctests execute an already prepared Cargo graph.** The shared build
-  owner compiles their selected libraries and dev dependencies in `nts-dev`
-  before step scopes. Execution requires the matching successful receipt and
-  fresh artifacts. Compiler changes cannot charge a cold library build to the
-  warm doctest step. Selection still decides whether preparation is owed
-  ([log](records/notebooks/decisions-log.md#doctest-compilation-belongs-to-admitted-preparation-11-20)).
-- **Doctests do not need the build.** No doc example runs the compiler, and
-  their routes withhold `NTS_BIN` and `NTS_SUITE_BIN`, so the step table gives
-  `doctests` no dependency on `build`. A change owing doctests alone prepares
-  their libraries without building the compiler. In a gate run they follow
-  the build step (`after`), which keeps it first on the critical path
-  ([log](records/notebooks/decisions-log.md#doctests-do-not-need-the-build-11-29)).
 - **Proof jobs have stable history keys**: `hir-compare`, `perf-count` and
   `test262-records` name the prepared-HIR corpus comparison, instruction
   counts and five test262 records. Issue numbers belong in labels and logs,
@@ -4320,11 +3627,6 @@ death; an absent timestamp remains explicit after forced termination.
   `record-oracles-plan` measures oracle planning, including a named run's
   planner build and preparation. `record-oracles` measures oracle recording
   under the CPU lock.
-- **A landing's selection starts at its caller's rank** (11-21): selecting
-  a commit's steps is a `landing-selection` job in the machine's line at a
-  landing's rank for the service and an agent's for `--dry-run`, and it ends
-  before the work it chose starts
-  ([log](records/notebooks/decisions-log.md#a-landings-selection-is-ledgered-at-its-callers-rank-11-21)).
 - **Memory limits guard against runaways only.** A step's supervisor and
   workers have separate sibling boundaries, each with only a MemoryMax, twice
   what the step was measured to hold, at least a block, with no MemoryHigh and
@@ -4550,7 +3852,6 @@ death; an absent timestamp remains explicit after forced termination.
   reports each complete image disposition before a fixture checks whether the
   image still exists.
 
-
 - **Memory census records are observations.** Their versioned program-input
   and static recipe identity requests fresh rows after a recipe or source change;
   home changes have no ordering. Malformed, foreign and corrupted records
@@ -4622,13 +3923,6 @@ death; an absent timestamp remains explicit after forced termination.
   parking and restore receipts are gone
   ([log](records/notebooks/decisions-log.md#a-landing-stops-at-its-first-red-step-a-refused-step-is-rerun-11-28)).
 
-- **A dry run runs the owed tree checks** (11-29): the owed landing steps the
-  step table marks `treeOnly` run in the dry run through the landing's
-  runner, on the same candidate as the landing, so a source audit a dry run
-  shows green cannot refuse the landing. The timing lint is such a step,
-  `test-timing`, rather than a whole-tree assertion inside the tooling suite
-  ([log](records/notebooks/decisions-log.md#a-dry-run-runs-the-owed-tree-checks-11-29)).
-
 - **Cores run on a six-hour cadence during the sprint** (12-29). A core
   holds 16-22 GiB for about an hour, and seven to ten a day kept agents'
   compile jobs waiting over 100 minutes. For the sprint a core on a newer
@@ -4691,12 +3985,6 @@ death; an absent timestamp remains explicit after forced termination.
   CPU-hours on every core, compiler-only changes included. A missed tooling
   problem can take up to a day to show, until the daily complete run
   ([log](records/notebooks/decisions-log.md#a-core-runs-the-tooling-tests-its-range-reaches-12-29)).
-
-- **The landing check is a tooling change's tree and test proof** (12-29).
-  The landing runs every owed tree check and the owed tooling files, which
-  never move to the full check, so a worker submits with its focused tests.
-  `--dry-run` and `--owed-tests` are diagnosis tools at agent rank
-  ([log](records/notebooks/decisions-log.md#the-landing-check-is-a-tooling-changes-tree-and-test-proof-12-29)).
 
 - **A step is forecast by its whole peak at full width, and a nested run by
   what its own line counts** (12-18). An elastic step's per-token peak times

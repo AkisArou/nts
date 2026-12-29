@@ -149,8 +149,7 @@ What differs from page script, in short:
 NTS_BIN=<compiler> node tooling/chromium/verify.ts
 ```
 
-`tooling/gate/owed.mjs` asks no gate step of the lane's own files: this is
-their check. Its steps, one at a time, while working:
+No gate step runs the lane's own checks: this is their check. Its steps, one at a time, while working:
 
 ```sh
 # Regenerate the DOM bindings after changing the allowlist or the generator.
