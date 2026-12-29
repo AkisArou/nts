@@ -243,8 +243,22 @@ impl FuncBuilder<'_> {
                 .cloned()
                 .or_else(|| self.type_of(name))
                 .or_else(|| self.evolving_storage(symbol.0));
-            let value =
-                self.coerce_declared(value, declared, annotation, name, declaration, initializer)?;
+            let value = self.coerce_declared(
+                value,
+                declared.clone(),
+                annotation,
+                name,
+                declaration,
+                initializer,
+            )?;
+            let shared = self.cell_of(symbol.0).is_some()
+                && !self.holds_its_first_function(declaration, name);
+            let value = if shared {
+                let origin = self.origin(declaration);
+                self.held_as_a_function(value, declared, &origin)
+            } else {
+                value
+            };
             // A name some closure writes to lives in a cell from here on, and
             // the binding is the cell. Every read and write below goes through
             // it, in this function and in the closure.

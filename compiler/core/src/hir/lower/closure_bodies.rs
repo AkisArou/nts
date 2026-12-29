@@ -943,41 +943,6 @@ impl FuncBuilder<'_> {
         Ok(func)
     }
 
-    /// Why a captured name holding a closure has no layout, where that is so.
-    ///
-    /// Only one shape reaches here, and it is the one [`Self::closure_bound_to`]
-    /// declines: a **reassignable** variable holding an arrow. Two arrows are
-    /// two layouts, so no single field type describes the slot, and clang says
-    /// as much directly -- `assigning to 'NtsObj_Closure2 *' from
-    /// 'NtsObj_Closure3 *'` -- which is the same argument `closure_typed_global`
-    /// makes for a module-scope `const`.
-    ///
-    /// **Said here rather than left to the backend.** Without this the capture
-    /// was typed from the checker and the C emitter refused with `an object
-    /// type with no layout: type 4` -- a true sentence naming an internal id,
-    /// for a program whose problem is one `let`. The export is dropped either
-    /// way; only the reader's chance of acting on it differs.
-    pub(super) fn why_the_closure_cannot_be_captured(&self, symbol: u32) -> Option<&'static str> {
-        let declaration = self
-            .snapshot
-            .symbols
-            .get(symbol as usize)?
-            .declarations
-            .iter()
-            .copied()
-            .find(|node| self.kind_of(*node) == Some(syntax::VARIABLE_DECLARATION))?;
-        if self.declaration_kind(declaration) == nts_semantic_schema::VariableKind::Const {
-            return None;
-        }
-        self.children(declaration)
-            .into_iter()
-            .any(|child| self.kind_of(child) == Some(syntax::ARROW_FUNCTION))
-            .then_some(
-                "a closure captured through a reassignable variable, where a second arrow \
-                 would be a second layout",
-            )
-    }
-
     /// A closure whose body the compiler makes rather than the program
     /// writing one, or `None` for any other.
     fn lower_made_closure(

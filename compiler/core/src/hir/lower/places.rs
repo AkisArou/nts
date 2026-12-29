@@ -1478,7 +1478,9 @@ impl FuncBuilder<'_> {
             Place::Global(global) => {
                 self.push(OpKind::GlobalSet { global, value }, HirType::Void, origin);
             }
-            Place::Binding { symbol, .. } => {
+            Place::Binding { at, symbol, .. } => {
+                let shared = self.cell_of(symbol).and_then(|_| self.type_of(at));
+                let value = self.held_as_a_function(value, shared, &origin);
                 self.oblige_local(symbol, value, id);
                 // An unrepresented module slot is not a local SSA binding.
                 // Otherwise assigning a native address silently discards the

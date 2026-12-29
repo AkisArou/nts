@@ -860,8 +860,7 @@ impl FuncBuilder<'_> {
                 .ok_or_else(|| self.unrepresentable(parameter, "an executor's parameter"))?;
             // Held as that type and not as the closure's own: a closure that
             // captures the parameter reads its field at the parameter's type.
-            let function = self.erased(function, Absent::Impossible, &origin);
-            let function = self.push(OpKind::unerase(function), ty, origin);
+            let function = self.held_as_a_function(function, Some(ty), &origin);
             self.bindings.insert(*symbol, function);
         }
         Ok(())

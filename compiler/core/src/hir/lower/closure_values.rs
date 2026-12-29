@@ -135,13 +135,7 @@ impl FuncBuilder<'_> {
     ) -> Result<Vec<Field>, Diagnostic> {
         let mut fields = Vec::new();
         for capture in &info.captures {
-            let held = self
-                .why_the_closure_cannot_be_captured(capture.symbol)
-                .map_or_else(
-                    || self.captured_as(info, capture),
-                    |reason| Err(self.unsupported(capture.at, reason)),
-                );
-            let held = match held {
+            let held = match self.captured_as(info, capture) {
                 Ok(ty) => ty,
                 // A failed prospective binding is not itself a body read.
                 // If lowering uses the name, its ordinary lookup refuses it.

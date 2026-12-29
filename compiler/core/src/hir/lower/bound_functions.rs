@@ -506,6 +506,17 @@ impl FuncBuilder<'_> {
         Ok(object)
     }
 
+    /// Whether a variable holds the function it is declared with for as long as
+    /// anything can read it: a `const`, or a `let` the program assigns nowhere
+    /// else. A `var` can be read before its declaration runs.
+    pub(super) fn holds_its_first_function(&self, declaration: NodeId, name: NodeId) -> bool {
+        match self.declaration_kind(declaration) {
+            nts_semantic_schema::VariableKind::Const => true,
+            nts_semantic_schema::VariableKind::Let => !super::reassigned_anywhere(self, name),
+            _ => false,
+        }
+    }
+
     /// The representation of a name bound to a `const` arrow, where it is one.
     ///
     /// **The same answer the creating side gives**, which is the whole of why
@@ -526,11 +537,10 @@ impl FuncBuilder<'_> {
     /// noticing, because a field's *name* and index agreed and only its type did
     /// not.
     ///
-    /// `const` only, and the soundness argument is
-    /// [`closure_typed_global`](super::closure_typed_global)'s word for word: a slot typed by a closure holds
-    /// exactly the closure it was typed by, and a `let` may be reassigned with a
-    /// different arrow, which is a different layout. A `let` falls through to
-    /// the checker's type and is refused there as it was before.
+    /// Only a name nothing assigns again ([`Self::holds_its_first_function`]):
+    /// a slot typed by a closure holds exactly the closure it was typed by,
+    /// and the cell of a name given a second function holds each at the name's
+    /// own function type (`held_as_a_function`), the checker's type for it.
     ///
     /// **And a nested `function` declaration is the other spelling.** One that
     /// captures is lowered as a closure body ([`not_a_plain_function`](super::not_a_plain_function)), so the
@@ -556,7 +566,8 @@ impl FuncBuilder<'_> {
                     .iter()
                     .copied()
                     .find(|node| self.kind_of(*node) == Some(syntax::VARIABLE_DECLARATION))?;
-                if self.declaration_kind(declaration) != nts_semantic_schema::VariableKind::Const {
+                let name = self.name_node(declaration)?;
+                if !self.holds_its_first_function(declaration, name) {
                     return None;
                 }
                 // Either way a closure is written: `closure_typed_global` asks

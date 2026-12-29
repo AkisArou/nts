@@ -962,6 +962,36 @@ impl FuncBuilder<'_> {
         assertions::lower(self, id, value)
     }
 
+    /// A closure held where another function may be stored, at the slot's own
+    /// function type: a cell's, or an executor's `resolve`.
+    ///
+    /// A closure object's type is its own class, and a value of that type is
+    /// taken to be exactly it: a call through one calls its body. That is true
+    /// of a `const`. A variable that closures share and the program assigns
+    /// again is one slot for every function it is given, so typed by the first
+    /// it went on calling the first. One that no closure shares keeps each
+    /// function's own class up to a join (`carried_type`), and its direct
+    /// calls.
+    pub(super) fn held_as_a_function(
+        &mut self,
+        value: ValueId,
+        slot: Option<HirType>,
+        origin: &Origin,
+    ) -> ValueId {
+        let class = |ty: &HirType| match ty {
+            HirType::Managed(ManagedType::Object(id)) => Some(crate::hir::is_closure_type(*id)),
+            _ => None,
+        };
+        let Some(slot) = slot.filter(|slot| class(slot) == Some(false)) else {
+            return value;
+        };
+        if class(&self.values[value.0 as usize].ty) != Some(true) {
+            return value;
+        }
+        let erased = self.erased(value, Absent::Impossible, origin);
+        self.push(OpKind::unerase(erased), slot, origin.clone())
+    }
+
     /// A value as an erased one, which for an already-erased value is itself.
     ///
     /// **`Erase` of an `Erased` is the identity**, and saying so once is the
