@@ -3913,8 +3913,9 @@ death; an absent timestamp remains explicit after forced termination.
   new field requires an identity decision before the producer can publish it.
   The workload declaration is retained beside its source capture. An
   owner-approved correction to a published record must name
-  its exact original and replacement Git blobs in the migrations ledger;
-  every other byte change remains forbidden.
+  its exact original and replacement Git blobs in the migrations ledger,
+  each step from what the one before it left; every other byte change
+  remains forbidden, and so is returning to an earlier step.
   The benchmark JSON summary uses this same model.
 - **The full check's later additions** (10-28): a sanitized,
   reference-counted differential run over the corpus; the compile-time guard

@@ -7050,6 +7050,19 @@ are 45% of a record. Rejected: keeping the evidence beside the record in Git,
 which every checkout pays for; and shortening reasons. The existing records
 are unchanged.
 [Workflow](../../workflow.md#decisions)
+
+## The committed benchmark runs are split too (12-29)
+
+For #1866 the owner answered "Yes, convert the 66 old runs" (Signalbox
+convert-old-benchmark-runs-1229) to moving the raw samples of the runs already
+committed into the same kept folder. The publisher split them, so an old run
+has the form of a new one. Every kept file unpacks to exactly the bytes git
+held (`UNPACKED-SHA256SUMS` beside them, and the whole files stay in git's
+history). The migrations ledger holds each file's blob before and after, and
+its SHA-256 before, which a record may cite. The store now holds records only:
+a whole run in it is refused, so the raw samples cannot return to checkouts.
+[Workflow](../../workflow.md#decisions)
+
 ## The Rust test step's admission forecast is what its runs held (12-29)
 
 For #1866 the coordinator, under the owner's approval of direct workflow

@@ -22,7 +22,7 @@ import {
   type Cell,
   type RunRecord,
 } from "./run-record.ts";
-import { ownBest, results, renderFull, publishRun } from "./whole-run-fixture.ts";
+import { ownBest, results, renderFull, published, publishRun } from "./whole-run-fixture.ts";
 import { newTestScratch } from "../gate/test-scratch.ts";
 import { ROW_STAGE } from "./build-details.ts";
 
@@ -488,9 +488,9 @@ test("record check catches corruption, edited rendering and a missing committed 
     // A valid re-sealing and matching regenerated page cannot rewrite committed evidence.
     const changed = fixture("gate");
     present(changed.rows[0]).cells["nts C"] = ok(70);
-    const forged = sealRun(changed);
-    writeFileSync(path, JSON.stringify(forged, null, 2) + "\n");
-    writeFileSync(fullPath, renderFull([forged]));
+    const forged = published(root, sealRun(changed));
+    writeFileSync(path, forged.record);
+    writeFileSync(fullPath, forged.page);
     assert.throws(() => checkRecords(root), /immutable.*rewritten/);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -511,21 +511,21 @@ test("a caller's run store owns both its observations and immutable history", ()
     const inputs = {runs: join(root, directory), table: join(root, "private-table.md")};
     mkdirSync(inputs.runs, {recursive: true});
     const original = fixture("selected-store"), path = join(inputs.runs, original.id + ".json");
-    const bytes = JSON.stringify(original, null, 2) + "\n";
+    const { record: bytes, page } = published(root, original);
     writeFileSync(path, bytes);
-    writeFileSync(inputs.table, renderFull([original]));
+    writeFileSync(inputs.table, page);
     git(root, ["add", "--", directory, "private-table.md"]);
     git(root, ["commit", "-qm", "selected store"]);
     rmSync(unrelated);
     assert.equal(checkRecords(root, inputs).runs, 1, "unrelated default history does not decide this store");
     const changed = structuredClone(original);
     changed.rows[0]!.cells["nts C"]!.nanoseconds = 70;
-    const rewritten = sealRun(changed);
-    writeFileSync(path, JSON.stringify(rewritten, null, 2) + "\n");
-    writeFileSync(inputs.table, renderFull([rewritten]));
+    const rewritten = published(root, sealRun(changed));
+    writeFileSync(path, rewritten.record);
+    writeFileSync(inputs.table, rewritten.page);
     assert.throws(() => checkRecords(root, inputs), /immutable benchmark run was rewritten/);
     writeFileSync(path, bytes);
-    writeFileSync(inputs.table, renderFull([original]));
+    writeFileSync(inputs.table, page);
     assert.equal(checkRecords(root, inputs).runs, 1);
     rmSync(path);
     assert.throws(() => checkRecords(root, inputs), /missing immutable benchmark run/);

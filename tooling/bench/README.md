@@ -295,9 +295,11 @@ evidence: the digest, the run's identity, every check of a whole run, and the
 reduction itself. It prints `ok`, `wrong` with the reason, or `not present` for
 a file this machine does not have, and fails when one is wrong.
 
-A run published before this holds its evidence in the record
-(`schemaVersion` 1). `readRun` reads both, through the same reduction. A sitting
-stays one whole file in its scratch folder.
+The store holds records only: a whole run in it is refused. A sitting stays one
+whole file (`schemaVersion` 1) in its scratch folder, read through the same
+reduction. The runs published whole, before records named their evidence, were
+split by the same publisher; `record-migrations.ts` lists each file's Git blob
+before and after, and the SHA-256 of the whole file its evidence unpacks to.
 
 # Counting mode
 

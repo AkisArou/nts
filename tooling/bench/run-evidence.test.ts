@@ -12,6 +12,7 @@ import { testScratch } from "../gate/test-scratch.ts";
 import { ROW_STAGE } from "./build-details.ts";
 import { LAUNCH_COUNT, LAUNCH_PROTOCOL, LAUNCH_WARMUPS, launchCell, type Launch, type LaunchDetails } from "./launch-cell.ts";
 import { peakRssCell } from "./peak-rss-cell.ts";
+import { approvedRecordMigration } from "./record-migrations.ts";
 import { evidencePath, prepareEvidence } from "./run-evidence.ts";
 import { COLUMNS, COMPARATORS, POLICY, checkEvidence, checkRecords, publishRun, readRun, readRuns, renderFull, results, retainRun, sealRun,
   strippedResults, type Cell, type Json, type RetainedRun, type RunRecord } from "./run-record.ts";
@@ -161,15 +162,13 @@ test("publishing a run again changes nothing in either form, and other bytes for
   assert.equal(existsSync(join(third, "results/benchmarks/full.md")), false);
 });
 
-test("a run published whole, before records named their evidence, stays its own evidence", t => {
+test("a whole run in the store is no record, and publishing it again does not hide it", t => {
   const root = testScratch(t, "bench-evidence-old"), keep = join(root, "keep"), run = whole(), path = join(root, "results/benchmarks/runs", run.id + ".json");
   mkdirSync(dirname(path), { recursive: true });
   const text = JSON.stringify(run, null, 2) + "\n"; writeFileSync(path, text);
-  assert.equal(publishRun(root, run, keep, false), path);
+  assert.throws(() => readRuns(root), /a published record names its evidence: /);
+  assert.throws(() => publishRun(root, run, keep, false), /immutable run already exists with different bytes/);
   assert.equal(readFileSync(path, "utf8"), text); assert.equal(existsSync(keep), false);
-  assert.equal(readRuns(root)[0]!.evidence, null);
-  assert.match(readFileSync(join(root, "results/benchmarks/full.md"), "utf8"), /sibling samples are retained in the run JSON\./);
-  assert.match(execFileSync(process.execPath, [script, "check-evidence", root, keep], { env: testEnvironment(), encoding: "utf8" }), /^0 ok, 0 not present, 0 wrong/);
 });
 
 test("a retained record's own mistakes are refused by name", t => {
@@ -193,4 +192,13 @@ test("the record check holds retained records without their evidence", t => {
   publishRun(root, whole(), keep);
   rmSync(keep, { recursive: true });
   assert.deepEqual(checkRecords(root), { runs: 1, complete: 1 });
+});
+
+test("the migrations ledger leads from a run as published to its record now, and accepts no step on the way", () => {
+  const run = "2026-11-24-d9941ea0f4e8-c3770a55231b4a27ad84b26fa0e3fdac", published = "0f1686a88596e0a7f455af54eba777c5c90fb96d", corrected = "b71eb78654d32ff19d7ca5bcffab1a9cb37d9390";
+  const now = "6c9a453f224cc5e9644eca5fb3f7090871c0624d";
+  assert.equal(approvedRecordMigration(run, published, now), true);
+  assert.equal(approvedRecordMigration(run, published, corrected), false);
+  assert.equal(approvedRecordMigration(run, now, published), false);
+  assert.equal(approvedRecordMigration(run.replace("11-24", "11-25"), published, now), false);
 });

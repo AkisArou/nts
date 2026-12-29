@@ -150,9 +150,9 @@ type RunHeader = {
 export type RunRecord = RunHeader & { schemaVersion: 1; rows: Row[] };
 /**
  * A run as its record retains it, the one shape every comparison, page and
- * summary reads. A run published before records named their evidence is its
- * own evidence: its whole file is the record, read through the same
- * reduction (`retainRun`), and `evidence` is null.
+ * summary reads. A published record names its evidence. A whole run not
+ * published, such as a sitting, is read through the same reduction
+ * (`retainRun`) and names none.
  */
 export type RetainedRun = RunHeader & { schemaVersion: 2; evidence: Evidence | null; rows: RetainedRow[] };
 type Obj = Record<string, unknown>;
@@ -616,7 +616,7 @@ function retainCell(cell: Cell, kind: RowKind | undefined): RetainedCell {
   const { details, ...kept } = cell, rss = kind === LAUNCH_KIND && cell.status === "OK" ? launchesRss(field(details, "launch")) : null;
   return { ...kept, ...(kind === EXECUTABLE_SIZE_KIND ? { recipe: sizeRecipeIdentity(cell) } : {}), ...(rss === null ? {} : { launchPeakRss: rss }) };
 }
-/** A published run in either form it was ever written in, as the one shape its readers use. */
+/** A run in either form, whole or as its record retains it, as the one shape its readers use. */
 export function readRun(value: unknown): RetainedRun {
   return value !== null && typeof value === "object" && (value as Obj).schemaVersion === 2 ? decodeRetained(value) : retainRun(parseRun(value));
 }
@@ -632,7 +632,7 @@ export type BenchmarkRecordInputs = { runs: string; table: string };
 export function benchmarkRecordInputs(root: string): BenchmarkRecordInputs {
   return { runs: join(root, "results/benchmarks/runs"), table: join(root, "results/benchmarks/full.md") };
 }
-/** Every retained run, in filename order. Each file is read and checked whole, one at a time, and only what a record retains outlives it. */
+/** Every published run's record, in filename order. A whole run is not one: its raw samples belong in the evidence. */
 export function readRuns(root: string, inputs = benchmarkRecordInputs(root)): RetainedRun[] {
   const directory = inputs.runs;
   if (!existsSync(directory)) return [];
@@ -642,6 +642,7 @@ export function readRuns(root: string, inputs = benchmarkRecordInputs(root)): Re
     .map((file) => {
       const run = readRun(JSON.parse(readFileSync(join(directory, file), "utf8")));
       requirePublished(run);
+      check(run.evidence, "a published record names its evidence: " + file);
       check(file === run.id + ".json", "run filename disagrees with identity");
       return run;
     });
@@ -664,7 +665,7 @@ export type EvidenceCheck = { state: "ok" } | { state: "not present" } | { state
  * Nothing that reads records needs this; it is the audit's own command.
  */
 export function checkEvidence(run: RetainedRun, keep: string): EvidenceCheck {
-  check(run.evidence, run.id + " is its own evidence");
+  check(run.evidence, run.id + " names no evidence");
   try {
     const value = readEvidence(keep, run.id, run.evidence);
     if (value === null) return { state: "not present" };
@@ -1244,18 +1245,18 @@ export function writeSitting(root: string, run: RunRecord, directory: string): s
   atomic(join(destination, "full.md"), page, true);
   return path;
 }
-/** What a publication writes: the record's bytes, how its evidence is kept, and the whole file a run published before evidence was split off had. */
-function publication(value: unknown, keep: string): { id: string; body: string; store: () => void; whole?: string } {
+/** What a publication writes: the record's bytes, and how its evidence is kept. */
+function publication(value: unknown, keep: string): { id: string; body: string; store: () => void } {
   if (value !== null && typeof value === "object" && (value as Obj).schemaVersion === 2) {
     // Another tree published it, and left its evidence here.
     const run = decodeRetained(value), found = checkEvidence(run, keep);
     check(found.state === "ok", `the evidence of ${run.id} in ${keep} is ${found.state}${found.state === "wrong" ? ": " + found.why : ""}`);
     return { id: run.id, body: recordText(run), store: () => {} };
   }
-  const run = parseRun(value), whole = wholeText(run);
+  const run = parseRun(value);
   requirePublished(run);
-  const { evidence, store } = prepareEvidence(keep, run.id, whole);
-  return { id: run.id, body: recordText(retainRun(run, evidence)), store, whole };
+  const { evidence, store } = prepareEvidence(keep, run.id, wholeText(run));
+  return { id: run.id, body: recordText(retainRun(run, evidence)), store };
 }
 function publishLocked(root: string, value: unknown, keep: string, commitResults: boolean): string {
   const run = publication(value, keep),
@@ -1268,8 +1269,7 @@ function publishLocked(root: string, value: unknown, keep: string, commitResults
   mkdirSync(directory, { recursive: true });
   const path = join(directory, run.id + ".json");
   if (existsSync(path)) {
-    const existing = readFileSync(path, "utf8");
-    check(existing === run.body || existing === run.whole, "immutable run already exists with different bytes: " + run.id);
+    check(readFileSync(path, "utf8") === run.body, "immutable run already exists with different bytes: " + run.id);
   } else {
     // The evidence is on disk before the record that names it.
     run.store();
@@ -1326,7 +1326,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     } else if (command === "check-evidence") {
       const [keep = keepFolder(), ...extra] = args;
       check(!extra.length, "check-evidence takes a root and a folder of kept evidence");
-      const found = readRuns(root).filter((run) => run.evidence).map((run) => ({ id: run.id, ...checkEvidence(run, keep) }));
+      const found = readRuns(root).map((run) => ({ id: run.id, ...checkEvidence(run, keep) }));
       for (const one of found) console.log(`${one.id}: ${one.state}${one.state === "wrong" ? ": " + one.why : ""}`);
       const count = (state: EvidenceCheck["state"]) => found.filter((one) => one.state === state).length;
       console.log(`${count("ok")} ok, ${count("not present")} not present, ${count("wrong")} wrong in ${keep}`);

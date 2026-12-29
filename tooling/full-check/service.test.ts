@@ -1,7 +1,7 @@
 import { testUnitPriority, testUserManager } from "../gate/test-unit.ts";
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
-import { COLUMNS, COMPARATORS, POLICY, parseRun, readRuns, sealRun, type Cell } from "../bench/run-record.ts";
-import { renderFull } from "../bench/whole-run-fixture.ts";
+import { COLUMNS, COMPARATORS, POLICY, parseRun, readRun, readRuns, sealRun, type Cell } from "../bench/run-record.ts";
+import { recordOf, renderFull } from "../bench/whole-run-fixture.ts";
 import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
 import {suppliedHost} from '../gate/reject-live-test-effects.ts';
 import {censusReport} from "./census-log-fixture.ts";
@@ -6318,7 +6318,7 @@ function timedBenchmark(commit: string, day: string, timings: Record<string, num
 const publishTimedBenchmark: Publisher = (tree, record, log) => {
   const git = observedGit(tree), path = `${RUNS}/${basename(record)}`;
   mkdirSync(join(tree, RUNS), { recursive: true });
-  writeFileSync(join(tree, path), readFileSync(record));
+  writeFileSync(join(tree, path), JSON.stringify(recordOf(parseRun(JSON.parse(readFileSync(record, "utf8"))))));
   writeFileSync(join(tree, FULL_MD), renderFull(readRuns(tree)));
   git.run(["add", "--", path, FULL_MD]);
   git.run(["commit", "-q", "-m", `results: retain benchmark run ${basename(record, ".json")}`, "--", path, FULL_MD]);
@@ -6364,7 +6364,7 @@ test("a night by hand first publishes the night left over, then measures the com
   assert.equal(state.benchmarks_due, undefined);
   assert.deepEqual([state.bench?.commit, state.bench_publication?.outcome], [asked, "landed"]);
   const first = hand.submitted[0]!.commit;
-  const record = parseRun(JSON.parse(repo.git.output(["show", `${first}:${RUNS}/${metadata.id}.json`])));
+  const record = readRun(JSON.parse(repo.git.output(["show", `${first}:${RUNS}/${metadata.id}.json`])));
   assert.deepEqual(record.rows.map(entry => [entry.name, entry.cells.node?.status]), [["first", "OK"], ["second", "NOT_RUN"]]);
 });
 
@@ -6374,10 +6374,10 @@ test("publishing a partial night uses its named record and keeps the complete ta
   const complete = timedBenchmark(source, "06", { measured: 100, unreached: 200 });
   const partial = timedBenchmark(source, "07", { measured: 200 }, complete.inventory,
     { status: 143, end: "SIGTERM (exit 143)", unreached: ["unreached"] });
-  const oldPage = renderFull([baseline, complete]);
+  const history = [baseline, complete].map(recordOf), oldPage = renderFull(history);
   repo.commit({
-    [`${RUNS}/${baseline.id}.json`]: JSON.stringify(baseline),
-    [`${RUNS}/${complete.id}.json`]: JSON.stringify(complete),
+    [`${RUNS}/${baseline.id}.json`]: JSON.stringify(history[0]),
+    [`${RUNS}/${complete.id}.json`]: JSON.stringify(history[1]),
     [FULL_MD]: oldPage,
   }, "complete benchmark history");
   const at = machine(repo, gate, { publisher: publishTimedBenchmark, bench: (_tree, run) => {
