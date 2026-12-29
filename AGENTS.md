@@ -267,6 +267,14 @@ proof: never rerun one for a reword. The inputs:
   modules all over `tooling/`. The test is
   `git diff --name-only A B -- . ':(exclude)docs' ':(exclude,glob)*.md'`
   printing nothing.
+- By their drivers' declared reads, the TypeScript and test262 records may
+  also exclude the crates' own test directories, `tests/memory`,
+  `tests/outcomes`, `tests/refusals` (which owe their own focused run) and
+  the native-count records: add `':(exclude,glob)compiler/*/tests/**'
+  ':(exclude,glob)compiler/codegen/*/tests/**' ':(exclude,glob)runtime/*/tests/**'
+  ':(exclude)tests/memory' ':(exclude)tests/outcomes' ':(exclude)tests/refusals'
+  ':(exclude,glob)tooling/records/native-count*'` to that test; native or
+  instance counts may add all but the last.
 - Counts by group also read `docs/foundations/`, where each group's rows are
   declared: for them `git diff --name-only A B -- docs/foundations` prints
   nothing too.

@@ -110,12 +110,8 @@ follows; this page is the why and the whole picture.
 - **TypeScript record proof before submission.** For a task change that owes
   any TypeScript record step, the worker supplies the admitted pin run
   described in [AGENTS.md](../AGENTS.md) to the task reviewer.
-- **A proof follows its inputs, not the commit.** A proof run at an earlier
-  commit of the task carries to the submitted one when the diff between them
-  touches none of its inputs ([AGENTS.md](../AGENTS.md), "Proofs carry across
-  unchanged inputs"). A review round or a reword reruns only the proofs whose
-  inputs it changed; the worker lists the carried ones with their commit and
-  diff, and the reviewer checks them.
+- **A proof follows its inputs, not the commit:** [AGENTS.md](../AGENTS.md),
+  "Proofs carry across unchanged inputs".
 - **Review asks once.** The first review lists every finding, ranked, each
   marked blocking or non-blocking. Blocking is a correctness defect (a wrong
   answer, crash, hang, unsound deletion or data loss), a broken AGENTS.md
