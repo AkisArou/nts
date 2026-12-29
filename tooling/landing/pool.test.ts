@@ -876,7 +876,7 @@ test("a landed branch that moves on is its task's again: its mark goes and its t
 test("the upkeep removes free trees idle past the limit, cold ones first, keeps the warm minimum, and never touches a held or dirty tree", t => {
   assert.equal(IDLE_LIMIT_MS, DAY / 2);
   assert.equal(WARM_MINIMUM, 2);
-  const { s, p, at, freedAt } = pool(t, 0);
+  const { s, p, at, freedAt, effects } = pool(t, 0);
   at(6 * DAY).init(6);
   // 1: held since six days ago; 2 and 3: free for five days, 2 warm and 3 cold; 4: free for four days, warm;
   // 5: free since now, warm; 6: detached with work nobody committed, for five days.
@@ -895,8 +895,12 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   assert.deepEqual(names(p), ["1 held fix/held", "2 free", "3 free", "4 free", "5 free", "6 dirty"]);
 
   const phases: string[] = [];
-  const log: string[] = [];
+  const log: string[] = [], after: string[] = [], { run } = effects;
+  effects.run = (git, args, cwd) => { if (phases.at(-1) === "disk reclamation ends") after.push(args[0]!); return run(git, args, cwd); };
   const pruned = p.prune({ now: NOW, log: line => log.push(line), phase: name => { phases.push(`${name} starts`); return () => phases.push(`${name} ends`); } });
+  effects.run = run;
+  assert.equal(pruned.free, 4);
+  assert.equal(after.includes("status"), false, "counting what is left runs nothing in a tree");
   assert.deepEqual(phases, ["landed tree resets", "worker presence migration", "landed branch cleanup", "disk reclamation"]
     .flatMap(name => [`${name} starts`, `${name} ends`]), "each phase is named as it starts and ends, so a hang names its phase");
   assert.deepEqual(pruned.removed.map(r => r.name), ["3"], "the unbuilt checkout goes through Git");

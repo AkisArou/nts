@@ -853,7 +853,11 @@ export class Pool {
       const name=kind==='unbuilt-checkout'?treeName(this.folders,root):null;
       if(name!==null)out.removed.push({name,path:root});
     }
-    if(out.removed.length)out.free=this.locked(()=>this.trees().filter(tree=>tree.state==='free').length,OPERATION_WAIT_MS);
+    // Counted without the pool's lock, and with no command run in a tree: one `git status` in each held every take up for minutes.
+    if (out.removed.length) {
+      const landed = this.landed();
+      out.free = this.checkouts(this.names()).filter(({ checkout, presence }) => checkout && heldState(checkout, presence, landed) === null).length;
+    }
     return out;
   }
 
@@ -938,7 +942,7 @@ export function pruneLines(pruned: Pruned): string[] {
   for (const { tree, why } of pruned.waiting) lines.push(`pool: kept tree ${tree.name} on its landed branch ${tree.branch}: ${why}`);
   for(const row of pruned.reclamation?.kept??[])if(!row.routine)lines.push(`disk: kept ${row.root}: ${row.reason}`);
   for (const { tree, why } of pruned.kept) lines.push(`pool: kept tree ${tree.name}, which could not be removed: ${why}`);
-  if (pruned.removed.length) lines.push(`pool: ${pruned.free} free checkout${pruned.free === 1 ? "" : "s"} remain`);
+  if (pruned.removed.length) lines.push(`pool: ${pruned.free} checkout${pruned.free === 1 ? "" : "s"} without a task remain`);
   return lines;
 }
 
