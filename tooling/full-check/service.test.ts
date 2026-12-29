@@ -1,6 +1,7 @@
 import { testUnitPriority, testUserManager } from "../gate/test-unit.ts";
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
-import { COLUMNS, COMPARATORS, POLICY, parseRun, readRuns, renderFull, sealRun, type Cell } from "../bench/run-record.ts";
+import { COLUMNS, COMPARATORS, POLICY, parseRun, readRuns, sealRun, type Cell } from "../bench/run-record.ts";
+import { renderFull } from "../bench/whole-run-fixture.ts";
 import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
 import {suppliedHost} from '../gate/reject-live-test-effects.ts';
 import {censusReport} from "./census-log-fixture.ts";

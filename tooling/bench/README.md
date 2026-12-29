@@ -3,7 +3,8 @@
 `nts-bench` publishes through `run-record.ts`, the same typed authority used by
 comparator sittings. It validates the inventory and every cell, derives policy v1
 from [The bar](../../docs/README.md#the-bar), and creates one immutable JSON file
-under `results/benchmarks/runs/`. Each native backend faces every comparator
+under `results/benchmarks/runs/`, with the raw evidence in
+[a file of its own](#a-record-and-its-evidence). Each native backend faces every comparator
 independently. The rendered `full.md` uses the newest complete run; partial runs
 remain records of their own. Each backend/comparator pair compares its within-run
 ratio with its best prior ratio on the same machine, source/input inventory and
@@ -266,6 +267,37 @@ The nightly command omits `--sitting` and keeps the published path:
 Each completed run is published atomically and followed by a results-only commit.
 The index must be clean; only the new record and generated page are staged.
 `--render` regenerates the page without restamping an old observation.
+
+## A record and its evidence
+
+Publishing a run writes two files.
+
+- **The evidence** is the whole sealed run, checked against its own raw
+  samples: build commands and receipts, every launch and attempt, row
+  conditions, logs. It is one zstd file,
+  `~/.cache/nts-scratch/keep/nts-benchmarks/<run-id>.json.zst`, with its rows in
+  that folder's `index.tsv` and `SHA256SUMS`. No cleanup removes it.
+- **The record** (`schemaVersion` 2) is what `retainRun` keeps of that run:
+  every cell's status, value, spread, checksum and whole reason, the verdicts,
+  a build stage's CPU time and outcome, launch floors, executable-size receipts
+  and the run's metadata, a row to a line. It names the evidence and its
+  SHA-256.
+
+Comparisons, `full.md`, the summary and the gate's record check read records
+only, so they give the same answers on a machine without the evidence. The
+evidence is written and synced first, so a record never names a file that was
+not kept; a folder without room, or that cannot be written, refuses the
+publication by name. Publishing a run again changes nothing, and different
+bytes for a published run are refused.
+
+`node tooling/bench/run-record.ts check-evidence <root>` holds each record to its
+evidence: the digest, the run's identity, every check of a whole run, and the
+reduction itself. It prints `ok`, `wrong` with the reason, or `not present` for
+a file this machine does not have, and fails when one is wrong.
+
+A run published before this holds its evidence in the record
+(`schemaVersion` 1). `readRun` reads both, through the same reduction. A sitting
+stays one whole file in its scratch folder.
 
 # Counting mode
 

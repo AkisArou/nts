@@ -27,7 +27,7 @@ import type { HOST_OBSERVATION_ENVIRONMENT } from "../gate/host-observations.ts"
 import { nodeToolchain } from "../gate/toolchain.ts";
 import { candidateCommand } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
-import { parseRun, results, strippedResults } from "../bench/run-record.ts";
+import { readRun, results, strippedResults } from "../bench/run-record.ts";
 import { durableBytes } from "../gate/durable-record.ts";
 import { writeOutcome } from "./background.ts";
 import { assertMeasurementDrained, BENCH_BUDGET_NO_JOURNAL, observedStatus, readMeasurementExit, readMeasurementUnit, recoverSession, recoveryJournal, SESSION_JOURNAL, SESSION_OUTCOME } from "./bench-session.ts";
@@ -162,7 +162,7 @@ export function slowerRows(fullMd: string): string[] {
 export function benchmarkVerdict(tree: Git, commit: string, record: string) {
   const named = `${RUNS}/${basename(record)}`;
   const read = (path: string) => {
-    const run = parseRun(JSON.parse(tree.output(["show", `${commit}:${path}`])));
+    const run = readRun(JSON.parse(tree.output(["show", `${commit}:${path}`])));
     if (run.purpose || basename(path) !== run.id + ".json") throw new Error(`benchmark record identity disagrees with ${path}`);
     return run;
   };

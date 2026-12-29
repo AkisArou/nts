@@ -3856,7 +3856,14 @@ death; an absent timestamp remains explicit after forced termination.
   [log](records/notebooks/decisions-log.md#the-bar)): each run writes one
   record under `results/benchmarks/runs/`, never edited afterwards, with
   every cell (time, spread, checksum, status), the bar's verdict per
-  comparator, and the run's metadata. `results/benchmarks/full.md` is
+  comparator, and the run's metadata. The record holds all that a verdict,
+  the page and the summary read. The run's raw evidence (build commands,
+  samples, attempts, logs) is one compressed file in
+  `~/.cache/nts-scratch/keep/nts-benchmarks/`, which the record names with
+  its SHA-256, and no reader needs that file. The evidence is on disk before
+  its record exists, and a publication that cannot keep it fails by name
+  ([the two files](../tooling/bench/README.md#a-record-and-its-evidence)).
+  `results/benchmarks/full.md` is
   rendered from the newest complete run. Each backend/comparator's within-run
   ratio is compared with its best compatible prior ratio, using the same
   machine, workload/input and harness contract. A change beyond max(1.05, the

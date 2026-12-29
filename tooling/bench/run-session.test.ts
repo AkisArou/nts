@@ -7,7 +7,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BACKENDS, COMPARATORS, COLUMNS, POLICY, ownBest, parseRun, publishRun, readRuns, renderFull, sealRun, sittingDirectory, type RunRecord } from "./run-record.ts";
+import { BACKENDS, COMPARATORS, COLUMNS, POLICY, parseRun, readRuns, sealRun, sittingDirectory, type RetainedRun } from "./run-record.ts";
+import { ownBest, publishRun, renderFull } from "./whole-run-fixture.ts";
 import { LAUNCHED_ROW_CONTRACTS, THROUGHPUT_CONTRACT } from "./run-session.ts";
 import { unsharedLaunches } from "../jvm/launcher-audit.ts";
 import { newTestScratch, testScratch } from "../gate/test-scratch.ts";
@@ -286,13 +287,13 @@ test("the window loop's contract leaves launched rows' own-best history in place
   const runs = readRuns(fileURLToPath(new URL("../..", import.meta.url)));
   const recorded = runs.find((run) => run.id.startsWith("2026-12-18-5c9b6ac5174c"))!;
   assert.equal(recorded.harness.contract, "opaque-bit-input-v1");
-  const next: RunRecord = {
+  const next: RetainedRun = {
     ...structuredClone(recorded),
     id: "2099-01-01-" + pin + "-next",
     startedAt: "2099-01-01T00:00:00.000Z",
     harness: { ...recorded.harness, contract: THROUGHPUT_CONTRACT, kindContracts: LAUNCHED_ROW_CONTRACTS },
   };
-  const bests = (run: RunRecord, name: string) => {
+  const bests = (run: RetainedRun, name: string) => {
     const row = run.rows.find((r) => r.name === name)!;
     return BACKENDS.flatMap((backend) => COMPARATORS.map((comparator) => ownBest(run, row, backend, comparator, [...runs, next])))
       .filter((best) => best !== null);

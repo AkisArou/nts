@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { COLUMNS, COMPARATORS, POLICY, SESSION_COLUMNS, benchmarkRecordInputs, ownBest, readRuns, renderFull, sealRun, type Cell, type Json, type RunRecord } from "./run-record.ts";
+import { COLUMNS, COMPARATORS, POLICY, SESSION_COLUMNS, benchmarkRecordInputs, readRuns, sealRun, type Cell, type Json, type RunRecord } from "./run-record.ts";
+import { ownBest, renderFull } from "./whole-run-fixture.ts";
 import { fromNts, type Metadata } from "./run-producers.ts";
 import {
   LAUNCH_COUNT, LAUNCH_PROTOCOL, LAUNCH_WARMUPS, checkLaunchCell, comparableColdStartups, coldStartupProtocol,

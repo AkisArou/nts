@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { vmToolFlags } from "../jvm/vm-flags.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import {dataDirectory} from "../gate/reader-inputs/main.ts";
 import { fileURLToPath } from "node:url";
 import { hostname, cpus } from "node:os";
@@ -14,8 +14,8 @@ import {
   consoleHeader,
   consoleRow,
   POLICY,
-  parseRun,
   publishRun,
+  readRun,
   renderRuns,
   sealRun,
   sittingDirectory,
@@ -25,6 +25,7 @@ import {
   type RunRecord,
   type RowKind,
 } from "./run-record.ts";
+import { keepFolder } from "./run-evidence.ts";
 import { LAUNCH_KIND } from "./launch-cell.ts";
 import { PEAK_RSS_KIND } from "./peak-rss-cell.ts";
 import { EXECUTABLE_SIZE_KIND } from "./executable-size-cell.ts";
@@ -32,7 +33,6 @@ import { fromNts, type Metadata } from "./run-producers.ts";
 import { pinnedComparators, sha256 } from "./comparator-pins.ts";
 import { comparatorRecipes } from "./comparator-workspace.ts";
 import { groupRows, readBenchmarkGroups } from "./groups.ts";
-import { readJournal } from "./run-journal.ts";
 import { requireCoveredDepInfo, requireSourceDigest } from "./source-identity.ts";
 /**
  * The throughput rows' harness contract: every timed and counted path runs the
@@ -177,10 +177,10 @@ export function begin(root: string, binary: string, sourceDigest: string): Metad
     },
   };
 }
-export function finish(root: string, input: string, directory?: string): string {
+export function finish(root: string, input: string, directory?: string, keep = keepFolder()): string {
   const sealed = seal(root, JSON.parse(readFileSync(input, "utf8")));
   const record = directory === undefined ? sealed : sealRun({ ...sealed, purpose: "sitting", id: sealed.id + "-sitting" });
-  const published = directory === undefined ? publishRun(root, record) : writeSitting(root, record, directory);
+  const published = directory === undefined ? publishRun(root, record, keep) : writeSitting(root, record, directory);
   const failures = record.rows.flatMap((row) =>
     Object.entries(row.cells)
       .filter(([_, c]) => c.status === "INVALID" || c.status === "BUILD_FAILED")
@@ -191,21 +191,6 @@ export function finish(root: string, input: string, directory?: string): string 
       "Benchmark observations retained at " + published + "; failed: " + failures.join("; "),
     );
   return directory === undefined ? published : "Benchmark sitting retained at " + published;
-}
-
-/** Seal the durable prefix after the session's unit has stopped. */
-export function finishBudget(root: string, journal: string, budgetMs: number): { record: string; unreached: string[] } {
-  const { raw, unreached } = readJournal(journal);
-  const retained = join(root, "results/benchmarks/runs", raw.metadata.id + ".json");
-  // The budget can expire during normal publication. Keep an already sealed
-  // record's exact identity, rather than re-stamping its observations.
-  const session = { kind: "time-budget", budgetMs, unreached };
-  const record = existsSync(retained) ? parseRun(JSON.parse(readFileSync(retained, "utf8"))) : seal(root, { ...raw, session });
-  // Publication belongs to the controller on the newest main. A budget must
-  // not depend on finishing a results commit interrupted in the measured tree.
-  const path = join(dirname(journal), record.id + ".json");
-  writeFileSync(path, JSON.stringify(record, null, 2) + "\n", { flag: "wx" });
-  return { record: path, unreached };
 }
 
 function seal(root: string, raw: any): RunRecord {
@@ -274,7 +259,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   else if (mode === "render") {
     if (args[0]) {
       const saved = JSON.parse(readFileSync(args[0], "utf8"));
-      parseRun(
+      readRun(
         saved.schemaVersion
           ? saved
           : JSON.parse(

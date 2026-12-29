@@ -8,7 +8,8 @@ import {existsSync,mkdirSync,readdirSync,readFileSync,rmSync,writeFileSync} from
 import {dirname,join,relative} from "node:path";
 import {fileURLToPath} from "node:url";
 import {test} from "node:test";
-import {COLUMNS,COMPARATORS,POLICY,publishRun,sealRun,renderFull} from "../bench/run-record.ts";
+import { COLUMNS, COMPARATORS, POLICY, sealRun } from "../bench/run-record.ts";
+import { publishRun, renderFull } from "../bench/whole-run-fixture.ts";
 import {KNOWN_DUPLICATE_RECORDS,recordNumbers} from "./record-numbers.ts";
 // The records step and tooling both exercise the canonical validator controls.
 import "../bench/run-record.test.ts";
@@ -89,7 +90,7 @@ test("the real records step validates benchmark evidence and its rendered table"
     const drift=call();assert.equal(drift.status,1);assert.match(drift.stderr,/shared renderer/);
     writeFileSync(page,rendered);rmSync(path);
     const missing=call();assert.equal(missing.status,1);assert.match(missing.stderr,/missing immutable/);
-    forged.rows[0].cells["nts C"].nanoseconds=70;const resealed=sealRun(forged);
+    const faster=structuredClone(run);faster.rows[0]!.cells["nts C"]!.nanoseconds=70;const resealed=sealRun(faster);
     writeFileSync(path,JSON.stringify(resealed,null,2)+"\n");writeFileSync(page,renderFull([resealed]));
     const rewritten=call();assert.equal(rewritten.status,1);assert.match(rewritten.stderr,/immutable.*rewritten/);
     writeFileSync(path,original);writeFileSync(page,rendered);

@@ -2,7 +2,7 @@
 // them to (tooling/bench/README.md, "Peak-RSS rows"). Pure: a peak-RSS cell
 // is a launch cell (launch-cell.ts) whose launches also rank it by memory,
 // and its value is derived only here, from the same launches that time it.
-import type { Cell } from "./run-record.ts";
+import type { Cell, RetainedCell } from "./run-record.ts";
 import { checkLaunchCell, launchSummary, readLaunch, type Launch } from "./launch-cell.ts";
 import type { Sized } from "./launch-marker.ts";
 
@@ -74,7 +74,7 @@ export function checkPeakRssCell(cell: Cell, at: string): void {
  * one case and function compared by input. Two rows of one case at the same
  * input are an error, not two observations.
  */
-export function peakRssGrowth(rows: readonly { name: string; sized: Sized; cells: Record<string, Cell> }[],
+export function peakRssGrowth(rows: readonly { name: string; sized: Sized; cells: Record<string, RetainedCell> }[],
   columns: readonly string[]): Map<string, Record<string, Growth>> {
   const groups = new Map<string, typeof rows[number][]>();
   for (const row of rows) {

@@ -7035,4 +7035,16 @@ of "The machine", which holds the measurement CPUs, core dumps, benchmarks and
 higher limit since that morning; a Codex started any other way has not. The machine's safety rules now come before
 landing, the mechanisms moved to the workflow page, and the `records` step
 refuses a longer file.
+## A benchmark record and its evidence are two files (12-29)
+
+For #1866. The 66 committed runs held 1,029 MB in every checkout, and the
+newest 38.6 MB: nearly all of it raw samples, build commands and logs that no
+verdict, page or summary reads. A record now keeps what they read, about
+2 MB for a nightly, and names one compressed evidence file of about 0.9 MB in
+`~/.cache/nts-scratch/keep/nts-benchmarks/`. On the 66 runs, each taken as the
+current one, the page, the summary and every own-best verdict are
+byte-identical to the old reader's. Refusal reasons stay whole, though they
+are 45% of a record. Rejected: keeping the evidence beside the record in Git,
+which every checkout pays for; and shortening reasons. The existing records
+are unchanged.
 [Workflow](../../workflow.md#decisions)

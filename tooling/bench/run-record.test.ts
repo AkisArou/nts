@@ -16,16 +16,13 @@ import {
   parseRun,
   verdict,
   newestComplete,
-  ownBest,
-  results,
-  renderFull,
-  publishRun,
   readRuns,
   checkRecords,
   benchmarkRecordInputs,
   type Cell,
   type RunRecord,
 } from "./run-record.ts";
+import { ownBest, results, renderFull, publishRun } from "./whole-run-fixture.ts";
 import { newTestScratch } from "../gate/test-scratch.ts";
 import { ROW_STAGE } from "./build-details.ts";
 
@@ -489,8 +486,9 @@ test("record check catches corruption, edited rendering and a missing committed 
     assert.throws(() => checkRecords(root), /missing immutable/);
     writeFileSync(path, original);
     // A valid re-sealing and matching regenerated page cannot rewrite committed evidence.
-    corrupted.rows[0].cells["nts C"].nanoseconds = 70;
-    const forged = sealRun(corrupted);
+    const changed = fixture("gate");
+    present(changed.rows[0]).cells["nts C"] = ok(70);
+    const forged = sealRun(changed);
     writeFileSync(path, JSON.stringify(forged, null, 2) + "\n");
     writeFileSync(fullPath, renderFull([forged]));
     assert.throws(() => checkRecords(root), /immutable.*rewritten/);

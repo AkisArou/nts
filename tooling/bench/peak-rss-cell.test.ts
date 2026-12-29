@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { COLUMNS, COMPARATORS, POLICY, SESSION_COLUMNS, ownBest, parseRun, renderFull, results, sealRun, type Cell, type Json, type RunRecord } from "./run-record.ts";
+import { COLUMNS, COMPARATORS, POLICY, SESSION_COLUMNS, parseRun, sealRun, type Cell, type Json, type RunRecord } from "./run-record.ts";
+import { ownBest, renderFull, results } from "./whole-run-fixture.ts";
 import { fromNts, type Metadata } from "./run-producers.ts";
 import { LAUNCH_COUNT, LAUNCH_PROTOCOL, LAUNCH_WARMUPS, launchCell, type Launch, type LaunchDetails } from "./launch-cell.ts";
 import { PEAK_RSS_KIND, checkPeakRssCell, peakRssCell, peakRssGrowth, peakRssOf } from "./peak-rss-cell.ts";

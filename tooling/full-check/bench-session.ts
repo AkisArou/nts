@@ -9,7 +9,7 @@ import { constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readJournal } from "../bench/run-journal.ts";
-import { parseRun, type Cell } from "../bench/run-record.ts";
+import { readRun, type Cell } from "../bench/run-record.ts";
 import { fromNts, type Metadata } from "../bench/run-producers.ts";
 import { cgroupEvents } from "../gate/admit.ts";
 import { durableBytes, durableRecord } from "../gate/durable-record.ts";
@@ -205,7 +205,7 @@ export function recoverSession(tree: string, journal: string, termination: Sessi
     let bytes: Buffer;
     try {
       bytes = readFileSync(candidate);
-      const sealed = parseRun(JSON.parse(bytes.toString("utf8")));
+      const sealed = readRun(JSON.parse(bytes.toString("utf8")));
       assert.equal(sealed.id, metadata.id, "benchmark record identity disagrees with the journal");
       assert.equal(sealed.sourceCommit, metadata.sourceCommit, "benchmark record source disagrees with the journal");
       const provenance = sealed.provenance;

@@ -23,8 +23,9 @@ import { isDeepStrictEqual } from "node:util";
 import { readBenchmarkGroups, type BenchmarkGroup } from "./groups.ts";
 import { coverage, coverageHeader, type OwnBestCoverage } from "./own-best-coverage.ts";
 import { OWN_BEST_REGRESSION } from './own-best-marker.ts';
-import {readBuildDetails,describeBuilds,knownOwner,type BuildDetails} from './build-details.ts';
-import { EXECUTABLE_SIZE_KIND, checkExecutableSizeCell, readExecutableSize, sizeRecipeDetails, sizeRecipeIdentity, stripIdentity, type ExecutableSize } from "./executable-size-cell.ts";
+import {readBuildDetails,readRetainedBuilds,retainBuilds,describeBuilds,knownOwner,type BuildDetails,type RetainedBuilds} from './build-details.ts';
+import { EXECUTABLE_SIZE_KIND, checkExecutableSizeCell, readExecutableSize, sizeRecipeIdentity, stripIdentity, type ExecutableSize } from "./executable-size-cell.ts";
+import { evidencePath, keepFolder, prepareEvidence, readEvidence, type Evidence } from "./run-evidence.ts";
 import { LAUNCH_KIND, checkLaunchCell, launchSummary, readLaunch } from "./launch-cell.ts";
 import { GROWTHS, PEAK_RSS_KIND, checkPeakRssCell, peakRssGrowth, type Growth, type PeakRss, type Sized } from "./peak-rss-cell.ts";
 
@@ -40,7 +41,8 @@ export const SESSION_COLUMNS = [...COLUMNS, "nts f64"] as const;
 export const POLICY = { version: 1, authority: "docs/README.md#the-bar" } as const;
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Comparator = (typeof COMPARATORS)[number];
-export type Cell = {
+/** What a retained record keeps of a cell: everything a verdict, a page or the summary reads. */
+export type RetainedCell = {
   status:
     | "OK"
     | "REFUSED"
@@ -56,14 +58,21 @@ export type Cell = {
   checksum: string | null;
   verified: boolean;
   reason: string | null;
+  /** Peak-RSS rows only: the peak resident set of the same launches that time the cell (peak-rss-cell.ts); null without a time. */
+  peakRss?: PeakRss | null;
+  executableSize?: ExecutableSize | null;
+  /** Executable-size rows only: the build recipe own-best holds equal (sizeRecipeIdentity); null without a size. */
+  recipe?: string | null;
+  /** Launch rows only: the median peak resident set of the cell's timed launches, in bytes. */
+  launchPeakRss?: number;
+};
+/** A cell as measured, with its raw evidence. */
+export type Cell = Omit<RetainedCell, "recipe" | "launchPeakRss"> & {
   details: Json;
   /** Counted runs only (--count): user instructions inside the bracket. */
   instructions?: number | null;
   /** Counted runs only (--count): the fixed repetitions that bracket counted. */
   counted_reps?: number | null;
-  /** Peak-RSS rows only: the peak resident set of the same launches that time the cell (peak-rss-cell.ts); null without a time. */
-  peakRss?: PeakRss | null;
-  executableSize?: ExecutableSize | null;
 };
 export type Verdict = {
   /** SUSPECT: a peak-RSS comparison where either column has not shown its work grows with its input. */
@@ -71,7 +80,7 @@ export type Verdict = {
   ratio: number | null;
   tolerance: number | null;
 };
-export type Row = {
+export type RetainedRow = {
   name: string;
   /**
    * Absent on throughput rows; "launch" when every cell is a launch-to-exit
@@ -81,17 +90,24 @@ export type Row = {
   kind?: RowKind;
   /** Transient report/history projection; persisted size rows rank shipped bytes. */
   sizeView?: "stripped";
-  strippedVerdicts?: Row["verdicts"];
+  strippedVerdicts?: RetainedRow["verdicts"];
   /** Peak-RSS rows only: the case workload the row calls once, and its input. */
   sized?: Sized;
   /** Peak-RSS rows only: each column's growth across its case's rows in this run, derived like the verdicts. */
   growth?: Record<string, Growth>;
   workloadIdentity: string | null;
   eligibleForBest: boolean;
+  /** Launch and peak-RSS rows only: /bin/true under the same launch timer in the same sitting. */
+  launchFloor?: { median: number; peakRss: number | null };
+  cells: Record<string, RetainedCell>;
+  verdicts: Record<Backend, Record<Comparator, Verdict>>;
+  builds?: RetainedBuilds;
+};
+/** A row as measured, with its raw evidence. */
+export type Row = Omit<RetainedRow, "launchFloor" | "cells" | "builds"> & {
   conditions: Json;
   cells: Record<string, Cell>;
-  verdicts: Record<Backend, Record<Comparator, Verdict>>;
-  builds?:BuildDetails;
+  builds?: BuildDetails;
 };
 export type Build = {
   version: string | null;
@@ -103,8 +119,7 @@ export type Build = {
    * from a workspace of their own. */
   recipe?: string;
 };
-export type RunRecord = {
-  schemaVersion: 1;
+type RunHeader = {
   purpose?: "sitting";
   id: string;
   startedAt: string | null;
@@ -130,8 +145,16 @@ export type RunRecord = {
   comparators: Record<Comparator, Build | null>;
   verdictPolicy: typeof POLICY;
   provenance: Json;
-  rows: Row[];
 };
+/** A whole run as sealed: what a sitting writes, and what a published run's evidence holds. */
+export type RunRecord = RunHeader & { schemaVersion: 1; rows: Row[] };
+/**
+ * A run as its record retains it, the one shape every comparison, page and
+ * summary reads. A run published before records named their evidence is its
+ * own evidence: its whole file is the record, read through the same
+ * reduction (`retainRun`), and `evidence` is null.
+ */
+export type RetainedRun = RunHeader & { schemaVersion: 2; evidence: Evidence | null; rows: RetainedRow[] };
 type Obj = Record<string, unknown>;
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(message);
@@ -216,12 +239,30 @@ function date(value: unknown, at: string): string {
   check(/^\d{4}-\d\d-\d\dT/.test(s) && Number.isFinite(Date.parse(s)), at + ": invalid timestamp");
   return s;
 }
-function cell(value: unknown, at: string, peak = false, size = false): Cell {
-  const o = obj(
-    value,
-    ["status", "nanoseconds", "spread", "checksum", "verified", "reason", "details", ...(size ? ["executableSize"] : []), ...(peak ? ["peakRss"] : [])],
-    at,
-  );
+const CELL_FIELDS = ["status", "nanoseconds", "spread", "checksum", "verified", "reason"] as const;
+const measureFields = (kind: RowKind | undefined) =>
+  kind === EXECUTABLE_SIZE_KIND ? ["executableSize"] : kind === PEAK_RSS_KIND ? ["peakRss"] : [];
+function cell(value: unknown, at: string, kind?: RowKind): Cell {
+  const o = obj(value, [...CELL_FIELDS, "details", ...measureFields(kind)], at);
+  return { ...cellFields(o, at), details: json(o.details, at + ".details"), ...cellMeasures(o, at, kind) };
+}
+function retainedCell(value: unknown, at: string, kind?: RowKind): RetainedCell {
+  const size = kind === EXECUTABLE_SIZE_KIND,
+    launch = kind === LAUNCH_KIND && value !== null && typeof value === "object" && Object.hasOwn(value, "launchPeakRss"),
+    o = obj(value, [...CELL_FIELDS, ...measureFields(kind), ...(size ? ["recipe"] : []), ...(launch ? ["launchPeakRss"] : [])], at),
+    result: RetainedCell = {
+      ...cellFields(o, at),
+      ...cellMeasures(o, at, kind),
+      ...(size ? { recipe: nullableText(o.recipe, at + ".recipe") } : {}),
+      ...(launch ? { launchPeakRss: finite(o.launchPeakRss, at + ".launchPeakRss", Number.MIN_VALUE) } : {}),
+    };
+  const measured = result.status === "OK";
+  if (size) check((result.executableSize !== null) === measured && (result.recipe !== null) === measured, at + ": a size and its recipe belong to a measured cell");
+  if (kind === PEAK_RSS_KIND) check((result.peakRss !== null) === measured, at + ": a peak RSS belongs to a measured cell");
+  if (launch) check(measured, at + ": a peak RSS belongs to a measured cell");
+  return result;
+}
+function cellFields(o: Obj, at: string): Pick<RetainedCell, (typeof CELL_FIELDS)[number]> {
   const status = text(o.status, at + ".status") as Cell["status"];
   check(
     [
@@ -260,9 +301,12 @@ function cell(value: unknown, at: string, peak = false, size = false): Cell {
     checksum,
     verified,
     reason,
-    details: json(o.details, at + ".details"),
-    ...(size ? { executableSize: o.executableSize === null ? null : readExecutableSize(o.executableSize, at + ".executableSize") } : {}),
-    ...(peak ? { peakRss: peakRssValue(o.peakRss, at + ".peakRss") } : {}),
+  };
+}
+function cellMeasures(o: Obj, at: string, kind: RowKind | undefined): Pick<RetainedCell, "executableSize" | "peakRss"> {
+  return {
+    ...(kind === EXECUTABLE_SIZE_KIND ? { executableSize: o.executableSize === null ? null : readExecutableSize(o.executableSize, at + ".executableSize") } : {}),
+    ...(kind === PEAK_RSS_KIND ? { peakRss: peakRssValue(o.peakRss, at + ".peakRss") } : {}),
   };
 }
 function peakRssValue(value: unknown, at: string): PeakRss | null {
@@ -286,7 +330,7 @@ function growthValue(value: unknown, columns: readonly string[], at: string): Re
  * peak-RSS row's peak resident bytes, every other row's nanoseconds. Null
  * without a measurement. Every verdict, ratio and own-best reads it here.
  */
-export function measure(row: Pick<Row, "kind" | "sizeView">, cell: Cell): { value: number; spread: number | null } | null {
+export function measure(row: Pick<RetainedRow, "kind" | "sizeView">, cell: RetainedCell): { value: number; spread: number | null } | null {
   if (cell.status !== "OK") return null;
   if (row.kind === EXECUTABLE_SIZE_KIND) {
     check(cell.executableSize, "a measured size cell has no executable size");
@@ -299,9 +343,9 @@ export function measure(row: Pick<Row, "kind" | "sizeView">, cell: Cell): { valu
   return { value: cell.nanoseconds!, spread: cell.spread };
 }
 /** Whether a cell's measurement may be ranked: on a peak-RSS row, only where its column grows with input. */
-const ranked = (row: Pick<Row, "kind" | "growth">, column: string): boolean =>
+const ranked = (row: Pick<RetainedRow, "kind" | "growth">, column: string): boolean =>
   row.kind !== PEAK_RSS_KIND || row.growth?.[column] === "GROWS";
-export function fastest(row: Pick<Row, "cells" | "kind" | "sizeView">): { backend: string; cell: Cell } | null {
+export function fastest(row: Pick<RetainedRow, "cells" | "kind" | "sizeView">): { backend: string; cell: RetainedCell } | null {
   const values = ["nts C", "nts LLVM", "nts JVM"].flatMap((backend) =>
     row.cells[backend]?.status === "OK" ? [{ backend, cell: row.cells[backend], value: measure(row, row.cells[backend])!.value }] : [],
   );
@@ -309,7 +353,7 @@ export function fastest(row: Pick<Row, "cells" | "kind" | "sizeView">): { backen
   return values[0] ? { backend: values[0].backend, cell: values[0].cell } : null;
 }
 export function verdict(
-  row: Pick<Row, "cells" | "kind" | "growth" | "sizeView">,
+  row: Pick<RetainedRow, "cells" | "kind" | "growth" | "sizeView">,
   backend: Backend,
   comparator: Comparator,
 ): Verdict {
@@ -339,30 +383,9 @@ export function verdict(
     tolerance: comparator === "node" || comparator === "Bun JIT" ? null : tolerance,
   };
 }
-function decode(value: unknown, derive: boolean): RunRecord {
-  const o = obj(
-    value,
-    [
-      "schemaVersion",
-      ...(value !== null && typeof value === "object" && Object.hasOwn(value, "purpose") ? ["purpose"] : []),
-      "id",
-      "startedAt",
-      "finishedAt",
-      "complete",
-      "inventory",
-      "columns",
-      "sourceCommit",
-      "compiler",
-      "harness",
-      "machine",
-      "comparators",
-      "verdictPolicy",
-      "provenance",
-      "rows",
-    ],
-    "run",
-  );
-  check(o.schemaVersion === 1, "unsupported benchmark schema");
+const HEADER_FIELDS = ["id", "startedAt", "finishedAt", "complete", "inventory", "columns", "sourceCommit", "compiler",
+  "harness", "machine", "comparators", "verdictPolicy", "provenance"] as const;
+function runHeader(o: Obj): RunHeader {
   const id = text(o.id, "id");
   check(/^\d{4}-\d\d-\d\d-[a-f0-9]{7,40}-[a-z0-9-]+$/.test(id), "invalid run filename identity");
   const sitting = Object.hasOwn(o, "purpose");
@@ -419,95 +442,7 @@ function decode(value: unknown, derive: boolean): RunRecord {
     identity: nullableText(machine.identity, "machine.identity"),
     conditions: json(machine.conditions, "machine.conditions"),
   };
-  const parsed = list(o.rows, "rows").map((value, index) => {
-    const at = "row " + index,
-      has = (key: string) => value !== null && typeof value === "object" && Object.hasOwn(value, key),
-      r = obj(
-        value,
-        ["name", "workloadIdentity", "eligibleForBest", "conditions", "cells", "verdicts",
-          ...["builds", "kind", "sized", "growth", "strippedVerdicts"].filter(has)],
-        at,
-      );
-    const name = text(r.name, at + ".name");
-    check(inventory.includes(name), "orphan row " + name);
-    if (Object.hasOwn(r, "kind")) check(r.kind === LAUNCH_KIND || r.kind === PEAK_RSS_KIND || r.kind === EXECUTABLE_SIZE_KIND, name + ": unknown row kind");
-    const launch = r.kind === LAUNCH_KIND, peak = r.kind === PEAK_RSS_KIND, size = r.kind === EXECUTABLE_SIZE_KIND;
-    // A peak-RSS row names its sized workload and records its growth; no other row does.
-    check(Object.hasOwn(r, "sized") === peak && (peak || !Object.hasOwn(r, "growth")),
-      name + ": a sized workload and its growth belong to peak-RSS rows only");
-    const rawCells = obj(r.cells, columns, at + ".cells");
-    const cells = Object.fromEntries(columns.map((c) => [c, cell(rawCells[c], name + "/" + c, peak, size)]));
-    if (size) {
-      const oracle = cell(field(r.conditions as Json, "sizeOracle"), name + "/oracle");
-      checkLaunchCell(oracle, name + "/oracle");
-      for (const c of columns) {
-        checkExecutableSizeCell(cells[c]!, name + "/" + c);
-        if (cells[c]!.status === "OK") check(oracle.status === "OK" && cells[c]!.checksum === oracle.checksum, name + ": size output differs from node");
-      }
-    }
-    if (launch) for (const c of columns) checkLaunchCell(cells[c]!, name + "/" + c);
-    if (peak) for (const c of columns) checkPeakRssCell(cells[c]!, name + "/" + c);
-    const answers = new Set(
-      Object.values(cells)
-        .filter((c) => c.status === "OK" && c.verified)
-        .map((c) => c.checksum),
-    );
-    check(answers.size <= 1, "checksum disagreement in OK cells: " + name);
-    const workloadIdentity = nullableDigest(r.workloadIdentity, name + ".workloadIdentity"),
-      eligibleForBest = bool(r.eligibleForBest, name + ".eligibleForBest");
-    if (eligibleForBest)
-      check(
-        workloadIdentity && rowContract(harnessValue, r.kind as RowKind | undefined) && machineValue.identity,
-        "eligible row lacks workload/harness/machine identity",
-      );
-    const builds=Object.hasOwn(r,'builds')?readBuildDetails(r.builds):undefined;
-    if(builds)check(builds.stages.every(stage=>knownOwner(stage,columns)),name+': build stage names an unknown column');
-    return {
-      raw: r,
-      row: {
-        name,
-        ...(size ? { kind: EXECUTABLE_SIZE_KIND as typeof EXECUTABLE_SIZE_KIND } : {}),
-        ...(launch ? { kind: LAUNCH_KIND as typeof LAUNCH_KIND } : {}),
-        ...(peak ? { kind: PEAK_RSS_KIND as typeof PEAK_RSS_KIND, sized: sizedValue(r.sized, name + ".sized") } : {}),
-        workloadIdentity,
-        eligibleForBest,
-        conditions: json(r.conditions, name + ".conditions"),
-        cells,
-        verdicts: {} as Row["verdicts"],
-        ...(builds?{builds}:{}),
-      } as Row,
-    };
-  });
-  // Growth is a fact about a case's rows together, so it is derived once every row is read.
-  const growth = peakRssGrowth(parsed.flatMap(({ row }) => row.sized ? [{ name: row.name, sized: row.sized, cells: row.cells }] : []), columns);
-  const rows = parsed.map(({ raw, row }) => {
-    if (row.sized) {
-      row.growth = growth.get(row.name)!;
-      if (!derive)
-        check(isDeepStrictEqual(growthValue(raw.growth, columns, row.name + ".growth"), row.growth), "changed or missing recorded growth: " + row.name);
-    }
-    row.verdicts = Object.fromEntries(
-      BACKENDS.map((b) => [
-        b,
-        Object.fromEntries(COMPARATORS.map((c) => [c, verdict(row, b, c)])),
-      ]),
-    ) as Row["verdicts"];
-    if (row.kind === EXECUTABLE_SIZE_KIND) {
-      const stripped = { ...row, sizeView: "stripped" as const };
-      row.strippedVerdicts = Object.fromEntries(BACKENDS.map(b => [b, Object.fromEntries(COMPARATORS.map(c => [c, verdict(stripped, b, c)]))])) as Row["verdicts"];
-      if (!derive) check(isDeepStrictEqual(raw.strippedVerdicts, row.strippedVerdicts), "changed or missing stripped verdict: " + row.name);
-    } else check(!Object.hasOwn(raw, "strippedVerdicts"), "stripped verdicts belong to executable size rows only");
-    if (!derive)
-      check(
-        isDeepStrictEqual(raw.verdicts, row.verdicts),
-        "changed or missing recorded verdict: " + row.name,
-      );
-    return row;
-  });
-  check(new Set(rows.map((r) => r.name)).size === rows.length, "duplicate benchmark row");
-  if (complete) check(rows.length === inventory.length, "complete run omitted a declared row");
   return {
-    schemaVersion: 1,
     ...(sitting ? { purpose: "sitting" as const } : {}),
     id,
     startedAt,
@@ -525,55 +460,221 @@ function decode(value: unknown, derive: boolean): RunRecord {
     comparators,
     verdictPolicy: POLICY,
     provenance: json(o.provenance, "provenance"),
-    rows,
   };
+}
+/** The facts of a row that its whole and its retained form share, and its cells through `read`. */
+function rowFields<C extends RetainedCell>(value: unknown, at: string, head: RunHeader, fields: readonly string[], optional: readonly string[],
+  read: (value: unknown, at: string, kind?: RowKind) => C) {
+  const r = obj(value, ["name", "workloadIdentity", "eligibleForBest", "cells", "verdicts", ...fields,
+    ...["builds", "kind", "sized", "growth", "strippedVerdicts", ...optional].filter((key) => value !== null && typeof value === "object" && Object.hasOwn(value, key))], at);
+  const name = text(r.name, at + ".name");
+  check(head.inventory.includes(name), "orphan row " + name);
+  if (Object.hasOwn(r, "kind")) check((ROW_KINDS as readonly unknown[]).includes(r.kind), name + ": unknown row kind");
+  const kind = r.kind as RowKind | undefined, peak = kind === PEAK_RSS_KIND;
+  // A peak-RSS row names its sized workload and records its growth; no other row does.
+  check(Object.hasOwn(r, "sized") === peak && (peak || !Object.hasOwn(r, "growth")),
+    name + ": a sized workload and its growth belong to peak-RSS rows only");
+  const rawCells = obj(r.cells, head.columns, at + ".cells");
+  const cells = Object.fromEntries(head.columns.map((c) => [c, read(rawCells[c], name + "/" + c, kind)])) as Record<string, C>;
+  const answers = new Set(
+    Object.values(cells)
+      .filter((c) => c.status === "OK" && c.verified)
+      .map((c) => c.checksum),
+  );
+  check(answers.size <= 1, "checksum disagreement in OK cells: " + name);
+  const workloadIdentity = nullableDigest(r.workloadIdentity, name + ".workloadIdentity"),
+    eligibleForBest = bool(r.eligibleForBest, name + ".eligibleForBest");
+  if (eligibleForBest)
+    check(
+      workloadIdentity && rowContract(head.harness, kind) && head.machine.identity,
+      "eligible row lacks workload/harness/machine identity",
+    );
+  const lead = {
+    name,
+    ...(kind ? { kind } : {}),
+    ...(peak ? { sized: sizedValue(r.sized, name + ".sized") } : {}),
+    workloadIdentity,
+    eligibleForBest,
+  };
+  return { raw: r, lead, cells };
+}
+const owned = <B extends RetainedBuilds>(builds: B, name: string, columns: readonly string[]): B => {
+  check(builds.stages.every((stage) => knownOwner(stage, columns)), name + ": build stage names an unknown column");
+  return builds;
+};
+/** Each row with its growth and verdicts, derived from its cells; a recorded one that differs is refused unless the run is being sealed. */
+function judge<R extends RetainedRow | Row>(parsed: { raw: Obj; row: R }[], head: RunHeader, derive: boolean): R[] {
+  // Growth is a fact about a case's rows together, so it is derived once every row is read.
+  const growth = peakRssGrowth(parsed.flatMap(({ row }) => row.sized ? [{ name: row.name, sized: row.sized, cells: row.cells }] : []), head.columns);
+  const rows = parsed.map(({ raw, row }) => {
+    if (row.sized) {
+      row.growth = growth.get(row.name)!;
+      if (!derive)
+        check(isDeepStrictEqual(growthValue(raw.growth, head.columns, row.name + ".growth"), row.growth), "changed or missing recorded growth: " + row.name);
+    }
+    row.verdicts = Object.fromEntries(
+      BACKENDS.map((b) => [
+        b,
+        Object.fromEntries(COMPARATORS.map((c) => [c, verdict(row, b, c)])),
+      ]),
+    ) as RetainedRow["verdicts"];
+    if (row.kind === EXECUTABLE_SIZE_KIND) {
+      const stripped = { ...row, sizeView: "stripped" as const };
+      row.strippedVerdicts = Object.fromEntries(BACKENDS.map(b => [b, Object.fromEntries(COMPARATORS.map(c => [c, verdict(stripped, b, c)]))])) as RetainedRow["verdicts"];
+      if (!derive) check(isDeepStrictEqual(raw.strippedVerdicts, row.strippedVerdicts), "changed or missing stripped verdict: " + row.name);
+    } else check(!Object.hasOwn(raw, "strippedVerdicts"), "stripped verdicts belong to executable size rows only");
+    if (!derive)
+      check(
+        isDeepStrictEqual(raw.verdicts, row.verdicts),
+        "changed or missing recorded verdict: " + row.name,
+      );
+    return row;
+  });
+  check(new Set(rows.map((r) => r.name)).size === rows.length, "duplicate benchmark row");
+  if (head.complete) check(rows.length === head.inventory.length, "complete run omitted a declared row");
+  return rows;
+}
+function decode(value: unknown, derive: boolean): RunRecord {
+  const o = obj(value, ["schemaVersion", ...HEADER_FIELDS, "rows",
+    ...(value !== null && typeof value === "object" && Object.hasOwn(value, "purpose") ? ["purpose"] : [])], "run");
+  check(o.schemaVersion === 1, "unsupported benchmark schema");
+  const head = runHeader(o), columns = head.columns;
+  const parsed = list(o.rows, "rows").map((value, index) => {
+    const { raw, lead, cells } = rowFields(value, "row " + index, head, ["conditions"], [], cell), { name, kind } = lead;
+    if (kind === EXECUTABLE_SIZE_KIND) {
+      const oracle = cell(field(raw.conditions as Json, "sizeOracle"), name + "/oracle");
+      checkLaunchCell(oracle, name + "/oracle");
+      for (const c of columns) {
+        checkExecutableSizeCell(cells[c]!, name + "/" + c);
+        if (cells[c]!.status === "OK") check(oracle.status === "OK" && cells[c]!.checksum === oracle.checksum, name + ": size output differs from node");
+      }
+    }
+    if (kind === LAUNCH_KIND) for (const c of columns) checkLaunchCell(cells[c]!, name + "/" + c);
+    if (kind === PEAK_RSS_KIND) for (const c of columns) checkPeakRssCell(cells[c]!, name + "/" + c);
+    const row: Row = {
+      ...lead,
+      conditions: json(raw.conditions, name + ".conditions"),
+      cells,
+      verdicts: {} as Row["verdicts"],
+      ...(Object.hasOwn(raw, "builds") ? { builds: owned(readBuildDetails(raw.builds), name, columns) } : {}),
+    };
+    return { raw, row };
+  });
+  const { purpose, ...rest } = head;
+  return { schemaVersion: 1, ...(purpose ? { purpose } : {}), ...rest, rows: judge(parsed, head, derive) };
+}
+function decodeRetained(value: unknown): RetainedRun {
+  const o = obj(value, ["schemaVersion", ...HEADER_FIELDS, "evidence", "rows"], "run");
+  check(o.schemaVersion === 2, "unsupported benchmark schema");
+  const head = runHeader(o), named = obj(o.evidence, ["path", "sha256"], "evidence");
+  check(named.path === evidencePath(head.id), "evidence names another run's file");
+  const parsed = list(o.rows, "rows").map((value, index) => {
+    const { raw, lead, cells } = rowFields(value, "row " + index, head, [], ["launchFloor"], retainedCell), { name, kind } = lead;
+    let launchFloor: RetainedRow["launchFloor"];
+    if (Object.hasOwn(raw, "launchFloor")) {
+      check(kind === LAUNCH_KIND || kind === PEAK_RSS_KIND, name + ": a launch floor belongs to launched rows only");
+      const floor = obj(raw.launchFloor, ["median", "peakRss"], name + ".launchFloor");
+      launchFloor = { median: finite(floor.median, name + ".launchFloor.median"),
+        peakRss: floor.peakRss === null ? null : finite(floor.peakRss, name + ".launchFloor.peakRss", Number.MIN_VALUE) };
+    }
+    const row: RetainedRow = {
+      ...lead,
+      ...(launchFloor ? { launchFloor } : {}),
+      cells,
+      verdicts: {} as RetainedRow["verdicts"],
+      ...(Object.hasOwn(raw, "builds") ? { builds: owned(readRetainedBuilds(raw.builds), name, head.columns) } : {}),
+    };
+    return { raw, row };
+  });
+  return { schemaVersion: 2, ...head, evidence: { path: evidencePath(head.id), sha256: digest(named.sha256, "evidence.sha256") }, rows: judge(parsed, head, false) };
 }
 export function sealRun(value: unknown): RunRecord {
   return decode(value, true);
 }
+/** A whole run, checked against its own raw samples. */
 export function parseRun(value: unknown): RunRecord {
   return decode(value, false);
 }
+/** What a record retains of a whole run: everything a verdict, a page or the summary reads, and no raw evidence. */
+export function retainRun(run: RunRecord, evidence: Evidence | null = null): RetainedRun {
+  const { schemaVersion: _, rows, ...head } = run;
+  return { schemaVersion: 2, ...head, evidence, rows: rows.map(retainRow) };
+}
+export function retainRow({ conditions, cells, verdicts, builds, growth, strippedVerdicts, ...lead }: Row): RetainedRow {
+  const floor = lead.kind === LAUNCH_KIND || lead.kind === PEAK_RSS_KIND ? field(conditions, "launchFloor") : undefined, median = field(floor, "median");
+  return {
+    ...lead,
+    ...(typeof median === "number" ? { launchFloor: { median, peakRss: launchesRss(field(floor, "launch")) } } : {}),
+    cells: Object.fromEntries(Object.entries(cells).map(([column, cell]) => [column, retainCell(cell, lead.kind)])),
+    verdicts,
+    ...(builds ? { builds: retainBuilds(builds) } : {}),
+    ...(growth ? { growth } : {}),
+    ...(strippedVerdicts ? { strippedVerdicts } : {}),
+  };
+}
+function retainCell(cell: Cell, kind: RowKind | undefined): RetainedCell {
+  const { details, ...kept } = cell, rss = kind === LAUNCH_KIND && cell.status === "OK" ? launchesRss(field(details, "launch")) : null;
+  return { ...kept, ...(kind === EXECUTABLE_SIZE_KIND ? { recipe: sizeRecipeIdentity(cell) } : {}), ...(rss === null ? {} : { launchPeakRss: rss }) };
+}
+/** A published run in either form it was ever written in, as the one shape its readers use. */
+export function readRun(value: unknown): RetainedRun {
+  return value !== null && typeof value === "object" && (value as Obj).schemaVersion === 2 ? decodeRetained(value) : retainRun(parseRun(value));
+}
+/** A record's bytes: a header field and a row to a line. */
+function recordText(run: RetainedRun): string {
+  const { rows, ...head } = decodeRetained(run);
+  return "{\n" + Object.entries(head).map(([key, value]) => JSON.stringify(key) + ":" + JSON.stringify(value) + ",\n").join("") +
+    "\"rows\":[\n" + rows.map((row) => JSON.stringify(row)).join(",\n") + "\n]}\n";
+}
+/** A whole run's bytes, as a sitting's file and a published run's evidence hold them. */
+const wholeText = (run: RunRecord): string => JSON.stringify(run, null, 2) + "\n";
 export type BenchmarkRecordInputs = { runs: string; table: string };
 export function benchmarkRecordInputs(root: string): BenchmarkRecordInputs {
   return { runs: join(root, "results/benchmarks/runs"), table: join(root, "results/benchmarks/full.md") };
 }
-/**
- * Each retained run through `keep`, in filename order: every run is read and
- * checked whole, one at a time, and only what `keep` returns outlives it.
- */
-export function mapRuns<T>(root: string, keep: (run: RunRecord) => T, inputs = benchmarkRecordInputs(root)): T[] {
+/** Every retained run, in filename order. Each file is read and checked whole, one at a time, and only what a record retains outlives it. */
+export function readRuns(root: string, inputs = benchmarkRecordInputs(root)): RetainedRun[] {
   const directory = inputs.runs;
   if (!existsSync(directory)) return [];
   return readdirSync(directory)
     .filter((f) => f.endsWith(".json"))
     .sort()
     .map((file) => {
-      const run = parseRun(JSON.parse(readFileSync(join(directory, file), "utf8")));
+      const run = readRun(JSON.parse(readFileSync(join(directory, file), "utf8")));
       requirePublished(run);
       check(file === run.id + ".json", "run filename disagrees with identity");
-      return keep(run);
+      return run;
     });
 }
-export function readRuns(root: string, inputs = benchmarkRecordInputs(root)): RunRecord[] {
-  return mapRuns(root, (run) => run, inputs);
+/** The first place two JSON values differ, as a path, or null. */
+function difference(a: unknown, b: unknown, at: string): string | null {
+  if (isDeepStrictEqual(a, b)) return null;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return at;
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const [x, y] = [(a as Obj)[key], (b as Obj)[key]], name = Array.isArray(a) && field(x as Json, "name");
+    const found = difference(x, y, at + (typeof name === "string" ? "." + name : "." + key));
+    if (found) return found;
+  }
+  return at;
 }
+export type EvidenceCheck = { state: "ok" } | { state: "not present" } | { state: "wrong"; why: string };
 /**
- * A run without its evidence: all that `results` reads, and none of the build
- * logs, raw samples, row conditions and provenance that make up nearly all of
- * a run file. A page that shows evidence (`renderFull`) needs the whole run.
+ * A record held to its evidence: the kept file has the record's SHA-256, holds
+ * this run, passes every check of a whole run, and reduces to the record.
+ * Nothing that reads records needs this; it is the audit's own command.
  */
-export function withoutEvidence(run: RunRecord): RunRecord {
-  return {
-    ...run,
-    provenance: null,
-    rows: run.rows.map(({ builds: _, ...row }) => ({
-      ...row,
-      conditions: null,
-      cells: Object.fromEntries(Object.entries(row.cells).map(([column, cell]) =>
-        [column, { ...cell, details: row.kind === EXECUTABLE_SIZE_KIND ? sizeRecipeDetails(cell) : null }])),
-    })),
-  };
+export function checkEvidence(run: RetainedRun, keep: string): EvidenceCheck {
+  check(run.evidence, run.id + " is its own evidence");
+  try {
+    const value = readEvidence(keep, run.id, run.evidence);
+    if (value === null) return { state: "not present" };
+    const whole = parseRun(value);
+    check(whole.id === run.id, "the evidence is of run " + whole.id);
+    const found = difference(run, decodeRetained(retainRun(whole, run.evidence)), "run");
+    return found ? { state: "wrong", why: "the record differs from its evidence at " + found } : { state: "ok" };
+  } catch (error) {
+    return { state: "wrong", why: error instanceof Error ? error.message : String(error) };
+  }
 }
 /** Gate authority: immutable evidence and its one rendered view must agree. */
 export function checkRecords(root: string, inputs = benchmarkRecordInputs(root)): { runs: number; complete: number } {
@@ -620,11 +721,11 @@ export function checkRecords(root: string, inputs = benchmarkRecordInputs(root))
   );
   return { runs: runs.length, complete: runs.filter((r) => r.complete).length };
 }
-function newestFirst(a: RunRecord, b: RunRecord): number {
+function newestFirst(a: RunHeader, b: RunHeader): number {
   return Date.parse(b.finishedAt ?? b.id.slice(0, 10)) -
     Date.parse(a.finishedAt ?? a.id.slice(0, 10)) || b.id.localeCompare(a.id);
 }
-export function newestComplete(runs: RunRecord[]): RunRecord | null {
+export function newestComplete<R extends RunHeader>(runs: readonly R[]): R | null {
   return (
     runs
       .filter((r) => r.complete)
@@ -643,11 +744,11 @@ export type OwnBest = {
   compiler: string;
   run: string;
 };
-type PriorRow = { run: RunRecord; row: Row };
+type PriorRow = { run: RetainedRun; row: RetainedRow };
 const OWN_BEST_FLOOR = 1.05;
-const timed = (row: Row): boolean => row.kind === undefined || row.kind === LAUNCH_KIND;
+const timed = (row: RetainedRow): boolean => row.kind === undefined || row.kind === LAUNCH_KIND;
 
-function priorRows(run: RunRecord, row: Row, runs: RunRecord[]): PriorRow[] {
+function priorRows(run: RetainedRun, row: RetainedRow, runs: RetainedRun[]): PriorRow[] {
   const contract = rowContract(run.harness, row.kind);
   if (!row.eligibleForBest || !row.workloadIdentity || !contract || !run.machine.identity) return [];
   return runs.flatMap((prior) => {
@@ -659,7 +760,7 @@ function priorRows(run: RunRecord, row: Row, runs: RunRecord[]): PriorRow[] {
   });
 }
 /** A verified, rankable measurement of one column on one row, with its spread. */
-function verifiedMeasure(row: Row, column: string): { value: number; spread: number } | null {
+function verifiedMeasure(row: RetainedRow, column: string): { value: number; spread: number } | null {
   const cell = row.cells[column], measured = cell && cell.verified ? measure(row, cell) : null;
   return measured && measured.spread !== null && ranked(row, column) ? { value: measured.value, spread: measured.spread } : null;
 }
@@ -670,11 +771,11 @@ function sameComparatorBuild(current: Build | null, prior: Build | null): boolea
     current.recipe === prior.recipe;
 }
 
-function bestRatio(currentRun: RunRecord, current: Row, backend: Backend, comparator: Comparator, rows: PriorRow[]): OwnBest | null {
+function bestRatio(currentRun: RetainedRun, current: RetainedRow, backend: Backend, comparator: Comparator, rows: PriorRow[]): OwnBest | null {
   const found: OwnBest[] = [];
   for (const { run, row } of rows) {
     if (timed(current) && !sameComparatorBuild(currentRun.comparators[comparator], run.comparators[comparator])) continue;
-    if (current.kind === EXECUTABLE_SIZE_KIND && [backend, comparator].some(c => sizeRecipeIdentity(current.cells[c]!) !== sizeRecipeIdentity(row.cells[c]!))) continue;
+    if (current.kind === EXECUTABLE_SIZE_KIND && [backend, comparator].some(c => current.cells[c]!.recipe !== row.cells[c]!.recipe)) continue;
     if (current.sizeView === "stripped" && [backend, comparator].some(c => stripIdentity(current.cells[c]!) !== stripIdentity(row.cells[c]!))) continue;
     const mine = verifiedMeasure(row, backend), other = verifiedMeasure(row, comparator);
     if (!mine || !other) continue;
@@ -691,11 +792,11 @@ function bestRatio(currentRun: RunRecord, current: Row, backend: Backend, compar
   return found[0] ?? null;
 }
 export function ownBest(
-  run: RunRecord,
-  row: Row,
+  run: RetainedRun,
+  row: RetainedRow,
   backend: Backend,
   comparator: Comparator,
-  runs: RunRecord[],
+  runs: RetainedRun[],
 ): OwnBest | null {
   return bestRatio(run, row, backend, comparator, priorRows(run, row, runs));
 }
@@ -709,7 +810,7 @@ export type OwnBestComparison = {
   timingChange?: { backendFactor: number; comparatorFactor: number; backendTolerance: number };
   slowerThanBest: boolean;
 };
-function compareBest(row: Row, backend: Backend, comparator: Comparator, best: OwnBest | null): OwnBestComparison | null {
+function compareBest(row: RetainedRow, backend: Backend, comparator: Comparator, best: OwnBest | null): OwnBestComparison | null {
   const mine = verifiedMeasure(row, backend), other = verifiedMeasure(row, comparator);
   if (!best || !mine || !other) return null;
   const currentRatio = mine.value / other.value, relativeRatio = currentRatio / best.ratio;
@@ -744,7 +845,7 @@ export type BackendResult = {
   slowerThanBest: boolean;
 };
 export type RowResult = {
-  row: Row;
+  row: RetainedRow;
   backends: Record<Backend, BackendResult>;
   /** LLVM's time over C's, with the larger of their spreads, and the backend that trails beyond it. */
   llvmVersusC: { ratio: number; tolerance: number; trailing: "nts C" | "nts LLVM" | null } | null;
@@ -757,17 +858,17 @@ export type VerdictCounts = Partial<Record<Verdict["kind"], number>>;
  * once. Null when no complete run has been retained.
  */
 export type Results = {
-  run: RunRecord;
+  run: RetainedRun;
   counts: Record<Backend, Record<Comparator, VerdictCounts>>;
   /** By case name. */
   rows: RowResult[];
   coverage: OwnBestCoverage;
 };
-const ratio = (row: Row, mine: string, other: string): number | null => {
+const ratio = (row: RetainedRow, mine: string, other: string): number | null => {
   const a = measure(row, row.cells[mine]!), b = measure(row, row.cells[other]!);
   return a && b ? a.value / b.value : null;
 };
-export function results(runs: RunRecord[], current?: RunRecord): Results | null {
+export function results(runs: RetainedRun[], current?: RetainedRun): Results | null {
   const run = current ?? newestComplete(runs);
   if (!run) return null;
   const counts = Object.fromEntries(
@@ -786,7 +887,7 @@ export function results(runs: RunRecord[], current?: RunRecord): Results | null 
     ]),
   ) as Results["counts"];
   // By name, except that a peak-RSS row sorts by its case, function and input, so a case's growth runs down the table.
-  const key = (row: Row): [string, string, number] => row.sized ? [row.sized.case, row.sized.function, row.sized.input] : [row.name, "", 0];
+  const key = (row: RetainedRow): [string, string, number] => row.sized ? [row.sized.case, row.sized.function, row.sized.input] : [row.name, "", 0];
   const rows = [...run.rows]
     .sort((a, b) => {
       const [x, y] = [key(a), key(b)];
@@ -852,7 +953,7 @@ const time = (ns: number) =>
 const escape = (s: string) => s.replaceAll("|", "\\|").replaceAll("\n", " ");
 const size = (bytes: number) => bytes < 2 ** 20 ? (bytes / 1024).toFixed(1) + " KiB" : (bytes / 2 ** 20).toFixed(2) + " MiB";
 /** One measured cell as full.md and the console show it: a peak-RSS cell's memory beside its time, and its growth unless it grows. */
-function shown(row: Row, column: string): string {
+function shown(row: RetainedRow, column: string): string {
   const cell = row.cells[column]!;
   if (row.kind === EXECUTABLE_SIZE_KIND) return size(measure(row, cell)!.value);
   if (row.kind !== PEAK_RSS_KIND) return time(cell.nanoseconds!);
@@ -860,7 +961,7 @@ function shown(row: Row, column: string): string {
   return size(cell.peakRss!.bytes) + " · " + time(cell.nanoseconds!) + (growth && growth !== "GROWS" ? " (" + growth + ")" : "");
 }
 /** The median peak resident set of a sitting's timed launches, or null where none were kept. */
-function launchesRss(details: Json): number | null {
+function launchesRss(details: Json | undefined): number | null {
   if (!details || typeof details !== "object" || Array.isArray(details) || !Array.isArray(details.launches) || !details.launches.length) return null;
   return launchSummary(details.launches.map((value, index) => readLaunch(value, "launches[" + index + "]").maxRssKib)).median * 1024;
 }
@@ -893,7 +994,7 @@ function globalCounts(model: Results): string[] {
     return "- **" + backend + "**: " + columns.join("; ") + ".";
   });
 }
-function partialSession(runs: RunRecord[], complete?: RunRecord): string {
+function partialSession(runs: RetainedRun[], complete?: RetainedRun): string {
   for (const run of runs.filter(run => !run.complete).sort(newestFirst)) {
     if (complete && newestFirst(run, complete) >= 0) break;
     const session = field(run.provenance, "session");
@@ -906,12 +1007,12 @@ function partialSession(runs: RunRecord[], complete?: RunRecord): string {
   }
   return "";
 }
-export function strippedResults(runs: RunRecord[], current?: RunRecord): Results | null {
-  const stripped = (run: RunRecord): RunRecord => ({ ...run, rows: run.rows.filter(row => row.kind === EXECUTABLE_SIZE_KIND)
+export function strippedResults(runs: RetainedRun[], current?: RetainedRun): Results | null {
+  const stripped = (run: RetainedRun): RetainedRun => ({ ...run, rows: run.rows.filter(row => row.kind === EXECUTABLE_SIZE_KIND)
     .map(row => ({ ...row, sizeView: "stripped" as const })) });
   return results(runs.map(stripped), current ? stripped(current) : undefined);
 }
-export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] = [], current?: RunRecord): string {
+export function renderFull(runs: RetainedRun[], groups: readonly BenchmarkGroup[] = [], current?: RetainedRun): string {
   const model = results(runs, current);
   const partial = current ? "" : partialSession(runs, model?.run);
   if (!model) return "# Benchmark results\n\nNo complete run has been retained.\n" + partial;
@@ -921,7 +1022,7 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
   const heading = run.purpose === "sitting"
     ? `# Benchmark sitting\n\nScratch evidence; cannot be published. Sitting: [${run.id}](${run.id}.json)`
     : `# Benchmark results\n\nNewest complete run: [${run.id}](runs/${run.id}.json)`;
-  const header = `${heading}. Compiler ${run.compiler.commit}; source ${run.sourceCommit}. Harness ${run.harness.identity}; contract ${run.harness.contract ?? "unknown (historical)"}${Object.entries(run.harness.kindContracts ?? {}).map(([kind, contract]) => `, ${kind} rows ${contract}`).join("")}. Verdict policy v${POLICY.version}, [The bar](../../${POLICY.authority}).\n\n${counts.join("\n")}\n\n${coverageHeader(model.coverage)}\n\nConditions: ${JSON.stringify(run.machine.conditions)}. Per-row conditions and sibling samples are retained in the run JSON. Standing ratios compare cells within this run. Each backend is held separately to the bar: node and Bun JIT require 0.80×; Bun AOT/ScriptC ties use max(1.05, the two cells' observed spread). A refusal is not a timing.\n\n` +
+  const header = `${heading}. Compiler ${run.compiler.commit}; source ${run.sourceCommit}. Harness ${run.harness.identity}; contract ${run.harness.contract ?? "unknown (historical)"}${Object.entries(run.harness.kindContracts ?? {}).map(([kind, contract]) => `, ${kind} rows ${contract}`).join("")}. Verdict policy v${POLICY.version}, [The bar](../../${POLICY.authority}).\n\n${counts.join("\n")}\n\n${coverageHeader(model.coverage)}\n\nConditions: ${JSON.stringify(run.machine.conditions)}. Per-row conditions and sibling samples are retained in ${run.evidence ? `the run's evidence, \`${run.evidence.path}\` (SHA-256 ${run.evidence.sha256})` : "the run JSON"}. Standing ratios compare cells within this run. Each backend is held separately to the bar: node and Bun JIT require 0.80×; Bun AOT/ScriptC ties use max(1.05, the two cells' observed spread). A refusal is not a timing.\n\n` +
     "Own-best comparisons use each backend/comparator's best prior within-run ratio on the same machine, workload/input and harness contract. Timed comparisons also require the same comparator build. Only verified OK pairs are comparable. The change is current ratio / prior ratio. Its allowance is max(1.05, the product of the four cell spreads), ordered current backend, current comparator, prior backend, prior comparator.\n\n" +
     "For timed pairs, backend time and comparator time each show current / prior. A ratio loss is marked SLOWER only if the backend time factor also exceeds its own allowance, max(1.05, the product of its two spreads). A ratio loss alone stays visible. Every established comparator must support SLOWER for the backend to be flagged. A timed flag warrants a paired timing check. Missing comparisons are unestablished. Historical runs with unknown completion times sort by the date recorded in their filename.\n";
   const tableFor = (rows: RowResult[]): string => {
@@ -992,17 +1093,10 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
       ),
   );
   notes.push(...run.rows.flatMap(row=>row.builds?describeBuilds(row.builds).map(detail=>'- '+row.name+', build: '+escape(detail)):[]));
-  notes.push(...run.rows.flatMap((row) => {
-    const floor = row.kind === LAUNCH_KIND && row.conditions && typeof row.conditions === "object" && !Array.isArray(row.conditions) ? row.conditions.launchFloor : null;
-    const median = floor && typeof floor === "object" && !Array.isArray(floor) ? floor.median : null;
-    return typeof median === "number" ? ["- " + row.name + ", launch floor: " + time(median) + " (/bin/true in the same sitting)"] : [];
-  }));
-  notes.push(...run.rows.flatMap((row) => {
-    if (row.kind !== PEAK_RSS_KIND) return [];
-    const floor = field(row.conditions, "launchFloor"), median = field(floor, "median"), rss = launchesRss(field(floor, "launch") ?? null);
-    return typeof median === "number" && rss !== null
-      ? ["- " + row.name + ", floor: /bin/true peak RSS " + size(rss) + ", " + time(median) + " (the same sitting)"] : [];
-  }));
+  notes.push(...run.rows.flatMap((row) => row.kind === LAUNCH_KIND && row.launchFloor
+    ? ["- " + row.name + ", launch floor: " + time(row.launchFloor.median) + " (/bin/true in the same sitting)"] : []));
+  notes.push(...run.rows.flatMap((row) => row.kind === PEAK_RSS_KIND && row.launchFloor && row.launchFloor.peakRss !== null
+    ? ["- " + row.name + ", floor: /bin/true peak RSS " + size(row.launchFloor.peakRss) + ", " + time(row.launchFloor.median) + " (the same sitting)"] : []));
   notes.push(...run.rows.flatMap(row => row.kind !== EXECUTABLE_SIZE_KIND ? [] : Object.entries(row.cells).flatMap(([column, cell]) => {
     const receipt = cell.executableSize;
     if (!receipt) return [];
@@ -1039,12 +1133,12 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
  * What a peak-RSS group says before its table: how a cell is measured and
  * ranked, and the baselines that tell a runtime's own footprint from its work.
  */
-function peakRssPreamble(run: RunRecord): string {
+function peakRssPreamble(run: RetainedRun): string {
   const empty = run.rows.find((row) => row.name === "startup-empty");
   const baseline = empty
     ? COLUMNS.flatMap((c) => {
-        const cell = empty.cells[c]!, rss = cell.status === "OK" ? launchesRss(field(cell.details, "launch") ?? null) : null;
-        return rss === null ? [] : [c + " " + size(rss)];
+        const rss = empty.cells[c]!.launchPeakRss;
+        return rss === undefined ? [] : [c + " " + size(rss)];
       }).join(", ") || "no column ran"
     : "not in this run";
   return "Peak-RSS rows: each cell is the median peak resident set (wait4's ru_maxrss) of the same timed launches whose median launch-to-exit time stands beside it (launch-to-exit-v1). Ratios and verdicts compare peak bytes, held to the bar's ratios. A column whose time does not rise at every larger input of its case, as folded work would not, is marked FLAT (or UNESTABLISHED below two sizes), and its comparisons are SUSPECT, never ranked.\n\n" +
@@ -1057,7 +1151,7 @@ export function consoleHeader(): string {
     ...["nts C", "nts LLVM"].flatMap((b) => COMPARATORS.map((c) => b + "/" + c)),
   ].join("\t");
 }
-export function consoleRow(row: Row): string {
+export function consoleRow(row: RetainedRow): string {
   const line = [
     row.name,
     ...COLUMNS.map((c) =>
@@ -1116,7 +1210,7 @@ export function renderRuns(root: string): string {
   check(r.status === 0, "benchmark renderer: " + r.stderr);
   return r.stdout.trim();
 }
-function requirePublished(run: RunRecord): void {
+function requirePublished(run: RunHeader): void {
   check(run.purpose !== "sitting" && !run.id.endsWith("-sitting"), "cannot publish a benchmark sitting");
 }
 /** Resolve missing descendants through their physical existing ancestor. */
@@ -1142,32 +1236,45 @@ export function writeSitting(root: string, run: RunRecord, directory: string): s
   parseRun(run);
   check(run.purpose === "sitting", "scratch output requires a sitting record");
   const destination = sittingDirectory(root, directory);
-  const page = renderFull(readRuns(root), readBenchmarkGroups(root), run);
+  const page = renderFull(readRuns(root), readBenchmarkGroups(root), retainRun(run));
   mkdirSync(dirname(destination), { recursive: true });
   mkdirSync(destination);
   const path = join(destination, run.id + ".json");
-  atomic(path, JSON.stringify(run, null, 2) + "\n", true);
+  atomic(path, wholeText(run), true);
   atomic(join(destination, "full.md"), page, true);
   return path;
 }
-function publishLocked(root: string, value: unknown, commitResults: boolean): string {
-  const run = parseRun(value),
-    directory = join(root, "results/benchmarks/runs");
+/** What a publication writes: the record's bytes, how its evidence is kept, and the whole file a run published before evidence was split off had. */
+function publication(value: unknown, keep: string): { id: string; body: string; store: () => void; whole?: string } {
+  if (value !== null && typeof value === "object" && (value as Obj).schemaVersion === 2) {
+    // Another tree published it, and left its evidence here.
+    const run = decodeRetained(value), found = checkEvidence(run, keep);
+    check(found.state === "ok", `the evidence of ${run.id} in ${keep} is ${found.state}${found.state === "wrong" ? ": " + found.why : ""}`);
+    return { id: run.id, body: recordText(run), store: () => {} };
+  }
+  const run = parseRun(value), whole = wholeText(run);
   requirePublished(run);
+  const { evidence, store } = prepareEvidence(keep, run.id, whole);
+  return { id: run.id, body: recordText(retainRun(run, evidence)), store, whole };
+}
+function publishLocked(root: string, value: unknown, keep: string, commitResults: boolean): string {
+  const run = publication(value, keep),
+    directory = join(root, "results/benchmarks/runs");
   if (commitResults)
     check(
       git(root, ["diff", "--cached", "--name-only"]) === "",
       "results-only commit requires a clean index",
     );
   mkdirSync(directory, { recursive: true });
-  const path = join(directory, run.id + ".json"),
-    body = JSON.stringify(run, null, 2) + "\n";
-  if (existsSync(path))
-    check(
-      readFileSync(path, "utf8") === body,
-      "immutable run already exists with different bytes: " + run.id,
-    );
-  else atomic(path, body, true);
+  const path = join(directory, run.id + ".json");
+  if (existsSync(path)) {
+    const existing = readFileSync(path, "utf8");
+    check(existing === run.body || existing === run.whole, "immutable run already exists with different bytes: " + run.id);
+  } else {
+    // The evidence is on disk before the record that names it.
+    run.store();
+    atomic(path, run.body, true);
+  }
   renderLocked(root);
   if (commitResults) {
     const paths = ["results/benchmarks/runs/" + run.id + ".json", "results/benchmarks/full.md"];
@@ -1182,8 +1289,9 @@ function publishLocked(root: string, value: unknown, commitResults: boolean): st
   }
   return path;
 }
-export function publishRun(root: string, run: RunRecord, commitResults = true): string {
-  requirePublished(parseRun(run));
+/** Publishes a run, whole or already retained: its evidence in `keep`, its record and page in `root`. */
+export function publishRun(root: string, run: RunRecord | RetainedRun, keep: string, commitResults = true): string {
+  requirePublished(readRun(run));
   const work = join(root, "target/benchmark-records");
   mkdirSync(work, { recursive: true });
   const input = join(work, randomUUID() + ".json");
@@ -1198,6 +1306,7 @@ export function publishRun(root: string, run: RunRecord, commitResults = true): 
         resolve(root),
         input,
         commitResults ? "commit" : "no-commit",
+        resolve(keep),
       ],
       { encoding: "utf8" },
     );
@@ -1209,29 +1318,29 @@ export function publishRun(root: string, run: RunRecord, commitResults = true): 
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const [command, root, input, mode, ...extra] = process.argv.slice(2);
-    check(
-      root && (input || command === "_render-locked" || command === "check") && extra.length === 0,
-      "usage: run-record.ts publish <root> <sealed.json> [commit|no-commit]",
-    );
+    const [command, root, ...args] = process.argv.slice(2);
+    check(root, "usage: run-record.ts publish <root> <run.json> [commit|no-commit] [<kept evidence>] | check <root> | check-evidence <root> [<kept evidence>]");
     if (command === "check") {
-      check(!input && !mode, "check takes only a root");
+      check(!args.length, "check takes only a root");
       console.log(JSON.stringify(checkRecords(root)));
+    } else if (command === "check-evidence") {
+      const [keep = keepFolder(), ...extra] = args;
+      check(!extra.length, "check-evidence takes a root and a folder of kept evidence");
+      const found = readRuns(root).filter((run) => run.evidence).map((run) => ({ id: run.id, ...checkEvidence(run, keep) }));
+      for (const one of found) console.log(`${one.id}: ${one.state}${one.state === "wrong" ? ": " + one.why : ""}`);
+      const count = (state: EvidenceCheck["state"]) => found.filter((one) => one.state === state).length;
+      console.log(`${count("ok")} ok, ${count("not present")} not present, ${count("wrong")} wrong in ${keep}`);
+      if (count("wrong")) process.exitCode = 1;
     } else if (command === "_render-locked") {
-      check(root && !input && !mode, "invalid render request");
+      check(!args.length, "invalid render request");
       console.log(renderLocked(root));
     } else {
-      const value = JSON.parse(readFileSync(input, "utf8"));
-      check(
-        mode === undefined || mode === "commit" || mode === "no-commit",
-        "unknown publication mode",
-      );
-      if (command === "_publish-locked")
-        console.log(publishLocked(root, value, mode !== "no-commit"));
-      else {
-        check(command === "publish", "unknown record command");
-        console.log(publishRun(root, parseRun(value), mode !== "no-commit"));
-      }
+      check(command === "publish" || command === "_publish-locked", "unknown record command");
+      const [input, mode, keep = keepFolder(), ...extra] = args;
+      check(input && !extra.length, "publish takes a root, a run, a mode and a folder of kept evidence");
+      check(mode === undefined || mode === "commit" || mode === "no-commit", "unknown publication mode");
+      const value: unknown = JSON.parse(readFileSync(input, "utf8"));
+      console.log(command === "publish" ? publishRun(root, value as RunRecord, keep, mode !== "no-commit") : publishLocked(root, value, keep, mode !== "no-commit"));
     }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
