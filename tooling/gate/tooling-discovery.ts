@@ -21,7 +21,6 @@ export const COMPILER_TOOLING_TESTS: ReadonlySet<string> = new Set([
   "tooling/gate/artifact-reuse.test.ts",
   "tooling/gate/oracle-entry-sessions.test.ts",
   "tooling/gate/step-result.test.ts",
-  "tooling/gate/tooling-file-wiring.test.ts",
   "tooling/gate/unicode-census.test.ts",
   "tooling/gate/unicode-regexp-census.test.ts",
   "tooling/gate/unicode-version.test.ts",

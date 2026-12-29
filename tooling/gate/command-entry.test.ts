@@ -36,6 +36,9 @@ test('the native oracle seal grows from a new TypeScript reader alone',t=>{
  const built=spawnTest('rustc',['--edition=2024',generator,'-o',executable],{cwd,env,encoding:'utf8'},'compile the oracle inventory generator');
  assert.equal(built.status,0,built.stderr);
  copyModuleClosure(['tooling/differential/oracle-runtime.ts'],root);
+ // Keep a fixture-owned supervisor source while the TypeScript inputs vary.
+ mkdirSync(join(assets,'src'));
+ writeFileSync(join(assets,'src/lib.rs'),'pub fn supervise() {}\n');
  mkdirSync(out);
  const generate=()=>spawnTest(executable,[],{env:{...env,CARGO_MANIFEST_DIR:assets,OUT_DIR:out},encoding:'utf8'},'generate the native oracle inventory');
  const table=()=>{

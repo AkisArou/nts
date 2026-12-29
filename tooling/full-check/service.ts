@@ -694,6 +694,11 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     fx.log(`the core at ${short(commit)} will retry when approval evidence validates: ${record.reason}`);
     return;
   }
+  // An existing revert can receive its landing answer while the wide run measures.
+  if (part === "wide") {
+    await reconcileCulpritReverts(fx, state);
+    return;
+  }
   if (!searched) return;
   await findCulprit(fx, state, record);
   writeState(fx.layout.state, state);

@@ -34,7 +34,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, countCommand, fixForward, noteReds, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, nightlyAt, parseOptions, partSteps, RECORDER_LOG, recordJob, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, countCommand, noteReds, BENCH_OUTCOME, BENCH_UNIT_LOG, admitHourlyCount, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, nightlyAt, parseOptions, partSteps, RECORDER_LOG, recordJob, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_SILENCE_MS, RECORDS_UNIT_LOG, recordsUnit, recordsWallGuard, requestRecompose, runHourlyCount, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {UPKEEP_OWNERS, upkeepOwner, type UpkeepEffects} from "./upkeep.ts";
 import {aimedAt,reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
@@ -1779,7 +1779,8 @@ async function wideRedLine(t: TestContext) {
   const d = repo.commit({ "d.txt": "d\n" }, "d: harmless");
   await cycle(fx);
   assert.equal(verified(repo), d, "the core does not run the wide step");
-  const ask = (revert?: true) => askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: d, ...(revert ? { revert } : {}) }, new Date());
+  let asks = 0;
+  const ask = (revert?: true) => askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: d, ...(revert ? { revert } : {}) }, new Date(fx.now().getTime() + asks++));
   const wideProbes = () => gate.measured.filter(m => m.label === "wide-probe").map(m => m.commit);
   return { repo, gate, fx, good, a, b, c, d, ask, wideProbes };
 }
@@ -1876,7 +1877,7 @@ test("an answered request goes with the task history of its age; an open one sta
   const { repo, fx, good, a, ask } = await wideRedLine(t);
   ask();
   await cycle(fx);
-  const open = askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: a }, new Date());
+  const open = askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: a }, fx.now());
   const state = readState(repo.layout.state);
   retainTaskHistory(state, new Date(Date.parse(state.bisects![0]!.at!) + 400 * 24 * 3_600_000));
   writeState(repo.layout.state, state);
@@ -1886,11 +1887,11 @@ test("an answered request goes with the task history of its age; an open one sta
 test("a requested search ends with a named result when the red commit passes or the green one fails", async t => {
   const { repo, fx, good, a } = await wideRedLine(t);
   const result = (key: string) => readState(repo.layout.state).bisects?.find(request => request.key === key)?.result;
-  const passes = askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: a }, new Date());
+  const passes = askBisect(repo.layout.state, { steps: ["integrity"], green: good, red: a }, fx.now());
   await cycle(fx);
   assert.equal(result(passes.key), `not reproduced: ${a.slice(0, 12)} passes`);
   const e = repo.commit({ "RED/integrity.e": "" }, "e: breaks integrity again");
-  const fails = askBisect(repo.layout.state, { steps: ["integrity"], green: e, red: repo.commit({ "f.txt": "f\n" }, "f") }, new Date());
+  const fails = askBisect(repo.layout.state, { steps: ["integrity"], green: e, red: repo.commit({ "f.txt": "f\n" }, "f") }, fx.now());
   for (let turn = 0; turn < 3 && !result(fails.key); turn++) await cycle(fx);
   assert.equal(result(fails.key), `not reproduced: ${e.slice(0, 12)} fails`);
 });
@@ -1919,7 +1920,7 @@ test("a requested search lets a due core run between two probes, resumes from it
   // measured afresh only as the proof.
   assert.deepEqual(wideProbes(), [d, b, a, b, a]);
   // Withdrawn mid-search: the next probe boundary ends it, and nothing is answered.
-  const again = askBisect(repo.layout.state, { steps: ["integrity"], green: b, red: landed }, new Date());
+  const again = askBisect(repo.layout.state, { steps: ["integrity"], green: b, red: landed }, fx.now());
   gate.run = (commit, steps, label, ...rest) => {
     const result = run(commit, steps, label, ...rest);
     if (label === "wide-probe") withdrawBisect(repo.layout.state, again.key);
@@ -8432,9 +8433,9 @@ test("native counts: a count red holds the core red, searches and reverts nothin
   assert.ok(state.reds![0]!.news, "the first appearance wakes the watcher");
   const { seen: _seen, ...shown } = state.reds![0]!;
   assert.deepEqual(fullCheckStatus(state, { main: tip, verified: good, unverified: [tip], landedAt: () => fx.now().toISOString(),
-    controller: null, now: fx.now() }).reds, [shown], "the status JSON carries the red without its seen names");
+    controller: null, count: null, now: fx.now() }).reds, [shown], "the status JSON carries the red without its seen names");
   assert.equal(await cycle(fx), "idle", "nothing follows a count red up by itself");
-  assert.throws(() => askBisect(repo.layout.state, { steps: [NATIVE_COUNTS], green: good, red: tip }, new Date()),
+  assert.throws(() => askBisect(repo.layout.state, { steps: [NATIVE_COUNTS], green: good, red: tip }, fx.now()),
     (error: Error) => error.message.includes(command));
   assert.equal(readState(repo.layout.state).bisects, undefined);
 });
@@ -8455,7 +8456,7 @@ test("a count red is counted from the newest core whose count step passed, not t
 test("bisect.ts refuses a count step even with no count red noted", t => {
   const repo = repository(t);
   writeState(repo.layout.state, emptyState());
-  assert.throws(() => askBisect(repo.layout.state, { steps: ["tooling", NATIVE_COUNTS], green: "a".repeat(40), red: "b".repeat(40) }, new Date()),
+  assert.throws(() => askBisect(repo.layout.state, { steps: ["tooling", NATIVE_COUNTS], green: "a".repeat(40), red: "b".repeat(40) }, new Date(0)),
     /no search for native-counts: count its rows at both ends instead: .*nts-bench --count <case>/);
 });
 

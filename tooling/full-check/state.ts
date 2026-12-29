@@ -571,10 +571,12 @@ export function writeState(file: string, state: State, requests: "ask" | "answer
     if (current.task_history_since && (!state.task_history_since || current.task_history_since > state.task_history_since)) state.task_history_since = current.task_history_since;
     if (state.task_history_since) state.tasks = state.tasks.filter(task => !task.answer || task.answer.at >= state.task_history_since!);
     if (requests === "answer") {
-      const answers = new Map(state.bisects?.map(request => [request.key, request]));
-      // An answered request goes with the task history of the same age.
-      state.bisects = current.bisects?.map(asked => answerBisect(asked, answers.get(asked.key)))
-        .filter(request => !request.at || !state.task_history_since || request.at >= state.task_history_since);
+      if (current.bisects) {
+        const answers = new Map(state.bisects?.map(request => [request.key, request]));
+        // An answered request goes with the task history of the same age.
+        state.bisects = current.bisects.map(asked => answerBisect(asked, answers.get(asked.key)))
+          .filter(request => !request.at || !state.task_history_since || request.at >= state.task_history_since);
+      } else delete state.bisects;
     }
     durableRecord(file,state);
   });
