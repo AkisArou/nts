@@ -381,10 +381,14 @@ impl FuncBuilder<'_> {
         let (Some(wanted), Some(given)) = (kind(to), kind(from)) else {
             return true;
         };
+        if let Some(held) = self.contents_can_be_held(to, from, depth) {
+            return held;
+        }
         match (wanted, given) {
             (TypeKind::Any | TypeKind::Unknown | TypeKind::Evolving, _)
             | (_, TypeKind::Any | TypeKind::Evolving | TypeKind::Never)
             | (TypeKind::Undefined | TypeKind::Void, TypeKind::Undefined | TypeKind::Void) => true,
+            (TypeKind::Never, _) => false,
             (_, TypeKind::Union(members)) => members
                 .iter()
                 .all(|&from| self.can_hold(to, from, depth + 1)),
@@ -423,6 +427,20 @@ impl FuncBuilder<'_> {
                     },
                 )
             }
+            (TypeKind::Array(wanted), TypeKind::Array(given)) => {
+                self.can_hold(*wanted, *given, depth + 1)
+            }
+            (TypeKind::Array(wanted), TypeKind::Tuple(given)) => given
+                .elements
+                .iter()
+                .all(|&from| self.can_hold(*wanted, from, depth + 1)),
+            // `[]` holds no element.
+            (TypeKind::Tuple(wanted), TypeKind::Array(given)) => {
+                !wanted.elements.is_empty() || kind(*given) == Some(&TypeKind::Never)
+            }
+            (TypeKind::Tuple(wanted), TypeKind::Tuple(given)) => {
+                !wanted.elements.is_empty() || given.elements.is_empty()
+            }
             // `{}` holds every value but the absences.
             (TypeKind::Object { properties }, given) if is_primitive(given) => {
                 properties.is_empty()
@@ -456,6 +474,33 @@ impl FuncBuilder<'_> {
                     )
             }
         }
+    }
+
+    /// Whether a `Map`, `Set` or promise `to` can hold what a `from` of the same
+    /// kind does; `None` where they are no two of one kind. Their members are
+    /// methods, which do not tell `Map<string, number>` from `Map<string, Node>`.
+    fn contents_can_be_held(&self, to: TypeId, from: TypeId, depth: u32) -> Option<bool> {
+        let arguments = |ty: TypeId| self.snapshot.type_arguments.get(&ty);
+        let (wanted, given) = (arguments(to)?, arguments(from)?);
+        let alike = matches!(
+            (self.represent(to)?, self.represent(from)?),
+            (
+                HirType::Managed(ManagedType::Map(..)),
+                HirType::Managed(ManagedType::Map(..))
+            ) | (
+                HirType::Managed(ManagedType::Set(_)),
+                HirType::Managed(ManagedType::Set(_))
+            ) | (
+                HirType::Managed(ManagedType::Promise(_)),
+                HirType::Managed(ManagedType::Promise(_))
+            )
+        );
+        (alike && wanted.len() == given.len()).then(|| {
+            wanted
+                .iter()
+                .zip(given)
+                .all(|(&to, &from)| self.can_hold(to, from, depth + 1))
+        })
     }
 
     /// `ty`'s representation, where that is a table.
