@@ -76,7 +76,7 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
     list: files.readdirSync, exists: files.existsSync, read: path => {
       const moved = [...s.checkouts.values()].find(row => path === join(s.gitDir(row.path), "logs/HEAD"));
       return moved ? `${"0".repeat(40)} ${moved.head} nts <nts@example.invalid> ${Math.floor(moved.movedAt / 1000)} +0200\tcheckout: moving > to a task\n` : files.readFileSync(path, "utf8");
-    }, mtime: path => files.statSync(path).mtimeMs, clock: () => now,
+    }, mtime: path => files.statSync(path).mtimeMs, clock: () => now, pause: ms => { now += ms; },
     pin: (path, create) => TreePin.open(path, create, pinEffects),
     treeResource: held,
     completedBuild: (tree, name) => completed(tree, name),
@@ -100,9 +100,10 @@ export function observedPool(size = 2, options: PoolOptions & { added?: { folder
         try { diskHost.now(); return body(); }
         finally { try { diskHost.now(); } finally { lock.close(); } }
       };
-      capacity.poolOperation = (body, busy) => {
+      capacity.poolOperation = (body, busy, again = () => false) => {
         files.mkdirSync(poolDir, { recursive: true });
-        const lock = held(join(poolDir, ".operations.lock"));
+        let lock = held(join(poolDir, ".operations.lock"));
+        while (!lock && again()) lock = held(join(poolDir, ".operations.lock"));
         if (!lock) return busy();
         inside = true;
         try { return body(); } finally { inside = false; lock.close(); }

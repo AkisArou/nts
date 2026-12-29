@@ -79,6 +79,9 @@ export const LANDED_REFS = "refs/nts/landed/";
 export const IDLE_LIMIT_MS = 12 * HOUR;
 /** The free trees the upkeep always keeps, warm for the next tasks. */
 export const WARM_MINIMUM = 2;
+/** How long the upkeep waits for another command's pool operation: the longest, a `take` that lays out a checkout, is under a minute. */
+export const OPERATION_WAIT_MS = 120_000;
+const OPERATION_POLL_MS = 250;
 
 /** "landed": held by a task that landed while its tree was in use or had work left in it, and reset once neither holds. */
 export type TreeState = "free" | "held" | "held-detached" | "landed" | "dirty" | "missing";
@@ -232,7 +235,7 @@ export type PoolEffects = {
   exists(path:string):boolean;
   read(path:string):string;
   mtime(path:string):number;
-  clock():number;
+  clock():number;pause(ms:number):void;
   capacity: (options: ConstructorParameters<typeof DiskCapacity>[0]) => DiskCapacity;
   pin: typeof TreePin.open;
   treeResource(path:string): {close():void} | null;
@@ -247,7 +250,7 @@ export type PoolEffects = {
 
 const livePoolEffects: PoolEffects = {
   folders:poolAt, run, worktrees, revParse, deleteBranch, list:readdirSync, exists:existsSync, read:path=>readFileSync(path,'utf8'), mtime:path=>statSync(path).mtimeMs,
-  clock:Date.now, capacity: options=>new DiskCapacity(options),
+  clock:Date.now, pause:ms=>{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);}, capacity: options=>new DiskCapacity(options),
   pin: (path,create)=>TreePin.open(path,create), treeResource:path=>GateResource.tryAcquire(path),
   completedBuild, presence:workerPresence, assertPresenceWritable:assertWorkerPresenceWritable, writePresence:writeWorkerPresence,
   removePresence:removeWorkerPresence, migrationPending, migratePresence:migrateWorkerPresence,
@@ -391,8 +394,15 @@ export class Pool {
     if(!reading.admitted){const room=roomOf(reading);throw new PoolFull({...room,why:room.why+describeReclamation(reclamation)});}
   }
 
-  private locked<T>(body: () => T): T {
-    return this.capacity.poolOperation(body,()=>{throw new TreeInUse(this.dir);});
+  /** One pool operation: refused at once while another runs, unless the caller waits up to `waitMs` for it. */
+  private locked<T>(body: () => T, waitMs = 0): T {
+    let left = waitMs;
+    return this.capacity.poolOperation(body, () => { throw new TreeInUse(this.dir); }, () => {
+      if (left <= 0) return false;
+      this.effects.pause(OPERATION_POLL_MS);
+      left -= OPERATION_POLL_MS;
+      return true;
+    });
   }
 
   /** The FD is the ownership fence that pre-intent resetters already read. */
@@ -765,7 +775,7 @@ export class Pool {
   }
 
   /** Rewrite version-2 presence in the shape historical probes can read. */
-  migratePresence(): PresenceUpkeep {
+  migratePresence(waitMs = 0): PresenceUpkeep {
     const out: PresenceUpkeep = { migrated: [], detachWaiting: [] };
     if (!this.effects.exists(this.dir)) return out;
     const pending = this.checkouts(this.names()).filter(tree => {
@@ -784,7 +794,7 @@ export class Pool {
         const migrated = this.pinned(tree.path, false, () => this.capacity.transactions.run(
           'pool-presence-migrate', tree.path, () => this.effects.migratePresence(tree.path,branch)));
         if (migrated) out.migrated.push(this.inventory([name])[0]!);
-      });
+      }, waitMs);
     }
     return out;
   }
@@ -795,7 +805,7 @@ export class Pool {
    * `idleMs` go, cold ones first, then the longest idle, while more than
    * `keep` trees are free. Pending worker detaches complete under the same
    * ownership guards, without changing their held branch or task work.
-   * Each operation uses a nonwaiting owner; the shared pool lock never spans
+   * Each operation waits up to `OPERATION_WAIT_MS` for another command's; the shared pool lock never spans
    * a reset, scan or removal. `phase` is told as each phase starts and is
    * called back when it ends, so the hourly journal names a hang's phase.
    */
@@ -820,10 +830,10 @@ export class Pool {
             log(`pool: reset tree ${name}, whose task ${tree.branch} landed, now that nothing uses it${settled.outcome.map(b => `; its branch here ${b.state}${b.reason ? ` (${b.reason})` : ""}`).join("")}`);
             out.released.push({ tree: this.inventory([name])[0]!, branch: tree.branch!, outcome: settled.outcome });
           }
-        });
+        }, OPERATION_WAIT_MS);
       }
     });
-    timed("worker presence migration", () => Object.assign(out, this.migratePresence()));
+    timed("worker presence migration", () => Object.assign(out, this.migratePresence(OPERATION_WAIT_MS)));
     // A mark survives checkout reset until local cleanup settles the branch.
     timed("landed branch cleanup", () => this.locked(() => {
       const held=new Set(this.checkouts(this.names()).map(taskOf));
@@ -836,14 +846,14 @@ export class Pool {
           log(`pool: local landed branch ${branch} ${outcome.state}${outcome.reason?` (${outcome.reason})`:''}`);
         }
       }
-    }));
+    }, OPERATION_WAIT_MS));
     out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep,newTrees:this.newFolder(),
       removed:row=>log(`disk: removed ${row.root}, ${row.kind}, ${row.allocatedBytes} allocated bytes; free-space change ${row.freeBytesChange} bytes; ${row.facts.join('; ')}`)}));
     for(const {kind,root} of out.reclamation.removed){
       const name=kind==='unbuilt-checkout'?treeName(this.folders,root):null;
       if(name!==null)out.removed.push({name,path:root});
     }
-    if(out.removed.length)out.free=this.locked(()=>this.trees().filter(tree=>tree.state==='free').length);
+    if(out.removed.length)out.free=this.locked(()=>this.trees().filter(tree=>tree.state==='free').length,OPERATION_WAIT_MS);
     return out;
   }
 

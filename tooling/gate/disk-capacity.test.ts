@@ -6,6 +6,7 @@ import {join,relative} from 'node:path';
 import {DiskCapacity,DISK_CAPACITY,DISK_FLOORS,RECLAIM_AGAIN_MS,DiskFullError,diskFloor,diskFull} from './disk-capacity.ts';
 import {diskMount} from './host-observations.ts';
 import {ownMemory} from './test-memory.ts';
+import {GateResource} from './gate-resource.ts';
 import {testScratch} from './test-scratch.ts';
 import {TemporaryAdmission} from './admission.ts';
 import {acquire,processIdentity} from '../landing/lock.ts';
@@ -183,6 +184,18 @@ test('a filesystem without a declared floor is refused by name',t=>{
   assert.throws(()=>new DiskCapacity({env,pool:null}).reading(root),/no disk floor is declared for the filesystem mounted at \/srv\/elsewhere/);
   assert.equal(diskFloor({mount:'/mnt/nts-data'}).floorBytes,40*GiB);
   for(const row of DISK_FLOORS)assert.ok(row.floorBytes<row.lowBytes&&row.lowBytes<row.highBytes,row.mount);
+});
+
+test('a pool operation refuses while another has the pool, or tries again while its caller says so',t=>{
+  const {root,env}=fixtureCapacity(t,'pool-operation',1000*GiB),dir=join(root,'pool');
+  const capacity=new DiskCapacity({env,pool:{dir,git:{root,env}},reclamation:{services:[],ownership:()=>{}}});
+  const busy=():never=>{throw Error('busy');},other=GateResource.tryAcquire(join(dir,'.operations.lock'));
+  assert.ok(other);
+  assert.throws(()=>capacity.poolOperation(()=>'ran',busy),/^Error: busy$/);
+  let asked=0;
+  assert.throws(()=>capacity.poolOperation(()=>'ran',busy,()=>++asked<3),/^Error: busy$/);
+  assert.equal(asked,3);
+  assert.equal(capacity.poolOperation(()=>'ran',busy,()=>{other.close();return true;}),'ran');
 });
 
 test('bind aliases share their observed device floor but retain distinct mount identities',()=>{

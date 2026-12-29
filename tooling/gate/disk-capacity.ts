@@ -185,11 +185,15 @@ export class DiskCapacity {
     }finally{await held?.end();}
   }
   private fence(root:string):DiskIntent|undefined{return this.state.liveIntents().find(intent=>![...this.poolIntents.values()].some(own=>own.id===intent.id)&&overlaps(intent.root,root));}
-  /** Pool work has a nonwaiting owner; only a selected tree gets an intent. */
-  poolOperation<T>(body:()=>T,busy:()=>never):T{
+  /** Pool work has a nonwaiting owner; only a selected tree gets an intent. A
+   * caller that can wait says so in `again`: asked while another operation has
+   * the pool, true tries once more. */
+  poolOperation<T>(body:()=>T,busy:()=>never,again:()=>boolean=()=>false):T{
     if(!this.pool)throw Error('pool operation has no pool');
     mkdirSync(this.pool.dir,{recursive:true});
-    const owner=GateResource.tryAcquire(join(this.pool.dir,'.operations.lock'));if(!owner)return busy();
+    const lock=join(this.pool.dir,'.operations.lock');let owner=GateResource.tryAcquire(lock);
+    while(!owner&&again())owner=GateResource.tryAcquire(lock);
+    if(!owner)return busy();
     try{
       this.poolOperationActive=true;
       try{return body();}

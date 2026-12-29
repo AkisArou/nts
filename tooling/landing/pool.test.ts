@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { assertStateVersion } from "../gate/state-version.ts";
 import { DISK_TRASH } from "../gate/disk-reclamation.ts";
 import { advanceMain } from "./git.ts";
-import { describePool, IDLE_LIMIT_MS, Pool, type PoolTree, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM } from "./pool.ts";
+import { describePool, IDLE_LIMIT_MS, OPERATION_WAIT_MS, Pool, type PoolTree, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM } from "./pool.ts";
 import { observedPool, observedProcess, GB, DAY, FLOOR, NOW, type ObservedPool } from "./pool-observations-fixture.ts";
 import { workerPresence as readPresence, workerPresenceFile } from "./pool-presence.ts";
 import { TreePin } from "./tree-pin.ts";
@@ -815,6 +815,23 @@ test("a landed tree a unit names, or whose units cannot be read, waits by name a
   assert.ok(pass.reclamation, "the disk reclamation after the resets still runs");
   blocked = false;
   assert.deepEqual(p.prune({ now: NOW }).released.map(row => row.branch), ["fix/a", "fix/b"]);
+});
+
+test("the upkeep waits for another command's pool operation; one that lasts past the wait ends it", t => {
+  const f = pool(t, 0), { p } = f, tree = p.take("fix/a"), log: string[] = [];
+  writeFileSync(join(tree.path, "left.txt"), "left\n");
+  assert.equal(p.release("fix/a", tree.head).state, "kept");
+  rmSync(join(tree.path, "left.txt"));
+  let other = f.held(join(p.dir, ".operations.lock")), waited = 0;
+  assert.ok(other);
+  f.effects.pause = ms => { waited += ms; };
+  assert.throws(() => p.take("fix/b"), TreeInUse);
+  assert.equal(waited, 0, "a take refuses at once: its caller asks again");
+  assert.throws(() => p.prune({ now: NOW, log: line => log.push(line) }), TreeInUse);
+  assert.deepEqual([waited, log], [OPERATION_WAIT_MS, []]);
+  f.effects.pause = () => { other?.close(); other = null; };
+  assert.deepEqual(p.prune({ now: NOW, log: line => log.push(line) }).released.map(row => row.branch), ["fix/a"]);
+  assert.equal(log.length, 1);
 });
 
 test("a pass that stops early has said each reset it made", t => {
