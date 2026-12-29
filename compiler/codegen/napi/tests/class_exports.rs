@@ -1,6 +1,7 @@
 //! A Node caller constructs classes whose storage is shared, including aliases.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -77,7 +78,7 @@ fn shared_storage_keeps_each_exported_constructor_and_its_members() {
             .args(sources)
             .args(["-lm", "-o"])
             .arg(&binary)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             linked.status.success(),

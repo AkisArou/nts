@@ -1,5 +1,7 @@
 //! A refusal inside the private body keeps the published source identity.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::runtime_objects::RuntimeObjects as _;
+
 #[path = "../../common/test-support/published_consuming.rs"]
 mod fixture;
 
@@ -361,7 +363,7 @@ fn counted_program(config: &str, closed: bool) -> Counted {
         .arg(dir.join("harness.c"))
         .args(["-lm", "-o"])
         .arg(dir.join("run"))
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         built.status.success(),

@@ -1,6 +1,7 @@
 //! Factories allocate semantic class identities over shared physical storage.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -64,7 +65,7 @@ fn exported_classes_on_one_shape_have_distinct_native_identities() {
             .arg(dir.join("caller.c"))
             .args(["-lm", "-o"])
             .arg(&binary)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             built.status.success(),

@@ -1,6 +1,7 @@
 //! Execute real table calls with Clang's function-type instrumentation.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -80,7 +81,7 @@ fn execute(name: &str, source: &str, caller: &str, reference_result: bool, table
             "-o",
             "caller",
         ])
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         compile.status.success(),

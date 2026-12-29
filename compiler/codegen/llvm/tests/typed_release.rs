@@ -2,6 +2,7 @@
 //! boundary under both providers; source assertions cannot check a callback ABI.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use camino::Utf8Path;
 use nts_core::hir;
 use nts_frontend_ts::Frontend;
@@ -268,7 +269,7 @@ fn run_native(
         .arg("-lm")
         .arg("-o")
         .arg(&binary)
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         built.status.success(),
@@ -994,7 +995,7 @@ fn check_memory_harness(dir: &Utf8Path, sources: &[std::path::PathBuf]) {
             .arg("-lm")
             .arg("-o")
             .arg(&binary)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             built.status.success(),

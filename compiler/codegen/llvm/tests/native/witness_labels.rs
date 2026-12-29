@@ -1,6 +1,7 @@
 //! Private generated identifiers leave ordinary C header identifiers available.
 
 use super::{Command, hir, prepare_with_files};
+use crate::runtime_objects::RuntimeObjects as _;
 
 const BINDING: &str = r#"/** @ntsHeader witness-labels.h */
 declare module 'c:witness-labels' {
@@ -179,7 +180,7 @@ fn private_source_names_do_not_redeclare_header_functions() {
                 if provider == hir::Memory::ReferenceCounting {
                     cc.arg("-DNTS_PROVIDER_RC");
                 }
-                let result = cc.output().unwrap();
+                let result = cc.output_with_runtime_objects().unwrap();
                 assert!(
                     result.status.success(),
                     "{}",
@@ -295,7 +296,7 @@ export function run(): number {
             if provider == hir::Memory::ReferenceCounting {
                 cc.arg("-DNTS_PROVIDER_RC");
             }
-            let result = cc.output().unwrap();
+            let result = cc.output_with_runtime_objects().unwrap();
             assert!(
                 result.status.success(),
                 "{}",

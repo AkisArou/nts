@@ -1,5 +1,6 @@
 //! The addon declares and calls the C producer's actual method receiver ABI.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -87,7 +88,7 @@ export function go(n:number):number { const values:Base[]=[new Base(n),new Child
             "-o",
             "probe.node",
         ])
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         linked.status.success(),

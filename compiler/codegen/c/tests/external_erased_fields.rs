@@ -1,6 +1,7 @@
 //! A native caller supplies the object hidden inside an erased array element.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use nts_core::hir::{self, HirType, ManagedType, OpKind, ValueId};
 use nts_semantic_schema::{Origin, TypeId};
 
@@ -157,7 +158,7 @@ int main(void) {
         .args(runtime)
         .args(["-lm", "-o"])
         .arg(&binary)
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         compile.status.success(),

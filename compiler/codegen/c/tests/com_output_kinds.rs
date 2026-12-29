@@ -4,6 +4,7 @@
 //! slots. The string/array projections are the actual `nts_winrt.c` bodies.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -303,7 +304,7 @@ export function run(probe: Probe, mode: c_int): Float64 {{
     if provider == hir::Memory::ReferenceCounting {
         command.arg("-DNTS_PROVIDER_RC");
     }
-    let output = command.output().unwrap();
+    let output = command.output_with_runtime_objects().unwrap();
     assert!(
         output.status.success(),
         "{} {provider:?}: {}",

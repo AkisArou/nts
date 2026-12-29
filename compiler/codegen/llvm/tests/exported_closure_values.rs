@@ -2,6 +2,7 @@
 //! value with the same initializer does not create an outside caller.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -80,7 +81,7 @@ fn check(fixture: &str, public: bool) {
                 .arg(dir.join(source))
                 .arg("-o")
                 .arg(dir.join(object))
-                .output()
+                .output_with_runtime_objects()
                 .unwrap();
             assert!(
                 compiled.status.success(),

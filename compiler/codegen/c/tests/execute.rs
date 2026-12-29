@@ -13,6 +13,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use camino::{Utf8Path, Utf8PathBuf};
 use nts_core::hir;
 use nts_frontend_ts::Frontend;
@@ -454,7 +455,7 @@ fn build_and_run_transformed(
         // The generated prelude uses fmod and trunc for JavaScript's integer
         // coercions.
         .arg("-lm")
-        .output()
+        .output_with_runtime_objects()
         .expect("clang should run");
     assert!(
         compile.status.success(),

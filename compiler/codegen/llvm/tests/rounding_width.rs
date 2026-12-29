@@ -3,6 +3,7 @@
 //! independently of which widths a particular frontend program infers today.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -12,7 +13,9 @@ use scratch::ScratchDir;
 use std::process::Command;
 
 fn checked(command: &mut Command) -> String {
-    let result = command.output().expect("run toolchain");
+    let result = command
+        .output_with_runtime_objects()
+        .expect("run toolchain");
     assert!(
         result.status.success(),
         "{command:?}: {}",

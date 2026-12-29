@@ -10,6 +10,9 @@ mod repo_input;
 #[path = "../../../test-support/scratch.rs"]
 mod scratch;
 
+#[path = "../../../test-support/runtime_objects.rs"]
+mod runtime_objects;
+
 #[path = "../../../test-support/bounded_run.rs"]
 mod bounded_run;
 

@@ -1,6 +1,7 @@
 //! A calls-only structural view must not expose invented callback storage.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -114,7 +115,7 @@ fn callable_source_transport_does_not_publish_function_value_storage() {
         .args(sources)
         .args(["-lm", "-o"])
         .arg(&binary)
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         linked.status.success(),

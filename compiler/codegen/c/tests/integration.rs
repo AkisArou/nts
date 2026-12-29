@@ -7,6 +7,9 @@ mod published_consuming;
 #[path = "../../../test-support/scratch.rs"]
 mod scratch;
 
+#[path = "../../../test-support/runtime_objects.rs"]
+mod runtime_objects;
+
 #[path = "../../../test-support/bounded_run.rs"]
 mod bounded_run;
 
@@ -123,6 +126,9 @@ mod runtime_storage;
 
 #[path = "runtime_visibility.rs"]
 mod runtime_visibility;
+
+#[path = "shared_runtime_objects.rs"]
+mod shared_runtime_objects;
 
 #[path = "tag_range.rs"]
 mod tag_range;

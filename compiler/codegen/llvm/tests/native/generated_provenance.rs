@@ -1,4 +1,5 @@
 use super::{Command, hir, prepare_with_files};
+use crate::runtime_objects::RuntimeObjects as _;
 
 #[test]
 fn authored_native_symbols_are_not_generated_thunks_by_prefix() {
@@ -62,7 +63,7 @@ fn authored_native_symbols_are_not_generated_thunks_by_prefix() {
                     "-o",
                     "run",
                 ])
-                .output()
+                .output_with_runtime_objects()
                 .unwrap();
             if !result.status.success() {
                 failures.push(format!(
@@ -150,7 +151,7 @@ fn execute_producer_linked(
                 "run",
             ])
             .args(libraries)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             linked.status.success(),
@@ -453,7 +454,7 @@ fn inventory_words_remain_authored_data_and_native_members() {
             if provider == hir::Memory::ReferenceCounting {
                 command.arg("-DNTS_PROVIDER_RC");
             }
-            let linked = command.output().unwrap();
+            let linked = command.output_with_runtime_objects().unwrap();
             assert!(
                 linked.status.success(),
                 "{input}: {}",
@@ -601,7 +602,7 @@ fn source_names_cannot_impersonate_private_inventory_roles() {
                 if provider == hir::Memory::ReferenceCounting {
                     command.arg("-DNTS_PROVIDER_RC");
                 }
-                let linked = command.output().unwrap();
+                let linked = command.output_with_runtime_objects().unwrap();
                 assert!(
                     linked.status.success(),
                     "{input}: {}",

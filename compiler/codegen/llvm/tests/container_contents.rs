@@ -2,6 +2,7 @@
 //! native emitters. Source annotations alone must never remove managed cleanup.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use std::process::Command;
 
 use camino::Utf8Path;
@@ -156,7 +157,9 @@ for(let repeat=0;repeat<8;repeat++)for(const n of [-3,0,1,2,7,NaN,-0]){
 ";
 
 fn checked(command: &mut Command) -> Vec<u8> {
-    let output = command.output().expect("run toolchain");
+    let output = command
+        .output_with_runtime_objects()
+        .expect("run toolchain");
     assert!(
         output.status.success(),
         "{command:?}: {:?}\n{}",

@@ -16,6 +16,7 @@
 //! beside it — so this is a differential with the oracle's answers written
 //! down, not a test of what the implementation happens to do.
 
+use crate::runtime_objects::RuntimeObjects as _;
 use std::path::{Path, PathBuf};
 
 use crate::node_deps;
@@ -106,7 +107,7 @@ fn run_source_suite(
             link.iter()
                 .filter(|flag| !nts_build::node_deps::owned_library(flag)),
         )
-        .output()
+        .output_with_runtime_objects()
         .expect("clang should run");
     assert!(
         compile.status.success(),
@@ -891,7 +892,7 @@ fn invalid_runtime_contracts_abort() {
         .arg(runtime.join("nts_test_host.c"))
         .arg(runtime.join("nts_runtime.c"))
         .arg("-lm")
-        .output()
+        .output_with_runtime_objects()
         .expect("clang should run");
     assert!(
         compile.status.success(),
@@ -1209,7 +1210,7 @@ fn native_node_io_activates_the_standalone_host() {
         .arg("-lm")
         .arg("-o")
         .arg(&binary)
-        .output()
+        .output_with_runtime_objects()
         .expect("clang should run");
     assert!(
         compile.status.success(),

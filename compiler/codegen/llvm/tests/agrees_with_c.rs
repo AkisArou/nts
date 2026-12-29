@@ -17,6 +17,7 @@
 //! An arithmetic backend that is right about ordinary numbers and wrong about
 //! these is right about nothing.
 
+use crate::runtime_objects::RuntimeObjects as _;
 use camino::Utf8Path;
 use nts_core::hir;
 use nts_frontend_ts::Frontend;
@@ -198,7 +199,7 @@ fn both_backends_ran(
             .arg("-lm")
             .arg("-o")
             .arg(dir.join(out))
-            .output()
+            .output_with_runtime_objects()
             .map_err(|error| error.to_string())?;
         if result.status.success() {
             Ok(())

@@ -2,6 +2,7 @@
 //! `NTS_TAG_BIGINT` above it, which must answer "bigint" and not "object".
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use nts_core::hir::{self, BinOp, Callee, HirType, ManagedType, Op, OpKind, ValueId};
 use nts_semantic_schema::Origin;
 
@@ -146,7 +147,7 @@ int main(void) {
         .args(runtime)
         .args(["-lm", "-o"])
         .arg(&binary)
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         compile.status.success(),

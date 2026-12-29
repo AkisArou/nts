@@ -1,6 +1,7 @@
 //! A void host reader must release an owned result discarded by its adapter.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -137,7 +138,7 @@ fn execute(case: &str, source: &str) -> Vec<String> {
                 "-o",
             ])
             .arg(&binary)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         if !linked.status.success() {
             failures.push(format!(

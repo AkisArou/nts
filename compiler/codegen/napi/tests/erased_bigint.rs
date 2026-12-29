@@ -2,6 +2,7 @@
 //! native storage. Values outside the signed 128-bit profile must not truncate.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use nts_core::hir::{self, HirType, OpKind, ValueId};
 use nts_semantic_schema::Origin;
 use std::path::{Path, PathBuf};
@@ -263,7 +264,7 @@ NAPI_MODULE_INIT() {
         .arg(&binary)
         .args(sources)
         .arg("-lm")
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         built.status.success(),

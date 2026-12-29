@@ -1,5 +1,6 @@
 //! One implementation can ignore different argument types in distinct roles.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -118,7 +119,7 @@ fn execute(selector: &str) {
             "-o",
             "caller",
         ])
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         linked.status.success(),

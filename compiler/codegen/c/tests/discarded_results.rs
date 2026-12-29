@@ -19,6 +19,7 @@
 //! The call itself still happens: each subject's C keeps it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use scratch::ScratchDir;
 
@@ -167,7 +168,7 @@ fn strict_c(source: &str, provider: hir::Memory, label: &str) -> Result<String, 
     if provider == hir::Memory::ReferenceCounting {
         command.arg("-DNTS_PROVIDER_RC");
     }
-    let compiled = command.output().unwrap();
+    let compiled = command.output_with_runtime_objects().unwrap();
     if compiled.status.success() {
         Ok(text)
     } else {

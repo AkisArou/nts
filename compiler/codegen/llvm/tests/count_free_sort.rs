@@ -2,6 +2,7 @@
 //! including reentrant and throwing comparators, with both native emitters.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use camino::Utf8Path;
 use nts_core::hir::{self, Callee, HirType, Op, OpKind, ValueId};
 use nts_frontend_ts::Frontend;
@@ -70,7 +71,9 @@ int main(void) {
 "#;
 
 fn checked(command: &mut Command) -> Vec<u8> {
-    let output = command.output().expect("execute toolchain");
+    let output = command
+        .output_with_runtime_objects()
+        .expect("execute toolchain");
     assert!(
         output.status.success(),
         "{command:?}: {:?}\n{}",

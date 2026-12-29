@@ -4,6 +4,7 @@
 
 #[path = "../../common/test-support/native_lending.rs"]
 mod native_lending;
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use scratch::ScratchDir;
@@ -547,7 +548,7 @@ fn scalar_abi_matches_an_independently_compiled_c_library() {
             .args([
                 "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c", source,
             ])
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             result.status.success(),
@@ -1676,7 +1677,7 @@ fn build_caller(dir: &Utf8Path, provider: hir::Memory) {
         let result = Command::new("clang")
             .current_dir(dir)
             .args(&args)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             result.status.success(),
@@ -1917,7 +1918,7 @@ void handler_clear(void) {
             let result = Command::new("clang")
                 .current_dir(&dir)
                 .args(&args)
-                .output()
+                .output_with_runtime_objects()
                 .unwrap();
             assert!(
                 result.status.success(),
@@ -2060,7 +2061,7 @@ export function handedOn(n: number): number {
             let result = Command::new("clang")
                 .current_dir(&dir)
                 .args(&args)
-                .output()
+                .output_with_runtime_objects()
                 .unwrap();
             assert!(
                 result.status.success(),

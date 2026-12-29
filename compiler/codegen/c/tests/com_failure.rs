@@ -9,6 +9,7 @@
 //! that crash. After fixing the defect, first check that preserved async case.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -232,7 +233,7 @@ fn build(provider: hir::Memory) -> ScratchDir {
     if provider == hir::Memory::ReferenceCounting {
         command.arg("-DNTS_PROVIDER_RC");
     }
-    let compiled = command.output().unwrap();
+    let compiled = command.output_with_runtime_objects().unwrap();
     assert!(
         compiled.status.success(),
         "{provider:?}: {}",

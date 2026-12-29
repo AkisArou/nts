@@ -1,5 +1,6 @@
 //! Check the actual IR table target type, then execute it through the C host.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -90,7 +91,7 @@ fn execute(dir: &Utf8Path, text: &str, rc: bool) {
     if rc {
         command.arg("-DNTS_PROVIDER_RC");
     }
-    let compiled = command.output().unwrap();
+    let compiled = command.output_with_runtime_objects().unwrap();
     assert!(
         compiled.status.success(),
         "{}",

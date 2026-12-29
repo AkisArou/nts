@@ -1,6 +1,7 @@
 //! The native literal contract is executed by an independent C caller through
 //! both emitters, including RC error-path cleanup under `ASan` and `UBSan`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -8,7 +9,7 @@ use nts_frontend_ts::Frontend;
 use std::process::Command;
 
 fn checked(command: &mut Command) -> Vec<u8> {
-    let output = command.output().unwrap();
+    let output = command.output_with_runtime_objects().unwrap();
     assert!(
         output.status.success(),
         "{command:?}: {:?}\n{}\n{}",

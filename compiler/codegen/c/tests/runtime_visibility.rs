@@ -11,6 +11,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -171,7 +172,7 @@ fn two_products_in_one_process_keep_their_own_static_hash_tables() {
             .args(libraries)
             .arg("-o")
             .arg(output)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             compiled.status.success(),

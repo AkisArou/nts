@@ -45,6 +45,7 @@
 //! the effects of module initialization.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use scratch::ScratchDir;
 
@@ -784,7 +785,7 @@ fn compile_with(
     if provider == hir::Memory::ReferenceCounting {
         command.arg("-DNTS_PROVIDER_RC");
     }
-    command.output().unwrap()
+    command.output_with_runtime_objects().unwrap()
 }
 
 /// The program's C in `provider`'s lane, every body emitted and compiled
@@ -966,7 +967,7 @@ fn run_after_init_with(dir: &ScratchDir, harness: &str, host: &HostFlags) -> usi
         .args(&sources)
         .args(&host.link)
         .arg("-lm")
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         built.status.success(),
@@ -1902,7 +1903,7 @@ fn run_partial_program(dir: &ScratchDir, emitted: &nts_codegen_c::Emitted, calls
                 .map(|file| file.name),
         )
         .args(["-lm", "-o", "partial"])
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         linked.status.success(),

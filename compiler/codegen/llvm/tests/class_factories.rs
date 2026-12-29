@@ -5,6 +5,7 @@
 //! descriptor, so the factory a host calls allocates the class it named.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -101,7 +102,7 @@ fn every_published_class_has_an_llvm_construction_entry() {
             .arg(dir.join("caller.c"))
             .args(["-lm", "-o"])
             .arg(&binary)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             built.status.success(),

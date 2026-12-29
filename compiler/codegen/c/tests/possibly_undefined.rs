@@ -1,6 +1,7 @@
 //! Execute coupled optional values through generated C and the C ABI. The
 //! caller is a separate translation unit, so a matching emitter bug cannot
 //! silently redefine both sides of the contract.
+use crate::runtime_objects::RuntimeObjects as _;
 use camino::Utf8Path;
 use nts_core::hir::{self, native::NativeAbi};
 use std::fmt::Write as _;
@@ -10,7 +11,9 @@ mod fixture;
 use crate::scratch;
 
 fn checked(command: &mut Command) {
-    let result = command.output().expect("run toolchain");
+    let result = command
+        .output_with_runtime_objects()
+        .expect("run toolchain");
     assert!(
         result.status.success(),
         "{command:?}: {:?}\n{}\n{}",

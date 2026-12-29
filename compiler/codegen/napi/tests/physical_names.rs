@@ -1,6 +1,7 @@
 //! N-API and C must use the same physical type names, including C keywords.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 
 use camino::Utf8Path;
@@ -82,7 +83,7 @@ fn physical_type_names_keep_keyword_constructors_distinct() {
             .args(sources)
             .args(["-lm", "-o"])
             .arg(&binary)
-            .output()
+            .output_with_runtime_objects()
             .unwrap();
         assert!(
             linked.status.success(),

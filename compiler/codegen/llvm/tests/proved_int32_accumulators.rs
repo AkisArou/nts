@@ -3,6 +3,7 @@
 //! answers, cleanup and live storage remain identical.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use camino::Utf8Path;
 use nts_core::hir::{self, EntryUnwind, OpKind, UnOp, backend::Backend};
 use nts_frontend_ts::Frontend;
@@ -61,7 +62,9 @@ for(let repeat=0;repeat<4;repeat++)for(const n of [-2147483649,-2147483648,-3,-0
 ";
 
 fn checked(command: &mut Command) -> Vec<u8> {
-    let output = command.output().expect("run toolchain");
+    let output = command
+        .output_with_runtime_objects()
+        .expect("run toolchain");
     assert!(
         output.status.success(),
         "{command:?}: {:?}\n{}",

@@ -9,6 +9,7 @@
 //! language's limit.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -79,7 +80,7 @@ fn clang(dir: &Path, flags: &[&str], inputs: &[PathBuf], out: &str) -> Result<Pa
         .arg("-lm")
         .arg("-o")
         .arg(&output)
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     if result.status.success() {
         Ok(output)

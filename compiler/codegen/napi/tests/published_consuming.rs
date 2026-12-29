@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -294,7 +295,7 @@ fn execute(
         .args(&sources)
         .args(["-lm", "-o"])
         .arg(out.join("probe.node"))
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         built.status.success(),

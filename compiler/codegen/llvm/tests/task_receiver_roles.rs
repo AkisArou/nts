@@ -1,6 +1,7 @@
 //! A dispatch target which resumes a task has one physical receiver type.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir::{self, OpKind};
@@ -161,7 +162,7 @@ fn run(dir: &Utf8Path, case: &str, provider: hir::Memory) -> Vec<String> {
         if provider == hir::Memory::ReferenceCounting {
             command.arg("-DNTS_PROVIDER_RC");
         }
-        let linked = command.output().unwrap();
+        let linked = command.output_with_runtime_objects().unwrap();
         if !linked.status.success() {
             failures.push(format!(
                 "{case}/{provider:?}/{backend} link: {}",

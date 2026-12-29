@@ -1,5 +1,6 @@
 //! Virtual and direct physical tails borrow references; the caller owns temporaries.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use camino::Utf8Path;
 use nts_core::hir;
@@ -133,7 +134,7 @@ fn run_outputs(kind: &str, dir: &Utf8Path) -> Vec<String> {
         if sanitize {
             command.args(["-fsanitize=address", "-fno-sanitize-recover=all"]);
         }
-        let linked = command.output().unwrap();
+        let linked = command.output_with_runtime_objects().unwrap();
         if !linked.status.success() {
             failures.push(format!(
                 "{kind}/{backend}: {}",

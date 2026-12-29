@@ -2,6 +2,7 @@
 //! that must fail at compile time instead of reaching the linker with a wrong ABI.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use scratch::ScratchDir;
 
@@ -90,7 +91,10 @@ fn run_with_runtime(dir: &Utf8Path, caller: &str, runtime: Option<hir::Memory>) 
     if runtime == Some(hir::Memory::ReferenceCounting) {
         cc.arg("-DNTS_PROVIDER_RC");
     }
-    let compiled = cc.args(["-o", "caller"]).output().unwrap();
+    let compiled = cc
+        .args(["-o", "caller"])
+        .output_with_runtime_objects()
+        .unwrap();
     assert!(
         compiled.status.success(),
         "{}",
@@ -844,7 +848,10 @@ fn normalization_programs_ship_and_build_only_their_tables() {
                 cc.arg(file.name);
             }
         }
-        let built = cc.args(["-lm", "-o", "program.so"]).output().unwrap();
+        let built = cc
+            .args(["-lm", "-o", "program.so"])
+            .output_with_runtime_objects()
+            .unwrap();
         assert!(
             built.status.success(),
             "{name}: {}",

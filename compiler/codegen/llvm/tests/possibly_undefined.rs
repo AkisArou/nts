@@ -1,5 +1,6 @@
 //! Execute the same optional-value contract through LLVM and an independent
 //! C caller, under native counting and sanitizers.
+use crate::runtime_objects::RuntimeObjects as _;
 use camino::Utf8Path;
 use nts_core::hir::{self, native::NativeAbi};
 use std::fmt::Write as _;
@@ -9,7 +10,9 @@ mod fixture;
 use crate::scratch;
 
 fn checked(command: &mut Command) {
-    let result = command.output().expect("run toolchain");
+    let result = command
+        .output_with_runtime_objects()
+        .expect("run toolchain");
     assert!(
         result.status.success(),
         "{command:?}: {:?}\n{}\n{}",

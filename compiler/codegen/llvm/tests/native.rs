@@ -1,6 +1,7 @@
 //! Native ABI agreement against a separately compiled C implementation.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::runtime_objects::RuntimeObjects as _;
 use crate::scratch;
 use scratch::ScratchDir;
 
@@ -305,7 +306,7 @@ fn clang(dir: &Utf8Path, args: &[&str]) {
     let result = Command::new("clang")
         .current_dir(dir)
         .args(args)
-        .output()
+        .output_with_runtime_objects()
         .unwrap();
     assert!(
         result.status.success(),
