@@ -313,6 +313,8 @@
         "tooling/census/harness-donotevaluate.ts",
         "tooling/census/harness-throws.ts",
         "tooling/census/harness.ts",
+        "tooling/census/kept-answers.test.ts",
+        "tooling/census/kept-answers.ts",
         "tooling/census/line-record.ts",
         "tooling/census/materialise262.ts",
         "tooling/census/messages.ts",
@@ -1032,6 +1034,8 @@
         "tooling/gate/scopes/step-scope.ts",
         "tooling/gate/scopes/stop.test.ts",
         "tooling/gate/scopes/typecheck.test.ts",
+        "tooling/gate/service-environment.test.ts",
+        "tooling/gate/service-environment.ts",
         "tooling/gate/shell-commands.test.ts",
         "tooling/gate/shell-commands.ts",
         "tooling/gate/slice-placers.test.ts",
@@ -1201,7 +1205,6 @@
         "tooling/landing/observed-files-fixture.ts",
         "tooling/landing/observed-git-fixture.ts",
         "tooling/landing/own-tree.ts",
-        "tooling/landing/pool-command.test.ts",
         "tooling/landing/pool-observations-fixture.ts",
         "tooling/landing/pool-presence-0cd07c4-fixture.ts",
         "tooling/landing/pool-presence.test.ts",
@@ -1478,7 +1481,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:80cdb8f2bea53835fe1ba427d58abbeac1ba9d0c94063182cc8e2625edcccaa1"
+      "source": "sha256:59acf0ae3553c10174432f7976038df575b283dad97bdb01a41b45d758e6ba1b"
     }
   }
 }
