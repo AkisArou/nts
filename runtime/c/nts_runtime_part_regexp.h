@@ -20,13 +20,23 @@ typedef struct NtsRegExpRepeat {
   uint32_t at;
 } NtsRegExpRepeat;
 
+typedef struct NtsRegExpSpan {
+  uint32_t start;
+  uint32_t end;
+} NtsRegExpSpan;
+
+typedef union NtsRegExpSlot {
+  NtsRegExpRepeat repeat;
+  NtsRegExpSpan capture;
+} NtsRegExpSlot;
+
 typedef struct NtsRegExpUndo {
   uint32_t slot;
-  NtsRegExpRepeat previous;
+  NtsRegExpSlot previous;
 } NtsRegExpUndo;
 
 struct NtsRegExpScratch {
-  NtsRegExpRepeat *repeats;
+  NtsRegExpSlot *slots;
   NtsRegExpChoice *choices;
   NtsRegExpUndo *undo;
   size_t choice_count;
@@ -72,19 +82,19 @@ bool nts_regexp_test(NtsRegExp *regexp, const NtsString *input) {
   uint64_t span = UINT64_MAX;
   if (start <= units.length) {
     NtsRegExpScratch scratch = {0};
-    if (matcher->repeat_slots != 0) {
+    if (matcher->state_slots != 0) {
       size_t bytes;
-      if (__builtin_mul_overflow(matcher->repeat_slots, sizeof(NtsRegExpRepeat),
+      if (__builtin_mul_overflow(matcher->state_slots, sizeof(NtsRegExpSlot),
                                  &bytes))
         abort();
-      scratch.repeats = (NtsRegExpRepeat *)nts_side_heap_alloc(bytes);
-      if (scratch.repeats == NULL)
+      scratch.slots = (NtsRegExpSlot *)nts_side_heap_alloc(bytes);
+      if (scratch.slots == NULL)
         abort();
-      memset(scratch.repeats, 0, bytes);
+      memset(scratch.slots, 0, bytes);
     }
     span = matcher->search(units.data, units.length, units.wide,
                            start <= 0 ? 0u : (uint32_t)start, &scratch);
-    nts_heap_free(scratch.repeats);
+    nts_heap_free(scratch.slots);
     nts_heap_free(scratch.choices);
     nts_heap_free(scratch.undo);
   }
@@ -121,21 +131,26 @@ uint64_t nts_regexp_backtrack(NtsRegExpScratch *scratch) {
   const NtsRegExpChoice choice = scratch->choices[--scratch->choice_count];
   while (scratch->undo_count != choice.undo) {
     const NtsRegExpUndo undo = scratch->undo[--scratch->undo_count];
-    scratch->repeats[undo.slot] = undo.previous;
+    scratch->slots[undo.slot] = undo.previous;
   }
   return (uint64_t)choice.next << 32 | choice.at;
 }
 
-static void nts_regexp_save_repeat(NtsRegExpScratch *scratch, uint32_t slot,
-                                   NtsRegExpRepeat value) {
+static inline void nts_regexp_save_slot(NtsRegExpScratch *scratch,
+                                        uint32_t slot, NtsRegExpSlot value) {
   if (scratch->choice_count != 0) {
     if (scratch->undo_count == scratch->undo_capacity)
       scratch->undo = nts_regexp_grow(scratch->undo, &scratch->undo_capacity,
                                       sizeof(NtsRegExpUndo));
     scratch->undo[scratch->undo_count++] =
-        (NtsRegExpUndo){slot, scratch->repeats[slot]};
+        (NtsRegExpUndo){slot, scratch->slots[slot]};
   }
-  scratch->repeats[slot] = value;
+  scratch->slots[slot] = value;
+}
+
+static void nts_regexp_save_repeat(NtsRegExpScratch *scratch, uint32_t slot,
+                                   NtsRegExpRepeat value) {
+  nts_regexp_save_slot(scratch, slot, (NtsRegExpSlot){.repeat = value});
 }
 
 void nts_regexp_begin_repeat(NtsRegExpScratch *scratch, uint32_t slot) {
@@ -145,7 +160,7 @@ void nts_regexp_begin_repeat(NtsRegExpScratch *scratch, uint32_t slot) {
 uint32_t nts_regexp_repeat(NtsRegExpScratch *scratch, uint32_t slot,
                            uint32_t at, uint32_t min, uint64_t max,
                            uint32_t body, uint32_t next, uint32_t greedy) {
-  const uint32_t count = scratch->repeats[slot].count;
+  const uint32_t count = scratch->slots[slot].repeat.count;
   if (count >= max)
     return next;
   nts_regexp_save_repeat(scratch, slot, (NtsRegExpRepeat){count, at});
@@ -157,13 +172,132 @@ uint32_t nts_regexp_repeat(NtsRegExpScratch *scratch, uint32_t slot,
 
 uint32_t nts_regexp_advance_repeat(NtsRegExpScratch *scratch, uint32_t slot,
                                    uint32_t at, uint32_t min) {
-  const NtsRegExpRepeat prior = scratch->repeats[slot];
+  const NtsRegExpRepeat prior = scratch->slots[slot].repeat;
   if (at == prior.at && prior.count >= min)
     return 0;
   const uint32_t count =
       prior.count == UINT32_MAX ? prior.count : prior.count + 1;
   nts_regexp_save_repeat(scratch, slot, (NtsRegExpRepeat){count, at});
   return 1;
+}
+
+void nts_regexp_capture(NtsRegExpScratch *scratch, uint32_t slot, uint32_t at,
+                        uint32_t opening) {
+  /* An open or undefined capture matches empty. Each choice rewinds the
+   * span along with the repeat state. */
+  const uint32_t start = opening ? at : scratch->slots[slot].capture.start;
+  nts_regexp_save_slot(scratch, slot, (NtsRegExpSlot){.capture = {start, at}});
+}
+
+void nts_regexp_clear_captures(NtsRegExpScratch *scratch, uint32_t first,
+                               uint32_t past) {
+  if (scratch->choice_count == 0) {
+    memset(scratch->slots + first, 0,
+           (size_t)(past - first) * sizeof(NtsRegExpSlot));
+    return;
+  }
+  for (; first < past; ++first)
+    nts_regexp_save_slot(scratch, first, (NtsRegExpSlot){.capture = {0, 0}});
+}
+
+/* A capture span has code-point boundaries in a Unicode matcher. A possible
+ * second span of the same UTF-16 length must end on a boundary too. */
+static inline bool nts_regexp_reference_fits(const void *data, uint32_t length,
+                                             uint32_t wide, uint32_t at,
+                                             uint32_t size, uint32_t unicode) {
+  if (size > length - at)
+    return false;
+  const uint32_t end = at + size;
+  if (!unicode || !wide || end == length)
+    return true;
+  const uint16_t *units = data;
+  return (units[end] & 0xFC00u) != 0xDC00u ||
+         (units[end - 1] & 0xFC00u) != 0xD800u;
+}
+
+uint64_t nts_regexp_backreference(const NtsRegExpScratch *scratch,
+                                  uint32_t slot, const void *data,
+                                  uint32_t length, uint32_t wide, uint32_t at,
+                                  uint32_t unicode) {
+  const NtsRegExpSpan capture = scratch->slots[slot].capture;
+  const uint32_t size = capture.end - capture.start;
+  if (size == 0)
+    return at;
+  if (!nts_regexp_reference_fits(data, length, wide, at, size, unicode))
+    return UINT64_MAX;
+  const unsigned char *bytes = data;
+  const size_t width = wide ? 2 : 1;
+  return memcmp(bytes + capture.start * width, bytes + at * width,
+                size * width) == 0
+             ? at + size
+             : UINT64_MAX;
+}
+
+static inline uint32_t nts_regexp_canonicalize(uint32_t point, uint32_t unicode,
+                                               const NtsRegExpFoldRange *ranges,
+                                               uint32_t count) {
+  if (point < 0x80)
+    return unicode ? point + ((point - 'A') < 26u ? 32u : 0u)
+                   : point - ((point - 'a') < 26u ? 32u : 0u);
+  uint32_t lo = 0;
+  while (lo < count) {
+    const uint32_t middle = lo + (count - lo) / 2;
+    const NtsRegExpFoldRange range = ranges[middle];
+    if (point < range.first)
+      count = middle;
+    else if (point > range.last)
+      lo = middle + 1;
+    else
+      return range.step == 1 || ((point - range.first) & 1u) == 0
+                 ? point + (uint32_t)range.delta
+                 : point;
+  }
+  return point;
+}
+
+static inline uint32_t nts_regexp_reference_point(const void *data,
+                                                  uint32_t wide,
+                                                  uint32_t unicode,
+                                                  uint32_t *at, uint32_t end) {
+  if (!wide)
+    return ((const unsigned char *)data)[(*at)++];
+  const uint16_t *units = data;
+  const uint32_t lead = units[(*at)++];
+  if (unicode && (lead & 0xFC00u) == 0xD800u && *at < end) {
+    const uint32_t trail = units[*at];
+    if ((trail & 0xFC00u) == 0xDC00u) {
+      ++*at;
+      return 0x10000u + ((lead - 0xD800u) << 10) + trail - 0xDC00u;
+    }
+  }
+  return lead;
+}
+
+uint64_t nts_regexp_backreference_folded(const NtsRegExpScratch *scratch,
+                                         uint32_t slot, const void *data,
+                                         uint32_t length, uint32_t wide,
+                                         uint32_t at, uint32_t unicode,
+                                         const NtsRegExpFoldRange *ranges,
+                                         uint32_t count) {
+  const NtsRegExpSpan capture = scratch->slots[slot].capture;
+  const uint32_t size = capture.end - capture.start;
+  if (size == 0)
+    return at;
+  if (!nts_regexp_reference_fits(data, length, wide, at, size, unicode))
+    return UINT64_MAX;
+  const uint32_t end = at + size;
+  uint32_t from = capture.start;
+  while (from < capture.end) {
+    const uint32_t left =
+        nts_regexp_reference_point(data, wide, unicode, &from, capture.end);
+    const uint32_t right =
+        nts_regexp_reference_point(data, wide, unicode, &at, end);
+    if (left != right &&
+        nts_regexp_canonicalize(left, unicode, ranges, count) !=
+            nts_regexp_canonicalize(right, unicode, ranges, count))
+      return UINT64_MAX;
+  }
+  return end;
 }
 
 static inline bool nts_regexp_set_has_unit(const NtsRegExpSet *set,

@@ -79,7 +79,16 @@ const scoped = Object.entries(programDisagreements("jvm"))
   .filter((entry): entry is [string, ScopedDisagreement] => typeof entry[1] !== "string");
 
 test("a scoped JVM allowance accepts exactly its observed failures, and fewer of them", () => {
-  assert.deepEqual(scoped.map(([name]) => name).sort(), ["a-regexp-stored-in-erased-storage", "c-refusal-prunes-regexp-control", "regexp-case-folding", "regexp-literal-test", "regexp-sticky-retry", "regexp-unicode-property-escapes"]);
+  assert.deepEqual(scoped.map(([name]) => name).sort(), [
+    "a-regexp-backreference-under-i",
+    "a-regexp-backreference-under-i-control",
+    "a-regexp-stored-in-erased-storage",
+    "c-refusal-prunes-regexp-control",
+    "regexp-case-folding",
+    "regexp-literal-test",
+    "regexp-sticky-retry",
+    "regexp-unicode-property-escapes",
+  ]);
   for (const [name, entry] of scoped) {
     const refusals = observed(entry);
     const accepted = run([[name, declined(refusals)]]);

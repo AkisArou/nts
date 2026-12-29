@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { Parser } from "acorn";
 import {
-  ALTERNATIVE, CAPTURE, DOT, EMPTY, END, REPEAT, SEQUENCE, SET, START,
+  ALTERNATIVE, CAPTURE, DOT, EMPTY, END, REFERENCE, REPEAT, SEQUENCE, SET, START,
   parsePattern, type PatternNode,
 } from "../../../runtime/ecmascript/src/regexp/parser.ts";
 import { IGNORE_CASE } from "../../../runtime/ecmascript/src/regexp/flags.ts";
@@ -51,6 +51,7 @@ function shape(node: PatternNode, folding: Folding): unknown {
     case START: return ["start"];
     case END: return ["end"];
     case CAPTURE: return ["capture", node.value, children[0]];
+    case REFERENCE: return ["reference", node.references];
     case REPEAT: return ["repeat", node.minimum,
       Number.isFinite(node.maximum) ? node.maximum : null, node.greedy, children[0]];
     default: return ["other", node.kind, ...children];

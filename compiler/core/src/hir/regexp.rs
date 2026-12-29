@@ -1,7 +1,8 @@
 //! Compile-time plans for ECMAScript `RegExp` literals. The native backends turn
 //! continuations into branches. The runner receives the resulting function.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use nts_unicode::{Canonicalization, case_closure};
 
@@ -167,6 +168,19 @@ pub enum Step {
         first: usize,
         second: usize,
     },
+    Capture {
+        slot: usize,
+        start: bool,
+        next: usize,
+    },
+    ClearCaptures {
+        slots: Range<usize>,
+        next: usize,
+    },
+    Backreference {
+        slot: usize,
+        next: usize,
+    },
     BeginRepeat {
         slot: usize,
         next: usize,
@@ -194,10 +208,16 @@ impl Step {
     #[must_use]
     pub const fn can_fail(&self) -> bool {
         match self {
-            Self::Consume { .. } | Self::Assert { .. } | Self::AdvanceRepeat { .. } => true,
-            Self::Accept | Self::Choice { .. } | Self::BeginRepeat { .. } | Self::Repeat { .. } => {
-                false
-            }
+            Self::Consume { .. }
+            | Self::Assert { .. }
+            | Self::Backreference { .. }
+            | Self::AdvanceRepeat { .. } => true,
+            Self::Accept
+            | Self::Choice { .. }
+            | Self::Capture { .. }
+            | Self::ClearCaptures { .. }
+            | Self::BeginRepeat { .. }
+            | Self::Repeat { .. } => false,
         }
     }
 
@@ -208,6 +228,9 @@ impl Step {
             Self::Accept => (None, None),
             Self::Consume { ref set, next } => ((!set.ranges().is_empty()).then_some(next), None),
             Self::Assert { next, .. }
+            | Self::Capture { next, .. }
+            | Self::ClearCaptures { next, .. }
+            | Self::Backreference { next, .. }
             | Self::BeginRepeat { next, .. }
             | Self::AdvanceRepeat { next, .. } => (Some(next), None),
             Self::Choice { first, .. } => (Some(first), None),
@@ -227,9 +250,55 @@ impl Step {
             Self::Accept
             | Self::Consume { .. }
             | Self::Assert { .. }
+            | Self::Capture { .. }
+            | Self::ClearCaptures { .. }
+            | Self::Backreference { .. }
             | Self::BeginRepeat { .. }
             | Self::AdvanceRepeat { .. } => None,
         }
+    }
+}
+
+/// Continuations reachable from the matcher entry, including choices resumed
+/// by failure. Saved continuations join the walk only once a reachable step
+/// can fail.
+#[derive(Debug)]
+pub struct Reach {
+    pub steps: BTreeSet<usize>,
+    pub resumes: BTreeSet<usize>,
+    pub fails: bool,
+}
+
+#[must_use]
+pub fn reach(steps: &[Step], entry: usize) -> Reach {
+    let mut reached = BTreeSet::new();
+    let mut resumes = BTreeSet::new();
+    let mut fails = false;
+    let mut pending = vec![entry];
+    while let Some(index) = pending.pop() {
+        if !reached.insert(index) {
+            continue;
+        }
+        let step = &steps[index];
+        pending.extend(step.successors());
+        if let Some(target) = step.resume()
+            && resumes.insert(target)
+            && fails
+        {
+            pending.push(target);
+        }
+        if !fails && step.can_fail() {
+            fails = true;
+            pending.extend(resumes.iter().copied());
+        }
+    }
+    if !fails {
+        resumes.clear();
+    }
+    Reach {
+        steps: reached,
+        resumes,
+        fails,
     }
 }
 
@@ -241,7 +310,8 @@ pub struct Matcher {
     pub flags: u8,
     pub steps: Vec<Step>,
     pub entry: usize,
-    pub repeat_slots: usize,
+    /// Undoable slots for observed captures and counted repetitions.
+    pub state_slots: usize,
     pub capture_count: u32,
     /// Code units a match can begin with, when no match is empty.
     pub first: Option<CharacterSet>,
@@ -258,6 +328,12 @@ impl Matcher {
     #[must_use]
     pub const fn unicode(&self) -> bool {
         self.flags & (UNICODE | UNICODE_SETS) != 0
+    }
+
+    /// The rule for a case-insensitive backreference in this matcher.
+    #[must_use]
+    pub const fn backreference_folding(&self) -> Option<Canonicalization> {
+        folding(self.flags)
     }
 
     /// Whether consuming from `set` must read a surrogate pair as one code
@@ -287,6 +363,16 @@ pub enum Error {
     Flag(char),
 }
 
+const fn folding(flags: u8) -> Option<Canonicalization> {
+    if flags & IGNORE_CASE == 0 {
+        None
+    } else if flags & (UNICODE | UNICODE_SETS) == 0 {
+        Some(Canonicalization::Legacy)
+    } else {
+        Some(Canonicalization::SimpleFolding)
+    }
+}
+
 #[derive(Debug)]
 pub enum Expr {
     Empty,
@@ -305,7 +391,13 @@ pub enum Expr {
         index: u32,
         body: Box<Self>,
     },
+    Backreference {
+        captures: Vec<u32>,
+        /// Source offset used to identify forward references and self references.
+        at: usize,
+    },
     Repeat {
+        captures: Range<u32>,
         body: Box<Self>,
         min: u32,
         max: Option<u32>,
@@ -326,7 +418,7 @@ impl Expr {
                 chars: set.clone(),
                 nullable: false,
             },
-            Self::Empty | Self::Assert { .. } => First {
+            Self::Empty | Self::Assert { .. } | Self::Backreference { .. } => First {
                 nullable: true,
                 ..First::default()
             },
@@ -395,10 +487,50 @@ impl Expr {
     }
 }
 
+#[derive(Default, Debug)]
+struct CaptureInventory {
+    /// The closing parenthesis of each numbered capture, from index 1.
+    ends: Vec<usize>,
+    names: BTreeMap<String, Vec<NamedCapture>>,
+}
+
+#[derive(Debug)]
+struct NamedCapture {
+    index: u32,
+    /// The disjunctions containing the group, with the offset of each arm.
+    arms: Vec<(usize, usize)>,
+}
+
+impl CaptureInventory {
+    fn before(&self, index: u32, at: usize) -> bool {
+        self.ends[index as usize - 1] < at
+    }
+
+    fn name(&mut self, name: String, arms: &[(usize, usize)]) -> Result<(), Error> {
+        let captures = self.names.entry(name).or_default();
+        if captures.iter().any(|capture| {
+            !capture
+                .arms
+                .iter()
+                .zip(arms)
+                .take_while(|(a, b)| a.0 == b.0)
+                .any(|(a, b)| a.1 != b.1)
+        }) {
+            return Err(Error::Syntax("duplicate named capture"));
+        }
+        captures.push(NamedCapture {
+            index: u32::try_from(self.ends.len()).expect("a capture index fits in u32"),
+            arms: arms.to_vec(),
+        });
+        Ok(())
+    }
+}
+
 struct Parser<'a> {
     units: &'a [u16],
     at: usize,
     captures: u32,
+    inventory: Option<CaptureInventory>,
     unicode: bool,
     canonicalization: Option<Canonicalization>,
     /// An atom whose parsing raises this count consumes UCD-derived data.
@@ -420,8 +552,15 @@ impl Parser<'_> {
     /// `unit`, already read, as a pattern character: under `u` a surrogate
     /// pair in the source is one code point.
     fn point(&mut self, unit: u16) -> u32 {
-        if self.unicode
-            && is_lead(unit)
+        if self.unicode {
+            self.code_point(unit)
+        } else {
+            u32::from(unit)
+        }
+    }
+
+    fn code_point(&mut self, unit: u16) -> u32 {
+        if is_lead(unit)
             && let Some(trail) = self.peek().filter(|&trail| is_trail(trail))
         {
             self.at += 1;
@@ -459,8 +598,9 @@ impl Parser<'_> {
     fn sequence(&mut self, depth: usize) -> Result<Expr, Error> {
         let mut terms = Vec::new();
         while !matches!(self.peek(), None | Some(41 | 124)) {
+            let first_capture = self.captures;
             let atom = self.atom(depth)?;
-            terms.push(self.quantify(atom)?);
+            terms.push(self.quantify(atom, first_capture)?);
         }
         Ok(match terms.len() {
             0 => Expr::Empty,
@@ -477,38 +617,7 @@ impl Parser<'_> {
         }
         let unit = self.next().ok_or(Error::Syntax("missing atom"))?;
         match u8::try_from(unit) {
-            Ok(b'(') => {
-                if depth == 256 {
-                    return Err(Error::Unsupported("more than 256 nested groups"));
-                }
-                let capture = !self.eat(b'?');
-                if !capture && !self.eat(b':') {
-                    let atom = match self.peek() {
-                        Some(33 | 61) => "a lookahead assertion",
-                        Some(60) if matches!(self.units.get(self.at + 1), Some(33 | 61)) => {
-                            "a lookbehind assertion"
-                        }
-                        Some(60) => "a named capture group",
-                        Some(45 | 105 | 109 | 115) => "a scoped flag group",
-                        _ => return Err(Error::Syntax("invalid group")),
-                    };
-                    return Err(Error::Unsupported(atom));
-                }
-                let index = self.captures;
-                self.captures += u32::from(capture);
-                let body = self.alternatives(depth + 1)?;
-                if !self.eat(b')') {
-                    return Err(Error::Syntax("unterminated group"));
-                }
-                Ok(if capture {
-                    Expr::Capture {
-                        index,
-                        body: Box::new(body),
-                    }
-                } else {
-                    Expr::Group(Box::new(body))
-                })
-            }
+            Ok(b'(') => self.group(depth),
             Ok(b'^' | b'$') => Ok(Expr::Assert {
                 end: unit == u16::from(b'$'),
             }),
@@ -522,6 +631,7 @@ impl Parser<'_> {
                 let set = self.class()?;
                 Ok(self.consume(set, read))
             }
+            Ok(b'\\') if let Some(reference) = self.backreference()? => Ok(reference),
             Ok(b'\\') if self.sets => {
                 let read = self.unicode_sets;
                 Ok(match self.set_escape(false)? {
@@ -558,6 +668,175 @@ impl Parser<'_> {
         }
     }
 
+    fn group(&mut self, depth: usize) -> Result<Expr, Error> {
+        if depth == 256 {
+            return Err(Error::Unsupported("more than 256 nested groups"));
+        }
+        let capture = if self.named_capture() {
+            self.capture_inventory()?;
+            self.at += 2;
+            self.group_name()?;
+            true
+        } else if !self.eat(b'?') {
+            true
+        } else if self.eat(b':') {
+            false
+        } else {
+            let atom = match self.peek() {
+                Some(33 | 61) => "a lookahead assertion",
+                Some(60) => "a lookbehind assertion",
+                Some(45 | 105 | 109 | 115) => "a scoped flag group",
+                _ => return Err(Error::Syntax("invalid group")),
+            };
+            return Err(Error::Unsupported(atom));
+        };
+        let index = self.captures;
+        self.captures += u32::from(capture);
+        let body = Box::new(self.alternatives(depth + 1)?);
+        if !self.eat(b')') {
+            return Err(Error::Syntax("unterminated group"));
+        }
+        Ok(if capture {
+            Expr::Capture { index, body }
+        } else {
+            Expr::Group(body)
+        })
+    }
+
+    /// A named group prefix, with the opening parenthesis already read.
+    fn named_capture(&self) -> bool {
+        matches!(&self.units[self.at..], [63, 60, ..])
+            && !matches!(self.units.get(self.at + 2), Some(33 | 61))
+    }
+
+    fn group_name(&mut self) -> Result<String, Error> {
+        const INVALID: Error = Error::Syntax("invalid capture group name");
+        let mut name = String::new();
+        while !self.eat(b'>') {
+            let unit = self.next().ok_or(INVALID)?;
+            // Group names use Unicode identifier grammar even without u or v.
+            let point = if unit == u16::from(b'\\') {
+                if !self.eat(b'u') {
+                    return Err(INVALID);
+                }
+                self.unicode_escape()?
+            } else {
+                self.code_point(unit)
+            };
+            let property = if name.is_empty() {
+                "ID_Start"
+            } else {
+                "ID_Continue"
+            };
+            let ranges = nts_unicode::property_escape(property, None)
+                .expect("an ECMAScript identifier property");
+            let index = ranges.partition_point(|&(_, end)| end < point);
+            let extra =
+                matches!(point, 36 | 95) || (!name.is_empty() && matches!(point, 0x200C | 0x200D));
+            if !extra && ranges.get(index).is_none_or(|&(start, _)| start > point) {
+                return Err(INVALID);
+            }
+            name.push(char::from_u32(point).ok_or(INVALID)?);
+        }
+        if name.is_empty() {
+            Err(INVALID)
+        } else {
+            Ok(name)
+        }
+    }
+
+    /// Decimal escapes use the number of captures in the entire pattern.
+    /// The inventory also resolves names, and records when a forward matcher
+    /// can first see a completed capture. Build it on the first such escape.
+    fn capture_inventory(&mut self) -> Result<&CaptureInventory, Error> {
+        if self.inventory.is_none() {
+            let resume = std::mem::replace(&mut self.at, 0);
+            let captures = self.scan_captures();
+            self.at = resume;
+            self.inventory = Some(captures?);
+        }
+        Ok(self.inventory.as_ref().expect("the capture inventory"))
+    }
+
+    fn scan_captures(&mut self) -> Result<CaptureInventory, Error> {
+        let mut captures = CaptureInventory::default();
+        let mut groups = Vec::new();
+        let mut arms = vec![(0, 0)];
+        let mut classes = 0usize;
+        while let Some(unit) = self.next() {
+            match unit {
+                92 => {
+                    self.next();
+                }
+                91 if classes == 0 || self.sets => classes += 1,
+                93 if classes != 0 => classes -= 1,
+                _ if classes != 0 => {}
+                40 => {
+                    let group = self.at;
+                    let named = self.named_capture();
+                    let index = if named || self.peek() != Some(63) {
+                        let index = captures.ends.len();
+                        captures.ends.push(usize::MAX);
+                        if named {
+                            self.at += 2;
+                            captures.name(self.group_name()?, &arms)?;
+                        }
+                        Some(index)
+                    } else {
+                        None
+                    };
+                    groups.push(index);
+                    arms.push((group, group));
+                }
+                41 => {
+                    if let Some(group) = groups.pop() {
+                        arms.pop();
+                        if let Some(index) = group {
+                            captures.ends[index] = self.at;
+                        }
+                    }
+                }
+                124 => arms.last_mut().expect("the root disjunction").1 = self.at,
+                _ => {}
+            }
+        }
+        Ok(captures)
+    }
+
+    fn backreference(&mut self) -> Result<Option<Expr>, Error> {
+        let at = self.at;
+        let captures = match self.peek() {
+            Some(49..=57) => {
+                let number = self.digits().expect("a decimal digit");
+                if number > self.capture_inventory()?.ends.len() as u64 {
+                    if self.unicode {
+                        return Err(Error::Syntax("invalid backreference index"));
+                    }
+                    // Let the escape parser diagnose the Annex B escape.
+                    self.at = at;
+                    return Ok(None);
+                }
+                vec![u32::try_from(number).expect("a capture index fits in u32")]
+            }
+            Some(107) if self.unicode || !self.capture_inventory()?.names.is_empty() => {
+                self.at += 1;
+                if !self.eat(b'<') {
+                    return Err(Error::Syntax("missing named backreference"));
+                }
+                let name = self.group_name()?;
+                self.capture_inventory()?
+                    .names
+                    .get(&name)
+                    .ok_or(Error::Syntax("unknown named backreference"))?
+                    .iter()
+                    .map(|capture| capture.index)
+                    .collect()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Expr::Backreference { captures, at }))
+    }
+
     /// An atom's set, with the provenance gathered while parsing it.
     const fn consume(&self, set: CharacterSet, read: usize) -> Expr {
         Expr::Consume {
@@ -577,7 +856,7 @@ impl Parser<'_> {
         }
     }
 
-    fn quantify(&mut self, atom: Expr) -> Result<Expr, Error> {
+    fn quantify(&mut self, atom: Expr, first_capture: u32) -> Result<Expr, Error> {
         let (min, max) = if self.eat(b'*') {
             (0, None)
         } else if self.eat(b'+') {
@@ -598,6 +877,7 @@ impl Parser<'_> {
             return Err(Error::Syntax("assertion cannot be quantified"));
         }
         Ok(Expr::Repeat {
+            captures: first_capture..self.captures,
             body: Box::new(atom),
             min,
             max,
@@ -776,10 +1056,11 @@ impl Parser<'_> {
                 return Err(Error::Unsupported("a word-boundary assertion"));
             }
             Ok(b'0') if !matches!(self.peek(), Some(48..=57)) => ClassAtom::Point(0),
-            Ok(b'0'..=b'9' | b'k') => {
-                return Err(Error::Unsupported(
-                    "a backreference or legacy decimal escape",
-                ));
+            Ok(b'0'..=b'9') if !self.unicode => {
+                return Err(Error::Unsupported("a legacy decimal escape"));
+            }
+            Ok(b'k') if self.unicode || !self.capture_inventory()?.names.is_empty() => {
+                return Err(Error::Syntax("invalid named backreference escape"));
             }
             Ok(b'c') => return Err(Error::Unsupported("a control-letter escape")),
             Ok(b'n') => ClassAtom::Point(10),
@@ -1350,14 +1631,65 @@ enum ClassAtom {
     ClosedSet(CharacterSet),
 }
 
-struct Graph {
+#[derive(Default)]
+struct CaptureUsage {
+    written: BTreeSet<u32>,
+    read: BTreeSet<u32>,
+}
+
+impl CaptureUsage {
+    fn visit(&mut self, expr: &Expr, inventory: &CaptureInventory) {
+        match expr {
+            Expr::Capture { index, body } => {
+                self.written.insert(*index);
+                self.visit(body, inventory);
+            }
+            Expr::Backreference { captures, at } => {
+                self.read.extend(
+                    captures
+                        .iter()
+                        .copied()
+                        .filter(|&index| inventory.before(index, *at)),
+                );
+            }
+            Expr::Alternatives(terms) | Expr::Sequence(terms) => {
+                for term in terms {
+                    self.visit(term, inventory);
+                }
+            }
+            Expr::Group(body) => self.visit(body, inventory),
+            Expr::Repeat { body, max, .. } if *max != Some(0) => self.visit(body, inventory),
+            _ => {}
+        }
+    }
+}
+
+struct Graph<'a> {
+    inventory: Option<&'a CaptureInventory>,
+    captures: Vec<u32>,
     steps: Vec<Step>,
-    repeat_slots: usize,
+    state_slots: usize,
     /// Whether a step consumes a UCD set ([`Matcher::unicode_data`]).
     unicode_data: bool,
 }
 
-impl Graph {
+impl Graph<'_> {
+    fn build<'a>(
+        expr: &Expr,
+        inventory: Option<&'a CaptureInventory>,
+        captures: Vec<u32>,
+    ) -> (Graph<'a>, usize) {
+        let mut graph = Graph {
+            inventory,
+            state_slots: captures.len(),
+            captures,
+            steps: vec![Step::Accept],
+            unicode_data: false,
+        };
+        let entry = graph.expr(expr, 0);
+        (graph, entry)
+    }
+
     fn add(&mut self, step: Step) -> usize {
         let id = self.steps.len();
         self.steps.push(step);
@@ -1388,20 +1720,71 @@ impl Graph {
                 })
             }
             Expr::Repeat {
+                captures,
                 body,
                 min,
                 max,
                 greedy,
-            } => self.repeat(body, *min, *max, *greedy, next),
-            // test() only observes the chosen span. A capture has the same
-            // matching effect as its body until another operation reads it.
-            Expr::Capture { body, .. } | Expr::Group(body) => self.expr(body, next),
+            } => self.repeat(body, captures, *min, *max, *greedy, next),
+            Expr::Group(body) => self.expr(body, next),
+            Expr::Capture { index, body } => self.capture(*index, body, next),
+            Expr::Backreference { captures, at } => self.backreference(captures, *at, next),
+        }
+    }
+
+    fn capture(&mut self, index: u32, body: &Expr, next: usize) -> usize {
+        let Ok(slot) = self.captures.binary_search(&index) else {
+            // test() observes the chosen span; only a backreference reads a capture.
+            return self.expr(body, next);
+        };
+        let end = self.add(Step::Capture {
+            slot,
+            start: false,
+            next,
+        });
+        let next = self.expr(body, end);
+        self.add(Step::Capture {
+            slot,
+            start: true,
+            next,
+        })
+    }
+
+    fn backreference(&mut self, captures: &[u32], at: usize, mut next: usize) -> usize {
+        let inventory = self.inventory.expect("a backreference has an inventory");
+        // Duplicate names can only occur in disjoint alternatives. At most
+        // one of these captures participated, and the rest match empty.
+        for &index in captures
+            .iter()
+            .rev()
+            .filter(|&&index| inventory.before(index, at))
+        {
+            if let Ok(slot) = self.captures.binary_search(&index) {
+                next = self.add(Step::Backreference { slot, next });
+            }
+        }
+        next
+    }
+
+    fn clear_captures(&mut self, captures: &Range<u32>, next: usize) -> usize {
+        let start = self
+            .captures
+            .partition_point(|&index| index < captures.start);
+        let end = self.captures.partition_point(|&index| index < captures.end);
+        if start == end {
+            next
+        } else {
+            self.add(Step::ClearCaptures {
+                slots: start..end,
+                next,
+            })
         }
     }
 
     fn repeat(
         &mut self,
         body: &Expr,
+        captures: &Range<u32>,
         min: u32,
         max: Option<u32>,
         greedy: bool,
@@ -1419,6 +1802,7 @@ impl Graph {
             let choice = self.add(Step::Accept);
             let body_next = if max == Some(1) { next } else { choice };
             let first = self.expr(body, body_next);
+            let first = self.clear_captures(captures, first);
             let (preferred, second) = if greedy { (first, next) } else { (next, first) };
             self.steps[choice] = Step::Choice {
                 first: preferred,
@@ -1426,8 +1810,8 @@ impl Graph {
             };
             return if min == 1 { first } else { choice };
         }
-        let slot = self.repeat_slots;
-        self.repeat_slots += 1;
+        let slot = self.state_slots;
+        self.state_slots += 1;
         let decision = self.add(Step::Accept);
         let advance = self.add(Step::AdvanceRepeat {
             slot,
@@ -1435,6 +1819,7 @@ impl Graph {
             next: decision,
         });
         let body = self.expr(body, advance);
+        let body = self.clear_captures(captures, body);
         self.steps[decision] = Step::Repeat {
             slot,
             min,
@@ -1500,12 +1885,9 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
         units: pattern,
         at: 0,
         captures: 1,
+        inventory: None,
         unicode,
-        canonicalization: (flags & IGNORE_CASE != 0).then_some(if unicode {
-            Canonicalization::SimpleFolding
-        } else {
-            Canonicalization::Legacy
-        }),
+        canonicalization: folding(flags),
         unicode_sets: 0,
         sets: flags & UNICODE_SETS != 0,
     };
@@ -1517,6 +1899,7 @@ pub fn parse_literal(token: &JsText) -> Result<ParsedLiteral, Error> {
         source: JsText::from_utf16(pattern.to_vec()),
         flags,
         capture_count: parser.captures,
+        inventory: parser.inventory,
         expr,
     })
 }
@@ -1526,6 +1909,7 @@ pub struct ParsedLiteral {
     pub source: JsText,
     pub flags: u8,
     pub capture_count: u32,
+    inventory: Option<CaptureInventory>,
     pub expr: Expr,
 }
 
@@ -1537,6 +1921,7 @@ pub fn literal(token: &JsText) -> Result<Matcher, Error> {
         source,
         flags,
         capture_count,
+        inventory,
         expr,
     } = parse_literal(token)?;
     // The prefilters search code units. Under `u` a character set is of
@@ -1555,18 +1940,35 @@ pub fn literal(token: &JsText) -> Result<Matcher, Error> {
             .as_ref()
             .is_none_or(|first| set.width() < first.width())
     });
-    let mut graph = Graph {
-        steps: vec![Step::Accept],
-        repeat_slots: 0,
-        unicode_data: false,
-    };
-    let entry = graph.expr(&expr, 0);
+    let mut usage = CaptureUsage::default();
+    let cannot_match = [&first, &required]
+        .into_iter()
+        .flatten()
+        .any(|set| set.ranges().is_empty());
+    if let Some(inventory) = &inventory
+        && !cannot_match
+    {
+        usage.visit(&expr, inventory);
+    }
+    let captures: Vec<_> = usage.read.intersection(&usage.written).copied().collect();
+    let (mut graph, mut entry) = Graph::build(&expr, inventory.as_ref(), captures);
+    // Drop state if no reference can run, including after an infallible
+    // earlier alternative. The generated search then needs no capture slots.
+    if !graph.captures.is_empty()
+        && !reach(&graph.steps, entry)
+            .steps
+            .iter()
+            .any(|&index| matches!(graph.steps[index], Step::Backreference { .. }))
+    {
+        (graph, entry) = Graph::build(&expr, inventory.as_ref(), Vec::new());
+    }
+    let entry = graph.clear_captures(&(1..capture_count), entry);
     Ok(Matcher {
         source,
         flags,
         steps: graph.steps,
         entry,
-        repeat_slots: graph.repeat_slots,
+        state_slots: graph.state_slots,
         capture_count,
         first,
         required,

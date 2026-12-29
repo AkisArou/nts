@@ -1,7 +1,5 @@
-//! A `RegExp` property escape prints UCD-derived sets into the program, so its
-//! output carries the Unicode data notice on every native route, as a
-//! program that converts case does; a hand-written class, or a property
-//! the graph drops with its repeat, carries none.
+//! Literal matchers that print UCD-derived sets or fold tables carry the
+//! Unicode data notice on both native routes.
 
 use crate::scratch;
 
@@ -76,6 +74,31 @@ fn a_unicode_derived_set_carries_the_data_notice_on_both_routes() {
             r#"console.log(/k{0}/iu.test("\u212A"));"#,
             false,
         ),
+        (
+            "reference",
+            r#"console.log(/^(.)\1$/iu.test("K\u212A"));"#,
+            true,
+        ),
+        (
+            "reference-legacy",
+            r#"console.log(/^(.)\1$/i.test("Kk"));"#,
+            true,
+        ),
+        (
+            "reference-exact",
+            r#"console.log(/^(.)\1$/u.test("KK"));"#,
+            false,
+        ),
+        (
+            "reference-forward",
+            r#"console.log(/^\1(.)$/iu.test("K"));"#,
+            false,
+        ),
+        (
+            "reference-unreached",
+            r#"console.log(/(?:|(.)\1)/iu.test("K"));"#,
+            false,
+        ),
     ] {
         let project = project(&root, name, source);
         for (route, out) in outputs(&project) {
@@ -84,7 +107,30 @@ fn a_unicode_derived_set_carries_the_data_notice_on_both_routes() {
                 notice,
                 "{name} through {route}: {NOTICE}"
             );
-            // The sets are the program's own: no Unicode runtime file.
+            let unit = if route == "emit-c" {
+                "program.c"
+            } else {
+                "program.ll"
+            };
+            let program = std::fs::read_to_string(out.join(unit)).expect("emitted program");
+            let unicode_fold = name == "reference";
+            let legacy_fold = name == "reference-legacy";
+            assert_eq!(
+                program.contains("__nts_regexp_unicode_fold"),
+                unicode_fold,
+                "{name} through {route}"
+            );
+            assert_eq!(
+                program.contains("__nts_regexp_legacy_fold"),
+                legacy_fold,
+                "{name} through {route}"
+            );
+            assert_eq!(
+                program.contains("nts_regexp_backreference_folded"),
+                unicode_fold || legacy_fold,
+                "{name} through {route}"
+            );
+            // The sets and fold tables are the program's own.
             assert!(
                 !out.join("nts_unicode.h").exists(),
                 "{name} through {route} ships nts_unicode.h"

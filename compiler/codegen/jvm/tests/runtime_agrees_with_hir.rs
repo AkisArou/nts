@@ -529,7 +529,8 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 199 for a cohort's region (`nts_region_cohort`, the `_in` allocations and
 // appends that name it): native reference counting places them; this lane's
 // collector has no region to reset.
-const REFUSED_FLOOR: usize = 199;
+// 203 includes native literal backreferences and their capture state.
+const REFUSED_FLOOR: usize = 203;
 
 /// Only C and LLVM replace substring keys with borrowed ranges.
 const NATIVE_SUBSTRING_KEY_HELPERS: [&str; 10] = [

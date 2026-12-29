@@ -4,7 +4,7 @@
 //
 // The field is not where the face holds it (`q` comes first), so the family
 // for `p` has a real accessor row at its owner `A`, which nothing makes: only
-// `g`, which is refused (a backreference), makes an `A`. The read of `i.p`
+// `g`, which calls `eval` and is refused, makes an `A`. The read of `i.p`
 // tests the class (`A`'s descriptor stays named) and calls the accessor, and
 // the family keeps that accessor entry. It kept the whole row, so `A#m`
 // stayed in a method table no instance can use. The control differs in one
@@ -22,5 +22,5 @@ export function f(i: I): number {
   return i.p.length + i.m();
 }
 export function g(): I {
-  return /(a)\1/.test("") ? new A() : new A();
+  return eval("false") ? new A() : new A();
 }

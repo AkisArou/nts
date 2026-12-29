@@ -90,8 +90,10 @@ checker's lag recorded as known gaps.
      characters folding leaves unchanged, and the class is closed over case
      once it is complete, so `\P{Ll}` and `[^\p{Ll}]` agree there where under
      `u` they do not. A case-insensitive **backreference** requires a comparison of
-     captured text at run time, so a matcher that supports it needs the folding
-     table. The literal matcher currently refuses backreferences.
+     captured text at run time. C and LLVM emit one table per reachable
+     canonicalization rule, over code units in legacy mode and over code
+     points under `u` or `v`. The table contains only non-ASCII runs whose
+     canonical values differ from their inputs. ASCII is handled arithmetically.
    - A dynamic `new RegExp(...)` without `u`, `v` or `i` still parses group
      names with Unicode identifier rules: `new RegExp("(?<π>x)")` is valid.
    - `normalize("NFKC")` needs the canonical data too (decomposition,

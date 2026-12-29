@@ -2185,7 +2185,7 @@ typedef uint64_t (*NtsRegExpSearch)(const void *data, uint32_t length,
 #define NTS_REGEXP_STICKY 2u
 typedef struct NtsRegExpMatcher {
   NtsRegExpSearch search;
-  uint32_t repeat_slots;
+  uint32_t state_slots;
   uint32_t flags;
 } NtsRegExpMatcher;
 
@@ -2204,6 +2204,32 @@ uint32_t nts_regexp_repeat(NtsRegExpScratch *scratch, uint32_t slot,
                            uint32_t body, uint32_t next, uint32_t greedy);
 uint32_t nts_regexp_advance_repeat(NtsRegExpScratch *scratch, uint32_t slot,
                                    uint32_t at, uint32_t min);
+
+/* Captures share the repeat slots' journal. Absent and empty captures have
+ * equal endpoints. A successful backreference returns the new UTF-16 offset,
+ * and UINT64_MAX means failure. */
+void nts_regexp_capture(NtsRegExpScratch *scratch, uint32_t slot, uint32_t at,
+                        uint32_t opening);
+void nts_regexp_clear_captures(NtsRegExpScratch *scratch, uint32_t first,
+                               uint32_t past);
+NTS_READS_ONLY uint64_t nts_regexp_backreference(
+    const NtsRegExpScratch *scratch, uint32_t slot, const void *data,
+    uint32_t length, uint32_t wide, uint32_t at, uint32_t unicode);
+
+/* A generated run of points with the same canonicalization delta.
+ * Ranges are sorted and disjoint, with inclusive endpoints and a step
+ * of either 1 or 2. ASCII is handled arithmetically. */
+typedef struct NtsRegExpFoldRange {
+  uint32_t first;
+  uint32_t last;
+  int32_t delta;
+  uint32_t step;
+} NtsRegExpFoldRange;
+
+NTS_READS_ONLY uint64_t nts_regexp_backreference_folded(
+    const NtsRegExpScratch *scratch, uint32_t slot, const void *data,
+    uint32_t length, uint32_t wide, uint32_t at, uint32_t unicode,
+    const NtsRegExpFoldRange *ranges, uint32_t count);
 
 /* A prefilter set of code units, emitted once a program. A member is bit
  * `u & 63` of `blocks[pages[u >> 8] * 4 + (u >> 6 & 3)]`, so equal 256-unit

@@ -48,13 +48,36 @@ pub(super) fn emit(
         "nts_regexp_choice",
         "nts_regexp_find",
         "nts_regexp_repeat",
-    ] {
+    ]
+    .into_iter()
+    .chain(pool.capture_helpers())
+    {
         let line = declaration(helper, platform, false)
             .ok_or_else(|| site.refuse(&format!("no runtime declaration for {helper}")))?;
         let _ = writeln!(out, "{line}");
     }
     for (id, table) in pool.tables() {
         emit_table(out, id, &table);
+    }
+    for table in pool.fold_tables() {
+        let ty = "{ i32, i32, i32, i32 }";
+        let entries = table
+            .ranges
+            .iter()
+            .map(|range| {
+                format!(
+                    "{ty} {{ i32 {}, i32 {}, i32 {}, i32 {} }}",
+                    range.first, range.last, range.delta, range.step
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "@{} = private unnamed_addr constant [{} x {ty}] [{entries}], align 4",
+            table.symbol,
+            table.ranges.len()
+        );
     }
     for (id, matcher) in pool.iter() {
         emit_matcher(out, pool, id, matcher, Runtime { site, platform })?;
@@ -200,12 +223,19 @@ fn emit_matcher(
     );
     emit_candidate(out, pool, matcher, runtime)?;
     let _ = writeln!(out, "  br label %rx{}", matcher.entry);
+    let reachable = pool.pruned_reach(id);
     for (index, step) in matcher.steps.iter().enumerate() {
-        let _ = writeln!(out, "rx{index}:");
-        emit_step(out, pool, matcher, index, step, runtime)?;
+        if reachable.is_none_or(|walk| walk.steps.contains(&index)) {
+            let _ = writeln!(out, "rx{index}:");
+            emit_step(out, pool, matcher, index, step, runtime)?;
+        }
     }
     let _ = writeln!(out, "backtrack:");
-    let resume = resume_points(matcher);
+    let whole = reachable.is_none().then(|| resume_points(matcher));
+    let resume = reachable
+        .map(|walk| &walk.resumes)
+        .or(whole.as_ref())
+        .expect("resume targets");
     if resume.is_empty() {
         let _ = writeln!(out, "  br label %advance");
     } else {
@@ -231,7 +261,7 @@ fn emit_constant(out: &mut String, id: usize, matcher: &Matcher) {
     let _ = writeln!(
         out,
         "@__nts_regexp_{id} = private constant {{ ptr, i32, i32 }} {{ ptr @__nts_regexp_search_{id}, i32 {}, i32 {} }}",
-        matcher.repeat_slots, matcher.flags
+        matcher.state_slots, matcher.flags
     );
 }
 
@@ -350,6 +380,9 @@ fn emit_step(
                 "  %pos{i} = load i32, ptr %at, align 4\n  {call}\n  br label %rx{first}"
             );
         }
+        Step::Capture { .. } | Step::ClearCaptures { .. } | Step::Backreference { .. } => {
+            emit_capture_step(out, pool, matcher, i, step, runtime)?;
+        }
         Step::BeginRepeat { slot, next } => {
             let call = runtime.call(
                 "nts_regexp_begin_repeat",
@@ -403,6 +436,70 @@ fn emit_step(
                 "  %pos{i} = load i32, ptr %at, align 4\n  %progress{i} = {call}\n  %continue{i} = icmp ne i32 %progress{i}, 0\n  br i1 %continue{i}, label %rx{next}, label %backtrack"
             );
         }
+    }
+    Ok(())
+}
+
+fn emit_capture_step(
+    out: &mut String,
+    pool: &Pool<'_>,
+    matcher: &Matcher,
+    i: usize,
+    step: &Step,
+    runtime: Runtime<'_>,
+) -> Result<(), Diagnostic> {
+    let scratch = Operand::new("ptr", "%scratch");
+    match step {
+        Step::Capture { slot, start, next } => {
+            let call = runtime.call(
+                "nts_regexp_capture",
+                &[
+                    scratch,
+                    Operand::new("i32", slot.to_string()),
+                    Operand::new("i32", format!("%pos{i}")),
+                    Operand::new("i32", u8::from(*start).to_string()),
+                ],
+            )?;
+            let _ = writeln!(
+                out,
+                "  %pos{i} = load i32, ptr %at, align 4\n  {call}\n  br label %rx{next}"
+            );
+        }
+        Step::ClearCaptures { slots, next } => {
+            let call = runtime.call(
+                "nts_regexp_clear_captures",
+                &[
+                    scratch,
+                    Operand::new("i32", slots.start.to_string()),
+                    Operand::new("i32", slots.end.to_string()),
+                ],
+            )?;
+            let _ = writeln!(out, "  {call}\n  br label %rx{next}");
+        }
+        Step::Backreference { slot, next } => {
+            let mut args = vec![
+                scratch,
+                Operand::new("i32", slot.to_string()),
+                Operand::new("ptr", "%data"),
+                Operand::new("i32", "%length"),
+                Operand::new("i32", "%wide"),
+                Operand::new("i32", format!("%pos{i}")),
+                Operand::new("i32", u8::from(matcher.unicode()).to_string()),
+            ];
+            let helper = if let Some(table) = pool.folding_for(matcher) {
+                args.push(Operand::new("ptr", format!("@{}", table.symbol)));
+                args.push(Operand::new("i32", table.ranges.len().to_string()));
+                "nts_regexp_backreference_folded"
+            } else {
+                "nts_regexp_backreference"
+            };
+            let call = runtime.call(helper, &args)?;
+            let _ = writeln!(
+                out,
+                "  %pos{i} = load i32, ptr %at, align 4\n  %end{i} = {call}\n  %failed{i} = icmp eq i64 %end{i}, -1\n  br i1 %failed{i}, label %backtrack, label %reference{i}\nreference{i}:\n  %after{i} = trunc i64 %end{i} to i32\n  store i32 %after{i}, ptr %at, align 4\n  br label %rx{next}"
+            );
+        }
+        _ => unreachable!("a capture step"),
     }
     Ok(())
 }

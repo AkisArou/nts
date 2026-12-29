@@ -4,7 +4,7 @@
 //
 // A class nothing makes owns an interface field family, and its method is
 // refused. `f` reads `i.p` through `I`, which makes `A` an owner of the
-// family for `p`; only `g`, which is refused (a backreference), makes an `A`.
+// family for `p`; only `g`, which calls `eval` and is refused, makes an `A`.
 // The family owes an accessor at every owner, and reachability kept the
 // owner's whole row for it: `A#m`'s refused stub (`nts$refused$A$N`) stayed,
 // and C, which names an unmade class's methods from no table, emitted it as a
@@ -16,7 +16,7 @@ interface I {
 }
 class A implements I {
   readonly p = "a";
-  m(): number { return /(a)\1/.test("aa") ? 1 : 0; }
+  m(): number { return eval("1") as number; }
 }
 class B implements I {
   readonly p = "b";
@@ -26,5 +26,5 @@ export function f(i: I): number {
   return i.p.length + i.m();
 }
 export function g(): I {
-  return /(a)\1/.test("") ? new A() : new A();
+  return eval("false") ? new A() : new A();
 }

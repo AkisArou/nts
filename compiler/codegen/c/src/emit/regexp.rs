@@ -9,6 +9,21 @@ pub(super) fn emit(pool: &Pool<'_>) -> String {
     for (id, table) in pool.tables() {
         emit_table(&mut out, id, &table);
     }
+    for table in pool.fold_tables() {
+        let _ = writeln!(
+            out,
+            "static const NtsRegExpFoldRange {}[] = {{",
+            table.symbol
+        );
+        for range in &table.ranges {
+            let _ = writeln!(
+                out,
+                "  {{{},{},{},{}}},",
+                range.first, range.last, range.delta, range.step
+            );
+        }
+        let _ = writeln!(out, "}};");
+    }
     for (id, matcher) in pool.iter() {
         emit_matcher(&mut out, pool, id, matcher);
     }
@@ -102,7 +117,7 @@ fn emit_matcher(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher)
     let _ = writeln!(
         out,
         "static const NtsRegExpMatcher __nts_regexp_{id} = {{__nts_regexp_search_{id}, {}, {}}};",
-        matcher.repeat_slots, matcher.flags
+        matcher.state_slots, matcher.flags
     );
 }
 
@@ -231,7 +246,10 @@ fn step_reads_length(step: &Step) -> bool {
     match step {
         Step::Consume { set, .. } => !set.ranges().is_empty(),
         Step::Assert { end, .. } => *end,
+        Step::Backreference { .. } => true,
         Step::Accept
+        | Step::Capture { .. }
+        | Step::ClearCaptures { .. }
         | Step::Choice { .. }
         | Step::BeginRepeat { .. }
         | Step::Repeat { .. }
@@ -279,6 +297,9 @@ fn emit_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) 
             let _ = writeln!(out, "  nts_regexp_choice(scratch, {second}, at);");
             let _ = writeln!(out, "  goto rx{first};");
         }
+        Step::Capture { .. } | Step::ClearCaptures { .. } | Step::Backreference { .. } => {
+            emit_capture_step(out, pool, matcher, step);
+        }
         Step::BeginRepeat { slot, next } => {
             let _ = writeln!(out, "  nts_regexp_begin_repeat(scratch, {slot});");
             let _ = writeln!(out, "  goto rx{next};");
@@ -306,5 +327,39 @@ fn emit_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) 
             );
             let _ = writeln!(out, "  goto rx{next};");
         }
+    }
+}
+
+fn emit_capture_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) {
+    match step {
+        Step::Capture { slot, start, next } => {
+            let opening = u8::from(*start);
+            let _ = writeln!(
+                out,
+                "  nts_regexp_capture(scratch, {slot}, at, {opening}); goto rx{next};"
+            );
+        }
+        Step::ClearCaptures { slots, next } => {
+            let _ = writeln!(
+                out,
+                "  nts_regexp_clear_captures(scratch, {}, {}); goto rx{next};",
+                slots.start, slots.end
+            );
+        }
+        Step::Backreference { slot, next } => {
+            let unicode = u8::from(matcher.unicode());
+            let mut args = format!("scratch, {slot}, data, length, wide, at, {unicode}");
+            let helper = if let Some(table) = pool.folding_for(matcher) {
+                let _ = write!(args, ", {}, {}", table.symbol, table.ranges.len());
+                "nts_regexp_backreference_folded"
+            } else {
+                "nts_regexp_backreference"
+            };
+            let _ = writeln!(
+                out,
+                "  {{ uint64_t end = {helper}({args}); if (end == UINT64_MAX) goto backtrack; at = (uint32_t)end; }} goto rx{next};"
+            );
+        }
+        _ => unreachable!("a capture step"),
     }
 }

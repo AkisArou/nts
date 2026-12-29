@@ -34,11 +34,13 @@ fn shape(expr: &regexp::Expr) -> Value {
         regexp::Expr::Alternatives(children) => node("alternatives", children),
         regexp::Expr::Group(body) => shape(body),
         regexp::Expr::Capture { index, body } => json!(["capture", index, shape(body)]),
+        regexp::Expr::Backreference { captures, .. } => json!(["reference", captures]),
         regexp::Expr::Repeat {
             body,
             min,
             max,
             greedy,
+            ..
         } => {
             json!(["repeat", min, max, greedy, shape(body)])
         }
@@ -312,14 +314,9 @@ fn ignore_case_respects_the_three_kinds_of_set_negation() {
 #[test]
 fn ignore_case_keeps_unsupported_comparisons_refused() {
     for (token, construct) in [
-        (r"/(.)\1/i", "a backreference or legacy decimal escape"),
-        (
-            r"/\k<name>(?<name>.)/iu",
-            "a backreference or legacy decimal escape",
-        ),
+        (r"/\1/i", "a legacy decimal escape"),
         ("/(?<=a)b/i", "a lookbehind assertion"),
         ("/(?=a)a/i", "a lookahead assertion"),
-        ("/(?<name>a)/i", "a named capture group"),
         ("/(?-i:a)/i", "a scoped flag group"),
         (r"/\b/iu", "a word-boundary assertion"),
     ] {
@@ -329,6 +326,53 @@ fn ignore_case_keeps_unsupported_comparisons_refused() {
             "{token}"
         );
     }
+}
+
+#[test]
+fn backreferences_only_observe_completed_live_captures() {
+    for token in [
+        r"/^\1(.)$/iu",
+        r"/^(\1.)$/iu",
+        r"/^(.){0}\1$/iu",
+        r"/(?:|(.)\1)/iu",
+    ] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert_eq!(matcher.state_slots, 0, "{token}");
+        assert!(
+            !matcher
+                .steps
+                .iter()
+                .any(|step| matches!(step, regexp::Step::Backreference { .. })),
+            "{token}"
+        );
+    }
+    for token in [
+        r"/(x)(?<n>.)(y)\k<n>/i",
+        r"/[\(](.)(y)\1/v",
+        r"/(?<\u{10400}>.)\k<𐐀>/",
+    ] {
+        let matcher = regexp::literal(&JsText::from(token)).unwrap();
+        assert_eq!(matcher.state_slots, 1, "{token}");
+        assert!(
+            matcher
+                .steps
+                .iter()
+                .any(|step| matches!(step, regexp::Step::Backreference { slot: 0, .. })),
+            "{token}"
+        );
+    }
+    assert!(matches!(
+        regexp::literal(&JsText::from(r"/(a)\12/u")),
+        Err(regexp::Error::Syntax(_))
+    ));
+    assert!(matches!(
+        regexp::literal(&JsText::from(r"/(?<n>.)\k<m>/")),
+        Err(regexp::Error::Syntax(_))
+    ));
+    assert!(matches!(
+        regexp::literal(&JsText::from(r"/(?<n>.)(?:(?<n>.)|.)\k<n>/")),
+        Err(regexp::Error::Syntax("duplicate named capture"))
+    ));
 }
 
 #[test]

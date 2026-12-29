@@ -17,5 +17,5 @@ export function f(i: I): number {
   return i.m();
 }
 export function g(): I {
-  return /(a)\1/.test("") ? new A() : new A();
+  return eval("false") ? new A() : new A();
 }

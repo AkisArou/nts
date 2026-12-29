@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 nts-core.workspace = true
+nts-unicode.workspace = true
 nts-diagnostics.workspace = true
 nts-semantic-schema.workspace = true
 

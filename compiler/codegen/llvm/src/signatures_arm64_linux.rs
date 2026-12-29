@@ -2373,6 +2373,20 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_regexp_backreference",
+        returns: "i64",
+        params: &["ptr", "i32", "ptr", "i32", "i32", "i32", "i32"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
+        name: "nts_regexp_backreference_folded",
+        returns: "i64",
+        params: &[
+            "ptr", "i32", "ptr", "i32", "i32", "i32", "i32", "ptr", "i32",
+        ],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_regexp_backtrack",
         returns: "i64",
         params: &["ptr"],
@@ -2385,7 +2399,19 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_regexp_capture",
+        returns: "void",
+        params: &["ptr", "i32", "i32", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_regexp_choice",
+        returns: "void",
+        params: &["ptr", "i32", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_regexp_clear_captures",
         returns: "void",
         params: &["ptr", "i32", "i32"],
         attributes: &[],

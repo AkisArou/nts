@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use crate::properties::generated;
 
 /// Which `Canonicalize` a pattern uses.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Canonicalization {
     /// With `u` or `v`: simple case folding (`scf`), over code points.
     SimpleFolding,
@@ -41,6 +41,48 @@ pub fn case_orbit(rule: Canonicalization, cp: u32) -> Option<&'static [u32]> {
 #[must_use]
 pub fn canonicalize(rule: Canonicalization, cp: u32) -> u32 {
     case_orbit(rule, cp).map_or(cp, |orbit| orbit[0])
+}
+
+/// A run of non-ASCII points with the same canonicalization delta.
+/// An alternating run covers every second point between its endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldRange {
+    pub first: u32,
+    pub last: u32,
+    pub delta: i32,
+    pub step: u32,
+}
+
+/// The runs a program emits for a case-insensitive backreference. ASCII can
+/// be computed arithmetically. Canonicalization preserves the UTF-16 width
+/// of each point, so the two spans in a comparison have equal unit lengths.
+#[must_use]
+pub fn fold_ranges(rule: Canonicalization) -> Vec<FoldRange> {
+    let (orbits, members) = tables(rule);
+    let mut ranges: Vec<FoldRange> = Vec::new();
+    for &(point, orbit) in members {
+        let target = orbits[usize::from(orbit)][0];
+        assert_eq!(point < 0x10000, target < 0x10000);
+        if point < 0x80 || point == target {
+            continue;
+        }
+        let delta = target.cast_signed() - point.cast_signed();
+        if let Some(last) = ranges.last_mut() {
+            let step = point - last.last;
+            if last.delta == delta && (step == last.step || last.first == last.last && step == 2) {
+                last.step = step;
+                last.last = point;
+                continue;
+            }
+        }
+        ranges.push(FoldRange {
+            first: point,
+            last: point,
+            delta,
+            step: 1,
+        });
+    }
+    ranges
 }
 
 /// The characters whose canonical value is that of some member of `set`:
@@ -203,6 +245,33 @@ mod tests {
         );
         // Sharp s uppercases to two letters, so it is its own class.
         assert_eq!(canonicalize(Legacy, 0xDF), 0xDF);
+    }
+
+    #[test]
+    fn backreference_ranges_encode_every_non_ascii_mapping() {
+        for rule in [SimpleFolding, Legacy] {
+            let ranges = fold_ranges(rule);
+            let domain = if rule == Legacy { 0x1_0000 } else { 0x11_0000 };
+            for point in 0..domain {
+                let index = ranges.partition_point(|range| range.last < point);
+                let actual = if point < 0x80 {
+                    let ascii = u8::try_from(point).expect("ASCII");
+                    u32::from(if rule == Legacy {
+                        ascii.to_ascii_uppercase()
+                    } else {
+                        ascii.to_ascii_lowercase()
+                    })
+                } else {
+                    ranges
+                        .get(index)
+                        .filter(|range| {
+                            range.first <= point && (point - range.first).is_multiple_of(range.step)
+                        })
+                        .map_or(point, |range| point.wrapping_add_signed(range.delta))
+                };
+                assert_eq!(actual, canonicalize(rule, point), "{rule:?}, {point:#x}");
+            }
+        }
     }
 
     #[test]

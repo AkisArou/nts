@@ -11,7 +11,7 @@ interface I {
 }
 class A implements I {
   readonly p = "a";
-  m(): number { return /(a)\1/.test("aa") ? 1 : 0; }
+  m(): number { return eval("1") as number; }
 }
 class B implements I {
   readonly p = "b";
@@ -21,5 +21,5 @@ export function f(i: I): number {
   return i.m();
 }
 export function g(): I {
-  return /(a)\1/.test("") ? new A() : new A();
+  return eval("false") ? new A() : new A();
 }

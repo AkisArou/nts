@@ -3,8 +3,9 @@
 
 use nts_core::hir::{
     JsText, OpKind, Program,
-    regexp::{CharacterSet, Matcher, Step, UNIT_END},
+    regexp::{CharacterSet, Matcher, Reach, Step, UNIT_END},
 };
+use nts_unicode::{Canonicalization, FoldRange, fold_ranges};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Continuations that can be restored by a backtracking choice.
@@ -13,52 +14,10 @@ pub fn resume_points(matcher: &Matcher) -> BTreeSet<usize> {
     matcher.steps.iter().filter_map(Step::resume).collect()
 }
 
-/// What a search can reach from its entry: the continuations it runs, the
-/// saved ones a failure resumes, and whether any of them can fail. A saved
-/// continuation is resumed only after a failure, so a search none of whose
-/// reachable steps can fail never resumes one.
-#[derive(Debug)]
-pub struct Reach {
-    pub steps: BTreeSet<usize>,
-    pub resumes: BTreeSet<usize>,
-    pub fails: bool,
-}
-
-/// One walk over the steps, each visited once. The resume targets of the
-/// steps reached are kept as they are found; they join the walk when the
-/// first step that can fail is reached, and every one found after that joins
-/// it at once.
+/// What a search can reach from its entry.
 #[must_use]
 pub fn reach(matcher: &Matcher) -> Reach {
-    let mut steps = BTreeSet::new();
-    let mut resumes = BTreeSet::new();
-    let mut fails = false;
-    let mut pending = vec![matcher.entry];
-    while let Some(index) = pending.pop() {
-        if !steps.insert(index) {
-            continue;
-        }
-        let step = &matcher.steps[index];
-        pending.extend(step.successors());
-        if let Some(target) = step.resume()
-            && resumes.insert(target)
-            && fails
-        {
-            pending.push(target);
-        }
-        if !fails && step.can_fail() {
-            fails = true;
-            pending.extend(resumes.iter().copied());
-        }
-    }
-    if !fails {
-        resumes.clear();
-    }
-    Reach {
-        steps,
-        resumes,
-        fails,
-    }
+    nts_core::hir::regexp::reach(&matcher.steps, matcher.entry)
 }
 
 /// A set of this many ranges or fewer is tested inline, one compare a range.
@@ -137,15 +96,59 @@ impl Table {
     }
 }
 
+/// The program-local data for one `Canonicalize` rule.
+#[derive(Debug)]
+pub struct FoldTable {
+    pub symbol: &'static str,
+    pub ranges: Vec<FoldRange>,
+}
+
+impl FoldTable {
+    fn new(rule: Canonicalization) -> Self {
+        Self {
+            symbol: match rule {
+                Canonicalization::Legacy => "__nts_regexp_legacy_fold",
+                Canonicalization::SimpleFolding => "__nts_regexp_unicode_fold",
+            },
+            ranges: fold_ranges(rule),
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct References {
+    captures: bool,
+    exact: bool,
+    folds: BTreeMap<Canonicalization, FoldTable>,
+}
+
+impl References {
+    fn observe(&mut self, step: &Step, matcher: &Matcher) {
+        match step {
+            Step::Capture { .. } | Step::ClearCaptures { .. } => self.captures = true,
+            Step::Backreference { .. } => {
+                if let Some(rule) = matcher.backreference_folding() {
+                    self.folds
+                        .entry(rule)
+                        .or_insert_with(|| FoldTable::new(rule));
+                } else {
+                    self.exact = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Pool<'a> {
     matchers: Vec<(usize, &'a Matcher)>,
-    /// Each matcher's [`Reach`], by index, for a pool that emits only the
-    /// reached steps ([`MatcherIndex::select`]); empty otherwise.
+    /// The reach of C matchers and LLVM matchers with capture state.
     reaches: BTreeMap<usize, Reach>,
     indices: BTreeMap<(&'a JsText, u8), usize>,
     sets: BTreeMap<&'a CharacterSet, usize>,
     prefilters: BTreeSet<&'a CharacterSet>,
+    references: References,
 }
 
 /// Matcher names available while the backend renders bodies speculatively.
@@ -204,8 +207,8 @@ fn matchers<'a>(
 }
 
 impl<'a> Pool<'a> {
-    /// A pool whose matchers are emitted whole: a table for every consumed
-    /// set of every step.
+    /// The LLVM matcher pool. Capture helpers and folding data are selected
+    /// from reached steps.
     #[must_use]
     pub fn new(program: &'a Program) -> Self {
         let by_key = matchers(program.funcs.iter().flat_map(|func| &func.values));
@@ -221,9 +224,15 @@ impl<'a> Pool<'a> {
         let mut indices = BTreeMap::new();
         let mut sets = BTreeMap::new();
         let mut prefilters = BTreeSet::new();
+        let mut references = References::default();
         for &(id, matcher) in &matchers {
             indices.insert((&matcher.source, matcher.flags), id);
-            let walk = prune.then(|| reach(matcher));
+            let walk = (prune
+                || matcher
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, Step::Backreference { .. })))
+            .then(|| reach(matcher));
             // A search that matches nothing reads nothing, so it tests no set.
             if !matcher.matches_nothing() {
                 let reached_steps = walk
@@ -234,9 +243,14 @@ impl<'a> Pool<'a> {
                     .into_iter()
                     .flatten()
                     .chain(every_step.into_iter().flatten());
-                let consumed = emitted.filter_map(|step| match step {
-                    Step::Consume { set, .. } if set.ranges().len() > INLINE_RANGES => Some(set),
-                    _ => None,
+                let consumed = emitted.filter_map(|step| {
+                    references.observe(step, matcher);
+                    match step {
+                        Step::Consume { set, .. } if set.ranges().len() > INLINE_RANGES => {
+                            Some(set)
+                        }
+                        _ => None,
+                    }
                 });
                 // A search scans for a prefilter set through its table at any
                 // size.
@@ -256,6 +270,7 @@ impl<'a> Pool<'a> {
             indices,
             sets,
             prefilters,
+            references,
         }
     }
 
@@ -266,18 +281,51 @@ impl<'a> Pool<'a> {
         &self.reaches[&id]
     }
 
+    /// Reached steps when the matcher is emitted with pruning.
+    #[must_use]
+    pub fn pruned_reach(&self, id: usize) -> Option<&Reach> {
+        self.reaches.get(&id)
+    }
+
+    pub fn fold_tables(&self) -> impl Iterator<Item = &FoldTable> {
+        self.references.folds.values()
+    }
+
+    #[must_use]
+    pub fn folding_for(&self, matcher: &Matcher) -> Option<&FoldTable> {
+        matcher
+            .backreference_folding()
+            .map(|rule| &self.references.folds[&rule])
+    }
+
+    pub fn capture_helpers(&self) -> impl Iterator<Item = &'static str> {
+        self.references
+            .captures
+            .then_some("nts_regexp_capture")
+            .into_iter()
+            .chain(
+                self.references
+                    .captures
+                    .then_some("nts_regexp_clear_captures"),
+            )
+            .chain(self.references.exact.then_some("nts_regexp_backreference"))
+            .chain((!self.references.folds.is_empty()).then_some("nts_regexp_backreference_folded"))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (usize, &'a Matcher)> + '_ {
         self.matchers.iter().copied()
     }
 
-    /// Whether the emitted matchers print UCD-derived sets, so the program
-    /// owes the Unicode data notice. A matcher that matches nothing emits no
+    /// Whether the emitted matchers print UCD-derived sets or fold tables,
+    /// so the program owes the Unicode data notice. A matcher that matches nothing emits no
     /// set ([`Matcher::matches_nothing`]).
     #[must_use]
     pub fn prints_unicode_data(&self) -> bool {
-        self.matchers
-            .iter()
-            .any(|(_, matcher)| matcher.unicode_data && !matcher.matches_nothing())
+        !self.references.folds.is_empty()
+            || self
+                .matchers
+                .iter()
+                .any(|(_, matcher)| matcher.unicode_data && !matcher.matches_nothing())
     }
 
     #[must_use]

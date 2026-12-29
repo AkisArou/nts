@@ -2222,6 +2222,13 @@ static SIGNATURES: &[Declared] = &[
     ("nts_refused", None, None, Raising::Diverges),
     ("nts_refused_observed", None, None, Raising::Diverges),
     ("nts_regexp_advance_repeat", None, None, Raising::NoRaise),
+    ("nts_regexp_backreference", None, None, Raising::NoRaise),
+    (
+        "nts_regexp_backreference_folded",
+        None,
+        None,
+        Raising::NoRaise,
+    ),
     (
         "nts_regexp_backtrack",
         Some(&[None]),
@@ -2232,7 +2239,9 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_regexp_begin_repeat", None, None, Raising::NoRaise),
+    ("nts_regexp_capture", None, None, Raising::NoRaise),
     ("nts_regexp_choice", None, None, Raising::NoRaise),
+    ("nts_regexp_clear_captures", None, None, Raising::NoRaise),
     ("nts_regexp_find", None, None, Raising::NoRaise),
     (
         "nts_regexp_last_index",
@@ -4284,6 +4293,8 @@ pub const READS_ONLY: &[&str] = &[
     "nts_map_value_at_f64",
     "nts_set_has_f64",
     "nts_set_key_at_f64",
+    "nts_regexp_backreference",
+    "nts_regexp_backreference_folded",
     "nts_regexp_find",
     "nts_regexp_last_index",
     "nts_inline_char_code_at_fn",

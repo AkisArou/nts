@@ -1476,7 +1476,7 @@ fn corpus_flags() -> Vec<&'static str> {
 const REFUSED_INTERFACE: &str = r#"
 interface I { m(): number; }
 class A implements I {
-  m(): number { return /(a)\1/.test("aa") ? 1 : 0; }
+  m(): number { return eval("1") as number; }
 }
 function helper(n: number): number { return n + 1; }
 "#;
@@ -1602,7 +1602,7 @@ fn refused_calls_keep_no_foreign_declarations() {
 const GLOBAL_STORE_WITH_STRING_VIEW: &str = r#"
 interface I { m(): number; }
 class A implements I {
-  m(): number { return /(a)\1/.test("aa") ? 1 : 0; }
+  m(): number { return eval("1") as number; }
 }
 let sink = 0;
 export function f(i: I): number { return sink + i.m(); }
