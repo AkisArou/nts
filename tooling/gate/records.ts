@@ -17,8 +17,11 @@ const RECORD_DIRECTORY=relative(SOURCE,fileURLToPath(dataDirectory(new URL('../.
 const BENCHMARK_STORE=dataDirectory(new URL('../../results/benchmarks/',import.meta.url));
 const RECORD_SIZES=relative(SOURCE,fileURLToPath(fileInput(new URL('../../results/record-sizes.json',import.meta.url))));
 const DECISION_TABLE_BYTES=16*1024;
+/** By default Codex reads this much of AGENTS.md and drops the rest without a word. */
+const AGENTS_BYTES=32*1024;
 const RECORD_RULE='committed records are Markdown plus the decision table; raw output stays in kept scratch, cited by path and SHA-256';
 type RecordSizes={version:1;files:Record<string,number>};
+const AGENTS=fileInput(new URL('../../AGENTS.md',import.meta.url));
 const inRoot=(root:string,input:URL)=>join(root,relative(SOURCE,fileURLToPath(input)));
 
 const recordName=(file:string)=>file.startsWith(RECORD_DIRECTORY+'/')&&!file.endsWith('.md')
@@ -86,8 +89,14 @@ function recordSizeRatchet(root:string,initialize:boolean):void {
   console.log(`record size ratchet: ${Object.keys(files).length} non-Markdown files recorded`);
 }
 
+function checkAgentsSize(root:string):void {
+  const size=lstatSync(inRoot(root,AGENTS)).size;
+  if(size>AGENTS_BYTES)throw Error(`AGENTS.md: ${size} bytes; bound ${AGENTS_BYTES} bytes, all that Codex reads by default; move detail to the page that owns it and link it`);
+}
+
 export function checkRecords(root:string,report:(message:string)=>void,env:NodeJS.ProcessEnv):void {
   checkRecordSizes(root);
+  checkAgentsSize(root);
   const numbers=recordNumbers(readdirSync(join(root,RECORD_DIRECTORY)));
   if(numbers.unexpected.length)throw new Error([
     "a record number was claimed twice:",

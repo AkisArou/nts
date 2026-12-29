@@ -117,6 +117,10 @@ test("the real records step validates benchmark evidence and its rendered table"
     const removed=record();assert.equal(removed.status,0,removed.stderr);
     assert.equal(Object.hasOwn(JSON.parse(readFileSync(ratchet,'utf8')).files,'docs/records/legacy.json'),false);
     const exact=call();assert.equal(exact.status,0,exact.stderr);
+    const agents=join(root,'AGENTS.md');writeFileSync(agents,'x'.repeat(32*1024));
+    assert.equal(call().status,0,'AGENTS.md may fill what Codex reads');
+    writeFileSync(agents,'x'.repeat(32*1024+1));const unread=call();
+    assert.equal(unread.status,1);assert.match(unread.stderr,/AGENTS\.md: 32769 bytes; bound 32768 bytes/);writeFileSync(agents,'rules\n');
     const subject=join(root,"tests/programs/pending");mkdirSync(join(subject,"src"),{recursive:true});
     writeFileSync(join(subject,"tsconfig.json"),'{"files":["src/main.ts"]}');
     writeFileSync(join(subject,"src/main.ts"),"export function work(n:number):number{return n;}\n");

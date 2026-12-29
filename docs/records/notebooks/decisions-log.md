@@ -7019,3 +7019,15 @@ start in one second on 10 GiB of room and be ended by the kernel. A narrowed ste
 which held up to 9.5 GB, had been forecast from the full check's whole
 runs at 17.8 GB.
 [Record](admission-own-run-20261229.md) [Workflow](../../workflow.md#decisions)
+
+## AGENTS.md stays within what Codex reads (12-29)
+
+For #1866 the coordinator, under the owner's approval of direct workflow
+changes, bounded `AGENTS.md` at 32,768 bytes. Codex loads that much by
+default and drops the rest without a word: at 36,648 bytes a session lost the end
+of "The machine", which holds the measurement CPUs, core dumps, benchmarks and
+"never edit a running gate script". Signalbox's own Codex workers have had a
+higher limit since that morning; a Codex started any other way has not. The machine's safety rules now come before
+landing, the mechanisms moved to the workflow page, and the `records` step
+refuses a longer file.
+[Workflow](../../workflow.md#decisions)

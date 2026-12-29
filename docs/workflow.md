@@ -109,9 +109,10 @@ follows; this page is the why and the whole picture.
   it is blocked. The landing check supplies the landing verdict.
 - **TypeScript record proof before submission.** For a task change that owes
   any TypeScript record step, the worker supplies the admitted pin run
-  described in [AGENTS.md](../AGENTS.md) to the task reviewer.
-- **A proof follows its inputs, not the commit:** [AGENTS.md](../AGENTS.md),
-  "Proofs carry across unchanged inputs".
+  described in [Proofs before submission](#proofs-before-submission) to the
+  task reviewer.
+- **A proof follows its inputs, not the commit:**
+  [Proofs that carry](#proofs-that-carry).
 - **Review asks once.** The first review lists every finding, ranked, each
   marked blocking or non-blocking. Blocking is a correctness defect (a wrong
   answer, crash, hang, unsound deletion or data loss), a broken AGENTS.md
@@ -486,18 +487,81 @@ marked `landing`, so a commit asked for is always found.
 **No per-landing approval.** A green landing check lands. Before queueing,
 the coordinator reviews diffs that touch the compiler's core, the gate or
 the landing tools. The task reviewer verifies the worker's TypeScript record
-proof for any task submission that owes a TypeScript record step. The
-reviewer checks that the run was made from a clean checkout of the submitted
-commit, or of the earlier commit it carries from, and that the clean pin's
-provenance names that commit and matches the run's compiler digest. The
-reviewer requires PASS for `typescript-oracles`, `typescript-c`,
-`typescript-llvm` and `typescript-jvm`, and zero `CHANGED` and zero
-`REGRESSED` in each backend log. The full check submits its automatic
-record updates through the [Records workflow](#records).
+proof ([below](#proofs-before-submission)) for any task submission that owes
+one. The full check submits its automatic record updates through the
+[Records workflow](#records).
 
 **Outside contributions land the same way.** Pull requests from other agents
 (test families, benchmark ports) pass the same landing check; their records
 are written by the full check.
+
+### The gate's environment
+
+Every step of the landing check, `pinned.sh` and the full check runs in one
+canonical environment (`tooling/gate/canonical-environment.ts`): host tools
+passed by name; locale, time zone and node options fixed; and a temporary
+directory inside the run. The landing check refuses a verdict-policy variable
+its caller's shell sets (a parallelism cap, a floor, a step selector,
+`NTS_BIN`), naming it. `pinned.sh` accepts one and marks the run a recorded
+experiment, which can never serve as landing evidence. Standing policy, such as
+the accepted on-device skip and the platforms that may stay unrun, lives in
+`tooling/gate/verdict-policy.ts`, so a launcher never has to remember it.
+
+### Proofs before submission
+
+[AGENTS.md](../AGENTS.md) says which changes owe which proof. These are the
+details.
+
+**The five test262 records** are `language`, `builtins`, `annexb`, `staging` and
+`harness` under `results/test262/c/`, held by the full check's `test262-cases`,
+`test262-builtins-cases` and `test262-rest-cases` steps. Each is run against a
+pin with `tooling/census/conformance262.ts --under <dir> --recorded <tsv>`,
+under the key `test262-records`. They take minutes.
+
+**The TypeScript record proof** runs `typescript-c`, `typescript-llvm` and
+`typescript-jvm` with their shared `typescript-oracles` prerequisite, from a
+clean pool tree at the submitted commit, against that commit's pin. The run is
+an `NTS_BIN` experiment: it is the worker's proof and never landing evidence.
+Before accepting the change, the task reviewer checks that:
+
+- the run's `summary.json` names the submitted commit, or the commit the proof
+  carries from, in `identities.commit`, and zero in `identities.dirty`;
+- the pin's `provenance.json` has the same `sha`, `clean: true`,
+  `applied: null`, and a `binary_sha256` equal to the run's
+  `identities.nts.sha256`;
+- all four steps report PASS in `summary.json`, and each backend's log shows
+  zero `CHANGED` and zero `REGRESSED`.
+
+#### Proofs that carry
+
+A proof run at an earlier commit A of the same task stands for the submitted
+commit B when `git diff --name-only A B` lists none of that proof's inputs.
+
+- **What the compiler proofs read.** The TypeScript records, the five test262
+  records, hir-compare, native or instance counts and `inner.ts` read every path
+  except `docs/` and the Markdown files at the root: the compiler, the runtime,
+  every Rust crate and Cargo file, `tests/`, `benchmarks/`, `results/`,
+  `third_party/`, `build/`, the toolchain pins and root configuration, and their
+  drivers' modules all over `tooling/`. The test is
+  `git diff --name-only A B -- . ':(exclude)docs' ':(exclude,glob)*.md'`
+  printing nothing.
+- **What some may also exclude.** By their drivers' declared reads, the
+  TypeScript and test262 records do not read the crates' own test directories,
+  `tests/memory`, `tests/outcomes`, `tests/refusals` (which owe their own
+  focused run) or the native-count records. Add to that test
+  `':(exclude,glob)compiler/*/tests/**'
+  ':(exclude,glob)compiler/codegen/*/tests/**' ':(exclude,glob)runtime/*/tests/**'
+  ':(exclude)tests/memory' ':(exclude)tests/outcomes' ':(exclude)tests/refusals'
+  ':(exclude,glob)tooling/records/native-count*'`. Native or instance counts may
+  add all but the last.
+- **Counts by group** also read `docs/foundations/`, where each group's rows are
+  declared: `git diff --name-only A B -- docs/foundations` prints nothing too.
+- **The `third_party/` corpora that no commit carries** (test262, the TypeScript
+  suite) are inputs: a proof carries only while `~/Projects/nts` supplies the
+  same checkouts it ran against.
+
+A carried run and pin keep their own identities (`sha` A, `clean: true`): the
+reviewer's checks read A where they read the submitted commit.
 
 ## After landing: the full check
 
@@ -1513,6 +1577,25 @@ The shared source audit rejects direct Cargo test calls in other tooling,
 including shell calls; isolated cache-pruning controls are classified separately
 because they manufacture obsolete artifacts intentionally.
 
+**Integration cases share a harness.** Cargo's automatic test discovery is
+disabled. Each crate declares one `tests/integration.rs`, and core one
+`tests/integration_<topic>.rs` a topic, whose `#[path]` modules are the case
+files: a binary per file links the whole compiler again for each, and one
+harness for all of core makes a single-test edit expensive.
+`tooling/gate/test-layout.ts` rejects an omitted case, a duplicate and a new
+per-file target, and its compiled inventory comparison proves a layout change
+keeps every test and its multiplicity. It also rejects a resource named by
+process ID, which merged cases would share, and a direct filtered self-spawn,
+which silently runs zero tests once its test gains a module prefix:
+`compiler/test-support/scratch.rs` and `self_test.rs` own both.
+
+**What `inner.ts` adds.** It runs `clang-format --style=file --dry-run -Werror`
+on edited `runtime/c` files, runs every selected binary past a failing one, and
+gives each its own scratch. Without `--no-agree` it also runs agree on C, LLVM
+and the JVM against main's pinned compiler. The inner loop and the landing check
+build the compiler they drive in `nts-dev`; the full gate drives
+`target/release/nts`, and compiler pins and benchmarks stay in `release`.
+
 ## The machine
 
 Every `.ts` and `.mjs` module under `tooling/` belongs to the single strict
@@ -2314,6 +2397,12 @@ the tooling strict checker owns the source's type checking.
   improvements and refuses rises); a fixture environment copy is forbidden regardless of
   that count. Raw `systemd-run`, `systemctl` and `busctl` launches have a
   per-file count held to accepted main, including calls in generated commands.
+  The audit also ratchets the forms by which a test's verdict comes to depend
+  on the machine: the live date (`new Date()`), a wall bound other than
+  `TEST_HANG_MS`, and a `{kind:'live'}` observation. They are kept in
+  `tooling/gate/test-live-debt.json`, which only shrinks. A kernel wiring
+  control opts in by name in `KERNEL_WIRING_TESTS`
+  (`tooling/gate/test-host-owners.ts`).
   Test entry workers start with a complete synthetic
   resource packet. Poisoned launcher inputs pass through the allowlist before
   grants enter the worker; canonical execution flags keep their identity. Child environments must
@@ -2541,8 +2630,9 @@ the tooling strict checker owns the source's type checking.
     if the machine is still short; with only a landing's jobs and
     measurements holding the memory it stops nothing. An evicted job waits
     again in its first place and starts by the same rule as every job; after
-    two evictions it is not evicted again. No job waits for its whole
-    forecast.
+    two evictions it is not evicted again until it ends. A landing's work, a
+    measurement under the CPU lock, a nested job and a gate or full-check run
+    that no `admit.ts` started are never evicted. No job waits for its whole forecast.
   - A started job is registered in the line's `started/` folder until it
     ends; a dead owner's entry is dropped. The start is decided again under
     the line's lock, and the job's entry is written before its waiter leaves
@@ -2707,6 +2797,11 @@ the tooling strict checker owns the source's type checking.
     A second such kill is recorded and ends with the command's status, as
     does a kill at its own limit. `admit.ts --status` shows the last day's
     retries.
+  - The line's log gives every `admit.ts` run's time (`job-run`).
+  - A scoped `admitJob` owner calls `release()` and awaits `closed` before
+    removing anything its sampler or reporter can use, so a late diagnostic
+    never writes into a removed directory. Process-lifetime jobs drain at
+    `beforeExit`.
   - `admit.ts` itself waits and watches for hours, so it runs lean
     (`lean-process.ts`): started without them, it replaces itself, keeping
     its pid, with Node's compile cache (the canonical environment's, unless
@@ -2761,9 +2856,33 @@ the tooling strict checker owns the source's type checking.
     the most it held since the event before (`summary.json`'s
     `memory.timeline`, sampled on the run peak's basis). It is the evidence
     for joint peaks by run phase, which no per-step peak gives.
-- **CPUs 4 and 5 stay reserved for measurement;** heavy work runs at low
-  priority; a process is stopped by its systemd unit, never by a PID found
-  in `ps`.
+- **Heavy work yields the CPU by its rank's weight,** which `admit.ts` gives its
+  slice, so it needs no `nice`. A process is stopped by its systemd unit, never
+  by a PID found in `ps`.
+
+### The measurement CPUs
+
+CPUs 4 and 5 are the hyperthread siblings of one physical P-core, reserved for
+measurement. Everything else excludes both.
+
+- The system and user systemd managers default to the other CPUs
+  (`CPUAffinity=0-3 6-31` in
+  `/etc/systemd/{system,user}.conf.d/30-nts-measure-cpus.conf`), so a unit
+  inherits the exclusion. `daemon-reload` applies a change; `daemon-reexec` does
+  not. The landing and full checks run in units that inherit this default.
+- The default does not cover a process started before the managers took it, or
+  one that widens its own mask. Such a process sets `taskset` inside its
+  command. `pinned.sh` applies the exclusion without widening the affinity it
+  inherits.
+- A user scope with `AllowedCPUs` enforces a kernel ceiling when cpuset is
+  delegated and a widening probe proves it. Otherwise the log says
+  `best-effort`: a library such as Mesa can widen a taskset mask.
+- `with-lock.sh` waits only for CPUs 4–5 to be quiet, and waiting, for them or
+  for memory, holds neither. It keeps the job's arrival order within the line's
+  ranks, and what the command starts runs inside its job.
+- systemd-coredump follows no mask, so a run that crashes programs on purpose
+  disables core dumps (`ulimit -c 0`, or `LimitCORE=0` for a unit): enough dumps
+  keep CPU 5 busy and no measurement can start.
 
 ## Node
 
@@ -2775,6 +2894,11 @@ snapshot before running the first, holding about 17 GB of disk at once) is
 the first node task.
 
 ## Decisions
+
+- **AGENTS.md holds the rules, and this page their detail.** By default Codex
+  reads only the first 32 KiB of AGENTS.md, so the `records` step bounds it there, and the
+  machine's safety rules come before landing.
+  [Decision record](records/notebooks/decisions-log.md#agentsmd-stays-within-what-codex-reads-12-29)
 
 - **One coarse table chooses a landing's steps.** Code runs every Rust test
   target, a tooling change its folder's and its importers' tests, and an
@@ -3620,9 +3744,10 @@ death; an absent timestamp remains explicit after forced termination.
   No job spans both, and the shell never passes the build's job to the gate. Preparation rusage starts
   after admission, so its duration excludes time waiting for memory
   ([log](records/notebooks/decisions-log.md#pinned-preparation-owns-only-its-build-11-13)).
-- **Proof jobs have stable history keys**: `hir-compare`, `perf-count` and
-  `test262-records` name the prepared-HIR corpus comparison, instruction
-  counts and five test262 records. Issue numbers belong in labels and logs,
+- **Proof jobs have stable history keys**: `hir-compare`, `perf-count`,
+  `test262-records` and `typescript-records` name the prepared-HIR corpus
+  comparison, instruction counts, the five test262 records and the TypeScript
+  record proof. Issue numbers belong in labels and logs,
   so a fresh task can use the warm tree's observations
   ([log](records/notebooks/decisions-log.md#unmeasured-jobs-use-live-accounting-11-10)).
   `tooling/conformance/refusal-diff.ts` starts each project as its own
