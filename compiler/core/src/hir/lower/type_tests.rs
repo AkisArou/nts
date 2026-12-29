@@ -14,7 +14,7 @@ use super::{
 /// A `this:` type is where the body reads its object, so every object laid
 /// out there passes: a literal and a class that shares its shape with no
 /// other answer with the shape's descriptor, and each class with an identity
-/// of its own (`Program::distinct_identities`) with its own. Lowering named
+/// of its own (`LayoutClasses::distinct`) with its own. Lowering named
 /// the type and the classes under it; which other types share their layouts
 /// is settled only after `canonicalize_objects`. Before this, `new Box()`
 /// given to a `function (this: Valued)` stopped by name wherever a second
@@ -22,7 +22,8 @@ use super::{
 /// (`tests/programs/a-function-that-reads-its-own-this`).
 pub(super) fn expand_layout_tests(program: &mut Program) {
     let index = crate::hir::fields::LayoutIndex::build(program);
-    let mut widened: rustc_hash::FxHashMap<TypeId, Vec<TypeId>> = rustc_hash::FxHashMap::default();
+    let mut widened = rustc_hash::FxHashMap::default();
+    let identities = std::cell::OnceCell::new();
     for op in program.funcs.iter().flat_map(|func| &func.values) {
         let OpKind::InstanceOf {
             classes,
@@ -32,35 +33,34 @@ pub(super) fn expand_layout_tests(program: &mut Program) {
         else {
             continue;
         };
-        for class in classes {
-            if widened.contains_key(class) {
-                continue;
-            }
-            let Some(at) = index.of_class(*class) else {
-                continue;
-            };
-            let layout = &program.layouts[at];
-            // One type per descriptor: each identity's own, and one plain
-            // record for the shape's.
-            let mut sharing: Vec<TypeId> = program
-                .distinct_identities(layout)
-                .iter()
-                .filter_map(|identity| {
-                    identity
+        for at in classes.iter().filter_map(|ty| index.of_class(*ty)) {
+            widened.entry(at).or_insert_with(|| {
+                let layout = &program.layouts[at];
+                let present: rustc_hash::FxHashSet<_> = layout.types.iter().copied().collect();
+                let identities = identities.get_or_init(|| crate::hir::ClassLayouts::new(program));
+                // One type per descriptor: each identity's own, and one plain
+                // record for the shape's.
+                let mut sharing: Vec<TypeId> = identities
+                    .at(layout)
+                    .distinct()
+                    .iter()
+                    .filter_map(|identity| {
+                        identity
+                            .types
+                            .iter()
+                            .copied()
+                            .find(|ty| present.contains(ty))
+                    })
+                    .collect();
+                sharing.extend(
+                    layout
                         .types
                         .iter()
                         .copied()
-                        .find(|ty| layout.types.contains(ty))
-                })
-                .collect();
-            sharing.extend(
-                layout
-                    .types
-                    .iter()
-                    .copied()
-                    .find(|ty| program.plain_records.contains(ty)),
-            );
-            widened.insert(*class, sharing);
+                        .find(|ty| program.plain_records.contains(ty)),
+                );
+                sharing
+            });
         }
     }
     if widened.is_empty() {
@@ -77,7 +77,7 @@ pub(super) fn expand_layout_tests(program: &mut Program) {
         };
         let more: Vec<TypeId> = classes
             .iter()
-            .filter_map(|class| widened.get(class))
+            .filter_map(|class| widened.get(&index.of_class(*class)?))
             .flatten()
             .copied()
             .collect();
@@ -148,12 +148,14 @@ fn leave_shared_keys_to_presence(program: &mut Program) {
     let index = crate::hir::fields::LayoutIndex::build(program);
     // An object's descriptor: its layout's, or its class's where that has one
     // of its own.
+    let identities = std::cell::OnceCell::new();
     let descriptor = |ty: TypeId| {
         let at = index.of_class(ty)?;
-        let class = program
-            .distinct_identities(&program.layouts[at])
-            .iter()
-            .position(|class| class.types.contains(&ty));
+        let identities = identities.get_or_init(|| crate::hir::ClassLayouts::new(program));
+        let class = identities
+            .at(&program.layouts[at])
+            .distinct_for(ty)
+            .map(|class| class.symbol);
         Some((at, class))
     };
     let mut kept: Vec<Vec<TypeId>> = Vec::new();

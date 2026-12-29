@@ -106,6 +106,7 @@ pub(super) fn decide(
     let mut printed = BTreeMap::new();
     let mut classes: BTreeMap<String, BTreeMap<u32, Printed>> = BTreeMap::new();
     let mut written = Vec::new();
+    let identities = crate::hir::ClassLayouts::new(program);
     for layout in &program.layouts {
         // The error rule is one function per layout, written the first time an
         // answer names it; a layout whose fields do not carry it refuses.
@@ -136,7 +137,7 @@ pub(super) fn decide(
         // Each class sharing the layout prints as its own types agree, which
         // the layout's entry -- the agreement of every type -- cannot say
         // when two classes of one shape print differently.
-        for class in program.distinct_identities(layout) {
+        for class in identities.at(layout).distinct() {
             let own: Vec<TypeId> = layout
                 .types
                 .iter()
@@ -551,13 +552,11 @@ pub(super) fn devirtualize(
     // layout with others (`Program::printing`), found once: `direct_form`
     // asks it for every conversion while the bodies are being rewritten.
     let mut by_type: BTreeMap<TypeId, (usize, Printed)> = BTreeMap::new();
+    let identities = crate::hir::ClassLayouts::new(program);
     for (at, layout) in program.layouts.iter().enumerate() {
-        let classes = program.distinct_identities(layout);
+        let classes = identities.at(layout);
         for ty in &layout.types {
-            let class = classes
-                .iter()
-                .copied()
-                .find(|class| class.types.contains(ty));
+            let class = classes.distinct_for(*ty);
             if let Some(answer) = program.printing(layout, class) {
                 by_type.insert(*ty, (at, answer.clone()));
             }

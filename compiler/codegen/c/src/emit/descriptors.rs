@@ -878,16 +878,11 @@ pub(super) fn emit_layout_descriptors(
 ///
 /// Used by both the definition and every reference, so the two cannot drift.
 pub(super) fn identity_suffix(
-    sharing: &[&nts_core::hir::ClassIdentity],
+    sharing: &nts_core::hir::LayoutClasses<'_>,
     class: &nts_core::hir::ClassIdentity,
 ) -> String {
     let spelling = c_identifier(&class.name);
-    if sharing
-        .iter()
-        .filter(|other| other.name == class.name)
-        .count()
-        > 1
-    {
+    if sharing.shares_name(class) {
         return format!("{spelling}_{}", class.symbol);
     }
     spelling
@@ -907,15 +902,9 @@ pub(super) fn descriptor_for(
     ty: Option<nts_core::hir::ClassId>,
 ) -> String {
     let shape = object_type_name(layout);
-    let sharing = program.distinct_identities(layout);
-    if sharing.is_empty() {
-        return format!("__nts_desc_{shape}");
-    }
-    let Some(ty) = ty else {
-        return format!("__nts_desc_{shape}");
-    };
-    match sharing.iter().find(|class| class.types.contains(&ty)) {
-        Some(class) => format!("__nts_desc_{shape}__{}", identity_suffix(&sharing, class)),
+    let sharing = program.identities.at(layout);
+    match ty.and_then(|ty| sharing.distinct_for(ty)) {
+        Some(class) => format!("__nts_desc_{shape}__{}", identity_suffix(sharing, class)),
         // A type in a shared layout that is not one of the classes -- an
         // interface or a literal's anonymous type. It has no identity of its
         // own and the shape's descriptor is the honest answer.

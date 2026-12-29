@@ -59,9 +59,16 @@ impl<'p> Reached<'p> {
         );
         let roots = reachable::root_names(program, roots);
         let layouts = LayoutIndex::build(program);
+        let identities = nts_core::hir::ClassLayouts::new(program);
         let stores = GlobalStores::after_counting(program);
         loop {
-            let reach = walk(program, projection, &roots, &layouts, &bodies);
+            let reach = walk(
+                program,
+                projection,
+                &roots,
+                (&layouts, &identities),
+                &bodies,
+            );
             let mut at = 0;
             bodies.retain(|_| {
                 let keep = reach.bodies.contains(&at);
@@ -108,7 +115,7 @@ fn walk<'p>(
     program: &'p Program,
     projection: &impl Projection<'p>,
     roots: &[&str],
-    layouts: &LayoutIndex,
+    (layouts, identities): (&LayoutIndex, &nts_core::hir::ClassLayouts<'_>),
     bodies: &[Cow<'p, Func>],
 ) -> Walk {
     let names: FxHashMap<&str, usize> = bodies
@@ -125,17 +132,19 @@ fn walk<'p>(
         if !walk.classes.insert(class) {
             return;
         }
-        if let Some(at) = layouts.of_class(class)
-            && walk.layouts.insert(at)
-        {
-            let layout = &program.layouts[at];
+        let Some(at) = layouts.of_class(class) else {
+            return;
+        };
+        let layout = &program.layouts[at];
+        if walk.layouts.insert(at) {
             for name in projection.row_targets(layout) {
                 follow(walk, name);
             }
         }
         // A shape and a source class sharing it can print differently. Each
         // descriptor names the printer for the identity it represents.
-        if let Some(nts_core::hir::Printed::By(name)) = program.printing_of_type(class) {
+        let identity = identities.at(layout).distinct_for(class);
+        if let Some(nts_core::hir::Printed::By(name)) = program.printing(layout, identity) {
             follow(walk, name);
         }
     };

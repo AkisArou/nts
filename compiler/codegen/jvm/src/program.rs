@@ -22,6 +22,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 #[derive(Debug)]
 pub struct JvmProgram<'a> {
     program: &'a Program,
+    pub(crate) identities: nts_core::hir::ClassLayouts<'a>,
     pub(crate) arrays: ArrayGrowthFacts,
     array_signatures: Vec<ArraySignature>,
     array_fields: FxHashMap<(usize, usize), ArrayGrowth>,
@@ -262,6 +263,7 @@ impl<'a> JvmProgram<'a> {
         let implementation_names = crate::entry::implementation_names(program, &published);
         let mut facts = Self {
             program,
+            identities: nts_core::hir::ClassLayouts::new(program),
             arrays: ArrayGrowthFacts::default(),
             array_signatures: Vec::new(),
             array_fields: FxHashMap::default(),

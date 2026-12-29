@@ -42,6 +42,7 @@ pub(super) enum HelperName {
 /// escape; HIR/diagnostics retain their original source names.
 pub(super) struct Emission<'a> {
     pub(super) source: &'a Program,
+    pub(super) identities: nts_core::hir::ClassLayouts<'a>,
     pub(super) dispatch_abi: dispatch_abi::Plan<'a>,
     pub(super) source_symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     helper_names: [String; 8],
@@ -67,6 +68,7 @@ impl<'a> Emission<'a> {
         .map(|label| format!("__nts_{label}"));
         Self {
             source: plan.program(),
+            identities: nts_core::hir::ClassLayouts::new(plan.program()),
             dispatch_abi: plan.clone(),
             source_symbols: std::rc::Rc::clone(&plan.source_symbols),
             helper_names,

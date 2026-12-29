@@ -8,7 +8,9 @@
 //! these, and both spell them here, so the list cannot drift between C, LLVM
 //! and the wrapper that links against either.
 
-use nts_core::hir::{Layout, Program, PublishedClass};
+use nts_core::hir::{
+    ClassLayouts, Layout, LayoutClasses, Program, PublishedClass, fields::LayoutIndex,
+};
 use nts_diagnostics::{Diagnostic, Location};
 
 /// The physical C type spelling shared by the program and its addon wrappers.
@@ -47,9 +49,18 @@ pub fn class_instance_name(
     layout: &Layout,
     class: PublishedClass<'_>,
 ) -> String {
+    let identities = ClassLayouts::new(program);
+    instance_name(layout, class, identities.at(layout))
+}
+
+fn instance_name(
+    layout: &Layout,
+    class: PublishedClass<'_>,
+    identities: &LayoutClasses<'_>,
+) -> String {
     let physical = object_type_name(layout);
-    if program
-        .classes_laid_out_as(layout)
+    if identities
+        .declared()
         .first()
         .is_some_and(|first| first.symbol == class.identity.symbol)
     {
@@ -84,17 +95,21 @@ impl ConstructionEntry<'_> {
 /// layer leaves the class out for the same reason.
 #[must_use]
 pub fn construction_entries(program: &Program) -> Vec<ConstructionEntry<'_>> {
-    program
-        .published_classes()
+    let published = program.published_classes();
+    let mut published = published.peekable();
+    if published.peek().is_none() {
+        return Vec::new();
+    }
+    let layouts = LayoutIndex::build(program);
+    let identities = ClassLayouts::new(program);
+    published
         .filter_map(|class| {
-            let layout = program
-                .layouts
-                .iter()
-                .position(|layout| layout.types.contains(&class.receiver))?;
+            let at = layouts.of_class(class.receiver)?;
+            let layout = &program.layouts[at];
             Some(ConstructionEntry {
-                instance: class_instance_name(program, &program.layouts[layout], class),
+                instance: instance_name(layout, class, identities.at(layout)),
                 class,
-                layout,
+                layout: at,
             })
         })
         .collect()

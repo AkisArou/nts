@@ -196,6 +196,7 @@ impl Platform {
 
 struct Emission<'a> {
     source: &'a Program,
+    identities: nts_core::hir::ClassLayouts<'a>,
     callback_abi: nts_codegen_common::callback_abi::Callbacks<'a>,
     entry_parameters: nts_codegen_common::entry_parameters::EntryParameters<'a>,
     source_symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
@@ -224,6 +225,7 @@ impl<'program> Emission<'program> {
         let typed = nts_codegen_common::release::TypedReleases::plan(source, &cycle_graph);
         Self {
             source,
+            identities: nts_core::hir::ClassLayouts::new(source),
             callback_abi: nts_codegen_common::callback_abi::Callbacks::new(source),
             entry_parameters: nts_codegen_common::entry_parameters::EntryParameters::new(source),
             source_symbols,
@@ -1374,19 +1376,16 @@ fn to_string_slot(
 
 fn class_descriptors(
     out: &mut String,
-    program: &Program,
+    program: &Emission<'_>,
     layout: &nts_core::hir::Layout,
     tag: &str,
     body: (&str, DescriptorTail<'_>),
 ) {
     let (head, tail) = body;
-    let sharing = program.distinct_identities(layout);
-    if sharing.is_empty() {
-        return;
-    }
+    let sharing = program.identities.at(layout);
     // Each class its own tail, which carries how it prints.
-    for class in &sharing {
-        let spelling = format!("{tag}__{}", identity_suffix(&sharing, class));
+    for class in sharing.distinct() {
+        let spelling = format!("{tag}__{}", identity_suffix(sharing, class));
         name_constant(out, &spelling, &class.name);
         let _ = writeln!(
             out,
@@ -1706,12 +1705,13 @@ fn typed_releases(
         let _ = writeln!(text, "  %descriptor = load ptr, ptr %object");
         // Every descriptor an object of this layout can carry: the shape's,
         // and one per class sharing it (`class_descriptors`).
-        let sharing = program.distinct_identities(layout);
+        let sharing = program.identities.at(layout);
         let mut symbols = vec![format!("@nts_desc_{tag}")];
         symbols.extend(
             sharing
+                .distinct()
                 .iter()
-                .map(|class| format!("@nts_desc_{tag}__{}", identity_suffix(&sharing, class))),
+                .map(|class| format!("@nts_desc_{tag}__{}", identity_suffix(sharing, class))),
         );
         let mut mine = String::from("false");
         for (index, symbol) in symbols.iter().enumerate() {
@@ -4167,16 +4167,11 @@ fn instance_of(
 /// One class's spelling within its shape, with the symbol where two classes of
 /// one name share a layout.
 fn identity_suffix(
-    sharing: &[&nts_core::hir::ClassIdentity],
+    sharing: &nts_core::hir::LayoutClasses<'_>,
     class: &nts_core::hir::ClassIdentity,
 ) -> String {
     let spelling = nts_codegen_common::symbols::ascii_identifier(&class.name);
-    if sharing
-        .iter()
-        .filter(|other| other.name == class.name)
-        .count()
-        > 1
-    {
+    if sharing.shares_name(class) {
         return format!("{spelling}_{}", class.symbol);
     }
     spelling
@@ -4195,13 +4190,9 @@ fn descriptor_for(
     ty: Option<nts_core::hir::ClassId>,
 ) -> String {
     let shape = descriptor_name(layout);
-    let sharing = program.distinct_identities(layout);
-    if sharing.is_empty() {
-        return shape;
-    }
-    let Some(ty) = ty else { return shape };
-    match sharing.iter().find(|class| class.types.contains(&ty)) {
-        Some(class) => format!("{shape}__{}", identity_suffix(&sharing, class)),
+    let sharing = program.identities.at(layout);
+    match ty.and_then(|ty| sharing.distinct_for(ty)) {
+        Some(class) => format!("{shape}__{}", identity_suffix(sharing, class)),
         None => shape,
     }
 }

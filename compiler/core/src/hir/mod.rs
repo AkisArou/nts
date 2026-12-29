@@ -34,6 +34,8 @@ mod boxing;
 pub mod builtin;
 pub mod cfg;
 pub mod claims;
+mod class_layouts;
+pub use class_layouts::{ClassLayouts, LayoutClasses};
 mod class_sets;
 pub mod cold_regions;
 mod view_classes;
@@ -1436,7 +1438,7 @@ pub enum ClassTest {
     /// object at a type's storage -- a `function`'s `this:` -- which every
     /// object laid out there passes, whatever its identity. Two classes of one
     /// shape, or a literal typed as a class, each have a descriptor of their
-    /// own (`Program::distinct_identities`), so a test naming one shape's
+    /// own (`LayoutClasses::distinct`), so a test naming one shape's
     /// descriptor stopped the others.
     Layout,
     /// Types whose every value has a key that a value of one of `lacking` may
@@ -3649,7 +3651,7 @@ pub struct Program {
     /// first.
     pub printed: std::collections::BTreeMap<String, Printed>,
     /// How an instance of each class prints, by layout name and then class
-    /// symbol, for the classes [`Self::distinct_identities`] separates.
+    /// symbol, for the classes [`LayoutClasses::distinct`] separates.
     ///
     /// **Two classes of one field shape share a layout and do not share how
     /// they print.** `class Celsius { degrees }` and `class Fahrenheit {
@@ -3885,7 +3887,7 @@ pub struct Program {
     /// Object types allocated in a class's layout without being the class: an
     /// object literal typed by a field-only class, or by an interface whose
     /// shape a class shares. Not instances of it, so where one is allocated the
-    /// class needs an identity of its own (see [`Program::distinct_identities`]).
+    /// class needs an identity of its own (see [`LayoutClasses::distinct`]).
     pub plain_records: std::collections::BTreeSet<TypeId>,
     /// Semantic interface declarations over the layouts' shared storage.
     /// Neither layout merging nor backend field naming decides this identity.
@@ -4285,45 +4287,8 @@ impl Program {
         })
     }
 
-    /// The classes of `layout` that need an identity of their own -- a C
-    /// descriptor, a JVM class -- for `instanceof` and its reported name:
-    /// every class sharing the layout where two or more do, or its one class
-    /// where a plain object is allocated in it too ([`Program::plain_records`])
-    /// or where another type shares the layout -- a private class laid out as
-    /// the interface it implements, whose layout is that interface's. Even a
-    /// private class must report its declared name when thrown. Empty where
-    /// the layout's own identity and name answer for its one class.
-    ///
-    /// **Another type, not another name.** A generic class's instance is laid
-    /// out as `OutgoingMessage<12346>`, a name its class `OutgoingMessage` never
-    /// matches, and asked by name every specialised class split off an
-    /// identity it did not need: in every backend an extra descriptor, and on
-    /// the JVM an identity subclass that `runtime/node/http`'s virtual calls
-    /// then named as their owner over a receiver typed by the base, which the
-    /// verifier rejects.
-    ///
-    /// One per declaration: a class laid out through two paths carries one
-    /// symbol in two entries, and two of them would be one constant defined
-    /// twice. The one derivation every backend asks, so they cannot disagree
-    /// about which objects answer to which class.
-    #[must_use]
-    pub fn distinct_identities(&self, layout: &Layout) -> Vec<&ClassIdentity> {
-        let found = self.classes_laid_out_as(layout);
-        let plain = layout
-            .types
-            .iter()
-            .any(|ty| self.plain_records.contains(ty));
-        let shared =
-            |class: &ClassIdentity| layout.types.iter().any(|ty| !class.types.contains(ty));
-        if found.len() >= 2 || (found.len() == 1 && (plain || shared(found[0]))) {
-            found
-        } else {
-            Vec::new()
-        }
-    }
-
     /// How an object of `layout` prints: as an instance of `class`, one of
-    /// [`Self::distinct_identities`], or by the layout's own entry -- what a
+    /// [`LayoutClasses::distinct`], or by the layout's own entry -- what a
     /// plain record or an interface-typed object of the shape prints by. The
     /// one question a backend asks about printing, so the per-class and
     /// per-layout tables cannot be read two ways.
@@ -4336,21 +4301,6 @@ impl Program {
                     .and_then(|classes| classes.get(&class.symbol))
             })
             .or_else(|| self.printed.get(&layout.name))
-    }
-
-    /// How a value of the schema type `ty` prints, through its layout and,
-    /// where it shares that layout with other classes, its class.
-    #[must_use]
-    pub fn printing_of_type(&self, ty: TypeId) -> Option<&Printed> {
-        let layout = self
-            .layouts
-            .iter()
-            .find(|layout| layout.types.contains(&ty))?;
-        let class = self
-            .distinct_identities(layout)
-            .into_iter()
-            .find(|class| class.types.contains(&ty));
-        self.printing(layout, class)
     }
 
     /// Every function some descriptor prints by, in either table: what
@@ -4406,44 +4356,9 @@ impl Program {
             })
             .flat_map(identity_uses)
             .collect();
-        self.uses_layout_identity_among(layout, &used)
-    }
-
-    /// [`Program::uses_layout_identity`], asked of the types the operations a
-    /// backend emits use by identity ([`identity_uses`]): a backend that
-    /// declines a body emits none of its allocations or tests.
-    #[must_use]
-    pub fn uses_layout_identity_among(
-        &self,
-        layout: &Layout,
-        used: &rustc_hash::FxHashSet<TypeId>,
-    ) -> bool {
-        let classes = self.distinct_identities(layout);
-        if classes.is_empty() {
-            return true;
-        }
-        layout
-            .types
-            .iter()
-            .any(|ty| used.contains(ty) && !classes.iter().any(|class| class.types.contains(ty)))
-    }
-
-    /// Every class laid out as `layout`, one per declaration, in declaration
-    /// order. A backend whose spelling of a layout lets other objects answer
-    /// to it -- the JVM's interface, which every implementer is an instance
-    /// of -- gives each of these an identity, not only
-    /// [`Program::distinct_identities`]'.
-    #[must_use]
-    pub fn classes_laid_out_as(&self, layout: &Layout) -> Vec<&ClassIdentity> {
-        let mut found: Vec<&ClassIdentity> = Vec::new();
-        for class in &self.classes {
-            if class.types.iter().any(|ty| layout.types.contains(ty))
-                && !found.iter().any(|known| known.symbol == class.symbol)
-            {
-                found.push(class);
-            }
-        }
-        found
+        ClassLayouts::new(self)
+            .at(layout)
+            .uses_layout_identity(layout, &used)
     }
 
     /// Whether a global's value is settled once and never moves again.

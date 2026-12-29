@@ -510,6 +510,7 @@ pub(super) fn collect_class_identities(program: &mut Program, snapshot: &Semanti
     let mut sources = rustc_hash::FxHashMap::default();
     for layout in &program.layouts {
         let mut here: Vec<crate::hir::ClassIdentity> = Vec::new();
+        let mut declared = rustc_hash::FxHashMap::<u32, usize>::default();
         for ty in &layout.types {
             let identity = match (class_symbol(snapshot, *ty), provided.get(ty)) {
                 (Some(symbol), _) => {
@@ -531,12 +532,11 @@ pub(super) fn collect_class_identities(program: &mut Program, snapshot: &Semanti
                 },
                 (None, None) => continue,
             };
-            match here
-                .iter_mut()
-                .find(|class| class.symbol == identity.symbol)
-            {
-                Some(known) => known.types.push(*ty),
-                None => here.push(identity),
+            let at = *declared.entry(identity.symbol).or_insert(here.len());
+            if let Some(known) = here.get_mut(at) {
+                known.types.push(*ty);
+            } else {
+                here.push(identity);
             }
         }
         program.classes.extend(here);

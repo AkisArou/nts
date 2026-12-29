@@ -88,14 +88,14 @@ impl<'a> Demand<'a> {
             return Vec::new();
         }
         let shape = object_type_name(layout);
-        let sharing = program.distinct_identities(layout);
+        let sharing = program.identities.at(layout);
         let mut found = Vec::new();
-        if program.uses_layout_identity_among(layout, self.identities) {
+        if sharing.uses_layout_identity(layout, self.identities) {
             found.push((format!("__nts_desc_{shape}"), None));
         }
-        for class in sharing.iter().filter(|class| self.names(class)) {
+        for class in sharing.distinct().iter().filter(|class| self.names(class)) {
             found.push((
-                format!("__nts_desc_{shape}__{}", identity_suffix(&sharing, class)),
+                format!("__nts_desc_{shape}__{}", identity_suffix(sharing, class)),
                 Some(*class),
             ));
         }

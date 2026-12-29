@@ -69,7 +69,7 @@ impl FuncBuilder<'_> {
     /// passed wherever a `Point` is wanted at no cost -- and makes it an object
     /// the class's identity does not hold, which `Program::plain_records`
     /// records and every backend's `instanceof` then tells apart
-    /// (`Program::distinct_identities`). The same for a provided error class.
+    /// (`LayoutClasses::distinct`). The same for a provided error class.
     ///
     /// Not where the literal's type already has a layout of its own: two
     /// layouts claiming one type would be a dispute, not an identity.

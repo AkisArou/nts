@@ -39,8 +39,9 @@ fn shared_and_unique_layout_classes_keep_their_public_members() {
             .iter()
             .any(|ty| program.plain_records.contains(ty))
     );
-    assert_eq!(program.distinct_identities(layout).len(), 1);
-    assert_eq!(program.distinct_identities(layout)[0].name, "Solo");
+    let identities = nts_core::hir::ClassLayouts::new(&program);
+    assert_eq!(identities.at(layout).distinct().len(), 1);
+    assert_eq!(identities.at(layout).distinct()[0].name, "Solo");
     assert!(!program.uses_layout_identity(layout));
     hir::reachable::prune(&mut program, Roots::EntrySurface);
     let names: Vec<_> = program

@@ -303,17 +303,19 @@ impl Use {
     }
 }
 
-/// What a function's reads of a value are checked against: each block's
-/// immediate dominator, and how many edges enter each block.
+/// The reads and passing test edges of each value, and the block dominators.
 struct Shape {
     uses: rustc_hash::FxHashMap<ValueId, Vec<Use>>,
     dominators: Vec<Option<BlockId>>,
-    entries: Vec<usize>,
+    passed: rustc_hash::FxHashMap<ValueId, Vec<usize>>,
 }
+
+type CallSites<'a> = rustc_hash::FxHashMap<&'a str, Vec<(usize, ValueId)>>;
 
 struct Untested<'a> {
     program: &'a super::Program,
     functions: rustc_hash::FxHashMap<&'a str, usize>,
+    callers: Option<CallSites<'a>>,
     shapes: Vec<Option<Shape>>,
     refusable: Vec<rustc_hash::FxHashSet<ValueId>>,
     answers: Vec<bool>,
@@ -340,6 +342,7 @@ impl<'a> Untested<'a> {
                 .enumerate()
                 .map(|(at, func)| (func.name.as_str(), at))
                 .collect(),
+            callers: None,
             shapes: std::iter::repeat_with(|| None).take(count).collect(),
             refusable: vec![rustc_hash::FxHashSet::default(); count],
             answers: vec![false; count],
@@ -428,6 +431,7 @@ impl<'a> Untested<'a> {
             let mut uses: rustc_hash::FxHashMap<ValueId, Vec<Use>> =
                 rustc_hash::FxHashMap::default();
             let mut entries = vec![0; func.blocks.len()];
+            let mut tests = Vec::new();
             for (index, block) in func.blocks.iter().enumerate() {
                 for &id in &block.ops {
                     for operand in super::operands_of(&func.value(id).kind) {
@@ -442,12 +446,30 @@ impl<'a> Untested<'a> {
                         *entered += 1;
                     }
                 }
+                if let super::Terminator::Branch {
+                    cond, else_target, ..
+                } = block.terminator
+                    && let Some(value) = refused(func, func.value(cond))
+                {
+                    tests.push((value, else_target.0 as usize));
+                }
             }
-            let reachable = super::verify::reachable_blocks(func);
+            let mut passed = rustc_hash::FxHashMap::<_, Vec<_>>::default();
+            for (value, target) in tests {
+                if entries.get(target) == Some(&1) {
+                    passed.entry(value).or_default().push(target);
+                }
+            }
+            let dominators = if passed.is_empty() {
+                Vec::new()
+            } else {
+                let reachable = super::verify::reachable_blocks(func);
+                super::verify::dominators(func, &reachable)
+            };
             Shape {
                 uses,
-                dominators: super::verify::dominators(func, &reachable),
-                entries,
+                dominators,
+                passed,
             }
         })
     }
@@ -457,23 +479,13 @@ impl<'a> Untested<'a> {
     /// alone enters and that block's dominance, has seen a string that is not
     /// the refused one.
     fn untested_uses(&mut self, at: usize, value: ValueId) -> Vec<Use> {
-        let program = self.program;
-        let func = &program.funcs[at];
         let shape = self.shape(at);
-        let passed: Vec<usize> = func
-            .blocks
-            .iter()
-            .filter_map(|block| match &block.terminator {
-                super::Terminator::Branch {
-                    cond, else_target, ..
-                } if refused(func, func.value(*cond)) == Some(value)
-                    && shape.entries.get(else_target.0 as usize) == Some(&1) =>
-                {
-                    Some(else_target.0 as usize)
-                }
-                _ => None,
-            })
-            .collect();
+        let Some(reads) = shape.uses.get(&value) else {
+            return Vec::new();
+        };
+        let Some(passed) = shape.passed.get(&value) else {
+            return reads.clone();
+        };
         let dominated = |mut block: usize| loop {
             if passed.contains(&block) {
                 return true;
@@ -483,11 +495,8 @@ impl<'a> Untested<'a> {
                 None => return false,
             }
         };
-        shape
-            .uses
-            .get(&value)
-            .into_iter()
-            .flatten()
+        reads
+            .iter()
             .copied()
             .filter(|read| !dominated(read.block()))
             .collect()
@@ -602,19 +611,33 @@ impl<'a> Untested<'a> {
                 }
             }
         }
-        for (caller, func) in program.funcs.iter().enumerate() {
-            for &id in func.blocks.iter().flat_map(|block| &block.ops) {
-                if let OpKind::Call {
-                    callee: super::Callee::Direct(name),
-                    ..
-                } = &func.value(id).kind
-                    && name == &program.funcs[at].name
-                {
-                    self.reach(caller, id);
+        let callers = self.callers.get_or_insert_with(|| placed_callers(program));
+        if let Some(sites) = callers.get(func.name.as_str()) {
+            for &(caller, site) in sites {
+                if self.refusable[caller].insert(site) {
+                    self.pending.push((caller, site));
                 }
             }
         }
     }
+}
+
+/// Follow answers back through one index over the placed calls. Programs whose
+/// refusing strings never reach an answer do not build it.
+fn placed_callers(program: &super::Program) -> CallSites<'_> {
+    let mut callers = CallSites::default();
+    for (caller, func) in program.funcs.iter().enumerate() {
+        for &site in func.blocks.iter().flat_map(|block| &block.ops) {
+            if let OpKind::Call {
+                callee: super::Callee::Direct(name),
+                ..
+            } = &func.value(site).kind
+            {
+                callers.entry(name).or_default().push((caller, site));
+            }
+        }
+    }
+    callers
 }
 
 /// Whether `program` builds a string past which the runtime could refuse: a

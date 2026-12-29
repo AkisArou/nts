@@ -408,7 +408,7 @@ pub fn declares_field<'a>(
 /// Empty when one class owns the layout, which is nearly always: five groups
 /// and twelve classes across the twenty-two `runtime/node` modules. One class
 /// gets an identity too where a literal typed by it is laid out as it -- the
-/// core decides both cases, `Program::distinct_identities`.
+/// core decides both cases, `LayoutClasses::distinct`.
 ///
 /// **Every class of a layout emitted as a JVM interface** ([`is_interface`]),
 /// even a lone one, and its identity implements the interface rather than
@@ -422,10 +422,11 @@ pub fn identities<'a>(
     program: &'a JvmProgram<'a>,
     layout: &Layout,
 ) -> Vec<&'a nts_core::hir::ClassIdentity> {
+    let classes = program.identities.at(layout);
     if is_interface(program, layout) {
-        return program.classes_laid_out_as(layout);
+        return classes.declared().to_vec();
     }
-    program.distinct_identities(layout)
+    classes.distinct().to_vec()
 }
 
 /// The class a type id names, when its layout is shared by more than one.
@@ -435,9 +436,11 @@ pub fn identity_of<'a>(
     id: TypeId,
 ) -> Option<&'a nts_core::hir::ClassIdentity> {
     let layout = program.layout(id)?;
-    identities(program, layout)
-        .into_iter()
-        .find(|class| class.types.contains(&id))
+    let classes = program.identities.at(layout);
+    if is_interface(program, layout) {
+        return classes.declared_for(id);
+    }
+    classes.distinct_for(id)
 }
 
 /// Whether anything extends this layout, which is the whole of what decides

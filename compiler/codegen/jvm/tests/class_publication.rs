@@ -89,13 +89,16 @@ fn execute_java(dir: &camino::Utf8Path, emitted: nts_codegen_jvm::Emitted) {
 #[test]
 fn same_named_declarations_in_distinct_modules_keep_distinct_class_tokens() {
     let (dir, program) = class_project();
+    let identities = nts_core::hir::ClassLayouts::new(&program);
     let tokens: Vec<_> = program
         .layouts
         .iter()
         .flat_map(|layout| {
-            program
-                .classes_laid_out_as(layout)
-                .into_iter()
+            identities
+                .at(layout)
+                .declared()
+                .iter()
+                .copied()
                 .filter(|class| class.name == "Item")
                 .map(|class| {
                     (
@@ -139,13 +142,16 @@ fn same_named_declarations_in_distinct_modules_keep_distinct_class_tokens() {
 #[test]
 fn source_class_spelling_is_stable_and_escapes_module_paths_injectively() {
     let (_, program) = class_project();
+    let identities = nts_core::hir::ClassLayouts::new(&program);
     let (layout, class) = program
         .layouts
         .iter()
         .find_map(|layout| {
-            program
-                .classes_laid_out_as(layout)
-                .into_iter()
+            identities
+                .at(layout)
+                .declared()
+                .iter()
+                .copied()
                 .find(|class| class.name == "Item")
                 .map(|class| (layout, class))
         })
