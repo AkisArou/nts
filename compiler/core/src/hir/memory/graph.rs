@@ -10,6 +10,10 @@ use super::super::contents::{Tags, Unknown, ValueFact};
 use super::Reason;
 use super::id_set::IdSet;
 
+mod scopes;
+
+use scopes::{MAX_ACTIVATION_PARTITIONS, Weak};
+
 pub(super) type Node = usize;
 pub(super) type Object = usize;
 /// A reference supplied through an unobserved route.
@@ -27,6 +31,7 @@ pub(super) enum Slot {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lifetime::Bound;
     use super::*;
     use crate::hir::{contents::Tags, facts::Facts};
 
@@ -195,6 +200,53 @@ mod tests {
             graph.payload_fact(read),
             Some(ValueFact::Unknown(Unknown::OpenWriterSet))
         );
+    }
+
+    #[test]
+    fn a_wide_join_bounds_activation_partitions_and_preserves_every_site() {
+        let mut graph = Graph::new(1_000_000, 100_000);
+        graph.preserve_lifetime_scopes();
+        let wide = graph.node();
+        let small = graph.node();
+        let count = MAX_ACTIVATION_PARTITIONS * 2;
+        let keys: Vec<_> = (0..count + 2)
+            .map(|at| format!("activation {at}"))
+            .collect();
+        let contexts: Vec<_> = keys
+            .iter()
+            .map(|key| super::super::lifetime::Context {
+                parent: None,
+                ancestors: &[],
+                key,
+                fallback: false,
+                interval: Err("no caller"),
+            })
+            .collect();
+        let allocations: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(at, key)| allocated_in(&mut graph, key, Some(at), at))
+            .collect();
+        for &(value, _) in &allocations[..count] {
+            graph.copy(value, wide);
+        }
+        for &(value, _) in &allocations[count..] {
+            graph.copy(value, small);
+        }
+        graph.solve();
+        assert!(graph.failure.is_none(), "{:?}", graph.failure);
+        assert_eq!(graph.values[wide].objects.len(), 1);
+        assert_eq!(graph.values[small].objects.len(), 2);
+        let class = graph.representative(allocations[0].1);
+        assert_eq!(graph.class_members(class).len(), count);
+
+        let result = super::super::lifetime::analyze(&mut graph, &contexts, &[]);
+        for &(_, object) in &allocations[..count] {
+            assert!(matches!(result.bounds[object], Bound::Outside(_)));
+        }
+        for (index, &(_, object)) in allocations.iter().enumerate().skip(count) {
+            assert_eq!(result.bounds[object], Bound::Frame(index));
+        }
     }
 
     #[test]
@@ -480,53 +532,6 @@ pub(super) struct ObjectInfo {
     pub open: bool,
 }
 
-/// Allocation activations have independent lifetime seeds. External storage
-/// has its own contract, even when it is first observed in that activation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Scope {
-    Unqualified,
-    Allocation(usize),
-    External(usize),
-}
-
-#[derive(Debug, Clone)]
-enum Weak {
-    One(Scope, Object),
-    Many(BTreeMap<Scope, Object>),
-}
-
-impl Weak {
-    fn get(&self, scope: Scope) -> Option<Object> {
-        match self {
-            Self::One(only, object) => (*only == scope).then_some(*object),
-            Self::Many(classes) => classes.get(&scope).copied(),
-        }
-    }
-
-    /// Keep a handle to the class. Union-find resolves it after migrations.
-    fn remember(&mut self, scope: Scope, object: Object) -> Option<Object> {
-        if let Some(previous) = self.get(scope) {
-            return Some(previous);
-        }
-        match self {
-            Self::One(only, first) => {
-                *self = Self::Many(BTreeMap::from([(*only, *first), (scope, object)]));
-            }
-            Self::Many(classes) => {
-                classes.insert(scope, object);
-            }
-        }
-        None
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::One(..) => 1,
-            Self::Many(classes) => classes.len(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub(super) struct Value {
     pub objects: IdSet,
@@ -580,6 +585,7 @@ pub(super) struct Graph {
     /// the universal outside object would merge every set it reaches.
     sentinels: Vec<bool>,
     parents: Vec<Object>,
+    shared_scopes: Vec<bool>,
     members: Vec<Vec<Object>>,
     users: Vec<IdSet>,
     merging: bool,
@@ -653,6 +659,7 @@ impl Graph {
             twins: vec![None],
             sentinels: vec![true],
             parents: vec![0],
+            shared_scopes: vec![false],
             members: vec![vec![0]],
             users: vec![IdSet::new()],
             merging: false,
@@ -705,24 +712,12 @@ impl Graph {
         self.lifetime_scopes = true;
     }
 
-    fn scope(&self, object: Object) -> Scope {
-        let info = &self.objects[object];
-        if !self.lifetime_scopes {
-            Scope::Unqualified
-        } else if info.site.is_some() {
-            Scope::Allocation(info.context)
-        } else {
-            Scope::External(info.context)
-        }
-    }
-
     pub(super) fn state_change_limit(&self) -> usize {
-        let partitions = self
-            .values
-            .iter()
-            .filter_map(|value| value.weak.as_deref().map(Weak::len))
-            .max()
-            .unwrap_or(1);
+        let partitions = if self.lifetime_scopes {
+            MAX_ACTIVATION_PARTITIONS + 1
+        } else {
+            1
+        };
         self.alias_limit
             .max(1)
             .saturating_add(partitions + SENTINELS)
@@ -780,6 +775,7 @@ impl Graph {
         self.twins.push(None);
         self.sentinels.push(false);
         self.parents.push(id);
+        self.shared_scopes.push(false);
         self.members.push(vec![id]);
         self.users.push(IdSet::new());
         self.insert(value, id);
@@ -842,49 +838,14 @@ impl Graph {
     }
 
     fn changed(&mut self, value: Node, count: usize) {
+        let limit = self.state_change_limit();
         let state = &mut self.values[value];
         state.changes += count;
-        let partitions = state.weak.as_deref().map_or(1, Weak::len);
         debug_assert!(
-            state.changes
-                <= self
-                    .alias_limit
-                    .max(1)
-                    .saturating_add(partitions + SENTINELS),
-            "points-to node {value} changed {} times at limit {}",
+            state.changes <= limit,
+            "points-to node {value} changed {} times at limit {limit}",
             state.changes,
-            self.alias_limit
         );
-    }
-
-    /// A node widens once per activation partition. A canonical migration
-    /// changes the class handle's resolution without adding another partition
-    /// or scanning the node's other partitions.
-    fn make_weak(&mut self, value: Node, class: Object) {
-        let scope = self.scope(class);
-        if let Some(weak) = &mut self.values[value].weak {
-            if let Some(previous) = weak.remember(scope, class) {
-                if previous != class {
-                    self.unions.push((previous, class));
-                }
-            } else {
-                self.changed(value, 1);
-            }
-            return;
-        }
-
-        let mut weak = Weak::One(scope, class);
-        for &other in &self.values[value].objects {
-            if other != class
-                && !self.sentinels[other]
-                && let Some(previous) = weak.remember(self.scope(other), other)
-            {
-                self.unions.push((previous, other));
-            }
-        }
-        let partitions = weak.len();
-        self.values[value].weak = Some(Box::new(weak));
-        self.changed(value, partitions);
     }
 
     fn migrate_users(&mut self, from: Object, into: Object) -> bool {
@@ -949,13 +910,11 @@ impl Graph {
             .collect()
     }
 
-    /// Widen an oversized may-alias set, never SSA equality. Union by member
-    /// count bounds migrations; existing/future fields and users share the
-    /// same weak class. Member sites lose singleton permissions such as strong
-    /// updates. The frame proof can still use their joined lifetime and show
-    /// non-overlap by walking the solved graph. The class shares an
-    /// allocation scope; copies and slot watches still carry every possible
-    /// partition across activations. No allocation origin is discarded.
+    /// Widen an oversized may-alias set. Union by member count bounds
+    /// migrations, and existing and future fields and users share the weak
+    /// class. Members lose singleton permissions such as strong updates.
+    /// The frame proof can still use their joined lifetime and show
+    /// non-overlap by walking the solved graph. Every allocation origin stays.
     fn unify(&mut self, left: Object, right: Object) {
         self.unions.push((left, right));
         if self.merging {
@@ -975,14 +934,18 @@ impl Graph {
             if into == from || self.sentinels[into] || self.sentinels[from] || !self.charge() {
                 continue;
             }
-            debug_assert_eq!(self.scope(into), self.scope(from));
+            let shared = self.scope(into) != self.scope(from)
+                || self.shared_scopes[into]
+                || self.shared_scopes[from];
             if (self.members[into].len(), std::cmp::Reverse(into))
                 < (self.members[from].len(), std::cmp::Reverse(from))
             {
                 std::mem::swap(&mut into, &mut from);
             }
             debug_assert!(!self.sentinels[into] && !self.sentinels[from]);
-            let first_users: Vec<_> = if self.members[into].len() == 1 {
+            let widened_scope = shared && !self.shared_scopes[into];
+            self.shared_scopes[into] = shared;
+            let first_users: Vec<_> = if self.members[into].len() == 1 || widened_scope {
                 self.users[into].iter().copied().collect()
             } else {
                 Vec::new()

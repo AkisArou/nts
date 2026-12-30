@@ -2,10 +2,10 @@
 //! which each root reaches each object. A bound moves toward an ancestor or
 //! outside; selective contexts bound the height. Proofs form a shared DAG.
 //!
-//! A weak alias class in the memory report shares an allocation scope.
-//! Every holding edge into any member reaches the representative, and each
-//! member publishes its bound. A value may name classes from several scopes;
-//! their allocation scopes do not impose lifetime requirements on each other.
+//! A weak alias class usually shares an allocation scope. A value can name
+//! classes from several scopes up to the graph's partition bound. Widening
+//! beyond that bound joins those scopes. Every holding edge into any member
+//! reaches the representative, and each member publishes the joined bound.
 //!
 //! The runtime's own roots are not a bound: what the cycle collector may walk
 //! is decided once homes are known (`roots`), and only obligates.
