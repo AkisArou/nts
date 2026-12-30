@@ -2,8 +2,7 @@
 // row by what the row holds, and one row of a `number[][]` may be an `unknown[]`
 // too. The control writes only numbers through a second `number[]` name.
 //
-// JSON is given rows that hold numbers: one that holds something else stops by
-// name (`tests/outcomes/json-of-a-row-another-kind-was-stored-in`).
+// `json-of-a-row-another-kind-was-stored-in` also exercises non-number slots.
 
 function store(row: number[], at: number, value: unknown): void {
   const wide: unknown[] = row;

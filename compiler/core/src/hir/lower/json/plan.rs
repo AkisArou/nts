@@ -236,14 +236,20 @@ impl FuncBuilder<'_> {
                 if element.held == Held::OrEither {
                     element.held = Held::OrNull;
                 }
+                let name = format!("Array<{}>#json", element.key());
+                let have = if self.snapshot.json_array_writers.is_tagged(&name) {
+                    element = self.json_erased(planning, None)?;
+                    HirType::Erased
+                } else {
+                    (**slot).clone()
+                };
                 let writer = Named {
-                    name: format!("Array<{}>#json", element.key()),
+                    name,
                     walks: element.walks(),
                 };
                 if writer.walks {
                     planning.request_walk();
                 }
-                let have = (**slot).clone();
                 planning.request(&writer.name, Shape::Array { element, have });
                 Value::Array { writer }
             }

@@ -260,6 +260,41 @@ enum Shape {
     Walk(walk::Part),
 }
 
+/// The array writers that read tagged slots. Each writer's parameter belongs
+/// to the storage class of the arrays it reads, including arrays it receives
+/// from another writer.
+#[derive(Default)]
+pub(super) struct ArrayWriters(rustc_hash::FxHashSet<String>);
+
+impl ArrayWriters {
+    fn is_tagged(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+
+    /// Read the settled slots from the writer signature. A newly tagged
+    /// writer needs a walk, so plan it again together with the calls that
+    /// thread its state and handle its error. A new erased object arm may
+    /// name another array writer.
+    pub(super) fn observe(&mut self, lowered: &Lowered) -> bool {
+        let narrow = &lowered.arrivals.json_narrow_array_writers;
+        if narrow.is_empty() {
+            return false;
+        }
+        let before = self.0.len();
+        for func in &lowered.program.funcs {
+            if narrow.contains(&func.name)
+                && matches!(
+                    func.params.get(1).map(|param| &param.ty),
+                    Some(HirType::Managed(ManagedType::Array(slot))) if **slot == HirType::Erased
+                )
+            {
+                self.0.insert(func.name.clone());
+            }
+        }
+        self.0.len() != before
+    }
+}
+
 /// One member an object writer writes.
 #[derive(Debug, Clone)]
 struct Member {
@@ -343,6 +378,14 @@ fn build_writer(
 ) {
     let mut builder = writer_builder(snapshot, shared);
     let func = builder.lower_json_writer(writer);
+    if let Shape::Array { have, .. } = &writer.shape
+        && crate::hir::widened_arrays::viewable(have, &HirType::Erased)
+    {
+        lowered
+            .arrivals
+            .json_narrow_array_writers
+            .push(writer.name.clone());
+    }
     lowered.program.funcs.push(func);
     builder.harvest(wanted, &mut lowered.arrivals);
     layout_collector.collect(&mut lowered.program, builder.layouts.into_layouts());

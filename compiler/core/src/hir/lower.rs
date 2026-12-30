@@ -366,6 +366,8 @@ pub struct Arrivals {
     pub conversions: Vec<Conversion>,
     /// The writers `JSON.stringify` calls, one per type. See [`json::Writer`].
     json_writers: Vec<json::Writer>,
+    /// Generated array writers whose slot type can widen after lowering.
+    json_narrow_array_writers: Vec<String>,
     /// The readers a typed `JSON.parse` calls, one per type. See
     /// [`json_parse::Reader`].
     json_readers: Vec<json_parse::Reader>,
@@ -1162,7 +1164,6 @@ pub fn lower_with(
 /// As [`lower_with`], for a program built for `limit`
 /// ([`super::Options::string_limit`]).
 #[must_use]
-#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub fn lower_within(
     snapshot: &SemanticSnapshot,
     entry: &[String],
@@ -1213,9 +1214,22 @@ pub fn lower_within(
     indexed.rebound_static_calls = rebound_sites;
     indexed.string_limit = limit;
     indexed.entry_files = entry.to_vec();
-    let snapshot = &indexed;
+    loop {
+        let lowered = lower_indexed(&indexed, original_types, foreign);
+        if !indexed.json_array_writers.observe(&lowered) {
+            return lowered;
+        }
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
+fn lower_indexed(
+    snapshot: &LoweringSnapshot<'_>,
+    original_types: usize,
+    foreign: &super::runtime::ForeignTable,
+) -> Lowered {
     let mut lowered = Lowered::default();
-    lowered.program.string_limit = limit;
+    lowered.program.string_limit = snapshot.string_limit;
     let mut layout_collector = LayoutCollector::default();
     // Closures first, because a module-scope `const f = () => ...` is typed by
     // the *closure* the arrow becomes rather than by its function type, and the

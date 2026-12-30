@@ -33,6 +33,8 @@ pub(super) struct LoweringSnapshot<'a> {
     /// The files the project names as its product, by `SourceFile::uri`; none
     /// where it names none.
     pub(super) entry_files: Vec<String>,
+    /// JSON array writers whose storage class was settled to tagged slots.
+    pub(super) json_array_writers: super::json::ArrayWriters,
 }
 
 impl<'a> LoweringSnapshot<'a> {
@@ -54,6 +56,7 @@ impl<'a> LoweringSnapshot<'a> {
             dictionary_members: OnceLock::new(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
             entry_files: Vec::new(),
+            json_array_writers: super::json::ArrayWriters::default(),
         }
     }
 
