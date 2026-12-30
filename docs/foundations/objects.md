@@ -84,6 +84,9 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   `name` as well, so the type is corrected before anything reads it: the copy
   has no such field, and a read of one is refused by name, being `undefined`
   where the type says a string (`hir/lower/error_copies.rs`).
+- **An array's or a typed array's entries** use its occupied indices as string
+  keys. `Object.entries` and `Object.values` visit them in ascending order,
+  including elements holding `undefined` (`hir/lower/array_own_keys.rs`).
 - **Presence** (`"k" in o`, `Object.hasOwn`, a key's place in the list above,
   and `{ k: 1, ...o }`, which keeps its own `k` where `o` has none) reads the
   same bit. Its position is a fact about the layout, so every type of one shape

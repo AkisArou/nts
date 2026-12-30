@@ -1,5 +1,6 @@
 //! Lower Object operations and enumerate own keys, values, and entries in their declared order.
 
+use super::array_own_keys::Column;
 use super::{
     ArrayFill, BinOp, Branch, Callee, Declares, Diagnostic, Enumerated, FuncBuilder, HirType,
     Layout, ManagedType, MemberKind, MethodAccessor, NodeId, OpKind, Origin, PropertyKey,
@@ -146,6 +147,14 @@ impl FuncBuilder<'_> {
         let ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, what))?;
+        if let Some(element) = self.indexed_elements(object) {
+            let column = if pairs {
+                Column::Entries
+            } else {
+                Column::Values
+            };
+            return self.array_own_column(id, (object, &element), column, &ty);
+        }
         let HirType::Managed(ManagedType::Array(element)) = ty.clone() else {
             return Err(self.unsupported(id, &format!("{what} answering something not an array")));
         };

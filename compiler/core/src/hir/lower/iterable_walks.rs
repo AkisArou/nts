@@ -1669,6 +1669,31 @@ impl FuncBuilder<'_> {
         self.lower_expression(sequence)
     }
 
+    /// The keys a `for...in` walks, listed before its body runs. An array's
+    /// are not: the body may remove an index the walk has yet to reach.
+    fn enumerated_keys(&mut self, id: NodeId, object: NodeId) -> Result<ValueId, Diagnostic> {
+        let refused = "a `for...in` over something without named fields";
+        if matches!(
+            self.type_of(object),
+            Some(HirType::Managed(
+                ManagedType::Array(_) | ManagedType::View(_)
+            ))
+        ) {
+            return Err(self.unsupported(id, refused));
+        }
+        self.decide_object_keys(id, object).map_err(|why| {
+            let named = matches!(
+                self.type_of(object),
+                Some(HirType::Managed(ManagedType::Object(_)))
+            );
+            if named {
+                why
+            } else {
+                self.unsupported(id, refused)
+            }
+        })
+    }
+
     /// The type of the pair a head taking one value is given, where the walk is
     /// one of pairs: it hands over two values, and the pair is built where it
     /// is bound.
@@ -1815,15 +1840,7 @@ impl FuncBuilder<'_> {
             // `"1"`. That is a different list from the layout's field names and
             // is not built here, so it is refused rather than answered with the
             // wrong list.
-            Over::Keys => self.decide_object_keys(id, sequence).map_err(|why| {
-                if matches!(
-                    self.type_of(sequence),
-                    Some(HirType::Managed(ManagedType::Object(_)))
-                ) {
-                    return why;
-                }
-                self.unsupported(id, "a `for...in` over something without named fields")
-            })?,
+            Over::Keys => self.enumerated_keys(id, sequence)?,
         };
         let head = self.head_for_the_sequence(head, initializer, sequence_value, forced);
         let element_symbols = self.in_order_symbols(&head)?;

@@ -2711,6 +2711,7 @@ mod arguments;
 mod array_construction;
 mod array_from;
 mod array_methods;
+mod array_own_keys;
 mod array_ranges;
 mod array_sort;
 mod assertions;

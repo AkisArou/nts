@@ -609,17 +609,8 @@ impl FuncBuilder<'_> {
             Iteration::Reduce => !from_first,
             Iteration::Map | Iteration::FindIndex | Iteration::Find => false,
         };
-        if skips_holes
-            && crate::hir::tags::payload_is_a_reference(element_ty)
-            && element_ty.counting().is_none()
-        {
-            let hole = self.runtime_call(
-                crate::hir::holes::HOLE_IS,
-                vec![value],
-                HirType::Bool,
-                origin.clone(),
-            );
-            self.continue_if(&record, hole);
+        if skips_holes {
+            self.pass_over_a_reference_hole(&record, value, element_ty, &origin);
         }
 
         // `filter` appends to its result, whose elements a type predicate may
@@ -657,7 +648,7 @@ impl FuncBuilder<'_> {
     /// result of references marks no such hole, so it stops there by name. `find`
     /// and `findIndex` visit a missing element as `undefined`, as the read
     /// answers.
-    fn pass_over_a_value_hole(
+    pub(super) fn pass_over_a_value_hole(
         &mut self,
         kind: Iteration,
         (receiver, at): (ValueId, ValueId),
@@ -690,6 +681,25 @@ impl FuncBuilder<'_> {
                 builder.runtime_call(values::CHECKED, vec![receiver, at], HirType::Void, origin);
             }
         });
+    }
+
+    /// Skip the element if its reference slot contains a hole.
+    pub(super) fn pass_over_a_reference_hole(
+        &mut self,
+        record: &Loop,
+        value: ValueId,
+        element: &HirType,
+        origin: &Origin,
+    ) {
+        if crate::hir::tags::payload_is_a_reference(element) && element.counting().is_none() {
+            let hole = self.runtime_call(
+                crate::hir::holes::HOLE_IS,
+                vec![value],
+                HirType::Bool,
+                origin.clone(),
+            );
+            self.continue_if(record, hole);
+        }
     }
 
     /// One callback body, shared by array methods and a mapped source walk.
