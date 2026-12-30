@@ -52,3 +52,34 @@ export function singleCopy(n: number): string {
   const result = controlRecord<number | undefined>(n);
   return result.n + ":" + result.o.v + ":" + JSON.stringify(result);
 }
+
+// The signature's inferred result can be shallow in the snapshot even
+// though the return expression and each call have specific layouts.
+function inferredRecord<T>(value: T) {
+  const o = { v: value, w: [value] };
+  return { o, n: 1 };
+}
+
+export function readInferredFields(n: number): string {
+  const first = inferredRecord<number | undefined>(n);
+  const second = inferredRecord<number | null>(n);
+  if (second === null) return "-";
+  return first.n + ":" + first.o.v;
+}
+
+export function writeInferredRecord(n: number): string {
+  const first = inferredRecord<number | undefined>(n);
+  const keep: unknown = inferredRecord<number | null>(n + 1);
+  if (keep === null) return "-";
+  return first.n + ":" + first.o.v + ":" + JSON.stringify(first);
+}
+
+function inferredControl<T>(value: T) {
+  const o = { v: value, w: [value] };
+  return { o, n: 1 };
+}
+
+export function singleInferredCopy(n: number): string {
+  const result = inferredControl<number | undefined>(n);
+  return result.n + ":" + result.o.v + ":" + JSON.stringify(result);
+}

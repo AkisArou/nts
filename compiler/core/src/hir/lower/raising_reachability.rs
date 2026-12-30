@@ -185,7 +185,7 @@ pub(super) fn the_function_of(probe: &FuncBuilder, declaration: NodeId) -> NodeI
 /// `throws` or `calls` -- and a *callee* that fails it is therefore an unresolved
 /// callee, however firmly it wears a symbol. Asking one question in one place is
 /// what stops those two from disagreeing, which is exactly how they disagreed.
-pub(super) fn names_a_body(kind: Option<u16>) -> bool {
+pub(in crate::hir) fn names_a_body(kind: Option<u16>) -> bool {
     matches!(
         kind,
         Some(

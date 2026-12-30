@@ -165,11 +165,12 @@ use self::raising_copies::{
     raising_callees_of, raising_copies, raising_member_slots, raising_method,
     without_the_raising_suffix,
 };
+pub(super) use self::raising_reachability::names_a_body;
 use self::raising_reachability::{
     Member, Reached, Throwing, a_callee_with_a_body, a_copy_can_contain,
     a_method_under_a_computed_key, a_value_held_callee, calls_guarded_by_a_try, close_over_callees,
-    closure_bodies, closure_bodies_that_can_raise, names_a_body, names_a_class_element,
-    raising_body_calls, the_function_of, the_member_at_or_above, throwing_symbols,
+    closure_bodies, closure_bodies_that_can_raise, names_a_class_element, raising_body_calls,
+    the_function_of, the_member_at_or_above, throwing_symbols,
 };
 use self::receiver_binding::{A_GENERIC_DECLARATION_READING_THIS, binds_its_own_this};
 use self::representations::{

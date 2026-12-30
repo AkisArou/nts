@@ -770,7 +770,12 @@ fn kept_apart(
             continue;
         };
         if signatures.insert(declaration) {
-            super::separate_copies::signature_layouts(snapshot, signature, &mut apart.layouts);
+            super::separate_copies::signature_layouts(
+                snapshot,
+                declaration,
+                signature,
+                &mut apart.layouts,
+            );
         }
         for (parameter, bound_to) in pinned.deferred.iter() {
             let mut mentioned = Vec::new();

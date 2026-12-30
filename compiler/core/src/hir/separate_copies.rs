@@ -17,12 +17,14 @@
 //! either is named for the kinds of value its parameter holds as well
 //! ([`kinds`]), so the two calls get a copy each.
 
-use nts_semantic_schema::{SemanticSnapshot, SignatureRecord, TypeId, TypeKind};
+use nts_semantic_schema::{
+    NodeId, SemanticSnapshot, SignatureRecord, TypeId, TypeKind, syntax, walk,
+};
 use rustc_hash::FxHashSet;
 
 use super::generics::{Sources, spell};
 use super::instantiate::{Owner, Templates, arguments, parameters_in};
-use super::lower::{present_parts, provided, representation, tested_parameter};
+use super::lower::{names_a_body, present_parts, provided, representation, tested_parameter};
 use super::{HirType, ManagedType};
 
 /// What a function must know when choosing which calls can share a body.
@@ -68,10 +70,21 @@ pub(super) fn needs_layout_identity(
 /// of two source bindings can give the body a third layout.
 pub(super) fn signature_layouts(
     snapshot: &SemanticSnapshot,
+    declaration: NodeId,
     signature: &SignatureRecord,
     into: &mut FxHashSet<TypeId>,
 ) {
     let mut pending = vec![signature.return_type];
+    if matches!(
+        snapshot
+            .types
+            .get(signature.return_type.0 as usize)
+            .map(|ty| &ty.kind),
+        Some(TypeKind::Structured)
+    ) && walk::child(snapshot, declaration, "type").is_none()
+    {
+        inferred_result_types(snapshot, declaration, &mut pending);
+    }
     pending.extend(signature.parameters.iter().map(|parameter| parameter.ty));
     pending.extend(signature.this_type);
     let mut seen = FxHashSet::default();
@@ -109,6 +122,31 @@ pub(super) fn signature_layouts(
         held.into_iter()
             .filter(|ty| signature.type_parameters.contains(ty)),
     );
+}
+
+/// The frontend leaves a generic signature's inferred result shallow to bound
+/// type expansion. The return expressions already have owned checker types.
+/// Those types expose the templates a caller instantiates, including when a
+/// return reads a binding instead of constructing the value there.
+fn inferred_result_types(snapshot: &SemanticSnapshot, declaration: NodeId, into: &mut Vec<TypeId>) {
+    let Some(body) = walk::child(snapshot, declaration, "body") else {
+        return;
+    };
+    if walk::kind_of(snapshot, body) != Some(syntax::BLOCK) {
+        into.extend(snapshot.node_types.get(&body).copied());
+        return;
+    }
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        let kind = walk::kind_of(snapshot, node);
+        if kind == Some(syntax::RETURN_STATEMENT) {
+            if let Some(value) = walk::child(snapshot, node, "expression") {
+                into.extend(snapshot.node_types.get(&value).copied());
+            }
+        } else if !names_a_body(kind) && kind != Some(syntax::CONSTRUCTOR) {
+            pending.extend(walk::children(snapshot, node));
+        }
+    }
 }
 
 /// Every type parameter of a generic function that keeps its copies apart, by
