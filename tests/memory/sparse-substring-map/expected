@@ -1,0 +1,7 @@
+ideal 149
+allocated 104
+because each of 25 producers allocates a prefix, a repeated suffix, their
+because concatenation and a compact key. The Map and its three entry blocks
+because account for the other four allocations. Only the keys outlive each
+because producer. The Map, iteration and local strings account for the
+because counting operations, with no retains of the large inputs by keys.

@@ -231,18 +231,18 @@ static void substring_entries_keep_owned_keys(void) {
          nts_counted_allocations() == before);
   assert(nts_map_delete(map, string_value(same_key), NTS_KEY_STRING));
   const uint64_t stale_miss = nts_map_entry_substring(map, source, range, hash);
+  const uint32_t miss_generation = map->generation;
   NtsString *intervening = text("intervening key");
   nts_map_set_f64(map, string_value(intervening), 1, NTS_KEY_STRING);
   nts_release(intervening);
+  assert(map->generation != miss_generation);
   before = nts_counted_allocations();
   nts_map_entry_set_substring_f64(map, stale_miss, source, range, 23, hash);
   assert(nts_counted_allocations() == before + 1);
-  /* An owned key's units are still present after the source is poisoned and
-   * released. This source is mutable storage local to this control. */
-  memset(NTS_ELEMENTS(source, unsigned char), 0xA5, source->length);
+  /* The stored key must keep its units after the caller releases the source. */
   nts_release(source);
   found = nts_map_get_f64(map, string_value(same_key), NTS_KEY_STRING);
-  ok("a stale range miss inserts a key with independent units",
+  ok("a stale range miss inserts a key that survives source release",
      found.defined && found.payload == 23);
   nts_release(other);
   nts_release(same_key);

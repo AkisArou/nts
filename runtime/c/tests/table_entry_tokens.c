@@ -90,11 +90,72 @@ static void check_token_across(Change change, bool mutate) {
   nts_release(&map->header);
 }
 
+static void put_substring(NtsMap *map, const NtsString *source, uint32_t start,
+                          uint32_t length, double value) {
+  const uint64_t range = nts_str_substring_range(source, start, start + length);
+  const NTS_MAP_HASH_TYPE hash = nts_str_substring_hash(source, range);
+  const uint64_t entry = nts_map_entry_substring(map, source, range, hash);
+  nts_map_entry_set_substring_f64(map, entry, source, range, value, hash);
+}
+
+static void check_substring_keys(uint32_t repeats, bool shares_backing) {
+  const size_t baseline = nts_live_count();
+  NtsMap *map = nts_map_new_f64(NTS_KEY_STRING);
+  NtsString *pattern = nts_string_from_utf8("abcdefghijklmnop", 16);
+  NtsString *source = nts_str_repeat(pattern, repeats);
+  nts_release(pattern);
+
+  put_substring(map, source, 0, 12, 1);
+  put_substring(map, source, 1, 12, 2);
+  const uint32_t capacity = map->capacity;
+  const size_t before_overwrite = nts_live_count();
+  put_substring(map, source, 16, 12, 9);
+  assert(map->header.length == 2 && nts_live_count() == before_overwrite);
+  for (uint32_t start = 0; start < 16; start++) {
+    put_substring(map, source, start, 1, start);
+  }
+  assert(map->capacity > capacity);
+
+  const size_t before_source_dies = nts_live_count();
+  nts_release(source);
+  assert(nts_live_count() == before_source_dies - (shares_backing ? 0u : 1u));
+
+  const int32_t first = nts_map_next(map, 0);
+  const int32_t second = nts_map_next(map, first + 1);
+  NtsValue held = nts_map_key_at(map, first);
+  NtsValue next = nts_map_key_at(map, second);
+  NtsString *key = nts_string_from_utf8("abcdefghijkl", 12);
+  NtsString *other = nts_string_from_utf8("bcdefghijklm", 12);
+  assert(nts_string_eq(nts_value_reference(held), key));
+  assert(nts_string_eq(nts_value_reference(next), other));
+  assert(((nts_value_reference(held)->flags & NTS_STRING_SLICE) != 0) ==
+         shares_backing);
+  assert(nts_map_value_at_f64(map, first) == 9.0);
+  assert(nts_map_value_at_f64(map, second) == 2.0);
+  nts_value_release(next);
+
+  assert(nts_map_delete(map, nts_value_of_reference(other, NTS_TAG_STRING),
+                        NTS_KEY_STRING));
+  assert(nts_map_delete(map, nts_value_of_reference(key, NTS_TAG_STRING),
+                        NTS_KEY_STRING));
+  assert(!nts_map_get_f64(map, held, NTS_KEY_STRING).defined);
+  assert(nts_string_eq(nts_value_reference(held), key));
+  const size_t before_last_key_dies = nts_live_count();
+  nts_value_release(held);
+  assert(nts_live_count() == before_last_key_dies - (shares_backing ? 2u : 1u));
+  nts_release(other);
+  nts_release(key);
+  nts_release(&map->header);
+  assert(nts_live_count() == baseline);
+}
+
 int main(void) {
   for (Change change = DELETE_KEY; change <= CLEAR_TABLE; change++) {
     check_token_across(change, false);
     check_token_across(change, true);
   }
+  check_substring_keys(2560, true);  /* 40 KiB of shared backing. */
+  check_substring_keys(8192, false); /* 128 KiB for two short keys. */
   puts("all table entry token checks passed");
   return 0;
 }

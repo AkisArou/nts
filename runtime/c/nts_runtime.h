@@ -2682,8 +2682,12 @@ NtsOptionalF64 nts_map_entry_get_f64(const NtsMap *map, uint64_t entry,
 NtsMap *nts_map_entry_set_f64(NtsMap *map, uint64_t entry, NtsValue key,
                               double value, uint32_t kind);
 /* Pack the normalized start and length of source.substring(from, to). The
- * paired entry keeps its hash alongside the token. A paired set copies
- * the units into an owned string only when it inserts a key. */
+ * paired entry keeps its hash alongside the token. The source must have
+ * immutable units and stay alive through the last call using the range.
+ * A paired set materializes a key only on insertion, using a copy or a
+ * retained slice under the string retention policy. The caller may release
+ * its source reference after the call. Shared backing stays immutable for
+ * the lifetime of the key. */
 uint64_t nts_str_substring_range(const NtsString *source, double from,
                                  double to);
 NTS_MAP_HASH_TYPE nts_str_substring_hash(const NtsString *source,

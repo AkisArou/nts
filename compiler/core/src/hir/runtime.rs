@@ -4449,10 +4449,11 @@ pub fn keeps(name: &str) -> Option<&'static [usize]> {
         | super::substring::MAP_GET
         | super::substring::MAP_GET_F64
         | super::substring::MAP_HAS
-        | super::substring::MAP_ENTRY_SET_F64
         | super::substring::HASH_RANGE
         | super::substring::PREPARE_RANGE => Some(&[]),
-        super::substring::MAP_ENTRY_SET => Some(&[4]),
+        // A newly stored substring can retain the backing of its source.
+        super::substring::MAP_ENTRY_SET_F64 => Some(&[2]),
+        super::substring::MAP_ENTRY_SET => Some(&[2, 4]),
         // The left is consumed and the result may *be* it, so it is kept; the
         // right is only read. The same for the appends that write a number, a
         // unit, a slice or a string's quoted form without making a string of

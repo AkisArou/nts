@@ -853,6 +853,26 @@ static NtsString *nts_str_copy_short(const NtsString *s, uint32_t from,
   return out;
 }
 
+static inline __attribute__((always_inline)) bool
+nts_str_fits_slice_class(size_t bytes, size_t width) {
+  return NTS_STRING_UNITS + bytes + width <= NTS_STRING_SLICE_CLASS;
+}
+
+static inline __attribute__((always_inline)) const NtsString *
+nts_str_slice_owner(const NtsString *s) {
+  return (s->flags & NTS_STRING_SLICE) ? ((const NtsStringSlice *)s)->owner : s;
+}
+
+static inline __attribute__((always_inline)) NtsString *
+nts_str_finish_slice(NtsStringSlice *out, const NtsString *s,
+                     const NtsString *owner, size_t offset) {
+  out->data = NTS_ELEMENTS(s, const unsigned char) + offset;
+  out->owner = (NtsString *)owner;
+  nts_retain((NtsHeader *)owner);
+  nts_note_allocation();
+  return &out->header;
+}
+
 static NtsString *nts_str_range(NtsHeader *into, const NtsString *s,
                                 uint32_t from, uint32_t to) {
   if (to <= from) {
@@ -870,24 +890,19 @@ static NtsString *nts_str_range(NtsHeader *into, const NtsString *s,
   if (into == NULL) {
     const size_t width = (s->flags & NTS_TWO_BYTE) ? 2u : 1u;
     const size_t bytes = (size_t)length * width;
-    if (NTS_STRING_UNITS + bytes + width <= NTS_STRING_SLICE_CLASS) {
+    if (nts_str_fits_slice_class(bytes, width)) {
       /* A one-unit range of a one-byte string answered the cached unit
        * string above, so a narrow copy here is at least 2 bytes. */
       return width == 1u ? nts_str_copy_short(s, from, length, facts)
                          : nts_str_copy_range(NULL, s, from, to, facts);
     }
-    const NtsString *owner =
-        (s->flags & NTS_STRING_SLICE) ? ((const NtsStringSlice *)s)->owner : s;
+    const NtsString *owner = nts_str_slice_owner(s);
     if (nts_str_can_slice(owner, bytes)) {
       NtsStringSlice *out = (NtsStringSlice *)nts_alloc(sizeof(NtsStringSlice));
       out->header = (NtsHeader){
           s->descriptor, nts_fresh_count(),
           (s->flags & NTS_TWO_BYTE) | facts | NTS_STRING_SLICE, length};
-      out->data = NTS_ELEMENTS(s, const unsigned char) + (size_t)from * width;
-      out->owner = (NtsString *)owner;
-      nts_retain((NtsHeader *)owner);
-      nts_note_allocation();
-      return &out->header;
+      return nts_str_finish_slice(out, s, owner, (size_t)from * width);
     }
   }
   return nts_str_copy_range(into, s, from, to, facts);
@@ -1294,28 +1309,6 @@ static inline NtsUnits nts_substring_units(const NtsString *source,
               (size_t)nts_substring_start(range) * (text.wide ? 2u : 1u);
   text.length = nts_substring_length(range);
   return text;
-}
-
-/* A stored Map key owns its text, so a short key never holds the source. */
-static NtsString *nts_substring_copy(const NtsString *source, uint64_t range) {
-  const uint32_t start = nts_substring_start(range);
-  const uint32_t length = nts_substring_length(range);
-  if (length == 0) {
-    return (NtsString *)(void *)&nts_empty_string;
-  }
-  if (length == 1) {
-    const uint16_t unit = nts_unit(source, start);
-    if (unit <= 0xFFu) {
-      return (NtsString *)(void *)&nts_unit_strings[unit];
-    }
-  }
-  const uint32_t end = start + length;
-  const uint32_t facts = nts_str_range_facts(source, start, end);
-  if ((source->flags & NTS_TWO_BYTE) == 0 &&
-      length < NTS_STRING_SLICE_CLASS - NTS_STRING_UNITS) {
-    return nts_str_copy_short(source, start, length, facts);
-  }
-  return nts_str_copy_range(NULL, source, start, end, facts);
 }
 
 NtsString *nts_str_substring_general(NtsHeader *into, const NtsString *s,

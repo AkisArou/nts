@@ -1019,10 +1019,39 @@ nts_map_substring_slot_for_write(NtsMap *map, uint64_t entry,
   return at;
 }
 
-static NTS_NOINLINE NtsValue nts_map_substring_copy(const NtsString *source,
-                                                    uint64_t range,
-                                                    NTS_MAP_HASH_TYPE hash) {
-  NtsString *key = nts_substring_copy(source, range);
+static NTS_NOINLINE NtsValue nts_map_substring_key(const NtsString *source,
+                                                   uint64_t range,
+                                                   NTS_MAP_HASH_TYPE hash) {
+  const uint32_t start = nts_substring_start(range);
+  const uint32_t length = nts_substring_length(range);
+  const uint32_t end = start + length;
+  NtsString *key;
+  if (length <= 1u) {
+    key = nts_str_range(NULL, source, start, end);
+  } else {
+    const size_t width = (source->flags & NTS_TWO_BYTE) ? 2u : 1u;
+    const size_t bytes = (size_t)length * width;
+    const uint32_t facts = nts_str_range_facts(source, start, end);
+    if (nts_str_fits_slice_class(bytes, width)) {
+      key = width == 1u ? nts_str_copy_short(source, start, length, facts)
+                        : nts_str_copy_range(NULL, source, start, end, facts);
+    } else {
+      const NtsString *owner = nts_str_slice_owner(source);
+      if (nts_str_can_slice(owner, bytes)) {
+        NtsStringSlice *out =
+            (NtsStringSlice *)nts_alloc(sizeof(NtsStringSlice));
+        const uintptr_t count = nts_fresh_count();
+        const uint32_t flags = (source->flags & NTS_TWO_BYTE) | facts |
+                               NTS_STRING_SLICE |
+                               (count != NTS_IMMORTAL ? NTS_HASHED : 0u);
+        out->header = (NtsHeader){source->descriptor, count, flags, length};
+        nts_hash_word_store(&out->hash, hash);
+        key = nts_str_finish_slice(out, source, owner, (size_t)start * width);
+        return nts_value_of_reference(key, NTS_TAG_STRING);
+      }
+      key = nts_str_copy_range(NULL, source, start, end, facts);
+    }
+  }
   nts_hash_string_remember(key, key->flags, hash);
   return nts_value_of_reference(key, NTS_TAG_STRING);
 }
@@ -1037,7 +1066,7 @@ nts_map_entry_set_substring(NtsMap *map, uint64_t entry,
   if (at >= 0) {
     nts_map_overwrite(map, at, value);
   } else {
-    NtsValue key = nts_map_substring_copy(source, range, hash);
+    NtsValue key = nts_map_substring_key(source, range, hash);
     nts_map_insert_at(map, key, value, slot, hash, true);
   }
   return nts_map_same(map);
@@ -1053,7 +1082,7 @@ nts_map_entry_set_substring_f64(NtsMap *map, uint64_t entry,
   if (at >= 0) {
     nts_map_number_values(map)[at] = value;
   } else {
-    NtsValue key = nts_map_substring_copy(source, range, hash);
+    NtsValue key = nts_map_substring_key(source, range, hash);
     nts_map_insert_f64_at(map, key, value, slot, hash, true);
   }
   return nts_map_same(map);

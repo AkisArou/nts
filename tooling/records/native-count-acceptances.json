@@ -26,6 +26,30 @@
       "issue": 1848
     },
     {
+      "path": "benchmarks/cases/clbg-k-nucleotide",
+      "backend": "c",
+      "perOp": 14055423,
+      "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "fc0cb07a8e943082cd2f64af06ada01cd17872c9",
+      "evidence": "~/.cache/nts-scratch/1908/count-acceptance.tsv",
+      "sha256": "9e3ba40eece1d334953bc945c522d955f7088757ce27ffba8f42f2393520d1f7",
+      "decision": "Coordinator acceptance for #1908 of up to 1% more instructions on clbg-k-nucleotide for the 8192 live heap reduction",
+      "issue": 1908
+    },
+    {
+      "path": "benchmarks/cases/clbg-k-nucleotide",
+      "backend": "llvm",
+      "perOp": 14061481,
+      "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "fc0cb07a8e943082cd2f64af06ada01cd17872c9",
+      "evidence": "~/.cache/nts-scratch/1908/count-acceptance.tsv",
+      "sha256": "9e3ba40eece1d334953bc945c522d955f7088757ce27ffba8f42f2393520d1f7",
+      "decision": "Coordinator acceptance for #1908 of up to 1% more instructions on clbg-k-nucleotide for the 8192 live heap reduction",
+      "issue": 1908
+    },
+    {
       "path": "benchmarks/cases/event-state",
       "backend": "c",
       "perOp": 1533,
