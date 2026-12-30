@@ -262,6 +262,8 @@
         "tooling/bench/peak-rss-cell.test.ts",
         "tooling/bench/peak-rss-cell.ts",
         "tooling/bench/record-migrations.ts",
+        "tooling/bench/recount-base.ts",
+        "tooling/bench/recount-driver.ts",
         "tooling/bench/run-cells.ts",
         "tooling/bench/run-evidence.test.ts",
         "tooling/bench/run-evidence.ts",
@@ -1489,7 +1491,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:d7622269f9782a0b1b37165280566d712b12930c633fceb886911c17581a345d"
+      "source": "sha256:554422b9f95b3559127da03554a245329d0d5a993d3aae84611801de3ffce5e3"
     }
   }
 }
