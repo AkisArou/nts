@@ -15,8 +15,14 @@ fn the_real_compiler_catalogue_keeps_its_partial_claims() {
     assert!(date.uses.as_ref().unwrap().contains(&Use::Construct));
     assert!(!date.members.as_ref().unwrap().contains("now"));
     let json = &manifest.provides[&FeatureId::parse("es:JSON").unwrap()];
-    assert!(json.members.as_ref().unwrap().contains("stringify"));
-    assert!(!json.members.as_ref().unwrap().contains("parse"));
+    let members: Vec<_> = json
+        .members
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(members, ["parse", "stringify"]);
     assert!(json.uses.as_ref().unwrap().is_empty());
 }
 
