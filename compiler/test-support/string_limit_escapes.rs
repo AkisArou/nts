@@ -16,12 +16,15 @@ pub(crate) const LIMIT: u32 = 4096;
 
 const FIXTURE: &str =
     include_str!("../../tests/programs/overlong-string-results-raise/src/main.ts");
+const VIEW_FIXTURE: &str =
+    include_str!("../../tests/programs/a-typed-view-text-past-the-string-limit/src/main.ts");
 
 /// The fixture's source with its limit replaced by [`LIMIT`], and an
 /// `escapes()` export that answers every case on both inputs, one per line,
 /// as `name input result`.
 pub(crate) fn source() -> String {
     const SPELLED: &str = "const limit = 536870888;";
+    const VIEW_LIMIT: &str = "const viewTextLimit = 536870888;";
     assert_eq!(
         FIXTURE.matches(SPELLED).count(),
         1,
@@ -36,6 +39,8 @@ pub(crate) fn source() -> String {
         })
         .collect();
     assert!(cases.len() > 20, "the fixture's cases: {cases:?}");
+    assert_eq!(VIEW_FIXTURE.matches(VIEW_LIMIT).count(), 1);
+    source.push_str(&VIEW_FIXTURE.replace(VIEW_LIMIT, &format!("const viewTextLimit = {LIMIT};")));
     source.push_str("\nexport function escapes(): string {\n  const lines: string[] = [];\n");
     for case in cases {
         for over in ["false", "true"] {
@@ -43,6 +48,7 @@ pub(crate) fn source() -> String {
                 .expect("writing to a string");
         }
     }
+    source.push_str("  lines.push(viewTextRoutes(), viewTextForCount(2));\n");
     source.push_str("  return lines.join(\"\\n\");\n}\n");
     source
 }
@@ -118,7 +124,9 @@ errorInAnArrayText true Invalid string length
 arrayText false 7
 arrayText true Invalid string length
 consoleLine false written
-consoleLine true Invalid string length";
+consoleLine true Invalid string length
+Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,1
+3,3,3,3,3,4,3,3,1";
 
 /// A project whose one source is `source`, in `dir`: the fixture's options.
 /// Its names are the scratch project's own, never a package's tracked files.

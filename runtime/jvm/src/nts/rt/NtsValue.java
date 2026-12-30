@@ -402,7 +402,7 @@ public final class NtsValue {
             return "[object DataView]";
         }
         if (ref instanceof NtsView) {
-            return NtsView.join((NtsView) ref, ",");
+            return NtsView.joinBounded((NtsView) ref, ",", limit);
         }
         // A runtime class nobody taught to print -- a `Date`, whose text
         // depends on the time zone, among them -- stops by name rather than

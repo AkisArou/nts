@@ -3737,7 +3737,6 @@ static SIGNATURES: &[Declared] = &[
     ("nts_view_get", None, None, Raising::NoRaise),
     ("nts_view_index", None, None, Raising::NoRaise),
     ("nts_view_index_fn", None, None, Raising::NoRaise),
-    ("nts_view_join", None, None, Raising::NoRaise),
     (
         "nts_view_join_bounded",
         BOUNDED_JOIN_PARAMETERS,
@@ -4005,8 +4004,8 @@ pub fn uses_runtime_helper(program: &super::Program) -> bool {
 }
 
 /// Whether a helper whose answer is an erased value (C's `NtsValue`) can hand
-/// the program an erased array it did not erase itself
-/// (`lower::printed::may_erase_an_array`).
+/// the program an erased array or view it did not erase itself
+/// (`lower::printed::may_erase_a_joined_object`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErasedArrays {
     /// It can: a value it makes, or one that arrives from a host or a

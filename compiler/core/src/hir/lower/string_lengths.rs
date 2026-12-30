@@ -83,8 +83,15 @@ pub(super) fn a_call_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) -> b
                 || (name.is_some_and(|name| LocaleCase::named(name).is_some())
                     && !probe.arguments_of(at).is_empty())
         }
-        Some(HirType::Managed(ManagedType::Array(_) | ManagedType::View(_))) => {
+        Some(HirType::Managed(ManagedType::Array(_))) => name == Some("join"),
+        Some(ty @ HirType::Managed(ManagedType::View(_))) => {
             name == Some("join")
+                || (name == Some("toString")
+                    && probe.arguments_of(at).is_empty()
+                    && super::typed_arrays::numeric_view_element(&ty).is_some()
+                    && probe
+                        .view_member_owner(member.receiver, member.key)
+                        .is_none())
         }
         _ => false,
     }

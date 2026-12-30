@@ -33,7 +33,8 @@ static NtsString *nts_dataview_to_string(NtsHeader *object) {
 }
 NtsString *nts_view_to_string(NtsHeader *object) {
   NtsString *comma = NTS_TEXT(",");
-  NtsString *text = nts_view_join((const NtsView *)object, comma);
+  NtsString *text =
+      nts_view_join_bounded((const NtsView *)object, comma, NTS_STRING_LIMIT);
   nts_release(comma);
   return text;
 }

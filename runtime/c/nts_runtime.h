@@ -4193,12 +4193,11 @@ NtsArray *nts_array_slice_ref(const NtsArray *a, double from, double to);
 /* `join` on an array of strings. Only strings: every other element type needs a
  * conversion per element, which is a different question from this one. */
 NtsString *nts_array_join_str(const NtsArray *a, const NtsString *sep);
-/* `join` on an array of numbers, and on a typed array. Each element is
+/* `join` on an array of numbers. Each element is
  * formatted the way `String(x)` formats it, which is what
  * `Array.prototype.join` says; the separator is the only thing that can make
  * the result wide. */
 NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep);
-NtsString *nts_view_join(const NtsView *view, const NtsString *sep);
 /* The refused string (`nts_string_refused`) where the total exceeds
  * `limit`, the language operation's limit. */
 NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,

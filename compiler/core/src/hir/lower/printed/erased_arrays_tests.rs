@@ -1,11 +1,11 @@
-//! `may_erase_an_array` arm by arm, on programs built by hand: lowering never
+//! `may_erase_a_joined_object` arm by arm, on programs built by hand: lowering never
 //! emits a helper that may make an erased array without also handing the
 //! runtime a callback whose erased parameters set the fact first, so no
 //! source program shows the external-call arm alone.
 
 #![allow(clippy::unwrap_used)]
 
-use super::{Hierarchy, may_erase_an_array};
+use super::{Hierarchy, may_erase_a_joined_object};
 use crate::hir::runtime::{self, ErasedArrays};
 use crate::hir::{
     Absent, Block, Callee, Func, HirType, ManagedType, Op, OpKind, Program, Terminator, ValueId,
@@ -63,7 +63,7 @@ fn program(exported: bool, ops: &[(OpKind, HirType)]) -> Program {
 }
 
 fn makes(program: &Program) -> bool {
-    may_erase_an_array(&SemanticSnapshot::default(), &Hierarchy::default(), program)
+    may_erase_a_joined_object(&SemanticSnapshot::default(), &Hierarchy::default(), program)
 }
 
 fn external(name: &str, ty: HirType) -> (OpKind, HirType) {

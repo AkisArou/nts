@@ -3855,12 +3855,6 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
-        name: "nts_view_join",
-        returns: "ptr",
-        params: &["ptr", "ptr"],
-        attributes: &[],
-    },
-    Signature {
         name: "nts_view_join_bounded",
         returns: "ptr",
         params: &["ptr", "ptr", "i32"],

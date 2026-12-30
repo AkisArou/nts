@@ -770,11 +770,6 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
         "nts_is_set" => (types::VALUE, "isSet", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_table" => (types::VALUE, "isTable", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_promise" => (types::VALUE, "isPromise", "(Lnts/rt/NtsValue;)Z"),
-        "nts_view_join" => (
-            types::VIEW_BASE,
-            "join",
-            "(Lnts/rt/NtsView;Ljava/lang/String;)Ljava/lang/String;",
-        ),
         "nts_view_join_bounded" => (
             types::VIEW_BASE,
             "joinBounded",

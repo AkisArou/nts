@@ -718,8 +718,9 @@ impl FuncBuilder<'_> {
         let name = self
             .literal_name(member)
             .unwrap_or_else(|| "a computed name".to_owned());
-        if super::view_methods::element_method(&name)
-            && let Some(owner) = self.allocated_view_method_owner(id, receiver, member, &name)?
+        if (super::view_methods::element_method(&name) || name == "toString")
+            && let Some(key) = self.property_key(member).map(MemberKey::method)
+            && let Some(owner) = self.allocated_view_method_owner(id, receiver, &key, &name)?
         {
             return self.lower_object_method(id, receiver, owner, member, arguments);
         }
@@ -730,15 +731,12 @@ impl FuncBuilder<'_> {
         &self,
         id: NodeId,
         receiver: ValueId,
-        member: NodeId,
+        key: &MemberKey,
         name: &str,
     ) -> Result<Option<TypeId>, Diagnostic> {
-        let Some(key) = self.property_key(member).map(MemberKey::method) else {
-            return Ok(None);
-        };
         let receiver_op = &self.values[receiver.0 as usize];
         if !self.hierarchy.declares.iter().any(|(&class, members)| {
-            members.contains(&key) && self.represent(class).as_ref() == Some(&receiver_op.ty)
+            members.contains(key) && self.represent(class).as_ref() == Some(&receiver_op.ty)
         }) {
             return Ok(None);
         }
@@ -748,7 +746,7 @@ impl FuncBuilder<'_> {
             OpKind::ViewOfClass { view, class } if view == receiver => Some(class),
             _ => None,
         }) {
-            return Ok(self.hierarchy.declaring(class, &key).map(|_| class));
+            return Ok(self.hierarchy.declaring(class, key).map(|_| class));
         }
         if matches!(&receiver_op.kind, OpKind::Call { callee: Callee::External(helper), .. } if helper == "nts_view_new")
         {
@@ -916,11 +914,32 @@ impl FuncBuilder<'_> {
                 let separator = self.join_separator(id, arguments)?;
                 self.checked_array_join(id, "nts_view_join_bounded", receiver, separator)
             }
+            "toString" if arguments.is_empty() && self.view_element(receiver).is_some() => {
+                self.lower_view_to_string(id, receiver)
+            }
             other => Err(self.unsupported(
                 id,
                 &format!("`{other}` on a typed array, which this compiler does not provide yet"),
             )),
         }
+    }
+
+    fn lower_view_to_string(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        // Array.prototype.toString calls the receiver's join. The builtin
+        // join is known only when the source class cannot supply an override.
+        if self
+            .allocated_view_method_owner(id, receiver, &MemberKey::named("join"), "join")?
+            .is_some()
+        {
+            return Err(self.unsupported(id, "typed array toString with an overridden join"));
+        }
+        self.validate_view(id, receiver, "join")?;
+        let separator = self.join_separator(id, &[])?;
+        self.checked_array_join(id, "nts_view_join_bounded", receiver, separator)
     }
 
     /// `copyWithin` and `set`: the two that move bytes within storage the

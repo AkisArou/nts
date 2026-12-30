@@ -215,7 +215,7 @@ const ELEMENTWISE: &[&str] = &[
     "nts_view_set",
     "nts_view_fill",
     "nts_view_copy_within",
-    "nts_view_join",
+    "nts_view_join_bounded",
     "nts_view_slice",
     "nts_view_subarray",
     "nts_view_like",

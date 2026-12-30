@@ -130,11 +130,6 @@ NtsString *nts_view_join_bounded(const NtsView *view, const NtsString *sep,
   return out;
 }
 
-NtsString *nts_view_join(const NtsView *view, const NtsString *sep) {
-  NTS_NOT_REFUSED(sep);
-  return nts_view_join_bounded(view, sep, UINT32_MAX);
-}
-
 /* Advance a cursor in a fresh string of the chosen width. */
 __attribute__((always_inline)) static inline unsigned char *
 nts_join_copy_part(unsigned char *out, NtsUnits part, bool wide) {

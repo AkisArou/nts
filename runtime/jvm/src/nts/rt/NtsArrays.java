@@ -76,11 +76,13 @@ final class NtsArrays {
         return out.toString();
     }
 
+    // A bound on the UTF-16 length of every Number spelling.
+    static final int NUMBER_TEXT_MAX_UNITS = 40;
+
     static boolean appendJoinedNumber(StringBuilder out, String separator, double value, int limit) {
         long prefix = (long) out.length() + separator.length();
-        // Every Number spelling fits in 40 code units. Only format into a
-        // temporary when this bound cannot settle whether the part fits.
-        if (prefix + 40 <= limit) {
+        // Only format into a temporary when the bound cannot settle whether the part fits.
+        if (prefix + NUMBER_TEXT_MAX_UNITS <= limit) {
             out.append(separator);
             NtsRuntime.appendNumber(out, value);
             return true;

@@ -15,11 +15,22 @@ use crate::common;
 use crate::string_limit_escapes::{self, EXPECTED, LIMIT};
 
 const DRIVER: &str = "import nts.gen.Program;
+import nts.rt.NtsValue;
+import nts.rt.NtsView;
+import nts.rt.NtsViewF64;
 
 public final class Drive {
     public static void main(String[] args) throws Exception {
         Program.class.getMethod(args[0]).invoke(null);
         System.out.print(Program.escapes());
+
+        // The view fits in the test heap. Growing its decimal text up to the
+        // limit would exhaust the heap before the join could signal overflow.
+        NtsView view = NtsViewF64.of(1_200_000);
+        NtsView.fill(view, -0.0000012345678901234567, 0, 1_200_000);
+        if (NtsValue.valueToString(NtsValue.ofObject(view), 16_000_000) != null) {
+            throw new AssertionError(\"the join must refuse before allocating its output\");
+        }
     }
 }
 ";

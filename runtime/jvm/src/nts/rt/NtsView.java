@@ -239,12 +239,23 @@ public abstract class NtsView extends NtsAnyView {
      * `1n` as `1` and would be right, and answering something else would not
      * be caught by anything downstream.
      */
-    public static String join(NtsView view, String separator) {
+    public static String joinBounded(NtsView view, String separator, int limit) {
         int n = elements(view);
         if (n == 0) {
             return "";
         }
-        StringBuilder out = new StringBuilder(NtsArrays.joinCapacity(n, separator, 8));
+        long separators = (long) (n - 1) * separator.length();
+        int capacity = NtsArrays.joinCapacity(n, separator, 8);
+        // Prove ordinary joins fit from the maximum width of a Number. When
+        // they might overflow, measure before the output builder can grow.
+        if (separators + (long) n * NtsArrays.NUMBER_TEXT_MAX_UNITS > limit) {
+            long units = joinedUnits(view, n, separators, limit);
+            if (units > limit) {
+                return null;
+            }
+            capacity = (int) units;
+        }
+        StringBuilder out = new StringBuilder(capacity);
         for (int i = 0; i < n; i++) {
             if (i != 0) {
                 out.append(separator);
@@ -253,14 +264,15 @@ public abstract class NtsView extends NtsAnyView {
         }
         return out.toString();
     }
-    public static String joinBounded(NtsView view, String separator, int limit) {
-        int n = elements(view);
-        if ((long) Math.max(0, n - 1) * separator.length() > limit) { return null; }
-        StringBuilder out = new StringBuilder(NtsArrays.joinCapacity(n, separator, 8));
-        for (int i = 0; i < n; i++) {
-            if (!NtsArrays.appendJoinedNumber(out, i == 0 ? "" : separator, view.readAt(i), limit)) { return null; }
+
+    private static long joinedUnits(NtsView view, int count, long units, int limit) {
+        StringBuilder number = new StringBuilder(NtsArrays.NUMBER_TEXT_MAX_UNITS);
+        for (int i = 0; i < count && units <= limit; i++) {
+            number.setLength(0);
+            NtsRuntime.appendNumber(number, view.readAt(i));
+            units += number.length();
         }
-        return out.toString();
+        return units;
     }
 
     public static double indexOf(NtsView view, double value, double from) {
