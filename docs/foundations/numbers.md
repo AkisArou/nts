@@ -175,6 +175,9 @@ longest-prefix grammar, and `parseInt` its integer one. The value of a decimal
 span, for `Number(s)` and `parseFloat`, comes from **ffc**, a C port of
 fast_float (vendored, unedited): correctly rounded by Eisel–Lemire with
 fast_float's slow path behind it, and independent of the C library's locale.
+The first code unit lets digits and signs bypass the leading whitespace scan.
+The scan and `Number(s)` use the same ECMAScript whitespace predicate as
+`trim`. The one-byte decimal integer loop checks only for digits.
 
 ## Math
 
@@ -293,6 +296,7 @@ including `Math` on the JVM (J3).
 - `number-format`
 - `number-format-double`
 - `number-format-significant`
+- `parse-float`
 - `parse-int-decimal`
 - `parse-int-default`
 - `parse-int-runtime`

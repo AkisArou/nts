@@ -278,5 +278,6 @@ the code.
 - `str-slice-keep-huge`
 - `str-split`
 - `str-template`
+- `str-trim`
 - `strings`
 - `substrings`

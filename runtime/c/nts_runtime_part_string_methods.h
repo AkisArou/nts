@@ -34,35 +34,63 @@ double nts_json_number(const NtsString *s, const NtsArray *tape, double at) {
   return value;
 }
 
-double nts_parse_float(const NtsString *s) {
-  NTS_NOT_REFUSED(s);
-  if (!s) {
-    return (double)NAN;
-  }
-  const NtsUnits input = nts_units(s);
-  uint32_t units = s->length;
+/* StrWhiteSpaceChar is the same set used by trim. Keep the scan out of the
+ * numeric entry paths, where a digit or sign already settles the question. */
+static inline __attribute__((always_inline)) uint32_t
+nts_number_space_end(NtsUnits input) {
   uint32_t at = 0;
-  /* `StrWhiteSpaceChar`: `WhiteSpace` and `LineTerminator`, the set `trim`
-   * removes, the Unicode space separators and LS and PS included. */
-  while (at < units && nts_str_is_space(nts_units_at(input, at))) {
-    at++;
+  if (input.wide) {
+    const uint16_t *text = input.data;
+    while (at < input.length && nts_str_is_space(text[at])) {
+      at++;
+    }
+  } else {
+    const unsigned char *text = input.data;
+    while (at < input.length && nts_str_is_space(text[at])) {
+      at++;
+    }
+  }
+  return at;
+}
+
+static NTS_NOINLINE uint32_t nts_skip_number_space(NtsUnits input) {
+  return nts_number_space_end(input);
+}
+
+/* Specialize the grammar to the storage width at entry. The digit loops
+ * then read one known-width unit at a time. */
+static inline __attribute__((always_inline)) double
+nts_parse_float_units(NtsUnits input) {
+  uint32_t units = input.length;
+  uint32_t at = 0;
+  uint32_t first = nts_units_at(input, 0);
+  /* The range contains the signs, dot and digits. Its other characters also
+   * bypass trimming and are rejected by the grammar below. */
+  if (first - '+' > '9' - '+') {
+    at = nts_skip_number_space(input);
+    if (at == units) {
+      return (double)NAN;
+    }
+    first = nts_units_at(input, at);
   }
   uint32_t start = at;
-  bool negative = false;
-  if (at < units &&
-      (nts_units_at(input, at) == '+' || nts_units_at(input, at) == '-')) {
-    negative = nts_units_at(input, at) == '-';
-    at++;
+  bool negative = first == '-';
+  if (first == '+' || negative) {
+    if (++at == units) {
+      return (double)NAN;
+    }
+    first = nts_units_at(input, at);
   }
-  /* `Infinity`, spelled out. Checked before the digits because it shares no
-   * prefix with them and because "Infinity" is the only word form admitted. */
-  static const char infinity[] = "Infinity";
-  uint32_t spelled = 0;
-  while (spelled < 8u && at + spelled < units &&
-         nts_units_at(input, at + spelled) == (uint16_t)infinity[spelled]) {
-    spelled++;
-  }
-  if (spelled == 8u) {
+  if (first == 'I') {
+    static const char infinity[] = "Infinity";
+    if (units - at < sizeof infinity - 1) {
+      return (double)NAN;
+    }
+    for (uint32_t i = 1; i < sizeof infinity - 1; i++) {
+      if (nts_units_at(input, at + i) != (uint16_t)infinity[i]) {
+        return (double)NAN;
+      }
+    }
     return negative ? -(double)INFINITY : (double)INFINITY;
   }
 
@@ -106,8 +134,8 @@ double nts_parse_float(const NtsString *s) {
    * a digit, a sign, a dot or an `e` -- so one byte each is exact and no
    * encoding step is needed: a narrow string's are read where they are. */
   uint32_t length = at - start;
-  if ((s->flags & NTS_TWO_BYTE) == 0) {
-    return nts_decimal_value(NTS_ELEMENTS(s, const char) + start, length);
+  if (!input.wide) {
+    return nts_decimal_value((const char *)input.data + start, length);
   }
   char stack[64];
   char *text = stack;
@@ -128,24 +156,51 @@ double nts_parse_float(const NtsString *s) {
   return value;
 }
 
-double nts_parse_int(const NtsString *s, int32_t base) {
+static NTS_NOINLINE double nts_parse_float_wide(const NtsString *s) {
+  return nts_parse_float_units((NtsUnits){NTS_STRING_DATA(s), s->length, true});
+}
+
+double nts_parse_float(const NtsString *s) {
   NTS_NOT_REFUSED(s);
-  if (!s) {
+  if (!s || s->length == 0) {
     return (double)NAN;
   }
-  const NtsUnits input = nts_units(s);
-  uint32_t units = s->length;
-  uint32_t at = 0;
-  /* The specification's `StrWhiteSpaceChar`, which is what `trimStart` uses. */
-  while (at < units && nts_str_is_space(nts_units_at(input, at))) {
-    at++;
+  if ((s->flags & NTS_TWO_BYTE) != 0) {
+    return nts_parse_float_wide(s);
   }
-  bool negative = false;
-  if (at < units &&
-      (nts_units_at(input, at) == '+' || nts_units_at(input, at) == '-')) {
-    negative = nts_units_at(input, at) == '-';
-    at++;
+  return nts_parse_float_units(
+      (NtsUnits){NTS_STRING_DATA(s), s->length, false});
+}
+
+static inline double nts_parse_int_decimal(const unsigned char *text,
+                                           const unsigned char *end,
+                                           uint32_t digit, bool negative) {
+  /* At most 15 decimal digits fit exactly in a double. Accumulate that
+   * prefix as an integer, then keep the general parser's floating-point
+   * accumulation for longer inputs. */
+  const unsigned char *exact_end = end - text > 15 ? text + 15 : end;
+  int64_t exact = digit;
+  while (++text < exact_end) {
+    digit = (uint32_t)*text - '0';
+    if (digit > 9u) {
+      return negative ? -(double)exact : (double)exact;
+    }
+    exact = exact * 10 + digit;
   }
+  double value = (double)exact;
+  for (; text < end; text++) {
+    digit = (uint32_t)*text - '0';
+    if (digit > 9u) {
+      break;
+    }
+    value = value * 10.0 + (double)digit;
+  }
+  return negative ? -value : value;
+}
+
+static inline __attribute__((always_inline)) double
+nts_parse_int_digits(NtsUnits input, uint32_t at, int32_t base, bool negative) {
+  uint32_t units = input.length;
   if (base != 0 && (base < 2 || base > 36)) {
     return (double)NAN;
   }
@@ -158,6 +213,13 @@ double nts_parse_int(const NtsString *s, int32_t base) {
   }
   if (base == 0) {
     base = 10;
+  }
+  if (base == 10 && !input.wide) {
+    const unsigned char *text = input.data;
+    uint32_t digit = (uint32_t)text[at] - '0';
+    return digit <= 9u
+               ? nts_parse_int_decimal(text + at, text + units, digit, negative)
+               : (double)NAN;
   }
   double value = 0.0;
   uint32_t digits = 0;
@@ -186,18 +248,103 @@ double nts_parse_int(const NtsString *s, int32_t base) {
   return negative ? -value : value;
 }
 
+static inline __attribute__((always_inline)) double
+nts_parse_int_slow_units(NtsUnits input, int32_t base) {
+  uint32_t at = 0;
+  uint32_t first = nts_units_at(input, 0);
+  bool negative = false;
+  if (first - '0' > 9u) {
+    if (first != '+' && first != '-') {
+      at = nts_number_space_end(input);
+      if (at == input.length) {
+        return (double)NAN;
+      }
+      first = nts_units_at(input, at);
+    }
+    negative = first == '-';
+    if (first == '+' || negative) {
+      if (++at == input.length) {
+        return (double)NAN;
+      }
+    }
+  }
+  return nts_parse_int_digits(input, at, base, negative);
+}
+
+/* A tail from the narrow decimal path keeps the scan's live registers off
+ * that path. Dispatch on width once for both the whitespace and digit loops. */
+static NTS_NOINLINE double nts_parse_int_slow(const NtsString *s,
+                                              int32_t base) {
+  const NtsUnits input = nts_units(s);
+  if (input.wide) {
+    return nts_parse_int_slow_units((NtsUnits){input.data, input.length, true},
+                                    base);
+  }
+  return nts_parse_int_slow_units((NtsUnits){input.data, input.length, false},
+                                  base);
+}
+
+double nts_parse_int(const NtsString *s, int32_t base) {
+  NTS_NOT_REFUSED(s);
+  if (!s || s->length == 0) {
+    return (double)NAN;
+  }
+  if ((s->flags & NTS_TWO_BYTE) != 0 || (base != 10 && base != 0)) {
+    return nts_parse_int_slow(s, base);
+  }
+  const unsigned char *text = NTS_ELEMENTS(s, const unsigned char);
+  const unsigned char *end = text + s->length;
+  uint32_t digit = (uint32_t)*text - '0';
+  bool negative = false;
+  if (digit > 9u) {
+    negative = *text == '-';
+    if (*text != '+' && !negative) {
+      return nts_parse_int_slow(s, base);
+    }
+    if (++text == end) {
+      return (double)NAN;
+    }
+    digit = (uint32_t)*text - '0';
+    if (digit > 9u) {
+      return (double)NAN;
+    }
+  }
+  if (base == 0 && digit == 0 && end - text >= 2 && (text[1] | 0x20) == 'x') {
+    return nts_parse_int_slow(s, base);
+  }
+  return nts_parse_int_decimal(text, end, digit, negative);
+}
+
 double nts_str_to_number(const NtsString *s) {
   NTS_NOT_REFUSED(s);
   if (s == NULL) {
     return 0.0;
   }
   const NtsUnits input = nts_units(s);
+  /* A narrow string is already bytes, and NBSP is its only non-ASCII space. */
+  if (!input.wide) {
+    if (input.length == 0) {
+      return 0.0;
+    }
+    const unsigned char *from = input.data;
+    const unsigned char *to = from + input.length;
+    while (from < to && nts_str_is_space(*from)) {
+      from++;
+    }
+    while (to > from && nts_str_is_space(to[-1])) {
+      to--;
+    }
+    return from == to
+               ? 0.0
+               : nts_number_literal((const char *)from, (size_t)(to - from));
+  }
+  const uint16_t *wide = input.data;
   uint32_t from = 0;
-  uint32_t to = s->length;
-  while (from < to && nts_str_is_space(nts_units_at(input, from))) {
+  uint32_t to = input.length;
+  while (from < to && nts_str_is_space(wide[from])) {
     from++;
   }
-  while (to > from && nts_str_is_space(nts_units_at(input, to - 1))) {
+  while (to > from && nts_str_is_space(wide[to - 1])) {
     to--;
   }
   if (from == to) {
@@ -205,12 +352,6 @@ double nts_str_to_number(const NtsString *s) {
   }
 
   size_t length = (size_t)(to - from);
-  /* A narrow string's units are its bytes, read where they are. A unit above
-   * 0x7F is no part of any literal, and the grammar below refuses it as any
-   * other stray character. */
-  if (!input.wide) {
-    return nts_number_literal((const char *)input.data + from, length);
-  }
   /* A wide one is copied to bytes. Long enough for every literal a program
    * writes and short enough to sit in a frame; past it a heap copy, since the
    * value is decided by the leading digits and the exponent and neither
@@ -227,7 +368,7 @@ double nts_str_to_number(const NtsString *s) {
     text = owned;
   }
   for (size_t at = 0; at < length; at++) {
-    uint32_t unit = nts_units_at(input, from + (uint32_t)at);
+    uint32_t unit = wide[from + at];
     if (unit > 0x7Fu) {
       nts_heap_free(owned);
       return (double)NAN;
