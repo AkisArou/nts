@@ -25,10 +25,13 @@ resolves each specifier, and nts compiles only a program that type-checks.
 
 ## Evaluation order
 
-Modules run in post-order over their static imports and re-exports, in source
-order, starting from the modules nothing imports, so a module's dependencies
-run before it, as in node. Cycles are evaluated rather than refused: a module
-in a cycle sees the bindings that have already run.
+The compiler links declaration bindings and re-exports before scheduling any
+module's evaluation. Modules then run in post-order over their static imports
+and re-exports, in source order, starting from the modules nothing imports.
+If every project root is imported and the selected entry is in a cycle,
+evaluation enters the cycle at that entry. A project with no explicit entry
+files publishes that entry's exports. The selection prefers a sole root,
+then a root named `main.ts` or `main.tsx`, then the first project root.
 
 Two differences from node: every module in the program runs at startup,
 including one nothing imports, and an `import type` still orders its target
@@ -36,10 +39,12 @@ before the importer.
 
 A binding read before it is initialized follows the temporal dead zone:
 
-- a module's top-level code that reads another module's binding before that
-  module has run is reported at compile time, NTS1004 (classes are not
-  checked);
-- within a module, the read throws `ReferenceError: Cannot access 'x' before
+- A direct top-level read of another module's binding before that
+  module has run is reported at compile time as NTS1004. This check covers
+  variable bindings.
+- When starting evaluation from a cyclic entry, a function called during
+  evaluation checks a binding it can reach before its declaring module runs.
+- Within a module, the read throws `ReferenceError: Cannot access 'x' before
   initialization` at run time.
 
 ## Dynamic `import()`

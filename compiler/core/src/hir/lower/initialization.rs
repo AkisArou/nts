@@ -1483,7 +1483,7 @@ fn leaves_or_suspends(probe: &FuncBuilder, at: NodeId) -> bool {
 /// One traversal per module frontier, with cached bodies and bounded worklists.
 /// A frontier ends at each binding, including each element of a pattern.
 pub(super) fn analyze(
-    snapshot: &SemanticSnapshot,
+    snapshot: &super::LoweringSnapshot<'_>,
     probe: &FuncBuilder,
     closures: &[ClosureInfo],
     readers: &PrivateReaders,
@@ -1509,6 +1509,7 @@ pub(super) fn analyze(
     };
     // The bindings module evaluation has stored, each by its own module's.
     let mut stored = FxHashSet::default();
+    let startup_positions = super::module_evaluation::cyclic_startup_positions(snapshot);
     for (module, record) in snapshot.modules.iter().enumerate() {
         evaluate_module(
             &mut analysis,
@@ -1516,6 +1517,7 @@ pub(super) fn analyze(
             module,
             record.root,
             &mut stored,
+            startup_positions.as_deref(),
         );
     }
     analysis.never_stored = bindings
@@ -1534,6 +1536,7 @@ fn evaluate_module(
     module: usize,
     root: NodeId,
     stored: &mut FxHashSet<u32>,
+    startup_positions: Option<&[usize]>,
 ) {
     let probe = summaries.probe;
     let bindings = summaries.bindings;
@@ -1551,8 +1554,22 @@ fn evaluate_module(
         while let Some(event) = pending.pop() {
             match event {
                 Event::Access(at, symbol) => {
-                    if bindings[&symbol].module == module {
-                        observe_module_access(analysis, probe, at, symbol, &ready, stored);
+                    let declaring = bindings[&symbol].module;
+                    if declaring == module {
+                        observe_module_access(
+                            analysis,
+                            probe,
+                            at,
+                            symbol,
+                            ready.contains(&symbol),
+                            stored.contains(&symbol),
+                        );
+                    } else if startup_positions
+                        .is_some_and(|positions| positions[module] < positions[declaring])
+                    {
+                        // A hoisted function is already callable, even if a
+                        // binding its body uses has yet to initialize.
+                        observe_module_access(analysis, probe, at, symbol, false, false);
                     }
                 }
                 Event::Store(symbol) => {
@@ -1627,18 +1644,17 @@ fn observe_module_access(
     probe: &FuncBuilder,
     at: NodeId,
     symbol: u32,
-    ready: &FxHashSet<u32>,
-    stored: &FxHashSet<u32>,
+    ready: bool,
+    stored: bool,
 ) {
     let binding = analysis.bindings[&symbol];
-    if !ready.contains(&symbol) {
+    if !ready {
         analysis.early.insert(symbol);
         if binding.lexical {
             analysis.guard(probe, at, symbol);
         }
     }
-    if binding.starts_undefined() && !stored.contains(&symbol) && probe.assigned_value(at).is_none()
-    {
+    if binding.starts_undefined() && !stored && probe.assigned_value(at).is_none() {
         analysis.unassigned_reads.insert((at, symbol));
         analysis.read_unassigned.insert(symbol);
     }

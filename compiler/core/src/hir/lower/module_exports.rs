@@ -128,6 +128,107 @@ pub(super) fn binding_of(probe: &FuncBuilder, id: NodeId) -> Option<(NodeId, Str
     Some((function, name.to_owned()))
 }
 
+/// Static import roots, shared by publication and evaluation.
+pub(super) struct ModuleRoots {
+    imported: Vec<bool>,
+    cycle_entry: Option<usize>,
+}
+
+impl ModuleRoots {
+    pub(super) fn new(snapshot: &SemanticSnapshot) -> Self {
+        let imported = imported_modules(snapshot);
+        let cycle_entry = if unimported_root(snapshot, &imported).is_none() {
+            entry_source(snapshot, &imported).and_then(|entry| {
+                snapshot.modules.iter().position(|module| {
+                    snapshot
+                        .sources
+                        .get(module.file.0 as usize)
+                        .is_some_and(|source| {
+                            std::ptr::eq(source, entry) && in_a_cycle(snapshot, module)
+                        })
+                })
+            })
+        } else {
+            None
+        };
+        Self {
+            imported,
+            cycle_entry,
+        }
+    }
+
+    pub(super) fn unimported(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.imported.len()).filter(|&at| !self.imported[at])
+    }
+
+    pub(super) fn cycle_entry(&self) -> Option<usize> {
+        self.cycle_entry
+    }
+}
+
+fn imported_modules(snapshot: &SemanticSnapshot) -> Vec<bool> {
+    let mut imported = vec![false; snapshot.modules.len()];
+    for target in snapshot.modules.iter().flat_map(|module| &module.imports) {
+        if let Some(flag) = imported.get_mut(target.0 as usize) {
+            *flag = true;
+        }
+    }
+    imported
+}
+
+fn is_project_root(source: &nts_diagnostics::SourceFile) -> bool {
+    source.root && !source.display_path.as_str().ends_with(".d.ts")
+}
+
+fn unimported_root<'a>(
+    snapshot: &'a SemanticSnapshot,
+    imported: &[bool],
+) -> Option<&'a nts_diagnostics::SourceFile> {
+    snapshot
+        .modules
+        .iter()
+        .zip(imported)
+        .filter(|(_, imported)| !**imported)
+        .filter_map(|(module, _)| snapshot.sources.get(module.file.0 as usize))
+        .find(|source| is_project_root(source))
+}
+
+/// Which module supplies the source workload for a differential check.
+///
+/// Prefer a single captured root, then a root named `main.ts` or `main.tsx`,
+/// then an unimported root in module order, then the first captured root.
+/// Dependencies found through import resolution do not get a vote.
+#[must_use]
+pub fn project_entry(snapshot: &SemanticSnapshot) -> Option<&nts_diagnostics::SourceFile> {
+    entry_source(snapshot, &imported_modules(snapshot))
+}
+
+fn entry_source<'a>(
+    snapshot: &'a SemanticSnapshot,
+    imported: &[bool],
+) -> Option<&'a nts_diagnostics::SourceFile> {
+    let mut roots = snapshot
+        .sources
+        .iter()
+        .filter(|source| is_project_root(source));
+    let first = roots.next()?;
+    if let Some(second) = roots.next() {
+        [first, second]
+            .into_iter()
+            .chain(roots)
+            .find(|source| {
+                matches!(
+                    source.display_path.file_name(),
+                    Some("main.ts" | "main.tsx")
+                )
+            })
+            .or_else(|| unimported_root(snapshot, imported))
+            .or(Some(first))
+    } else {
+        Some(first)
+    }
+}
+
 /// Note a module whose exports the fallback rule passed over -- when passing
 /// it over was a *guess* rather than the rule working.
 ///
@@ -401,46 +502,21 @@ pub(super) fn public_api(
     module: &ModuleScope,
     entry_files: &[String],
 ) -> PublicSurface {
-    let mut imported = vec![false; snapshot.modules.len()];
-    for module in &snapshot.modules {
-        for target in &module.imports {
-            if let Some(flag) = imported.get_mut(target.0 as usize) {
-                *flag = true;
-            }
-        }
-    }
+    let roots = snapshot.module_roots();
     let mut api: Vec<(String, String)> = Vec::new();
     let mut namespaces: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut functions: Vec<String> = Vec::new();
     let mut unpublished: Vec<(String, String, usize)> = Vec::new();
     let mut opaque: Vec<String> = Vec::new();
     let mut optional: Vec<(String, u32, HirType)> = Vec::new();
-    // Where the surface starts.
-    //
-    // A project that named its root files said which modules are the product,
-    // and nothing else has to be inferred. A project that named none -- every
-    // tsconfig that uses only `include` -- leaves the question open, and
-    // "nothing imports it" is the answer this has always given.
-    //
-    // **That answer is wrong whenever a module's own dependency imports it
-    // back**, and it is wrong in the loudest possible way: the module
-    // contributes no exports, and therefore no *declines* either, so its whole
-    // surface goes missing with nothing said about any of it. `fs` publishes
-    // none of its 303 exports because `fs/src/utf8-stream.ts` imports four
-    // functions from `fs/src/main.ts`. `util` publishes `width.ts`'s three --
-    // an orphan helper nothing in the module references -- because `width.ts`
-    // imports `main.ts` and so `main.ts` is "imported" and `width.ts` is not.
-    //
-    // There is no rule over the import graph that picks `main.ts` in both.
-    // "Not imported from outside my own cycle" answers `fs`, whose two modules
-    // are a genuine cycle, and leaves `util`, whose back edge is one-way. "An
-    // importer that is itself a root does not disqualify" answers `util` and
-    // makes every `posix.ts` an entry. The fact that `main.ts` is the module
-    // and `width.ts` is a helper is not in the type graph. It is in the
-    // tsconfig, which is why `entry` exists.
-    for (entry, into) in snapshot.modules.iter().zip(&imported) {
+    // Explicit entry files define the product. With no explicit entry, keep
+    // publishing the unimported modules. If an entry's own imports lead back
+    // to it and no project root is unimported, select the same entry as Node's
+    // comparison workload. Its linked export table already contains the
+    // declaration bindings, even when evaluation has not started yet.
+    for (at, (entry, imported)) in snapshot.modules.iter().zip(&roots.imported).enumerate() {
         let is_entry = if entry_files.is_empty() {
-            !*into
+            !*imported || roots.cycle_entry() == Some(at)
         } else {
             snapshot
                 .sources
@@ -448,7 +524,7 @@ pub(super) fn public_api(
                 .is_some_and(|source| entry_files.contains(&source.uri))
         };
         if !is_entry {
-            if entry_files.is_empty() && *into {
+            if entry_files.is_empty() && *imported {
                 record_unpublished(snapshot, entry, &mut unpublished);
             }
             continue;

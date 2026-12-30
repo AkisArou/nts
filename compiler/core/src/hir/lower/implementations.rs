@@ -17,6 +17,7 @@ pub(super) struct LoweringSnapshot<'a> {
     /// The types of the program's copies of errors (`error_copies`).
     pub(super) error_copies: FxHashSet<super::TypeId>,
     implementations: ImplementationIndex,
+    module_roots: OnceLock<super::module_exports::ModuleRoots>,
     /// Every node carrying a symbol, in snapshot order. Shared by probes and
     /// body builders so evolving declarations read only their own mentions.
     mentions: OnceLock<FxHashMap<SymbolId, Vec<NodeId>>>,
@@ -44,11 +45,17 @@ impl<'a> LoweringSnapshot<'a> {
             rebound_static_calls: FxHashSet::default(),
             error_copies: FxHashSet::default(),
             implementations: ImplementationIndex::build(semantic),
+            module_roots: OnceLock::new(),
             mentions: OnceLock::new(),
             written: OnceLock::new(),
             dictionary_members: OnceLock::new(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
         }
+    }
+
+    pub(super) fn module_roots(&self) -> &super::module_exports::ModuleRoots {
+        self.module_roots
+            .get_or_init(|| super::module_exports::ModuleRoots::new(self.semantic))
     }
 
     pub(super) fn implementation_of(&self, declaration: NodeId) -> NodeId {

@@ -113,6 +113,7 @@ use self::module_evaluation::{
     LazyModule, ModuleRoles, add_lazy_modules, evaluation_order, initializer_function,
     lower_module_initializer, mark_refused_initializers, module_evaluate_name, module_root_runs,
 };
+pub use self::module_exports::project_entry;
 use self::module_exports::{
     binding_of, declaration_is_exported, declared_literal, declared_string_literal, literal_text,
     publish_surface,

@@ -2,6 +2,7 @@
 
 use super::module_bindings::{EvaluationDisposition, InitializerTarget};
 use super::module_cut_writes::{CutProbe, CutWrites};
+use super::module_exports::ModuleRoots;
 use super::{
     BinOp, Callee, Copy, Diagnostic, Exit, Func, FuncBuilder, Handler, HirType, LayoutCollector,
     Lowered, LoweringSnapshot, MODULE_INIT, ModuleScope, NO_FOREIGN, NodeId, OpKind, Origin,
@@ -323,12 +324,9 @@ pub(super) fn module_statements(
 /// the *order* of a module's imports is observable and the graph stores them
 /// ordered.
 ///
-/// Rooted at the modules nothing imports, then at every other module in index
-/// order. The two-stage roll call matters: rooting at every module in index
-/// order put `ex-cycle`'s `a` before `b` where node runs `b` first, because the
-/// walk entered the cycle at whichever member the file order happened to reach
-/// first rather than at the entry. Modules with no incoming edge are the
-/// entries, and starting there is what makes the walk agree.
+/// Rooted at the modules nothing imports, then at the selected cyclic entry,
+/// then at every other module in index order. Starting at the entry gives
+/// the same order within its cycle as Node.
 ///
 /// Every other module is still a root afterwards, because the frontend does not
 /// know the product: a library's surface is its exports and an executable's is
@@ -428,6 +426,10 @@ const FAILED: i128 = 3;
 /// Over the snapshot alone, so lowering and the feature walk that precedes it
 /// (`features::ModuleEvaluation`) read one answer.
 pub(crate) fn module_roles(snapshot: &SemanticSnapshot) -> ModuleRoles {
+    module_roles_from(snapshot, &ModuleRoots::new(snapshot))
+}
+
+fn module_roles_from(snapshot: &SemanticSnapshot, roots: &ModuleRoots) -> ModuleRoles {
     let count = snapshot.modules.len();
     let mut namespace: Vec<Option<TypeId>> = vec![None; count];
     let mut imports = Vec::new();
@@ -442,14 +444,6 @@ pub(crate) fn module_roles(snapshot: &SemanticSnapshot) -> ModuleRoles {
             // it names: no evaluation edge, though the module keeps its role.
             if !rejects_its_options(snapshot, call) {
                 imports.push((call, module));
-            }
-        }
-    }
-    let mut imported = vec![false; count];
-    for module in &snapshot.modules {
-        for target in &module.imports {
-            if let Some(flag) = imported.get_mut(target.0 as usize) {
-                *flag = true;
             }
         }
     }
@@ -471,8 +465,10 @@ pub(crate) fn module_roles(snapshot: &SemanticSnapshot) -> ModuleRoles {
         reached
     };
     let eager = closure_from(
-        (0..count)
-            .filter(|at| !imported[*at] && namespace[*at].is_none())
+        roots
+            .unimported()
+            .filter(|&at| namespace[at].is_none())
+            .chain(roots.cycle_entry())
             .collect(),
         &[],
     );
@@ -511,7 +507,7 @@ pub fn evaluates_module_scope(name: &str) -> bool {
 /// a global has to exist before a function names it.
 pub(super) fn add_lazy_modules(snapshot: &LoweringSnapshot<'_>, module: &mut ModuleScope) {
     let probe = FuncBuilder::probe(snapshot);
-    module.roles = module_roles(snapshot);
+    module.roles = module_roles_from(snapshot, snapshot.module_roots());
     module.evaluated = vec![None; snapshot.modules.len()];
     for (at, lazy) in module.roles.lazy.iter().enumerate() {
         if !*lazy {
@@ -546,7 +542,7 @@ pub(super) fn add_lazy_modules(snapshot: &LoweringSnapshot<'_>, module: &mut Mod
 }
 
 pub(super) fn evaluation_order(
-    snapshot: &SemanticSnapshot,
+    snapshot: &LoweringSnapshot<'_>,
     lazy: &[bool],
 ) -> (Vec<usize>, Vec<Vec<usize>>) {
     #[derive(Clone, Copy, PartialEq)]
@@ -570,25 +566,10 @@ pub(super) fn evaluation_order(
     let mut cycles = Vec::new();
     let mut path: Vec<usize> = Vec::new();
 
-    // Entries first: a module nothing imports. That is what node starts from,
-    // and inside a cycle it decides the answer -- for `b <-> a` reached from
-    // `main`, node evaluates `b, a, main`, and starting the walk at `b` instead
-    // gives `a, b, main`. Both are valid dependency orders and only one is
-    // node's.
-    //
-    // The remaining modules are roots too, in index order, so a component
-    // every member of which is imported -- a cycle with nothing outside it --
-    // is still evaluated rather than skipped.
-    let mut imported = vec![false; snapshot.modules.len()];
-    for module in &snapshot.modules {
-        for target in &module.imports {
-            if let Some(flag) = imported.get_mut(target.0 as usize) {
-                *flag = true;
-            }
-        }
-    }
-    let roots = (0..snapshot.modules.len())
-        .filter(|at| !imported[*at])
+    let entries = snapshot.module_roots();
+    let roots = entries
+        .unimported()
+        .chain(entries.cycle_entry())
         .chain(0..snapshot.modules.len());
 
     // An explicit stack rather than recursion: a module graph is program input,
@@ -629,6 +610,20 @@ pub(super) fn evaluation_order(
         }
     }
     (order, cycles)
+}
+
+/// Startup positions for checking calls made during evaluation of a project
+/// whose entry participates in its own import cycle.
+pub(super) fn cyclic_startup_positions(snapshot: &LoweringSnapshot<'_>) -> Option<Vec<usize>> {
+    let roots = snapshot.module_roots();
+    roots.cycle_entry()?;
+    let roles = module_roles_from(snapshot, roots);
+    let (order, _) = evaluation_order(snapshot, &roles.lazy);
+    let mut positions = vec![usize::MAX; snapshot.modules.len()];
+    for (position, module) in order.into_iter().enumerate() {
+        positions[module] = position;
+    }
+    Some(positions)
 }
 
 /// The module initializer: every module-scope statement, in evaluation order,

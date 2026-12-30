@@ -1307,60 +1307,11 @@ const STRINGS: &[&str] = &["", "hello world", "abcabc", "héllo wörld", "a\u{1F
 
 /// The file to hand to node: the program's own root, never a module it only
 /// imports. The functions compared have to be *importable*, and node imports
-/// one module. Over the root files the tsconfig names, declaration files
-/// aside, as the capture recorded them:
-///
-/// 1. a single root is the entry -- a benchmark's `case.ts`;
-/// 2. among several, the one named `main.ts` or `main.tsx` -- a test
-///    program's `src/main.ts`;
-/// 3. otherwise the first root no other module imports, and when every root
-///    is imported (roots that import each other), the first root.
-///
-/// **Roots, not every module.** The rule used to take the first module named
-/// `main.ts` anywhere in the program, and jetstream-lebab-wtb vendors two
-/// (`vendor/ast-types/lib/main.ts`, `vendor/recast/main.ts`): its `case.ts`
-/// was never planned, and the vendored module's exports were. A module the
-/// program reaches by an import is never a root, so it is never the entry.
-/// And roots, not the order modules were decoded in: a program's first module
-/// is whatever its root imports first, so every Are We Fast Yet case's base
-/// class was once its entry, and `bench-agree` compared none of them.
+/// one module.
 fn entry_module(snapshot: &nts_semantic_schema::SemanticSnapshot) -> Result<Utf8PathBuf> {
-    let root = |source: &nts_diagnostics::SourceFile| {
-        source.root && !source.display_path.as_str().ends_with(".d.ts")
-    };
-    let roots: Vec<_> = snapshot
-        .sources
-        .iter()
-        .filter(|source| root(source))
-        .collect();
-    match roots.as_slice() {
-        [] => bail!("the program names no root file"),
-        [only] => return Ok(only.display_path.clone()),
-        _ => {}
-    }
-    if let Some(main) = roots.iter().find(|source| {
-        source
-            .display_path
-            .file_name()
-            .is_some_and(|name| name == "main.ts" || name == "main.tsx")
-    }) {
-        return Ok(main.display_path.clone());
-    }
-    let imported: std::collections::HashSet<nts_semantic_schema::ModuleId> = snapshot
-        .modules
-        .iter()
-        .flat_map(|module| module.imports.iter().copied())
-        .collect();
-    let unimported = snapshot
-        .modules
-        .iter()
-        .enumerate()
-        .find_map(|(index, module)| {
-            let id = nts_semantic_schema::ModuleId(u32::try_from(index).ok()?);
-            let source = snapshot.sources.get(module.file.0 as usize)?;
-            (root(source) && !imported.contains(&id)).then(|| source.display_path.clone())
-        });
-    Ok(unimported.unwrap_or_else(|| roots[0].display_path.clone()))
+    hir::lower::project_entry(snapshot)
+        .map(|source| source.display_path.clone())
+        .context("the program names no root file")
 }
 
 #[cfg(test)]
