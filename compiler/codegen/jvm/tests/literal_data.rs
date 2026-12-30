@@ -1,4 +1,5 @@
 use crate::common;
+use std::fmt::Write as _;
 
 #[path = "../../common/test-support/literal_data.rs"]
 mod fixture;
@@ -6,12 +7,39 @@ mod fixture;
 #[test]
 fn large_constant_array_construction_verifies_and_keeps_fresh_children() {
     for control in [None, Some(269)] {
-        check(control);
+        check(&fixture::project(control), "matrix", control.is_none());
     }
 }
 
-fn check(control: Option<usize>) {
-    let dir = fixture::project(control);
+#[test]
+fn large_constant_records_verify_and_keep_their_own_keys() {
+    for control in [false, true] {
+        check(&fixture::record_project(control), "records", !control);
+    }
+}
+
+#[test]
+fn large_constant_array_can_exceed_a_constant_pool_of_doubles() {
+    for length in [32, 33_000] {
+        let mut source = String::from("export function values(): number[] { return [\n");
+        for value in 0..length {
+            let _ = write!(source, "{value}.25,");
+        }
+        let _ = writeln!(
+            source,
+            "]; }}\nexport function work(n: number): number {{\n\
+             const data = values();\nreturn data[n] + data[{}] - 0.5;\n}}",
+            length - 1
+        );
+        check(
+            &fixture::write_project("literal-pool", &source),
+            "values",
+            length > 32,
+        );
+    }
+}
+
+fn check(dir: &crate::scratch::ScratchDir, site: &str, compact: bool) {
     let snapshot = fixture::frontend()
         .snapshot(&dir.join("tsconfig.json"))
         .expect("capture");
@@ -28,8 +56,8 @@ fn check(control: Option<usize>) {
         result
             .classes
             .iter()
-            .any(|class| class.path().contains("/literal/Builder$matrix$")),
-        control.is_none(),
+            .any(|class| class.path().contains(&format!("/Program-literal${site}$"))),
+        compact,
     );
     for class in result.classes {
         let path = dir.join(class.path());
@@ -42,13 +70,13 @@ fn check(control: Option<usize>) {
     let classpath = format!("{dir}:{jar}");
     std::fs::write(
         dir.join("Drive.java"),
-        r#"
+        r"
 class Drive {
     public static void main(String[] args) {
         System.out.println((long)nts.gen.Program.work(2));
     }
 }
-"#,
+",
     )
     .expect("write driver");
     let java = common::tool("java").expect("JDK required");
@@ -58,5 +86,5 @@ class Drive {
         .output()
         .expect("Java driver");
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, fixture::oracle(&dir));
+    assert_eq!(output.stdout, fixture::oracle(dir));
 }

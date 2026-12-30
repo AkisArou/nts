@@ -3,10 +3,10 @@
 //! allocation sites, and ownership facts.
 
 use super::{
-    ArrayFill, Func, HirType, ManagedType, OpKind, UnOp, ValueId, operands_of,
+    ArrayFill, Func, HirType, ManagedType, OpKind, Program, UnOp, ValueId, operands_of,
     operands_of_terminator,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 
 const MIN_STORES: usize = 1024;
@@ -28,7 +28,24 @@ pub struct Array {
 #[derive(Debug)]
 pub enum Item {
     Number(NumberData),
+    Bool,
     Array(Box<Array>),
+    Record(Box<Record>),
+}
+
+/// One concrete record and its first writes, in source order. Fields absent
+/// from the recipe keep the allocator's initial state.
+#[derive(Debug)]
+pub struct Record {
+    pub sample: ValueId,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Debug)]
+pub struct Field {
+    pub index: u32,
+    pub ty: HirType,
+    pub item: Item,
 }
 
 /// The narrowest exact integer storage common to this column, or binary64.
@@ -59,7 +76,20 @@ struct ParsedArray {
 #[derive(Debug)]
 enum ParsedItem {
     Number(Number),
+    Bool(bool),
     Array(ParsedArray),
+    Record(ParsedRecord),
+}
+
+#[derive(Debug)]
+struct ParsedRecord {
+    allocation: ValueId,
+    fields: Vec<(u32, ParsedItem)>,
+}
+
+enum Store {
+    Array(ValueId, u32),
+    Field(ValueId, u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +194,15 @@ impl Reader<'_> {
         Number::of(&op.kind)
     }
 
+    /// The scalar payloads this plan can write into prepared storage.
+    /// Strings and absent or erased values still use their original writes.
+    fn scalar(&self, value: ValueId) -> Option<ParsedItem> {
+        match self.func.value(value).kind {
+            OpKind::ConstBool(value) => Some(ParsedItem::Bool(value)),
+            _ => self.number(value).map(ParsedItem::Number),
+        }
+    }
+
     fn array(&mut self, allocation: ValueId, depth: usize) -> Option<ParsedArray> {
         if depth == MAX_DEPTH {
             return None;
@@ -187,40 +226,80 @@ impl Reader<'_> {
         }
         let mut items = Vec::new();
         for index in 0..length {
-            items.push(self.item(allocation, index, depth)?);
+            let (store, item) = self.store(depth)?;
+            if !matches!(store, Store::Array(into, at) if into == allocation && at as usize == index)
+            {
+                return None;
+            }
+            items.push(item);
         }
         Some(ParsedArray { allocation, items })
     }
 
-    fn item(&mut self, array: ValueId, index: usize, depth: usize) -> Option<ParsedItem> {
+    fn record(&mut self, allocation: ValueId, depth: usize) -> Option<ParsedRecord> {
+        if depth == MAX_DEPTH {
+            return None;
+        }
+        let mut fields = Vec::new();
+        loop {
+            let before = self.rest;
+            let stores = self.stores;
+            if let Some((Store::Field(into, index), item)) = self.store(depth)
+                && into == allocation
+            {
+                fields.push((index, item));
+            } else {
+                // Let the parent validate the store that consumes this object.
+                self.rest = before;
+                self.stores = stores;
+                break;
+            }
+        }
+        Some(ParsedRecord { allocation, fields })
+    }
+
+    fn store(&mut self, depth: usize) -> Option<(Store, ParsedItem)> {
         let mut child = None;
         loop {
             let at = self.next()?;
-            match self.func.value(at).kind {
-                _ if self.number(at).is_some() => {}
+            let (store, value) = match self.func.value(at).kind {
+                _ if self.scalar(at).is_some() => continue,
                 OpKind::ArrayNew { .. } if child.is_none() => {
-                    child = Some(self.array(at, depth + 1)?);
+                    child = Some((at, ParsedItem::Array(self.array(at, depth + 1)?)));
+                    continue;
+                }
+                OpKind::ObjectNew {
+                    frame: false,
+                    region: None,
+                } if child.is_none() => {
+                    child = Some((at, ParsedItem::Record(self.record(at, depth + 1)?)));
+                    continue;
                 }
                 OpKind::ArraySet {
-                    array: into,
-                    index: at,
+                    array,
+                    index,
                     value,
                     ..
-                } if into == array && self.number(at)?.index()? as usize == index => {
-                    self.stores += 1;
-                    return match child {
-                        Some(child) if child.allocation == value => Some(ParsedItem::Array(child)),
-                        Some(_) => None,
-                        None => Some(ParsedItem::Number(self.number(value)?)),
-                    };
-                }
+                } => (Store::Array(array, self.number(index)?.index()?), value),
+                OpKind::FieldSet {
+                    object,
+                    field,
+                    value,
+                } => (Store::Field(object, field), value),
                 _ => return None,
-            }
+            };
+            self.stores += 1;
+            let item = match child {
+                Some((definition, item)) if definition == value => item,
+                Some(_) => return None,
+                None => self.scalar(value)?,
+            };
+            return Some((store, item));
         }
     }
 }
 
-fn shape(func: &Func, arrays: &[&ParsedArray]) -> Option<Array> {
+fn array_shape(program: &Program, func: &Func, arrays: &[&ParsedArray]) -> Option<Array> {
     let first = arrays.first()?;
     let ty = &func.value(first.allocation).ty;
     if arrays
@@ -234,42 +313,17 @@ fn shape(func: &Func, arrays: &[&ParsedArray]) -> Option<Array> {
         .all(|array| array.items.len() == first.items.len())
         .then(|| u32::try_from(first.items.len()).ok())
         .flatten();
-    let items = arrays.iter().flat_map(|array| &array.items);
+    let items = arrays
+        .iter()
+        .flat_map(|array| &array.items)
+        .collect::<Vec<_>>();
     let HirType::Managed(ManagedType::Array(destination)) = ty else {
         return None;
     };
-    let item = match items.clone().next() {
-        Some(ParsedItem::Number(_)) => {
-            if !matches!(**destination, HirType::Float { .. } | HirType::Int { .. }) {
-                return None;
-            }
-            let numbers = items.map(|item| match item {
-                ParsedItem::Number(n) => Some(*n),
-                ParsedItem::Array(_) => None,
-            });
-            let numbers = numbers.collect::<Option<Vec<_>>>()?;
-            let encoding = NumberData::of(numbers.into_iter());
-            if encoding == NumberData::Float && !matches!(**destination, HirType::Float { .. }) {
-                return None;
-            }
-            Some(Item::Number(encoding))
-        }
-        Some(ParsedItem::Array(_)) => {
-            let children = items
-                .map(|item| match item {
-                    ParsedItem::Array(array) => Some(array),
-                    ParsedItem::Number(_) => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            if children
-                .iter()
-                .any(|child| &func.value(child.allocation).ty != destination.as_ref())
-            {
-                return None;
-            }
-            Some(Item::Array(Box::new(shape(func, &children)?)))
-        }
-        None => None,
+    let item = if items.is_empty() {
+        None
+    } else {
+        Some(item_shape(program, func, destination, &items)?)
     };
     Some(Array {
         sample: first.allocation,
@@ -279,16 +333,130 @@ fn shape(func: &Func, arrays: &[&ParsedArray]) -> Option<Array> {
     })
 }
 
+fn item_shape(
+    program: &Program,
+    func: &Func,
+    destination: &HirType,
+    items: &[&ParsedItem],
+) -> Option<Item> {
+    Some(match items.first()? {
+        ParsedItem::Number(_) => Item::Number(number_shape(destination, items)?),
+        ParsedItem::Bool(_)
+            if *destination == HirType::Bool
+                && items.iter().all(|item| matches!(item, ParsedItem::Bool(_))) =>
+        {
+            Item::Bool
+        }
+        ParsedItem::Array(_) => {
+            let children = items
+                .iter()
+                .map(|&item| match item {
+                    ParsedItem::Array(array) if func.value(array.allocation).ty == *destination => {
+                        Some(array)
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Item::Array(Box::new(array_shape(program, func, &children)?))
+        }
+        ParsedItem::Record(_) => {
+            Item::Record(Box::new(record_shape(program, func, destination, items)?))
+        }
+        ParsedItem::Bool(_) => return None,
+    })
+}
+
+fn number_shape(destination: &HirType, items: &[&ParsedItem]) -> Option<NumberData> {
+    if !matches!(destination, HirType::Float { .. } | HirType::Int { .. }) {
+        return None;
+    }
+    let numbers = items
+        .iter()
+        .map(|&item| match item {
+            ParsedItem::Number(n) => Some(*n),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let encoding = NumberData::of(numbers.into_iter());
+    if encoding == NumberData::Float && !matches!(destination, HirType::Float { .. }) {
+        return None;
+    }
+    Some(encoding)
+}
+
+fn record_shape(
+    program: &Program,
+    func: &Func,
+    destination: &HirType,
+    items: &[&ParsedItem],
+) -> Option<Record> {
+    let HirType::Managed(ManagedType::Object(ty)) = destination else {
+        return None;
+    };
+    let layout = program.layout(*ty)?;
+    let records = items
+        .iter()
+        .map(|&item| match item {
+            ParsedItem::Record(record) if func.value(record.allocation).ty == *destination => {
+                Some(record)
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let first = records.first()?;
+    if records
+        .iter()
+        .any(|record| record.fields.len() != first.fields.len())
+    {
+        return None;
+    }
+    let mut seen = FxHashSet::default();
+    let mut fields = Vec::with_capacity(first.fields.len());
+    for (column, &(index, _)) in first.fields.iter().enumerate() {
+        if !seen.insert(index) {
+            return None;
+        }
+        let ty = &layout.fields.get(index as usize)?.ty;
+        let values = records
+            .iter()
+            .map(|record| {
+                let (actual, value) = &record.fields[column];
+                (*actual == index).then_some(value)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        fields.push(Field {
+            index,
+            ty: ty.clone(),
+            item: item_shape(program, func, ty, &values)?,
+        });
+    }
+    Some(Record {
+        sample: first.allocation,
+        fields,
+    })
+}
+
 fn encode(array: &ParsedArray, shape: &Array, data: &mut Vec<u8>) -> Option<()> {
     if shape.fixed_length.is_none() {
         data.extend_from_slice(&u32::try_from(array.items.len()).ok()?.to_le_bytes());
     }
     for item in &array.items {
-        match (item, shape.item.as_ref()?) {
-            (ParsedItem::Number(n), Item::Number(encoding)) => n.write(*encoding, data)?,
-            (ParsedItem::Array(child), Item::Array(shape)) => encode(child, shape, data)?,
-            _ => return None,
+        encode_item(item, shape.item.as_ref()?, data)?;
+    }
+    Some(())
+}
+
+fn encode_item(item: &ParsedItem, shape: &Item, data: &mut Vec<u8>) -> Option<()> {
+    match (item, shape) {
+        (ParsedItem::Number(n), Item::Number(encoding)) => n.write(*encoding, data)?,
+        (ParsedItem::Bool(value), Item::Bool) => data.push(u8::from(*value)),
+        (ParsedItem::Array(child), Item::Array(shape)) => encode(child, shape, data)?,
+        (ParsedItem::Record(record), Item::Record(shape)) => {
+            for ((_, value), field) in record.fields.iter().zip(&shape.fields) {
+                encode_item(value, &field.item, data)?;
+            }
         }
+        _ => return None,
     }
     Some(())
 }
@@ -323,7 +491,13 @@ fn closed(func: &Func, span: &[ValueId], root: ValueId, uses: &[usize]) -> bool 
     outside.values().all(|&count| count == 0)
 }
 
-fn find_at(func: &Func, block: usize, at: usize, uses: &mut Option<Vec<usize>>) -> Option<Plan> {
+fn find_at(
+    program: &Program,
+    func: &Func,
+    block: usize,
+    at: usize,
+    uses: &mut Option<Vec<usize>>,
+) -> Option<Plan> {
     let ops = &func.blocks[block].ops;
     let (&root, rest) = ops.get(at + 1..)?.split_first()?;
     let OpKind::ArrayNew { length, .. } = func.value(root).kind else {
@@ -350,7 +524,7 @@ fn find_at(func: &Func, block: usize, at: usize, uses: &mut Option<Vec<usize>>) 
     ) {
         return None;
     }
-    let array = shape(func, &[&parsed])?;
+    let array = array_shape(program, func, &[&parsed])?;
     let mut data = Vec::new();
     encode(&parsed, &array, &mut data)?;
     Some(Plan {
@@ -365,13 +539,13 @@ fn find_at(func: &Func, block: usize, at: usize, uses: &mut Option<Vec<usize>>) 
 /// Find the disjoint runs a backend can replace. Blocks too small to pay for
 /// a plan never build a use census or examine literal shapes.
 #[must_use]
-fn find(func: &Func) -> Vec<Plan> {
+fn find(program: &Program, func: &Func) -> Vec<Plan> {
     let mut out = Vec::new();
     let mut uses = None;
     for (block, body) in func.blocks.iter().enumerate() {
         let mut at = 0;
         while body.ops.len() - at >= MIN_STORES {
-            if let Some(plan) = find_at(func, block, at, &mut uses) {
+            if let Some(plan) = find_at(program, func, block, at, &mut uses) {
                 at = plan.span.end;
                 out.push(plan);
             } else {
@@ -392,8 +566,8 @@ pub struct Plans {
 }
 
 impl Plans {
-    pub fn select(func: &Func, keep: impl Fn(&Plan) -> bool) -> Self {
-        let sites: Vec<_> = find(func).into_iter().filter(keep).collect();
+    pub fn select(program: &Program, func: &Func, keep: impl Fn(&Plan) -> bool) -> Self {
+        let sites: Vec<_> = find(program, func).into_iter().filter(keep).collect();
         if sites.is_empty() {
             return Self::default();
         }

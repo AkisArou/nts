@@ -2,17 +2,21 @@
 
 use super::{Emission, Operand, Platform, Site, array_descriptor, array_element, global, ty_of};
 use nts_core::hir::layout::ELEMENTS_OFFSET;
-use nts_core::hir::literal_data::{Array, Item, NumberData, Plan};
+use nts_core::hir::literal_data::{Array, Item, NumberData, Plan, Record};
 use nts_core::hir::{Func, HirType, ValueId};
 use nts_diagnostics::Diagnostic;
 use std::fmt::Write as _;
 
 pub(super) fn symbol(program: &Emission<'_>, func: &Func, root: ValueId) -> String {
-    global(&format!(
+    global(&identifier(program, func, root))
+}
+
+fn identifier(program: &Emission<'_>, func: &Func, root: ValueId) -> String {
+    format!(
         "__nts_literal_{}_{}",
         program.source_symbols.function(&func.name),
         root.0,
-    ))
+    )
 }
 
 pub(super) fn builder(
@@ -22,11 +26,13 @@ pub(super) fn builder(
     platform: Platform,
     plan: &Plan,
 ) -> Result<(), Diagnostic> {
-    let name = symbol(program, func, plan.root);
+    let identifier = identifier(program, func, plan.root);
+    let name = global(&identifier);
+    let data = global(&format!("{identifier}.data"));
     if !plan.data.is_empty() {
         let _ = write!(
             out,
-            "{name}.data = private unnamed_addr constant [{} x i8] c\"",
+            "{data} = private unnamed_addr constant [{} x i8] c\"",
             plan.data.len()
         );
         for &byte in &plan.data {
@@ -46,7 +52,7 @@ pub(super) fn builder(
     if !plan.data.is_empty() {
         let _ = writeln!(
             out,
-            "  %cursor = alloca ptr\n  store ptr {name}.data, ptr %cursor"
+            "  %cursor = alloca ptr\n  store ptr {data}, ptr %cursor"
         );
     }
     let mut body = Builder {
@@ -99,13 +105,7 @@ impl Builder<'_, '_> {
             plan.fixed_length
                 .map_or_else(|| format!("{array}.count"), |length| length.to_string())
         );
-        let value = match item {
-            Item::Array(child) => {
-                self.array(child, &format!("{branch}.item"))?;
-                format!("%a{}", child.sample.0)
-            }
-            Item::Number(encoding) => self.number(&branch, destination, *encoding)?,
-        };
+        let (value, _) = self.item(item, &format!("{branch}.item"), destination)?;
         let _ = writeln!(
             self.out,
             "  {array}.at = getelementptr inbounds {element}, ptr {array}.items, i64 {array}.i\n  \
@@ -115,6 +115,61 @@ impl Builder<'_, '_> {
              br label %{branch}.head\n{branch}.end:"
         );
         Ok(format!("{branch}.end"))
+    }
+
+    fn item(
+        &mut self,
+        item: &Item,
+        from: &str,
+        ty: &HirType,
+    ) -> Result<(String, String), Diagnostic> {
+        Ok(match item {
+            Item::Array(child) => {
+                let at = self.array(child, from)?;
+                (format!("%a{}", child.sample.0), at)
+            }
+            Item::Record(record) => self.record(record, from)?,
+            Item::Number(encoding) => (self.number(from, ty, *encoding)?, from.to_owned()),
+            Item::Bool => {
+                let bits = self.read(&format!("{from}.bool"), 1, "i8");
+                let value = format!("%{from}.boolean");
+                let _ = writeln!(self.out, "  {value} = trunc i8 {bits} to i1");
+                (value, from.to_owned())
+            }
+        })
+    }
+
+    fn record(&mut self, record: &Record, from: &str) -> Result<(String, String), Diagnostic> {
+        let name = format!("%o{}", record.sample.0);
+        let allocate = super::allocation(
+            self.program,
+            &self.program.cycle_graph,
+            self.func,
+            record.sample,
+            &name,
+            self.platform,
+        )?;
+        let _ = writeln!(self.out, "  {allocate}");
+        let mut at = from.to_owned();
+        for field in &record.fields {
+            let label = format!("o{}.f{}", record.sample.0, field.index);
+            let _ = writeln!(self.out, "  br label %{label}\n{label}:");
+            let (value, ended) = self.item(&field.item, &label, &field.ty)?;
+            at = ended;
+            let (offset, ty) = super::field_at(
+                self.program,
+                self.func,
+                record.sample,
+                field.index,
+                &field.ty,
+            )?;
+            let _ = writeln!(
+                self.out,
+                "  %{label}.slot = getelementptr i8, ptr {name}, i64 {offset}\n  \
+                 store {ty} {value}, ptr %{label}.slot",
+            );
+        }
+        Ok((name, at))
     }
 
     fn length(&mut self, fixed: Option<u32>, branch: &str) -> String {

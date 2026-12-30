@@ -253,7 +253,7 @@ impl<'e, 'p> BodyEmitter<'e, 'p> {
         let mut body = CodeWriter::new();
         let body_literals = self.literals.for_body(&func.name);
         let literal_data = if self.program.census.is_none() {
-            Plans::select(func, |_| true)
+            Plans::select(self.program.source, func, |_| true)
         } else {
             Plans::default()
         };

@@ -548,7 +548,7 @@ impl<'a> Emitter<'a> {
         let mut param_flags = Vec::new();
         let mut array_parameter_casts = Vec::new();
         let shape = types::Shape::packaged(program, package);
-        let literal_data = nts_core::hir::literal_data::Plans::select(func, |plan| {
+        let literal_data = nts_core::hir::literal_data::Plans::select(program, func, |plan| {
             crate::literal_data::fits(shape, func, plan)
         });
 

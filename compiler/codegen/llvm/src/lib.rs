@@ -5167,7 +5167,7 @@ fn function(
     let func = rebased.as_ref();
     let mut out = String::new();
     let literal_data = if program.census.is_none() {
-        nts_core::hir::literal_data::Plans::select(func, |_| true)
+        nts_core::hir::literal_data::Plans::select(program.source, func, |_| true)
     } else {
         nts_core::hir::literal_data::Plans::default()
     };

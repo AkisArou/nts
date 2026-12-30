@@ -21,7 +21,7 @@ use nts_semantic_schema::Origin;
 /// The two differ only where several classes have one layout, and there the
 /// shape's descriptor would make every one of them answer to the first class's
 /// name -- which is what made `new B() instanceof A` true.
-fn allocate_object(
+pub(super) fn allocate_object(
     writer: &mut CodeWriter,
     op: &nts_core::hir::Op,
     name: &str,

@@ -2,9 +2,9 @@
 
 use super::context::Context;
 use super::functions::value_name;
-use super::memory::{element_descriptor, element_type};
+use super::memory::{allocate_object, element_descriptor, element_type};
 use nts_codegen_common::CodeWriter;
-use nts_core::hir::literal_data::{Array, Item, NumberData, Plan};
+use nts_core::hir::literal_data::{Array, Item, NumberData, Plan, Record};
 use nts_core::hir::{Func, HirType, ManagedType, ValueId};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
@@ -152,13 +152,7 @@ fn array(
         format!("for (uint32_t {at} = 0; {at} < {count}; ++{at}) {{"),
     );
     writer.indent();
-    let expression = match item {
-        Item::Array(child) => {
-            array(writer, func, context, child)?;
-            value_name(child.sample)
-        }
-        Item::Number(encoding) => number(writer, origin, *encoding),
-    };
+    let expression = item_value(writer, func, context, item, origin)?;
     writer.line(origin, format!("{items}[{at}] = {expression};"));
     writer.dedent();
     writer.line(origin, "}");
@@ -166,6 +160,57 @@ fn array(
         writer.line(origin, "#endif");
     }
     Ok(())
+}
+
+fn item_value(
+    writer: &mut CodeWriter,
+    func: &Func,
+    context: &Context<'_>,
+    item: &Item,
+    origin: &Origin,
+) -> Result<String, Diagnostic> {
+    Ok(match item {
+        Item::Array(child) => {
+            array(writer, func, context, child)?;
+            value_name(child.sample)
+        }
+        Item::Record(child) => record(writer, func, context, child)?,
+        Item::Number(encoding) => number(writer, origin, *encoding),
+        Item::Bool => number(
+            writer,
+            origin,
+            NumberData::Integer {
+                bytes: 1,
+                signed: false,
+            },
+        ),
+    })
+}
+
+fn record(
+    writer: &mut CodeWriter,
+    func: &Func,
+    context: &Context<'_>,
+    record: &Record,
+) -> Result<String, Diagnostic> {
+    let op = func.value(record.sample);
+    let origin = &op.origin;
+    let layout = super::layouts::layout_of(context.program, &op.ty, origin)?;
+    let ty = nts_codegen_common::publication::object_type_name(layout);
+    let name = value_name(record.sample);
+    writer.line(origin, format!("{ty} *{name};"));
+    let allocate = allocate_object(writer, op, &name, false, None, context)?;
+    writer.line(origin, allocate);
+    for field in &record.fields {
+        let member = super::fields::c_member_at(layout, field.index as usize);
+        writer.line(origin, "{");
+        writer.indent();
+        let value = item_value(writer, func, context, &field.item, origin)?;
+        writer.line(origin, format!("{name}->{member} = {value};"));
+        writer.dedent();
+        writer.line(origin, "}");
+    }
+    Ok(name)
 }
 
 fn read_integer(writer: &mut CodeWriter, origin: &Origin, name: &str, bytes: u8) {

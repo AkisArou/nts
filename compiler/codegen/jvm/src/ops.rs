@@ -3453,17 +3453,25 @@ impl Emitter<'_> {
     }
 
     fn object_new(
-        &mut self,
+        &self,
         code: &mut Code,
         pool: &mut Pool,
         ty: &HirType,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<Placed, Diagnostic> {
+        let class = self.allocation_class(ty)?;
+        code.new_object(origin, pool, &class);
+        code.dup(origin);
+        code.invoke_special(origin, pool, &class, "<init>", "()V");
+        Ok(Placed::OnStack)
+    }
+
+    pub(crate) fn allocation_class(&self, ty: &HirType) -> Result<String, Diagnostic> {
         // The class to allocate, which is the interface's `X$Object` where the
         // layout is emitted as an interface; see `types::instance_class`. A
         // class with an identity allocates that, interface or not, or
         // `instanceof` could not tell it from a literal of its layout.
-        let class = match ty {
+        Ok(match ty {
             HirType::Managed(ManagedType::Object(id))
                 if crate::hierarchy::identity_of(self.program, *id).is_none()
                     && self
@@ -3487,11 +3495,7 @@ impl Emitter<'_> {
                     .unwrap_or_default()
             }
             _ => self.object_class(ty)?,
-        };
-        code.new_object(origin, pool, &class);
-        code.dup(origin);
-        code.invoke_special(origin, pool, &class, "<init>", "()V");
-        Ok(Placed::OnStack)
+        })
     }
 
     /// `nts_bigint_box` and `nts_bigint_unbox`, which are **identity on this
@@ -6211,7 +6215,7 @@ impl Emitter<'_> {
         program.layout(id).filter(|layout| program.is_split(layout))
     }
 
-    fn field_ref(
+    pub(crate) fn field_ref(
         &self,
         object: ValueId,
         field: u32,
