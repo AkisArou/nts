@@ -1529,14 +1529,23 @@ impl FuncBuilder<'_> {
                 return Err(self.unsupported(argument, "a spread argument to a Symbol constructor"));
             }
             self.lower_for_its_effects(argument)?;
+            if self.is_terminated() {
+                break;
+            }
         }
         let origin = self.origin(at);
-        let always = self.push(
-            super::OpKind::ConstBool(true),
-            HirType::Bool,
-            origin.clone(),
-        );
-        self.refuse_when(at, always, "TypeError", "Symbol is not a constructor")?;
+        if self.is_terminated() {
+            // An argument transferred control before the constructor ran.
+            let unreachable = self.new_block();
+            self.switch_to(unreachable);
+        } else {
+            let always = self.push(
+                super::OpKind::ConstBool(true),
+                HirType::Bool,
+                origin.clone(),
+            );
+            self.refuse_when(at, always, "TypeError", "Symbol is not a constructor")?;
+        }
         match self.type_of(at) {
             None | Some(HirType::Void | HirType::Erased) => {
                 Ok(self.push(super::OpKind::ConstUndefined, HirType::Void, origin))
