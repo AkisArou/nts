@@ -462,7 +462,7 @@ impl FuncBuilder<'_> {
         if completed == field {
             return Ok(Some(field));
         }
-        match self.iterator_literal_done(literal)? {
+        match self.iterator_literal_done(literal) {
             Some(true) => Ok(Some(completed)),
             Some(false) => Ok(Some(field)),
             None => Err(self.unsupported(
@@ -474,10 +474,10 @@ impl FuncBuilder<'_> {
 
     /// Select storage without evaluating the discriminator ahead of a
     /// `value` that may occur earlier in the source.
-    fn iterator_literal_done(&mut self, literal: NodeId) -> Result<Option<bool>, Diagnostic> {
+    fn iterator_literal_done(&self, literal: NodeId) -> Option<bool> {
         for property in self.children(literal).into_iter().rev() {
             if self.kind_of(property) == Some(syntax::SPREAD_ASSIGNMENT) {
-                return Ok(None);
+                return None;
             }
             if !self
                 .property_name(property)
@@ -489,14 +489,15 @@ impl FuncBuilder<'_> {
             let source = match parts.as_slice() {
                 [_, source] => Some(*source),
                 [name] if self.kind_of(property) == Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
-                    let symbol = self.shorthand_value_symbol(*name, "done")?;
-                    self.const_initializer_of(symbol)
+                    self.node(*name)
+                        .symbol
+                        .and_then(|symbol| self.const_initializer_of(symbol))
                 }
                 _ => None,
             };
-            return Ok(source.and_then(|source| self.constant_iterator_done(source)));
+            return source.and_then(|source| self.constant_iterator_done(source));
         }
-        Ok(Some(false))
+        Some(false)
     }
 
     fn constant_iterator_done(&self, mut source: NodeId) -> Option<bool> {
