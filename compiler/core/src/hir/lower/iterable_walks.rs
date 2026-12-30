@@ -1797,6 +1797,30 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// State carried between steps, excluding bindings declared within the walk.
+    fn carried_by_walk(
+        &self,
+        id: NodeId,
+        body: NodeId,
+        head: &Head,
+        element_symbols: &[Option<u32>],
+        index: Option<u32>,
+    ) -> Vec<u32> {
+        let mut carried: Vec<u32> = index.into_iter().collect();
+        self.assigned_symbols(body, &mut carried);
+        self.carry_what_the_head_assigns(head, &mut carried);
+        if let Some(symbol) = self.for_each_catch_binding(id)
+            && !carried.contains(&symbol)
+        {
+            carried.push(symbol);
+        }
+        let mut declared: Vec<u32> = element_symbols.iter().flatten().copied().collect();
+        self.declared_by_the_head(head, &mut declared);
+        self.declared_symbols(body, &mut declared);
+        carried.retain(|symbol| Some(*symbol) == index || !declared.contains(symbol));
+        carried
+    }
+
     /// The body of a walk, and what leaving it early closes.
     fn lower_walked_body(
         &mut self,
@@ -1906,18 +1930,7 @@ impl FuncBuilder<'_> {
         // the first live one is asked for rather than assumed.
         let (sequence_value, index, lent) = self.walk_start(&walk, sequence_value, &origin)?;
 
-        let mut carried: Vec<u32> = index.into_iter().collect();
-        self.assigned_symbols(body, &mut carried);
-        self.carry_what_the_head_assigns(&head, &mut carried);
-        if let Some(symbol) = self.for_each_catch_binding(id)
-            && !carried.contains(&symbol)
-        {
-            carried.push(symbol);
-        }
-        let mut declared: Vec<u32> = element_symbols.iter().flatten().copied().collect();
-        self.declared_by_the_head(&head, &mut declared);
-        self.declared_symbols(body, &mut declared);
-        carried.retain(|symbol| Some(*symbol) == index || !declared.contains(symbol));
+        let carried = self.carried_by_walk(id, body, &head, &element_symbols, index);
 
         // `steps: true` where there is a cursor, so the loop has a latch of its
         // own: the cursor is advanced there rather than at the end of the body,
