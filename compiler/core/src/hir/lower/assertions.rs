@@ -409,6 +409,7 @@ pub(super) fn read_forwarded_parameter(
     Some(read_payload(builder, id, value, want.clone(), usage))
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum PayloadUse {
     /// The declared type already supplies the payload's contract.
     ParameterSlot {
