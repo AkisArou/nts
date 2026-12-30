@@ -1,15 +1,14 @@
-//! The existing outcome and its one-change throwing-base control, unchanged,
-//! and a quiet override whose one body fills both of its slots
-//! (`quiet-override`). This observes one normal capture/preparation and the
-//! actual backend surface; it does not equate adapters or waive distinct
-//! dispatch bodies.
+//! The throwing-override outcome with base method-value controls, and a quiet
+//! override whose one body fills both slots (`quiet-override`). These exercise
+//! the prepared call routes and the JVM members they publish.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::scratch;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use camino::Utf8Path;
+use nts_core::hir::{Callee, OpKind, Prepared, Program};
 use nts_frontend_ts::Frontend;
 
 use crate::common;
@@ -172,21 +171,39 @@ fn assert_missing_slot_fact_conflicts(program: &nts_core::hir::Program) {
     }
 }
 
-#[test]
-fn the_throwing_override_and_its_throwing_base_control_both_emit() {
-    let (_owner, project) = materialise();
-    let config = Utf8Path::from_path(&project).unwrap().join("tsconfig.json");
+fn assert_raising_method_value(program: &Program, body: &str) {
+    assert!(program.funcs.iter().any(|func| func.name == body));
+    assert!(
+        program.funcs.iter().any(|func| {
+            func.name.ends_with("#call@raises")
+                && func.values.iter().any(|op| {
+                    matches!(&op.kind, OpKind::Call { callee: Callee::Direct(name), .. } if name == body)
+                })
+        }),
+        "no raising method-value entry calls {body} directly"
+    );
+}
+
+fn prepare_project(project: &Path) -> Prepared {
+    let config = Utf8Path::from_path(project).unwrap().join("tsconfig.json");
     let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&config)
-        .expect("one ordinary snapshot of the unchanged outcome");
+        .expect("one ordinary snapshot of the project");
     assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
-    let prepared = common::prepare(&snapshot).expect("valid JVM host-GC prepared HIR");
+    common::prepare(&snapshot).expect("valid JVM host-GC prepared HIR")
+}
+
+#[test]
+fn the_throwing_override_and_its_throwing_base_control_both_emit() {
+    let (_owner, project) = materialise();
+    let prepared = prepare_project(&project);
     for name in [
         "throughBase",
         "throughBaseAsAValue",
         "throughChild",
         "throughABaseThatCanThrow",
+        "throughABaseThatCanThrowAsAValue",
     ] {
         assert!(
             prepared
@@ -224,13 +241,10 @@ fn the_throwing_override_and_its_throwing_base_control_both_emit() {
         "the one-change throwing-base control is missing: {:?}",
         emitted.diagnostics
     );
-    // Since #843 a call through `Base` asks `Child`'s override too, so
-    // `Base#step` can raise and its raising slot is never its quiet ordinary
-    // body. Every call of `step` here sits inside a `try`, including the
-    // method read as a value (`const callback = source.step`), whose `try`
-    // is honest since #478 and dispatches at the raising slot. No call reaches
-    // the ordinary entry, so pruning empties the ordinary slot on both
-    // receivers while the owned pair relation still names it.
+    // The direct calls specialize to `Child` and `ThrowingChild`. The method
+    // reads choose those same declarations' callables, whose raising entries
+    // call the bodies directly. No call reaches a Base body in this fixture,
+    // so pruning empties both Base slots while the owned pair names them.
     let (raising, ordinary) = assert_slot_names(
         &prepared.program,
         "Base",
@@ -239,18 +253,12 @@ fn the_throwing_override_and_its_throwing_base_control_both_emit() {
         None,
     );
     let base = layout(&prepared.program, "Base");
-    assert_eq!(
-        base.methods
-            .get(&u32::try_from(ordinary).unwrap())
-            .map(String::as_str),
-        None
-    );
-    assert_eq!(
-        base.methods
-            .get(&u32::try_from(raising).unwrap())
-            .map(String::as_str),
-        Some("Base#step@raises")
-    );
+    for slot in [ordinary, raising] {
+        assert!(!base.methods.contains_key(&u32::try_from(slot).unwrap()));
+    }
+    for body in ["Child#step@raises", "ThrowingChild#step@raises"] {
+        assert_raising_method_value(&prepared.program, body);
+    }
     assert!(
         written("Child"),
         "the actual subject class must not disappear: {:?}",
@@ -260,8 +268,33 @@ fn the_throwing_override_and_its_throwing_base_control_both_emit() {
     let raising_name = nts_codegen_jvm::JvmProgram::new(&prepared.program)
         .dispatch_name(raising)
         .unwrap();
-    assert_emitted_slots(&emitted, &["Child", "Base"], &[&raising_name]);
+    assert_emitted_slots(&emitted, &["Child"], &[&raising_name]);
     assert_missing_slot_fact_conflicts(&prepared.program);
+}
+
+#[test]
+fn base_method_values_keep_their_own_raising_entries() {
+    let (_owner, project) = materialise();
+    let source = project.join("src/main.ts");
+    let mut text = std::fs::read_to_string(&source).unwrap();
+    text.push_str(
+        "
+export function throughTheBaseMethodValue(): number {
+    return viaBaseAsAValue(new Base(), 27);
+}
+
+export function throughTheThrowingBaseMethodValue(): number {
+    return viaThrowingBaseAsAValue(new ThrowingBase(), 101);
+}
+",
+    );
+    std::fs::write(&source, text).unwrap();
+    let prepared = prepare_project(&project);
+    for body in ["Base#step@raises", "ThrowingBase#step@raises"] {
+        assert_raising_method_value(&prepared.program, body);
+    }
+    let emitted = nts_codegen_jvm::emit(&prepared.program);
+    assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
 }
 
 /// A quiet override under a base that can throw has no raising copy, so its

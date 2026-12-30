@@ -698,7 +698,23 @@ impl FuncBuilder<'_> {
         // nothing until the call needed the returned signature to have a
         // class.
         self.materialize(id, &ty)?;
-        self.call_a_closure_entry(id, callee, this, args, &ty)
+        let value = self.call_a_closure_entry(id, callee, this, args, &ty)?;
+        if let HirType::Managed(ManagedType::Object(class)) = ty
+            && self.may_receive_absent_method_result(class)
+            && self.call_requires_method_result(id)
+        {
+            self.require_method_object(id, value)?;
+        }
+        Ok(value)
+    }
+
+    pub(super) fn call_requires_method_result(&self, id: NodeId) -> bool {
+        !self.discards_result(id)
+            && self
+                .snapshot
+                .node_types
+                .get(&id)
+                .is_some_and(|&ty| !self.admits_undefined(Some(ty)) && !self.admits_absence(ty))
     }
 
     /// Emit a call to a closure entry at `ty`, honouring the **uniform ABI** where the

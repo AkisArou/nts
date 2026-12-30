@@ -180,7 +180,6 @@ use self::representations::{
 };
 pub use self::representations::{erasable, representation, representation_with};
 pub(super) use self::returns::absent_of_result;
-use self::returns::closure_result_absent;
 pub(super) use self::returns::result_crosses;
 use self::signature_entries::{
     UniformArguments, declare_uniform_entries, disagreeing_arrivals, erased_call,
@@ -1776,6 +1775,8 @@ struct FuncBuilder<'a> {
     dictionary_slots: Option<(NodeId, NodeId, Vec<Option<NodeId>>)>,
     /// The receiver, in a method.
     this: Option<ValueId>,
+    /// The JavaScript absence represented by a method-value entry's empty receiver.
+    this_absence: Absent,
     /// Field initializers being expanded at their allocation sites. A `new`
     /// inside an initializer can reach that same initializer directly or
     /// through another class; only repetition on the active path is recursive.
@@ -2175,6 +2176,7 @@ impl<'a> FuncBuilder<'a> {
             delegated_signature: None,
             dictionary_slots: None,
             this: None,
+            this_absence: Absent::Impossible,
             initializing_fields: Vec::new(),
             suffix: String::new(),
             qualified: &context.naming.qualified,

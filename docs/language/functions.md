@@ -117,14 +117,17 @@ Methods on classes and object literals, getters and setters (which look like
 properties and are calls), `static` methods and `super.m()` compile; a method
 call dispatches on the receiver's class.
 
-A method taken as a value, `const m = o.m`, is a closure. Where its body reads
-`this` it takes the call's `this`, as a `function` does. Where no subclass
-overrides the method, the call's `this` is proved an instance of the declaring
-class; where a subclass overrides it, the call's `this` must be the object the
-method was read from, and any other stops by name, since the closure holds the
-implementation it was read with. Each read makes a new function value, so
-`o.m === o.m` is `false` where JavaScript answers `true`; caching method
-values per class is decided ([Decisions](#decisions)).
+A class method read as a value returns the function object held by its
+declaration. Reading a public method selects the implementation on the
+receiver's class. A private name selects its declaration after checking the
+receiver's brand where required. Reads of the same declaration compare equal,
+including reads from different instances of the class.
+
+The call supplies the method body's `this`. A bare call supplies `undefined`,
+and an access that needs an object checks that receiver at the access. The
+compiler currently models a repeatedly evaluated class declaration as one
+class. Distinct function identities across evaluations require distinct
+class objects.
 
 ## Recursion
 
@@ -148,8 +151,7 @@ frames tail calls replaced, as Safari's does.
   for self tail calls, guaranteed tail calls elsewhere, trampolines where a
   backend has none, and stack traces without tail frames (L3; 10-28,
   [log](../records/notebooks/decisions-log.md#language-10-28)). Not built.
-- **Run-time identity matches JavaScript:** a class object per evaluation,
-  `o.m === o.m` by caching method values per class, `new.target`, and
-  `#x in o` (L12; 10-28,
-  [log](../records/notebooks/decisions-log.md#language-10-28)). Not built,
-  except `#x in o`.
+- **Class identity includes each evaluation.** Class method values share
+  the identity of their declaration, and `#x in o` checks the brand. Separate
+  class objects per evaluation and `new.target` are pending (L12; 10-28,
+  [log](../records/notebooks/decisions-log.md#language-10-28)).

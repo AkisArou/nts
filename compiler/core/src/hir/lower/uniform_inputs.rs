@@ -879,7 +879,7 @@ impl FuncBuilder<'_> {
     fn uniform_owner(&self, info: &ClosureInfo) -> Option<NodeId> {
         match info.source {
             ClosureSource::Authored => Some(info.node),
-            ClosureSource::Function | ClosureSource::Method | ClosureSource::PrivateMethod => {
+            ClosureSource::Function | ClosureSource::Method { .. } => {
                 Some(self.implementation_of(info.node))
             }
             _ => None,
@@ -1067,11 +1067,7 @@ impl FuncBuilder<'_> {
         if binds_defaults {
             self.this = Some(receiver);
             self.bind_own_name(info.node, receiver);
-            if info.source.binds_receiver() {
-                self.bind_receiver(info.node, receiver, &body.origin)?;
-            } else {
-                self.bind_captures(receiver, info, &body.origin)?;
-            }
+            self.bind_captures(receiver, info, &body.origin)?;
         }
         let leading = plan.leading;
         let mut args = vec![receiver];
@@ -1079,7 +1075,12 @@ impl FuncBuilder<'_> {
             let this = ValueId(u32::try_from(super::super::UNIFORM_THIS).unwrap_or(u32::MAX));
             args.push(this);
             if binds_defaults {
-                self.this = Some(self.receive_this(info.node, this)?);
+                self.this = Some(if matches!(info.source, ClosureSource::Method { .. }) {
+                    self.this_absence = Absent::Undefined;
+                    self.receive_method_this(info.node, this)?
+                } else {
+                    self.receive_this(info.node, this)?
+                });
             }
         }
         let default_owner = if binds_defaults {

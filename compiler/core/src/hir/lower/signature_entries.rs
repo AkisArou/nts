@@ -100,9 +100,10 @@ pub(super) fn needs_closure_slots(
     closures: &[ClosureInfo],
     hierarchy: &Hierarchy,
 ) -> bool {
-    closures.iter().any(|closure| {
-        closure.source != ClosureSource::LiteralEnvironment && closure.refusal.is_none()
-    }) || hierarchy.declares_a_then()
+    closures
+        .iter()
+        .any(|closure| closure.source.has_call_slot() && closure.refusal.is_none())
+        || hierarchy.declares_a_then()
         || receives_a_function_value(probe.snapshot)
         || super::promise_combinators::gathers(probe)
 }

@@ -1,10 +1,10 @@
-//! Discover and emit bound-method and Function.bind wrappers with their retained arguments and receiver.
+//! Discover and emit class method values and `Function.bind` wrappers.
 
 use super::{
-    Absent, BinOp, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Field, Func, FuncBuilder,
-    HirType, ManagedType, MethodAccessor, NodeId, OpKind, Origin, Param, ParamShape,
-    RAISING_SUFFIX, SymbolFlags, SymbolId, Terminator, TypeId, TypeKind, UniformArguments, ValueId,
-    closure_body_name, closure_index, closure_names, closure_type, instance_type_of,
+    Absent, BinOp, Callee, ClassTest, ClosureInfo, ClosureSource, Diagnostic, Facts, Field, Func,
+    FuncBuilder, HirType, ManagedType, MemberKey, MethodAccessor, NodeId, OpKind, Param,
+    ParamShape, RAISING_SUFFIX, SymbolFlags, SymbolId, Terminator, TypeId, TypeKind,
+    UniformArguments, ValueId, closure_body_name, closure_index, closure_names, closure_type,
     literal_methods, member_dispatch_key, names_a_raising_copy, parameters_of,
     receiving_function_name, syntax, the_function_of,
 };
@@ -601,32 +601,8 @@ impl FuncBuilder<'_> {
         Some(HirType::Managed(ManagedType::Object(closure_type(index))))
     }
 
-    /// Read a closure's captures back out of its object and bind them.
-    ///
-    /// Returns the fields, which the layout is then built from -- and the
-    /// creation side builds the same list, so the two are checked against each
-    /// other by `collect_layouts` merging them into one layout rather than two.
-    /// What a wrapping closure's body calls, and with what.
-    ///
-    /// **A method's forwarding call is the one its call sites make.**
-    /// `c.twice(n)` is `call.virtual[slot] C#twice(c, n)`, so a `c.twice` read
-    /// as a value must dispatch the same way -- a `Callee::Direct` here would
-    /// run the base's body for a receiver whose class overrides it, which is a
-    /// wrong answer rather than a missing one.
-    ///
-    /// The receiver is field 0, read by [`Self::bind_receiver`] and left in
-    /// `self.this`; it goes in front of the forwarded parameters, exactly where
-    /// the method declares it. A free function and a static method have no
-    /// receiver and are called directly.
-    /// The forwarding body of a wrapper: one call to the function or method it
-    /// stands for.
-    ///
-    /// **A wrapper has no body of its own**, which keeps the wrapped function's one
-    /// definition the only one -- re-lowering the declaration's body here would
-    /// compile it twice and give recursion two things to mean. Its own function
-    /// because it is its own kind of body, and because the raise it has to carry is
-    /// a question only a *built* body raises: see
-    /// [`Self::wrapper_callee_that_raises`].
+    /// Forward to the declaration selected when the value was read. An
+    /// instance method reads the receiver passed to the callable entry.
     pub(super) fn lower_wrapper_body(
         &mut self,
         index: usize,
@@ -766,11 +742,7 @@ impl FuncBuilder<'_> {
         // [`Self::wrapped_call`], which knows the receiver's type. Checked here
         // rather than trusted: a plain callee passed on would let the `throw` end
         // the program from inside a `try` that compiled.
-        if matches!(
-            info.source,
-            ClosureSource::Method | ClosureSource::PrivateMethod
-        ) && names_a_raising_copy(&callee)
-        {
+        if matches!(info.source, ClosureSource::Method { .. }) && names_a_raising_copy(&callee) {
             return Ok(callee);
         }
         Err(self.unsupported(
@@ -787,218 +759,124 @@ impl FuncBuilder<'_> {
         this_argument: Option<ValueId>,
         forwarded: Vec<ValueId>,
     ) -> Result<(Callee, Vec<ValueId>), Diagnostic> {
-        if info.source == ClosureSource::PrivateMethod {
-            return self.private_method_call(id, this_argument, forwarded);
+        if matches!(info.source, ClosureSource::Method { .. }) {
+            return self.call_method_value(id, this_argument, forwarded);
         }
-        if !info.source.binds_receiver() {
-            if let Some(helper) = self.intrinsic_declared_by(id) {
-                return Ok((Callee::External(helper), forwarded));
-            }
-            let called = self
-                .qualified
-                .get(&id)
-                .cloned()
-                .or_else(|| self.static_method_name(id))
-                .or_else(|| self.declared_name(id))
-                .ok_or_else(|| self.unsupported(id, "a function declaration with no name"))?;
-            // A declaration that reads its own `this` is called at the body
-            // taking it, with the call's.
-            if let Some(this) = this_argument {
-                let mut args = vec![this];
-                args.extend(forwarded);
-                return Ok((Callee::Direct(receiving_function_name(&called)), args));
-            }
-            return Ok((Callee::Direct(called), forwarded));
+        if let Some(helper) = self.intrinsic_declared_by(id) {
+            return Ok((Callee::External(helper), forwarded));
         }
-        let receiver = self
-            .this
-            .ok_or_else(|| self.unsupported(id, "a bound method with no receiver"))?;
-        let HirType::Managed(ManagedType::Object(owner)) =
-            self.values[receiver.0 as usize].ty.clone()
-        else {
-            return Err(self.unsupported(id, "a bound method whose receiver is not an object"));
-        };
-        // `member_name_of` rather than `declared_name`: a private method's name
-        // node is a `PRIVATE_IDENTIFIER`, and `declared_name` looks for an
-        // `IDENTIFIER` -- so `#twice` reported "a method declaration with no
-        // name" while every public method beside it worked.
-        let member = member_dispatch_key(self, id)
-            .ok_or_else(|| self.unsupported(id, "a method declaration with no name"))?;
-        // Inside a raising variant, the method's raising copy where it has one;
-        // `wrapper_callee_that_raises` refuses where it has none.
-        let suffix = if self.raises && self.raising.contains(&self.implementation_of(id)) {
-            RAISING_SUFFIX
-        } else {
-            ""
-        };
-        let callee = self.method_callee(id, owner, &member, suffix)?;
-        let receiver = match this_argument {
-            Some(this) => self.method_receiver(id, &callee, receiver, this)?,
-            None => receiver,
-        };
-        let mut args = vec![receiver];
-        args.extend(forwarded);
-        Ok((callee, args))
+        let called = self
+            .qualified
+            .get(&id)
+            .cloned()
+            .or_else(|| self.static_method_name(id))
+            .or_else(|| self.declared_name(id))
+            .ok_or_else(|| self.unsupported(id, "a function declaration with no name"))?;
+        if let Some(this) = this_argument {
+            let mut args = vec![this];
+            args.extend(forwarded);
+            return Ok((Callee::Direct(receiving_function_name(&called)), args));
+        }
+        Ok((Callee::Direct(called), forwarded))
     }
 
-    /// A private method's value calls the declaring class's method directly:
-    /// nothing overrides `#m`, so there is no receiver to dispatch on, and the
-    /// call's `this` is proven an instance of the class where the body reads
-    /// it ([`Self::receive_this`]). A body that does not read it runs with
-    /// none, as `const f = c.#twice; f(3)` does in node.
-    fn private_method_call(
+    /// The declaration is selected by the read. The call's receiver supplies
+    /// only the object whose state the selected body reads.
+    fn call_method_value(
         &mut self,
         id: NodeId,
         this_argument: Option<ValueId>,
         forwarded: Vec<ValueId>,
     ) -> Result<(Callee, Vec<ValueId>), Diagnostic> {
-        let owner = self
-            .syntactic_parent(id)
-            .and_then(|class| self.declared_instance_type(class))
-            .ok_or_else(|| self.unsupported(id, "a private method outside a class"))?;
-        let member = member_dispatch_key(self, id)
+        let member = self.implementation_of(id);
+        let class = self
+            .enclosing_class(member)
+            .ok_or_else(|| self.unsupported(id, "a method declared outside a class"))?;
+        let owner_name = self.class_name_for(class, None, false)?;
+        let key = member_dispatch_key(self, member)
             .ok_or_else(|| self.unsupported(id, "a method declaration with no name"))?;
-        let suffix = if self.raises && self.raising.contains(&self.implementation_of(id)) {
-            RAISING_SUFFIX
+        let name = format!("{owner_name}#{}", key.emitted_name());
+        let (receiver, name) = if let Some(this) = this_argument {
+            let receiver = self.receive_method_this(member, this)?;
+            (receiver, method_value_entry_name(&name, self.raises))
         } else {
-            ""
-        };
-        let callee = self.method_callee(id, owner, &member, suffix)?;
-        let receiver = match this_argument {
-            Some(this) => self.receive_this(id, this)?,
-            None => self.push(
-                OpKind::ConstNull,
-                HirType::Managed(ManagedType::Object(owner)),
-                self.origin(id),
-            ),
+            let owner = self
+                .declared_instance_type(class)
+                .ok_or_else(|| self.unrepresentable(id, "a method receiver"))?;
+            let ty = HirType::Managed(ManagedType::Object(owner));
+            let receiver = self.push(OpKind::ConstNull, ty, self.origin(id));
+            let name = if self.raises && self.raising.contains(&member) {
+                format!("{name}{RAISING_SUFFIX}")
+            } else {
+                name
+            };
+            (receiver, name)
         };
         let mut args = vec![receiver];
         args.extend(forwarded);
-        Ok((callee, args))
+        Ok((Callee::Direct(name), args))
     }
 
-    /// The receiver a method taken as a value calls its method with, where the
-    /// body reads `this`: the call's `this`, not the object it was read from.
-    /// JavaScript does not bind a method read off an object
-    /// (`docs/records/notebooks/function-receivers.md`).
-    ///
-    /// The implementation that runs is the read object's, though, and a call
-    /// dispatches only on the receiver it passes. So where a subclass overrides
-    /// the method, the call's `this` must be the read object itself, and
-    /// anything else stops by name. Every use in the runtime has that shape:
-    /// `this._writev = this._writeVector` is called back on the same stream,
-    /// `this.equal = this.strictEqual` on the same `assert`. Where nothing
-    /// overrides it the callee is one function, and the call's `this` only has
-    /// to be proven an instance of the declaring class, as a `function`'s is
-    /// ([`Self::receive_this`]).
-    fn method_receiver(
+    /// For instance-method values, the receiver reference's empty pointer
+    /// represents the call's undefined. The body checks presence at access.
+    pub(super) fn receive_method_this(
         &mut self,
-        id: NodeId,
-        callee: &Callee,
-        read: ValueId,
+        member: NodeId,
         this: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        if matches!(callee, Callee::Direct(_)) {
-            return self.receive_this(id, this);
-        }
-        let origin = self.origin(id);
-        let erased = self.push(
-            OpKind::Erase {
-                value: read,
-                absent: Absent::Impossible,
-                slots: Absent::Impossible,
-            },
-            HirType::Erased,
+        let origin = self.origin(member);
+        let tag_ty = HirType::Int {
+            bits: 32,
+            signed: false,
+        };
+        let tag = self.push(
+            OpKind::TagOf { value: this },
+            tag_ty.clone(),
             origin.clone(),
         );
-        let same = self.push(
+        let undefined = self.push(
+            OpKind::ConstInt(i128::from(crate::hir::tags::UNDEFINED)),
+            tag_ty,
+            origin.clone(),
+        );
+        let missing = self.push(
             OpKind::Binary {
                 op: BinOp::Eq,
-                lhs: this,
-                rhs: erased,
+                lhs: tag,
+                rhs: undefined,
             },
             HirType::Bool,
             origin.clone(),
         );
-        let refused = self.new_block();
-        let carry_on = self.new_block();
+        let absent = self.new_block();
+        let present = self.new_block();
+        let ready = self.new_block();
         self.terminate(Terminator::Branch {
-            cond: same,
-            then_target: carry_on,
+            cond: missing,
+            then_target: absent,
             then_args: Vec::new(),
-            else_target: refused,
+            else_target: present,
             else_args: Vec::new(),
         });
-        self.switch_to(refused);
-        let what = self.push(
-            OpKind::ConstString(
-                "a method taken as a value from one object and called with another as its \
-                 `this`, where a subclass overrides it"
-                    .to_owned()
-                    .into(),
-            ),
-            HirType::Managed(ManagedType::String),
-            origin.clone(),
-        );
-        self.runtime_call("nts_refused", vec![what], HirType::Void, origin);
-        self.terminate(Terminator::Unreachable);
-        self.switch_to(carry_on);
-        Ok(read)
+
+        self.switch_to(present);
+        let object = self.receive_this(member, this)?;
+        let ty = self.values[object.0 as usize].ty.clone();
+        self.terminate(Terminator::Jump {
+            target: ready,
+            args: vec![object],
+        });
+        self.switch_to(absent);
+        let value = self.push(OpKind::ConstNull, ty.clone(), origin.clone());
+        self.terminate(Terminator::Jump {
+            target: ready,
+            args: vec![value],
+        });
+        self.switch_to(ready);
+        Ok(self.push_block_param(ready, ty, origin))
     }
 
-    /// The receiver a bound method's closure carries, as its field 0.
-    ///
-    /// Read out of the closure object and left in `self.this`, which is where
-    /// the forwarding call below picks it up -- and which is also what makes
-    /// the method's own `this` work if the body is ever lowered here rather
-    /// than forwarded to.
-    ///
-    /// The field's type is the *declaring class's instance type*, not the
-    /// receiver's type at the read: a `D` read through a `C`-typed name binds a
-    /// closure whose field is a `C`, and the virtual call then dispatches on
-    /// what is actually there. Storing the narrower type would make one closure
-    /// class per receiver type for one method.
-    pub(super) fn bind_receiver(
-        &mut self,
-        method: NodeId,
-        closure: ValueId,
-        origin: &Origin,
-    ) -> Result<Field, Diagnostic> {
-        let owner = self
-            .enclosing_class(method)
-            .and_then(|class| instance_type_of(self.snapshot, class))
-            .ok_or_else(|| self.unsupported(method, "a method declared outside a class"))?;
-        let ty = HirType::Managed(ManagedType::Object(owner));
-        let value = self.push(
-            OpKind::FieldGet {
-                object: closure,
-                field: 0,
-            },
-            ty.clone(),
-            origin.clone(),
-        );
-        self.this = Some(value);
-        Ok(Field {
-            name: ("this".to_owned()).into(),
-            ty,
-            readonly: true,
-            declared_by: None,
-            written: None,
-        })
-    }
-
-    /// Why a property is not on a layout.
-    ///
-    /// Usually because the type does not have it. On an error it can instead be
-    /// a member of the *declared* `Error` that this compiler chose not to
-    /// provide, and saying which is the difference between "you misspelled it"
-    /// and "a compiled binary keeps no record of the frames it came through".
-    /// The single static closure a receiverless declaration is used as.
-    ///
-    /// A free function and a *static* method are the same shape here: nothing
-    /// is captured, so one instance serves the whole program and the identity
-    /// JavaScript gives -- `finish === finish` -- falls out. An instance method
-    /// needs an object per read and goes through `bound_method` instead.
+    /// The static closure for a free function or static method.
     pub(super) fn wrapping_closure(&mut self, symbol: SymbolId, at: NodeId) -> Option<ValueId> {
         let record = self.snapshot.symbols.get(symbol.0 as usize)?;
         let index = record.declarations.iter().find_map(|declaration| {
@@ -1009,11 +887,7 @@ impl FuncBuilder<'_> {
         if self.closures[index].refusal.is_some() {
             return None;
         }
-        self.used_closures.push(index);
-        self.layouts.push(self.closure_layout(index, Vec::new()));
-        let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
-        let origin = self.origin(at);
-        Some(self.push(OpKind::ClosureStatic, ty, origin))
+        Some(self.read_method_or_function(index, at))
     }
 
     /// A member the layout has no slot for: a getter, a method, or neither.
@@ -1063,7 +937,7 @@ impl FuncBuilder<'_> {
                 self.location(id),
             ));
         }
-        if let Some(bound) = self.bound_method(id, value, member_name)? {
+        if let Some(bound) = self.method_value(id, value, type_id)? {
             return Ok(bound);
         }
         if let Some(narrowed) = self.through_a_narrowed_class(id, value, type_id, member_name)? {
@@ -1200,77 +1074,196 @@ impl FuncBuilder<'_> {
         Ok(None)
     }
 
-    /// `c.twice` where `twice` is a method -- a closure carrying the receiver.
-    ///
-    /// **A method read rather than called.** A method is not storage -- it
-    /// lives in the dispatch table -- so the layout has no field for it, and
-    /// the read arrives one line from `absent_member` saying so. JavaScript's
-    /// answer is a function object, and `collect_closures` has already made a
-    /// class for it.
-    ///
-    /// `None` when this is not one, so the caller's refusal still names the
-    /// member. `Some` builds the object: the class was made by
-    /// `collect_closures`, which saw the same read and filed the method's
-    /// declaration; here it is instantiated and field 0 is filled.
-    ///
-    /// **One object per read.** `c.twice !== c.twice` in JavaScript, and a
-    /// static instance -- what a *free* function used as a value gets -- would
-    /// have to hold one receiver for the whole program.
-    fn bound_method(
+    pub(super) fn method_value_index(&self, id: NodeId) -> Option<usize> {
+        let symbol = self
+            .children(id)
+            .last()
+            .and_then(|member| self.node(*member).symbol)?;
+        let record = self.snapshot.symbols.get(symbol.0 as usize)?;
+        if !record.flags.contains(SymbolFlags::METHOD) {
+            return None;
+        }
+        record
+            .declarations
+            .iter()
+            .find_map(|&node| self.method_value_of_declaration(node))
+    }
+
+    fn method_value_of_declaration(&self, node: NodeId) -> Option<usize> {
+        self.method_entry_index(node)
+            .filter(|&index| self.closures[index].source.has_call_slot())
+    }
+
+    pub(super) fn method_entry_index(&self, node: NodeId) -> Option<usize> {
+        let implementation = self.implementation_of(node);
+        self.closures.iter().position(|closure| {
+            matches!(closure.source, ClosureSource::Method { .. }) && closure.node == implementation
+        })
+    }
+
+    /// The function object held by the declaration that supplies the member
+    /// on the actual receiver. Private names already select their declaration.
+    fn method_value(
         &mut self,
         id: NodeId,
         receiver: ValueId,
-        member_name: &str,
+        owner: TypeId,
     ) -> Result<Option<ValueId>, Diagnostic> {
-        let Some(member) = self.children(id).last().copied() else {
+        let Some(index) = self.method_value_index(id) else {
             return Ok(None);
         };
-        let Some(symbol) = self.node(member).symbol else {
-            return Ok(None);
+        let Some(key) = member_dispatch_key(self, self.closures[index].node)
+            .filter(MemberKey::can_be_overridden)
+        else {
+            return self.read_method_closure(index, id).map(Some);
         };
-        let Some(record) = self.snapshot.symbols.get(symbol.0 as usize) else {
-            return Ok(None);
-        };
-        if !record.flags.contains(SymbolFlags::METHOD) {
-            return Ok(None);
+        let selected = self
+            .hierarchy
+            .declaring(owner, &key)
+            .and_then(|declaring| self.method_closure_in(declaring, &key))
+            .unwrap_or(index);
+        if self.hierarchy.overridden(owner, &key) {
+            return self
+                .virtual_method_value(id, receiver, owner, selected, &key)
+                .map(Some);
         }
-        let Some(index) = record.declarations.iter().find_map(|declaration| {
-            self.closures.iter().position(|closure| {
-                matches!(
-                    closure.source,
-                    ClosureSource::Method | ClosureSource::PrivateMethod
-                ) && closure.node == *declaration
-            })
-        }) else {
-            return Ok(None);
-        };
-        let info = self.closures[index].clone();
-        if let Some(reason) = info.refusal {
+        self.read_method_closure(selected, id).map(Some)
+    }
+
+    fn virtual_method_value(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        owner: TypeId,
+        fallback: usize,
+        key: &MemberKey,
+    ) -> Result<ValueId, Diagnostic> {
+        let overrides = self.method_value_overrides(owner, key, fallback);
+        if overrides.is_empty() {
+            return self.read_method_closure(fallback, id);
+        }
+
+        let ty = self
+            .type_of(id)
+            .ok_or_else(|| self.unrepresentable(id, "a method value"))?;
+        let origin = self.origin(id);
+        let receiver = self.push(
+            OpKind::Erase {
+                value: receiver,
+                absent: Absent::Impossible,
+                slots: Absent::Impossible,
+            },
+            HirType::Erased,
+            origin.clone(),
+        );
+        let join = self.new_block();
+        let value = self.push_block_param(join, ty.clone(), origin.clone());
+        for (index, classes) in overrides {
+            let matches = self.push(
+                OpKind::InstanceOf {
+                    value: receiver,
+                    classes,
+                    test: ClassTest::Class,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            let selected = self.new_block();
+            let next = self.new_block();
+            self.terminate(Terminator::Branch {
+                cond: matches,
+                then_target: selected,
+                then_args: Vec::new(),
+                else_target: next,
+                else_args: Vec::new(),
+            });
+            self.switch_to(selected);
+            self.finish_method_arm(id, index, &ty, join)?;
+            self.switch_to(next);
+        }
+        self.finish_method_arm(id, fallback, &ty, join)?;
+        self.switch_to(join);
+        Ok(value)
+    }
+
+    /// Test the most derived overrides first. The JVM's class test also
+    /// matches subclasses, so a shallower test could otherwise hide an
+    /// override deeper in the same branch of the hierarchy.
+    fn method_value_overrides(
+        &self,
+        owner: TypeId,
+        key: &MemberKey,
+        fallback: usize,
+    ) -> Vec<(usize, Vec<TypeId>)> {
+        let mut arms = std::collections::BTreeMap::new();
+        for class in self.classes_under(owner) {
+            let Some(declaration) = self.hierarchy.declaring(class, key) else {
+                continue;
+            };
+            let Some(index) = self
+                .method_closure_in(declaration, key)
+                .filter(|&index| index != fallback)
+            else {
+                continue;
+            };
+            arms.entry(declaration)
+                .or_insert((index, Vec::new()))
+                .1
+                .push(class);
+        }
+        let mut overrides: Vec<_> = arms.into_iter().collect();
+        overrides.sort_by_key(|(declaration, _)| {
+            std::cmp::Reverse(self.hierarchy.ancestors(*declaration).count())
+        });
+        overrides.into_iter().map(|(_, arm)| arm).collect()
+    }
+
+    fn finish_method_arm(
+        &mut self,
+        id: NodeId,
+        index: usize,
+        ty: &HirType,
+        join: super::BlockId,
+    ) -> Result<(), Diagnostic> {
+        let value = self.read_method_closure(index, id)?;
+        let value = self.coerce(value, ty, id)?;
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: vec![value],
+        });
+        Ok(())
+    }
+
+    fn method_closure_in(&self, owner: TypeId, key: &MemberKey) -> Option<usize> {
+        let class = self.class_declaration_at(owner)?;
+        self.closures.iter().position(|closure| {
+            matches!(closure.source, ClosureSource::Method { value: true })
+                && self.enclosing_class(closure.node) == Some(class)
+                && member_dispatch_key(self, closure.node).as_ref() == Some(key)
+        })
+    }
+
+    pub(super) fn read_method_closure(
+        &mut self,
+        index: usize,
+        id: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        if let Some(reason) = self.closures[index].refusal {
             return Err(self.unsupported(id, reason));
         }
-        self.used_closures.push(index);
-
-        let origin = self.origin(id);
-        let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
-        // One function for the class: the same static instance from every read.
-        if info.source == ClosureSource::PrivateMethod {
-            self.layouts.push(self.closure_layout(index, Vec::new()));
-            return Ok(Some(self.push(OpKind::ClosureStatic, ty, origin)));
-        }
-        let object = self.allocate(ty.clone(), &origin);
-        let held = self.values[receiver.0 as usize].ty.clone();
-        self.field_set(object, 0, receiver, &origin);
-        self.layouts.push(self.closure_layout(
-            index,
-            vec![Field {
-                name: ("this".to_owned()).into(),
-                ty: held,
-                readonly: true,
-                declared_by: None,
-                written: None,
-            }],
-        ));
-        let _ = member_name;
-        Ok(Some(object))
+        Ok(self.read_method_or_function(index, id))
     }
+
+    fn read_method_or_function(&mut self, index: usize, at: NodeId) -> ValueId {
+        self.used_closures.push(index);
+        self.layouts.push(self.closure_layout(index, Vec::new()));
+        let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
+        self.push(OpKind::ClosureStatic, ty, self.origin(at))
+    }
+}
+
+/// Entry for a method called through its function object.
+pub(super) fn method_value_entry_name(name: &str, raises: bool) -> String {
+    let suffix = if raises { RAISING_SUFFIX } else { "" };
+    format!("@methodValue:{name}{suffix}")
 }

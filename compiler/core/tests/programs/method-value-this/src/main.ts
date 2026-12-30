@@ -1,5 +1,5 @@
-// The two receivers a method taken as a value can be called with
-// (`FuncBuilder::method_receiver`), read by `tests/method_value_this.rs`.
+// Method reads select the callable where the method is defined.
+// The invocation supplies its receiver.
 
 class Plain {
   v = 1;
@@ -27,7 +27,7 @@ export function notOverridden(o: Plain, other: Plain): number {
   return m.call(other);
 }
 
-/** `area` is overridden: only the object it was read from will do. */
+/** The class of `o` selects which `area` runs on `other`. */
 export function overridden(o: Base, other: Base): number {
   const m = o.area;
   return m.call(other) + new Derived().area();

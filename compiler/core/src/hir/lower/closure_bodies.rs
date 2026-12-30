@@ -5,9 +5,9 @@ use super::{
     Absent, Arrivals, Callee, ClassCopy, ClosureInfo, ClosureSource, Copy, Diagnostic, Facts, Func,
     FuncBuilder, HirType, Layout, LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NodeId,
     OpKind, Origin, Param, ParamShape, ParameterNames, RAISING_SUFFIX, Shared, Terminator, TypeId,
-    ValueId, closure_index, closure_result_absent, erased_call, generic_values, json,
-    lower_conversions, lower_reject_error, parameter_entries, passing_undefined, syntax,
-    uniform_inputs, with_const_aliases, without_the_raising_suffix,
+    ValueId, closure_index, erased_call, generic_values, json, lower_conversions,
+    lower_reject_error, parameter_entries, passing_undefined, syntax, uniform_inputs,
+    with_const_aliases, without_the_raising_suffix,
 };
 
 /// The type id of the `n`th closure class.
@@ -217,6 +217,22 @@ pub(super) fn lower_wanted_closures(
         done.insert(index);
         let copy_for = |raises| closure_copy(&closures[index], raises);
         let aliases = || closure_aliases(snapshot, closures, index);
+        if let ClosureSource::Method { value } = closures[index].source {
+            if closures[index].reads_this {
+                lower_method_value_entries(
+                    layout_collector,
+                    snapshot,
+                    foreign,
+                    shared,
+                    closures[index].node,
+                    lowered,
+                    wanted,
+                );
+            }
+            if !value {
+                continue;
+            }
+        }
         let mut builder = shared.builder(snapshot, foreign, copy_for(false));
         builder.retyped_symbols = aliases();
         // A job or a resolving function has a body the compiler makes; every
@@ -247,7 +263,7 @@ pub(super) fn lower_wanted_closures(
                     &func,
                     shared.hierarchy.erased_call_arity,
                     None,
-                    closure_result_absent(snapshot, closures[index].node, &func.return_type),
+                    builder.closure_result_absent(&closures[index], &func.return_type),
                     closures[index].reads_this,
                     entry
                         .as_mut()
@@ -370,6 +386,43 @@ pub(super) fn lower_wanted_closures(
         lowered,
         wanted,
     );
+}
+
+/// A method value can receive undefined. Its body then checks the receiver
+/// where the source uses it, while the ordinary method keeps its own ABI.
+fn lower_method_value_entries(
+    layout_collector: &mut LayoutCollector,
+    snapshot: &LoweringSnapshot<'_>,
+    foreign: &crate::hir::runtime::ForeignTable,
+    shared: &Shared,
+    declaration: NodeId,
+    lowered: &mut Lowered,
+    wanted: &mut std::collections::BTreeSet<usize>,
+) {
+    for raises in [false, true] {
+        let copy = Copy {
+            raises,
+            ..Copy::default()
+        };
+        let mut builder = shared.builder(snapshot, foreign, copy);
+        let member = builder.implementation_of(declaration);
+        let Some(class) = builder.enclosing_class(member) else {
+            continue;
+        };
+        builder.this_absence = Absent::Undefined;
+        match builder.lower_method_of(class, member, None) {
+            Ok(mut func) => {
+                let name = super::bound_functions::method_value_entry_name(&func.name, raises);
+                builder.rename_arrivals(&func.name, &name);
+                func.name = name;
+                func.exported = false;
+                lowered.program.funcs.push(func);
+            }
+            Err(diagnostic) => lowered.diagnostics.push(diagnostic),
+        }
+        builder.harvest(wanted, &mut lowered.arrivals);
+        layout_collector.collect(&mut lowered.program, builder.layouts.into_layouts());
+    }
 }
 
 /// The `const` aliases a closure's body reads, which both of its builders need.
@@ -506,7 +559,7 @@ fn raising_closure(
             raising.name = raising_body;
             second.harvest(wanted, arrivals);
             let result_absent =
-                closure_result_absent(snapshot, closures[index].node, &raising.return_type);
+                second.closure_result_absent(&closures[index], &raising.return_type);
             let mut entry = inputs
                 .needed
                 .then(|| shared.builder(snapshot, foreign, copy));
@@ -676,17 +729,8 @@ impl FuncBuilder<'_> {
             info.reads_this,
         )?;
 
-        // The captures, read back and bound to the names the body writes. A
-        // field read rather than a copy into a local: the value is already
-        // there, and `FieldGet` is what every other object read is.
-        // **Field 0 is the receiver, and it comes before the captures.**
-        // `ClosureSource::Method` guarantees `info.captures` is empty -- a method body
-        // reaches its receiver through `this`, not through the enclosing scope
-        // -- so the two never have to agree about an offset.
         let fields = if let Some(fields) = early_fields {
             fields
-        } else if info.source.binds_receiver() {
-            vec![self.bind_receiver(id, receiver, origin)?]
         } else {
             self.bind_captures(receiver, info, origin)?
         };
@@ -994,8 +1038,7 @@ impl FuncBuilder<'_> {
             ClosureSource::ModuleJob { module } => Some(self.lower_module_job(index, module)),
             ClosureSource::Authored
             | ClosureSource::Function
-            | ClosureSource::Method
-            | ClosureSource::PrivateMethod
+            | ClosureSource::Method { .. }
             | ClosureSource::LiteralEnvironment => None,
         }
     }

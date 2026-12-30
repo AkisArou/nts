@@ -1,8 +1,8 @@
 //! Dispatch new and super expressions and emit ordinary class constructor calls and instance field initialization.
 
 use super::{
-    Callee, DeclarationModifiers, Diagnostic, FuncBuilder, HirType, Layout, ManagedType, MemberKey,
-    NodeId, OpKind, Place, TypeId, TypeKind, ValueId, binds_its_own_this, class_symbol,
+    Absent, Callee, DeclarationModifiers, Diagnostic, FuncBuilder, HirType, Layout, ManagedType,
+    MemberKey, NodeId, OpKind, Place, TypeId, TypeKind, ValueId, binds_its_own_this, class_symbol,
     declares_a_class, instance_type_of, is_static_member, nominal_or_stand_in, provided, syntax,
 };
 
@@ -1054,6 +1054,35 @@ impl FuncBuilder<'_> {
     }
 
     /// A call into the base class, with `this` as the receiver.
+    pub(super) fn super_method_target(&self, call: NodeId) -> Option<NodeId> {
+        let target = self.snapshot.call_targets.get(&call)?.callee?;
+        let reference = self.call_site(call)?.member(self)?;
+        if self.kind_of(reference.receiver) != Some(syntax::SUPER_KEYWORD)
+            || self.kind_of(target) != Some(syntax::METHOD_DECLARATION)
+            || is_static_member(self.snapshot, target)
+        {
+            return None;
+        }
+        Some(self.implementation_of(target))
+    }
+
+    fn super_method_value_entry(&mut self, call: NodeId, name: &str) -> Option<(String, bool)> {
+        if self.this_absence != Absent::Undefined {
+            return None;
+        }
+        let target = self.super_method_target(call)?;
+        let index = self.method_entry_index(target)?;
+        if !self.closures[index].reads_this {
+            return None;
+        }
+        self.used_closures.push(index);
+        let raises = self.raises || self.a_handler_in_this_function_would_catch();
+        Some((
+            super::bound_functions::method_value_entry_name(name, raises),
+            raises,
+        ))
+    }
+
     pub(super) fn lower_super(
         &mut self,
         id: NodeId,
@@ -1123,6 +1152,16 @@ impl FuncBuilder<'_> {
             return self.lower_view_builtin(id, receiver, member, arguments);
         }
 
+        self.lower_compiled_super(id, member, arguments, receiver)
+    }
+
+    fn lower_compiled_super(
+        &mut self,
+        id: NodeId,
+        member: &str,
+        arguments: &[NodeId],
+        receiver: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
         let class = match self.values[receiver.0 as usize].ty {
             HirType::Managed(ManagedType::Object(ty)) => Some(ty),
             _ => None,
@@ -1183,9 +1222,14 @@ impl FuncBuilder<'_> {
         } else {
             self.generic_method_suffix(id)
         };
+        let name = format!("{base}#{member}{copy}");
+        let method_value = self.super_method_value_entry(id, &name);
+        let forwards_missing_this = method_value.is_some();
+        let (name, raises) = method_value
+            .unwrap_or_else(|| (format!("{name}{suffix}"), self.tested_for_a_raise(id)));
         let call = self.push(
             OpKind::Call {
-                callee: Callee::Direct(format!("{base}#{member}{copy}{suffix}")),
+                callee: Callee::Direct(name),
                 args,
                 frame: None,
             },
@@ -1198,7 +1242,16 @@ impl FuncBuilder<'_> {
         // reached -- which is the ordering `initialize_own_fields`' own doc describes as
         // "immediately after `super()` returns", with the raise being the case where it
         // does not return.
-        self.test_for_a_raise(id);
+        self.test_after_call(id, raises);
+        if forwards_missing_this
+            && matches!(
+                self.values[call.0 as usize].ty,
+                HirType::Managed(ManagedType::Object(_))
+            )
+            && self.call_requires_method_result(id)
+        {
+            self.require_method_object(id, call)?;
+        }
         if member == "constructor" {
             self.finish_super_initialization(id, receiver, above, declaring)?;
         }

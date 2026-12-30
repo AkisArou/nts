@@ -166,6 +166,9 @@ impl FuncBuilder<'_> {
         have: &HirType,
         undefined_is_the_other_arm: bool,
     ) -> Absent {
+        if crate::hir::tags::payload_is_a_reference(have) && self.is_nullable_method_this(id) {
+            return Absent::Undefined;
+        }
         let Some(&ty) = self.snapshot.node_types.get(&id) else {
             return Absent::Impossible;
         };
@@ -567,6 +570,9 @@ impl FuncBuilder<'_> {
     /// | undefined` are both one pointer. The type has not, and it is what says
     /// whether `v === undefined` can ever be true.
     pub(super) fn absences_of(&self, node: NodeId) -> Option<Vec<u32>> {
+        if self.is_nullable_method_this(node) {
+            return Some(vec![crate::hir::tags::UNDEFINED]);
+        }
         let mut carried = self.declared_absences_of(node)?;
         // A read of a module binding that can still hold the null pointer it
         // starts as, or an optional chain on one: the checker's type leaves

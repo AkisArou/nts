@@ -449,6 +449,17 @@ any object.
 - *Designed, not built:* class sets carried through fields and return values,
   splitting call sites, typed adapters.
 
+A class method read as a value uses a receiverless callable with the
+method's declaration identity. It takes the invocation's receiver through
+the ordinary callable entry. A class with only direct method calls needs
+no method-value objects or entries. Per-evaluation class identity will give
+each evaluation its own method values.
+
+A bare invocation supplies undefined. An erased value keeps that tag. A
+typed object boundary checks that the receiver is present before it stores
+or passes the value as an object. A method result requested as a typed
+object checks presence at the call. A discarded result needs no check.
+
 ## Static intrinsic objects
 
 A program has one object per observed builtin identity, including functions

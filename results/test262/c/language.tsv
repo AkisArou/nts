@@ -6444,7 +6444,7 @@ test/language/statements/class/elements/private-literal-name-init-err-contains-s
 test/language/statements/class/elements/private-method-access-on-inner-arrow-function.js	fail	nts: uncaught Test262Error: accessed private method from an ordinary object
 test/language/statements/class/elements/private-method-access-on-inner-function.js	fail	nts: uncaught Test262Error: accessed private method from an ordinary object
 test/language/statements/class/elements/private-method-brand-check-super-class.js	fail	nts: uncaught Test262Error: sameValue
-test/language/statements/class/elements/private-method-comparison-multiple-evaluations-of-class.js	pass	
+test/language/statements/class/elements/private-method-comparison-multiple-evaluations-of-class.js	fail	nts: uncaught Test262Error: notSameValue
 test/language/statements/class/elements/private-method-comparison.js	fail	nts: uncaught Test262Error: sameValue
 test/language/statements/class/elements/private-method-is-not-a-own-property.js	pass	
 test/language/statements/class/elements/private-method-is-not-clobbered-by-computed-property.js	pass	

@@ -1,9 +1,10 @@
 //! Determine written and emitted return types and their obligations.
 
 use super::{
-    Absence, Absent, CallbackReturn, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
-    PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, absence_of_member,
-    closure_index, describe, erasable, generic_values, representation_word, signature_key, syntax,
+    Absence, Absent, CallbackReturn, ClosureInfo, ClosureSource, Diagnostic, FuncBuilder, HirType,
+    ManagedType, NodeId, OpKind, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind,
+    ValueId, absence_of_member, closure_index, describe, erasable, generic_values,
+    representation_word, signature_key, syntax,
 };
 
 /// The kinds of value an erased slot's tag tells apart, where reading one
@@ -53,7 +54,7 @@ const fn answer_family(ty: &HirType) -> Option<AnswerFamily> {
 /// result that is not a reference, a closure with no signature of its own (one
 /// the compiler makes), or both absences at once, which one pointer cannot
 /// tell apart (see `FuncBuilder::absence_at_excluding`).
-pub(super) fn closure_result_absent(
+fn declared_closure_result_absent(
     snapshot: &SemanticSnapshot,
     closure: NodeId,
     returns: &HirType,
@@ -119,6 +120,66 @@ pub(in crate::hir) fn result_crosses(returns: &HirType) -> bool {
 }
 
 impl FuncBuilder<'_> {
+    pub(super) fn closure_result_absent(&self, info: &ClosureInfo, returns: &HirType) -> Absent {
+        let declared = declared_closure_result_absent(self.snapshot, info.node, returns);
+        if declared != Absent::Impossible {
+            return declared;
+        }
+        if let HirType::Managed(ManagedType::Object(class)) = returns {
+            let forwards_nullable_this = match info.source {
+                ClosureSource::Method { .. } => {
+                    info.reads_this && self.present_method_result(info.node).is_some()
+                }
+                ClosureSource::Bound => self.may_receive_absent_method_result(*class),
+                _ => false,
+            };
+            if forwards_nullable_this {
+                return Absent::Undefined;
+            }
+        }
+        declared
+    }
+
+    fn present_method_result(&self, method: NodeId) -> Option<TypeId> {
+        let declared = self.declared_result_type(method)?;
+        let ty = self.represent_result(declared)?;
+        let HirType::Managed(ManagedType::Object(class)) = ty else {
+            return None;
+        };
+        (!self.admits_undefined(Some(declared))
+            && absent_of_result(self.snapshot, declared) == Absent::Impossible)
+            .then_some(class)
+    }
+
+    pub(super) fn may_receive_absent_method_result(&self, class: TypeId) -> bool {
+        self.closures.iter().any(|info| {
+            matches!(info.source, ClosureSource::Method { value: true })
+                && info.reads_this
+                && self.present_method_result(info.node).is_some_and(|result| {
+                    result == class || self.hierarchy.descends_from(result, class)
+                })
+        })
+    }
+
+    fn coerce_returned_value(
+        &mut self,
+        statement: NodeId,
+        expression: NodeId,
+        value: ValueId,
+        want: &HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        // The callable entry can carry its nullable result up to the point
+        // where a caller asks for it as an object.
+        if self.is_nullable_method_receiver(value)
+            && let Some(method) = self.enclosing_callable(statement)
+            && self.kind_of(method) == Some(syntax::METHOD_DECLARATION)
+            && self.present_method_result(method).is_some()
+        {
+            return self.coerce_arm_type(value, want, expression, expression, false);
+        }
+        self.coerce(value, want, expression)
+    }
+
     /// The ABI of a signature result. A result containing only absences
     /// still carries their tags when it needs a value. `void` and
     /// `undefined` already have the unit representation.
@@ -1000,7 +1061,7 @@ impl FuncBuilder<'_> {
             (Some(_), _) if matches!(self.returns, HirType::Void) => None,
             (Some(value), Some(expression)) => {
                 let want = self.returns.clone();
-                Some(self.coerce(value, &want, expression)?)
+                Some(self.coerce_returned_value(id, expression, value, &want)?)
             }
             // **A bare `return;` still produces a value**, wherever the
             // signature says the function returns one.

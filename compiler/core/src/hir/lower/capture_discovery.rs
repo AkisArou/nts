@@ -4,12 +4,12 @@
 use super::collection_tests;
 use super::snapshot_queries::{binding_parents, names_a_member};
 use super::{
-    A_GENERIC_DECLARATION_READING_THIS, ClassCopy, FuncBuilder, HirType, LoweringSnapshot, NodeId,
-    NodeKind, Retyped, SemanticSnapshot, SharedClosures, Structural, SymbolFlags, SymbolId,
-    SymbolRecord, THIS_CAPTURE, Then, TypeId, binds_its_own_this, declaration_initializer,
-    executor_parameters, initialization, is_generic_function, is_static_member, names_a_body,
-    names_only_a_type_parameter, parameter_entries, reads_a_name, retyped_symbols_of,
-    signature_key, syntax, the_function_of,
+    A_GENERIC_DECLARATION_READING_THIS, ClassCopy, FuncBuilder, HirType, LoweringSnapshot,
+    MemberKey, NodeId, NodeKind, Retyped, SemanticSnapshot, SharedClosures, Structural,
+    SymbolFlags, SymbolId, SymbolRecord, THIS_CAPTURE, Then, TypeId, binds_its_own_this,
+    declaration_initializer, executor_parameters, initialization, is_generic_function,
+    is_static_member, member_dispatch_key, names_a_body, names_only_a_type_parameter,
+    parameter_entries, reads_a_name, retyped_symbols_of, signature_key, syntax, the_function_of,
 };
 
 /// How many parameters the erased entry takes: the widest closure in the program.
@@ -25,10 +25,9 @@ pub(super) fn widest_closure(snapshot: &SemanticSnapshot, closures: &[ClosureInf
     closures
         .iter()
         .filter(|closure| {
-            !matches!(
-                closure.source,
-                ClosureSource::LiteralEnvironment | ClosureSource::Job { .. }
-            ) && closure.refusal.is_none()
+            closure.source.has_call_slot()
+                && !matches!(closure.source, ClosureSource::Job { .. })
+                && closure.refusal.is_none()
         })
         .filter_map(|closure| {
             if let ClosureSource::Intrinsic(intrinsic) = closure.source {
@@ -140,29 +139,9 @@ pub(super) enum ClosureSource {
     Function,
     /// One immutable function object per observed realm intrinsic.
     Intrinsic(crate::hir::features::IntrinsicId),
-    /// A **method** used as a value, whose receiver the closure carries.
-    ///
-    /// `const g = c.twice` is a function object that remembers `c`. A free
-    /// function needs nothing remembered, so [`Self::Function`] is a single
-    /// static instance; a method needs one object *per read*, with the receiver
-    /// in field 0 -- which is also what JavaScript does, since `c.twice !==
-    /// c.twice`.
-    ///
-    /// Always empty [`ClosureInfo::captures`]: a method body reads its receiver
-    /// through `this`, not through the enclosing scope, so field 0 is the whole
-    /// environment and `bind_captures` starts after it.
-    Method,
-    /// A **private** instance method used as a value: `this.#m`.
-    ///
-    /// `#m` lives with the class, not with the object, and nothing overrides
-    /// it, so the value is one function however often and from whichever
-    /// instance it is read (`a.#m === b.#m`, test262
-    /// `private-method-comparison.js`): one static instance, as for
-    /// [`Self::Function`]. Its `call` calls the declaring class's method
-    /// directly with the call's `this`, proven an instance as a `function`'s is
-    /// ([`FuncBuilder::receive_this`]); a body that does not read `this` runs
-    /// with none. A private method that is only called gets no closure.
-    PrivateMethod,
+    /// A class instance method whose body can receive undefined. A value
+    /// read also needs a callable object, keyed by the declaration.
+    Method { value: bool },
     /// The specification's `NewPromiseResolveThenableJob` for one `then`:
     /// `x.then(resolve, reject)`, run as a microtask. The node is what it
     /// calls -- a class's `then` method, or the function a binding's `then`
@@ -229,12 +208,14 @@ impl ClosureSource {
 
     /// Whether `call` forwards to a declaration rather than running a body.
     pub(super) const fn wraps(self) -> bool {
-        matches!(self, Self::Function | Self::Method | Self::PrivateMethod)
+        matches!(self, Self::Function | Self::Method { value: true })
     }
 
-    /// Whether field 0 is the receiver of a method it forwards to.
-    pub(super) const fn binds_receiver(self) -> bool {
-        matches!(self, Self::Method)
+    pub(super) const fn has_call_slot(self) -> bool {
+        !matches!(
+            self,
+            Self::LiteralEnvironment | Self::Method { value: false }
+        )
     }
 
     /// Whether only the runtime calls it -- a microtask, through the `call` slot
@@ -272,18 +253,7 @@ impl ClosureInfo {
     }
 }
 
-/// File a method read as a value under the closure it will become.
-///
-/// **The same question one member kind over.** `const g = c.twice` is a
-/// function object, and the closure it becomes wraps `C#twice`. Collected here
-/// rather than at the read, because the read needs the `ClosureInfo` to already
-/// exist.
-///
-/// Two lists, because the two shapes differ in what they carry. A **static**
-/// method needs no receiver at all, so it is the free-function case under
-/// another name: one instance for the program, forwarding directly. An
-/// **instance** method's closure holds the object that selects its body, which
-/// means one object per read.
+/// Register the declaration behind a method value before lowering its reads.
 fn collect_method_used_as_value(
     probe: &FuncBuilder,
     record: &SymbolRecord,
@@ -305,72 +275,15 @@ fn collect_method_used_as_value(
         } else {
             &mut *bound
         };
-        if !list.contains(declaration) {
-            list.push(*declaration);
+        let implementation = probe.implementation_of(*declaration);
+        if !list.contains(&implementation) {
+            list.push(implementation);
         }
     }
 }
 
-/// Whether the class declaring `member` is evaluated at most once: nothing
-/// around it is a function, a loop or a field initializer. Each evaluation of
-/// a class makes its private methods anew (test262
-/// `private-method-comparison-multiple-evaluations-of-class.js`), so only a
-/// class evaluated once has one function per private method.
-fn evaluated_once(probe: &FuncBuilder, member: NodeId) -> bool {
-    let mut at = probe
-        .syntactic_parent(member)
-        .and_then(|class| probe.syntactic_parent(class));
-    while let Some(node) = at {
-        if matches!(
-            probe.kind_of(node),
-            Some(
-                syntax::FUNCTION_DECLARATION
-                    | syntax::FUNCTION_EXPRESSION
-                    | syntax::ARROW_FUNCTION
-                    | syntax::METHOD_DECLARATION
-                    | syntax::GET_ACCESSOR
-                    | syntax::SET_ACCESSOR
-                    | syntax::CONSTRUCTOR
-                    | syntax::PROPERTY_DECLARATION
-                    | syntax::FOR_STATEMENT
-                    | syntax::FOR_IN_STATEMENT
-                    | syntax::FOR_OF_STATEMENT
-                    | syntax::WHILE_STATEMENT
-                    | syntax::DO_STATEMENT
-            )
-        ) {
-            return false;
-        }
-        at = probe.syntactic_parent(node);
-    }
-    true
-}
-
-/// Whether a method declaration's name is a private name, `#m`.
-fn names_privately(probe: &FuncBuilder, method: NodeId) -> bool {
-    probe
-        .children(method)
-        .into_iter()
-        .any(|child| probe.kind_of(child) == Some(syntax::PRIVATE_IDENTIFIER))
-}
-
-/// Does this method's body reach its receiver?
-///
-/// **A property read does not bind one.** `const g = c.twice; g(3)` calls
-/// `twice` with `this` *undefined* -- `c.twice` is the function itself, not
-/// `c.twice.bind(c)`, and the two differ the moment the body touches `this`.
-/// Measured against node: a method reading `this.k` **throws** where this
-/// compiler answered `30`.
-///
-/// The receiver is still carried, because it is what *selects* the body -- a
-/// `D` read through a `C`-typed name must reach `D`'s override, which is a
-/// virtual dispatch and needs the object. So the closure holds it for dispatch
-/// and hands it on as `this`, and that is only sound while the body cannot tell
-/// -- which is what this asks.
-///
-/// An arrow written inside the method is walked into, because an arrow inherits
-/// `this`; a nested `function` is not, because it has its own. `super` counts
-/// too: it is the receiver under another name (`uses_the_receiver`).
+/// Whether an instance method observes the receiver supplied by its call.
+/// The walk includes arrows that inherit `this` and uses of `super`.
 fn uses_its_receiver(probe: &FuncBuilder, method: NodeId) -> bool {
     probe
         .node(method)
@@ -1064,8 +977,7 @@ fn collect_function_values(
     // static instance meaningful: two mentions of `finish` are the same object,
     // as they are in JavaScript.
     let mut wrapped: Vec<NodeId> = Vec::new();
-    // The method declarations read as values, kept apart from `wrapped`
-    // because the closure each becomes carries a receiver.
+    // Instance method values take the receiver supplied by the call.
     let mut bound: Vec<NodeId> = Vec::new();
     for (index, node) in snapshot.nodes.iter().enumerate() {
         // **A private name is an identifier too, for this question.**
@@ -1095,8 +1007,7 @@ fn collect_function_values(
         // but ordinary calls.
         //
         // A class method reaches here too, and is collected separately below:
-        // its declaration is a `METHOD_DECLARATION` and the closure it becomes
-        // carries a receiver, which a free function's does not.
+        // its declaration is a `METHOD_DECLARATION`.
         // **Importing a function is not using it as a value.** The name in
         // `import { nextTick } from "./tick"` is an identifier whose symbol
         // follows to the declaration, and nothing calls it there -- so it read
@@ -1170,17 +1081,91 @@ fn collect_function_values(
             .into_iter()
             .map(|declaration| function_value(snapshot, probe, declaration)),
     );
-    // A method whose body reads `this` takes the call's, as a `function` does: a
-    // read does not bind it ([`FuncBuilder::method_receiver`]).
-    closures.extend(bound.into_iter().map(|declaration| ClosureInfo {
-        reads_this: uses_its_receiver(probe, declaration),
-        source: if names_privately(probe, declaration) && evaluated_once(probe, declaration) {
-            ClosureSource::PrivateMethod
-        } else {
-            ClosureSource::Method
-        },
-        ..ClosureInfo::as_written(declaration)
-    }));
+    collect_method_value_overrides(probe, &mut bound);
+    let value_count = bound.len();
+    collect_method_value_super_targets(probe, &mut bound);
+    closures.extend(
+        bound
+            .into_iter()
+            .enumerate()
+            .map(|(index, declaration)| ClosureInfo {
+                reads_this: uses_its_receiver(probe, declaration),
+                source: ClosureSource::Method {
+                    value: index < value_count,
+                },
+                ..ClosureInfo::as_written(declaration)
+            }),
+    );
+}
+
+/// A virtual read can name a base declaration even though the function it
+/// produces belongs to an override. Register those declarations too.
+fn collect_method_value_overrides(probe: &FuncBuilder, methods: &mut Vec<NodeId>) {
+    let mut families = rustc_hash::FxHashMap::<TypeId, rustc_hash::FxHashSet<_>>::default();
+    for &method in &*methods {
+        if let Some(key) = member_dispatch_key(probe, method).filter(MemberKey::can_be_overridden)
+            && let Some(owner) = probe
+                .enclosing_class(method)
+                .and_then(|class| probe.declared_instance_type(class))
+        {
+            families.entry(owner).or_default().insert(key);
+        }
+    }
+    if families.is_empty() {
+        return;
+    }
+    let mut seen: rustc_hash::FxHashSet<_> = methods.iter().copied().collect();
+    for (index, node) in probe.snapshot.nodes.iter().enumerate() {
+        if node.kind != NodeKind::Syntax(syntax::METHOD_DECLARATION) {
+            continue;
+        }
+        let method = NodeId(u32::try_from(index).expect("snapshot node index"));
+        if is_static_member(probe.snapshot, method) {
+            continue;
+        }
+        let Some(owner) = probe
+            .enclosing_class(method)
+            .and_then(|class| probe.declared_instance_type(class))
+        else {
+            continue;
+        };
+        let Some(key) = member_dispatch_key(probe, method) else {
+            continue;
+        };
+        if probe.settled_ancestors(owner).skip(1).any(|ancestor| {
+            families
+                .get(&ancestor)
+                .is_some_and(|members| members.contains(&key))
+        }) {
+            let implementation = probe.implementation_of(method);
+            if seen.insert(implementation) {
+                methods.push(implementation);
+            }
+        }
+    }
+}
+
+/// A direct super call forwards the method's receiver. Its target needs a
+/// receiver-aware entry when the calling method can receive undefined.
+fn collect_method_value_super_targets(probe: &FuncBuilder, methods: &mut Vec<NodeId>) {
+    let mut seen: rustc_hash::FxHashSet<_> = methods.iter().copied().collect();
+    let mut next = 0;
+    while let Some(&method) = methods.get(next) {
+        next += 1;
+        let mut walk = probe.children(method);
+        while let Some(at) = walk.pop() {
+            if probe.kind_of(at).is_some_and(binds_its_own_this) {
+                continue;
+            }
+            if let Some(target) = probe.super_method_target(at)
+                && uses_its_receiver(probe, target)
+                && seen.insert(target)
+            {
+                methods.push(target);
+            }
+            walk.extend(probe.children(at));
+        }
+    }
 }
 
 /// The closure a declared function is wrapped in where it is used as a value.

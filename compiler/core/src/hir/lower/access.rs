@@ -654,6 +654,9 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.static_member_read(id, *object, *member) {
             return read;
         }
+        if let Some(read) = self.lexical_method_value(id, *object) {
+            return read;
+        }
         // `a?.b.c` short-circuits the *whole* chain: when `a` is absent, `.c`
         // is not evaluated either. That is a property of the chain rather than
         // of either access, so a link after an optional one is refused instead
@@ -731,6 +734,24 @@ impl FuncBuilder<'_> {
             access::require(self, id, &guard, &key, false)?;
         }
         self.member_of(id, value, &member_name)
+    }
+
+    /// `super.m` and `C.prototype.m` select a declaration without dispatch.
+    fn lexical_method_value(
+        &mut self,
+        id: NodeId,
+        object: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let index = self.method_value_index(id)?;
+        if self.kind_of(object) == Some(syntax::SUPER_KEYWORD) {
+            let this = self.super_receiver(object)?;
+            return Some(this.and_then(|this| {
+                self.read_from.insert(id, this);
+                self.read_method_closure(index, id)
+            }));
+        }
+        let effects = self.ordinary_prototype_member_effects(id)?;
+        Some(effects.and_then(|()| self.read_method_closure(index, id)))
     }
 
     /// A member of a receiver that is already lowered.

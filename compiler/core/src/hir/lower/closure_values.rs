@@ -1,7 +1,7 @@
 //! Build closure values and the storage for captures, late-bound cells, and hoisted closure bindings.
 
 use super::{
-    AsyncResult, Capture, ClosureInfo, Diagnostic, Field, FuncBuilder, HirType, Layout,
+    Absent, AsyncResult, Capture, ClosureInfo, Diagnostic, Field, FuncBuilder, HirType, Layout,
     ManagedType, NodeId, OpKind, Origin, Settler, TypeId, ValueId, closure_names, closure_type,
     erased_call_name, in_a_slot, syntax,
 };
@@ -186,6 +186,11 @@ impl FuncBuilder<'_> {
                 // Not a name in `bindings` -- `this` is not looked up that way
                 // -- but the receiver every `this` in this body means.
                 self.this = Some(value);
+                self.this_absence = if self.captures_nullable_method_this(info.node) {
+                    Absent::Undefined
+                } else {
+                    Absent::Impossible
+                };
             } else if let Some(rejects) = capture.settles {
                 // **Re-derive the settler from the captured promise.** The name
                 // is not a value in this body either, so it goes into
@@ -1003,7 +1008,8 @@ impl FuncBuilder<'_> {
                 let field_ty = self
                     .receiver_type_at(capture.at)
                     .unwrap_or_else(|| self.values[value.0 as usize].ty.clone());
-                let value = self.coerce(value, &field_ty, capture.at)?;
+                let value =
+                    self.coerce_arm_type(value, &field_ty, capture.at, capture.at, false)?;
                 self.field_set(object, u32::try_from(at).unwrap_or(0), value, origin);
                 // The layout this side builds has to have the same fields in
                 // the same order as the one the body builds, or every index
@@ -1091,6 +1097,12 @@ impl FuncBuilder<'_> {
                 })?
             };
             let (value, field_ty) = self.stored_capture(info, capture, value)?;
+            if self.is_nullable_method_receiver(value)
+                && matches!(field_ty, HirType::Managed(ManagedType::Object(_)))
+                && !self.admits_undefined(self.snapshot.node_types.get(&capture.at).copied())
+            {
+                self.require_method_object(capture.at, value)?;
+            }
             self.field_set(object, u32::try_from(at).unwrap_or(0), value, origin);
             fields.push(Field {
                 name: (capture.name.clone()).into(),

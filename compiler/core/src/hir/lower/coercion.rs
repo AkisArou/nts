@@ -172,6 +172,14 @@ impl FuncBuilder<'_> {
             }
             return Ok(value);
         };
+        if self.is_nullable_method_receiver(value)
+            && self.values[value.0 as usize].ty == declared
+            && self.node(name).symbol.is_some_and(|symbol| {
+                self.cell_of(symbol.0).is_none() && !self.module.variables.contains_key(&symbol.0)
+            })
+        {
+            return Ok(value);
+        }
         self.coerce_from(
             value,
             &declared,
@@ -265,8 +273,26 @@ impl FuncBuilder<'_> {
         self.coerce_arm(value, want, id, source, false)
     }
 
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     pub(super) fn coerce_arm(
+        &mut self,
+        value: ValueId,
+        want: &HirType,
+        id: NodeId,
+        source: NodeId,
+        undefined_is_the_other_arm: bool,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.is_nullable_method_receiver(value)
+            && matches!(want, HirType::Managed(ManagedType::Object(_)))
+            && !self.destination_admits_undefined(source)
+        {
+            self.require_method_object(id, value)?;
+        }
+        self.coerce_arm_type(value, want, id, source, undefined_is_the_other_arm)
+    }
+
+    /// A receiver may stay absent in a tracked alias or an entry's internal
+    /// result. Both retain its absence through their eventual use.
+    pub(super) fn coerce_arm_type(
         &mut self,
         value: ValueId,
         want: &HirType,
@@ -345,177 +371,199 @@ impl FuncBuilder<'_> {
         if *want == HirType::Never {
             return Err(self.unsupported(id, "a value asserted to be `never`"));
         }
-        if *want != HirType::Erased {
-            // **Nothing has no representation but its own.** A `void` result
-            // where anything else is wanted passed every check below -- it is
-            // neither managed nor erased -- and arrived unchanged, so the
-            // verifier stopped the whole program at its use. An erased slot
-            // takes it as `undefined` (the arm after this branch); every other
-            // slot has no `undefined` to hold, so it is refused here, by name.
-            if have == HirType::Void {
-                return Err(self.unsupported(id, &representation_mismatch(&have, want)));
-            }
-            // The absent constant is the one value that can be re-made at
-            // another representation without asking what it holds: `null` is a
-            // null pointer as a reference and a tag as an erased value, and it
-            // is the same `null` either way.
-            //
-            // It arrives here because a conditional's own type can be narrower
-            // than the declaration it flows into. `const v: string | null |
-            // undefined = n < 10 ? null : "x"` types the conditional `string |
-            // null` -- one absence, so a pointer -- while the literal took the
-            // declaration's two-absence type, which is erased.
-            if have == HirType::Erased
-                && want.is_managed()
-                && matches!(
-                    self.values[value.0 as usize].kind,
-                    OpKind::ConstNull | OpKind::ConstUndefined
-                )
-            {
-                let kind = self.values[value.0 as usize].kind.clone();
+        if *want == HirType::Erased {
+            self.coerce_to_erased_arm(value, &have, id, source, undefined_is_the_other_arm)
+        } else {
+            self.coerce_concrete(value, &have, want, id)
+        }
+    }
+
+    fn coerce_concrete(
+        &mut self,
+        value: ValueId,
+        have: &HirType,
+        want: &HirType,
+        id: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        // **Nothing has no representation but its own.** A `void` result
+        // where anything else is wanted passed every check below -- it is
+        // neither managed nor erased -- and arrived unchanged, so the
+        // verifier stopped the whole program at its use. An erased slot
+        // takes it as `undefined` (the arm after this branch); every other
+        // slot has no `undefined` to hold, so it is refused here, by name.
+        if *have == HirType::Void {
+            return Err(self.unsupported(id, &representation_mismatch(have, want)));
+        }
+        // The absent constant is the one value that can be re-made at
+        // another representation without asking what it holds: `null` is a
+        // null pointer as a reference and a tag as an erased value, and it
+        // is the same `null` either way.
+        //
+        // It arrives here because a conditional's own type can be narrower
+        // than the declaration it flows into. `const v: string | null |
+        // undefined = n < 10 ? null : "x"` types the conditional `string |
+        // null` -- one absence, so a pointer -- while the literal took the
+        // declaration's two-absence type, which is erased.
+        if *have == HirType::Erased
+            && want.is_managed()
+            && matches!(
+                self.values[value.0 as usize].kind,
+                OpKind::ConstNull | OpKind::ConstUndefined
+            )
+        {
+            let kind = self.values[value.0 as usize].kind.clone();
+            let origin = self.origin(id);
+            return Ok(self.push(kind, want.clone(), origin));
+        }
+        // An erased union every arm of which is the wanted class.
+        //
+        // `const shape: Shape = n > 0 ? new Circle(n) : new Square(-n)` is
+        // the shape, and it is how anyone writes a hierarchy. The
+        // conditional's own type is `Circle | Square` -- two
+        // representations, so an erased value -- and the declaration says
+        // `Shape`, which both of them are.
+        //
+        // That is an *upcast*, and base-first layout makes it free: a
+        // pointer to a `Circle` is a pointer to a `Shape` at the same
+        // address with the base's fields at the same offsets. The tag is
+        // read off and thrown away, which is what `Unerase` is.
+        //
+        // The license is the checker's rather than a narrowing's, and it is
+        // the stronger of the two: narrowing licenses an unerase because a
+        // tag was tested on the path that reaches it, and this licenses one
+        // because *every* arm satisfies the target, so no path can arrive
+        // with anything else. `descends_from` is asked of each arm rather
+        // than of the union, because a union is not a class.
+        if let (HirType::Erased, HirType::Managed(ManagedType::Object(target))) = (have, want)
+            && self.every_arm_descends_from(id, *target)
+        {
+            let origin = self.origin(id);
+            return Ok(self.push(OpKind::unerase(value), want.clone(), origin));
+        }
+        // Anything else erased, arriving where something concrete is
+        // wanted, is refused rather than passed through. Passing it through
+        // is what put an `NtsValue` on a block edge declared as a pointer:
+        // the verifier caught it, and nothing before the verifier did.
+        if *have == HirType::Erased {
+            return Err(self.unsupported(
+                id,
+                "an erased value where a concrete representation is wanted",
+            ));
+        }
+        // Two managed types is an upcast, which base-first layout makes a
+        // no-op pointer cast -- the verifier accepts it for that reason,
+        // and the typechecker already decided it was legal. A managed value
+        // where a scalar is wanted, or a scalar where a reference is, is
+        // not a conversion at all, and passing it through is what put a
+        // `bool` on a block edge declared as an object pointer.
+        //
+        // `||` is where it comes from. `a || b || (typeof f === "function")`
+        // has an object on one arm and a boolean on another, and the join
+        // takes the whole expression's type -- so one arm agrees with it and
+        // the other is handed over unchanged. It reached the verifier as
+        // `EdgeType { expected: Managed(Object(606)), found: Bool }` and
+        // nothing before the verifier said a word, because this line was
+        // the last one and it said yes to everything left.
+        if have.is_managed() != want.is_managed() {
+            return Err(self.unsupported(id, &representation_mismatch(have, want)));
+        }
+        // **A RegExp is its own storage, not a layout an object shares.**
+        // Its compiled operations read the matcher and `lastIndex` from
+        // the runtime's RegExp struct, so a pointer to any other managed
+        // value is not a pointer to one, and the reverse reads that struct
+        // as fields. A source class asserted as `RegExpConstructor` builds
+        // its own instance ([`Self::regexp_source_representation`]), and
+        // passing it on as a `RegExp` handed an `OwnPattern` to
+        // `nts_regexp_test`, which called through its first field.
+        if let Some(why) = self.crossing_regexp_storage(have, want) {
+            return Err(self.unsupported(id, &why));
+        }
+        // **And base-first layout is a fact about a base, not about every
+        // pair of object types.** The sentence above was true of the case it
+        // was written for -- a subclass reaching a base-typed slot -- and the
+        // emitter writes `(NtsObj_Base *)derived` on the strength of it. A
+        // *structural* target is the same operation with no such guarantee:
+        //
+        //     interface Named { name: string }
+        //     class Thing { id: number; name: string }
+        //     readName(new Thing(5))
+        //
+        // `Thing.name` is at offset 32 and `Named.name` at 24, so
+        // `readName` reads `id` -- a `double` -- as an `NtsString *` and
+        // dereferences it. **Measured: the addon exits on SIGSEGV where node
+        // answers 6.** Writing the same class as `{ name; id }` puts the two
+        // at the same offset and the program is correct, so *declaration
+        // order* decided whether it crashed and nothing said so.
+        //
+        // Refused rather than converted, because a conversion would be a
+        // copy and a copy is not the same object: `readName` writing through
+        // its parameter has to be visible to the caller, which is what a
+        // reference means. The prefix case is the one that is genuinely a
+        // no-op and it is the one this admits.
+        // **The same question one container along, and the verifier was
+        // answering it.** `number[]` is assignable to `readonly unknown[]`
+        // in TypeScript and the two are different arrays here: eight bytes
+        // of `double` against a sixteen-byte `NtsValue`. Passing one as the
+        // other reached `verify` as
+        // `CallArgumentType { expected: Managed(Array(Erased)),
+        // found: Managed(Array(Float { bits: 64 })) }` and stopped the
+        // build with `refusing to emit code from invalid HIR` -- which is
+        // the right outcome arriving at the wrong end, with no source
+        // location and nothing naming the two element types.
+        //
+        // Refused rather than converted, for the reason the struct case
+        // gives: a conversion is a copy and a copy is not the same object.
+        // `readonly` promises the callee will not write, which makes a copy
+        // *safe* and still leaves `===` answering differently.
+        if let (
+            HirType::Managed(ManagedType::Array(from)),
+            HirType::Managed(ManagedType::Array(to)),
+        ) = (have, want)
+            && from != to
+            && !self.the_same_element(id, from, to)
+        {
+            // Two kinds of slot under two names of one array: which one it
+            // has is the whole program's to choose (`hir::widened_arrays`).
+            if crate::hir::widened_arrays::viewable(from, to) {
                 let origin = self.origin(id);
-                return Ok(self.push(kind, want.clone(), origin));
-            }
-            // An erased union every arm of which is the wanted class.
-            //
-            // `const shape: Shape = n > 0 ? new Circle(n) : new Square(-n)` is
-            // the shape, and it is how anyone writes a hierarchy. The
-            // conditional's own type is `Circle | Square` -- two
-            // representations, so an erased value -- and the declaration says
-            // `Shape`, which both of them are.
-            //
-            // That is an *upcast*, and base-first layout makes it free: a
-            // pointer to a `Circle` is a pointer to a `Shape` at the same
-            // address with the base's fields at the same offsets. The tag is
-            // read off and thrown away, which is what `Unerase` is.
-            //
-            // The license is the checker's rather than a narrowing's, and it is
-            // the stronger of the two: narrowing licenses an unerase because a
-            // tag was tested on the path that reaches it, and this licenses one
-            // because *every* arm satisfies the target, so no path can arrive
-            // with anything else. `descends_from` is asked of each arm rather
-            // than of the union, because a union is not a class.
-            if let (HirType::Erased, HirType::Managed(ManagedType::Object(target))) = (&have, want)
-                && self.every_arm_descends_from(id, *target)
-            {
-                let origin = self.origin(id);
-                return Ok(self.push(OpKind::unerase(value), want.clone(), origin));
-            }
-            // Anything else erased, arriving where something concrete is
-            // wanted, is refused rather than passed through. Passing it through
-            // is what put an `NtsValue` on a block edge declared as a pointer:
-            // the verifier caught it, and nothing before the verifier did.
-            if have == HirType::Erased {
-                return Err(self.unsupported(
-                    id,
-                    "an erased value where a concrete representation is wanted",
+                return Ok(self.runtime_call(
+                    crate::hir::widened_arrays::VIEW,
+                    vec![value],
+                    want.clone(),
+                    origin,
                 ));
             }
-            // Two managed types is an upcast, which base-first layout makes a
-            // no-op pointer cast -- the verifier accepts it for that reason,
-            // and the typechecker already decided it was legal. A managed value
-            // where a scalar is wanted, or a scalar where a reference is, is
-            // not a conversion at all, and passing it through is what put a
-            // `bool` on a block edge declared as an object pointer.
-            //
-            // `||` is where it comes from. `a || b || (typeof f === "function")`
-            // has an object on one arm and a boolean on another, and the join
-            // takes the whole expression's type -- so one arm agrees with it and
-            // the other is handed over unchanged. It reached the verifier as
-            // `EdgeType { expected: Managed(Object(606)), found: Bool }` and
-            // nothing before the verifier said a word, because this line was
-            // the last one and it said yes to everything left.
-            if have.is_managed() != want.is_managed() {
-                return Err(self.unsupported(id, &representation_mismatch(&have, want)));
-            }
-            // **A RegExp is its own storage, not a layout an object shares.**
-            // Its compiled operations read the matcher and `lastIndex` from
-            // the runtime's RegExp struct, so a pointer to any other managed
-            // value is not a pointer to one, and the reverse reads that struct
-            // as fields. A source class asserted as `RegExpConstructor` builds
-            // its own instance ([`Self::regexp_source_representation`]), and
-            // passing it on as a `RegExp` handed an `OwnPattern` to
-            // `nts_regexp_test`, which called through its first field.
-            if let Some(why) = self.crossing_regexp_storage(&have, want) {
-                return Err(self.unsupported(id, &why));
-            }
-            // **And base-first layout is a fact about a base, not about every
-            // pair of object types.** The sentence above was true of the case it
-            // was written for -- a subclass reaching a base-typed slot -- and the
-            // emitter writes `(NtsObj_Base *)derived` on the strength of it. A
-            // *structural* target is the same operation with no such guarantee:
-            //
-            //     interface Named { name: string }
-            //     class Thing { id: number; name: string }
-            //     readName(new Thing(5))
-            //
-            // `Thing.name` is at offset 32 and `Named.name` at 24, so
-            // `readName` reads `id` -- a `double` -- as an `NtsString *` and
-            // dereferences it. **Measured: the addon exits on SIGSEGV where node
-            // answers 6.** Writing the same class as `{ name; id }` puts the two
-            // at the same offset and the program is correct, so *declaration
-            // order* decided whether it crashed and nothing said so.
-            //
-            // Refused rather than converted, because a conversion would be a
-            // copy and a copy is not the same object: `readName` writing through
-            // its parameter has to be visible to the caller, which is what a
-            // reference means. The prefix case is the one that is genuinely a
-            // no-op and it is the one this admits.
-            // **The same question one container along, and the verifier was
-            // answering it.** `number[]` is assignable to `readonly unknown[]`
-            // in TypeScript and the two are different arrays here: eight bytes
-            // of `double` against a sixteen-byte `NtsValue`. Passing one as the
-            // other reached `verify` as
-            // `CallArgumentType { expected: Managed(Array(Erased)),
-            // found: Managed(Array(Float { bits: 64 })) }` and stopped the
-            // build with `refusing to emit code from invalid HIR` -- which is
-            // the right outcome arriving at the wrong end, with no source
-            // location and nothing naming the two element types.
-            //
-            // Refused rather than converted, for the reason the struct case
-            // gives: a conversion is a copy and a copy is not the same object.
-            // `readonly` promises the callee will not write, which makes a copy
-            // *safe* and still leaves `===` answering differently.
-            if let (
-                HirType::Managed(ManagedType::Array(from)),
-                HirType::Managed(ManagedType::Array(to)),
-            ) = (&have, want)
-                && from != to
-                && !self.the_same_element(id, from, to)
-            {
-                // Two kinds of slot under two names of one array: which one it
-                // has is the whole program's to choose (`hir::widened_arrays`).
-                if crate::hir::widened_arrays::viewable(from, to) {
-                    let origin = self.origin(id);
-                    return Ok(self.runtime_call(
-                        crate::hir::widened_arrays::VIEW,
-                        vec![value],
-                        want.clone(),
-                        origin,
-                    ));
-                }
-                let why = self.not_the_same_element(id, from, to);
-                return Err(self.unsupported(id, &why));
-            }
-            let view = self.native_field_view(id, value, &have, want)?;
-            if let Some(why) = self.crossing_storage(&have, want) {
-                return Err(self.unsupported(id, &why));
-            }
-            if let Some(why) = self.result_without_an_erased_form(&have, want) {
-                return Err(self.unsupported(id, &why));
-            }
-            if let Some(why) = self.result_of_another_kind(&have, want) {
-                return Err(self.unsupported(id, &why));
-            }
-            if let Some(why) = self.result_of_another_layout(id, &have, want) {
-                return Err(self.unsupported(id, &why));
-            }
-            self.record_arrival(&have, want, id)?;
-            if Self::tagged_collection_view(&have, want) {
-                return Ok(self.collection_view(id, value, want.clone()));
-            }
-            return Ok(view.map_or(value, |kind| self.push(kind, want.clone(), self.origin(id))));
+            let why = self.not_the_same_element(id, from, to);
+            return Err(self.unsupported(id, &why));
         }
+        let view = self.native_field_view(id, value, have, want)?;
+        if let Some(why) = self.crossing_storage(have, want) {
+            return Err(self.unsupported(id, &why));
+        }
+        if let Some(why) = self.result_without_an_erased_form(have, want) {
+            return Err(self.unsupported(id, &why));
+        }
+        if let Some(why) = self.result_of_another_kind(have, want) {
+            return Err(self.unsupported(id, &why));
+        }
+        if let Some(why) = self.result_of_another_layout(id, have, want) {
+            return Err(self.unsupported(id, &why));
+        }
+        self.record_arrival(have, want, id)?;
+        if Self::tagged_collection_view(have, want) {
+            return Ok(self.collection_view(id, value, want.clone()));
+        }
+        Ok(view.map_or(value, |kind| self.push(kind, want.clone(), self.origin(id))))
+    }
+
+    fn coerce_to_erased_arm(
+        &mut self,
+        value: ValueId,
+        have: &HirType,
+        id: NodeId,
+        source: NodeId,
+        undefined_is_the_other_arm: bool,
+    ) -> Result<ValueId, Diagnostic> {
         // **A `void` value erases to `undefined`, because that is what it is.** A
         // function with no `return` completes with `undefined`, so
         //
@@ -545,18 +593,22 @@ impl FuncBuilder<'_> {
             let origin = self.origin(id);
             return Ok(self.push(OpKind::ConstUndefined, HirType::Erased, origin));
         }
-        if !erasable(&have) {
+        if !erasable(have) {
             return Err(self.unsupported(
                 id,
                 &format!("a value of type {have:?} where `unknown` is expected"),
             ));
         }
         let origin = self.origin(id);
-        let absent = self.absence_at_excluding(source, &have, undefined_is_the_other_arm);
+        let absent = if self.is_nullable_method_receiver(value) {
+            Absent::Undefined
+        } else {
+            self.absence_at_excluding(source, have, undefined_is_the_other_arm)
+        };
         // What a null element slot of the array means, read off the array's
         // own type while it is still in hand -- the erased read that comes
         // later sees `any[]`. See `OpKind::Erase`.
-        let slots = self.erased_slots_at(source, &have);
+        let slots = self.erased_slots_at(source, have);
         Ok(self.push(
             OpKind::Erase {
                 value,

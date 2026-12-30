@@ -1,7 +1,7 @@
 //! Resolve and bind JavaScript receivers.
 
 use super::{
-    ClassTest, Diagnostic, FuncBuilder, HeritageKind, HirType, ManagedType, NodeId, OpKind,
+    Absent, ClassTest, Diagnostic, FuncBuilder, HeritageKind, HirType, ManagedType, NodeId, OpKind,
     PropertyKey, Terminator, TypeId, TypeKind, ValueId, describe, instance_type_of, syntax,
     the_constructor_declared_by,
 };
@@ -77,6 +77,61 @@ impl FuncBuilder<'_> {
             node = self.node(at).parent;
         }
         Err(self.unsupported(id, "`super(...)` outside a class"))
+    }
+
+    pub(super) fn is_nullable_method_this(&self, node: NodeId) -> bool {
+        if self.this_absence != Absent::Undefined {
+            return false;
+        }
+        let node = self.through_assertions(node);
+        self.kind_of(node) == Some(syntax::THIS_KEYWORD)
+            || self.this.is_some_and(|receiver| {
+                self.node(node)
+                    .symbol
+                    .and_then(|symbol| self.bindings.get(&symbol.0))
+                    .is_some_and(|&bound| bound == receiver)
+            })
+    }
+
+    pub(super) fn is_nullable_method_receiver(&self, value: ValueId) -> bool {
+        self.this_absence == Absent::Undefined && self.this == Some(value)
+    }
+
+    pub(super) fn require_method_object(
+        &mut self,
+        at: NodeId,
+        value: ValueId,
+    ) -> Result<(), Diagnostic> {
+        if let Some(absent) = self.absence_of(at, value) {
+            self.refuse_when(
+                at,
+                absent,
+                "TypeError",
+                "Cannot convert undefined or null to object",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// An arrow inherits the method-value entry's optional receiver when
+    /// its lexical method can be called through a callable.
+    pub(super) fn captures_nullable_method_this(&self, arrow: NodeId) -> bool {
+        let mut at = self.syntactic_parent(arrow);
+        while let Some(node) = at {
+            let Some(kind) = self.kind_of(node) else {
+                return false;
+            };
+            if binds_its_own_this(kind) || super::declares_a_class(kind) {
+                return kind == syntax::METHOD_DECLARATION
+                    && self.closures.iter().any(|info| {
+                        matches!(info.source, super::ClosureSource::Method { .. })
+                            && info.node == node
+                            && info.reads_this
+                    });
+            }
+            at = self.syntactic_parent(node);
+        }
+        false
     }
 
     /// `this`: the receiver -- after a check where the receiver is one the
