@@ -18,7 +18,9 @@ use super::{
     Absent, ArrayFill, AsyncResult, BinOp, ClosureInfo, ClosureSource, Diagnostic, Facts, Field,
     Func, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, Param, ParamShape, Terminator,
     TypeId, ValueId, closure_names, closure_type,
+    iterable_walks::Walk,
     promise_settlement::{erased_promise, reads_as},
+    table_methods::walks_pairs,
 };
 
 /// Why a tuple gathered inside a generic is refused, for the reason a reaction
@@ -251,9 +253,12 @@ impl FuncBuilder<'_> {
             }
             return Ok(Elements::Each(values));
         }
-        let held = self.lower_expression(argument)?;
+        let (source, iterator) = self.sequence_source(argument);
+        let held = self.lower_expression(source)?;
         match self.values[held.0 as usize].ty.clone() {
-            HirType::Managed(ManagedType::Array(element)) => Ok(Elements::Array(held, *element)),
+            HirType::Managed(ManagedType::Array(element)) if iterator.is_none() => {
+                Ok(Elements::Array(held, *element))
+            }
             HirType::Managed(ManagedType::Object(tuple)) => {
                 let layout = self.layout_of(argument, tuple)?;
                 if !crate::hir::is_tuple_layout_name(&layout.name) {
@@ -276,10 +281,48 @@ impl FuncBuilder<'_> {
                         .collect(),
                 ))
             }
-            // An iterable that is not an array: legal JavaScript, and it needs
-            // the iteration protocol, whose throw rejects the result.
-            _ => Err(self.unsupported(id, "a `Promise` combinator over a non-array")),
+            _ => self.walked_elements(id, source, held, iterator),
         }
+    }
+
+    /// Read builtin iterable elements in order before subscribing. An
+    /// authored iterator can run code while advancing, which needs the
+    /// combinator's rejected-promise path as well as a walk.
+    fn walked_elements(
+        &mut self,
+        id: NodeId,
+        sequence: NodeId,
+        held: ValueId,
+        forced: Option<&'static str>,
+    ) -> Result<Elements, Diagnostic> {
+        let (walk, element) = match self.collection_walk(sequence, held, forced) {
+            Ok(walk @ (Walk::Counted { .. } | Walk::Table { .. } | Walk::Text))
+                if !walks_pairs(&walk) =>
+            {
+                let element = match &walk {
+                    Walk::Counted { element, .. } | Walk::Table { element, .. } => element.clone(),
+                    _ => HirType::Managed(ManagedType::String),
+                };
+                (walk, element)
+            }
+            _ => {
+                return Err(self.unsupported(
+                    id,
+                    "a `Promise` combinator whose iterator can throw or yields pairs",
+                ));
+            }
+        };
+        if matches!(&element, HirType::Managed(ManagedType::Promise(payload))
+            if matches!(**payload, HirType::NativePointer(_)))
+        {
+            return Err(self.unsupported(
+                id,
+                "a `Promise` combinator over an iterable of native promises",
+            ));
+        }
+        let array = array_of(element.clone());
+        let array = self.collect_a_walk(id, sequence, held, walk, &array)?;
+        Ok(Elements::Array(array, element))
     }
 
     /// The elements of an array literal with no spread and no hole.
