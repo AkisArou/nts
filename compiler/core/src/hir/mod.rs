@@ -2458,6 +2458,8 @@ pub enum UnOp {
     ToInt32,
     /// JavaScript's `ToUint32`. As above, reinterpreted unsigned.
     ToUint32,
+    /// Leading zero bits in a 32-bit unsigned integer. Zero has 32.
+    CountLeadingZeros,
 
     /// `Math.floor`, `Math.ceil`, `Math.trunc`, `Math.round`, `Math.abs`.
     ///

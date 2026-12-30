@@ -4594,6 +4594,7 @@ fn externals(program: &Emission<'_>, platform: Platform) -> Vec<String> {
         seen.extend([counting.retain.to_owned(), counting.release.to_owned()]);
     }
     let mut lines = Vec::new();
+    let mut declared_ctlz = false;
     for func in program.native_funcs() {
         for op in &func.values {
             let (target, frame) = match &op.kind {
@@ -4607,6 +4608,14 @@ fn externals(program: &Emission<'_>, platform: Platform) -> Vec<String> {
                     frame,
                     ..
                 } if signatures::signature(&target.name).is_some() => (&target.name, frame),
+                OpKind::Unary {
+                    op: UnOp::CountLeadingZeros,
+                    ..
+                } if !declared_ctlz => {
+                    lines.push("declare i32 @llvm.ctlz.i32(i32, i1 immarg) nounwind".to_owned());
+                    declared_ctlz = true;
+                    continue;
+                }
                 _ => continue,
             };
             // A frame-placed call goes to the `_into` form, so that is the name
@@ -8782,6 +8791,10 @@ fn unary(
         }
         UnOp::Sqrt => format!(
             "{out} = call double @llvm.sqrt.f64(double {})",
+            name(operand)
+        ),
+        UnOp::CountLeadingZeros => format!(
+            "{out} = call i32 @llvm.ctlz.i32(i32 {}, i1 false)",
             name(operand)
         ),
         // ToInt32 and ToUint32 on something already an integer, which is the

@@ -4341,6 +4341,7 @@ const fn render_un(op: nts_core::hir::UnOp) -> &'static str {
         nts_core::hir::UnOp::Round => "round",
         nts_core::hir::UnOp::Abs => "abs",
         nts_core::hir::UnOp::Truthy => "truthy",
+        nts_core::hir::UnOp::CountLeadingZeros => "clz32",
     }
 }
 

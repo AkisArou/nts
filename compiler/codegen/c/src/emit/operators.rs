@@ -896,6 +896,10 @@ pub(super) fn unary_text(
         // JavaScript's -- on every input, including the negatives where both
         // are NaN and the negative zero both return unchanged.
         UnOp::Sqrt => format!("{name} = sqrt({});", value_name(operand)),
+        UnOp::CountLeadingZeros => {
+            let bits = value_name(operand);
+            format!("{name} = {bits} == 0 ? 32u : (uint32_t)__builtin_clz({bits});")
+        }
         UnOp::Not => format!("{name} = !{};", value_name(operand)),
         UnOp::Truthy => {
             // An integer is truthy exactly when it is non-zero, and `!= 0` says

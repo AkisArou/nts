@@ -12,12 +12,8 @@
 // passing on a different fact than its name for as long as that took, and
 // `Math.max(a, b, c)` landing is what made it say so.
 //
-// These four are refused by the intrinsic table's `_ => return None`, which is
+// These members are refused by the intrinsic table's `_ => return None`, which is
 // the mechanism the test is about.
-
-export function leadingZeros(x: number): number {
-  return Math.clz32(x);
-}
 
 export function areaSinh(x: number): number {
   return Math.asinh(x);

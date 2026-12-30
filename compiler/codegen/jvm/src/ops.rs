@@ -7063,6 +7063,17 @@ impl Emitter<'_> {
                 // been told what it is.
                 kind
             }
+            UnOp::CountLeadingZeros => {
+                self.push_as(code, pool, operand, Kind::Int, &origin)?;
+                code.invoke_static(
+                    &origin,
+                    pool,
+                    "java/lang/Integer",
+                    "numberOfLeadingZeros",
+                    "(I)I",
+                );
+                Kind::Int
+            }
             UnOp::Floor | UnOp::Ceil | UnOp::Sqrt | UnOp::Trunc | UnOp::Round => {
                 self.push_as(code, pool, operand, Kind::Double, &origin)?;
                 let (owner, name) = match op {

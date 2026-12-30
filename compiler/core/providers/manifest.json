@@ -324,6 +324,7 @@
           "atan2",
           "cbrt",
           "ceil",
+          "clz32",
           "cos",
           "cosh",
           "exp",

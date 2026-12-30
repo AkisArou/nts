@@ -2132,6 +2132,10 @@ fn transfer_op(
             operand,
         } => facts::to_uint32(facts.get(refinements, *operand)),
         OpKind::Unary {
+            op: UnOp::CountLeadingZeros,
+            ..
+        } => Facts::new(0.0, 32.0, true, false, false),
+        OpKind::Unary {
             op: rounding @ (UnOp::Floor | UnOp::Ceil | UnOp::Trunc | UnOp::Round),
             operand,
         } => facts::round_to_integer(*rounding, facts.get(refinements, *operand)),

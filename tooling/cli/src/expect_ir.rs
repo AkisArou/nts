@@ -403,7 +403,7 @@ const BINARY: [BinOp; 20] = [
 ];
 
 /// Every unary operation, in [`unary_index`]'s order.
-const UNARY: [UnOp; 11] = [
+const UNARY: [UnOp; 12] = [
     UnOp::Neg,
     UnOp::Not,
     UnOp::ToInt32,
@@ -415,6 +415,7 @@ const UNARY: [UnOp; 11] = [
     UnOp::Abs,
     UnOp::Sqrt,
     UnOp::Truthy,
+    UnOp::CountLeadingZeros,
 ];
 
 /// A position for every binary operation. Exhaustive, so a new operation
@@ -462,6 +463,7 @@ const fn unary_index(op: UnOp) -> usize {
         UnOp::Abs => 8,
         UnOp::Sqrt => 9,
         UnOp::Truthy => 10,
+        UnOp::CountLeadingZeros => 11,
     }
 }
 

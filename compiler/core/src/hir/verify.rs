@@ -1754,10 +1754,28 @@ fn check_numeric_coercions(func: &Func, problems: &mut Vec<Invalid>) {
         let OpKind::Unary { op: unary, operand } = &op.kind else {
             continue;
         };
+        let found = &func.value(*operand).ty;
+        if *unary == UnOp::CountLeadingZeros {
+            let word = HirType::Int {
+                bits: 32,
+                signed: false,
+            };
+            if *found != word || op.ty != word {
+                problems.push(Invalid::OperandType {
+                    func: func.name.clone(),
+                    op: "counting leading zeros without a uint32 operand and result",
+                    found: if *found == word {
+                        op.ty.clone()
+                    } else {
+                        found.clone()
+                    },
+                });
+            }
+            continue;
+        }
         if !matches!(unary, UnOp::ToInt32 | UnOp::ToUint32) {
             continue;
         }
-        let found = &func.value(*operand).ty;
         // `is_scalar` rather than a list of the number types, deliberately, because
         // **this guard's failure directions are not symmetric**: invalid HIR costs
         // the whole program, so rejecting something legitimate here is worse than

@@ -1,7 +1,7 @@
 //! Select and lower intrinsics and global/static builtin entry routes.
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, NumericBuiltin, OpKind,
+    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, NumericBuiltin, OpKind, Origin,
     Terminator, UnOp, ValueId, syntax,
 };
 
@@ -31,6 +31,7 @@ fn math_member(member: &str) -> Option<Intrinsic> {
         // Exact, so not `APPROXIMATED`: the 32-bit multiply every string hash
         // (FNV, Murmur) is written with.
         "imul" => Intrinsic::BinaryCall("nts_math_imul"),
+        "clz32" => Intrinsic::Unary(UnOp::CountLeadingZeros),
         "sign" => Intrinsic::UnaryCall("nts_math_sign"),
         "fround" => Intrinsic::UnaryCall("nts_math_fround"),
         "f16round" => Intrinsic::UnaryCall("nts_math_f16round"),
@@ -748,6 +749,10 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
 
         match (intrinsic, arguments) {
+            (Intrinsic::Unary(UnOp::CountLeadingZeros), [_]) => {
+                let values = self.builtin_arguments(id, builtin, arguments)?;
+                Ok(self.count_leading_zeros(values[0], ty, origin))
+            }
             (Intrinsic::Unary(op), [_]) => {
                 let values = self.builtin_arguments(id, builtin, arguments)?;
                 let operand = values[0];
@@ -883,5 +888,29 @@ impl FuncBuilder<'_> {
             // parameter is storage, not permission to reinterpret other calls.
             _ => Err(self.unsupported(id, "an intrinsic call with this many arguments")),
         }
+    }
+
+    fn count_leading_zeros(&mut self, operand: ValueId, ty: HirType, origin: Origin) -> ValueId {
+        let word = HirType::Int {
+            bits: 32,
+            signed: false,
+        };
+        let operand = self.push(
+            OpKind::Unary {
+                op: UnOp::ToUint32,
+                operand,
+            },
+            word.clone(),
+            origin.clone(),
+        );
+        let count = self.push(
+            OpKind::Unary {
+                op: UnOp::CountLeadingZeros,
+                operand,
+            },
+            word,
+            origin.clone(),
+        );
+        self.push(OpKind::Convert(count), ty, origin)
     }
 }
