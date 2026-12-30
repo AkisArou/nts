@@ -304,7 +304,9 @@ impl FuncBuilder<'_> {
         let spelling = self.node(name).text.as_ref()?;
         for owner in std::iter::successors(self.node(at).parent, |at| self.node(*at).parent) {
             let kind = self.kind_of(owner);
-            if super::names_a_body(kind) || kind == Some(syntax::CONSTRUCTOR) {
+            if super::names_a_body(kind)
+                || matches!(kind, Some(syntax::CONSTRUCTOR | syntax::CLASS_STATIC_BLOCK))
+            {
                 break;
             }
             if kind == Some(syntax::CATCH_CLAUSE)

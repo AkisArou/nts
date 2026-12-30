@@ -427,6 +427,9 @@ pub(super) fn reached_by_name(
     // test above does not see what they are.
     let denoted = probe.denoted_symbol(symbol);
     let record = snapshot.symbols.get(denoted.0 as usize).unwrap_or(record);
+    if super::module_bindings::unwritten_catch_var(probe, denoted) {
+        return true;
+    }
     if [
         SymbolFlags::FUNCTION,
         SymbolFlags::CLASS,

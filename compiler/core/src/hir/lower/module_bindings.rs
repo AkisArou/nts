@@ -240,6 +240,29 @@ pub(super) fn reassigned_anywhere(probe: &FuncBuilder, name_node: NodeId) -> boo
     write_index(probe).reassigns(symbol, name_node)
 }
 
+/// A local var hoisted by an Annex B loop head can have no writes: its only
+/// declaration's iteration store goes to the catch parameter. Use the normal
+/// write index to exclude a separate assignment to the hoisted binding.
+pub(super) fn unwritten_catch_var(probe: &FuncBuilder, symbol: SymbolId) -> bool {
+    let Some(record) = probe.snapshot.symbols.get(symbol.0 as usize) else {
+        return false;
+    };
+    let [declaration] = record.declarations.as_slice() else {
+        return false;
+    };
+    let Some(name) = probe.name_node(*declaration) else {
+        return false;
+    };
+    probe.kind_of(*declaration) == Some(syntax::VARIABLE_DECLARATION)
+        && probe.kind_of(name) == Some(syntax::IDENTIFIER)
+        && !probe.is_module_scope(*declaration)
+        && probe
+            .ancestor(*declaration, syntax::VARIABLE_DECLARATION_LIST)
+            .and_then(|list| probe.syntactic_parent(list))
+            .is_some_and(|at| probe.for_each_catch_binding(at).is_some())
+        && !write_index(probe).reassigns(symbol, name)
+}
+
 #[derive(Default)]
 pub(super) struct WriteIndex {
     bindings: FxHashMap<SymbolId, Vec<NodeId>>,

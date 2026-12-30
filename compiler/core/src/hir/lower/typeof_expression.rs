@@ -32,6 +32,13 @@ impl FuncBuilder<'_> {
     /// [`Self::lower_typeof`] reads as the two things it does -- find the answer,
     /// and run the operand -- rather than as one long match with a decision after.
     pub(super) fn typeof_from_the_checkers_type(&self, operand: NodeId) -> Option<&'static str> {
+        if self
+            .node(self.through_parentheses(operand))
+            .symbol
+            .is_some_and(|symbol| super::module_bindings::unwritten_catch_var(self, symbol))
+        {
+            return Some("undefined");
+        }
         if let Some(symbol) = self.node(operand).symbol
             && self.parameter_body_functions.contains_key(&symbol.0)
         {
@@ -320,6 +327,13 @@ impl FuncBuilder<'_> {
         id: NodeId,
         symbol: SymbolId,
     ) -> Option<Result<ValueId, Diagnostic>> {
+        if super::module_bindings::unwritten_catch_var(self, symbol) {
+            return Some(Ok(self.push(
+                OpKind::ConstUndefined,
+                HirType::Erased,
+                self.origin(id),
+            )));
+        }
         if let Some(value) = self
             .native_constant(id, symbol)
             .or_else(|| self.string_constant(id, symbol))
