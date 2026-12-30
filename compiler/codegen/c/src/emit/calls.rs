@@ -40,6 +40,7 @@ pub(super) const ERASES_CLASS: &[(&str, usize)] = &[
     ("nts_callback_task", 0),
     ("nts_closure_lend", 0),
     ("nts_closure_lend_once", 0),
+    ("nts_coercing_object_to_string", 0),
     ("nts_concat_into", 0),
     ("nts_enqueue_job", 0),
     ("nts_environment_install_platform", 0),

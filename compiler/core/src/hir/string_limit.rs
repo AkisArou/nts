@@ -80,14 +80,29 @@ pub fn refused(func: &Func, op: &Op) -> Option<ValueId> {
         } if matches!(
             func.values.get(rhs.0 as usize).map(|it| &it.kind),
             Some(OpKind::RefusedString)
-        ) && func.values.get(lhs.0 as usize).is_some_and(|tested| {
+        ) && (func.values.get(lhs.0 as usize).is_some_and(|tested| {
             matches!(tested.kind, OpKind::BlockParam(_)) || builds_a_string(tested)
-        }) =>
+        }) || primitive_conversion_text(func, lhs)) =>
         {
             Some(lhs)
         }
         _ => None,
     }
+}
+
+/// A descriptor's ordinary conversion can forward an array's or an error's
+/// string refusal as a tagged string. Lowering tests that arm after unpacking.
+fn primitive_conversion_text(func: &Func, text: ValueId) -> bool {
+    let Some(OpKind::Unerase { value, .. }) = func.values.get(text.0 as usize).map(|op| &op.kind)
+    else {
+        return false;
+    };
+    matches!(
+        &func.value(*value).kind,
+        OpKind::Call {
+            callee: super::Callee::External(name), ..
+        } if name == "nts_to_primitive"
+    )
 }
 
 /// Whether some live operation of `func` tests `value` for refusal.
@@ -171,7 +186,13 @@ fn builds_a_string(op: &Op) -> bool {
         OpKind::Call {
             callee: super::Callee::External(name),
             ..
-        } if name == "nts_value_to_string" => true,
+        } if matches!(
+            name.as_str(),
+            "nts_value_to_string" | "nts_value_to_implicit_string" | "nts_to_primitive"
+        ) =>
+        {
+            true
+        }
         OpKind::Call {
             callee: super::Callee::External(name),
             ..
@@ -245,14 +266,21 @@ pub(super) fn settle(
                 } => {
                     matches!(func.value(rhs).kind, OpKind::RefusedString)
                         && !refusable[at].contains(&lhs)
+                        && !primitive_conversion_text(func, lhs)
                         && match &func.value(lhs).kind {
                             OpKind::Call {
                                 callee: super::Callee::External(name),
                                 args,
                                 ..
-                            } if name == "nts_value_to_string" => !args
-                                .iter()
-                                .any(|&operand| prints_joined_text(func, operand)),
+                            } if matches!(
+                                name.as_str(),
+                                "nts_value_to_string" | "nts_value_to_implicit_string"
+                            ) =>
+                            {
+                                !args
+                                    .iter()
+                                    .any(|&operand| prints_joined_text(func, operand))
+                            }
                             OpKind::Call {
                                 callee: super::Callee::External(name),
                                 ..
@@ -592,7 +620,7 @@ impl<'a> Untested<'a> {
                     if matches!(&func.value(id).kind, OpKind::Call {
                         callee: super::Callee::External(name),
                         ..
-                    } if name == "nts_value_to_string")
+                    } if matches!(name.as_str(), "nts_value_to_string" | "nts_value_to_implicit_string"))
                     {
                         self.reach(caller, id);
                     }

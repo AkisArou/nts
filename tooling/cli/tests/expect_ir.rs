@@ -95,15 +95,15 @@ fn named_helper_counts_do_not_count_other_external_calls() {
         root.join("src/main.ts"),
         "export function format(value: any): string { return String(value); }\n\
          // expect-ir: all: count call.extern(nts_value_to_string) in format == 1\n\
-         // expect-ir: all: count call.extern(nts_raising) in format == 0\n\
-         // expect-ir: all: count call.extern(nts_raising) in format == 1\n",
+         // expect-ir: all: count call.extern(nts_raising) in format == 1\n\
+         // expect-ir: all: count call.extern(nts_raising) in format == 2\n",
     )
     .expect("writing the helper count fixture");
     let (passed, text) = expect_ir(&root);
     assert!(!passed, "{text}");
     assert_eq!(text.matches("PASS").count(), 2, "{text}");
     assert_eq!(text.matches("FAIL").count(), 3, "{text}");
-    assert!(text.contains("0 found:"), "{text}");
+    assert!(text.contains("1 found:"), "{text}");
 }
 
 #[test]

@@ -274,7 +274,15 @@ nts_primitive_to_string(NtsValue value, uint32_t tag) {
  * tests for the refusal.
  *
  * A successful result is owned. */
-NtsString *nts_value_to_string(NtsValue value) {
+static const NtsPrimitiveMethods *
+nts_descriptor_primitive(const NtsDescriptor *descriptor) {
+  return descriptor && (descriptor->flags & NTS_DESC_PRIMITIVE)
+             ? &((const NtsPrimitiveDescriptor *)descriptor)->methods
+             : NULL;
+}
+
+static inline __attribute__((always_inline)) NtsString *
+nts_print_value(NtsValue value, bool explicit_string) {
   uint32_t tag = nts_value_tag(value);
   switch (tag) {
   case NTS_TAG_UNDEFINED:
@@ -295,6 +303,10 @@ NtsString *nts_value_to_string(NtsValue value) {
    * `MaxListenersExceededWarning`, `warnMaxListenersExceeded`, `addListener`
    * and therefore `EventEmitter#on`. */
   case NTS_TAG_SYMBOL:
+    if (!explicit_string) {
+      nts_raise((NtsValue){NTS_TAG_SYMBOL_TEXT_ERROR, 0});
+      return NULL;
+    }
     return nts_symbol_to_string((const NtsSymbol *)nts_value_reference(value));
   /* An object or a function prints as its type says it does
    * (`NtsDescriptor.to_string`), and a type no one taught to print stops by
@@ -320,6 +332,82 @@ NtsString *nts_value_to_string(NtsValue value) {
             tag);
     abort();
   }
+}
+
+NtsString *nts_value_to_string(NtsValue value) {
+  return nts_print_value(value, true);
+}
+
+NtsString *nts_value_to_implicit_string(NtsValue value) {
+  return nts_print_value(value, false);
+}
+
+static bool nts_primitive_result(NtsValue value) {
+  return value.tag != NTS_TAG_OBJECT && value.tag != NTS_TAG_FUNCTION &&
+         !NTS_TAG_IS_HANDLE(value.tag);
+}
+
+NtsValue nts_to_primitive(NtsValue value, int32_t hint) {
+  if (nts_primitive_result(value)) {
+    nts_value_retain(value);
+    return value;
+  }
+  if (!NTS_TAG_IS_MANAGED(value.tag)) {
+    nts_value_retain(value);
+    return value;
+  }
+  NtsHeader *object = nts_value_reference(value);
+  const NtsPrimitiveMethods *methods =
+      nts_descriptor_primitive(object->descriptor);
+  const int32_t attempts = (hint & 4) ? 1 : 2;
+  hint &= 3;
+  const bool string_first =
+      hint == 2 || (hint == 0 && methods && methods->default_string);
+  for (int32_t attempt = 0; attempt < attempts; ++attempt) {
+    const bool string = string_first != (attempt != 0);
+    NtsValue result;
+    if (string && (!methods || !methods->to_string)) {
+      NtsString *text = methods && methods->printer
+                            ? methods->printer(object)
+                            : nts_value_to_string(value);
+      result = text ? (NtsValue){NTS_TAG_STRING, (uintptr_t)text}
+                    : (NtsValue)NTS_VALUE_UNDEFINED;
+    } else {
+      NtsPrimitiveEntry entry =
+          methods ? (string ? methods->to_string : methods->value_of) : NULL;
+      if (!entry) {
+        continue;
+      }
+      result = (NtsValue)NTS_VALUE_UNDEFINED;
+      entry(object, &result);
+    }
+    if (nts_raising() || nts_primitive_result(result)) {
+      return result;
+    }
+    nts_value_release(result);
+  }
+  nts_value_retain(value);
+  return value;
+}
+
+NtsString *nts_coercing_object_to_string(NtsHeader *object) {
+  NtsValue result =
+      nts_to_primitive(nts_value_of_reference(object, NTS_TAG_OBJECT), 2);
+  if (nts_raising()) {
+    nts_value_release(result);
+    return NULL;
+  }
+  if (!nts_primitive_result(result)) {
+    nts_value_release(result);
+    nts_raise((NtsValue){NTS_TAG_OBJECT_PRIMITIVE_ERROR, 0});
+    return NULL;
+  }
+  if (result.tag == NTS_TAG_STRING) {
+    return nts_value_reference(result);
+  }
+  NtsString *text = nts_value_to_implicit_string(result);
+  nts_value_release(result);
+  return text;
 }
 
 /* `BigInt(x)` on a number, which is a conversion with a precondition.

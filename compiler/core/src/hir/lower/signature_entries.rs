@@ -813,10 +813,6 @@ pub(super) fn declare_uniform_entries(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep semantic text and key projection beside its existing dispatch"
-)]
 fn declare_erased_entries(
     snapshot: &SemanticSnapshot,
     hierarchy: &Hierarchy,
@@ -921,43 +917,14 @@ fn declare_erased_entries(
             known: Facts::TOP,
             written: None,
         };
-        // The same builder the implementations use, so a declaration and every
-        // body that overrides it cannot drift apart.
-        let Some((params, values)) =
-            uniform_params(&receiver, &[], &origin, hierarchy.erased_call_arity)
-        else {
-            continue;
-        };
-        found.push((
-            at,
-            Func {
-                name: format!("{}#erased_call", layout.name),
-                params,
-                // A declaration is its signature: the parameters keep their value
-                // ops because those *are* the signature in this IR, and the
-                // single block says there is nothing else.
-                return_type: HirType::Erased,
-                values,
-                blocks: vec![Block {
-                    params: Vec::new(),
-                    ops: Vec::new(),
-                    terminator: Terminator::Unreachable,
-                }],
-                origin,
-                exported: false,
-                raises: false,
-                initializes_receiver: false,
-                abstract_declaration: true,
-                async_result: None,
-                frame: None,
-                obligations: Vec::new(),
-                exact: rustc_hash::FxHashMap::default(),
-                written_return: None,
-                result_absent: crate::hir::Absent::Impossible,
-                validation: None,
-                written_return_elements: Vec::new(),
-            },
-        ));
+        if let Some(declaration) = uniform_declaration(
+            format!("{}#erased_call", layout.name),
+            &receiver,
+            hierarchy.erased_call_arity,
+            false,
+        ) {
+            found.push((at, declaration));
+        }
     }
     // Sorted, so one compiler on one input emits them in one order.
     found.sort_by(|a, b| a.1.name.cmp(&b.1.name));
@@ -968,6 +935,42 @@ fn declare_erased_entries(
         program.funcs.push(shell);
     }
     program.signature_faces = faces;
+}
+
+/// Declare the same uniform ABI the closure implementations fill. An abstract
+/// signature supplies a call shape without inheriting a particular closure body.
+pub(super) fn uniform_declaration(
+    name: String,
+    receiver: &Param,
+    width: usize,
+    raises: bool,
+) -> Option<Func> {
+    let origin = receiver.origin.clone();
+    let (params, values) = uniform_params(receiver, &[], &origin, width)?;
+    Some(Func {
+        name,
+        params,
+        return_type: HirType::Erased,
+        values,
+        blocks: vec![Block {
+            params: Vec::new(),
+            ops: Vec::new(),
+            terminator: Terminator::Unreachable,
+        }],
+        origin,
+        exported: false,
+        raises,
+        initializes_receiver: false,
+        abstract_declaration: true,
+        async_result: None,
+        frame: None,
+        obligations: Vec::new(),
+        exact: rustc_hash::FxHashMap::default(),
+        written_return: None,
+        result_absent: crate::hir::Absent::Impossible,
+        validation: None,
+        written_return_elements: Vec::new(),
+    })
 }
 
 /// Fill [`Hierarchy::raising_call_slot`] on every layout that fills the ordinary one.

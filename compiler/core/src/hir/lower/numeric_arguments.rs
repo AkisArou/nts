@@ -5,6 +5,7 @@
 //! authority. Only `undefined` selects a default: `null`
 //! always follows `ToNumber(null)` to positive zero.
 
+use super::primitive_conversion::{NumberHint, PrimitiveHint};
 use super::{
     BinOp, Binds, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, MethodsOf, NodeId,
     OpKind, Terminator, TypeId, ValueId, Walk, syntax,
@@ -29,6 +30,13 @@ pub(super) enum Builtin<'a> {
 pub(super) enum Undefined {
     ToNumber,
     Constant(f64),
+}
+
+#[derive(Clone, Copy)]
+enum NumberSource {
+    Primitive,
+    Expression(NodeId),
+    Runtime,
 }
 
 #[derive(Clone, Copy)]
@@ -381,6 +389,7 @@ impl FuncBuilder<'_> {
         undefined: Undefined,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(at);
+        let value = self.claim_as_erased(source, value);
         // Literal absences have no native scalar payload to erase. This is a
         // semantic numeric argument position, so consume the actual constant
         // with its catalog policy before asking for a representation change.
@@ -422,25 +431,62 @@ impl FuncBuilder<'_> {
         if let Some(value) = native {
             return Ok(value);
         }
+        let may_be_object = self.may_be_object(source, value);
+        if may_be_object && self.values[value.0 as usize].ty != HirType::Erased {
+            return self.convert_object_argument((at, source), value, undefined);
+        }
         let value = self.coerce(value, &HirType::Erased, source)?;
-        self.tagged_builtin_number(at, value, undefined)
+        let source = if may_be_object {
+            NumberSource::Expression(source)
+        } else {
+            NumberSource::Primitive
+        };
+        self.tagged_number(at, value, undefined, (source, NumberHint::Number))
     }
 
-    pub(super) fn tagged_builtin_number(
+    fn convert_object_argument(
+        &mut self,
+        (at, source): (NodeId, NodeId),
+        value: ValueId,
+        undefined: Undefined,
+    ) -> Result<ValueId, Diagnostic> {
+        if matches!(undefined, Undefined::ToNumber)
+            || (self.values[value.0 as usize].ty != HirType::Erased
+                && self
+                    .absences_of(self.through_assertions(source))
+                    .is_some_and(|absent| !absent.contains(&tags::UNDEFINED)))
+        {
+            return self.coerce_to_number(at, source, value);
+        }
+
+        // A builtin default applies to the argument before conversion. An
+        // object's valueOf returning undefined instead produces NaN.
+        let erased = self.coerce(value, &HirType::Erased, source)?;
+        let tag = self.primitive_tag(at, erased);
+        let is_undefined = is_tag(self, at, tag, tags::UNDEFINED);
+        let absent = self.new_block();
+        let present = self.new_block();
+        let merge = NumericMerge::new(self, at);
+        self.branch_empty(is_undefined, absent, present);
+        self.switch_to(absent);
+        let default = self.builtin_undefined_value(at, undefined);
+        merge.jump(self, default);
+        self.switch_to(present);
+        let number = self.coerce_to_number(at, source, value)?;
+        let number = self.coerce(number, &HirType::NUMBER, at)?;
+        merge.jump(self, number);
+        self.switch_to(merge.block);
+        Ok(merge.value)
+    }
+
+    pub(super) fn realm_number_argument(
         &mut self,
         at: NodeId,
         value: ValueId,
         undefined: Undefined,
+        hint: NumberHint,
     ) -> Result<ValueId, Diagnostic> {
-        self.tagged_number(at, value, undefined, false)
-    }
-
-    pub(super) fn tagged_explicit_number(
-        &mut self,
-        at: NodeId,
-        value: ValueId,
-    ) -> Result<ValueId, Diagnostic> {
-        self.tagged_number(at, value, Undefined::ToNumber, true)
+        self.tagged_number(at, value, undefined, (NumberSource::Runtime, hint))
     }
 
     fn tagged_number(
@@ -448,7 +494,7 @@ impl FuncBuilder<'_> {
         at: NodeId,
         value: ValueId,
         undefined: Undefined,
-        explicit: bool,
+        conversion: (NumberSource, NumberHint),
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(at);
         let tag = self.push(OpKind::TagOf { value }, I32, origin.clone());
@@ -467,7 +513,7 @@ impl FuncBuilder<'_> {
         let number = self.push(OpKind::unerase(value), HirType::NUMBER, origin);
         merge.jump(self, number);
         self.switch_to(cold);
-        self.non_number_builtin(at, (value, tag), undefined, explicit, &merge)?;
+        self.non_number_builtin(at, (value, tag), undefined, conversion, &merge)?;
         self.switch_to(merge.block);
         Ok(merge.value)
     }
@@ -477,7 +523,7 @@ impl FuncBuilder<'_> {
         at: NodeId,
         (value, tag): (ValueId, ValueId),
         undefined: Undefined,
-        explicit: bool,
+        (source, hint): (NumberSource, NumberHint),
         merge: &NumericMerge,
     ) -> Result<(), Diagnostic> {
         let absent = self.new_block();
@@ -495,7 +541,7 @@ impl FuncBuilder<'_> {
         merge.jump(self, default);
         self.switch_to(next);
         for (expected, name) in [(tags::SYMBOL, "Symbol"), (tags::BIGINT, "BigInt")] {
-            if explicit && expected == tags::BIGINT {
+            if expected == tags::BIGINT && hint == NumberHint::Explicit {
                 continue;
             }
             let throwing = self.new_block();
@@ -513,8 +559,7 @@ impl FuncBuilder<'_> {
             self.terminate(Terminator::Unreachable);
             self.switch_to(next);
         }
-        self.primitive_builtin_number(at, value, tag, explicit, merge);
-        Ok(())
+        self.primitive_builtin_number(at, value, tag, (source, hint), merge)
     }
 
     fn builtin_undefined_value(&mut self, at: NodeId, undefined: Undefined) -> ValueId {
@@ -532,12 +577,15 @@ impl FuncBuilder<'_> {
         at: NodeId,
         value: ValueId,
         tag: ValueId,
-        explicit: bool,
+        (source, hint): (NumberSource, NumberHint),
         merge: &NumericMerge,
-    ) {
+    ) -> Result<(), Diagnostic> {
         let primitive = self.new_block();
-        let allowed = [tags::BOOLEAN, tags::STRING, tags::NULL];
-        for allowed in allowed.into_iter().chain(explicit.then_some(tags::BIGINT)) {
+        let bigint = (hint == NumberHint::Explicit).then_some(tags::BIGINT);
+        for allowed in [tags::BOOLEAN, tags::STRING, tags::NULL]
+            .into_iter()
+            .chain(bigint)
+        {
             let next = self.new_block();
             let matches = is_tag(self, at, tag, allowed);
             self.terminate(Terminator::Branch {
@@ -550,22 +598,34 @@ impl FuncBuilder<'_> {
             self.switch_to(next);
         }
         let origin = self.origin(at);
-        let reason = self.push(OpKind::ConstString(
-            "an object converted to a number, whose ToPrimitive conversion this compiler does not yet perform".to_owned().into(),
-        ), HirType::Managed(ManagedType::String), origin.clone());
-        self.runtime_call("nts_refused", vec![reason], HirType::Void, origin.clone());
-        self.terminate(Terminator::Unreachable);
+        match source {
+            NumberSource::Expression(source) => {
+                let number = self.coerce_to_number(at, source, value)?;
+                merge.jump(self, number);
+            }
+            NumberSource::Runtime => {
+                let value = self.descriptor_to_primitive(at, at, value, PrimitiveHint::Number)?;
+                let number = self.number_from_primitive(at, value, hint, false)?;
+                merge.jump(self, number);
+            }
+            NumberSource::Primitive => self.terminate(Terminator::Unreachable),
+        }
         self.switch_to(primitive);
-        let helper = if explicit {
+        let helper = if hint == NumberHint::Explicit {
             "nts_value_to_number_explicit"
         } else {
             "nts_value_to_number"
         };
         let converted = self.runtime_call(helper, vec![value], HirType::NUMBER, origin);
         merge.jump(self, converted);
+        Ok(())
     }
 
-    fn numeric_type_error(&mut self, at: NodeId, kind: &str) -> Result<ValueId, Diagnostic> {
+    pub(super) fn numeric_type_error(
+        &mut self,
+        at: NodeId,
+        kind: &str,
+    ) -> Result<ValueId, Diagnostic> {
         self.throw_provided_error(
             at,
             "TypeError",

@@ -674,6 +674,15 @@ fn global_external(name: &str) -> Option<(&'static str, &'static str, &'static s
     })
 }
 
+/// How many HIR arguments a helper receives before the program's string limit.
+fn string_limit_arguments(name: &str) -> Option<usize> {
+    match name {
+        "nts_value_to_string" | "nts_value_to_implicit_string" | "nts_value_inspect" => Some(1),
+        "nts_to_primitive" | "nts_array_join_any" => Some(2),
+        _ => None,
+    }
+}
+
 /// `NtsValue` in, or `NtsValue` out, or both.
 fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match name {
@@ -689,11 +698,31 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
             "orUndefined",
             "(Lnts/rt/NtsValue;)Lnts/rt/NtsValue;",
         ),
+        "nts_primitive_order" => (
+            types::VALUE,
+            "primitiveOrder",
+            "(Lnts/rt/NtsValue;Lnts/rt/NtsValue;)D",
+        ),
+        "nts_primitive_equal" => (
+            types::VALUE,
+            "primitiveEqual",
+            "(Lnts/rt/NtsValue;Lnts/rt/NtsValue;)Z",
+        ),
+        "nts_to_primitive" => (
+            types::VALUE,
+            "toPrimitive",
+            "(Lnts/rt/NtsValue;II)Lnts/rt/NtsValue;",
+        ),
         // Given the limit the program is built for (`limited_conversion`): an
         // array's text past it is refused.
         "nts_value_to_string" => (
             types::VALUE,
             "valueToString",
+            "(Lnts/rt/NtsValue;I)Ljava/lang/String;",
+        ),
+        "nts_value_to_implicit_string" => (
+            types::VALUE,
+            "valueToImplicitString",
             "(Lnts/rt/NtsValue;I)Ljava/lang/String;",
         ),
         // `join` on any array, whose elements print themselves: the array by
@@ -743,19 +772,6 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
         // everything else is `NaN` rather than converted. See the method.
         "nts_value_number_or" => (types::VALUE, "numberOr", "(Lnts/rt/NtsValue;D)D"),
         "nts_is_date" => (types::VALUE, "isDate", "(Lnts/rt/NtsValue;)Z"),
-        "nts_is_regexp" => (types::VALUE, "isRegExp", "(Lnts/rt/NtsValue;)Z"),
-        "nts_regexp_new" => (
-            types::REGEXP,
-            "literal",
-            "(Lnts/rt/NtsRegExp$Matcher;)Lnts/rt/NtsRegExp;",
-        ),
-        "nts_regexp_test" => (
-            types::REGEXP,
-            "test",
-            "(Lnts/rt/NtsRegExp;Ljava/lang/String;)Z",
-        ),
-        "nts_regexp_last_index" => (types::REGEXP, "lastIndex", "(Lnts/rt/NtsRegExp;)D"),
-        "nts_regexp_set_last_index" => (types::REGEXP, "setLastIndex", "(Lnts/rt/NtsRegExp;D)V"),
         // One class serves both, so these two read a bit rather than test a
         // type; see `NtsValue.isMap`. The C lane spells it the same way --
         // `nts_is_map_like(value, holds_values)` -- for the same reason.
@@ -1784,6 +1800,7 @@ pub fn inline(name: &str) -> Option<Inline> {
 #[must_use]
 pub fn external(name: &str) -> Option<(&'static str, &'static str, String)> {
     let found = core_external(name)
+        .or_else(|| crate::regexp::external(name))
         .or_else(|| global_external(name))
         .or_else(|| math_external(name))
         .or_else(|| string_external(name))
@@ -8627,16 +8644,13 @@ impl Emitter<'_> {
         args: &[ValueId],
         origin: &nts_semantic_schema::Origin,
     ) -> Result<bool, Diagnostic> {
-        if !matches!(
-            (args, name),
-            ([_], "nts_value_to_string" | "nts_value_inspect") | ([_, _], "nts_array_join_any")
-        ) {
+        if string_limit_arguments(name) != Some(args.len()) {
             return Ok(false);
         }
-        let method = value_external(name).expect("a conversion has its runtime row");
-        for operand in args {
-            self.load(code, pool, *operand)?;
+        for &argument in args {
+            self.load(code, pool, argument)?;
         }
+        let method = value_external(name).expect("a conversion has its runtime row");
         self.within_on(code, pool, origin, method);
         Ok(true)
     }
@@ -9791,7 +9805,7 @@ fn unsupported(kind: &OpKind) -> String {
 /// checked the moment it is written.
 #[cfg(test)]
 mod agrees_with_hir {
-    use super::core_external;
+    use super::{core_external, string_limit_arguments};
     use nts_core::hir::{self, HirType};
 
     #[test]
@@ -9916,11 +9930,16 @@ mod agrees_with_hir {
             let Some((_, _, descriptor)) = core_external(name) else {
                 continue;
             };
-            let Some(declared) = hir::runtime::parameters(name) else {
+            let Some((mut params, result)) = split(descriptor) else {
+                wrong.push(format!("{name}: `{descriptor}` is not a descriptor"));
                 continue;
             };
-            let Some((params, result)) = split(descriptor) else {
-                wrong.push(format!("{name}: `{descriptor}` is not a descriptor"));
+            if string_limit_arguments(name).is_some() && params.pop().as_deref() != Some("I") {
+                wrong.push(format!(
+                    "{name}: the backend string limit must be a trailing int"
+                ));
+            }
+            let Some(declared) = hir::runtime::parameters(name) else {
                 continue;
             };
             checked += 1;

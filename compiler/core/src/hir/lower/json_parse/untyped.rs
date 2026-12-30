@@ -82,13 +82,7 @@ impl FuncBuilder<'_> {
             }
         };
         let value = self.lower_expecting(text, &HirType::Erased)?;
-        self.record_cut_native_primitive(id, text, value);
-        let value = if self.values[value.0 as usize].ty == HirType::Managed(ManagedType::Symbol) {
-            self.coerce(value, &HirType::Erased, text)?
-        } else {
-            value
-        };
-        let text = self.as_implicit_string(text, value)?;
+        let text = self.as_implicit_string_at(id, text, value)?;
         let tape = self.json_scanned(id, text)?;
         self.request_json_reader(READ.to_owned(), Shape::Untyped, id);
         Ok(self.push(

@@ -416,22 +416,11 @@ pub(super) fn slot_for(
     )?))
 }
 
-fn provided_representation(
-    snapshot: &SemanticSnapshot,
-    ty: TypeId,
-    path: &mut Vec<TypeId>,
-    subst: &Representation<'_>,
-) -> Option<HirType> {
+fn fixed_provided_representation(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<HirType> {
     let record = snapshot.types.get(ty.0 as usize)?;
-    if !matches!(record.kind, TypeKind::Object { .. } | TypeKind::Structured) {
-        return None;
-    }
-    // declared its own `Promise` would be mis-read, and the principled
-    // version is `docs/records/notebooks/any-unknown.md`'s profiles, which tie a trusted
     // A `Date` carries nothing: the specification's "time value" is the whole
     // of its contents, so there are no arguments to read and no payload
-    // representation to decide. First, because it is the only one of these
-    // that reads nothing further.
+    // representation to decide.
     if provided(snapshot, ty) == Some("Date") {
         return Some(HirType::Managed(ManagedType::Date));
     }
@@ -496,6 +485,23 @@ fn provided_representation(
     // so there is nothing for a payload to carry.
     if provided(snapshot, ty) == Some("DataView") {
         return Some(HirType::Managed(ManagedType::DataView));
+    }
+
+    None
+}
+
+fn provided_representation(
+    snapshot: &SemanticSnapshot,
+    ty: TypeId,
+    path: &mut Vec<TypeId>,
+    subst: &Representation<'_>,
+) -> Option<HirType> {
+    let record = snapshot.types.get(ty.0 as usize)?;
+    if !matches!(record.kind, TypeKind::Object { .. } | TypeKind::Structured) {
+        return None;
+    }
+    if let Some(ty) = fixed_provided_representation(snapshot, ty) {
+        return Some(ty);
     }
 
     // `Generator<T, TReturn, TNext>` — the **abstract generator**, and the

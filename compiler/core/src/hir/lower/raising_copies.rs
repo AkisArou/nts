@@ -96,6 +96,7 @@ pub(super) fn raising_member_slots(
     probe.hierarchy = hierarchy;
     probe.throwing = &naming.throwing;
     probe.printers = naming.printers.clone();
+    probe.value_of = naming.value_of.clone();
     probe.iterators = naming.iterators.clone();
     probe.brands = naming.brands.clone();
     probe.initialization = naming.initialization.clone();
@@ -919,12 +920,9 @@ pub(super) fn raising_copies(
         .into_iter()
         .filter(|declaration| eligible.contains(declaration))
         .collect();
-    // Descriptors call printers even with no source try. Their callback must
-    // always return a pending raise, leaving the language boundary to throw it.
-    copies.extend(probe.printers.targets.iter().filter_map(|target| {
-        (throwing.any.contains(&target.symbol) && eligible.contains(&target.declaration))
-            .then_some(target.declaration)
-    }));
+    // Both conversion methods can be called by a descriptor outside a try.
+    // Their callback leaves the pending exception for the language boundary.
+    copies.extend(conversion_entries(probe, throwing, &eligible));
     copies.extend(thenable_raise_roots(probe, throwing, &eligible));
     // **And every eligible function, where this program has a `try` around a call at
     // all.** A closure's raising variant names its callees' raising copies exactly as
@@ -1043,10 +1041,7 @@ pub(super) fn raising_copies(
         .into_iter()
         .filter(|declaration| eligible.contains(declaration))
         .collect();
-    narrow.extend(probe.printers.targets.iter().filter_map(|target| {
-        (throwing.any.contains(&target.symbol) && eligible.contains(&target.declaration))
-            .then_some(target.declaration)
-    }));
+    narrow.extend(conversion_entries(probe, throwing, &eligible));
     narrow.extend(thenable_raise_roots(probe, throwing, &eligible));
     let copies = close_over_callees(snapshot, probe, &eligible, narrow);
     let body_calls = raising_body_calls(probe, &copies, &[]);
@@ -1080,6 +1075,23 @@ fn thenable_raise_roots<'a>(
                     && member_dispatch_key(probe, node).is_some_and(|key| key.key.is_name("then"))
             })
     })
+}
+
+/// Both conversion hooks can run through descriptors outside a source `try`.
+fn conversion_entries<'a>(
+    probe: &'a FuncBuilder<'_>,
+    throwing: &'a Throwing,
+    eligible: &'a rustc_hash::FxHashSet<NodeId>,
+) -> impl Iterator<Item = NodeId> + 'a {
+    probe
+        .printers
+        .targets
+        .iter()
+        .chain(&probe.value_of.targets)
+        .filter_map(|target| {
+            (throwing.any.contains(&target.symbol) && eligible.contains(&target.declaration))
+                .then_some(target.declaration)
+        })
 }
 
 /// Whether every body this program would lower with [`FuncBuilder::raises`] can carry

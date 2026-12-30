@@ -1,5 +1,4 @@
-//! A collection read at its view's element type is a claim until the contents
-//! proof licenses it.
+//! An erased value at its claimed source type needs a representation proof.
 //!
 //! TypeScript's method parameters are bivariant, so a `Map<string, number>`
 //! is a `Map<string, unknown>`, and through that wider alias any value may
@@ -9,9 +8,12 @@
 //! licence: a read is narrowed only where every writer is proved to store the
 //! narrow type (`docs/language/types.md#decisions`).
 //!
-//! So lowering emits such a read as [`Licence::CollectionClaim`], and the
-//! contents step (`optimize_contents`) decides each one from the shared
-//! contents proof, before counting, on every backend:
+//! An operator can also produce a different primitive through an erased
+//! operand, such as a `BigInt` where the checker gives its result type as
+//! `number`. Lowering uses [`Licence::RepresentationClaim`] for these results
+//! and for cursor reads. The contents step
+//! (`optimize_contents`) licenses each claim it can prove, before counting on
+//! every backend:
 //!
 //! * **Proved:** the read's fact has only the claim's tag. The claim becomes
 //!   the licensed unerase it always was, and the raw columns are unchanged.
@@ -148,7 +150,7 @@ pub(crate) fn claimed_read(func: &Func, value: ValueId) -> Option<ValueId> {
     match func.value(value).kind {
         OpKind::Unerase {
             value: read,
-            licence: Licence::CollectionClaim | Licence::StoredClaim,
+            licence: Licence::RepresentationClaim | Licence::StoredClaim,
             ..
         } => Some(read),
         _ => None,
@@ -161,7 +163,7 @@ pub(crate) const fn is_claim(op: &OpKind) -> bool {
     matches!(
         op,
         OpKind::Unerase {
-            licence: Licence::CollectionClaim | Licence::StoredClaim,
+            licence: Licence::RepresentationClaim | Licence::StoredClaim,
             ..
         }
     )
@@ -241,14 +243,20 @@ impl Plan {
         let mut report = Report::default();
         for (index, decisions) in &self.functions {
             let func = &mut program.funcs[*index];
+            let mut folded_conversion = false;
             for decision in decisions.iter().filter(|decision| decision.proved) {
                 if let OpKind::Unerase { licence, .. } =
                     &mut func.values[decision.claim.0 as usize].kind
                 {
                     *licence = Licence::Proved;
                 }
-                report.folded += proved(func, decision.claim, native_fragments);
+                let (folded, conversion) = proved(func, decision.claim, native_fragments);
+                report.folded += folded;
+                folded_conversion |= conversion;
                 report.proved += 1;
+            }
+            if folded_conversion {
+                simplify_conversions(func);
             }
         }
         report
@@ -261,9 +269,19 @@ impl Plan {
         let mut report = Report::default();
         for (index, decisions) in self.functions {
             let func = &mut program.funcs[index];
+            let mut uncovered = false;
             for decision in decisions.into_iter().filter(|decision| !decision.proved) {
-                unproved(func, decision.claim);
-                report.unproved += 1;
+                if let Some(value) = recovered_scalar(func, decision.claim) {
+                    replace_uses(func, decision.claim, value);
+                    uncovered = true;
+                    report.proved += 1;
+                } else {
+                    unproved(func, decision.claim);
+                    report.unproved += 1;
+                }
+            }
+            if uncovered {
+                simplify_conversions(func);
             }
         }
         for (index, reads) in self.tag_reads {
@@ -376,6 +394,26 @@ fn use_at(func: &Func, id: ValueId, tag: u32) -> Use {
     }
 }
 
+/// Lowering tests for a pending raise immediately after a fallible conversion.
+/// `ToPrimitive` of a primitive and the implicit formatter of a non-Symbol
+/// primitive cannot raise there.
+fn clear_conversion_poll(func: &mut Func, conversion: ValueId) {
+    let flag = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.ops.windows(2))
+        .find_map(|pair| {
+            (pair[0] == conversion
+                && matches!(&func.value(pair[1]).kind,
+            OpKind::Call { callee: Callee::External(helper), args, .. }
+                if helper == "nts_raising" && args.is_empty()))
+            .then_some(pair[1])
+        });
+    if let Some(flag) = flag {
+        func.values[flag.0 as usize].kind = OpKind::ConstInt(0);
+    }
+}
+
 /// A claim the proof licensed reads at its view's type, and so does what
 /// lowering converted as the erased value a claim is
 /// (`lower::string_builtins`): its tag is the claimed one, and its text is
@@ -383,10 +421,10 @@ fn use_at(func: &Func, id: ValueId, tag: u32) -> Use {
 /// where a native `concat` already folded the conversion into one concatenation.
 /// Answers how many operations folded; their decided branches are left to
 /// the caller.
-fn proved(func: &mut Func, claim: ValueId, native_fragments: bool) -> usize {
+fn proved(func: &mut Func, claim: ValueId, native_fragments: bool) -> (usize, bool) {
     let ty = func.value(claim).ty.clone();
     let Some(tag) = claimed_tag(&ty) else {
-        return 0;
+        return (0, false);
     };
     let one_tag = accepted(tag).len() == 1;
     let readers = |func: &Func, value: ValueId| -> Vec<ValueId> {
@@ -405,7 +443,25 @@ fn proved(func: &mut Func, claim: ValueId, native_fragments: bool) -> usize {
         })
         .collect();
     let mut folded = 0;
+    let mut conversion = false;
     for erased in erasures {
+        if matches!(
+            tag,
+            tags::NUMBER | tags::BOOLEAN | tags::STRING | tags::BIGINT | tags::SYMBOL
+        ) {
+            for id in readers(func, erased) {
+                if matches!(&func.value(id).kind, OpKind::Call {
+                    callee: Callee::External(helper), args, ..
+                } if helper == "nts_to_primitive" && args.first() == Some(&erased))
+                {
+                    func.values[id.0 as usize].kind = OpKind::Convert(erased);
+                    clear_conversion_poll(func, id);
+                    replace_uses(func, id, erased);
+                    conversion = true;
+                    folded += 1;
+                }
+            }
+        }
         for id in readers(func, erased) {
             match &func.value(id).kind {
                 OpKind::TagOf { value } if *value == erased && one_tag => {
@@ -416,45 +472,130 @@ fn proved(func: &mut Func, claim: ValueId, native_fragments: bool) -> usize {
                     callee: Callee::External(helper),
                     args,
                     ..
-                } if helper == "nts_value_to_string" && args.as_slice() == [erased] => {
-                    let (format, narrow) = match ty {
-                        HirType::Float { bits: 64 } => {
-                            (super::StringFormat::Number, "nts_number_to_string")
-                        }
-                        HirType::Bool => (super::StringFormat::Bool, "nts_bool_to_string"),
-                        HirType::Managed(ManagedType::String) => {
-                            replace_uses(func, id, claim);
-                            folded += 1;
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    // A JVM fused concat still consumes ordinary strings.
-                    let into_one_concatenation = native_fragments
-                        && matches!(readers(func, id).as_slice(), [only]
-                            if matches!(&func.value(*only).kind, OpKind::ConcatParts(parts)
-                                if parts.iter().filter(|&&part| part == id).count() == 1));
-                    let op = &mut func.values[id.0 as usize];
-                    if into_one_concatenation {
-                        op.kind = OpKind::StringFragment {
-                            input: claim,
-                            format,
-                        };
-                        op.ty = super::concat::FRAGMENT;
-                    } else {
-                        op.kind = OpKind::Call {
-                            callee: Callee::External(narrow.to_owned()),
-                            args: vec![claim],
-                            frame: None,
-                        };
-                    }
+                } if helper == "nts_value_to_number"
+                    && tag == tags::NUMBER
+                    && args.as_slice() == [erased]
+                    && func.value(id).ty == ty =>
+                {
+                    replace_uses(func, id, claim);
                     folded += 1;
+                }
+                OpKind::Call {
+                    callee: Callee::External(helper),
+                    args,
+                    ..
+                } if helper == "nts_is_regexp"
+                    && args.as_slice() == [erased]
+                    && matches!(
+                        tag,
+                        tags::NUMBER | tags::BOOLEAN | tags::STRING | tags::SYMBOL | tags::BIGINT
+                    ) =>
+                {
+                    func.values[id.0 as usize].kind = OpKind::ConstBool(false);
+                    folded += 1;
+                }
+                OpKind::Call {
+                    callee: Callee::External(helper),
+                    args,
+                    ..
+                } if matches!(
+                    helper.as_str(),
+                    "nts_value_to_string" | "nts_value_to_implicit_string"
+                ) && args.as_slice() == [erased] =>
+                {
+                    if helper == "nts_value_to_implicit_string" && one_tag && tag != tags::SYMBOL {
+                        clear_conversion_poll(func, id);
+                    }
+                    let users = readers(func, id);
+                    folded +=
+                        usize::from(fold_format(func, id, claim, &ty, &users, native_fragments));
                 }
                 _ => {}
             }
         }
     }
-    folded
+    (folded, conversion)
+}
+
+fn fold_format(
+    func: &mut Func,
+    id: ValueId,
+    claim: ValueId,
+    ty: &HirType,
+    readers: &[ValueId],
+    native_fragments: bool,
+) -> bool {
+    let (format, narrow) = match ty {
+        HirType::Float { bits: 64 } => (super::StringFormat::Number, "nts_number_to_string"),
+        HirType::Bool => (super::StringFormat::Bool, "nts_bool_to_string"),
+        HirType::Managed(ManagedType::String) => {
+            replace_uses(func, id, claim);
+            return true;
+        }
+        _ => return false,
+    };
+    // JVM fused concatenation consumes materialized strings.
+    let into_one_concatenation = native_fragments
+        && matches!(
+            readers,
+            [only] if matches!(&func.value(*only).kind,
+                OpKind::ConcatParts(parts) if parts.iter().filter(|&&part| part == id).count() == 1)
+        );
+    let op = &mut func.values[id.0 as usize];
+    if into_one_concatenation {
+        op.kind = OpKind::StringFragment {
+            input: claim,
+            format,
+        };
+        op.ty = super::concat::FRAGMENT;
+    } else {
+        op.kind = OpKind::Call {
+            callee: Callee::External(narrow.to_owned()),
+            args: vec![claim],
+            frame: None,
+        };
+    }
+    true
+}
+
+/// A conversion proved unnecessary can leave entire dispatch arms dead.
+/// Simplify their joins before specializing storage or counting references.
+fn simplify_conversions(func: &mut Func) {
+    loop {
+        super::simplify::simplify(func);
+        // Operand forwarding can expose an erasure to its tag read.
+        super::simplify::simplify(func);
+        let decided = super::fold::decide_primitive_dispatch(func);
+        if decided != 0 {
+            super::dce::prune_unreachable(func);
+        }
+        let params = func
+            .blocks
+            .iter()
+            .flat_map(|block| block.params.iter().copied())
+            .collect();
+        if super::scalarize::drop_trivial(func, params) == 0 && decided == 0 {
+            break;
+        }
+    }
+}
+
+/// An earlier fold can uncover a scalar producer under a result claim.
+fn recovered_scalar(func: &Func, claim: ValueId) -> Option<ValueId> {
+    let OpKind::Unerase { value: read, .. } = func.value(claim).kind else {
+        return None;
+    };
+    let OpKind::Erase { value, .. } = func.value(read).kind else {
+        return None;
+    };
+    let source = func.value(value);
+    (source.ty == func.value(claim).ty
+        && matches!(
+            source.ty,
+            HirType::Float { bits: 64 } | HirType::Bool | HirType::BigInt
+        )
+        && !is_claim(&source.kind))
+    .then_some(value)
 }
 
 /// A claim no proof licensed: its uses take the read's own payload, and only

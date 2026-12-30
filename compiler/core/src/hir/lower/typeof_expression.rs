@@ -119,28 +119,36 @@ impl FuncBuilder<'_> {
         if self.cell_of(symbol.0).is_some() {
             return None;
         }
-        let bound = &self.values[self.bindings.get(&symbol.0)?.0 as usize].kind;
+        self.typeof_claim(id, *self.bindings.get(&symbol.0)?)
+    }
+
+    fn typeof_claim(&mut self, id: NodeId, value: ValueId) -> Option<ValueId> {
+        let bound = &self.values[value.0 as usize].kind;
         let OpKind::Unerase { value: read, .. } = *bound else {
             return None;
         };
         if !crate::hir::claims::is_claim(bound) {
             return None;
         }
+        Some(self.typeof_erased(id, read))
+    }
+
+    fn typeof_erased(&mut self, id: NodeId, value: ValueId) -> ValueId {
         let origin = self.origin(id);
         let tag = self.push(
-            OpKind::TagOf { value: read },
+            OpKind::TagOf { value },
             HirType::Int {
                 bits: 32,
                 signed: false,
             },
             origin.clone(),
         );
-        Some(self.runtime_call(
+        self.runtime_call(
             "nts_tag_name",
             vec![tag],
             HirType::Managed(ManagedType::String),
             origin,
-        ))
+        )
     }
 
     /// The value a name of this frame is bound to, where a cell does not hold it.
@@ -484,6 +492,9 @@ impl FuncBuilder<'_> {
         } else {
             Some(self.lower_expression(operand)?)
         };
+        if let Some(tag) = evaluated.and_then(|value| self.typeof_claim(id, value)) {
+            return Ok(tag);
+        }
         let origin = self.origin(id);
         let text = HirType::Managed(ManagedType::String);
         if let Some(read) = evaluated
@@ -541,6 +552,9 @@ impl FuncBuilder<'_> {
         // lowering, and doing it here would put the tag table in two places.
         if answer.is_err() {
             let value = self.lower_expression(operand)?;
+            if let Some(tag) = self.typeof_claim(id, value) {
+                return Ok(tag);
+            }
             // A representation `typeof` can answer from, with no tag to read.
             //
             // A class instance is `"object"`, a closure is `"function"`, an
@@ -604,21 +618,7 @@ impl FuncBuilder<'_> {
                 );
             }
             if self.values[value.0 as usize].ty == HirType::Erased {
-                let origin = self.origin(id);
-                let tag = self.push(
-                    OpKind::TagOf { value },
-                    HirType::Int {
-                        bits: 32,
-                        signed: false,
-                    },
-                    origin.clone(),
-                );
-                return Ok(self.runtime_call(
-                    "nts_tag_name",
-                    vec![tag],
-                    HirType::Managed(ManagedType::String),
-                    origin,
-                ));
+                return Ok(self.typeof_erased(id, value));
             }
         }
         let answer = answer?;

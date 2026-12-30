@@ -150,7 +150,6 @@ use self::parameters::{
     a_pattern_that_requires_coercion, in_javascript, known_values, parameters_of,
 };
 use self::places::Place;
-use self::primitive_conversion::NumberHint;
 pub(super) use self::printed::settle_printer_checks;
 use self::promise_reactions::{a_reaction_site, reactions};
 pub(crate) use self::promise_settlement::REJECT_ERROR;
@@ -575,6 +574,7 @@ pub const MODULE_INIT: &str = "module#init";
 #[derive(Default)]
 struct Naming {
     printers: std::rc::Rc<printed::Plan>,
+    value_of: std::rc::Rc<printed::Plan>,
     iterators: std::rc::Rc<iterator_calls::Plan>,
     /// Which private-member accesses test their receiver's brand. See
     /// [`brand_checks`].
@@ -778,6 +778,11 @@ fn naming(
     probe.initialization =
         std::rc::Rc::new(initialization::analyze(snapshot, &probe, closures, readers));
     probe.printers = std::rc::Rc::new(printed::Plan::new(&probe));
+    probe.value_of = std::rc::Rc::new(printed::Plan::for_member(
+        &probe,
+        "valueOf",
+        primitive_conversion::conversion_inputs,
+    ));
     let generators = generator_indices(snapshot);
     probe.iterators = std::rc::Rc::new(iterator_calls::Plan::new(&probe, &generators));
     // Before raising reachability, which asks it which accesses can throw.
@@ -788,6 +793,7 @@ fn naming(
     let (qualified, ambiguous) = qualified_names(snapshot);
     let mut naming = Naming {
         printers: probe.printers.clone(),
+        value_of: probe.value_of.clone(),
         iterators: probe.iterators.clone(),
         brands: probe.brands.clone(),
         parameter_entries: probe.closures.parameter_entries(),
@@ -1040,6 +1046,7 @@ impl Shared {
 /// involved.
 fn wire_naming<'a>(builder: &mut FuncBuilder<'a>, naming: &'a Naming) {
     builder.printers = naming.printers.clone();
+    builder.value_of = naming.value_of.clone();
     builder.iterators = naming.iterators.clone();
     builder.brands = naming.brands.clone();
     builder.initialization = naming.initialization.clone();
@@ -1423,6 +1430,15 @@ fn lower_indexed(
         &refused,
     );
 
+    printed::primitive::lower_declared_adapters(
+        snapshot,
+        foreign,
+        &shared,
+        &mut lowered,
+        &mut layout_collector,
+        &mut wanted,
+    );
+
     // Each closure something allocated, and each as a function of its own.
     // Nothing about it depends on the function that allocates it -- that is the
     // point of putting the captures in an object rather than on a chain of
@@ -1463,6 +1479,7 @@ fn lower_indexed(
         .printers
         .targets
         .iter()
+        .chain(shared.naming.value_of.targets.iter())
         .flat_map(|target| [target.entry_name(false), target.entry_name(true)])
         .collect();
     let overflows;
@@ -1534,12 +1551,10 @@ fn lower_indexed(
         &shared.naming,
         &mut lowered.program,
     );
-    settle_printer_checks(&mut lowered);
-    printed::devirtualize(snapshot, hierarchy, &mut lowered.program);
+    printed::primitive::decide(snapshot, hierarchy, &shared.naming, &mut lowered.program);
+    let erased_joins = printed::finalize(snapshot, hierarchy, &mut lowered);
     // A conversion that became a direct call or a constant, or whose printer
     // cannot refuse and does not print by joining elements, keeps no test.
-    // Whether an erased value may be joined is one fact for the whole program.
-    let erased_joins = printed::may_erase_a_joined_object(snapshot, hierarchy, &lowered.program);
     crate::hir::string_limit::settle(&mut lowered.program, |func, operand| {
         printed::may_print_joined_text(snapshot, hierarchy, erased_joins, func, operand)
     });
@@ -1682,6 +1697,8 @@ struct FuncBuilder<'a> {
     foreign: &'a super::runtime::ForeignTable,
     /// Every value the function defines.
     values: Vec<Op>,
+    /// Tagged arithmetic results already known to be primitives.
+    primitive_answers: rustc_hash::FxHashSet<ValueId>,
     blocks: Vec<PartialBlock>,
     current: BlockId,
     /// Where a value must fit a written scalar kind, in this function (see
@@ -2056,6 +2073,7 @@ struct FuncBuilder<'a> {
     throwing: &'a rustc_hash::FxHashSet<u32>,
     /// The descriptor's implicit call edges, shared with throwing analysis.
     printers: std::rc::Rc<printed::Plan>,
+    value_of: std::rc::Rc<printed::Plan>,
     iterators: std::rc::Rc<iterator_calls::Plan>,
     /// Which private-member accesses test their receiver's brand. See
     /// [`brand_checks`].
@@ -2163,6 +2181,7 @@ impl<'a> FuncBuilder<'a> {
             guarded: std::rc::Rc::default(),
             in_closure: false,
             values: Vec::new(),
+            primitive_answers: rustc_hash::FxHashSet::default(),
             blocks: vec![PartialBlock::default()],
             current: BlockId(0),
             obligations: Vec::new(),
@@ -2229,6 +2248,7 @@ impl<'a> FuncBuilder<'a> {
             generator_calls: rustc_hash::FxHashSet::default(),
             throwing: &context.naming.throwing,
             printers: std::rc::Rc::default(),
+            value_of: std::rc::Rc::default(),
             iterators: std::rc::Rc::default(),
             brands: std::rc::Rc::default(),
             presence_keys: &context.naming.presence_keys,
@@ -2816,6 +2836,7 @@ mod gobject_templates;
 mod hierarchy;
 mod host_builtins;
 mod implementations;
+mod indexed_reads;
 mod initialization;
 mod interfaces;
 mod iterable_walks;
@@ -2864,6 +2885,8 @@ mod parameter_entries;
 mod parameters;
 mod places;
 mod primitive_conversion;
+mod primitive_operators;
+mod primitive_wrapper;
 mod printed;
 pub(in crate::hir) use printed::{errors_can_refuse, is_accessor_error_printer};
 mod project_semantics;

@@ -4,7 +4,7 @@ use nts_codegen_common::regexp::{Membership, Pool, Table};
 use nts_core::hir::regexp::{Matcher, STICKY, Step};
 use std::fmt::Write as _;
 
-pub(super) fn emit(pool: &Pool<'_>) -> String {
+pub(super) fn emit(pool: &Pool<'_>, literals: &nts_codegen_common::literals::Pool) -> String {
     let mut out = String::new();
     for (id, table) in pool.tables() {
         emit_table(&mut out, id, &table);
@@ -25,7 +25,8 @@ pub(super) fn emit(pool: &Pool<'_>) -> String {
         let _ = writeln!(out, "}};");
     }
     for (id, matcher) in pool.iter() {
-        emit_matcher(&mut out, pool, id, matcher);
+        let text = super::literals::literal_name(literals, &matcher.display_text());
+        emit_matcher(&mut out, pool, id, matcher, &text);
     }
     out
 }
@@ -112,11 +113,11 @@ fn splits_pair(at: &str) -> String {
     )
 }
 
-fn emit_matcher(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) {
+fn emit_matcher(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher, text: &str) {
     emit_search(out, pool, id, matcher);
     let _ = writeln!(
         out,
-        "static const NtsRegExpMatcher __nts_regexp_{id} = {{__nts_regexp_search_{id}, {}, {}}};",
+        "static const NtsRegExpMatcher __nts_regexp_{id} = {{__nts_regexp_search_{id}, {}, {}, (NtsString *)(void *)&{text}}};",
         matcher.state_slots, matcher.flags
     );
 }

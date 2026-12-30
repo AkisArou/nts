@@ -181,7 +181,7 @@ impl FuncBuilder<'_> {
                     self.origin(node),
                 ))
             }
-            _ => self.as_string(node, form),
+            _ => self.as_implicit_string_at(node, node, form),
         }
     }
 
@@ -234,8 +234,7 @@ impl FuncBuilder<'_> {
         });
 
         self.switch_to(present);
-        self.throw_if_symbol(node, form)?;
-        let converted = self.printer_text(node, form)?;
+        let converted = self.as_implicit_string_at(node, node, form)?;
         if !self.is_terminated() {
             self.terminate(Terminator::Jump {
                 target: merge,

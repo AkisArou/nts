@@ -278,17 +278,43 @@ public final class NtsValue {
         }
         switch (value.tag) {
             case OBJECT:
-                return objectText(value.ref, limit);
+                return objectText(value.ref, limit, true);
             case FUNCTION:
                 // A closure or a class token is a generated object like any
                 // other, and its class says how it prints: a function's text,
                 // `function () { [native code] }`, since node's -- the source
                 // -- is not kept. Asked of the object, so the tag and a closure
                 // read back out of an array tagged `OBJECT` agree.
-                return objectText(value.ref, limit);
+                return objectText(value.ref, limit, true);
             default:
                 return primitiveText(value);
         }
+    }
+
+    public static String valueToImplicitString(NtsValue value, int limit) {
+        if (value != null && value.tag == SYMBOL) {
+            NtsRuntime.raise(PrintFailure.SYMBOL_TEXT);
+            return null;
+        }
+        return valueToString(value, limit);
+    }
+
+    /** Called only by the generated printer of a class with a non-string hook. */
+    public static String coercingObjectText(Object object) {
+        NtsValue result = toPrimitive(ofObject(object), 2, Integer.MAX_VALUE);
+        if (NtsRuntime.raising() != 0) {
+            return null;
+        }
+        if (result.tag == OBJECT || result.tag == FUNCTION) {
+            NtsRuntime.raise(PrintFailure.OBJECT_PRIMITIVE);
+            return null;
+        }
+        return valueToImplicitString(result, Integer.MAX_VALUE);
+    }
+
+    private static final class PrintFailure {
+        static final NtsValue OBJECT_PRIMITIVE = new NtsValue(17, 0.0, null);
+        static final NtsValue SYMBOL_TEXT = new NtsValue(18, 0.0, null);
     }
 
     /** {@code String(v)} of a primitive, which runs no printer. */
@@ -362,13 +388,42 @@ public final class NtsValue {
      * <p>Like {@link #valueToString}, forward a program printer's null/pending
      * result directly; only the compiled conversion boundary takes the raise.
      */
-    private static String objectText(Object ref, int limit) {
+    public static NtsValue toPrimitive(NtsValue value, int hint, int limit) {
+        if (value.tag != OBJECT && value.tag != FUNCTION) {
+            return value;
+        }
+        NtsPrimitive methods = value.ref instanceof NtsPrimitive ? (NtsPrimitive) value.ref : null;
+        int attempts = (hint & 4) == 0 ? 2 : 1;
+        hint &= 3;
+        boolean stringFirst = hint == 2 || (hint == 0 && value.ref instanceof NtsDate);
+        for (int attempt = 0; attempt < attempts; ++attempt) {
+            boolean string = stringFirst != (attempt != 0);
+            NtsValue result = methods == null ? null
+                : string ? methods.@@PRIMITIVE_STRING@@() : methods.@@PRIMITIVE_VALUE@@();
+            if (NtsRuntime.raising() != 0) {
+                return UNDEFINED_VALUE;
+            }
+            if (string && result == null) {
+                String text = objectText(value.ref, limit, true);
+                // Keep a printer's refusal in the string arm for the compiled guard.
+                return text == null ? new NtsValue(STRING, 0.0, null) : ofString(text);
+            }
+            if (result != null && result.tag != OBJECT && result.tag != FUNCTION) {
+                return result;
+            }
+        }
+        return value;
+    }
+
+    private static String objectText(Object ref, int limit, boolean explicitString) {
         if (ref == null) {
             return "null";
         }
         if (ref instanceof NtsSymbol) {
-            // An erased symbol arrives tagged `OBJECT` (`hir::tags`), and the
-            // class is what knows it is one.
+            if (!explicitString) {
+                NtsRuntime.raise(PrintFailure.SYMBOL_TEXT);
+                return null;
+            }
             return NtsSymbol.describe((NtsSymbol) ref);
         }
         // Everything the program made: its class's answer, from the
@@ -606,9 +661,8 @@ public final class NtsValue {
         }
         if (element instanceof NtsValue) {
             NtsValue held = (NtsValue) element;
-            // `join` renders `null` and `undefined` as the empty string, which
-            // is the one place it differs from `String()` of the same value.
-            return held.tag == NULL || held.tag == UNDEFINED ? "" : valueToString(held, limit);
+            return held.tag == NULL || held.tag == UNDEFINED
+                ? "" : valueToImplicitString(held, limit);
         }
         if (element instanceof String) {
             return (String) element;
@@ -622,7 +676,7 @@ public final class NtsValue {
         if (element instanceof Number) {
             return NtsRuntime.numberText(((Number) element).doubleValue());
         }
-        return objectText(element, limit);
+        return objectText(element, limit, false);
     }
 
     /** `instanceof ArrayBuffer`, which is one class here and one descriptor there. */
@@ -1012,6 +1066,46 @@ public final class NtsValue {
             default: return true;
         }
     }
+    private static double numberOrder(double left, double right) {
+        return left < right ? -1.0 : left > right ? 1.0 : left == right ? 0.0 : Double.NaN;
+    }
+
+    private static double bigintOrder(NtsBigInt left, NtsValue right) {
+        if (right.tag == STRING) {
+            return NtsBigInt.compareString(left, (String) right.ref);
+        }
+        if (right.tag == BIGINT) {
+            return NtsBigInt.compare(left, (NtsBigInt) right.ref);
+        }
+        double number = valueToNumber(right);
+        if (Double.isNaN(number)) { return Double.NaN; }
+        if (number >= 0x1p127) { return -1.0; }
+        if (number < -0x1p127) { return 1.0; }
+        java.math.BigDecimal exact = new java.math.BigDecimal(number);
+        return new java.math.BigDecimal(NtsBigInt.toBigInteger(left)).compareTo(exact);
+    }
+
+    public static double primitiveOrder(NtsValue left, NtsValue right) {
+        if (left.tag == STRING && right.tag == STRING) {
+            return ((String) left.ref).compareTo((String) right.ref);
+        }
+        if (left.tag == BIGINT) { return bigintOrder((NtsBigInt) left.ref, right); }
+        if (right.tag == BIGINT) { return -bigintOrder((NtsBigInt) right.ref, left); }
+        return numberOrder(valueToNumber(left), valueToNumber(right));
+    }
+
+    private static boolean equalityNumeric(int tag) {
+        return tag == BOOLEAN || tag == NUMBER || tag == STRING || tag == BIGINT;
+    }
+
+    public static boolean primitiveEqual(NtsValue left, NtsValue right) {
+        if (left.tag == right.tag) { return strictEq(left, right); }
+        boolean leftAbsent = left.tag == NULL || left.tag == UNDEFINED;
+        boolean rightAbsent = right.tag == NULL || right.tag == UNDEFINED;
+        if (leftAbsent || rightAbsent) { return leftAbsent && rightAbsent; }
+        return equalityNumeric(left.tag) && equalityNumeric(right.tag) && primitiveOrder(left, right) == 0.0;
+    }
+
     public static boolean strictEq(NtsValue left, NtsValue right) {
         if (left.tag != right.tag) { return false; }
         switch (left.tag) {

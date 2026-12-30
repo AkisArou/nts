@@ -1,9 +1,7 @@
-// expect: NTS1001 an erased value where a concrete representation is wanted
+// expect: nothing refused -- FIXED, kept as a guard
 //
-// `~` of an object. Until 093733f2d this emitted C that did not compile
-// (`incompatible type for argument 1 of 'nts_to_int32'`) and was an outcomes
-// record; since `any` is Erased and every operation on one owes its evidence,
-// it refuses, and this blocker holds the refusal. Found by test262's
-// expressions/bitwise-not/S11.4.8_A3_T5.js.
+// Bitwise not converts the object to a number before truncating to int32.
+// Until the compiler performed that conversion, this emitted invalid C or
+// refused. Found by test262's expressions/bitwise-not/S11.4.8_A3_T5.js.
 const o = {};
 if (~o !== -1) throw new Error("~o");

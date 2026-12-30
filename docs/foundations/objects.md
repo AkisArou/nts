@@ -35,6 +35,31 @@ the object prints; and a function's `name`. An absent entry means *refuse*,
 never a guess: a type nobody taught to print stops by name rather than
 printing `[object Object]`.
 
+## Conversion to a primitive
+
+An operator or builtin asks for a primitive with a default, number, or string
+hint. Number and default try `valueOf` first on ordinary objects. String tries
+`toString` first. The first primitive result is used, including null,
+undefined and Symbol. An object result lets the next method run. A thrown
+value leaves the conversion immediately and follows the enclosing exception
+handler. If neither method returns a primitive, the conversion throws
+`TypeError`.
+
+A typed receiver calls its declared method directly or uses the method's
+existing override slot. An erased receiver reads the descriptor's conversion
+entries. A String hint calls the existing printer directly when its result
+is a string. Native descriptors carry an additional hook table only where
+ordinary conversion needs one. A class can have a direct printer and a
+`valueOf` entry for number and default hints. A class with a stored hook or
+a `toString` that may return a different type selects the slow printer.
+The JVM class makes the same choices. It returns an ordinary printer's
+string directly. A value proved primitive keeps its original representation.
+
+`new Number`, `new String` and `new Boolean` allocate ordinary objects with an
+immutable, natively typed payload. A wrapper is truthy and has its own
+identity. Its conversion methods read the payload, and the number and
+boolean string methods format it.
+
 ## Classes
 
 **One fixed layout per class,** and per object-literal shape and closure

@@ -260,6 +260,7 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_number_to_exponential"
         | "nts_number_to_fixed"
         | "nts_number_to_precision"
+        | "nts_tag_name"
         | "nts_array_new"
         | "nts_array_new_uninitialized"
         | "nts_array_join_str"

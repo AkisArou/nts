@@ -237,11 +237,19 @@ fn prints_through_an_erasure(func: &Func, kind: &OpKind) -> bool {
     // `join` takes the array itself, whose elements' type can be an interface:
     // that names no layout either.
     name == "nts_array_join_any"
-        || name == "nts_value_to_string"
-            && args.iter().any(|arg| {
-                super::carried_values(func, *arg)
-                    .any(|value| func.values[value.0 as usize].ty == super::HirType::Erased)
-            })
+        || matches!(
+            name.as_str(),
+            "nts_value_to_string" | "nts_value_to_implicit_string"
+        ) && args.iter().any(|arg| {
+            super::carried_values(func, *arg)
+                .any(|value| func.values[value.0 as usize].ty == super::HirType::Erased)
+        })
+}
+
+/// Whether this operation may call ordinary conversion hooks from a descriptor.
+#[must_use]
+pub fn converts_through_a_descriptor(kind: &OpKind) -> bool {
+    matches!(kind, OpKind::Call { callee: Callee::External(name), .. } if matches!(name.as_str(), "nts_to_primitive" | "nts_value_to_string" | "nts_value_to_implicit_string" | "nts_array_join_any"))
 }
 
 /// The printers the walk has reached, and the layouts whose printers wait.
@@ -265,21 +273,27 @@ fn prints_through_an_erasure(func: &Func, kind: &OpKind) -> bool {
 /// (`compiler/core/tests/programs/a-class-nothing-makes-keeps-no-printer`).
 struct Printers<'p> {
     program: &'p Program,
+    identities: super::ClassLayouts<'p>,
     requested: FxHashSet<usize>,
     /// Every layout, by a print through an erasure.
     everything: bool,
     described: FxHashSet<usize>,
     reached: FxHashSet<usize>,
+    converts: bool,
+    converted: FxHashSet<usize>,
 }
 
 impl<'p> Printers<'p> {
     fn new(program: &'p Program, layouts: &super::fields::LayoutIndex) -> Self {
         let mut printers = Self {
             program,
+            identities: super::ClassLayouts::new(program),
             requested: FxHashSet::default(),
             everything: false,
             described: FxHashSet::default(),
             reached: FxHashSet::default(),
+            converts: false,
+            converted: FxHashSet::default(),
         };
         // A host constructs a published class through its factory, whether or
         // not the program does.
@@ -308,9 +322,42 @@ impl<'p> Printers<'p> {
             .collect()
     }
 
+    fn request_primitive(&mut self) -> Vec<&'p str> {
+        if self.converts {
+            return Vec::new();
+        }
+        self.converts = true;
+        let described: Vec<_> = self.described.iter().copied().collect();
+        described
+            .into_iter()
+            .flat_map(|at| self.release_primitive(at))
+            .collect()
+    }
+
     fn describe(&mut self, at: usize) -> Vec<&'p str> {
         self.described.insert(at);
-        self.release(at)
+        let mut reached = self.release(at);
+        reached.extend(self.release_primitive(at));
+        reached
+    }
+
+    fn release_primitive(&mut self, at: usize) -> Vec<&'p str> {
+        if !self.converts || !self.converted.insert(at) {
+            return Vec::new();
+        }
+        let layout = &self.program.layouts[at];
+        std::iter::once(None)
+            .chain(
+                self.identities
+                    .at(layout)
+                    .distinct()
+                    .iter()
+                    .copied()
+                    .map(Some),
+            )
+            .filter_map(|class| self.program.primitive_methods(layout, class))
+            .flat_map(super::PrimitiveMethods::entries)
+            .collect()
     }
 
     fn release(&mut self, at: usize) -> Vec<&'p str> {
@@ -343,6 +390,10 @@ fn called_by_the_runtime<'p>(
             targets.extend(dispatch.hand(at));
             targets.extend(printers.request(at));
         }
+    }
+    if converts_through_a_descriptor(&op.kind) {
+        targets.extend(printers.request_primitive());
+        targets.extend(printers.request_everything());
     }
     if prints_through_an_erasure(func, &op.kind) {
         targets.extend(printers.request_everything());
@@ -460,6 +511,7 @@ pub fn callback_names(program: &Program) -> Vec<&str> {
     let mut seen_layouts = FxHashSet::default();
     let mut seen_names = FxHashSet::default();
     let mut printed_everything = false;
+    let mut converted = false;
     let mut found = Vec::new();
     let mut add = |name| {
         if seen_names.insert(name) {
@@ -480,7 +532,12 @@ pub fn callback_names(program: &Program) -> Vec<&str> {
                         .for_each(&mut add);
                 }
             }
-            if !printed_everything && prints_through_an_erasure(func, &op.kind) {
+            let primitive = converts_through_a_descriptor(&op.kind);
+            if primitive && !converted {
+                converted = true;
+                program.primitive_functions().for_each(&mut add);
+            }
+            if !printed_everything && (primitive || prints_through_an_erasure(func, &op.kind)) {
                 printed_everything = true;
                 program.printing_functions().for_each(&mut add);
             }
@@ -1147,6 +1204,26 @@ fn retain(program: &mut Program, keep: &FxHashSet<String>, signatures: FxHashSet
     program.signature_only = signatures;
     super::refused::retain_guarded(program);
     retain_printed(program, keep);
+    let uses_generic_hints = program.funcs.iter().any(|func| {
+        func.blocks.iter().flat_map(|block| &block.ops).any(|&value| {
+            matches!(&func.value(value).kind, OpKind::Call { callee: Callee::External(name), args, .. }
+                if name == "nts_to_primitive" && !matches!(func.value(args[1]).kind, OpKind::ConstInt(hint) if hint & 3 == 2))
+        })
+    });
+    program.primitive_descriptors.retain(|_, methods| {
+        for entry in [&mut methods.value_of, &mut methods.to_string] {
+            if entry
+                .as_ref()
+                .is_some_and(|name| !keep.contains(name) || program.signature_only.contains(name))
+            {
+                *entry = None;
+            }
+        }
+        if !uses_generic_hints && methods.to_string.is_none() {
+            methods.value_of = None;
+        }
+        methods.entries().next().is_some()
+    });
     before - program.funcs.len()
 }
 

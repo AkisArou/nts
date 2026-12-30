@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, ManagedType, OpKind, Origin, RAISING_SUFFIX, Reached,
-    Terminator, abstract_generator_kind, declaration_initializer, for_each_parts, members_filling,
-    syntax,
+    Terminator, ValueId, abstract_generator_kind, declaration_initializer, for_each_parts,
+    members_filling, syntax,
 };
 
 #[derive(Clone)]
@@ -101,39 +101,11 @@ pub(super) struct Plan {
     methods: FxHashMap<(TypeId, super::MemberKey), Option<Rc<Method>>>,
     /// Written iterator result types consumed by `AsyncFromSyncIterator`.
     awaited_results: FxHashSet<TypeId>,
-    /// The types whose chain declares a program `valueOf`, sorted: asked by
-    /// every conversion whose operand's type has none, so it is found once.
-    value_of: Vec<TypeId>,
-    /// Whether the program's own source declares a `valueOf` or a
-    /// `[Symbol.toPrimitive]` anywhere -- on a class, an object literal or
-    /// a function value. Without one, `ToPrimitive` of every object the
-    /// program makes is `toString`'s answer, which its printer gives.
-    declares_a_conversion: bool,
 }
 
 impl Plan {
     pub(super) fn new(probe: &FuncBuilder<'_>, generators: &FxHashMap<NodeId, usize>) -> Self {
         let mut plan = Self::default();
-        let mut named: Vec<TypeId> = probe.hierarchy.name.keys().copied().collect();
-        named.sort();
-        plan.value_of = named
-            .into_iter()
-            .filter(|ty| {
-                plan.resolve_method(probe, *ty, &super::MemberKey::named("valueOf"))
-                    .is_some_and(|method| !method.targets.is_empty())
-            })
-            .collect();
-        plan.declares_a_conversion = probe.snapshot.symbols.iter().any(|symbol| {
-            (symbol.name.is_name("valueOf")
-                || probe.snapshot.key_is_well_known(
-                    &symbol.name,
-                    nts_semantic_schema::WellKnownSymbol::ToPrimitive,
-                ))
-                && symbol
-                    .declarations
-                    .iter()
-                    .any(|&declaration| probe.declared_in_program_source(declaration))
-        });
         let mut closes = FxHashMap::default();
         for at in 0..probe.snapshot.nodes.len() {
             let Ok(at) = u32::try_from(at) else { break };
@@ -235,21 +207,14 @@ impl Plan {
     /// its `toString`, and where the operand's class declares either in the
     /// program that is an ordinary method call no call expression spells. Both
     /// are listed whichever answers first, which is what "may call" means;
-    /// `FuncBuilder::ordinary_to_primitive` refuses a call this did not list.
+    /// Both are implicit edges from the operation that may call them.
     fn conversion_methods(&mut self, probe: &FuncBuilder<'_>, at: NodeId) -> Vec<Rc<Method>> {
         let mut methods = Vec::new();
-        let receivers = if probe.intrinsic_number_conversion_at(at) {
-            self.value_of.clone()
-        } else {
-            converted_operands(probe, at)
-                .into_iter()
-                .filter_map(|operand| match probe.type_of(operand) {
-                    Some(HirType::Managed(ManagedType::Object(receiver))) => Some(receiver),
-                    _ => None,
-                })
-                .collect()
-        };
-        for receiver in receivers {
+        for operand in super::primitive_conversion::conversion_inputs(probe, at) {
+            let Some(HirType::Managed(ManagedType::Object(receiver))) = probe.type_of(operand)
+            else {
+                continue;
+            };
             for key in ["valueOf", "toString"] {
                 if let Some(method) =
                     self.resolve_method(probe, receiver, &super::MemberKey::named(key))
@@ -272,17 +237,6 @@ impl Plan {
             .entry((receiver, key.to_owned()))
             .or_insert_with(|| Method::resolve(probe, receiver, key).map(Rc::new))
             .clone()
-    }
-
-    /// The types whose chain declares a program `valueOf`.
-    pub(super) fn declaring_value_of(&self) -> &[TypeId] {
-        &self.value_of
-    }
-
-    /// Whether the program's source declares a `valueOf` or a
-    /// `[Symbol.toPrimitive]` anywhere.
-    pub(super) fn declares_a_conversion(&self) -> bool {
-        self.declares_a_conversion
     }
 
     pub(super) fn closes_at(&self, at: NodeId) -> Option<Rc<super::iterator_close::Selection>> {
@@ -410,34 +364,6 @@ fn input_of(probe: &FuncBuilder<'_>, at: NodeId) -> Option<NodeId> {
     }
 }
 
-/// The operands of an operator that converts them to primitives through
-/// `valueOf`: `+` and `+=` (hint "default") and a relational comparison (hint
-/// "number"). The rest of the numeric operators do not convert objects yet.
-fn converted_operands(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<NodeId> {
-    if probe.kind_of(at) != Some(syntax::BINARY_EXPRESSION) {
-        return Vec::new();
-    }
-    let children = probe.children(at);
-    let [left, operator, right] = children.as_slice() else {
-        return Vec::new();
-    };
-    if matches!(
-        probe.kind_of(*operator),
-        Some(
-            syntax::PLUS_TOKEN
-                | syntax::PLUS_EQUALS_TOKEN
-                | syntax::LESS_THAN_TOKEN
-                | syntax::GREATER_THAN_TOKEN
-                | syntax::LESS_THAN_EQUALS_TOKEN
-                | syntax::GREATER_THAN_EQUALS_TOKEN
-        )
-    ) {
-        vec![*left, *right]
-    } else {
-        Vec::new()
-    }
-}
-
 fn bare_rest(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
     if probe.kind_of(pattern) != Some(syntax::ARRAY_BINDING_PATTERN) {
         return false;
@@ -460,6 +386,7 @@ impl FuncBuilder<'_> {
     ) -> impl Iterator<Item = Reached> + '_ {
         self.printers
             .potential_calls(at)
+            .chain(self.value_of.potential_calls(at))
             .chain(self.iterators.potential_calls(at))
     }
 
@@ -526,6 +453,38 @@ impl FuncBuilder<'_> {
         at: NodeId,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
+        self.implicit_descriptor_raise_test(at, origin, None)
+    }
+
+    pub(super) fn implicit_descriptor_raise_test(
+        &mut self,
+        at: NodeId,
+        origin: &Origin,
+        entries: Option<std::sync::Arc<[String]>>,
+    ) -> Result<(), Diagnostic> {
+        self.implicit_callback_raise_test(at, origin, entries, None)
+    }
+
+    pub(super) fn implicit_print_raise_test(
+        &mut self,
+        at: NodeId,
+        origin: &Origin,
+        entries: Option<std::sync::Arc<[String]>>,
+        formatter: ValueId,
+    ) -> Result<(), Diagnostic> {
+        self.implicit_callback_raise_test(at, origin, entries, Some(formatter))
+    }
+
+    fn implicit_callback_raise_test(
+        &mut self,
+        at: NodeId,
+        origin: &Origin,
+        entries: Option<std::sync::Arc<[String]>>,
+        formatter: Option<ValueId>,
+    ) -> Result<(), Diagnostic> {
+        if formatter.is_none() && entries.as_ref().is_some_and(|entries| entries.is_empty()) {
+            return Ok(());
+        }
         let flag_type = HirType::Int {
             bits: 32,
             signed: true,
@@ -551,16 +510,77 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(took);
+        let taken = self.runtime_call(
+            "nts_raise_take",
+            Vec::new(),
+            HirType::Erased,
+            origin.clone(),
+        );
+        let mut conversion_errors = Vec::new();
         self.lower_arm(|this| {
-            let thrown = this.runtime_call(
-                "nts_raise_take",
-                Vec::new(),
-                HirType::Erased,
-                origin.clone(),
-            );
+            let thrown = if formatter.is_some() {
+                this.expand_print_failure(at, taken, origin, &mut conversion_errors)?
+            } else {
+                taken
+            };
             this.throw_erased(at, thrown)
         })?;
+        if let Some(entries) = entries {
+            self.arrivals
+                .pending_printer_checks
+                .push(super::printed::Check {
+                    function: String::new(),
+                    flag,
+                    taken,
+                    entries,
+                    formatter,
+                    conversion_errors,
+                    array_elements_may_throw: false,
+                });
+        }
         self.switch_to(carry_on);
         Ok(())
+    }
+
+    fn expand_print_failure(
+        &mut self,
+        at: NodeId,
+        thrown: ValueId,
+        origin: &Origin,
+        tests: &mut Vec<ValueId>,
+    ) -> Result<ValueId, Diagnostic> {
+        // Materialize the payload before unwinding so the ordinary throw and
+        // both TypeErrors run finally with the same incoming bindings.
+        let tag = self.primitive_tag(at, thrown);
+        let unwind = self.new_block();
+        let payload = self.push_block_param(unwind, HirType::Erased, origin.clone());
+        for (marker, message) in [
+            (
+                crate::hir::tags::OBJECT_PRIMITIVE_ERROR,
+                "Cannot convert object to primitive value",
+            ),
+            (
+                crate::hir::tags::SYMBOL_TEXT_ERROR,
+                "Cannot convert a Symbol value to a string",
+            ),
+        ] {
+            let failed = self.compare_tag(tag, super::BinOp::Eq, marker, origin);
+            tests.push(failed);
+            let report = self.new_block();
+            let next = self.new_block();
+            self.branch_empty(failed, report, next);
+            self.switch_to(report);
+            let message = self.push(
+                OpKind::ConstString(message.into()),
+                HirType::Managed(ManagedType::String),
+                origin.clone(),
+            );
+            let error = self.provided_error(at, "TypeError", message)?;
+            self.primitive_jump(at, unwind, error)?;
+            self.switch_to(next);
+        }
+        self.primitive_jump(at, unwind, thrown)?;
+        self.switch_to(unwind);
+        Ok(payload)
     }
 }

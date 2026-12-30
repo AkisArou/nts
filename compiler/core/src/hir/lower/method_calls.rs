@@ -373,6 +373,13 @@ impl FuncBuilder<'_> {
             return self.symbol_method(id, receiver, member, arguments);
         }
 
+        if let HirType::Managed(ManagedType::Object(ty)) = self.values[receiver.0 as usize].ty
+            && let Some(wrapper) = super::primitive_wrapper::Wrapper::of(ty)
+            && let Some(result) = self.wrapper_method(id, receiver, wrapper, member, arguments)
+        {
+            return result;
+        }
+
         let held = self.values[receiver.0 as usize].ty.clone();
         if let Some(settled) =
             self.capability_settle(id, receiver, receiver_node, member, arguments, &held)

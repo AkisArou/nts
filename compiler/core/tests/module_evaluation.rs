@@ -582,28 +582,28 @@ fn an_unused_initializer_without_storage_names_the_cut() {
     .unwrap();
     for (body, reason, has_work) in [
         (
-            "var unused = new Boolean(true);",
-            Some("unrepresentable type (`Boolean`)"),
+            "var unused = new WeakRef([]);",
+            Some("unrepresentable type (`WeakRef`)"),
             false,
         ),
         (
-            "var unused = new Boolean(true); console.log(42);",
-            Some("unrepresentable type (`Boolean`)"),
+            "var unused = new WeakRef([]); console.log(42);",
+            Some("unrepresentable type (`WeakRef`)"),
             true,
         ),
         (
-            "var { unused } = { unused: new Boolean(true) };",
+            "var { unused } = { unused: new WeakRef([]) };",
             Some("unrepresentable type"),
             false,
         ),
         (
-            "class C { static unused = new Boolean(true); }",
+            "class C { static unused = new WeakRef([]); }",
             Some("unrepresentable type"),
             false,
         ),
         (
-            "const C = class { static unused = new Boolean(true); };",
-            Some("unrepresentable type (`Boolean`)"),
+            "const C = class { static unused = new WeakRef([]); };",
+            Some("unrepresentable type (`WeakRef`)"),
             false,
         ),
         (
@@ -917,7 +917,7 @@ fn a_cut_class_accounts_for_writes_in_an_unsupported_static_initializer() {
             format!(
                 "let count = 0;\n\
                  class C {{\n\
-                   static ignored = ({effect}new Boolean(true));\n\
+                   static ignored = ({effect}new WeakRef([]));\n\
                    static fail = eval(\"1\");\n\
                  }}\n\
                  console.log(42);\n\
@@ -928,7 +928,7 @@ fn a_cut_class_accounts_for_writes_in_an_unsupported_static_initializer() {
         for backend in [Backend::C, Backend::Llvm, Backend::Jvm] {
             let prepared = prepare_config_for(&config, backend);
             assert!(prepared.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == "NTS1001" && diagnostic.message.contains("`Boolean`")
+                diagnostic.code == "NTS1001" && diagnostic.message.contains("`WeakRef`")
             }));
             assert!(prepared.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == "NTS1005"
@@ -994,7 +994,7 @@ fn a_cut_class_accounts_only_for_callable_bodies_it_enters() {
                 "let count = 0;\n\
                  class C {{\n\
                    static ignored = {initializer};\n\
-                   static fail = new Boolean(true);\n\
+                   static fail = new WeakRef([]);\n\
                  }}\n\
                  console.log(42);\n\
                  export function read() {{ return count; }}\n"
@@ -1005,7 +1005,7 @@ fn a_cut_class_accounts_only_for_callable_bodies_it_enters() {
             let prepared = prepare_config_for(&config, backend);
             assert!(
                 prepared.diagnostics.iter().any(|diagnostic| {
-                    diagnostic.code == "NTS1001" && diagnostic.message.contains("`Boolean`")
+                    diagnostic.code == "NTS1001" && diagnostic.message.contains("`WeakRef`")
                 }),
                 "{backend:?}: {initializer}: {:?}",
                 prepared.diagnostics
@@ -1039,14 +1039,14 @@ fn a_cut_accounts_for_calls_through_receivers_and_computed_class_keys() {
     .unwrap();
     for (statement, control, refusal) in [
         (
-            "((function () { count = 7; }).call(undefined), new Boolean(true));",
+            "((function () { count = 7; }).call(undefined), new WeakRef([]));",
             "((function () { count = 7; }).call(undefined), true);",
-            "`Boolean`",
+            "`WeakRef`",
         ),
         (
-            "(({ run() { count = 7; } }).run(), new Boolean(true));",
+            "(({ run() { count = 7; } }).run(), new WeakRef([]));",
             "(({ run() { count = 7; } }).run(), true);",
-            "`Boolean`",
+            "`WeakRef`",
         ),
         (
             "class C { static [(count = 7, String(count))] = 3; }",
@@ -1121,7 +1121,7 @@ fn a_cut_accounts_for_calls_through_receivers_and_computed_class_keys() {
 // Source statement, whether it is cut, whether its reader is stale, and whether a store survives.
 const CUT_EFFECT_CASES: &[(&str, bool, bool, bool)] = &[
     (
-        "class C { static [Symbol.iterator] = (count = 7, new Boolean(true)); }",
+        "class C { static [Symbol.iterator] = (count = 7, new WeakRef([])); }",
         true,
         true,
         false,
@@ -1133,7 +1133,7 @@ const CUT_EFFECT_CASES: &[(&str, bool, bool, bool)] = &[
         true,
     ),
     (
-        "class C { static field = (count = 7, new Boolean(true)); }",
+        "class C { static field = (count = 7, new WeakRef([])); }",
         true,
         true,
         false,
@@ -1145,7 +1145,7 @@ const CUT_EFFECT_CASES: &[(&str, bool, bool, bool)] = &[
         true,
     ),
     (
-        "{ const write = () => { count = 7; }; (write(), new Boolean(true)); }",
+        "{ const write = () => { count = 7; }; (write(), new WeakRef([])); }",
         true,
         true,
         false,
@@ -1157,7 +1157,7 @@ const CUT_EFFECT_CASES: &[(&str, bool, bool, bool)] = &[
         true,
     ),
     (
-        "((() => { count = 7; }).bind(undefined)(), new Boolean(true));",
+        "((() => { count = 7; }).bind(undefined)(), new WeakRef([]));",
         true,
         true,
         false,
@@ -1169,7 +1169,7 @@ const CUT_EFFECT_CASES: &[(&str, bool, bool, bool)] = &[
         true,
     ),
     (
-        "(({ get run() { count = 7; return 0; } }).run, new Boolean(true));",
+        "(({ get run() { count = 7; return 0; } }).run, new WeakRef([]));",
         true,
         true,
         false,
@@ -1181,19 +1181,19 @@ const CUT_EFFECT_CASES: &[(&str, bool, bool, bool)] = &[
         true,
     ),
     (
-        "class C { static fail = new Boolean(true); static { try {} catch { count = 7; } } }",
+        "class C { static fail = new WeakRef([]); static { try {} catch { count = 7; } } }",
         true,
         false,
         false,
     ),
     (
-        "class C { static fail = new Boolean(true); static { try {} catch {} } }",
+        "class C { static fail = new WeakRef([]); static { try {} catch {} } }",
         true,
         false,
         false,
     ),
     (
-        "class C { static fail = new Boolean(true); static { try { throw 1; } catch { count = 7; } } }",
+        "class C { static fail = new WeakRef([]); static { try { throw 1; } catch { count = 7; } } }",
         true,
         true,
         false,
@@ -1240,7 +1240,7 @@ fn module_cuts_use_resolved_effects_or_keep_possible_writes() {
                 prepared
                     .diagnostics
                     .iter()
-                    .any(|d| d.code == "NTS1001" && d.message.contains("`Boolean`")),
+                    .any(|d| d.code == "NTS1001" && d.message.contains("`WeakRef`")),
                 cuts
             );
             let init = prepared
@@ -1278,11 +1278,11 @@ const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
         true,
     ),
     (
-        "{ while (false) { new FinalizationRegistry(() => { count = 7; }); break; } new Boolean(true); }",
+        "{ while (false) { new FinalizationRegistry(() => { count = 7; }); break; } new WeakRef([]); }",
         false,
     ),
     (
-        "{ while (true) { new FinalizationRegistry(() => { count = 7; }); break; } new Boolean(true); }",
+        "{ while (true) { new FinalizationRegistry(() => { count = 7; }); break; } new WeakRef([]); }",
         true,
     ),
     (
@@ -1294,9 +1294,9 @@ const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
         "const descriptor = {__proto__: null, value: 1}; Object.defineProperty(C.prototype, 'p', descriptor);",
         false,
     ),
-    ("(({ p: 0 })['p'] = 7, new Boolean(true));", false),
+    ("(({ p: 0 })['p'] = 7, new WeakRef([]));", false),
     (
-        "(({ set p(n) { count = n; } })['p'] = 7, new Boolean(true));",
+        "(({ set p(n) { count = n; } })['p'] = 7, new WeakRef([]));",
         true,
     ),
     (
@@ -1308,11 +1308,11 @@ const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
         true,
     ),
     (
-        "{ while (false) { Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }}); break; } new Boolean(true); }",
+        "{ while (false) { Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }}); break; } new WeakRef([]); }",
         false,
     ),
     (
-        "{ while (true) { Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }}); break; } new Boolean(true); }",
+        "{ while (true) { Object.defineProperty(C.prototype, 'p', {get: () => { count = 7; }}); break; } new WeakRef([]); }",
         true,
     ),
     (
@@ -1363,12 +1363,9 @@ const BUILTIN_CUT_CASES: &[(&str, bool)] = &[
         "export function define(target, key, d) { Object.defineProperty(target, key, d); } define(C.prototype, 'p', {get: () => { count = 7; return () => {}; }}); Object.defineProperty(C.prototype.p, 'length', {value: 1});",
         true,
     ),
+    ("function f() {} (f['option'] = 1, new WeakRef([]));", false),
     (
-        "function f() {} (f['option'] = 1, new Boolean(true));",
-        false,
-    ),
-    (
-        "function f() {} Object.defineProperty(Function.prototype, 'option', {set: () => { count = 7; }}); (f['option'] = 1, new Boolean(true));",
+        "function f() {} Object.defineProperty(Function.prototype, 'option', {set: () => { count = 7; }}); (f['option'] = 1, new WeakRef([]));",
         true,
     ),
 ];
@@ -1720,7 +1717,7 @@ fn a_cut_follows_the_branch_selected_by_a_resolved_call() {
                 "let count = 0;
                  function apply(run: boolean | undefined) {{ if (run) count = 7; }}
                  function init(options?: {{ run: boolean }}) {{ {body} }}
-                 (init({argument}), new Boolean(true));
+                 (init({argument}), new WeakRef([]));
                  export function read() {{ return count; }}"
             ),
         )
@@ -2008,7 +2005,7 @@ fn selected_callees_keep_their_writes_in_module_cut_replay() {
                      export function writeUnrelated() {{ unrelated = 9; }}\n\
                      export function readUnrelated() {{ return unrelated; }}\n\
                      {}\n\
-                     {{ {invoke}; new Boolean(true); }}\n\
+                     {{ {invoke}; new WeakRef([]); }}\n\
                      console.log(42);\n\
                      export function read() {{ return C.field; }}\n",
                     declaration.replace("BODY", body)
@@ -3142,7 +3139,7 @@ fn unresolved_replay_keeps_reflected_writes_in_the_census() {
             format!(
                 "class C {{ static field = 1; }}\n\
                  function write() {{ eval('1'); {effect} }}\n\
-                 {{ write(); new Boolean(true); }}\n\
+                 {{ write(); new WeakRef([]); }}\n\
                  console.log(42);\n\
                  export function read() {{ return C.field; }}\n"
             ),
@@ -3204,7 +3201,7 @@ fn async_callee_replay_follows_fulfilment_and_rejection() {
                          export function writeUnrelated() {{ unrelated = 9; }}\n\
                          export function readUnrelated() {{ return unrelated; }}\n\
                          {}\n\
-                         {{ {invoke}; new Boolean(true); }}\n\
+                         {{ {invoke}; new WeakRef([]); }}\n\
                          console.log(42);\n\
                          export function read() {{ return C.field; }}\n",
                         declaration.replace("BODY", &body)
@@ -3256,7 +3253,7 @@ fn advancing_generators_keeps_written_bindings_in_the_cut() {
                         format!(
                             "class C {{ static field = 1; }}\n\
                              {mode}function* write() {{ {before} {suspend} {after} }}\n\
-                             {{ {invoke} new Boolean(true); }}\n\
+                             {{ {invoke} new WeakRef([]); }}\n\
                              console.log(42);\n\
                              export function read() {{ return C.field; }}\n"
                         ),
@@ -3300,7 +3297,7 @@ fn a_cut_reflection_write_must_be_reachable() {
             root.join("main.js"),
             format!(
                 "class C {{ static field = 1; }}\n\
-                 {{ while ({entered}) {{ Object.defineProperty(C, \"field\", {{ value: 7 }}); break; }} new Boolean(true); }}\n\
+                 {{ while ({entered}) {{ Object.defineProperty(C, \"field\", {{ value: 7 }}); break; }} new WeakRef([]); }}\n\
                  console.log(42);\n\
                  export function read() {{ return C.field; }}\n"
             ),
@@ -3408,7 +3405,7 @@ fn module_cut_replays_only_reachable_writes() {
             format!(
                 "class C {{ static field = 1; {members} }}\n\
                  {start}\n\
-                 {{ {cut} new Boolean(true); }}\n\
+                 {{ {cut} new WeakRef([]); }}\n\
                  {end}\n\
                  console.log(42);\n\
                  export function read() {{ return C.field; }}\n"
@@ -3471,7 +3468,7 @@ fn module_cut_respects_execution_and_completion_boundaries() {
             format!(
                 "class C {{ static field = 1; }}
                  {setup}
-                 {{ {statement} new Boolean(true); }}
+                 {{ {statement} new WeakRef([]); }}
                  export function read() {{ return C.field; }}
 "
             ),
@@ -3509,7 +3506,7 @@ fn module_cut_orders_eager_sibling_statements() {
             format!(
                 "class C {{ static field = 1; }}
                  let write;
-                 {{ {statement} new Boolean(true); }}
+                 {{ {statement} new WeakRef([]); }}
                  export function read() {{ return C.field; }}"
             ),
         )
@@ -3548,7 +3545,7 @@ fn module_cut_replays_value_used_definitions_before_their_consumers() {
             format!(
                 "class C {{ static field = 1; }}
                  {{ try {{ const changed = {binding}; if (changed === C) C.field = 7; }}
-                    catch {{ {handler} }} new Boolean(true); }}
+                    catch {{ {handler} }} new WeakRef([]); }}
                  export function read() {{ return C.field; }}"
             ),
         )
@@ -3578,7 +3575,7 @@ fn module_cut_stops_a_definition_when_its_key_throws() {
             format!(
                 "class C {{ static field = 1; }}
                  {{ try {{ Object.defineProperty(C, {key}, {{ value: 7 }}); }}
-                    catch {{}} new Boolean(true); }}
+                    catch {{}} new WeakRef([]); }}
                  export function read() {{ return C.field; }}"
             ),
         )
@@ -3631,7 +3628,7 @@ fn module_cut_replays_closure_inputs_receiver_throws_and_awaits() {
             format!(
                 "class C {{ static field = 1; }}
                  {setup}
-                 {{ {statement} new Boolean(true); }}
+                 {{ {statement} new WeakRef([]); }}
                  export function read() {{ return C.field; }}"
             ),
         )
@@ -3681,7 +3678,7 @@ fn a_cut_class_accounts_for_writes_to_another_static_field() {
     )
     .unwrap();
     for target in ["C.f", "C[\"f\"]"] {
-        for (result, cuts) in [("new Boolean(true)", true), ("true", false)] {
+        for (result, cuts) in [("new WeakRef([])", true), ("true", false)] {
             std::fs::write(
                 root.join("main.js"),
                 format!(

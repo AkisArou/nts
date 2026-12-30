@@ -13,7 +13,7 @@ use nts_jvm_emitter::code::{Code, Error};
 use nts_jvm_emitter::{Class, ClassBuilder, Kind, Pool, VType, access};
 use nts_semantic_schema::Origin;
 
-use crate::types::{STRING, STRING_DESCRIPTOR};
+use crate::types::{REGEXP, STRING, STRING_DESCRIPTOR};
 
 const MATCHER: &str = "nts/rt/NtsRegExp$Matcher";
 const MATCHER_DESC: &str = "Lnts/rt/NtsRegExp$Matcher;";
@@ -21,6 +21,21 @@ pub(crate) const SET: &str = "nts/rt/NtsRegExpSet";
 const SET_DESC: &str = "Lnts/rt/NtsRegExpSet;";
 pub(crate) const SCRATCH: &str = "nts/rt/NtsRegExpScratch";
 const VALUE: &str = "VALUE";
+
+pub(super) fn external(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match name {
+        "nts_is_regexp" => (crate::types::VALUE, "isRegExp", "(Lnts/rt/NtsValue;)Z"),
+        "nts_regexp_new" => (
+            REGEXP,
+            "literal",
+            "(Lnts/rt/NtsRegExp$Matcher;)Lnts/rt/NtsRegExp;",
+        ),
+        "nts_regexp_test" => (REGEXP, "test", "(Lnts/rt/NtsRegExp;Ljava/lang/String;)Z"),
+        "nts_regexp_last_index" => (REGEXP, "lastIndex", "(Lnts/rt/NtsRegExp;)D"),
+        "nts_regexp_set_last_index" => (REGEXP, "setLastIndex", "(Lnts/rt/NtsRegExp;D)V"),
+        _ => return None,
+    })
+}
 
 pub(super) fn load(code: &mut Code, pool: &mut Pool, origin: &Origin, package: &str, id: usize) {
     code.get_static(
@@ -84,7 +99,8 @@ fn add_matcher_storage(
         pool,
         i32::from(matcher.flags & (GLOBAL | STICKY) != 0),
     );
-    constructor.invoke_special(origin, pool, MATCHER, "<init>", "(Z)V");
+    load_text(&mut constructor, pool, origin, &matcher.display_text());
+    constructor.invoke_special(origin, pool, MATCHER, "<init>", "(ZLjava/lang/String;)V");
     constructor.ret(origin, None);
     builder.method(
         access::PRIVATE,
@@ -212,21 +228,25 @@ fn load_packed_ints(
             })
             .collect(),
     );
+    load_text(code, pool, origin, &text);
+}
+
+fn load_text(code: &mut Code, pool: &mut Pool, origin: &Origin, text: &JsText) {
     let limit = usize::from(u16::MAX);
-    if Pool::string_text_length(&text) <= limit {
-        code.const_text(origin, pool, &text);
+    if Pool::string_text_length(text) <= limit {
+        code.const_text(origin, pool, text);
         return;
     }
 
     // A code unit takes at most three bytes in classfile modified UTF-8.
-    // Rejoin the units at class initialization before decoding the packed ints.
+    // Rejoin oversized text once at class initialization.
     let units = text.utf16();
     let chunks = units.chunks(limit / 3);
     code.const_string(origin, pool, "");
     code.const_int(
         origin,
         pool,
-        i32::try_from(chunks.len()).expect("the table is bounded by the Unicode range"),
+        i32::try_from(chunks.len()).expect("chunk count fits a JVM array"),
     );
     code.new_array(origin, pool, STRING_DESCRIPTOR);
     for (index, chunk) in chunks.enumerate() {
@@ -234,7 +254,7 @@ fn load_packed_ints(
         code.const_int(
             origin,
             pool,
-            i32::try_from(index).expect("a table chunk index"),
+            i32::try_from(index).expect("chunk index fits a JVM array"),
         );
         code.const_text(origin, pool, &JsText::from_utf16(chunk.to_vec()));
         code.array_store(origin, STRING_DESCRIPTOR);

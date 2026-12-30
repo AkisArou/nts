@@ -299,6 +299,17 @@ typedef struct NtsHeader *(*NtsPrinterEntry)(struct NtsHeader *object);
 typedef void (*NtsManagedCallbackEntry)(struct NtsHeader *object);
 typedef void (*NtsTaskEntry)(void *state);
 
+struct NtsValue;
+typedef void (*NtsPrimitiveEntry)(struct NtsHeader *, struct NtsValue *);
+typedef struct NtsPrimitiveMethods {
+  NtsPrimitiveEntry value_of;
+  NtsPrimitiveEntry to_string;
+  NtsPrinterEntry printer;
+  bool default_string;
+} NtsPrimitiveMethods;
+
+#define NTS_DESC_PRIMITIVE 1u
+
 typedef struct NtsDescriptor {
   uint32_t kind;
   uint32_t size;
@@ -407,7 +418,9 @@ typedef struct NtsDescriptor {
    * success. A raising printer records its original erased throw and returns
    * NULL. Forwarders preserve that pending state and never consume NULL;
    * the compiled language conversion boundary takes and throws it. */
-  NtsPrinterEntry to_string;
+  union {
+    NtsPrinterEntry to_string;
+  };
   /* What a function of this type is called: `f.name` where the type does not
    * settle it, and the name in a function's text. A string the compiler
    * writes beside the descriptor for every closure class and every class used
@@ -448,6 +461,9 @@ typedef struct NtsDescriptor {
    * backend; uncaught throws and unhandled rejections read this one projection.
    * It never invokes a getter or converts a non-string property. */
   uint32_t message_offset;
+  /* NTS_DESC_PRIMITIVE marks a descriptor followed by an ordinary hook
+   * table. The direct string printer keeps its usual slot. */
+  uint32_t flags;
   /* How this layout's foreign contents are given up -- the handles in its
    * erased slots, its foreign fields, a foreign array's elements -- each slot
    * cleared before its release runs, so a release that reaches back into this
@@ -465,6 +481,11 @@ typedef struct NtsDescriptor {
    * at a descriptor that holds foreign contents and names nothing. */
   void (*release_foreign)(struct NtsHeader *object);
 } NtsDescriptor;
+
+typedef struct NtsPrimitiveDescriptor {
+  NtsDescriptor base;
+  NtsPrimitiveMethods methods;
+} NtsPrimitiveDescriptor;
 
 /* What an array's slots hold.
  *
@@ -877,7 +898,11 @@ typedef enum NtsTag {
   NTS_TAG_HANDLE_HOST = 11,
   /* A `bigint`, in an owned immutable box. Above the handle block, so outside
    * the "object" band: `typeof` answers "bigint". */
-  NTS_TAG_BIGINT = 16
+  NTS_TAG_BIGINT = 16,
+  /* Internal pending failures, materialized as TypeError by the printer
+   * boundary before a program handler can observe them. */
+  NTS_TAG_OBJECT_PRIMITIVE_ERROR = 17,
+  NTS_TAG_SYMBOL_TEXT_ERROR = 18
 } NtsTag;
 
 /* Whether a tag is one of the handle block's, 8 to 15, and which family of
@@ -1288,6 +1313,8 @@ static inline bool nts_value_eq_boolean(NtsValue value, bool boolean) {
 bool nts_value_eq_string(NtsValue value, const NtsString *text);
 bool nts_value_eq_reference(NtsValue value, const NtsHeader *reference);
 bool nts_value_strict_eq(NtsValue a, NtsValue b);
+double nts_primitive_order(NtsValue a, NtsValue b);
+bool nts_primitive_equal(NtsValue a, NtsValue b);
 
 /* Claim and give up what an erased value holds.
  *
@@ -2196,6 +2223,7 @@ typedef struct NtsRegExpMatcher {
   NtsRegExpSearch search;
   uint32_t state_slots;
   uint32_t flags;
+  NtsString *text;
 } NtsRegExpMatcher;
 
 NTS_ALLOCATES NtsRegExp *nts_regexp_new(const NtsRegExpMatcher *matcher);
@@ -3856,6 +3884,14 @@ NtsString *nts_string_from_code_point_into(NtsHeader *into, double point);
  * string (`nts_string_refused`) of a printer whose text would pass the limit,
  * are forwarded for the compiled language conversion boundary to throw. */
 NtsString *nts_value_to_string(NtsValue value);
+NtsString *nts_value_to_implicit_string(NtsValue value);
+NtsString *nts_coercing_object_to_string(NtsHeader *object);
+
+/* Ordinary conversion with the default (0), number (1), or string (2) hint.
+ * The caller takes a pending throw before inspecting the owned result. An
+ * object result is the failure signal for the caller's TypeError. Bit 2
+ * requests only the first method, after a typed caller tried the other one. */
+NtsValue nts_to_primitive(NtsValue value, int32_t hint);
 /* A property key in a null/undefined access's TypeError. Primitives describe
  * themselves without running program code; long symbol descriptions use V8's
  * diagnostic abbreviation. Objects, functions and foreign values answer null

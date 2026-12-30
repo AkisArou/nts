@@ -27,6 +27,33 @@ export function numberCallback(): string {
   return [" 12 ", "0x10", "12x"].map(Number).join(",");
 }
 
+class NumberInput {
+  constructor(private readonly value: number) {}
+  valueOf(): number {
+    return this.value;
+  }
+  toString(): string {
+    return "7";
+  }
+}
+
+export function numberValueUsesTheNumberHint(n: number): number {
+  const convert = Number;
+  return convert(new NumberInput(n));
+}
+
+export function numberValueUsesTheNumberHintControl(n: number): number {
+  return Number(new NumberInput(n));
+}
+
+export function numberPrototypeReadsTheBoxedPayload(n: number): number {
+  return Number.prototype.valueOf.call(new Number(n));
+}
+
+export function numberPrototypeReadsTheBoxedPayloadControl(n: number): number {
+  return new Number(n).valueOf();
+}
+
 export function numberControl(): string {
   return [" 12 ", "0x10", "12x"].map(text => Number(text)).join(",");
 }

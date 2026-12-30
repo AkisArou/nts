@@ -230,7 +230,7 @@ const LLVM_ABI_QUERY: &str = "\ndefine i64 @descriptorSize() {\n\
     %offset = ptrtoint ptr %p to i64\n\
     ret i64 %offset\n}\n\
     define i64 @releaseForeignOffset() {\n\
-    %p = getelementptr %NtsDescriptor, ptr null, i32 0, i32 17\n\
+    %p = getelementptr %NtsDescriptor, ptr null, i32 0, i32 18\n\
     %offset = ptrtoint ptr %p to i64\n\
     ret i64 %offset\n}\n";
 

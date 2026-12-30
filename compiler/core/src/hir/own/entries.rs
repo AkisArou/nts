@@ -143,7 +143,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 /// | `interface_access native_views, materialized, receivers, by_field, by_selector, selectors` | Keep type/storage planning facts and indexes. |
 /// | `receiving, identity_projections` | Keep logical ABI/value relations; the entry still implements them. |
 /// | `guarded_dispatch, constructed_as, generators` | Body roles excluded by selection, asserted below. |
-/// | `layouts.methods, printed/printed_classes, foreign_classes` | Keep borrowed dispatch/printing/foreign targets. |
+/// | `layouts.methods, printed/printed_classes, primitive_descriptors, foreign_classes` | Keep borrowed dispatch/printing/foreign targets. |
 /// | `public_api/namespaces/functions, roots, opaque_signatures, optional_scalars` | Keep publication names and boundary contracts. |
 /// | `function_names, member_origins, uncompiled` | Keep observable source identities and refusal causes. |
 /// | `outlined` | Empty here: throw-only regions leave their functions after materialization, at the end of native preparation. |
@@ -183,6 +183,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         printed: _,
         printed_classes: _,
         error_message_owners: _,
+        primitive_descriptors: _,
         typed_signatures: _,
         function_names: _,
         raising_call_slot: _,

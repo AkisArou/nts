@@ -1052,6 +1052,11 @@ impl FuncBuilder<'_> {
                 self.layouts[self.layouts.len() - 1].clone(),
             ));
         }
+        if let Some(wrapper) = super::primitive_wrapper::Wrapper::of(ty) {
+            let layout = wrapper.layout(ty);
+            self.layouts.push(layout.clone());
+            return Ok(LayoutProgress::Ready(layout));
+        }
         let record =
             self.snapshot.types.get(ty.0 as usize).ok_or_else(|| {
                 self.unsupported(id, "an object type that is not in the snapshot")

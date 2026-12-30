@@ -71,7 +71,7 @@ fn optional_positions_preserve_the_unboxed_no_position_path() {
 }
 
 #[test]
-fn string_needle_admission_keeps_checked_casts_and_rejects_nullable_claims() {
+fn string_needle_conversion_preserves_nullable_payloads_and_checked_casts() {
     let config = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/programs/string-needle-claims/tsconfig.json");
     let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
@@ -80,17 +80,45 @@ fn string_needle_admission_keeps_checked_casts_and_rejects_nullable_claims() {
         .expect("the source typechecks");
     assert!(!snapshot.has_errors());
     let lowered = hir::lower::lower(&snapshot);
-    for name in ["produced", "literal", "checked"] {
+    for name in [
+        "produced",
+        "literal",
+        "checked",
+        "typed",
+        "widened",
+        "checkedNullable",
+    ] {
         assert!(
             lowered.program.funcs.iter().any(|f| f.name == name),
             "{name} lost admission: {:?}",
             lowered.program.uncompiled
         );
     }
-    for name in ["typed", "widened", "checkedNullable"] {
+    for name in ["typed", "widened"] {
+        let func = lowered
+            .program
+            .funcs
+            .iter()
+            .find(|f| f.name == name)
+            .expect("the export is present");
         assert!(
-            lowered.program.uncompiled.iter().any(|f| f.name == name),
-            "{name} bypassed nullable admission"
+            func.values.iter().any(|op| match &op.kind {
+                OpKind::Erase {
+                    absent: hir::Absent::Undefined,
+                    ..
+                } => true,
+                OpKind::ConstString(text) =>
+                    text == &nts_semantic_schema::JsText::from("undefined"),
+                _ => false,
+            }),
+            "{name} lost the undefined string needle"
+        );
+        assert!(
+            !func.values.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call { callee: Callee::External(helper), .. } if helper == "nts_assertion_failed"
+            )),
+            "{name} asserted a nullable needle before coercion"
         );
     }
 }

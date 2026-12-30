@@ -1160,6 +1160,12 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_coercing_object_to_string",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_collect_cycles",
         returns: "void",
         params: &[],
@@ -2636,6 +2642,18 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_primitive_equal",
+        returns: "i1",
+        params: &["[2 x i64]", "[2 x i64]"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_primitive_order",
+        returns: "double",
+        params: &["[2 x i64]", "[2 x i64]"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_process_start",
         returns: "void",
         params: &[],
@@ -3808,6 +3826,12 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_to_primitive",
+        returns: "[2 x i64]",
+        params: &["[2 x i64]", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_to_uint16_fn",
         returns: "i16",
         params: &["double"],
@@ -3925,6 +3949,12 @@ pub const SIGNATURES_ARM64_WINDOWS: &[Signature] = &[
         name: "nts_value_strict_eq",
         returns: "i1",
         params: &["[2 x i64]", "[2 x i64]"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_value_to_implicit_string",
+        returns: "ptr",
+        params: &["[2 x i64]"],
         attributes: &[],
     },
     Signature {

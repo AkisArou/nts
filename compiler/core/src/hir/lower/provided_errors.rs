@@ -552,7 +552,7 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let empty = self.push(OpKind::ConstString("".into()), text.clone(), origin.clone());
-        let spelled = self.printer_text(argument, erased)?;
+        let spelled = self.as_implicit_string_at(argument, argument, erased)?;
         self.mark_own_error_message(receiver, Some(is_undefined), &origin);
         self.lower_branching_value_at(
             argument,

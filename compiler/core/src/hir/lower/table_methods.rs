@@ -675,9 +675,7 @@ impl FuncBuilder<'_> {
     /// string constants and the table is filled in source order for the same
     /// reason an object literal is: an initializer may have effects.
     ///
-    /// A computed key -- `{ [name]: 1 }` -- is refused rather than lowered,
-    /// because the name is not the identifier it looks like and taking it as
-    /// one would build a table keyed by the *spelling* of a variable.
+    /// A computed string-record key is normalized before its initializer.
     pub(super) fn lower_table_literal(
         &mut self,
         id: NodeId,
@@ -790,12 +788,21 @@ impl FuncBuilder<'_> {
                 return Err(self.unsupported(children[0], "a computed name with no expression"));
             };
             let key = self.lower_expression(expression)?;
-            let key = self.erased_from(key, expression, origin);
-            let value = self.lower_expression(children[1])?;
+            let key = if property_keys::string_record_type(table) {
+                property_keys::literal_string_key(self, children[0], expression, key)?
+            } else {
+                self.erased_from(key, expression, origin)
+            };
+            let value = if entry == HirType::Erased {
+                self.lower_preserving_absence(children[1], &entry)?
+            } else {
+                self.lower_expression(children[1])?
+            };
             let value = self.erased_into(value, &entry, children[1], origin)?;
             return Ok((key, value));
         }
-        let (name, value) = self.property_parts(property, None)?;
+        let (name, value) =
+            self.property_parts(property, (entry == HirType::Erased).then_some(&entry))?;
         let name = name
             .public_name()
             .ok_or_else(|| self.unsupported(property, "a table property with a non-string key"))?
@@ -856,7 +863,7 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let key = self.erased(key, Absent::Impossible, &origin);
-        let read = property_keys::apply(self, id, value, key, property_keys::Action::Get);
+        let read = property_keys::apply(self, id, value, key, property_keys::Action::Get)?;
         claimed_reads::narrowed(self, id, read)
     }
 

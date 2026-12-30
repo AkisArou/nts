@@ -95,8 +95,15 @@ impl Call {
             return;
         }
         if node.starts_with("DeclRefExpr ") {
-            self.direct = node.contains(" Function ");
-            self.target = node.split('\'').nth(3).map(str::to_owned);
+            // A typedef adds a quoted canonical type before the declaration.
+            let mut fields = node.split('\'').skip(2);
+            let mut declaration = fields.next();
+            if declaration == Some(":") {
+                fields.next();
+                declaration = fields.next();
+            }
+            self.direct = declaration.is_some_and(|field| field.contains(" Function "));
+            self.target = fields.next().map(str::to_owned);
         } else if node.starts_with("MemberExpr ") {
             self.target = node.split_whitespace().rev().nth(1).map(|member| {
                 member

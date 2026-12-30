@@ -18,7 +18,8 @@ use graph::Graph;
 /// printer and synchronous pump hooks may enter language code.
 fn callback_raises(owner: &str, target: &str) -> Option<bool> {
     match (owner, target) {
-        ("nts_value_to_string", "to_string")
+        ("nts_print_value", "to_string")
+        | ("nts_to_primitive", "entry" | "printer")
         | ("nts_process_ticks_and_rejections" | "nts_task_run", "run")
         | ("nts_callback_call", "methods")
         | ("nts_node_timer_drain", "drain")
@@ -98,20 +99,26 @@ fn no_raise_contracts_cannot_reach_the_c_raise_producer() {
     );
     let key_description = "nts_access_key_description";
     assert!(graph.defined.contains(key_description));
-    let reaching_to_string = graph.reaching(
+    let reaching_conversion_hook = graph.reaching(
         graph
             .indirect
             .iter()
-            .filter(|(_, target)| target == "to_string")
+            .filter(|(owner, target)| {
+                matches!(
+                    (owner.as_str(), target.as_str()),
+                    ("nts_print_value", "to_string") | ("nts_to_primitive", "entry" | "printer")
+                )
+            })
             .map(|(owner, _)| owner.as_str()),
     );
     assert!(
-        reaching_to_string.contains("nts_value_to_string"),
-        "generic conversion must still reach a to_string callback"
+        reaching_conversion_hook.contains("nts_value_to_string")
+            && reaching_conversion_hook.contains("nts_to_primitive"),
+        "generic conversions must still reach their descriptor callbacks"
     );
     assert!(
-        !reaching_to_string.contains(key_description),
-        "{key_description} reaches a to_string callback"
+        !reaching_conversion_hook.contains(key_description),
+        "{key_description} reaches a descriptor conversion callback"
     );
 
     let mut roots = vec!["nts_raise"];

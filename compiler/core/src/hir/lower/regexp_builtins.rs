@@ -128,9 +128,7 @@ impl FuncBuilder<'_> {
             );
         };
         let input = self.lower_expression(*argument)?;
-        let input = self.proven_string(*argument, input).ok_or_else(|| {
-            self.unsupported(*argument, "`RegExp.prototype.test` argument coercion")
-        })?;
+        let input = self.as_implicit_string_at(id, *argument, input)?;
         let origin = self.origin(id);
         Ok(self.call_runtime(
             "nts_regexp_test",

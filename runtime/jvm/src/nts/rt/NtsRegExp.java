@@ -1,13 +1,16 @@
+// Generated from a member-templates source by generate-members.ts. Do not edit.
 package nts.rt;
 
 /** A literal evaluation owns its index and shares its generated matcher. */
-public final class NtsRegExp {
+public final class NtsRegExp implements NtsPrintable {
     /** One immutable descriptor per source pattern and flags. */
     public abstract static class Matcher {
         private final boolean updatesIndex;
+        private final String text;
 
-        protected Matcher(boolean updatesIndex) {
+        protected Matcher(boolean updatesIndex, String text) {
             this.updatesIndex = updatesIndex;
+            this.text = text;
         }
 
         /** Return the UTF-16 end of the first match, or -1. */
@@ -23,6 +26,11 @@ public final class NtsRegExp {
 
     public static NtsRegExp literal(Matcher matcher) {
         return new NtsRegExp(matcher);
+    }
+
+    @Override
+    public String ¢nts$print() {
+        return matcher.text;
     }
 
     public static double lastIndex(NtsRegExp regexp) {

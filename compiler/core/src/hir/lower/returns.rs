@@ -996,7 +996,9 @@ impl FuncBuilder<'_> {
             .filter(|node| self.kind_of(*node) == Some(syntax::ARRAY_LITERAL_EXPRESSION));
         let outer = std::mem::replace(&mut self.returned_literal, literal);
         let value = match (expression, &want) {
-            (Some(expression), Some(want)) => self.lower_expecting(expression, want).map(Some),
+            (Some(expression), Some(want)) => {
+                self.lower_preserving_absence(expression, want).map(Some)
+            }
             (Some(expression), None) => self.lower_expression(expression).map(Some),
             (None, _) => Ok(None),
         };

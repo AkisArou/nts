@@ -147,7 +147,7 @@ impl FuncBuilder<'_> {
             source,
             erased_key,
             super::property_keys::Action::Get,
-        );
+        )?;
         let next = self.new_block();
         self.assign_record_entry(id, target, layout, (key, value), fields, next)?;
         self.switch_to(next);

@@ -544,6 +544,26 @@ impl FuncBuilder<'_> {
         name: &str,
         arguments: &[NodeId],
     ) -> Option<Result<ValueId, Diagnostic>> {
+        if name == "Object"
+            && let [source] = arguments
+        {
+            use super::primitive_wrapper::Wrapper;
+            let wrapper = match self.type_of(*source) {
+                Some(HirType::Float { .. } | HirType::Int { .. }) => Some(Wrapper::Number),
+                Some(HirType::Bool) => Some(Wrapper::Boolean),
+                Some(HirType::Managed(ManagedType::String))
+                    if self
+                        .absences_of(self.through_assertions(*source))
+                        .is_some_and(|absent| absent.is_empty()) =>
+                {
+                    Some(Wrapper::String)
+                }
+                _ => None,
+            };
+            if let Some(wrapper) = wrapper {
+                return Some(self.lower_primitive_wrapper(id, wrapper));
+            }
+        }
         let primitive = primitive_builtin(name);
         // The globals convert their argument; the Number predicates do not.
         // Carry that semantic owner through intrinsic selection rather than
@@ -619,75 +639,60 @@ impl FuncBuilder<'_> {
         if primitive == Some(PrimitiveBuiltin::Symbol) {
             return Some(self.lower_symbol_new(id, arguments));
         }
-        let [argument] = arguments else {
-            return None;
-        };
-        // `String(x)` is `ToString`, which is what `s + n` already needs. For a
-        // number only -- `String(unknown)` is a general renderer and
-        // `String({})` walks a prototype chain.
-        if primitive == Some(PrimitiveBuiltin::String) {
-            return Some(self.lower_string_conversion(*argument));
-        }
-        // `Boolean(x)` is `ToBoolean`, and `ToBoolean` is the test `if (x)`
-        // already performs -- so it is that operation rather than a conversion
-        // of its own, and it inherits whatever the truthiness rule already
-        // knows about each representation. Nineteen sites in the profile, every
-        // one of them turning an optional or an erased value into a flag to
-        // store.
-        if primitive == Some(PrimitiveBuiltin::Boolean) {
-            // `ToBoolean` takes any value, so `Boolean(null)` is an erased
-            // absence, exactly as `String(null)` is.
-            let value = match self.lower_expecting(*argument, &HirType::Erased) {
-                Ok(value) => value,
-                Err(problem) => return Some(Err(problem)),
-            };
-            return Some(Ok(self.truthy(id, value)));
-        }
-        // `Number(x)`, the mirror of it and a much smaller job: the identity on
-        // a number, and `ToNumber` on a boolean, which the specification gives
-        // as 1 and 0. On a string it is a parse -- the same parse `parseFloat`
-        // needs, and neither exists yet -- and on anything else it is `valueOf`
-        // off a prototype chain.
-        if primitive == Some(PrimitiveBuiltin::Number) {
-            let value = match self.lower_expression(*argument) {
-                Ok(value) => value,
-                Err(problem) => return Some(Err(problem)),
-            };
-            return Some(self.coerce_explicit_number(id, *argument, value));
-        }
+        let primitive = primitive?;
+        Some(self.lower_primitive_function(id, primitive, arguments))
+    }
 
-        // `BigInt(x)`, the mirror of `Number(x)` and not quite its twin.
-        //
-        // The identity on a bigint, and `0n`/`1n` on a boolean, both of which a
-        // C cast already is. On a *number* it is a conversion with a
-        // precondition: the specification throws a `RangeError` when the value
-        // is not an integer, so `BigInt(1.5)` is not `1n` and a cast would be a
-        // wrong answer rather than a lossy one (`bigint_of_a_number`).
-        //
-        // On a string it is a parse, which `parseInt` would need too and
-        // neither has; on anything else it is `valueOf` off a prototype chain.
-        // Both are refused by name -- 22 sites in the node profile said only
-        // "a builtin this compiler does not provide" before this existed.
-        if primitive == Some(PrimitiveBuiltin::BigInt) {
-            let value = match self.lower_expression(*argument) {
-                Ok(value) => value,
-                Err(problem) => return Some(Err(problem)),
+    fn lower_primitive_function(
+        &mut self,
+        id: NodeId,
+        primitive: PrimitiveBuiltin,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let values = arguments
+            .iter()
+            .map(|&argument| self.lower_expecting(argument, &HirType::Erased))
+            .collect::<Result<Vec<_>, _>>()?;
+        let origin = self.origin(id);
+        let Some((source, value)) = arguments.first().copied().zip(values.first().copied()) else {
+            let (literal, ty) = match primitive {
+                PrimitiveBuiltin::Number => (OpKind::ConstFloat(0.0), HirType::NUMBER),
+                PrimitiveBuiltin::String => (
+                    OpKind::ConstString("".into()),
+                    HirType::Managed(ManagedType::String),
+                ),
+                PrimitiveBuiltin::Boolean => (OpKind::ConstBool(false), HirType::Bool),
+                PrimitiveBuiltin::BigInt | PrimitiveBuiltin::Symbol => {
+                    return Err(self.unsupported(id, "a primitive constructor with no argument"));
+                }
             };
-            let origin = self.origin(id);
-            return Some(match self.values[value.0 as usize].ty {
-                HirType::BigInt => Ok(value),
-                HirType::Bool => Ok(self.push(OpKind::Convert(value), HirType::BigInt, origin)),
-                HirType::Float { .. } => self.bigint_of_a_number(id, value),
-                HirType::Int { .. } => Ok(self.runtime_call(
-                    "nts_bigint_from_number",
-                    vec![value],
-                    HirType::BigInt,
-                    origin,
-                )),
-                _ => Err(self.unsupported(id, "a conversion to bigint from this type")),
-            });
+            return Ok(self.push(literal, ty, origin));
+        };
+        match primitive {
+            PrimitiveBuiltin::String => self.lower_string_conversion(id, source, value),
+            PrimitiveBuiltin::Boolean => Ok(self.truthy(id, value)),
+            PrimitiveBuiltin::Number => self.coerce_explicit_number(id, source, value),
+            PrimitiveBuiltin::BigInt => {
+                let value = self.convert_to_primitive(
+                    id,
+                    source,
+                    value,
+                    super::primitive_conversion::PrimitiveHint::Number,
+                )?;
+                match self.values[value.0 as usize].ty {
+                    HirType::BigInt => Ok(value),
+                    HirType::Bool => Ok(self.push(OpKind::Convert(value), HirType::BigInt, origin)),
+                    HirType::Float { .. } | HirType::Int { .. } => {
+                        let value = self.coerce(value, &HirType::NUMBER, source)?;
+                        self.bigint_of_a_number(id, value)
+                    }
+                    _ => {
+                        Err(self.unsupported(id, "a conversion to bigint from this primitive type"))
+                    }
+                }
+            }
+            PrimitiveBuiltin::Symbol => unreachable!("Symbol has its own argument contract"),
         }
-        None
     }
 
     /// `BigInt(value)` of a number: the `RangeError` node throws where it is not
@@ -816,9 +821,8 @@ impl FuncBuilder<'_> {
             // (`Math/max/Math.max_each-element-coerced.js`), and
             // `outcomes/math-max-converts-every-argument` is the record.
             //
-            // The builtin argument catalog now guards primitive ToNumber here.
-            // It throws for Symbol/BigInt, and objects stop by name until their
-            // ToPrimitive conversion is available.
+            // The builtin argument contract converts each object with the
+            // number hint, then applies ToNumber to the resulting primitive.
             (Intrinsic::Binary(op @ (BinOp::Min | BinOp::Max)), args) => {
                 let mut folded: Option<ValueId> = None;
                 for operand in self.builtin_arguments(id, builtin, args)? {

@@ -653,9 +653,7 @@ pub fn emit_planned_for_census<'p>(
             format!("NTS_STRING_LIMIT_IS({});", program.string_limit.units()),
         );
     }
-    for line in regexp::emit(&regexps).lines() {
-        writer.line(&origin, line);
-    }
+    let regexp_text = regexp::emit(&regexps, &literals);
     if let Some(census) = census {
         writer.line(
             &origin,
@@ -764,6 +762,9 @@ pub fn emit_planned_for_census<'p>(
         &literals.definitions(&kept),
         (program.product, uses_runtime_helper),
     );
+    for line in regexp_text.lines() {
+        writer.line(&origin, line);
+    }
     writer.append(data);
     let mut published_values = rustc_hash::FxHashMap::default();
     if let Err(diagnostic) = emit_globals(

@@ -88,7 +88,7 @@ impl FuncBuilder<'_> {
                     };
                     let value = self.lower_expression(*expression)?;
                     self.record_cut_native_primitive(*expression, *expression, value);
-                    let value = self.as_implicit_string(*expression, value)?;
+                    let value = self.as_implicit_string_at(part, *expression, value)?;
                     result = Some(self.checked_join(part, result, value)?);
 
                     let literal_text = self.node(*literal).text.clone().unwrap_or_default();
@@ -127,37 +127,15 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn implicit_printer_callees(&self, node: NodeId) -> Vec<NodeId> {
-        self.printers
-            .at(node)
-            .iter()
-            .filter_map(|at| {
-                let target = &self.printers.targets[*at];
+        [&self.printers, &self.value_of]
+            .into_iter()
+            .flat_map(|plan| plan.at(node).iter().map(|at| &plan.targets[*at]))
+            .filter_map(|target| {
                 self.throwing
                     .contains(&target.symbol)
                     .then_some(target.declaration)
             })
             .collect()
-    }
-
-    /// Refuse the text of an object whose `toString` is a function value in a
-    /// field: node calls it, and the descriptor names no such function.
-    fn require_a_printer(&mut self, from: NodeId, ty: TypeId) -> Result<(), Diagnostic> {
-        if !self.hierarchy.faces.contains(&ty)
-            && matches!(
-                self.printers.class_target(ty),
-                printed::ClassTarget::Default
-            )
-            && self
-                .layout_of(from, ty)
-                .is_ok_and(|layout| printed::holds_its_to_string(&layout))
-        {
-            return Err(self.unsupported(
-                from,
-                "the text of an object whose `toString` is held in a field, which is called \
-                 implicitly",
-            ));
-        }
-        Ok(())
     }
 
     /// A descriptor callback returns NULL with the original payload pending,
@@ -171,6 +149,22 @@ impl FuncBuilder<'_> {
         from: NodeId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
+        if self.is_primitive_answer(value) || self.proven_primitive_operand(from, value) {
+            let origin = self.origin(from);
+            let text = HirType::Managed(ManagedType::String);
+            return Ok(self.runtime_call("nts_value_to_string", vec![value], text, origin));
+        }
+        self.erased_text(from, from, value, false)
+    }
+
+    fn erased_text(
+        &mut self,
+        site: NodeId,
+        from: NodeId,
+        value: ValueId,
+        implicit: bool,
+    ) -> Result<ValueId, Diagnostic> {
+        self.check_descriptor_conversion(from, super::primitive_conversion::PrimitiveHint::String)?;
         let mut represented = value;
         let mut claimed = false;
         while let OpKind::Erase { value: inner, .. } = self.values[represented.0 as usize].kind {
@@ -185,7 +179,6 @@ impl FuncBuilder<'_> {
         }
         if let HirType::Managed(ManagedType::Object(ty)) = self.values[represented.0 as usize].ty {
             self.require_ordinary_primitive_conversion(from, ty)?;
-            self.require_a_printer(from, ty)?;
         }
         let candidates = if claimed {
             self.printers.for_erased()
@@ -193,7 +186,21 @@ impl FuncBuilder<'_> {
             self.printers
                 .for_conversion(self, from, &self.values[represented.0 as usize].ty)
         };
-        let text = self.printing_call(from, ("nts_value_to_string", vec![value]), &candidates)?;
+        let helper = if implicit {
+            "nts_value_to_implicit_string"
+        } else {
+            "nts_value_to_string"
+        };
+        let origin = self.origin(from);
+        let text = self.runtime_call(
+            helper,
+            vec![value],
+            HirType::Managed(ManagedType::String),
+            origin.clone(),
+        );
+        let entries =
+            (!implicit).then(|| self.printers.raising_entries(&candidates, self.throwing));
+        self.implicit_print_raise_test(site, &origin, entries, text)?;
         // A printer that builds its text (an error's `name: message`) answers
         // the refused string past the limit, and the runtime forwards it here
         // unread, so the conversion throws as node's printer would. A
@@ -220,7 +227,16 @@ impl FuncBuilder<'_> {
         receiver: ValueId,
         ty: TypeId,
     ) -> Result<ValueId, Diagnostic> {
-        self.require_a_printer(source, ty)?;
+        if !self.hierarchy.faces.contains(&ty)
+            && self
+                .layout_of(source, ty)
+                .is_ok_and(|layout| printed::holds_its_to_string(&layout))
+        {
+            return Err(self.unsupported(
+                source,
+                "a call of `toString` on an Error whose printer is held in a field",
+            ));
+        }
         let origin = self.origin(source);
         let erased = self.erased(receiver, Absent::Impossible, &origin);
         let candidates =
@@ -284,45 +300,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::String),
             origin.clone(),
         );
-        if !entries.is_empty() {
-            let flag_type = HirType::Int {
-                bits: 32,
-                signed: true,
-            };
-            let flag =
-                self.runtime_call("nts_raising", Vec::new(), flag_type.clone(), origin.clone());
-            self.arrivals.pending_printer_checks.push(printed::Check {
-                function: String::new(),
-                flag,
-                entries,
-            });
-            let zero = self.push(OpKind::ConstInt(0), flag_type, origin.clone());
-            let raised = self.push(
-                OpKind::Binary {
-                    op: BinOp::Ne,
-                    lhs: flag,
-                    rhs: zero,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
-            let took = self.new_block();
-            let carry_on = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: raised,
-                then_target: took,
-                then_args: Vec::new(),
-                else_target: carry_on,
-                else_args: Vec::new(),
-            });
-            self.switch_to(took);
-            self.lower_arm(|this| {
-                let thrown =
-                    this.runtime_call("nts_raise_take", Vec::new(), HirType::Erased, origin);
-                this.throw_erased(from, thrown)
-            })?;
-            self.switch_to(carry_on);
-        }
+        self.implicit_print_raise_test(from, &origin, Some(entries), text)?;
         Ok(text)
     }
 
@@ -332,7 +310,7 @@ impl FuncBuilder<'_> {
     /// printer it reaches may throw. Lowering owns that conversion and its
     /// exception wiring; a proved claim's narrow conversion is a fold of it
     /// (`hir::claims`).
-    fn claim_as_erased(&mut self, from: NodeId, value: ValueId) -> ValueId {
+    pub(super) fn claim_as_erased(&mut self, from: NodeId, value: ValueId) -> ValueId {
         if !crate::hir::claims::is_claim(&self.values[value.0 as usize].kind) {
             return value;
         }
@@ -348,19 +326,110 @@ impl FuncBuilder<'_> {
         )
     }
 
-    /// `ToString` where the language converts implicitly: a template's
-    /// substitution and `+` with a string. It is `String(value)` except for a
-    /// symbol, which only `String` spells and which throws a `TypeError`
-    /// here (ECMA-262 7.1.17). A typed symbol never reaches this, since the
-    /// checker refuses it; an erased value is tested.
-    pub(super) fn as_implicit_string(
+    fn has_direct_string_printer(&mut self, from: NodeId, value: ValueId) -> bool {
+        let ty = match self.values[value.0 as usize].ty {
+            HirType::Managed(ManagedType::Array(_)) => return true,
+            HirType::Managed(ManagedType::Object(ty)) => ty,
+            _ => return false,
+        };
+        if self
+            .layout_of(from, ty)
+            .is_ok_and(|layout| printed::holds_its_to_string(&layout))
+        {
+            return false;
+        }
+        match self.printers.class_target(ty) {
+            printed::ClassTarget::Default | printed::ClassTarget::Unavailable => true,
+            printed::ClassTarget::SetterOnly => false,
+            printed::ClassTarget::Method(target) => {
+                !target.getter
+                    && self.parameters_declared_by(target.declaration).is_empty()
+                    && self.member_returns(ty, &super::MemberKey::named("toString").key)
+                        == Some(HirType::Managed(ManagedType::String))
+            }
+        }
+    }
+
+    pub(super) fn as_implicit_string_at(
+        &mut self,
+        site: NodeId,
+        from: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let checked = &self.values[value.0 as usize];
+        if checked.ty == HirType::Managed(ManagedType::String)
+            && !crate::hir::claims::is_claim(&checked.kind)
+        {
+            self.record_cut_conversion(site, from, value);
+            return self.as_string(from, value);
+        }
+        let value = self.claim_as_erased(from, value);
+        if self.has_direct_string_printer(from, value) {
+            let erased = self.coerce_from(value, &HirType::Erased, site, from)?;
+            return self.erased_text(site, from, erased, false);
+        }
+        if self.values[value.0 as usize].ty == HirType::Erased
+            && !self.is_primitive_answer(value)
+            && !self.proven_primitive_operand(from, value)
+        {
+            return self.erased_text(site, from, value, true);
+        }
+        let value = self.convert_to_primitive(
+            site,
+            from,
+            value,
+            super::primitive_conversion::PrimitiveHint::String,
+        )?;
+        self.primitive_implicit_string(from, value)
+    }
+
+    pub(super) fn optional_string_argument(
+        &mut self,
+        site: NodeId,
+        source: NodeId,
+        value: ValueId,
+        absent: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        if matches!(self.values[value.0 as usize].kind, OpKind::ConstUndefined) {
+            return Ok(absent);
+        }
+        let Some(undefined) = self.builtin_argument_maybe_undefined(site, source, value)? else {
+            return self.as_implicit_string_at(site, source, value);
+        };
+        let present = self.new_block();
+        let done = self.new_block();
+        let ty = HirType::Managed(ManagedType::String);
+        let result = self.push_block_param(done, ty, self.origin(site));
+        self.terminate(Terminator::Branch {
+            cond: undefined,
+            then_target: done,
+            then_args: vec![absent],
+            else_target: present,
+            else_args: Vec::new(),
+        });
+        self.switch_to(present);
+        let text = self.as_implicit_string_at(site, source, value)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![text],
+        });
+        self.switch_to(done);
+        Ok(result)
+    }
+
+    pub(super) fn primitive_implicit_string(
         &mut self,
         from: NodeId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        let value = self.claim_as_erased(from, value);
-        if self.values[value.0 as usize].ty == HirType::Erased {
-            self.throw_if_symbol(from, value)?;
+        match self.values[value.0 as usize].ty {
+            HirType::Erased => self.throw_if_symbol(from, value)?,
+            HirType::Managed(ManagedType::Symbol) => {
+                self.throw_provided_error(from, "TypeError", SYMBOL_TO_STRING)?;
+                let unreachable = self.new_block();
+                self.switch_to(unreachable);
+            }
+            _ => {}
         }
         self.as_string(from, value)
     }
@@ -410,15 +479,52 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    /// String conversion of a source operand may reach authored hooks even
-    /// when its lowered representation selects a primitive formatter.
-    pub(super) fn lower_string_conversion(&mut self, from: NodeId) -> Result<ValueId, Diagnostic> {
-        // `ToString` takes any value, so an absence handed to it (`String(null)`,
-        // `` `${undefined}` ``, the `null` in `"b" * null`) is the erased value
-        // whose tag says which it was, not a refusal.
-        let value = self.lower_expecting(from, &HirType::Erased)?;
-        self.record_cut_native_primitive(from, from, value);
-        self.as_string(from, value)
+    /// String(x) permits a direct Symbol operand. An object crosses the
+    /// string-hint conversion first and its result is subject to `ToString`.
+    pub(super) fn lower_string_conversion(
+        &mut self,
+        site: NodeId,
+        from: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.record_cut_native_primitive(site, from, value);
+        let value = self.claim_as_erased(from, value);
+        if self.values[value.0 as usize].ty == HirType::Managed(ManagedType::String) {
+            return self.as_string(from, value);
+        }
+        if matches!(
+            self.values[value.0 as usize].ty,
+            HirType::Managed(ManagedType::Symbol)
+        ) {
+            let value = self.convert_to_primitive(
+                site,
+                from,
+                value,
+                super::primitive_conversion::PrimitiveHint::String,
+            )?;
+            return self.as_string(from, value);
+        }
+        if self.has_direct_string_printer(from, value) {
+            let erased = self.coerce_from(value, &HirType::Erased, site, from)?;
+            return self.erased_text(site, from, erased, false);
+        }
+        if self.values[value.0 as usize].ty != HirType::Erased {
+            let primitive = self.convert_to_primitive(
+                site,
+                from,
+                value,
+                super::primitive_conversion::PrimitiveHint::String,
+            )?;
+            return if primitive == value {
+                self.as_string(from, value)
+            } else {
+                self.primitive_implicit_string(from, primitive)
+            };
+        }
+        if self.is_primitive_answer(value) || self.proven_primitive_operand(from, value) {
+            return self.as_string(from, value);
+        }
+        self.erased_text(site, from, value, false)
     }
 
     pub(super) fn as_string(
@@ -555,11 +661,10 @@ impl FuncBuilder<'_> {
     /// Whether a typed object converts to a string through its descriptor, as
     /// an erased one does: every object but those the type proves the runtime
     /// would refuse, which are refused here instead -- a `Date`, whose text
-    /// depends on the time zone, a `RegExp`, which has no descriptor printer,
-    /// and a tuple, which is laid out as a record.
+    /// depends on the time zone, and a tuple, which is laid out as a record.
     fn prints_off_its_descriptor(&self, value: ValueId) -> bool {
         match &self.values[value.0 as usize].ty {
-            HirType::Managed(ManagedType::Date | ManagedType::RegExp) => false,
+            HirType::Managed(ManagedType::Date) => false,
             HirType::Managed(ManagedType::Object(ty)) => !matches!(
                 self.snapshot
                     .types
@@ -776,6 +881,115 @@ impl FuncBuilder<'_> {
         )))
     }
 
+    fn coerce_pad_fill(
+        &mut self,
+        id: NodeId,
+        arguments: &[NodeId],
+        args: &mut [ValueId],
+    ) -> Result<(), Diagnostic> {
+        let (Some(&source), &[receiver, width, value, ..]) = (arguments.get(1), &*args) else {
+            return Ok(());
+        };
+        if matches!(self.values[value.0 as usize].kind, OpKind::ConstString(_)) {
+            return Ok(());
+        }
+        if let Some(text) = self.proven_string(source, value) {
+            args[2] = text;
+            return Ok(());
+        }
+        let origin = self.origin(id);
+        let text = HirType::Managed(ManagedType::String);
+        let fallback = self.push(
+            OpKind::ConstString(" ".into()),
+            text.clone(),
+            origin.clone(),
+        );
+        let width = self.coerce(width, &HirType::NUMBER, id)?;
+        let target = self.push(
+            OpKind::Unary {
+                op: UnOp::Floor,
+                operand: width,
+            },
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let length = self.push(OpKind::Length(receiver), HirType::NUMBER, origin.clone());
+        let needs_fill = self.push(
+            OpKind::Binary {
+                op: BinOp::Gt,
+                lhs: target,
+                rhs: length,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        let convert = self.new_block();
+        let done = self.new_block();
+        let fill = self.push_block_param(done, text, origin);
+        self.terminate(Terminator::Branch {
+            cond: needs_fill,
+            then_target: convert,
+            then_args: Vec::new(),
+            else_target: done,
+            else_args: vec![fallback],
+        });
+        self.switch_to(convert);
+        let converted = self.optional_string_argument(id, source, value, fallback)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![converted],
+        });
+        self.switch_to(done);
+        args[2] = fill;
+        Ok(())
+    }
+
+    fn coerce_replacement_text(
+        &mut self,
+        id: NodeId,
+        arguments: &[NodeId],
+        args: &mut [ValueId],
+    ) -> Result<(), Diagnostic> {
+        for (index, (&source, value)) in arguments
+            .iter()
+            .zip(args.iter_mut().skip(1))
+            .take(2)
+            .enumerate()
+        {
+            if let Some(text) = self.proven_string(source, *value) {
+                *value = text;
+                continue;
+            }
+            *value = self.claim_as_erased(source, *value);
+            let origin = self.origin(id);
+            if index == 0 {
+                match self.values[value.0 as usize].ty {
+                    HirType::Managed(ManagedType::RegExp) => {
+                        return Err(self.unsupported(source, "a RegExp replacement pattern"));
+                    }
+                    HirType::Erased => {
+                        let regex = self.call_runtime(
+                            "nts_is_regexp",
+                            vec![*value],
+                            HirType::Bool,
+                            &origin,
+                        );
+                        self.stop_when(id, regex, "a RegExp replacement pattern");
+                    }
+                    _ => {}
+                }
+            } else {
+                let erased = self.coerce(*value, &HirType::Erased, source)?;
+                let tag = self.primitive_tag(id, erased);
+                let callback =
+                    self.compare_tag(tag, BinOp::Eq, crate::hir::tags::FUNCTION, &origin);
+                self.stop_when(id, callback, "a replacement callback");
+            }
+            *value = self.as_implicit_string_at(id, source, *value)?;
+        }
+        Ok(())
+    }
+
     /// **Every argument that is not a number is a `const NtsString *`.** The
     /// helpers `lower_string_method` calls take strings and numbers only; the
     /// numeric positions are the catalog's (`numeric_arguments::contract`),
@@ -940,19 +1154,16 @@ impl FuncBuilder<'_> {
         self.lower_method_arguments(id, (MethodsOf::String, name.as_str()), arguments, &mut args)?;
         let origin = self.origin(id);
         self.stringify_absent_constants(&name, &mut args, &origin);
-        // Before the folds, which build their own calls from these arguments:
-        // `"a".concat(o, "b")` with `o: any` reached `nts_concat` unchecked.
-        self.require_string_arguments(id, &name, &args)?;
-
         if helper == "nts_concat" {
-            // Argument expressions have all run. Each future ToString conversion
-            // belongs in this loop, immediately before appending that argument.
-            let mut result = receiver;
-            for &value in &args[1..] {
-                result = self.checked_concat(id, result, value)?;
-            }
-            return Ok(result);
+            return self.concatenate_arguments(id, receiver, arguments, &args[1..]);
         }
+        if matches!(name.as_str(), "replace" | "replaceAll") {
+            self.coerce_replacement_text(id, arguments, &mut args)?;
+        }
+        if matches!(name.as_str(), "padStart" | "padEnd") {
+            self.coerce_pad_fill(id, arguments, &mut args)?;
+        }
+        self.require_string_arguments(id, &name, &args)?;
 
         self.fill_string_arguments((id, name.as_str()), helper, arity, &mut args, &origin)?;
 
@@ -1012,6 +1223,20 @@ impl FuncBuilder<'_> {
             ty,
             origin,
         ))
+    }
+
+    fn concatenate_arguments(
+        &mut self,
+        site: NodeId,
+        mut result: ValueId,
+        sources: &[NodeId],
+        values: &[ValueId],
+    ) -> Result<ValueId, Diagnostic> {
+        for (&source, &value) in sources.iter().zip(values) {
+            let text = self.as_implicit_string_at(site, source, value)?;
+            result = self.checked_concat(site, result, text)?;
+        }
+        Ok(result)
     }
 
     /// A code point, or `undefined` where the helper answered NaN.

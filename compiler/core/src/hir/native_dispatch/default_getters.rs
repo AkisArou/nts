@@ -93,6 +93,7 @@ fn referenced_outside_tables(program: &Program) -> FxHashSet<&str> {
             .flat_map(|(_, properties)| properties.iter().map(|(_, name)| name.as_str())),
     );
     names.extend(program.printing_functions());
+    names.extend(program.primitive_functions());
     for func in &program.funcs {
         for op in &func.values {
             match &op.kind {

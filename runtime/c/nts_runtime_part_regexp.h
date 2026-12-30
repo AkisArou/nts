@@ -45,10 +45,16 @@ struct NtsRegExpScratch {
   size_t undo_capacity;
 };
 
+static NtsString *nts_regexp_text(NtsHeader *object) {
+  NtsString *text = ((NtsRegExp *)object)->matcher->text;
+  return text->length > NTS_STRING_LIMIT ? NTS_REFUSED_STRING : text;
+}
+
 static const NtsDescriptor nts_desc_regexp = {
     .kind = NTS_KIND_OBJECT,
     .size = (uint32_t)sizeof(NtsRegExp),
     .name = "RegExp",
+    .to_string = nts_regexp_text,
     .element = NTS_ARRAY_UNKNOWN,
 };
 

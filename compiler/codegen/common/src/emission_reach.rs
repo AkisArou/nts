@@ -101,6 +101,7 @@ struct Walk {
     layouts: FxHashSet<usize>,
     static_closures: FxHashSet<usize>,
     pending: Vec<usize>,
+    converts: bool,
 }
 
 impl Walk {
@@ -128,6 +129,19 @@ fn walk<'p>(
             walk.reach(at);
         }
     };
+    let conversions = |walk: &mut Walk, class| {
+        let Some(at) = layouts.of_class(class) else {
+            return;
+        };
+        let layout = &program.layouts[at];
+        if let Some(methods) =
+            program.primitive_methods(layout, identities.at(layout).distinct_for(class))
+        {
+            for name in methods.entries() {
+                follow(walk, name);
+            }
+        }
+    };
     let describe = |walk: &mut Walk, class| {
         if !walk.classes.insert(class) {
             return;
@@ -140,6 +154,9 @@ fn walk<'p>(
             for name in projection.row_targets(layout) {
                 follow(walk, name);
             }
+        }
+        if walk.converts {
+            conversions(walk, class);
         }
         // A shape and a source class sharing it can print differently. Each
         // descriptor names the printer for the identity it represents.
@@ -165,6 +182,13 @@ fn walk<'p>(
         for value in func.blocks.iter().flat_map(|block| &block.ops) {
             let op = func.value(*value);
             reachable::symbol_edges(&op.kind, |name, _| follow(&mut walk, name));
+            if !walk.converts && reachable::converts_through_a_descriptor(&op.kind) {
+                walk.converts = true;
+                let reached: Vec<_> = walk.classes.iter().copied().collect();
+                for class in reached {
+                    conversions(&mut walk, class);
+                }
+            }
             if let OpKind::Suspend { resume, .. } = &op.kind {
                 follow(&mut walk, resume);
             }

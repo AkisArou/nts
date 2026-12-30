@@ -515,7 +515,7 @@ fn replace(
 
     taking.pass_to_joins(func, &ends, &joins);
     substitute_all(func, &read);
-    drop_trivial(func, &joins);
+    drop_trivial(func, joins.values().flatten().copied().collect());
 }
 
 /// What one replacement carries through its steps.
@@ -621,7 +621,7 @@ impl Taking<'_> {
     fn held(func: &mut Func, kept: &mut Vec<ValueId>, value: ValueId) -> ValueId {
         let mut op = func.values[value.0 as usize].clone();
         let OpKind::Unerase {
-            licence: licence @ super::Licence::CollectionClaim,
+            licence: licence @ super::Licence::RepresentationClaim,
             ..
         } = &mut op.kind
         else {
@@ -739,10 +739,9 @@ fn substitute_all(func: &mut Func, map: &FxHashMap<ValueId, ValueId>) {
     }
 }
 
-/// Remove the parameters this added that receive one value besides
-/// themselves, until none is left.
-fn drop_trivial(func: &mut Func, joins: &FxHashMap<BlockId, Vec<ValueId>>) {
-    let mut ours: FxHashSet<ValueId> = joins.values().flatten().copied().collect();
+/// Remove selected parameters that receive one value besides themselves.
+pub(super) fn drop_trivial(func: &mut Func, mut ours: FxHashSet<ValueId>) -> usize {
+    let mut removed = 0;
     loop {
         let mut found: Option<(BlockId, usize, ValueId, ValueId)> = None;
         'search: for (at, block) in func.blocks.iter().enumerate() {
@@ -770,9 +769,10 @@ fn drop_trivial(func: &mut Func, joins: &FxHashMap<BlockId, Vec<ValueId>>) {
             }
         }
         let Some((block, index, param, value)) = found else {
-            return;
+            return removed;
         };
         ours.remove(&param);
+        removed += 1;
         remove_param(func, block, index);
         let mut map = FxHashMap::default();
         map.insert(param, value);

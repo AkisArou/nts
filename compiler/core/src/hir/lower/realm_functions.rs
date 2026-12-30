@@ -2,6 +2,8 @@
 
 use super::numeric_arguments::{I32, Undefined, is_tag};
 use super::numeric_builtins::NumberFormat;
+use super::primitive_conversion::{NumberHint, PrimitiveHint};
+use super::primitive_wrapper::Wrapper;
 use super::{
     BinOp, ClassTest, ClosureInfo, ClosureSource, Diagnostic, Facts, Func, FuncBuilder, HirType,
     ManagedType, NodeId, OpKind, Param, ParamShape, Terminator, TypeId, UnOp, ValueId,
@@ -386,20 +388,6 @@ impl FuncBuilder<'_> {
             .is_some_and(|&callback| self.intrinsic_callback(callback).is_some())
     }
 
-    pub(super) fn intrinsic_number_conversion_at(&self, at: NodeId) -> bool {
-        let Some(site) = self.call_site(at) else {
-            return false;
-        };
-        let intrinsic = self.through_call_or_apply(at).map_or_else(
-            || self.intrinsic_binding(site.callee),
-            |callee| self.intrinsic_callback(callee),
-        );
-        intrinsic.is_some_and(|intrinsic| {
-            matches!(intrinsic.0, "Number" | "parseInt")
-                || takes_receiver(intrinsic) && arity(intrinsic) > 0
-        })
-    }
-
     fn nonconstructor_intrinsic(&self, callee: NodeId) -> Option<IntrinsicId> {
         self.known_realm_object(callee)
             .map(|operand| operand.object.id)
@@ -584,13 +572,42 @@ impl FuncBuilder<'_> {
         let tag = self.push(OpKind::TagOf { value }, I32, origin.clone());
         let valid = is_tag(self, at, tag, tags::NUMBER);
         let number = self.new_block();
+        let object = self.new_block();
+        let done = self.new_block();
+        let result = self.push_block_param(done, HirType::NUMBER, origin.clone());
+        self.branch_empty(valid, number, object);
+        self.switch_to(number);
+        let numeric = self.push(OpKind::unerase(value), HirType::NUMBER, origin.clone());
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![numeric],
+        });
+
+        self.switch_to(object);
+        let class = TypeId(crate::hir::NUMBER_WRAPPER);
+        self.layout_of(at, class)?;
+        let valid = self.push(
+            OpKind::InstanceOf {
+                value,
+                classes: vec![class],
+                test: ClassTest::Layout,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        let boxed = self.new_block();
         let wrong = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: valid,
-            then_target: number,
-            then_args: Vec::new(),
-            else_target: wrong,
-            else_args: Vec::new(),
+        self.branch_empty(valid, boxed, wrong);
+        self.switch_to(boxed);
+        let object = self.push(
+            OpKind::unerase(value),
+            HirType::Managed(ManagedType::Object(class)),
+            origin,
+        );
+        let numeric = self.wrapper_primitive(at, object, Wrapper::Number, PrimitiveHint::Number)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![numeric],
         });
         self.switch_to(wrong);
         self.throw_provided_error(
@@ -599,8 +616,8 @@ impl FuncBuilder<'_> {
             &format!("{} requires that 'this' be a Number", intrinsic.0),
         )?;
         self.terminate(Terminator::Unreachable);
-        self.switch_to(number);
-        Ok(self.push(OpKind::unerase(value), HirType::NUMBER, origin))
+        self.switch_to(done);
+        Ok(result)
     }
 
     fn call_number_method(
@@ -663,72 +680,7 @@ impl FuncBuilder<'_> {
         argument: ValueId,
         undefined: Undefined,
     ) -> Result<ValueId, Diagnostic> {
-        let primitive = self.intrinsic_number_hint(at, argument)?;
-        self.tagged_builtin_number(at, primitive, undefined)
-    }
-
-    /// Conversions in a uniform entry run after its receiver guard. Test a
-    /// layout before invoking any method on a value received through erasure.
-    fn intrinsic_number_hint(
-        &mut self,
-        at: NodeId,
-        argument: ValueId,
-    ) -> Result<ValueId, Diagnostic> {
-        let classes = self.iterators.declaring_value_of().to_vec();
-        if classes.is_empty() {
-            return Ok(argument);
-        }
-        let origin = self.origin(at);
-        let done = self.new_block();
-        let result = self.push_block_param(done, HirType::Erased, origin.clone());
-        for class in classes {
-            let ty = HirType::Managed(ManagedType::Object(class));
-            let matches = self.push(
-                OpKind::InstanceOf {
-                    value: argument,
-                    classes: vec![class],
-                    test: ClassTest::Layout,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
-            let convert = self.new_block();
-            let next = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: matches,
-                then_target: convert,
-                then_args: Vec::new(),
-                else_target: next,
-                else_args: Vec::new(),
-            });
-            self.switch_to(convert);
-            let object = self.push(OpKind::unerase(argument), ty, origin.clone());
-            match self.ordinary_number_hint(at, at, object, true) {
-                Ok(primitive) => {
-                    let erased = self.coerce(primitive, &HirType::Erased, at)?;
-                    self.terminate(Terminator::Jump {
-                        target: done,
-                        args: vec![erased],
-                    });
-                }
-                Err(diagnostic) => {
-                    let text = self.push(
-                        OpKind::ConstString(diagnostic.message.into()),
-                        STRING,
-                        origin.clone(),
-                    );
-                    self.runtime_call("nts_refused", vec![text], HirType::Void, origin.clone());
-                    self.terminate(Terminator::Unreachable);
-                }
-            }
-            self.switch_to(next);
-        }
-        self.terminate(Terminator::Jump {
-            target: done,
-            args: vec![argument],
-        });
-        self.switch_to(done);
-        Ok(result)
+        self.realm_number_argument(at, argument, undefined, NumberHint::Number)
     }
 
     fn call_number_function(
@@ -740,8 +692,7 @@ impl FuncBuilder<'_> {
         let origin = self.origin(at);
         match intrinsic.0 {
             "parseFloat" | "parseInt" => {
-                self.guard_parse_string(at, argument)?;
-                let text = self.as_string(at, argument)?;
+                let text = self.as_implicit_string_at(at, at, argument)?;
                 if intrinsic.0 == "parseFloat" {
                     return Ok(self.runtime_call(
                         "nts_parse_float",
@@ -766,31 +717,10 @@ impl FuncBuilder<'_> {
                 Ok(self.runtime_call("nts_parse_int", vec![text, radix], HirType::NUMBER, origin))
             }
             "Number" => {
-                let primitive = self.intrinsic_number_hint(at, argument)?;
-                self.tagged_explicit_number(at, primitive)
+                self.realm_number_argument(at, argument, Undefined::ToNumber, NumberHint::Explicit)
             }
             _ => Ok(self.call_number_predicate(at, intrinsic, argument)),
         }
-    }
-
-    fn guard_parse_string(&mut self, at: NodeId, argument: ValueId) -> Result<(), Diagnostic> {
-        let origin = self.origin(at);
-        let tag = self.push(OpKind::TagOf { value: argument }, I32, origin);
-        let symbol = is_tag(self, at, tag, tags::SYMBOL);
-        let throwing = self.new_block();
-        let string = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: symbol,
-            then_target: throwing,
-            then_args: Vec::new(),
-            else_target: string,
-            else_args: Vec::new(),
-        });
-        self.switch_to(throwing);
-        self.throw_provided_error(at, "TypeError", "Cannot convert a Symbol value to a string")?;
-        self.terminate(Terminator::Unreachable);
-        self.switch_to(string);
-        Ok(())
     }
 
     fn call_number_predicate(

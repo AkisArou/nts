@@ -7,14 +7,18 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 use nts_semantic_schema::{NodeId, PropertyKey, SemanticSnapshot, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::super::{FuncBuilder, Hierarchy, HirType, ManagedType, MemberKey, Reached, syntax};
+use super::super::{
+    FuncBuilder, Hierarchy, HirType, ManagedType, MemberKey, MethodAccessor, Reached, syntax,
+};
 
 #[derive(Default)]
 pub(in crate::hir::lower) struct Plan {
     pub targets: Vec<Target>,
+    pub indirect_calls: bool,
     by_class: FxHashMap<TypeId, Option<usize>>,
     error_getters: FxHashMap<TypeId, [Option<usize>; 2]>,
     error_message_owners: RefCell<BTreeSet<TypeId>>,
+    setter_only: FxHashSet<TypeId>,
     all: Rc<[usize]>,
     by_type: RefCell<FxHashMap<TypeId, Rc<[usize]>>>,
     sites: FxHashMap<NodeId, Rc<[usize]>>,
@@ -25,11 +29,13 @@ pub(in crate::hir::lower) struct Target {
     pub declaration: NodeId,
     pub symbol: u32,
     pub name: String,
+    pub getter: bool,
 }
 
 pub(in crate::hir::lower) enum ClassTarget<'a> {
     Default,
     Unavailable,
+    SetterOnly,
     Method(&'a Target),
 }
 
@@ -72,61 +78,39 @@ impl Plan {
     }
 
     pub(in crate::hir::lower) fn new(probe: &FuncBuilder<'_>) -> Self {
-        let mut plan = Self::default();
-        let mut classes: Vec<TypeId> = probe.hierarchy.name.keys().copied().collect();
-        classes.sort();
-        let mut named = FxHashMap::default();
-        // Method declarations carry their symbol on the name child. The
-        // declaration index also covers computed or otherwise unnamed nodes.
-        let declarations: FxHashMap<NodeId, u32> = probe
-            .snapshot
-            .symbols
-            .iter()
-            .enumerate()
-            .filter_map(|(at, symbol)| u32::try_from(at).ok().map(|at| (at, symbol)))
-            .flat_map(|(at, symbol)| symbol.declarations.iter().map(move |node| (*node, at)))
-            .collect();
-        for ty in classes.iter().copied() {
-            if probe.hierarchy.faces.contains(&ty) {
-                continue;
-            }
-            let Some(owner) = probe
-                .hierarchy
-                .declaring(ty, &super::super::MemberKey::named("toString"))
-            else {
-                continue;
-            };
-            plan.by_class.insert(ty, None);
-            let Some(name) = probe.hierarchy.name.get(&owner) else {
-                continue;
-            };
-            let name = format!("{name}#toString");
-            let Some(declaration) = probe.member_declaration(
-                owner,
-                &nts_semantic_schema::PropertyKey::Name("toString".to_owned()),
-            ) else {
-                continue;
-            };
-            let declaration = probe.implementation_of(declaration);
-            let symbol = probe
-                .name_node(declaration)
-                .and_then(|name| probe.node(name).symbol.map(|symbol| symbol.0))
-                .or_else(|| declarations.get(&declaration).copied());
-            let Some(symbol) = symbol else {
-                continue;
-            };
-            let index = *named.entry(name.clone()).or_insert_with(|| {
-                let at = plan.targets.len();
-                plan.targets.push(Target {
-                    declaration,
-                    symbol,
-                    name,
-                });
-                at
-            });
-            plan.by_class.insert(ty, Some(index));
-        }
-        plan.collect_error_getters(probe, classes, &declarations, &mut named);
+        Self::for_member(
+            probe,
+            "toString",
+            super::super::primitive_conversion::conversion_inputs,
+        )
+    }
+
+    pub(in crate::hir::lower) fn for_member(
+        probe: &FuncBuilder<'_>,
+        member: &'static str,
+        inputs: fn(&FuncBuilder<'_>, NodeId) -> Vec<NodeId>,
+    ) -> Self {
+        let mut plan = Self {
+            indirect_calls: probe.snapshot.symbols.iter().any(|symbol| {
+                symbol.name.is_name(member)
+                    && symbol.declarations.iter().any(|&declaration| {
+                        let kind = probe.kind_of(declaration);
+                        probe.declared_in_program_source(declaration)
+                            && (matches!(
+                                kind,
+                                Some(
+                                    super::super::syntax::PROPERTY_ASSIGNMENT
+                                        | super::super::syntax::SHORTHAND_PROPERTY_ASSIGNMENT
+                                        | super::super::syntax::PROPERTY_DECLARATION
+                                        | super::super::syntax::GET_ACCESSOR
+                                )
+                            ) || (kind == Some(syntax::METHOD_DECLARATION)
+                                && probe.is_a_literal_method(declaration)))
+                    })
+            }),
+            ..Self::default()
+        };
+        plan.collect_targets(probe, member);
         plan.all = (0..plan.targets.len()).collect::<Vec<_>>().into();
         if plan.targets.is_empty() {
             return plan;
@@ -137,7 +121,7 @@ impl Plan {
             };
             let node = NodeId(at);
             let mut targets: Rc<[usize]> = Rc::default();
-            for input in conversion_inputs(probe, node) {
+            for input in inputs(probe, node) {
                 let found = probe.snapshot.node_types.get(&input).map_or_else(
                     || plan.all.clone(),
                     |ty| plan.for_type(probe.snapshot, probe.hierarchy, *ty),
@@ -204,6 +188,7 @@ impl Plan {
                         declaration,
                         symbol,
                         name,
+                        getter: true,
                     });
                     at
                 }))
@@ -218,7 +203,91 @@ impl Plan {
         !self.error_getters.is_empty()
     }
 
+    fn collect_targets(&mut self, probe: &FuncBuilder<'_>, member: &str) {
+        let key = super::super::MemberKey::named(member);
+        let getter = super::super::MemberKey::get(key.key.clone());
+        let setter = super::super::MemberKey::set(key.key.clone());
+        let mut classes: Vec<TypeId> = probe.hierarchy.name.keys().copied().collect();
+        classes.sort();
+        let mut named = FxHashMap::default();
+        // Method declarations carry their symbol on the name child. The
+        // declaration index also covers computed or otherwise unnamed nodes.
+        let declarations: FxHashMap<NodeId, u32> = probe
+            .snapshot
+            .symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(at, symbol)| u32::try_from(at).ok().map(|at| (at, symbol)))
+            .flat_map(|(at, symbol)| symbol.declarations.iter().map(move |node| (*node, at)))
+            .collect();
+        for ty in classes.iter().copied() {
+            if probe.hierarchy.faces.contains(&ty) {
+                continue;
+            }
+            let found = probe.hierarchy.ancestors(ty).find_map(|owner| {
+                [&getter, &setter, &key]
+                    .into_iter()
+                    .find(|member| probe.hierarchy.declares_itself(owner, member))
+                    .map(|member| (owner, member))
+            });
+            let Some((owner, selected)) = found else {
+                continue;
+            };
+            self.by_class.insert(ty, None);
+            if selected.accessor == MethodAccessor::Set {
+                self.setter_only.insert(ty);
+                continue;
+            }
+            let Some(name) = probe.hierarchy.name.get(&owner) else {
+                continue;
+            };
+            let name = format!("{name}#{}", selected.emitted_name());
+            let Some(declaration) = probe.member_declaration(owner, &selected.key) else {
+                continue;
+            };
+            let declaration = probe.implementation_of(declaration);
+            self.indirect_calls |= super::super::parameters::parameters_of(probe, declaration)
+                .iter()
+                .any(|&parameter| probe.default_of(parameter).is_some());
+            let symbol = probe
+                .name_node(declaration)
+                .and_then(|name| probe.node(name).symbol.map(|symbol| symbol.0))
+                .or_else(|| declarations.get(&declaration).copied());
+            let Some(symbol) = symbol else {
+                continue;
+            };
+            let index = *named.entry(name.clone()).or_insert_with(|| {
+                let at = self.targets.len();
+                self.targets.push(Target {
+                    declaration,
+                    symbol,
+                    name,
+                    getter: selected.accessor == MethodAccessor::Get,
+                });
+                at
+            });
+            self.by_class.insert(ty, Some(index));
+        }
+        if member == "toString" {
+            self.collect_error_getters(probe, classes, &declarations, &mut named);
+        }
+    }
+
+    pub(in crate::hir::lower) fn a_holder_declares(
+        &self,
+        hierarchy: &Hierarchy,
+        ty: TypeId,
+    ) -> bool {
+        let interface = hierarchy.faces.contains(&ty);
+        self.by_class
+            .keys()
+            .any(|&class| interface || hierarchy.descends(class, ty))
+    }
+
     pub(in crate::hir::lower) fn class_target(&self, ty: TypeId) -> ClassTarget<'_> {
+        if self.setter_only.contains(&ty) {
+            return ClassTarget::SetterOnly;
+        }
         match self.by_class.get(&ty) {
             None => ClassTarget::Default,
             Some(None) => ClassTarget::Unavailable,
@@ -251,6 +320,16 @@ impl Plan {
 
     pub(super) fn error_message_owners(&self) -> BTreeSet<TypeId> {
         self.error_message_owners.borrow().clone()
+    }
+
+    pub(in crate::hir::lower) fn has_setter_only_descendant(
+        &self,
+        hierarchy: &Hierarchy,
+        ty: TypeId,
+    ) -> bool {
+        self.setter_only
+            .iter()
+            .any(|&class| hierarchy.faces.contains(&ty) || hierarchy.descends(class, ty))
     }
 
     pub(in crate::hir::lower) fn potential_calls(

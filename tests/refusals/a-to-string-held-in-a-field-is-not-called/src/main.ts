@@ -1,8 +1,8 @@
-// expect: whose `toString` is held in a field, which is called implicitly
-// node calls the literal's own `toString`. One that captures a variable is a
-// function value in a field, which the text of an object is not built from:
-// "[object Object]" was printed. The control's captures nothing, so it is a
-// method the conversion finds.
+// expect: emit-c --napi -> calls exports.captured(17) === "own17"
+// control: exports.control(17) === "own17"
+// The literal stores the hook in a field when it captures n. A template
+// invokes that closure with the string hint. The control appends n after
+// invoking a hook with no captures.
 export function captured(n: number): string {
   const shown = { toString(): string { return "own" + n; } };
   return `${shown}`;

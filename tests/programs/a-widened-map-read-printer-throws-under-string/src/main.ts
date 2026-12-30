@@ -42,3 +42,18 @@ export function anUnknownMapPrinted(n: number): string {
   }
   return out;
 }
+
+// expect-ir: c llvm jvm: no call.extern(nts_to_primitive) in provedNumberMap
+// expect-ir: c llvm jvm: no call.extern(nts_raising) in provedNumberMap
+export function provedNumberMap(n: number): number {
+  const values = new Map<string, number>();
+  const wide: Map<string, unknown> = values;
+  wide.set("key", n);
+  let sum = 0;
+  for (const value of values.values()) sum += value + 1;
+  return sum;
+}
+
+export function provedNumberMapControl(n: number): number {
+  return n + 1;
+}

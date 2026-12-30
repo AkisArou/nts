@@ -76,6 +76,11 @@ fn the_compiler_and_the_runtime_number_the_tags_alike() {
         ("NTS_TAG_HANDLE_COM", tags::HANDLE_COM),
         ("NTS_TAG_HANDLE_HOST", tags::HANDLE_HOST),
         ("NTS_TAG_BIGINT", tags::BIGINT),
+        (
+            "NTS_TAG_OBJECT_PRIMITIVE_ERROR",
+            tags::OBJECT_PRIMITIVE_ERROR,
+        ),
+        ("NTS_TAG_SYMBOL_TEXT_ERROR", tags::SYMBOL_TEXT_ERROR),
     ];
 
     for (name, value) in &mine {

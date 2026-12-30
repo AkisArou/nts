@@ -317,6 +317,21 @@ fn erased_tags(func: &mut Func) -> usize {
             folded += 1;
             continue;
         }
+        if let OpKind::Call {
+            callee: Callee::External(helper),
+            args,
+            ..
+        } = &func.values[index].kind
+            && helper == "nts_value_to_number"
+            && let [erased] = args.as_slice()
+            && let OpKind::Erase { value, .. } = func.value(*erased).kind
+            && func.value(value).ty == HirType::NUMBER
+            && !super::claims::is_claim(&func.value(value).kind)
+        {
+            func.values[index].kind = OpKind::Convert(value);
+            folded += 1;
+            continue;
+        }
         let OpKind::TagOf { value } = func.values[index].kind else {
             continue;
         };

@@ -1330,6 +1330,9 @@ impl FuncBuilder<'_> {
             let callee = self.invocation(id).map_or(id, |site| site.callee);
             return self.lower_new_object(id, ty, allocated, callee, global.name.clone());
         }
+        if let Some(wrapper) = super::primitive_wrapper::Wrapper::named(&global.name) {
+            return self.lower_primitive_wrapper(id, wrapper);
+        }
         let ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, "a `new`"))?;

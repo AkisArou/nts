@@ -525,13 +525,7 @@ impl FuncBuilder<'_> {
                 access::require_record_membership(self, id, &guard);
             }
             let key = property_keys::capture(self, lhs, raw)?;
-            return Ok(Some(property_keys::apply(
-                self,
-                id,
-                table,
-                key,
-                property_keys::Action::In,
-            )));
+            return property_keys::apply(self, id, table, key, property_keys::Action::In).map(Some);
         }
         if self.type_of(lhs) == Some(HirType::NUMBER)
             && matches!(
@@ -603,13 +597,7 @@ impl FuncBuilder<'_> {
             let source = key;
             let key = self.lower_expecting(source, &HirType::Erased)?;
             let key = property_keys::capture(self, source, key)?;
-            return Ok(property_keys::apply(
-                self,
-                id,
-                table,
-                key,
-                property_keys::Action::Has,
-            ));
+            return property_keys::apply(self, id, table, key, property_keys::Action::Has);
         }
         if self.type_of(key) == Some(HirType::NUMBER)
             && matches!(
@@ -688,6 +676,7 @@ impl FuncBuilder<'_> {
                 "an `Object` static over something that is not an object here",
             ));
         };
+        self.require_layout_property_names(id, ty)?;
         if wanted == "name" && self.hierarchy.names_an_error(ty) {
             return self.an_error_has_its_own_name(id, table, ty);
         }
@@ -935,14 +924,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Object(made)) => Some(made),
             _ => None,
         };
-        let object = self.push(
-            OpKind::ObjectNew {
-                frame: false,
-                region: None,
-            },
-            ty,
-            origin.clone(),
-        );
+        let object = self.push(object_allocation(), ty, origin.clone());
         if let Some(made) = made {
             self.required_presence(object, made, origin);
         }
@@ -1285,6 +1267,7 @@ impl FuncBuilder<'_> {
         let Some(ty) = self.snapshot.node_types.get(&rhs).copied() else {
             return Err(self.unsupported(rhs, "an `in` on a value with no type"));
         };
+        self.require_layout_property_names(id, ty)?;
         // **Every object inherits `Object.prototype`, and `in` is defined over the
         // whole chain.** `"valueOf" in {}` is `true` in every engine and was
         // `false` here: every path below asks which members the *type* declares,
@@ -1414,13 +1397,7 @@ impl FuncBuilder<'_> {
                 HirType::Erased,
                 origin.clone(),
             );
-            return Ok(property_keys::apply(
-                self,
-                id,
-                receiver,
-                erased,
-                property_keys::Action::Has,
-            ));
+            return property_keys::apply(self, id, receiver, erased, property_keys::Action::Has);
         }
         if let Some(answer) = self.in_on_a_native(id, rhs, &key, ty)? {
             return Ok(answer);
@@ -1917,6 +1894,7 @@ impl FuncBuilder<'_> {
             return self.an_error_has_its_own_name(id, receiver, type_id);
         }
         let ty = crate::hir::generics::concrete(self.snapshot, type_id);
+        self.require_layout_property_names(id, ty)?;
         let properties = match self.snapshot.types.get(ty.0 as usize).map(|it| &it.kind) {
             Some(TypeKind::Object { properties }) => properties.clone(),
             #[expect(
@@ -2062,5 +2040,13 @@ impl FuncBuilder<'_> {
                 origin.clone(),
             ))
         })())
+    }
+}
+
+/// Object allocation for a layout with all presence bits set by its owner.
+pub(super) fn object_allocation() -> OpKind {
+    OpKind::ObjectNew {
+        frame: false,
+        region: None,
     }
 }

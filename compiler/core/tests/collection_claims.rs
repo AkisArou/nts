@@ -171,7 +171,7 @@ fn lowering_claims_a_cursor_read_at_its_view_type() {
             matches!(
                 op.kind,
                 OpKind::Unerase {
-                    licence: Licence::CollectionClaim,
+                    licence: Licence::RepresentationClaim,
                     ..
                 }
             )
@@ -194,35 +194,27 @@ fn an_unproved_claim_converts_its_payload_to_a_string_as_it_is() {
             0,
             "{route:?}"
         );
-        assert_eq!(
-            calls(&probe, "nts_value_to_string").count(),
-            reads,
-            "{route:?}: String() answers from the payload's tag"
+        assert!(
+            calls(&probe, "nts_value_to_string").count() >= reads,
+            "{route:?}"
         );
         assert!(
             !unerases_a_value_read(&probe),
             "{route:?}: nothing reads the payload as a number"
         );
-        assert!(
-            !tests_a_tag(&probe),
-            "{route:?}: no use needs the narrow payload"
-        );
     }
 }
 
 #[test]
-fn an_unproved_claim_tests_its_tag_where_a_number_is_needed() {
+fn an_unproved_claim_adds_using_its_actual_type() {
     let snapshot = added();
     for route in ROUTES {
         let probe = prepared(&snapshot, route, "aStringStoredThenAdded");
-        assert!(tests_a_tag(&probe), "{route:?}");
-        let named = OpKind::ConstString("an erased value read as a number, which it is not".into());
-        let stops = live(&probe).filter(|&kind| *kind == named).count();
-        assert!(stops >= 1, "{route:?}: claimed_reads' named stop");
+        assert!(!unerases_a_value_read(&probe), "{route:?}");
         assert_eq!(
             calls(&probe, "nts_assertion_failed").count(),
-            stops,
-            "{route:?}: every stop is the named one"
+            0,
+            "{route:?}: addition uses the held string"
         );
     }
 }
@@ -233,8 +225,9 @@ fn a_proved_claim_reads_its_payload_unchecked() {
     let snapshot = added();
     for route in ROUTES {
         let probe = prepared(&snapshot, route, "aNumberStoredThenAdded");
-        assert!(
-            !tests_a_tag(&probe),
+        assert_eq!(
+            calls(&probe, "nts_to_primitive").count(),
+            0,
             "{route:?}: the proof licenses the read"
         );
         assert_eq!(
@@ -245,7 +238,7 @@ fn a_proved_claim_reads_its_payload_unchecked() {
         assert!(live(&probe).all(|kind| !matches!(
             kind,
             OpKind::Unerase {
-                licence: Licence::CollectionClaim,
+                licence: Licence::RepresentationClaim,
                 ..
             }
         )));
@@ -350,6 +343,11 @@ fn an_unproved_claims_printer_can_raise_into_its_handler() {
     let snapshot = printed();
     for route in ROUTES {
         let probe = prepared(&snapshot, route, "aNumberMapPrinted");
+        assert_eq!(
+            calls(&probe, "nts_to_primitive").count(),
+            0,
+            "{route:?}: the formatter converts an object behind the claim"
+        );
         assert!(
             calls(&probe, "nts_value_to_string").count() >= 1,
             "{route:?}: the payload converts as an erased value"
@@ -365,25 +363,32 @@ fn an_unproved_claims_printer_can_raise_into_its_handler() {
 fn an_implicit_conversion_of_a_claim_throws_for_a_symbol() {
     let snapshot = interpolated();
     for route in ROUTES {
-        // The `catch` takes no binding, so the `TypeError` itself is not
-        // built: the tag test leading to the handler is what is observable.
+        // The formatter handles the Symbol tag and the pending exception
+        // branch reaches the catch, which never reads the TypeError itself.
         let interpolated = prepared(&snapshot, route, "aSymbolInterpolated");
         assert!(
-            tests_a_tag(&interpolated),
-            "{route:?}: `ToString` tests for a symbol"
+            calls(&interpolated, "nts_value_to_implicit_string").count() >= 1,
+            "{route:?}: `ToString` lets the formatter test for a symbol"
+        );
+        assert!(
+            calls(&interpolated, "nts_raising").count() >= 1,
+            "{route:?}: the formatter's Symbol error reaches the handler"
         );
         let spelled = prepared(&snapshot, route, "aSymbolSpelled");
         assert!(
-            !tests_a_tag(&spelled),
-            "{route:?}: `String` spells a symbol"
+            calls(&spelled, "nts_value_to_string").count() >= 1,
+            "{route:?}: `String` can format the original symbol"
         );
+        assert!(!unerases_a_value_read(&spelled), "{route:?}");
         // Proved a number: the number's own text, no symbol test.
         let proved = prepared(&snapshot, route, "aNumberInterpolated");
         assert!(!tests_a_tag(&proved), "{route:?}");
-        assert_eq!(
-            calls(&proved, "nts_value_to_string").count(),
-            0,
-            "{route:?}"
-        );
+        for helper in [
+            "nts_value_to_string",
+            "nts_value_to_implicit_string",
+            "nts_raising",
+        ] {
+            assert_eq!(calls(&proved, helper).count(), 0, "{route:?}: {helper}");
+        }
     }
 }

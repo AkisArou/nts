@@ -324,6 +324,27 @@ pub struct Matcher {
 }
 
 impl Matcher {
+    /// The literal as `RegExp.prototype.toString` renders it. The source
+    /// already has the escapes of a literal; flags use specification order.
+    #[must_use]
+    pub fn display_text(&self) -> JsText {
+        let mut units = vec![u16::from(b'/')];
+        units.extend(self.source.encode_utf16());
+        units.push(u16::from(b'/'));
+        for (letter, flag) in [
+            (b'g', GLOBAL),
+            (b'i', IGNORE_CASE),
+            (b'u', UNICODE),
+            (b'v', UNICODE_SETS),
+            (b'y', STICKY),
+        ] {
+            if self.flags & flag != 0 {
+                units.push(u16::from(letter));
+            }
+        }
+        JsText::from_utf16(units)
+    }
+
     /// Whether the subject is read as code points (`u` or `v`).
     #[must_use]
     pub const fn unicode(&self) -> bool {

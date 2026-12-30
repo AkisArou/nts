@@ -1213,6 +1213,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_coercing_object_to_string",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_collect_cycles",
         returns: "void",
         params: &[],
@@ -2515,6 +2521,18 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_primitive_equal",
+        returns: "zeroext i1",
+        params: &["i32", "i64", "i32", "i64"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_primitive_order",
+        returns: "double",
+        params: &["i32", "i64", "i32", "i64"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_process_start",
         returns: "void",
         params: &[],
@@ -3663,6 +3681,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_to_primitive",
+        returns: "{ i32, i64 }",
+        params: &["i32", "i64", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_to_uint16_fn",
         returns: "zeroext i16",
         params: &["double"],
@@ -3780,6 +3804,12 @@ pub const SIGNATURES: &[Signature] = &[
         name: "nts_value_strict_eq",
         returns: "zeroext i1",
         params: &["i32", "i64", "i32", "i64"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_value_to_implicit_string",
+        returns: "ptr",
+        params: &["i32", "i64"],
         attributes: &[],
     },
     Signature {

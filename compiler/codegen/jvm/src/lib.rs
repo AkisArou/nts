@@ -816,8 +816,15 @@ fn identity_class(
     // no layout class to inherit from, so the override is this class's only
     // `nts$print` and declares `NtsPrintable` itself.
     let own = program.printing(layout, Some(class));
-    if own != program.printing(layout, None) {
-        let rendered = print_body(package, program, layout, &name, &class.name, own, &mut pool)?;
+    let needs_coercion = needs_string_coercion(program, layout, Some(class));
+    if own != program.printing(layout, None)
+        || needs_coercion != needs_string_coercion(program, layout, None)
+    {
+        let rendered = if needs_coercion {
+            coercing_print_body(&name, &origin, &mut pool)?
+        } else {
+            print_body(package, program, layout, &name, &class.name, own, &mut pool)?
+        };
         builder.method(
             access::PUBLIC,
             types::PRINT,
@@ -828,6 +835,13 @@ fn identity_class(
             builder.interfaces.push(types::PRINTABLE.to_owned());
         }
     }
+    primitive_methods(
+        package,
+        program,
+        program.primitive_methods(layout, Some(class)),
+        (&mut builder, &mut pool),
+        &origin,
+    )?;
     builder.build(pool).map_err(|error| {
         Diagnostic::error(
             "NTS4004",
@@ -1834,6 +1848,13 @@ fn object_class(
     // Not on an interface: its implementers carry it.
     if !interface {
         printing_method(package, program, layout, &mut builder, &mut pool, &origin)?;
+        primitive_methods(
+            package,
+            program,
+            program.primitive_methods(layout, None),
+            (&mut builder, &mut pool),
+            &origin,
+        )?;
         naming_method(package, program, layout, &mut builder, &mut pool, &origin)?;
         thrown_message_method(package, program, layout, &mut builder, &mut pool, &origin)?;
         // A layout whose JVM name is not its own -- a generic instantiation's
@@ -1963,15 +1984,19 @@ fn printing_method(
         ));
     }
     let class = types::class_name(package, layout);
-    let rendered = print_body(
-        package,
-        program,
-        layout,
-        &class,
-        &layout.name,
-        program.printing(layout, None),
-        pool,
-    )?;
+    let rendered = if needs_string_coercion(program, layout, None) {
+        coercing_print_body(&class, origin, pool)?
+    } else {
+        print_body(
+            package,
+            program,
+            layout,
+            &class,
+            &layout.name,
+            program.printing(layout, None),
+            pool,
+        )?
+    };
     builder.method(
         access::PUBLIC,
         types::PRINT,
@@ -1979,6 +2004,77 @@ fn printing_method(
         Some(rendered),
     );
     builder.interfaces.push(types::PRINTABLE.to_owned());
+    Ok(())
+}
+
+fn needs_string_coercion(
+    program: &JvmProgram<'_>,
+    layout: &nts_core::hir::Layout,
+    class: Option<&nts_core::hir::ClassIdentity>,
+) -> bool {
+    program
+        .primitive_methods(layout, class)
+        .is_some_and(|methods| methods.to_string.is_some())
+}
+
+fn coercing_print_body(
+    owner: &str,
+    origin: &nts_semantic_schema::Origin,
+    pool: &mut Pool,
+) -> Result<nts_jvm_emitter::Body, Diagnostic> {
+    let mut code = Code::new(vec![VType::Object(owner.to_owned())], 1);
+    code.load(origin, Kind::Ref, 0);
+    code.invoke_static(
+        origin,
+        pool,
+        types::VALUE,
+        "coercingObjectText",
+        "(Ljava/lang/Object;)Ljava/lang/String;",
+    );
+    code.ret(origin, Some(Kind::Ref));
+    code.finish(pool).map_err(|error| {
+        Diagnostic::error(
+            "NTS4009",
+            format!("coercing string printer of `{owner}`: {error}"),
+            origin.location,
+        )
+    })
+}
+
+fn primitive_methods(
+    package: &str,
+    program: &JvmProgram<'_>,
+    methods: Option<&nts_core::hir::PrimitiveMethods>,
+    (builder, pool): (&mut ClassBuilder, &mut Pool),
+    origin: &nts_semantic_schema::Origin,
+) -> Result<(), Diagnostic> {
+    let Some(methods) = methods else {
+        return Ok(());
+    };
+    builder.interfaces.push("nts/rt/NtsPrimitive".to_owned());
+    let owner = builder.name.clone();
+    for (name, target) in [
+        (generated_members::PRIMITIVE_VALUE, &methods.value_of),
+        (generated_members::PRIMITIVE_STRING, &methods.to_string),
+    ] {
+        let Some((func, signature)) = target
+            .as_deref()
+            .and_then(|target| program_function(package, program, target))
+        else {
+            continue;
+        };
+        let mut code = Code::new(vec![VType::Object(owner.clone())], 1);
+        call_on_this(&mut code, pool, package, program, func, &signature, origin);
+        code.ret(origin, Some(Kind::Ref));
+        let body = code.finish(pool).map_err(|error| {
+            Diagnostic::error(
+                "NTS4009",
+                format!("primitive conversion method of `{owner}`: {error}"),
+                origin.location,
+            )
+        })?;
+        builder.method(access::PUBLIC, name, "()Lnts/rt/NtsValue;", Some(body));
+    }
     Ok(())
 }
 

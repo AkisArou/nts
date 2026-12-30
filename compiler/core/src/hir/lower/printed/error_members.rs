@@ -35,6 +35,13 @@ pub(super) fn getter_calls(func: &Func) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Error printers use the ordinary printer ABI but leave a getter's throw
+/// pending for the conversion site.
+pub(super) fn accessor_can_raise(func: &Func) -> bool {
+    is_accessor_rule(&func.name)
+        && getter_calls(func).any(|entry| entry.ends_with(super::super::RAISING_SUFFIX))
+}
+
 pub(super) fn printer(
     layout: &Layout,
     types: &[TypeId],

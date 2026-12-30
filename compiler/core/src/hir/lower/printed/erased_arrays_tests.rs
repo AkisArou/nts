@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use super::{Hierarchy, may_erase_a_joined_object};
+use super::{Hierarchy, JoinedText, may_erase_a_joined_object};
 use crate::hir::runtime::{self, ErasedArrays};
 use crate::hir::{
     Absent, Block, Callee, Func, HirType, ManagedType, Op, OpKind, Program, Terminator, ValueId,
@@ -64,6 +64,7 @@ fn program(exported: bool, ops: &[(OpKind, HirType)]) -> Program {
 
 fn makes(program: &Program) -> bool {
     may_erase_a_joined_object(&SemanticSnapshot::default(), &Hierarchy::default(), program)
+        != JoinedText::None
 }
 
 fn external(name: &str, ty: HirType) -> (OpKind, HirType) {
@@ -136,31 +137,39 @@ fn an_unanswered_external_may_make_an_erased_array() {
     }
 }
 
-/// Erasing an array or a template object makes one; erasing a string, a
-/// number or an erased value does not.
+/// An erased view can hit the string limit without containing a Symbol.
 #[test]
-fn erasing_an_array_makes_an_erased_array() {
+fn erasing_an_array_or_view_preserves_its_join_kind() {
     let erase = OpKind::Erase {
         value: ValueId(0),
         absent: Absent::Impossible,
         slots: Absent::Impossible,
     };
     for (source, answer) in [
-        (array_of(STRING), true),
-        (HirType::Managed(ManagedType::Template), true),
+        (array_of(STRING), JoinedText::Array),
+        (HirType::Managed(ManagedType::Template), JoinedText::Array),
         (
             HirType::PossiblyUndefined(Box::new(array_of(HirType::Float { bits: 64 }))),
-            true,
+            JoinedText::Array,
         ),
-        (STRING, false),
-        (HirType::Float { bits: 64 }, false),
-        (HirType::Erased, false),
+        (
+            HirType::Managed(ManagedType::View(Box::new(HirType::Float { bits: 64 }))),
+            JoinedText::View,
+        ),
+        (STRING, JoinedText::None),
+        (HirType::Float { bits: 64 }, JoinedText::None),
+        (HirType::Erased, JoinedText::None),
     ] {
         let ops = [
             (OpKind::Param(0), source.clone()),
             (erase.clone(), HirType::Erased),
         ];
-        assert_eq!(makes(&program(false, &ops)), answer, "{source:?}");
+        let found = may_erase_a_joined_object(
+            &SemanticSnapshot::default(),
+            &Hierarchy::default(),
+            &program(false, &ops),
+        );
+        assert_eq!(found, answer, "{source:?}");
     }
 }
 

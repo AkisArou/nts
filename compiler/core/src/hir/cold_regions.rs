@@ -516,11 +516,14 @@ fn eligible(
     inputs.rematerialized.sort_unstable_by_key(|v| v.0);
     inputs.rematerialized.dedup();
     let head = &func.blocks[content[0].0 as usize];
+    // A terminal payload that cannot be rematerialized must stay in the
+    // caller. Passing it to an outlined function would expose its erased
+    // reference to a call and widen the sealed collector descriptors.
     if inputs
         .live
         .iter()
         .chain(&head.params)
-        .any(|value| stays_in_the_caller(func, *value, frame))
+        .any(|value| terminal_tags.contains(value) || stays_in_the_caller(func, *value, frame))
     {
         return None;
     }

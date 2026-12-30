@@ -24,7 +24,7 @@
 //! - its narrow places are retyped, its stores erase what they store and its
 //!   helpers become the value ones (`array_helpers`);
 //! - a read through a narrow name is a **claim**
-//!   ([`Licence::CollectionClaim`](super::Licence::CollectionClaim)), as a
+//!   ([`Licence::RepresentationClaim`](super::Licence::RepresentationClaim)), as a
 //!   `Map`'s is: what was written through the wide name reads back as it is
 //!   where the use takes any value, and stops by name where a use needs a
 //!   number and there is none (`claims`).

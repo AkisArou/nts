@@ -236,7 +236,7 @@ impl FuncBuilder<'_> {
                 let value = self.lower_expecting(node, ty)?;
                 halves.push(self.erased_into(value, ty, node, origin)?);
             }
-            self.insert(filling, halves, origin);
+            self.insert(filling, halves, origin)?;
         }
         Ok(())
     }
@@ -281,8 +281,7 @@ impl FuncBuilder<'_> {
                     lower.erased(value, Absent::Impossible, origin)
                 })
                 .collect();
-            lower.insert(filling, halves, origin);
-            Ok(())
+            lower.insert(filling, halves, origin)
         })
     }
 
@@ -372,8 +371,7 @@ impl FuncBuilder<'_> {
                 origin.clone(),
             );
             let halves = lower.insertion_arguments(entry, pair.as_ref(), written, origin);
-            lower.insert(filling, halves, origin);
-            Ok(())
+            lower.insert(filling, halves, origin)
         })
     }
 
@@ -470,7 +468,7 @@ impl FuncBuilder<'_> {
 
         self.switch_to(record.body);
         let halves = self.walked_halves(sequence, &walk, (source, at, stepped), filling, origin)?;
-        self.insert(filling, halves, origin);
+        self.insert(filling, halves, origin)?;
         let step = cursor.map_or(Step::None, |cursor| Step::Walk {
             cursor,
             walk,
@@ -541,11 +539,15 @@ impl FuncBuilder<'_> {
     }
 
     /// The one insertion, of a key and a value or of a member.
-    fn insert(&mut self, filling: Filling<'_>, halves: Vec<ValueId>, origin: &Origin) {
+    fn insert(
+        &mut self,
+        filling: Filling<'_>,
+        halves: Vec<ValueId>,
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
         if let (true, &[key, value]) = (filling.is_a_record(), halves.as_slice()) {
             let set = property_keys::Action::Set(value);
-            property_keys::apply(self, filling.at, filling.table, key, set);
-            return;
+            return property_keys::apply(self, filling.at, filling.table, key, set).map(|_| ());
         }
         let helper = if filling.takes_pairs() {
             "nts_map_set"
@@ -555,6 +557,7 @@ impl FuncBuilder<'_> {
         let mut args = vec![filling.table];
         args.extend(halves);
         self.keyed_call(helper, filling.ty, args, HirType::Void, origin.clone());
+        Ok(())
     }
 
     /// The checker types a table's two halves were written at: the type

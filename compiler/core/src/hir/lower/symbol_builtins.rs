@@ -101,25 +101,15 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
-        let description = match arguments {
-            [] => self.push(
-                OpKind::ConstNull,
-                HirType::Managed(ManagedType::String),
-                origin.clone(),
-            ),
-            [only] => {
-                let value = self.lower_expression(*only)?;
-                if !matches!(
-                    self.values[value.0 as usize].ty,
-                    HirType::Managed(ManagedType::String)
-                ) {
-                    return Err(self.unsupported(id, "a `Symbol` description that is not a string"));
-                }
-                value
-            }
-            _ => {
-                return Err(self.unsupported(id, "a `Symbol` of more than one argument"));
-            }
+        let string = HirType::Managed(ManagedType::String);
+        let absent = self.push(OpKind::ConstNull, string, origin.clone());
+        let values = arguments
+            .iter()
+            .map(|&argument| self.lower_expecting(argument, &HirType::Erased))
+            .collect::<Result<Vec<_>, _>>()?;
+        let description = match arguments.first().copied().zip(values.first().copied()) {
+            Some((source, value)) => self.optional_string_argument(id, source, value, absent)?,
+            None => absent,
         };
         Ok(self.call_runtime(
             "nts_symbol_new",
@@ -135,13 +125,8 @@ impl FuncBuilder<'_> {
         id: NodeId,
         argument: NodeId,
     ) -> Result<ValueId, Diagnostic> {
-        let key = self.lower_expression(argument)?;
-        if !matches!(
-            self.values[key.0 as usize].ty,
-            HirType::Managed(ManagedType::String)
-        ) {
-            return Err(self.unsupported(id, "a `Symbol.for` key that is not a string"));
-        }
+        let key = self.lower_expecting(argument, &HirType::Erased)?;
+        let key = self.as_implicit_string_at(id, argument, key)?;
         let origin = self.origin(id);
         Ok(self.call_runtime(
             "nts_symbol_for",

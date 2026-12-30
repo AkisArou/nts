@@ -99,6 +99,28 @@ pub(super) fn emit_header_constants(writer: &mut CodeWriter, origin: &Origin) {
     );
 }
 
+fn primitive_adapter(name: &str, program: &Emission<'_>) -> String {
+    format!("{}_primitive_entry", program.function(name))
+}
+
+fn emit_primitive_adapter(
+    writer: &mut CodeWriter,
+    origin: &Origin,
+    program: &Emission<'_>,
+    name: &str,
+) -> Result<(), Diagnostic> {
+    let Some(func) = program.funcs.iter().find(|func| func.name == name) else {
+        return Ok(());
+    };
+    let receiver = super::types::c_type_of(program, &func.params[0].ty, origin)?;
+    writer.line(origin, format!(
+        "static void {}(NtsHeader *object, NtsValue *result) {{ *result = {}(({receiver})object); }}",
+        primitive_adapter(name, program),
+        program.function(name),
+    ));
+    Ok(())
+}
+
 /// Every layout's descriptor. After the literals, because a descriptor points
 /// at its function's name (`Program::function_names`), which is one.
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
@@ -117,6 +139,7 @@ pub(super) fn emit_object_descriptors(
     let needed = demand.layouts;
     let published = published_class_layouts(program);
     let mut emitted_rows = rustc_hash::FxHashSet::default();
+    let mut primitive_adapters = FxHashSet::default();
     for (index, layout) in program.layouts.iter().enumerate() {
         // A layout nothing allocates *and* nothing tests against needs no
         // descriptor. It still needs its struct, because something is declared
@@ -349,22 +372,60 @@ pub(super) fn emit_object_descriptors(
         } else {
             "nts_release_foreign"
         };
-        let tail = |class: Option<&nts_core::hir::ClassIdentity>| {
-            format!(
-                "{}u, {erased_offsets}, NTS_ARRAY_UNKNOWN, {foreign}u, {foreign_slots}, {}, \
-                 {function_name}, {release_fields}, {trace_fields}, {message_offset}, \
-                 {release_foreign}",
-                erased.len(),
-                to_string(class)
-            )
+        let conversion_slot = |class: Option<&nts_core::hir::ClassIdentity>| {
+            let print = to_string(class);
+            let Some(methods) = program.primitive_methods(layout, class) else {
+                return (print, None);
+            };
+            let entry = |name: Option<&str>| {
+                name.filter(|name| defined.contains(&program.function(name)))
+                    .map_or_else(
+                        || "NULL".to_owned(),
+                        |name| primitive_adapter(name, program),
+                    )
+            };
+            let value_of = entry(methods.value_of.as_deref());
+            let to_string = entry(methods.to_string.as_deref());
+            let table = format!("{{ {value_of}, {to_string}, {print}, false }}");
+            let printer = if to_string == "NULL" {
+                print
+            } else {
+                "nts_coercing_object_to_string".to_owned()
+            };
+            (printer, Some(table))
         };
-        emit_layout_descriptors(
-            writer,
-            origin,
-            (program, demand),
-            (index, layout),
-            (&shared, &tail),
-        );
+        let descriptors = demand.descriptors(program, index, layout);
+        for (_, class) in &descriptors {
+            if let Some(methods) = program.primitive_methods(layout, *class) {
+                for name in methods
+                    .entries()
+                    .filter(|name| defined.contains(&program.function(name)))
+                {
+                    if primitive_adapters.insert(name)
+                        && let Err(diagnostic) =
+                            emit_primitive_adapter(writer, origin, program, name)
+                    {
+                        diagnostics.push(diagnostic);
+                    }
+                }
+            }
+        }
+        let tail = |class: Option<&nts_core::hir::ClassIdentity>| {
+            let (printer, methods) = conversion_slot(class);
+            let flags = if methods.is_some() {
+                "NTS_DESC_PRIMITIVE"
+            } else {
+                "0u"
+            };
+            let fields = format!(
+                "{}u, {erased_offsets}, NTS_ARRAY_UNKNOWN, {foreign}u, {foreign_slots}, \
+                 {{ .to_string = {printer} }}, {function_name}, {release_fields}, {trace_fields}, \
+                 {message_offset}, {flags}, {release_foreign}",
+                erased.len(),
+            );
+            (fields, methods)
+        };
+        emit_layout_descriptors(writer, origin, layout, descriptors, (&shared, &tail));
         uses.layouts.insert(index);
         if published.contains(&index) {
             // One hole per semantic class, even when their storage is shared.
@@ -425,7 +486,7 @@ fn emit_view_class_descriptors(
             format!(
                 "static const NtsViewDescriptor {} = {{{{NTS_KIND_VIEW, (uint32_t)sizeof(NtsView), \
                  1u, 1u, (const uint32_t[]){{(uint32_t)offsetof(NtsView, buffer)}}, 0, {}, 0u, 0, \
-                 NTS_ARRAY_UNKNOWN, 0u, NULL, nts_view_to_string, NULL, NULL, NULL, 0u, NULL}}, NULL}};",
+                 NTS_ARRAY_UNKNOWN, 0u, NULL, {{ nts_view_to_string }}, NULL, NULL, NULL, 0u, 0u, NULL}}, NULL}};",
                 view_descriptor_name(view),
                 c_string(&view.name)
             ),
@@ -718,7 +779,7 @@ fn emit_typed_array_descriptors(
         writer.line(
             origin,
             format!(
-                "static const NtsDescriptor {} = {{ NTS_KIND_ARRAY, sizeof(void *), 1u, 0u, 0, 0, \"reference\", 0u, 0, NTS_ARRAY_REFERENCE, 0u, 0, nts_array_to_string, NULL, {callback}, NULL, 0u, NULL }};",
+                "static const NtsDescriptor {} = {{ NTS_KIND_ARRAY, sizeof(void *), 1u, 0u, 0, 0, \"reference\", 0u, 0, NTS_ARRAY_REFERENCE, 0u, 0, {{ nts_array_to_string }}, NULL, {callback}, NULL, 0u, 0u, NULL }};",
                 typed_array_descriptor_name(program, element)
             ),
         );
@@ -791,7 +852,7 @@ pub(super) fn emit_descriptors(
             origin,
             format!(
                 "static const NtsDescriptor {} = \
-                 {{ NTS_KIND_ARRAY, sizeof({element}), 0, {erased}, 0, 0, \"{element}[]\", {erased}, 0, {}, 0u, 0, nts_array_to_string, NULL, NULL, NULL, 0u, {} }};",
+                 {{ NTS_KIND_ARRAY, sizeof({element}), 0, {erased}, 0, 0, \"{element}[]\", {erased}, 0, {}, 0u, 0, {{ nts_array_to_string }}, NULL, NULL, NULL, 0u, 0u, {} }};",
                 descriptor_name(element),
                 array_element_kind(element),
                 // Erased elements can be handles, which the walk gives back.
@@ -849,27 +910,37 @@ pub(super) fn descriptors_reached(
 /// A lone class on an interface-named layout still needs its declared name.
 /// A descriptor's fields after its name, for the shape (`None`) or for one
 /// class sharing it: they differ in how the object prints.
-type DescriptorTail<'a> = &'a dyn Fn(Option<&nts_core::hir::ClassIdentity>) -> String;
+type DescriptorTail<'a> =
+    &'a dyn Fn(Option<&nts_core::hir::ClassIdentity>) -> (String, Option<String>);
 
 pub(super) fn emit_layout_descriptors(
     writer: &mut CodeWriter,
     origin: &Origin,
-    (program, demand): (&Emission<'_>, &Demand<'_>),
-    (at, layout): (usize, &nts_core::hir::Layout),
+    layout: &nts_core::hir::Layout,
+    descriptors: Vec<(String, Option<&nts_core::hir::ClassIdentity>)>,
     body: (&str, DescriptorTail<'_>),
 ) {
     let (shared, tail) = body;
     // Each class its own tail: it prints as that class does, which two
     // classes of one shape need not agree on (`Program::printed_classes`).
-    for (symbol, class) in demand.descriptors(program, at, layout) {
-        writer.line(
-            origin,
-            format!(
-                "static const NtsDescriptor {symbol} = {{ {shared}, \"{}\", {} }};",
-                class.map_or(layout.name.as_str(), |class| class.name.as_str()),
-                tail(class),
-            ),
-        );
+    for (symbol, class) in descriptors {
+        let (fields, methods) = tail(class);
+        let name = class.map_or(layout.name.as_str(), |class| class.name.as_str());
+        let descriptor = format!("{{ {shared}, \"{name}\", {fields} }}");
+        if let Some(methods) = methods {
+            writer.line(origin, format!(
+                "static const NtsPrimitiveDescriptor {symbol}_primitive = {{ {descriptor}, {methods} }};"
+            ));
+            writer.line(
+                origin,
+                format!("#define {symbol} ({symbol}_primitive.base)"),
+            );
+        } else {
+            writer.line(
+                origin,
+                format!("static const NtsDescriptor {symbol} = {descriptor};"),
+            );
+        }
     }
 }
 

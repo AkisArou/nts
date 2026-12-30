@@ -43,6 +43,7 @@ mod edges;
 #[cfg(test)]
 mod erased_arrays_tests;
 mod error_members;
+pub(super) mod primitive;
 mod uncaught;
 pub(super) use edges::{ClassTarget, Plan, conversion_inputs};
 
@@ -53,16 +54,41 @@ pub(super) use edges::{ClassTarget, Plan, conversion_inputs};
 pub(super) struct Check {
     pub function: String,
     pub flag: ValueId,
+    pub taken: ValueId,
     pub entries: std::sync::Arc<[String]>,
+    pub formatter: Option<ValueId>,
+    pub conversion_errors: Vec<ValueId>,
+    pub array_elements_may_throw: bool,
 }
 
-pub(super) fn settle_checks(program: &mut Program, checks: &mut Vec<Check>) {
+fn retain_printers(program: &mut Program) {
+    let present = program.funcs.iter().map(|func| func.name.clone()).collect();
+    crate::hir::reachable::retain_printed(program, &present);
+}
+
+fn settle_checks(
+    program: &mut Program,
+    checks: &mut Vec<Check>,
+    joins_symbols: impl Fn(&Func, ValueId) -> bool,
+) {
     if checks.is_empty() {
         return;
     }
-    let present = program.funcs.iter().map(|func| func.name.clone()).collect();
-    crate::hir::reachable::retain_printed(program, &present);
-    let mut selected: rustc_hash::FxHashSet<&str> = program.printing_functions().collect();
+    retain_printers(program);
+    let mut selected: rustc_hash::FxHashSet<&str> = program
+        .printing_functions()
+        .chain(
+            program
+                .primitive_descriptors
+                .values()
+                .flat_map(crate::hir::PrimitiveMethods::entries)
+                .filter_map(|name| name.strip_suffix("@primitive")),
+        )
+        .collect();
+    let has_complex_string_hook = program
+        .primitive_descriptors
+        .values()
+        .any(|methods| methods.to_string.is_some());
     let getters: Vec<_> = program
         .funcs
         .iter()
@@ -81,26 +107,70 @@ pub(super) fn settle_checks(program: &mut Program, checks: &mut Vec<Check>) {
     // Resolve names before mutating bodies; no signature/presence criterion is
     // re-derived here. Program::printed is the callback selection authority.
     let mut clear = Vec::new();
-    checks.retain(|check| {
+    checks.retain_mut(|check| {
         let Some(&at) = functions.get(check.function.as_str()) else {
             return false;
         };
-        if check
-            .entries
-            .iter()
-            .any(|entry| selected.contains(entry.as_str()))
+        let func = &program.funcs[at];
+        let formatter = check
+            .formatter
+            .and_then(|value| func.values.get(value.0 as usize));
+        let descriptor_formatter = formatter
+            .is_some_and(|op| crate::hir::reachable::converts_through_a_descriptor(&op.kind));
+        let known_raising = formatter.and_then(|op| match &op.kind {
+            OpKind::Call {
+                callee: super::Callee::Direct(name),
+                ..
+            } => functions.get(name.as_str()).map(|&at| {
+                let printer = &program.funcs[at];
+                printer.raises || error_members::accessor_can_raise(printer)
+            }),
+            OpKind::ConstString(_) => Some(false),
+            _ => None,
+        });
+        if descriptor_formatter
+            && let Some(Op {
+                kind: OpKind::Call { args, .. },
+                ..
+            }) = formatter
+            && let Some(&value) = args.first()
         {
+            // The refusal cascade can drop callbacks but cannot add array
+            // operands. Keep this operand fact when it settles checks again.
+            check.array_elements_may_throw |= joins_symbols(func, value);
+        }
+        let can_make_markers =
+            descriptor_formatter && (has_complex_string_hook || check.array_elements_may_throw);
+        if !can_make_markers {
+            clear.extend(check.conversion_errors.iter().map(|&test| (at, test)));
+        }
+        if known_raising.unwrap_or_else(|| {
+            can_make_markers
+                || check
+                    .entries
+                    .iter()
+                    .any(|entry| selected.contains(entry.as_str()))
+        }) {
             true
         } else {
-            clear.push((at, check.flag));
+            clear.extend([(at, check.flag), (at, check.taken)]);
             false
         }
     });
-    for (at, flag) in clear {
-        if let Some(op) = program.funcs[at].values.get_mut(flag.0 as usize)
-            && matches!(&op.kind, OpKind::Call { callee: super::Callee::External(name), .. } if name == "nts_raising")
-        {
-            op.kind = OpKind::ConstInt(0);
+    for (at, test) in clear {
+        if let Some(op) = program.funcs[at].values.get_mut(test.0 as usize) {
+            op.kind = match &op.kind {
+                OpKind::Call {
+                    callee: super::Callee::External(name),
+                    ..
+                } if name == "nts_raising" => OpKind::ConstInt(0),
+                OpKind::Call {
+                    callee: super::Callee::External(name),
+                    ..
+                } if name == "nts_raise_take" => OpKind::ConstUndefined,
+                OpKind::Binary { op: BinOp::Eq, .. } => OpKind::ConstBool(false),
+                _ => continue,
+            };
         }
     }
 }
@@ -155,7 +225,7 @@ pub(super) fn decide(
             naming,
             program,
             layout,
-            &layout.types,
+            &program.base_descriptor_types(layout),
         );
         printed.insert(layout.name.clone(), settle(answer, &layout.types));
         // Each class sharing the layout prints as its own types agree, which
@@ -352,7 +422,9 @@ fn printing(
 fn own_to_string(naming: &Naming, program: &Program, ty: TypeId) -> Option<Printed> {
     let target = match naming.printers.class_target(ty) {
         edges::ClassTarget::Default => return None,
-        edges::ClassTarget::Unavailable => return Some(Printed::Refused),
+        edges::ClassTarget::Unavailable | edges::ClassTarget::SetterOnly => {
+            return Some(Printed::Refused);
+        }
         edges::ClassTarget::Method(target) => target,
     };
     let name = target.entry_name(naming.throwing.contains(&target.symbol));
@@ -630,11 +702,15 @@ fn span(from: ValueId, to: ValueId) -> Vec<ValueId> {
 /// both, so the direct form and the runtime's cannot print differently -- and
 /// the runtime one is a load, an indirect call and the erasing, where this is
 /// a call or nothing.
-pub(super) fn devirtualize(
+pub(super) fn finalize(
     snapshot: &SemanticSnapshot,
     hierarchy: &Hierarchy,
-    program: &mut Program,
-) {
+    lowered: &mut Lowered,
+) -> bool {
+    let program = &mut lowered.program;
+    if !lowered.arrivals.printer_checks.is_empty() {
+        retain_printers(program);
+    }
     // Each laid-out type's answer, through its class where it shares its
     // layout with others (`Program::printing`), found once: `direct_form`
     // asks it for every conversion while the bodies are being rewritten.
@@ -644,7 +720,11 @@ pub(super) fn devirtualize(
         let classes = identities.at(layout);
         for ty in &layout.types {
             let class = classes.distinct_for(*ty);
-            if let Some(answer) = program.printing(layout, class) {
+            if let Some(answer) = program.printing(layout, class)
+                && program
+                    .primitive_methods(layout, class)
+                    .is_none_or(|methods| methods.to_string.is_none())
+            {
                 by_type.insert(*ty, (at, answer.clone()));
             }
         }
@@ -713,6 +793,14 @@ pub(super) fn devirtualize(
             }
         }
     }
+    let erased = may_erase_a_joined_object(snapshot, hierarchy, program);
+    let erased_arrays = erased == JoinedText::Array;
+    settle_checks(
+        program,
+        &mut lowered.arrivals.printer_checks,
+        |func, value| may_join_a_symbol(snapshot, hierarchy, erased_arrays, func, value),
+    );
+    erased != JoinedText::None
 }
 
 /// How every laid-out type prints, as `direct_form` asks it.
@@ -756,6 +844,9 @@ fn direct_form(
     let OpKind::Erase { value, .. } = func.values[erased.0 as usize].kind else {
         return None;
     };
+    if crate::hir::claims::is_claim(&func.values[value.0 as usize].kind) {
+        return None;
+    }
     match &func.values[value.0 as usize].ty {
         HirType::Managed(ManagedType::Object(ty)) if is_a_class(snapshot, hierarchy, *ty) => {
             // Every type a value of the class can be, each with its layout and
@@ -839,20 +930,64 @@ pub(in crate::hir) fn may_print_joined_text(
     }
     match &func.values[represented.0 as usize].ty {
         HirType::Erased => erased_joins,
-        ty => may_be_joined(snapshot, hierarchy, ty),
+        ty => joined_text_type(snapshot, hierarchy, ty) != JoinedText::None,
     }
 }
 
-/// The runtime joins arrays, typed array views and template objects. An
-/// object type that is not a class may describe one that satisfies it.
-fn may_be_joined(snapshot: &SemanticSnapshot, hierarchy: &Hierarchy, ty: &HirType) -> bool {
-    match ty {
-        HirType::Managed(ManagedType::Array(_) | ManagedType::View(_) | ManagedType::Template) => {
-            true
+/// An array implicitly converts its elements to strings. Only a join that
+/// might reach a Symbol needs the generated Symbol `TypeError` path.
+fn may_join_a_symbol(
+    snapshot: &SemanticSnapshot,
+    hierarchy: &Hierarchy,
+    erased_arrays: bool,
+    func: &Func,
+    operand: ValueId,
+) -> bool {
+    let mut op = func.value(operand);
+    while let OpKind::Erase { value, .. } = op.kind {
+        op = func.value(value);
+        if crate::hir::claims::is_claim(&op.kind) {
+            return erased_arrays;
         }
-        HirType::Managed(ManagedType::Object(ty)) => !is_a_class(snapshot, hierarchy, *ty),
-        HirType::PossiblyUndefined(inner) => may_be_joined(snapshot, hierarchy, inner),
-        _ => false,
+    }
+    let mut ty = &op.ty;
+    let mut element = false;
+    loop {
+        match ty {
+            HirType::Managed(ManagedType::Array(inner)) => {
+                ty = inner;
+                element = true;
+            }
+            HirType::PossiblyUndefined(inner) => ty = inner,
+            HirType::Erased => return element || erased_arrays,
+            HirType::Managed(ManagedType::Symbol) => return element,
+            ty => return joined_text_type(snapshot, hierarchy, ty) == JoinedText::Array,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JoinedText {
+    None,
+    View,
+    Array,
+}
+
+/// Arrays can contain Symbols. Typed views join numeric elements and only
+/// need to report exceeding the string limit.
+fn joined_text_type(
+    snapshot: &SemanticSnapshot,
+    hierarchy: &Hierarchy,
+    ty: &HirType,
+) -> JoinedText {
+    match ty {
+        HirType::Managed(ManagedType::Array(_) | ManagedType::Template) => JoinedText::Array,
+        HirType::Managed(ManagedType::View(_)) => JoinedText::View,
+        HirType::Managed(ManagedType::Object(ty)) if !is_a_class(snapshot, hierarchy, *ty) => {
+            JoinedText::Array
+        }
+        HirType::PossiblyUndefined(inner) => joined_text_type(snapshot, hierarchy, inner),
+        _ => JoinedText::None,
     }
 }
 
@@ -863,7 +998,7 @@ fn may_be_joined(snapshot: &SemanticSnapshot, hierarchy: &Hierarchy, ty: &HirTyp
 /// An erased value is made in one of three places, and every other operation
 /// only moves one the program already holds (a load, a block parameter, a
 /// call of the program's own function). It can reach the runtime printer when
-/// - the program erases a value that may be joined ([`may_be_joined`]);
+/// - the program erases a value that may be joined ([`joined_text_type`]);
 /// - a call outside the program answers one: a runtime helper answers erased
 ///   values it made unless its table says it never makes an array
 ///   (`runtime::erased_arrays`), and any other external, a native call or an
@@ -875,20 +1010,23 @@ fn may_be_joined(snapshot: &SemanticSnapshot, hierarchy: &Hierarchy, ty: &HirTyp
 ///
 /// It fails closed: an operation it does not know to move a value, that
 /// answers an erased value or an object that may hold one, may make an array.
-pub(in crate::hir) fn may_erase_a_joined_object(
+fn may_erase_a_joined_object(
     snapshot: &SemanticSnapshot,
     hierarchy: &Hierarchy,
     program: &Program,
-) -> bool {
+) -> JoinedText {
     let outside: rustc_hash::FxHashSet<&str> = crate::hir::reachable::outside_callers(program)
         .into_iter()
         .chain(crate::hir::reachable::callback_names(program))
         .collect();
-    program.funcs.iter().any(|func| {
+    let mut erased_view = false;
+    let erased_array = program.funcs.iter().any(|func| {
         let from_a_host = outside.contains(func.name.as_str());
         func.values.iter().any(|op| match &op.kind {
             OpKind::Erase { value, .. } => {
-                may_be_joined(snapshot, hierarchy, &func.values[value.0 as usize].ty)
+                let joined = joined_text_type(snapshot, hierarchy, &func.values[value.0 as usize].ty);
+                erased_view |= joined == JoinedText::View;
+                joined == JoinedText::Array
             }
             OpKind::Call {
                 callee: super::Callee::External(name),
@@ -932,7 +1070,14 @@ pub(in crate::hir) fn may_erase_a_joined_object(
             | OpKind::ConstUndefined => false,
             _ => may_hold_erased(&op.ty),
         })
-    })
+    });
+    if erased_array {
+        JoinedText::Array
+    } else if erased_view {
+        JoinedText::View
+    } else {
+        JoinedText::None
+    }
 }
 
 /// Whether a value of a type may be, or hold, an erased value: an object's
@@ -979,5 +1124,12 @@ pub(super) fn is_a_class(snapshot: &SemanticSnapshot, hierarchy: &Hierarchy, ty:
 /// the actual program. Repeated as the refusal cascade removes callbacks;
 /// before suspension and optimization can move or renumber recorded values.
 pub(in crate::hir) fn settle_printer_checks(lowered: &mut Lowered) {
-    printed::settle_checks(&mut lowered.program, &mut lowered.arrivals.printer_checks);
+    if !lowered.arrivals.printer_checks.is_empty() {
+        printed::retain_printers(&mut lowered.program);
+        printed::settle_checks(
+            &mut lowered.program,
+            &mut lowered.arrivals.printer_checks,
+            |_, _| false,
+        );
+    }
 }

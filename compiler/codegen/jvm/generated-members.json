@@ -2,6 +2,8 @@
   "version": 1,
   "fixed": {
     "PRINT": "¢nts$print",
+    "PRIMITIVE_VALUE": "¢nts$primitiveValue",
+    "PRIMITIVE_STRING": "¢nts$primitiveString",
     "NAME": "¢nts$name",
     "CLASS_NAME": "¢nts$class",
     "PRESENCE": "¢nts$presence",

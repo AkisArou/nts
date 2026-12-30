@@ -1,4 +1,4 @@
-// expect: a conversion to string from `RegExp`
+// expect: nothing refused -- FIXED, kept as a guard
 export function control(): string {
   return String("/a/");
 }

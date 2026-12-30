@@ -94,6 +94,26 @@ impl FuncBuilder<'_> {
         self.lower_arguments_gathering(call, arguments, None, Some(receiver))
     }
 
+    /// An implicit call supplies no arguments, so the selected declaration
+    /// provides its defaults and the receiver those defaults may read.
+    pub(super) fn lower_implicit_arguments(
+        &mut self,
+        site: NodeId,
+        declaration: NodeId,
+        receiver: ValueId,
+    ) -> Result<Vec<ValueId>, Diagnostic> {
+        let before = self
+            .argument_declaration
+            .replace(super::RunBody::declared(site, declaration));
+        let handled = self.raising_calls.insert(site);
+        let args = self.lower_arguments_on(site, &[], receiver);
+        if handled {
+            self.raising_calls.remove(&site);
+        }
+        self.argument_declaration = before;
+        args
+    }
+
     /// The same, for a callee whose rest parameter is not a rest *array*.
     ///
     /// A C variadic tail is not one value. `open(path, flags, mode)` passes

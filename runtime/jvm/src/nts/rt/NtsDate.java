@@ -1,3 +1,4 @@
+// Generated from a member-templates source by generate-members.ts. Do not edit.
 package nts.rt;
 
 /**
@@ -12,7 +13,7 @@ package nts.rt;
  * is the same shape with the collector's header supplied by the platform, which
  * is what every managed type on this lane looks like.
  */
-public final class NtsDate {
+public final class NtsDate implements NtsPrimitive {
     /** Milliseconds since the epoch, already clipped. */
     public final double ms;
 
@@ -37,6 +38,8 @@ public final class NtsDate {
         double whole = ms < 0 ? -Math.floor(-ms) : Math.floor(ms);
         return new NtsDate(whole == 0.0 ? 0.0 : whole);
     }
+
+    @Override public NtsValue ¢nts$primitiveValue() { return NtsValue.ofNumber(ms); }
 
     /** `getTime()` and `valueOf()`, which are the same operation under two names. */
     public static double value(NtsDate date) { return date.ms; }

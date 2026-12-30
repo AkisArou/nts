@@ -1158,14 +1158,14 @@ impl OpKind {
         }
     }
 
-    /// A collection cursor's payload at the view's element type: a claim
-    /// that [`claims::resolve`] licenses from the contents proof or checks.
+    /// A payload at a type the source asserts. Preparation licenses it from
+    /// the contents proof or checks the tag at uses that need a native value.
     #[must_use]
     pub const fn claimed_unerase(value: ValueId) -> Self {
         Self::Unerase {
             value,
             failure: None,
-            licence: Licence::CollectionClaim,
+            licence: Licence::RepresentationClaim,
         }
     }
 }
@@ -1176,15 +1176,13 @@ pub enum Licence {
     /// Narrowing licensed it: a tag test on the path that reaches it, or a
     /// proof of every value that can arrive.
     Proved,
-    /// A `Map` or `Set` cursor read at its view's element type. A view's type
-    /// argument is not a licence: a wider alias may have stored anything
-    /// (`docs/language/types.md#decisions`). Raw HIR only; preparation
-    /// resolves every claim before a backend sees the program.
-    CollectionClaim,
-    /// A [`Self::CollectionClaim`] stored into a field that `scalarize` made a
-    /// value. A slot holds its own type, so an unproved claim is tested where
-    /// it was stored and not where the field is read, whose uses lowering
-    /// typed as the slot's.
+    /// A source type claims a representation the value might not have. A
+    /// collection may have wider aliases, and a numeric step may yield a
+    /// `BigInt` through an erased operand. Raw HIR only. Preparation resolves
+    /// every claim before a backend sees the program.
+    RepresentationClaim,
+    /// A claim stored into a field scalarization made a value. The slot's
+    /// own representation is checked at the store, before its typed reads.
     StoredClaim,
 }
 
@@ -3036,7 +3034,14 @@ pub const BOXED_RECORD: u32 = HANDLE_BOX_COM - 1;
 
 /// The lowest of the ids fixed from the top of the cells' band, counting
 /// down: the Objective-C states' band, growing up, must stay below it.
-pub const FIXED_FROM_THE_TOP: u32 = BOXED_RECORD;
+pub const FIXED_FROM_THE_TOP: u32 = ERASED_HOOK_SIGNATURE;
+
+/// The layouts of runtime boxes, independent of the checker’s wrapper types.
+pub const NUMBER_WRAPPER: u32 = BOXED_RECORD - 1;
+pub const STRING_WRAPPER: u32 = NUMBER_WRAPPER - 1;
+pub const BOOLEAN_WRAPPER: u32 = STRING_WRAPPER - 1;
+/// The uniform callable face used by an erased primitive-hook field.
+pub const ERASED_HOOK_SIGNATURE: u32 = BOOLEAN_WRAPPER - 1;
 
 // The fixed ids are distinct, count down one at a time from the top of the
 // band, and end at `FIXED_FROM_THE_TOP` -- a checked fact, so one inserted
@@ -3047,6 +3052,10 @@ const _: () = {
         HANDLE_BOX_OBJC,
         HANDLE_BOX_COM,
         BOXED_RECORD,
+        NUMBER_WRAPPER,
+        STRING_WRAPPER,
+        BOOLEAN_WRAPPER,
+        ERASED_HOOK_SIGNATURE,
     ];
     let mut at = 1;
     while at < fixed.len() {
@@ -3600,6 +3609,26 @@ pub enum Printed {
     Refused,
 }
 
+/// A descriptor's ordinary conversion methods. Each generated adapter takes
+/// the receiver and returns the actual JavaScript result in an erased slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrimitiveMethods {
+    pub value_of: Option<String>,
+    pub to_string: Option<String>,
+}
+
+impl PrimitiveMethods {
+    pub fn entries(&self) -> impl Iterator<Item = &str> {
+        self.value_of
+            .as_deref()
+            .into_iter()
+            .chain(self.to_string.as_deref())
+    }
+}
+
+/// Descriptor entries keyed by layout and, for shared layouts, semantic class.
+pub type PrimitiveDescriptors = std::collections::BTreeMap<(String, Option<u32>), PrimitiveMethods>;
+
 /// What a function of a layout is called. See [`Program::function_names`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionName {
@@ -3745,6 +3774,7 @@ pub struct Program {
     /// that hides a prototype getter. The JVM gives only these types storage
     /// for the presence bit when their superclass supplies no presence word.
     pub error_message_owners: std::collections::BTreeSet<TypeId>,
+    pub primitive_descriptors: PrimitiveDescriptors,
     /// The signature layouts, by name, whose calls take the typed entry
     /// (`closure_slot`): every layout extending one is a closure class whose
     /// `#call` takes exactly the signature's parameter representations and
@@ -4368,6 +4398,23 @@ impl Program {
         })
     }
 
+    /// Allocated records use the layout descriptor even where a class shares
+    /// their storage. Class-specific descriptors carry their own hooks, so
+    /// those classes cannot determine the plain records' conversion.
+    fn base_descriptor_types<'a>(&self, layout: &'a Layout) -> std::borrow::Cow<'a, [TypeId]> {
+        let mut records = layout
+            .types
+            .iter()
+            .copied()
+            .filter(|ty| self.plain_records.contains(ty))
+            .peekable();
+        if records.peek().is_some() {
+            std::borrow::Cow::Owned(records.collect())
+        } else {
+            std::borrow::Cow::Borrowed(&layout.types)
+        }
+    }
+
     /// How an object of `layout` prints: as an instance of `class`, one of
     /// [`LayoutClasses::distinct`], or by the layout's own entry -- what a
     /// plain record or an interface-typed object of the shape prints by. The
@@ -4382,6 +4429,23 @@ impl Program {
                     .and_then(|classes| classes.get(&class.symbol))
             })
             .or_else(|| self.printed.get(&layout.name))
+    }
+
+    /// The ordinary conversion hooks of a descriptor, after callback pruning.
+    #[must_use]
+    pub fn primitive_methods(
+        &self,
+        layout: &Layout,
+        class: Option<&ClassIdentity>,
+    ) -> Option<&PrimitiveMethods> {
+        self.primitive_descriptors
+            .get(&(layout.name.clone(), class.map(|class| class.symbol)))
+    }
+
+    pub fn primitive_functions(&self) -> impl Iterator<Item = &str> {
+        self.primitive_descriptors
+            .values()
+            .flat_map(PrimitiveMethods::entries)
     }
 
     /// Every function some descriptor prints by, in either table: what
@@ -4419,7 +4483,7 @@ impl Program {
 
     /// Whether anything uses the layout's own identity rather than a class's.
     /// Allocations and descriptor tests choose through the same class types as
-    /// `distinct_identities`; an interface cast can still name the shape even
+    /// [`LayoutClasses::distinct`]; an interface cast can still name the shape even
     /// when no plain record is allocated. Inspect live ops, since dead arena
     /// entries cannot keep a descriptor in the emitted program -- a plain
     /// record ([`Program::plain_records`]) included: lowering recorded where

@@ -832,7 +832,9 @@ fn compact(func: &mut Func, arrivals: &mut Arrivals) -> Result<(), &'static str>
     }
     for check in &arrivals.printer_checks {
         if check.function == func.name {
-            keep.insert(check.flag);
+            keep.extend([check.flag, check.taken]);
+            keep.extend(check.formatter);
+            keep.extend(check.conversion_errors.iter().copied());
         }
     }
     let mut pending: Vec<_> = keep.iter().copied().collect();
@@ -889,6 +891,11 @@ fn compact(func: &mut Func, arrivals: &mut Arrivals) -> Result<(), &'static str>
     for check in &mut arrivals.printer_checks {
         if check.function == func.name {
             check.flag = remap(check.flag);
+            check.taken = remap(check.taken);
+            check.formatter = check.formatter.map(remap);
+            for test in &mut check.conversion_errors {
+                *test = remap(*test);
+            }
         }
     }
     if let Some(sites) = arrivals.catch_calls.get_mut(&func.name) {

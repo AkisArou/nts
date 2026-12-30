@@ -50,6 +50,12 @@ pub const HANDLE_HOST: u32 = 11;
 /// native runtime boxes the 128-bit value (`NtsBigIntBox`), and the JVM
 /// runtime holds its own.
 pub const BIGINT: u32 = 16;
+
+/// A pending failure to convert an object to a primitive. The compiled
+/// language boundary constructs the corresponding error.
+pub const OBJECT_PRIMITIVE_ERROR: u32 = 17;
+/// A pending failure to convert a Symbol implicitly to a string.
+pub const SYMBOL_TEXT_ERROR: u32 = 18;
 /// The tag a counted handle of `family` carries in an erased value, which is
 /// its family's place in the block; `None` for a C pointer nothing counts,
 /// which no erased value holds, and for a host family, which has no place

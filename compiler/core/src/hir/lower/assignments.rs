@@ -1,8 +1,8 @@
 //! Evaluate ordinary, compound, logical, and stepping assignments through their places.
 
 use super::{
-    BinOp, Branch, Diagnostic, FuncBuilder, HirType, NodeId, NumberHint, OpKind, ValueId,
-    bitwise_operator_of, syntax,
+    BinOp, Branch, Diagnostic, FuncBuilder, HirType, NodeId, OpKind, ValueId, bitwise_operator_of,
+    syntax,
 };
 
 /// The operator a compound-assignment token applies.
@@ -167,88 +167,30 @@ impl FuncBuilder<'_> {
     ) -> Result<(ValueId, ValueId), Diagnostic> {
         let place = self.place_of(target)?;
         let current = self.read_place(target, &place)?;
+        if self.may_be_object(target, current)
+            || (self.values[current.0 as usize].ty == HirType::Erased
+                && !self.only_primitives(target))
+        {
+            let current = self.numeric_operand(id, target, current)?;
+            let stepped = self.apply_numeric_unary(
+                id,
+                current,
+                super::primitive_operators::NumericUnary::Step(op),
+            )?;
+            let current = self.claim_primitive_answer(id, current);
+            let stepped = self.claim_primitive_answer(id, stepped);
+            self.write_place(id, &place, stepped)?;
+            return Ok((current, stepped));
+        }
         let origin = self.origin(id);
         let ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, "a step"))?;
-        // `++x` is `ToNumeric(x) + 1`, and `ToNumeric` is `ToNumber` with one
-        // exception: a BigInt stays a BigInt and steps by `1n`. So an operand
-        // whose representation is *known* takes the conversion unary `+` already
-        // applies, which is one function rather than a second rule about which
-        // types a step may add one to.
-        //
-        // Without it the `Binary` below was pushed at the checker's type for the
-        // *whole expression* -- `number` -- while the operand kept its own, and a
-        // later pass made them agree the only way it can, by converting a pointer
-        // to a double. `++{}` answered **1** where node answers `NaN`
-        // (`outcomes/an-object-incremented`), silently, because the object became
-        // a zero. `{} * 1` is refused, so `++` alone was converting.
-        //
-        // It also refuses the impossible case *where the conversion is
-        // impossible*: `ToNumber` of an object is `ToPrimitive`, which runs
-        // `valueOf` and `toString` off a prototype chain, and
-        // `coerce_to_number`'s fallthrough says so by name. A string and an array
-        // were already refused, but at the **write-back** a step later -- `a
-        // number where a string is wanted` -- which names the store rather than
-        // the conversion that cannot happen.
-        //
-        // # Where the conversion is sound, and what happens where it is not
-        //
-        // `coerce_to_number` answers for four representations and refuses the
-        // rest, and `step` wants only the arms that are *right* -- so it asks
-        // first rather than converting and reporting the refusal. Two arms it
-        // must not take, for opposite reasons:
-        //
-        // **A BigInt, permanently, because the conversion gives the opposite
-        // answer.** `++1n` is `2n` with `typeof === "bigint"`, while `+1n`
-        // *throws* -- so routing one through the arm that rounds a BigInt to a
-        // double would answer 2 where the language says 2n. Checked against node
-        // rather than read off the specification. (`Number(x)`, which *does*
-        // round a BigInt, has its own arm: `coerce_explicit_number`.)
-        //
-        // **An erased value whose type admits an object**, because `ToNumber` of
-        // one is `ToPrimitive`: it runs `valueOf` and `toString` off a prototype
-        // chain, so `++[5]` is 6 and no fixed layout can answer it.
-        // `only_primitives` is the same question `coerce_to_number`'s own erased
-        // arm asks, asked here so the answer decides rather than a refusal
-        // travelling up.
-        //
-        // **And where it is not sound the operand is handed on untouched, which
-        // is today's behaviour and today's recorded wrong answer.** That is
-        // deliberate rather than timid, and the numbers are why. Refusing the
-        // unsound case instead costs
-        // `test/language/statements/function/S13_A4_T2.js`, where `function
-        // __func(arg) { return ++arg }` called as `__func(1)` computes 2 today and
-        // is not hollow -- an untyped parameter is an `any`, so it admits an
-        // object and would refuse. Handing it on keeps that pass and leaves
-        // `outcomes/an-object-incremented` exactly as it is: `var obj = {}` is
-        // *erased*, because `{}` is the empty object type and not a layout, so it
-        // was never the concrete-object case it reads as. One recorded failure
-        // stays a recorded failure; no pass becomes a refusal.
-        //
-        // What removes that residue is a **tag dispatch**, not a wider rule here:
-        // `nts_value_to_number` is already ToNumber over the tags and is right for
-        // a number, a string, a boolean, `null`, `undefined` and a plain object.
-        // What it owes first is its reference arm, which answers `NaN` on the
-        // stated argument that lowering never emits the call where an object can
-        // arrive -- so making it reachable would turn a documented unreachable
-        // case into a silent one for an array. That is its own commit.
-        //
-        // Where the program declares no conversion of its own, the tag decides
-        // instead (`erased_to_number`), and a bigint stops by name there.
-        let convertible = match self.values[current.0 as usize].ty {
-            HirType::BigInt => false,
-            HirType::Erased => self.only_primitives(target),
-            _ => true,
-        };
-        let current = if convertible {
-            self.coerce_to_number(id, target, current)?
-        } else if self.values[current.0 as usize].ty == HirType::Erased {
-            self.erased_to_number(id, current, NumberHint::Numeric)?
-                .unwrap_or(current)
-        } else {
+        let current = if self.values[current.0 as usize].ty == HirType::BigInt {
             self.record_cut_native_primitive(id, target, current);
             current
+        } else {
+            self.coerce_to_number(id, target, current)?
         };
         // The `1` is one of the operand's own kind, which is the same rule the
         // conversion above is: a step reads the *operand's* representation and not
@@ -307,13 +249,30 @@ impl FuncBuilder<'_> {
         let place = self.place_of(lhs_node)?;
         let current = self.read_place(lhs_node, &place)?;
         let addend = self.lower_expression(rhs_node)?;
+        if let Some(result) =
+            self.primitive_compound(id, [lhs_node, rhs_node], [current, addend], compound)
+        {
+            let updated = result?;
+            self.write_place(id, &place, updated)?;
+            return Ok(updated);
+        }
         let mut ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, "a compound assignment"))?;
         // `s += o` converts `o` as `s + o` does: see `lower_binary`.
         let (current, addend) = if matches!(compound, Compound::Op(BinOp::Add)) {
-            let current = self.ordinary_to_primitive(id, lhs_node, current)?;
-            let addend = self.ordinary_to_primitive(id, rhs_node, addend)?;
+            let current = self.convert_to_primitive(
+                id,
+                lhs_node,
+                current,
+                super::primitive_conversion::PrimitiveHint::Default,
+            )?;
+            let addend = self.convert_to_primitive(
+                id,
+                rhs_node,
+                addend,
+                super::primitive_conversion::PrimitiveHint::Default,
+            )?;
             self.booleans_as_numbers(id, current, addend)
         } else {
             self.record_cut_native_primitive(id, lhs_node, current);
@@ -335,8 +294,8 @@ impl FuncBuilder<'_> {
                 let (op, current, addend) = if matches!(op, BinOp::Add) && ty.is_managed() {
                     (
                         BinOp::Concat,
-                        self.as_implicit_string(lhs_node, current)?,
-                        self.as_implicit_string(rhs_node, addend)?,
+                        self.primitive_implicit_string(lhs_node, current)?,
+                        self.primitive_implicit_string(rhs_node, addend)?,
                     )
                 } else {
                     (op, current, addend)

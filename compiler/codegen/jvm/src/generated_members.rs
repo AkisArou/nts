@@ -3,6 +3,8 @@
 pub const PREFIX: &str = "¢nts$";
 pub const LEGACY_RAISING_SUFFIX: &str = "$raises";
 pub const PRINT: &str = "¢nts$print";
+pub const PRIMITIVE_VALUE: &str = "¢nts$primitiveValue";
+pub const PRIMITIVE_STRING: &str = "¢nts$primitiveString";
 pub const NAME: &str = "¢nts$name";
 pub const CLASS_NAME: &str = "¢nts$class";
 pub const PRESENCE: &str = "¢nts$presence";
@@ -108,6 +110,8 @@ fn readable_name(prefix: &str, key: &str) -> String {
 
 pub const SPECIMENS: &[&str] = &[
     "¢nts$print",
+    "¢nts$primitiveValue",
+    "¢nts$primitiveString",
     "¢nts$name",
     "¢nts$class",
     "¢nts$presence",
@@ -136,6 +140,8 @@ pub const SPECIMENS: &[&str] = &[
 
 pub const JAVA_TOKENS: &[(&str, &str)] = &[
     ("@@PRINT@@", PRINT),
+    ("@@PRIMITIVE_VALUE@@", PRIMITIVE_VALUE),
+    ("@@PRIMITIVE_STRING@@", PRIMITIVE_STRING),
     ("@@NAME@@", NAME),
     ("@@CLASS_NAME@@", CLASS_NAME),
     ("@@PRESENCE@@", PRESENCE),

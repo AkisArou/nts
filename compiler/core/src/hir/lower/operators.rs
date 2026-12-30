@@ -1,8 +1,8 @@
 //! Lower unary, binary, numeric, bitwise, and comparison operators and their width/representation choices.
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeData, NodeId, NumberHint, OpKind,
-    Origin, UnOp, ValueId, compound_operator, logical_assignment, spelling, syntax,
+    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeData, NodeId, OpKind, Origin, UnOp,
+    ValueId, compound_operator, logical_assignment, spelling, syntax,
 };
 use crate::hir::Absent;
 
@@ -15,7 +15,7 @@ pub(super) const fn strict_operator(token: u16) -> bool {
 }
 
 /// The bitwise operator a token spells, if it spells one.
-const fn bitwise_operator(token: u16) -> Option<BinOp> {
+pub(super) const fn bitwise_operator(token: u16) -> Option<BinOp> {
     Some(match token {
         syntax::AMPERSAND_TOKEN => BinOp::BitAnd,
         syntax::BAR_TOKEN => BinOp::BitOr,
@@ -341,6 +341,17 @@ impl FuncBuilder<'_> {
                 return self.throw_conversion_of_a_symbol(id, to);
             }
             self.record_cut_native_primitive(id, *operand, value);
+            if self.may_be_object(*operand, value)
+                || self.values[value.0 as usize].ty == HirType::BigInt
+            {
+                let value = self.numeric_operand(id, *operand, value)?;
+                let answer = self.apply_numeric_unary(
+                    id,
+                    value,
+                    super::primitive_operators::NumericUnary::Complement,
+                )?;
+                return Ok(self.claim_primitive_answer(id, answer));
+            }
             let origin = self.origin(id);
             // A bigint has the same complement without the coercion, over
             // however many bits it holds.
@@ -402,29 +413,23 @@ impl FuncBuilder<'_> {
         // `truthy` is the rule and is already emitted for `&&`, `||` and every
         // `if`; every backend has an arm for it. This operator was the one that
         // did not ask.
+        if op == UnOp::Neg
+            && (self.may_be_object(*operand, value)
+                || (self.values[value.0 as usize].ty == HirType::Erased
+                    && !self.only_primitives(*operand)))
+        {
+            let value = self.numeric_operand(id, *operand, value)?;
+            let answer = self.apply_numeric_unary(
+                id,
+                value,
+                super::primitive_operators::NumericUnary::Negate,
+            )?;
+            return Ok(self.claim_primitive_answer(id, answer));
+        }
         let value = if op == UnOp::Not {
             self.truthy(id, value)
         } else if op == UnOp::Neg && !matches!(self.values[value.0 as usize].ty, HirType::BigInt) {
-            // **`-x` is `ToNumeric(x)` negated**, and unary `+` two arms up is
-            // the same conversion with nothing to do afterwards. It had the
-            // coercion and this did not, so `-"3"` negated a *pointer*: the
-            // backend emitted `(double)v0` on an `NtsString *`, which clang
-            // rejects and `emit-c` refused nothing about. The comment above
-            // describes that exact symptom, for `+`, one operator over.
-            //
-            // A `bigint` is the arm `ToNumeric` keeps: `-1n` is a bigint and
-            // `ToNumber` of one is a `TypeError`, so it is negated as it is.
-            // One held erased stops by name instead (`erased_to_number`).
-            let erased_object = self.values[value.0 as usize].ty == HirType::Erased
-                && !self.only_primitives(*operand);
-            match erased_object
-                .then(|| self.erased_to_number(id, value, NumberHint::Numeric))
-                .transpose()?
-                .flatten()
-            {
-                Some(number) => number,
-                None => self.coerce_to_number(id, *operand, value)?,
-            }
+            self.coerce_to_number(id, *operand, value)?
         } else {
             self.record_cut_native_primitive(id, *operand, value);
             value
@@ -472,63 +477,11 @@ impl FuncBuilder<'_> {
         Ok(self.push(OpKind::ConstUndefined, ty, origin))
     }
 
-    /// **A relational operator over objects compared their addresses**, and
-    /// it was a wrong answer that ran rather than a refusal.
-    ///
-    /// `a > b` where both are class instances is `ToPrimitive` on each --
-    /// `valueOf` first for a relational comparison, then `toString` -- and
-    /// this compiler has neither. What it emitted was `gt %1, %7` on two
-    /// `object.new` pointers: `class Celsius { valueOf() { return this.degrees } }`
-    /// answered `a > b` **true for every input** where node answers from the
-    /// degrees, disagreeing on 29 of 29 cases.
-    ///
-    /// TypeScript permits it -- `>` between two objects is not a type error
-    /// the way `o + 1` (TS2365) and `"1" == 1` (TS2367) are -- so this is one
-    /// of the few `ToPrimitive` shapes a checking program can even write, and
-    /// the only one that was not already refused.
-    ///
-    /// Numbers, strings and `bigint` are untouched: they have no `valueOf`
-    /// step to skip, and a string comparison is the one this table has always
-    /// answered correctly.
-    /// The operands a relational comparison actually compares.
-    ///
-    /// `a > b` where either side is an object is `ToPrimitive` on each, hint
-    /// `number` -- and for a *typed* receiver that is a static dispatch,
-    /// because `valueOf` and `toString` are members this compiler already puts
-    /// on the descriptor. Everything else is returned unchanged.
-    /// The operands of an operator that needs numbers, which have to be numbers.
-    ///
-    /// The sibling of [`Self::relational_operands`], and refusing here rather than
-    /// later is the whole of it: `n + 1` on an `any` happens to refuse, because
-    /// `any + 1` is `any` and the *return* coercion catches it, but that is luck.
-    /// `let x = x + 1` assigns back into an `any` and there is no later coercion at
-    /// all, so the `Add` reached `verify` as `OperandType { found: Erased }` -- which
-    /// costs the **whole program** rather than one function, and took two recorded
-    /// test262 negatives from a recorded `fail` to no verdict.
-    ///
-    /// `HirType::NUMBER` and **not** the result type, which was the first version
-    /// and closed nothing: where both operands are erased the result is erased too,
-    /// so coercing to it is a no-op. What an arithmetic operator needs is a number,
-    /// whatever it happens to produce -- and that is the honest answer semantically
-    /// as well, since JavaScript's `+` on two values of unknown type may be
-    /// concatenation and `BinOp::Add` is not. The checker spells the provable case
-    /// `Concat`; where it can prove neither, guessing is what a refusal is for.
-    ///
-    /// **The four relational operators are here beside the five arithmetic ones**,
-    /// and for the same reason rather than by analogy: `n > 0` on an erased `n`
-    /// reached `verify` as `OperandType { op: ">", found: Erased }`, which is invalid
-    /// HIR and costs the whole program. The language compares two non-strings
-    /// numerically, and an erased operand is not provably a string -- so asking for a
-    /// number is both what the operator needs and what cannot be shown. A
-    /// pair of concrete strings remains lexical, so `"a" < "b"` still lowers.
-    ///
-    /// `==` and `!=` are deliberately **not** here: an erased operand is answered
-    /// there rather than refused, by the absence test and by
-    /// `comparable_without_coercing`, which is a different and narrower question.
-    ///
-    /// Source copies can expose concrete strings in numeric operations. They use
-    /// the existing `ToNumber`; other concrete operands keep their representation.
-    /// `Concat` uses `as_string` before reaching this helper.
+    /// Supply the scalar representations used by the numeric operators.
+    /// Object operands have already taken the primitive conversion path.
+    /// A source copy can expose strings in a numeric operation, where the
+    /// existing number conversion supplies the operand. Concatenation has
+    /// already converted its operands to strings.
     fn numeric_operands(
         &mut self,
         id: NodeId,
@@ -772,60 +725,6 @@ impl FuncBuilder<'_> {
         ))
     }
 
-    fn relational_operands(
-        &mut self,
-        id: NodeId,
-        op: BinOp,
-        lhs_node: NodeId,
-        rhs_node: NodeId,
-        lhs: ValueId,
-        rhs: ValueId,
-    ) -> Result<(ValueId, ValueId), Diagnostic> {
-        // Widths first, and before the early return, because **every** binary
-        // operation needs its two sides to be one type -- not only the relational
-        // ones this function was written for. `Eq` took the early return and was
-        // the case that broke.
-        let (lhs, rhs) = self.agree_on_one_integer_width(id, lhs, rhs);
-        if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
-            return Ok((lhs, rhs));
-        }
-        if !self.compares_objects(lhs, rhs) {
-            self.record_cut_conversion(id, lhs_node, lhs);
-            self.record_cut_conversion(id, rhs_node, rhs);
-            return Ok((lhs, rhs));
-        }
-        let converted = (
-            self.ordinary_to_primitive(id, lhs_node, lhs)?,
-            self.ordinary_to_primitive(id, rhs_node, rhs)?,
-        );
-        // Both sides have to land on one representation, and nothing here is
-        // entitled to pick. `valueOf(): number` on one and `toString(): string`
-        // on the other is a comparison between a double and a pointer, which
-        // the specification answers by converting again and this does not do.
-        let (left, right) = (
-            self.values[converted.0.0 as usize].ty.clone(),
-            self.values[converted.1.0 as usize].ty.clone(),
-        );
-        if left != right {
-            return Err(self.unsupported(
-                id,
-                "a relational comparison whose two sides convert to different \
-                 primitives, which needs the second conversion the specification \
-                 does after the first",
-            ));
-        }
-        Ok(converted)
-    }
-
-    fn compares_objects(&self, lhs: ValueId, rhs: ValueId) -> bool {
-        [lhs, rhs].iter().any(|value| {
-            matches!(
-                self.values[value.0 as usize].ty,
-                HirType::Managed(ManagedType::Object(_))
-            )
-        })
-    }
-
     pub(super) fn lower_binary(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         // Keep pending ordinary binary operands on the heap. A direct binary
         // child uses this loop; wrappers and special operators still use their
@@ -1045,16 +944,22 @@ impl FuncBuilder<'_> {
         rhs: ValueId,
     ) -> Result<ValueId, Diagnostic> {
         let [lhs_node, operator, rhs_node] = operands;
+        let token = self
+            .kind_of(operator)
+            .ok_or_else(|| self.unsupported(id, "a binary expression with no operator"))?;
+
+        if let Some(result) = self.primitive_binary(id, token, [lhs_node, rhs_node], [lhs, rhs]) {
+            return result;
+        }
+
+        // A right-hand Symbol can only throw after the left operand has
+        // performed its effectful conversion. The object path owns that order.
         if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {
             return self.throw_conversion_of_a_symbol(id, to);
         }
         let mut ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, "a binary expression"))?;
-
-        let token = self
-            .kind_of(operator)
-            .ok_or_else(|| self.unsupported(id, "a binary expression with no operator"))?;
 
         // The native paths for these operators use the operands as scalars.
         // If a source assertion only claimed that representation, replay
@@ -1075,17 +980,9 @@ impl FuncBuilder<'_> {
             self.record_cut_native_primitive(id, rhs_node, rhs);
         }
 
-        // **ToPrimitive before anything asks what the operands are**, and
-        // after both are evaluated, which is the specification's order (13.15.3).
-        // `m + ""` where `Money`'s `valueOf` answers `5` is `"5"`: the string
-        // conversion below calls `toString`, which is hint "string", and printed
-        // `"[object Object]"` -- a silent wrong answer in typed code. An object
-        // with no conversion member converts to its printed text here, so
-        // `{} + 0` in JavaScript is `"[object Object]0"` rather than an `add` of
-        // a pointer.
         let (lhs, rhs) = if token == syntax::PLUS_TOKEN {
-            let lhs = self.ordinary_to_primitive(id, lhs_node, lhs)?;
-            let rhs = self.ordinary_to_primitive(id, rhs_node, rhs)?;
+            self.record_cut_conversion(id, lhs_node, lhs);
+            self.record_cut_conversion(id, rhs_node, rhs);
             self.booleans_as_numbers(id, lhs, rhs)
         } else {
             (lhs, rhs)
@@ -1116,8 +1013,8 @@ impl FuncBuilder<'_> {
         // synthesized one would be deciding a semantic question.
         let (lhs, rhs) = if token == syntax::PLUS_TOKEN && ty.is_managed() {
             (
-                self.as_implicit_string(lhs_node, lhs)?,
-                self.as_implicit_string(rhs_node, rhs)?,
+                self.primitive_implicit_string(lhs_node, lhs)?,
+                self.primitive_implicit_string(rhs_node, rhs)?,
             )
         } else {
             (lhs, rhs)
@@ -1135,7 +1032,11 @@ impl FuncBuilder<'_> {
 
         let (lhs, rhs) = self.erased_equality_operands(token, [lhs_node, rhs_node], (lhs, rhs))?;
 
-        let (lhs, rhs) = self.relational_operands(id, op, lhs_node, rhs_node, lhs, rhs)?;
+        let (lhs, rhs) = self.agree_on_one_integer_width(id, lhs, rhs);
+        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            self.record_cut_conversion(id, lhs_node, lhs);
+            self.record_cut_conversion(id, rhs_node, rhs);
+        }
 
         if let Some(comparison) =
             self.bigint_string_comparison(id, op, lhs_node, rhs_node, lhs, rhs)

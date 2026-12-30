@@ -263,18 +263,33 @@ pub fn decided_branches(program: &mut super::Program) -> usize {
 }
 
 fn decide(func: &mut Func) -> usize {
+    decide_with(func, false)
+}
+
+/// Retire the comparisons whose only purpose was primitive dispatch.
+pub(super) fn decide_primitive_dispatch(func: &mut Func) -> usize {
+    decide_with(func, true)
+}
+
+fn decide_with(func: &mut Func, primitive_dispatch: bool) -> usize {
     let mut decided = 0;
     for index in 0..func.values.len() {
         let super::OpKind::Binary { op, lhs, rhs } = func.values[index].kind else {
             continue;
         };
-        let Some(equal) = known_equality(func, lhs, rhs) else {
-            continue;
-        };
         let answer = match op {
-            super::BinOp::Eq => equal,
-            super::BinOp::Ne => !equal,
-            _ => continue,
+            BinOp::Eq | BinOp::Ne => {
+                known_equality(func, lhs, rhs).map(|equal| equal == (op == BinOp::Eq))
+            }
+            _ => None,
+        };
+        let answer = answer.or_else(|| {
+            primitive_dispatch
+                .then(|| primitive_comparison(func, op, lhs, rhs))
+                .flatten()
+        });
+        let Some(answer) = answer else {
+            continue;
         };
         func.values[index].kind = OpKind::ConstBool(answer);
         decided += 1;
@@ -318,6 +333,36 @@ fn decide(func: &mut Func) -> usize {
         func.blocks[at].terminator = terminator;
     }
     decided
+}
+
+fn primitive_comparison(func: &Func, op: BinOp, lhs: ValueId, rhs: ValueId) -> Option<bool> {
+    let left = func.value(lhs);
+    let right = func.value(rhs);
+    match (&left.kind, &right.kind) {
+        (OpKind::ConstBool(left), OpKind::ConstBool(right))
+            if matches!(op, BinOp::Eq | BinOp::Ne) =>
+        {
+            Some((left == right) == (op == BinOp::Eq))
+        }
+        (OpKind::ConstInt(l), OpKind::ConstInt(r))
+            if left.ty == right.ty
+                && left.ty
+                    == (HirType::Int {
+                        bits: 32,
+                        signed: true,
+                    }) =>
+        {
+            let (left, right) = (i32::try_from(*l).ok()?, i32::try_from(*r).ok()?);
+            match op {
+                BinOp::Ge => Some(left >= right),
+                BinOp::Gt => Some(left > right),
+                BinOp::Le => Some(left <= right),
+                BinOp::Lt => Some(left < right),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Whether equality is known from constants or the identity of one SSA value.

@@ -256,7 +256,7 @@ NtsString *nts_array_join_any(NtsHeader *object, const NtsString *separator) {
     uint32_t tag = nts_value_tag(element);
     parts[at] = tag == NTS_TAG_UNDEFINED || tag == NTS_TAG_NULL
                     ? NTS_TEXT("")
-                    : nts_value_to_string(element);
+                    : nts_value_to_implicit_string(element);
     nts_value_release(element);
     if (nts_raising()) {
       /* Only completed strings belong to this prefix. The failed call's

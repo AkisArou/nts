@@ -1098,6 +1098,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_closures_owed", None, None, Raising::NoRaise),
+    (
+        "nts_coercing_object_to_string",
+        None,
+        None,
+        Raising::MayRaise,
+    ),
     ("nts_collect_cycles", None, None, Raising::NoRaise),
     ("nts_collection_epoch", None, None, Raising::NoRaise),
     ("nts_com_addref", None, None, Raising::MayRaise),
@@ -2427,6 +2433,18 @@ static SIGNATURES: &[Declared] = &[
         None,
         Raising::NoRaise,
     ),
+    (
+        "nts_primitive_equal",
+        Some(&[None, None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_primitive_order",
+        Some(&[None, None]),
+        Some(HirType::NUMBER),
+        Raising::NoRaise,
+    ),
     ("nts_process_start", None, None, Raising::NoRaise),
     ("nts_program_start", None, None, Raising::NoRaise),
     ("nts_promise_adopt", None, None, Raising::MayRaise),
@@ -3433,6 +3451,18 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_to_primitive",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: true,
+            }),
+        ]),
+        None,
+        Raising::MayRaise,
+    ),
+    (
         "nts_to_uint16",
         Some(&[Some(HirType::Float { bits: 64 })]),
         Some(HirType::Int {
@@ -3711,6 +3741,12 @@ static SIGNATURES: &[Declared] = &[
             signed: false,
         }),
         Raising::NoRaise,
+    ),
+    (
+        "nts_value_to_implicit_string",
+        None,
+        None,
+        Raising::MayRaise,
     ),
     (
         "nts_value_to_number",
@@ -4066,6 +4102,8 @@ const ERASED_ANSWERS: &[(&str, ErasedArrays)] = &[
     ("nts_promise_value", ErasedArrays::MayMake),
     // Only compiled code calls `nts_raise`, with a value it holds.
     ("nts_raise_take", ErasedArrays::NeverMakes),
+    // The failed conversion can return its input, but no callback result can be an array.
+    ("nts_to_primitive", ErasedArrays::NeverMakes),
     ("nts_value_load", ErasedArrays::NeverMakes),
     ("nts_value_of_boolean", ErasedArrays::NeverMakes),
     ("nts_value_of_handle", ErasedArrays::MayMake),

@@ -606,6 +606,7 @@ impl FuncBuilder<'_> {
             ));
         };
         let from_type = from;
+        self.require_layout_property_names(property, from_type)?;
         if self.known_allocation(value).is_none()
             && self.hierarchy.access_families.changes_transport(from_type)
             && !self.hierarchy.access_families.permits_spread(from_type)

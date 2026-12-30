@@ -87,6 +87,25 @@ export function converted(n: number): string {
   return shown(JSON.parse(number)) + shown(JSON.parse(absent)) + shown(JSON.parse(text));
 }
 
+class JsonText {
+  constructor(private readonly number: number) {}
+  toString(): string {
+    return "[" + (this.number | 0) + "]";
+  }
+  valueOf(): string {
+    return '"number hint"';
+  }
+}
+
+export function objectIsConvertedToJsonText(n: number): string {
+  const text: any = new JsonText(n);
+  return shown(JSON.parse(text));
+}
+
+export function objectIsConvertedToJsonTextControl(n: number): string {
+  return shown(JSON.parse(new JsonText(n).toString()));
+}
+
 export function symbolIsNotText(n: number): string {
   const value: any = Symbol(String(n));
   try {

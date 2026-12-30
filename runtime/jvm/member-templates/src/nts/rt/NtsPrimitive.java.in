@@ -1,0 +1,7 @@
+package nts.rt;
+
+/** The ordinary conversion hooks supplied by a compiled object's class. */
+public interface NtsPrimitive {
+    default NtsValue @@PRIMITIVE_VALUE@@() { return null; }
+    default NtsValue @@PRIMITIVE_STRING@@() { return null; }
+}

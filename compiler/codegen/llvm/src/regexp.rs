@@ -35,6 +35,7 @@ impl Runtime<'_> {
 pub(super) fn emit(
     out: &mut String,
     pool: &Pool<'_>,
+    literals: &nts_codegen_common::literals::Pool,
     platform: Platform,
     site: Site<'_>,
 ) -> Result<(), Diagnostic> {
@@ -81,6 +82,7 @@ pub(super) fn emit(
     }
     for (id, matcher) in pool.iter() {
         emit_matcher(out, pool, id, matcher, Runtime { site, platform })?;
+        emit_constant(out, id, matcher, literals.string(&matcher.display_text()));
     }
     Ok(())
 }
@@ -183,7 +185,6 @@ fn emit_matcher(
     );
     if matcher.matches_nothing() {
         let _ = writeln!(out, "entry:\n  ret i64 -1\n}}");
-        emit_constant(out, id, matcher);
         return Ok(());
     }
     // The search's two positions, variables the optimizer keeps in registers.
@@ -252,15 +253,14 @@ fn emit_matcher(
     let _ = writeln!(out, "advance:");
     emit_advance(out, sticky, unicode);
     let _ = writeln!(out, "no_match:\n  ret i64 -1\n}}");
-    emit_constant(out, id, matcher);
     Ok(())
 }
 
 /// The runtime's `NtsRegExpMatcher` for search `id`.
-fn emit_constant(out: &mut String, id: usize, matcher: &Matcher) {
+fn emit_constant(out: &mut String, id: usize, matcher: &Matcher, text: usize) {
     let _ = writeln!(
         out,
-        "@__nts_regexp_{id} = private constant {{ ptr, i32, i32 }} {{ ptr @__nts_regexp_search_{id}, i32 {}, i32 {} }}",
+        "@__nts_regexp_{id} = private constant {{ ptr, i32, i32, ptr }} {{ ptr @__nts_regexp_search_{id}, i32 {}, i32 {}, ptr @nts_str_{text} }}",
         matcher.state_slots, matcher.flags
     );
 }

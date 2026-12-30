@@ -119,6 +119,7 @@ pub(super) const MAKES_A_STRING: &[&str] = &[
     "nts_string_from_char_code_into",
     "nts_string_from_code_point",
     "nts_string_from_code_point_into",
+    "nts_value_to_implicit_string",
     "nts_value_to_string",
 ];
 

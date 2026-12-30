@@ -15,12 +15,26 @@
  * `new Date()` are refused at the lowering, because they read a clock this
  * runtime does not have and because no differential could check them: node
  * would answer with its instant and we with ours. */
-static const NtsDescriptor nts_desc_date = {
-    .kind = NTS_KIND_OBJECT,
-    .size = (uint32_t)sizeof(NtsDate),
-    .name = "Date",
-    .element = NTS_ARRAY_UNKNOWN,
+static void nts_date_primitive_value(NtsHeader *object, NtsValue *result) {
+  *result = nts_value_of_number(((const NtsDate *)object)->ms);
+}
+
+static const NtsPrimitiveDescriptor nts_date_descriptor = {
+    .base =
+        {
+            .kind = NTS_KIND_OBJECT,
+            .size = (uint32_t)sizeof(NtsDate),
+            .name = "Date",
+            .element = NTS_ARRAY_UNKNOWN,
+            .flags = NTS_DESC_PRIMITIVE,
+        },
+    .methods =
+        {
+            .value_of = nts_date_primitive_value,
+            .default_string = true,
+        },
 };
+#define nts_desc_date (nts_date_descriptor.base)
 
 /* The specification's `TimeClip`: truncate toward zero, and reject a magnitude
  * beyond 100,000,000 days either side of the epoch.

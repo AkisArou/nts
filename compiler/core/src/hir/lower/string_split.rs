@@ -59,25 +59,7 @@ impl FuncBuilder<'_> {
                     OpKind::ConstUndefined
                 ) =>
             {
-                let Some(separator) = self.string_payload(separator).filter(|&separator| {
-                    matches!(
-                        self.values[separator.0 as usize].kind,
-                        OpKind::ConstString(_)
-                    ) || self
-                        .absences_of(self.through_parentheses(node))
-                        .is_some_and(|absent| absent.is_empty())
-                }) else {
-                    return Err(self.unsupported(
-                        node,
-                        "a `split` separator that is not a string or `undefined`",
-                    ));
-                };
-                self.runtime_call(
-                    "nts_str_split",
-                    vec![receiver, separator],
-                    ty.clone(),
-                    origin.clone(),
-                )
+                self.split_with_separator(id, receiver, (node, separator), &ty)?
             }
             _ => self.array_from_values(id, vec![(id, receiver)], &ty)?,
         };
@@ -112,5 +94,60 @@ impl FuncBuilder<'_> {
         );
         let from = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
         Ok(self.runtime_call("nts_array_slice_ref", vec![whole, from, limit], ty, origin))
+    }
+
+    fn split_with_separator(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        (source, separator): (NodeId, ValueId),
+        ty: &HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        if let Some(string) = self.proven_string(source, separator) {
+            return Ok(self.runtime_call(
+                "nts_str_split",
+                vec![receiver, string],
+                ty.clone(),
+                origin,
+            ));
+        }
+        let maybe_undefined = self.builtin_argument_maybe_undefined(id, source, separator)?;
+        let merge = if let Some(undefined) = maybe_undefined {
+            let omitted = self.new_block();
+            let present = self.new_block();
+            let done = self.new_block();
+            let result = self.push_block_param(done, ty.clone(), origin.clone());
+            self.branch_empty(undefined, omitted, present);
+            self.switch_to(omitted);
+            let whole = self.array_from_values(id, vec![(id, receiver)], ty)?;
+            self.terminate(super::Terminator::Jump {
+                target: done,
+                args: vec![whole],
+            });
+            self.switch_to(present);
+            Some((done, result))
+        } else {
+            None
+        };
+        if self.values[separator.0 as usize].ty == HirType::Managed(ManagedType::RegExp) {
+            return Err(self.unsupported(source, "a RegExp as a split separator"));
+        }
+        if self.values[separator.0 as usize].ty == HirType::Erased {
+            let regex = self.call_runtime("nts_is_regexp", vec![separator], HirType::Bool, &origin);
+            self.stop_when(id, regex, "a RegExp as a split separator");
+        }
+        let string = self.as_implicit_string_at(id, source, separator)?;
+        let whole = self.runtime_call("nts_str_split", vec![receiver, string], ty.clone(), origin);
+        if let Some((done, result)) = merge {
+            self.terminate(super::Terminator::Jump {
+                target: done,
+                args: vec![whole],
+            });
+            self.switch_to(done);
+            Ok(result)
+        } else {
+            Ok(whole)
+        }
     }
 }

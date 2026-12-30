@@ -71,3 +71,28 @@ function joinedWith(strings: TemplateStringsArray, ..._values: number[]): string
 export function concatenatedTemplateStrings(): string {
   return joinedWith`a${1}b${2}c`;
 }
+
+export function erasedRegexpText(): string {
+  const pattern: any = /[\/ç]/ygi;
+  return String(pattern);
+}
+
+export function erasedRegexpTextControl(): string {
+  return "/[\\/ç]/giy";
+}
+
+export function erasedRegexpSearchNeedles(): string {
+  const pattern: any = /a/;
+  let caught = "";
+  try { "abc".includes(pattern); }
+  catch (error) { if (error instanceof TypeError) caught += "i"; }
+  try { "abc".startsWith(pattern); }
+  catch (error) { if (error instanceof TypeError) caught += "s"; }
+  try { "abc".endsWith(pattern); }
+  catch (error) { if (error instanceof TypeError) caught += "e"; }
+  return caught + " " + "/a/".indexOf(pattern) + " " + "/a/".lastIndexOf(pattern);
+}
+
+export function erasedRegexpSearchNeedlesControl(): string {
+  return "ise 0 0";
+}

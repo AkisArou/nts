@@ -380,6 +380,7 @@ impl FuncBuilder<'_> {
                 _ => held,
             }
         };
+        self.require_layout_property_names(id, type_id)?;
         if own.is_none()
             && self.hierarchy.access_families.changes_transport(type_id)
             && !self.hierarchy.access_families.permits_spread(type_id)

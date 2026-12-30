@@ -334,6 +334,7 @@ fn omitted_bodies(program: &Program, table: &NativeDispatch) -> FxHashSet<String
             .filter_map(|&callback| callbacks.entry(callback))
             .map(|entry| entry.function.name.as_str()),
     );
+    pending.extend(program.primitive_functions());
     let kept = follow_calls(program, &by_name, &layouts, pending);
     candidates
         .difference(&kept)

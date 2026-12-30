@@ -473,7 +473,7 @@ impl FuncBuilder<'_> {
         };
         let values = self.builtin_raw_arguments(NumericBuiltin::ParseRadix, arguments, None)?;
         let value = values[0];
-        let value = self.coerce(value, &HirType::Managed(ManagedType::String), *text)?;
+        let value = self.as_implicit_string_at(id, *text, value)?;
         let origin = self.origin(id);
         let radix = match arguments.get(1) {
             // ToNumber precedes ToInt32: unchecked JavaScript can pass a
@@ -516,8 +516,9 @@ impl FuncBuilder<'_> {
         let Some(text) = arguments.first() else {
             return Err(self.unsupported(id, "`parseFloat` with no argument"));
         };
-        let value = self.lower_expression(*text)?;
-        let value = self.coerce(value, &HirType::Managed(ManagedType::String), *text)?;
+        let values = self.builtin_raw_arguments(NumericBuiltin::ParseRadix, arguments, None)?;
+        let value = values[0];
+        let value = self.as_implicit_string_at(id, *text, value)?;
         let origin = self.origin(id);
         Ok(self.runtime_call("nts_parse_float", vec![value], HirType::NUMBER, origin))
     }
@@ -544,8 +545,9 @@ impl FuncBuilder<'_> {
         let Some(text) = arguments.first() else {
             return Err(self.unsupported(id, "a URI builtin with no argument"));
         };
-        let value = self.lower_expression(*text)?;
-        let value = self.coerce(value, &HirType::Managed(ManagedType::String), *text)?;
+        let args = self.builtin_raw_arguments(NumericBuiltin::ParseRadix, arguments, Some(1))?;
+        let value = args[0];
+        let value = self.as_implicit_string_at(id, *text, value)?;
         let origin = self.origin(id);
         let flag = self.push(
             OpKind::ConstFloat(if component { 1.0 } else { 0.0 }),

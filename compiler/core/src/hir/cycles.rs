@@ -44,7 +44,7 @@
 //! answers for one layout. See [`ForeignReleases`].
 
 use super::{
-    Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, ValueId,
+    Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, Terminator, ValueId,
     is_closure_type, native, reachable, runtime, strongly_connected,
     tables::{self, SlotRole},
 };
@@ -90,9 +90,10 @@ fn has_erased_payload(ty: &HirType) -> bool {
 }
 
 /// Whether a helper answers a tag that is already held. Tagged array slots and
-/// map entries hold theirs, and a tagged promise reason forwards one. `WinRT`
-/// unboxes primitives, strings, their arrays and COM handles, which do not own
-/// compiled closure references.
+/// map entries hold theirs, and a tagged promise reason forwards one. Ordinary
+/// conversion returns a primitive or forwards the receiver as its failure
+/// signal. `WinRT` unboxes primitives, strings, their arrays and COM handles,
+/// which do not own compiled closure references.
 fn forwards_a_tag(name: &str) -> bool {
     matches!(
         name,
@@ -107,20 +108,30 @@ fn forwards_a_tag(name: &str) -> bool {
             | "nts_array_shift_bool"
             | "nts_array_shift_optional"
             | "nts_array_shift_value"
+            | "nts_to_primitive"
             | "nts_winrt_unbox"
     )
 }
 
+/// The collector also inventories functions that verification will refuse.
+/// A malformed placed identity has no operation to contribute.
+fn live_operations(func: &Func) -> impl Iterator<Item = (ValueId, &Op)> {
+    func.blocks
+        .iter()
+        .flat_map(|block| block.ops.iter().copied())
+        .filter_map(|id| func.values.get(id.0 as usize).map(|op| (id, op)))
+}
+
 impl<'a> ErasedSources<'a> {
-    /// Every operation of `func`, as [`Self::record`] reads one.
+    /// Every live operation of `func`, as [`Self::record`] reads one.
     pub(super) fn record_function(&mut self, func: &'a Func) {
         let raised = raised_only(func);
-        for (at, op) in func.values.iter().enumerate() {
-            let id = ValueId(u32::try_from(at).unwrap_or(u32::MAX));
+        for (id, op) in live_operations(func) {
             match &op.kind {
                 OpKind::Erase { value, .. } if raised.contains(&id) => {
                     self.raised.types.insert(&func.value(*value).ty);
                 }
+                _ if raised.contains(&id) => {}
                 _ => self.record(func, op),
             }
         }
@@ -268,24 +279,13 @@ impl<'a> ErasedSources<'a> {
     }
 }
 
-/// The erasures in `func` whose only use is the value an `nts_uncaught` raises
-/// past every handler, as a failed string-length check raises its
-/// `RangeError`. Counting does not use a value, so a retain or release placed
-/// later leaves the answer as it was.
-///
-/// Such a value reaches program code only where a caller takes the raise
-/// (`nts_raise_take`, `nts_landing_thrown`); a handler in the same body is a
-/// jump that carries the value, which is a use of its own. A program that never
-/// takes one can store the value nowhere, so its type is no erased source, and
-/// a provided error's erased `cause` cannot make every container of erased
-/// values cyclic on its own.
+/// Erasures, taken raises and join parameters whose payload can only reach
+/// `nts_uncaught`. Testing its tag or forwarding it to a terminal join keeps
+/// its reference private. An ordinary use, such as storing or returning the
+/// payload, exposes it.
 pub(super) fn raised_only(func: &Func) -> FxHashSet<ValueId> {
-    // The candidates first: most bodies raise nothing, and then no operand
-    // needs reading.
-    let mut raised: FxHashSet<ValueId> = func
-        .values
-        .iter()
-        .filter_map(|op| match &op.kind {
+    let mut raised: FxHashSet<ValueId> = live_operations(func)
+        .filter_map(|(_, op)| match &op.kind {
             OpKind::Call {
                 callee: Callee::External(name),
                 args,
@@ -293,36 +293,97 @@ pub(super) fn raised_only(func: &Func) -> FxHashSet<ValueId> {
             } if name == "nts_uncaught" => args.first().copied(),
             _ => None,
         })
-        .filter(|value| matches!(func.value(*value).kind, OpKind::Erase { .. }))
+        .filter(|value| (value.0 as usize) < func.values.len())
         .collect();
     if raised.is_empty() {
         return raised;
     }
-    for op in &func.values {
+
+    let mut uses = Vec::new();
+    let mut incoming = FxHashMap::default();
+    if raised
+        .iter()
+        .any(|&value| matches!(func.value(value).kind, OpKind::BlockParam(_)))
+    {
+        incoming = raise_join_inputs(func, &mut uses);
+        let mut pending: Vec<_> = raised.iter().copied().collect();
+        while let Some(value) = pending.pop() {
+            if let Some(args) = incoming.get(&value) {
+                pending.extend(args.iter().copied().filter(|&arg| raised.insert(arg)));
+            }
+        }
+        for (&param, args) in &incoming {
+            if !raised.contains(&param) {
+                uses.extend(args.iter().copied());
+            }
+        }
+    } else {
+        uses.extend(
+            func.blocks
+                .iter()
+                .flat_map(|block| super::operands_of_terminator(&block.terminator)),
+        );
+    }
+
+    for (_, op) in live_operations(func) {
         match &op.kind {
             OpKind::Call {
                 callee: Callee::External(name),
                 args,
                 ..
             } if name == "nts_uncaught" => {
-                for value in args.iter().skip(1) {
-                    raised.remove(value);
-                }
+                uses.extend(args.iter().skip(1).copied());
             }
-            OpKind::Retain(_) | OpKind::Release(_) => {}
-            kind => {
-                for value in super::operands_of(kind) {
-                    raised.remove(&value);
-                }
-            }
+            OpKind::Retain(_) | OpKind::Release(_) | OpKind::TagOf { .. } => {}
+            kind => uses.extend(super::operands_of(kind)),
         }
     }
-    for block in &func.blocks {
-        for value in super::operands_of_terminator(&block.terminator) {
-            raised.remove(&value);
+
+    while let Some(value) = uses.pop() {
+        if raised.remove(&value)
+            && let Some(args) = incoming.get(&value)
+        {
+            uses.extend(args.iter().copied());
         }
     }
+    raised.retain(
+        |value| match func.values.get(value.0 as usize).map(|op| &op.kind) {
+            Some(OpKind::Erase { .. } | OpKind::BlockParam(_)) => true,
+            Some(OpKind::Call {
+                callee: Callee::External(name),
+                ..
+            }) => matches!(name.as_str(), "nts_raise_take" | "nts_landing_thrown"),
+            _ => false,
+        },
+    );
     raised
+}
+
+fn raise_join_inputs(func: &Func, uses: &mut Vec<ValueId>) -> FxHashMap<ValueId, Vec<ValueId>> {
+    let mut incoming: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    for block in &func.blocks {
+        match block.terminator {
+            Terminator::Branch { cond, .. } => uses.push(cond),
+            Terminator::Return(value) => uses.extend(value),
+            _ => {}
+        }
+        for (target, args) in block
+            .terminator
+            .successors()
+            .into_iter()
+            .zip(super::edge_arguments(&block.terminator))
+        {
+            let params = func
+                .blocks
+                .get(target.0 as usize)
+                .map_or(&[][..], |block| block.params.as_slice());
+            for (&param, &arg) in params.iter().zip(args) {
+                incoming.entry(param).or_default().push(arg);
+            }
+            uses.extend(args.iter().skip(params.len()).copied());
+        }
+    }
+    incoming
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -1177,7 +1238,9 @@ fn holds_foreign(ty: &HirType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::raised_only;
-    use crate::hir::{Absent, Block, Callee, Func, HirType, Op, OpKind, Terminator, ValueId};
+    use crate::hir::{
+        Absent, Block, BlockId, Callee, Func, HirType, Op, OpKind, Terminator, ValueId,
+    };
     use nts_diagnostics::{Location, SourceId, Span};
     use nts_semantic_schema::Origin;
     use rustc_hash::FxHashSet;
@@ -1336,5 +1399,37 @@ mod tests {
             ]),
             &[1],
         );
+    }
+
+    #[test]
+    fn a_terminal_raise_join_can_test_a_tag_without_exposing_the_payload() {
+        let payload = ValueId(4);
+        let target = BlockId(1);
+        let mut func = body(vec![
+            OpKind::ConstNull,
+            erase(0),
+            external("nts_raise_take", &[]),
+            OpKind::TagOf { value: ValueId(2) },
+            OpKind::BlockParam(0),
+            external("nts_uncaught", &[4]),
+        ]);
+        func.blocks[0].ops.truncate(4);
+        func.blocks[0].terminator = Terminator::Branch {
+            cond: ValueId(3),
+            then_target: target,
+            then_args: vec![ValueId(1)],
+            else_target: target,
+            else_args: vec![ValueId(2)],
+        };
+        func.blocks.push(Block {
+            params: vec![payload],
+            ops: vec![ValueId(5)],
+            terminator: Terminator::Unreachable,
+        });
+        let expected = [ValueId(1), ValueId(2), payload].into_iter().collect();
+        assert_eq!(raised_only(&func), expected);
+
+        func.blocks[1].terminator = Terminator::Return(Some(payload));
+        assert!(raised_only(&func).is_empty());
     }
 }

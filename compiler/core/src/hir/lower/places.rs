@@ -1128,7 +1128,7 @@ impl FuncBuilder<'_> {
                 )
             }
             Place::Entry { table, key } => {
-                let read = property_keys::apply(self, id, table, key, property_keys::Action::Get);
+                let read = property_keys::apply(self, id, table, key, property_keys::Action::Get)?;
                 claimed_reads::narrowed(self, id, read)?
             }
             Place::Global(global) => {
@@ -1467,7 +1467,7 @@ impl FuncBuilder<'_> {
                     .cloned()
                     .unwrap_or(HirType::Erased);
                 let erased = self.erased_into(value, &entry, id, &origin)?;
-                property_keys::apply(self, id, table, key, property_keys::Action::Set(erased));
+                property_keys::apply(self, id, table, key, property_keys::Action::Set(erased))?;
             }
             Place::Global(global) => {
                 self.push(OpKind::GlobalSet { global, value }, HirType::Void, origin);

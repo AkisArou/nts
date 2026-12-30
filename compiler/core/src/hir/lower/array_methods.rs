@@ -294,7 +294,7 @@ impl FuncBuilder<'_> {
                 .last()
                 .expect("element access has an index");
             let key = property_keys::capture(self, source, index)?;
-            let read = property_keys::apply(self, id, array, key, property_keys::Action::Get);
+            let read = property_keys::apply(self, id, array, key, property_keys::Action::Get)?;
             return claimed_reads::narrowed(self, id, read);
         }
 

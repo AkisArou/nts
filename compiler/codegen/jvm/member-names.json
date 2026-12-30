@@ -9,6 +9,16 @@
       "key": "none"
     },
     {
+      "rust": "PRIMITIVE_VALUE",
+      "stem": "primitiveValue",
+      "key": "none"
+    },
+    {
+      "rust": "PRIMITIVE_STRING",
+      "stem": "primitiveString",
+      "key": "none"
+    },
+    {
       "rust": "NAME",
       "stem": "name",
       "key": "none"
@@ -138,6 +148,10 @@
       "output": "runtime/jvm/src/nts/rt/NtsClassNamed.java"
     },
     {
+      "template": "runtime/jvm/member-templates/src/nts/rt/NtsDate.java.in",
+      "output": "runtime/jvm/src/nts/rt/NtsDate.java"
+    },
+    {
       "template": "runtime/jvm/member-templates/src/nts/rt/NtsEnv.java.in",
       "output": "runtime/jvm/src/nts/rt/NtsEnv.java"
     },
@@ -162,6 +176,10 @@
       "output": "runtime/jvm/src/nts/rt/NtsPresence.java"
     },
     {
+      "template": "runtime/jvm/member-templates/src/nts/rt/NtsPrimitive.java.in",
+      "output": "runtime/jvm/src/nts/rt/NtsPrimitive.java"
+    },
+    {
       "template": "runtime/jvm/member-templates/src/nts/rt/NtsPrintable.java.in",
       "output": "runtime/jvm/src/nts/rt/NtsPrintable.java"
     },
@@ -180,6 +198,10 @@
     {
       "template": "runtime/jvm/member-templates/src/nts/rt/NtsSocket.java.in",
       "output": "runtime/jvm/src/nts/rt/NtsSocket.java"
+    },
+    {
+      "template": "runtime/jvm/member-templates/src/nts/rt/NtsRegExp.java.in",
+      "output": "runtime/jvm/src/nts/rt/NtsRegExp.java"
     },
     {
       "template": "runtime/jvm/member-templates/src/nts/rt/NtsValue.java.in",

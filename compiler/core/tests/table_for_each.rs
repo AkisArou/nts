@@ -14,18 +14,31 @@ use camino::Utf8Path;
 use nts_core::hir::{self, Callee, OpKind};
 use nts_frontend_ts::Frontend;
 
-fn lowered(name: &str) -> hir::lower::Lowered {
+fn snapshot(name: &str) -> nts_semantic_schema::SemanticSnapshot {
     let tsconfig = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/programs")
         .join(name)
         .join("tsconfig.json")
         .canonicalize_utf8()
         .unwrap_or_else(|_| panic!("tests/programs/{name} is checked in"));
-    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+    Frontend::new(env!("CARGO_MANIFEST_DIR"))
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&tsconfig)
-        .expect("snapshot should succeed");
-    hir::lower::lower(&snapshot)
+        .expect("snapshot should succeed")
+}
+
+fn lowered(name: &str) -> hir::lower::Lowered {
+    hir::lower::lower(&snapshot(name))
+}
+
+fn prepared() -> hir::Program {
+    let options = hir::Options {
+        roots: hir::reachable::Roots::EveryExport,
+        ..hir::Options::new(hir::backend::Backend::C, hir::EntryUnwind::Terminal)
+    };
+    hir::prepare_with(&snapshot("map-and-set"), &options)
+        .expect("the table walks prepare")
+        .program
 }
 
 fn func<'a>(lowered: &'a hir::lower::Lowered, name: &str) -> &'a hir::Func {
@@ -105,11 +118,14 @@ fn a_set_reads_its_key_for_both_parameters() {
 /// `Walk::Entries` says about `for...of` and it has to stay true here.
 #[test]
 fn the_walk_allocates_nothing() {
-    let lowered = lowered("map-and-set");
+    let program = prepared();
     let allocations = |name: &str| {
-        func(&lowered, name)
-            .values
+        let function = program.funcs.iter().find(|func| func.name == name).unwrap();
+        function
+            .blocks
             .iter()
+            .flat_map(|block| &block.ops)
+            .map(|&id| function.value(id))
             .filter(|op| matches!(op.kind, OpKind::ObjectNew { .. } | OpKind::ArrayNew { .. }))
             .count()
     };
@@ -153,8 +169,12 @@ fn the_table_parameter_is_the_receiver() {
 /// *is* the parameter order.
 #[test]
 fn the_first_parameter_is_the_value() {
-    let lowered = lowered("map-and-set");
-    let function = func(&lowered, "mapForEachValueOnly");
+    let program = prepared();
+    let function = program
+        .funcs
+        .iter()
+        .find(|func| func.name == "mapForEachValueOnly")
+        .unwrap();
 
     let read = |helper: &str| -> Vec<u32> {
         function
@@ -164,7 +184,7 @@ fn the_first_parameter_is_the_value() {
             .filter(|(_, op)| {
                 matches!(
                     &op.kind,
-                    OpKind::Call { callee: Callee::External(name), .. } if name == helper
+                    OpKind::Call { callee: Callee::External(name), .. } if name == helper || (helper == "nts_map_value_at" && name == "nts_map_value_at_f64")
                 )
             })
             .map(|(at, _)| u32::try_from(at).unwrap_or(u32::MAX))

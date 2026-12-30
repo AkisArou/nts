@@ -154,6 +154,35 @@ pub(super) fn capture(
     builder.coerce(key, &HirType::Erased, source)
 }
 
+/// A computed literal normalizes its key before it evaluates the initializer.
+/// The string table has no storage for a symbol property.
+pub(super) fn literal_string_key(
+    builder: &mut FuncBuilder<'_>,
+    site: NodeId,
+    source: NodeId,
+    value: ValueId,
+) -> Result<ValueId, Diagnostic> {
+    let value = builder.convert_to_primitive(
+        site,
+        source,
+        value,
+        super::primitive_conversion::PrimitiveHint::String,
+    )?;
+    let reason =
+        "a symbol property stored in a string-keyed record, which this runtime does not hold";
+    match builder.values[value.0 as usize].ty {
+        HirType::Managed(ManagedType::Symbol) => return Err(builder.unsupported(source, reason)),
+        HirType::Erased => {
+            let tag = builder.primitive_tag(site, value);
+            let symbol = is_tag(builder, site, tag, tags::SYMBOL);
+            builder.stop_when(site, symbol, reason);
+        }
+        _ => {}
+    }
+    let text = builder.as_string(source, value)?;
+    Ok(builder.erased(text, Absent::Impossible, &builder.origin(site)))
+}
+
 fn already_string(builder: &FuncBuilder<'_>, key: ValueId) -> bool {
     let OpKind::Erase {
         value,
@@ -174,9 +203,9 @@ pub(super) fn apply(
     table: ValueId,
     key: ValueId,
     action: Action,
-) -> ValueId {
+) -> Result<ValueId, Diagnostic> {
     if !string_record(builder, table) || already_string(builder, key) {
-        return operate(builder, at, table, key, action);
+        return Ok(operate(builder, at, table, key, action));
     }
     let origin = builder.origin(at);
     let tag = builder.push(OpKind::TagOf { value: key }, I32, origin.clone());
@@ -204,6 +233,7 @@ pub(super) fn apply(
     });
     builder.switch_to(primitive);
     let format = builder.new_block();
+    let primitive_key = builder.push_block_param(format, HirType::Erased, origin.clone());
     for allowed in [
         tags::NUMBER,
         tags::BOOLEAN,
@@ -216,21 +246,27 @@ pub(super) fn apply(
         builder.terminate(Terminator::Branch {
             cond: matches,
             then_target: format,
-            then_args: Vec::new(),
+            then_args: vec![key],
             else_target: next,
             else_args: Vec::new(),
         });
         builder.switch_to(next);
     }
-    refuse(
-        builder,
-        at,
-        "an object property key, whose ToPrimitive conversion this compiler does not yet perform",
-    );
+    let converted = convert_object_key(builder, at, key)?;
+    let converted = builder.coerce(converted, &HirType::Erased, at)?;
+    let tag = builder.primitive_tag(at, converted);
+    let is_symbol = is_tag(builder, at, tag, tags::SYMBOL);
+    builder.terminate(Terminator::Branch {
+        cond: is_symbol,
+        then_target: symbol,
+        then_args: Vec::new(),
+        else_target: format,
+        else_args: vec![converted],
+    });
     builder.switch_to(format);
     let text = builder.runtime_call(
         "nts_value_to_string",
-        vec![key],
+        vec![primitive_key],
         HirType::Managed(ManagedType::String),
         origin.clone(),
     );
@@ -257,7 +293,35 @@ pub(super) fn apply(
         });
     }
     builder.switch_to(merge);
-    result
+    Ok(result)
+}
+
+fn convert_object_key(
+    builder: &mut FuncBuilder<'_>,
+    at: NodeId,
+    key: ValueId,
+) -> Result<ValueId, Diagnostic> {
+    if let OpKind::Erase {
+        value,
+        absent: Absent::Impossible,
+        ..
+    } = builder.values[key.0 as usize].kind
+        && builder.may_be_object(at, value)
+    {
+        builder.convert_to_primitive(
+            at,
+            at,
+            value,
+            super::primitive_conversion::PrimitiveHint::String,
+        )
+    } else {
+        builder.descriptor_to_primitive(
+            at,
+            at,
+            key,
+            super::primitive_conversion::PrimitiveHint::String,
+        )
+    }
 }
 
 fn is_tag(builder: &mut FuncBuilder<'_>, at: NodeId, tag: ValueId, expected: u32) -> ValueId {
@@ -418,7 +482,7 @@ pub(super) fn delete(
             delete(builder, at, place)
         }
         super::Place::Entry { table, key } if string_record(builder, *table) => {
-            Ok(apply(builder, at, *table, *key, Action::Delete))
+            apply(builder, at, *table, *key, Action::Delete)
         }
         _ => Err(builder.unsupported(at, "deleting a property of this record representation")),
     }
@@ -1043,7 +1107,7 @@ impl FuncBuilder<'_> {
                 };
                 self.evaluate_property_name(*name, &text)?;
                 let value = match want {
-                    Some(want) => self.lower_expecting(*initializer, want)?,
+                    Some(want) => self.lower_preserving_absence(*initializer, want)?,
                     None => self.lower_expression(*initializer)?,
                 };
                 Ok((text, value))
