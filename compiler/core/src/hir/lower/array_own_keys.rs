@@ -89,7 +89,7 @@ impl FuncBuilder<'_> {
             (Column::Values, Some(read)) => self.coerce(read, &answers, id)?,
             (Column::Entries, Some(read)) => {
                 let key = self.index_as_a_key(at, &origin);
-                self.pair_of(id, &answers, [key, read])?
+                self.pair_of(id, &answers, [key, read], None)?
             }
             _ => self.index_as_a_key(at, &origin),
         };
