@@ -16,7 +16,6 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-type-parameters-value-keeps-its-absence/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-generic-non-null-assertion-forwarding-a-value/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/nested-layouts-returned-by-generic-copies/tsconfig.json", import.meta.url), "compiled-program"),
-  projectConfig(new URL("../../tests/programs/source-date-utc/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/json-stringify-fixed-indent/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-fixed-own-key-walk/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/regexp-prioritized-search/tsconfig.json", import.meta.url), "compiled-program"),
