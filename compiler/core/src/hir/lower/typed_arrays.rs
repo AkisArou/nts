@@ -1,5 +1,6 @@
 //! Choose typed-array shapes and lower their construction, copying, and methods.
 
+use super::made_instance::NativeConstructor;
 use super::{
     ArrayFill, BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
     NumericBuiltin, OpKind, Origin, SemanticSnapshot, TypeId, TypeKind, ValueId, provided, syntax,
@@ -78,7 +79,52 @@ struct ViewShape {
     ty: HirType,
 }
 
+pub(super) fn numeric_view_element(ty: &HirType) -> Option<&HirType> {
+    match ty {
+        HirType::Managed(ManagedType::View(element)) if **element != HirType::BigInt => {
+            Some(element)
+        }
+        _ => None,
+    }
+}
+
 impl FuncBuilder<'_> {
+    /// A copy from a typed array validates its source in the caller's body.
+    /// A type parameter can supply that view once the body is instantiated.
+    pub(super) fn typed_array_copy_may_raise(&self, id: NodeId) -> bool {
+        let Some(site) = self.invocation(id) else {
+            return false;
+        };
+        let calls_super = self.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD);
+        if !site.construct && !calls_super {
+            return false;
+        }
+        let arguments = site.arguments(self);
+        let Some(&first) = arguments.first() else {
+            return false;
+        };
+        if !self
+            .type_of(first)
+            .is_none_or(|ty| ty == HirType::Erased || numeric_view_element(&ty).is_some())
+        {
+            return false;
+        }
+        let target = if calls_super {
+            self.enclosing_class(id)
+                .and_then(|class| self.native_constructor_above(class))
+        } else if let Some(global) = self.checked_global_reference(site.callee) {
+            Some(NativeConstructor::Builtin(global))
+        } else {
+            self.referenced_value(site.callee)
+                .and_then(|reference| self.referenced_declaration(reference.symbol))
+                .filter(|class| self.kind_of(*class).is_some_and(super::declares_a_class))
+                .and_then(|class| self.native_constructor_of(class))
+        };
+        matches!(target, Some(NativeConstructor::Builtin(global))
+            if crate::hir::builtin::typed_array_element(&global.name)
+                .is_some_and(|element| element != HirType::BigInt))
+    }
+
     /// `new Uint8Array(n)`, and the buffer underneath it.
     ///
     /// Two allocations because there are two objects: the specification's
@@ -286,9 +332,14 @@ impl FuncBuilder<'_> {
         }
         // From another typed array it copies too, each element converted to the
         // kind being made.
-        if shape.ty != HirType::Managed(ManagedType::View(Box::new(HirType::BigInt)))
-            && self.view_element(count).is_some()
+        if numeric_view_element(&shape.ty).is_some()
+            && numeric_view_element(&self.values[count.0 as usize].ty).is_some()
         {
+            self.require_live_view(
+                id,
+                count,
+                "Cannot perform Construct on a detached or out-of-bounds ArrayBuffer",
+            )?;
             let length = self.push(OpKind::Length(count), HirType::NUMBER, origin.clone());
             let view = self.view_of_count(id, length, &shape, made_as)?;
             let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());

@@ -66,6 +66,24 @@ impl FuncBuilder<'_> {
         view: ValueId,
         method: &str,
     ) -> Result<(), Diagnostic> {
+        let (method, invalidity) = match method {
+            "reduce" => ("reduce", "a detached ArrayBuffer"),
+            "findLastIndex" => ("findIndexLast", "a detached or out-of-bounds ArrayBuffer"),
+            _ => (method, "a detached or out-of-bounds ArrayBuffer"),
+        };
+        self.require_live_view(
+            id,
+            view,
+            &format!("Cannot perform %TypedArray%.prototype.{method} on {invalidity}"),
+        )
+    }
+
+    pub(super) fn require_live_view(
+        &mut self,
+        id: NodeId,
+        view: ValueId,
+        message: &str,
+    ) -> Result<(), Diagnostic> {
         let origin = self.origin(id);
         let invalid = self.call_runtime(
             crate::hir::views::OUT_OF_BOUNDS,
@@ -73,27 +91,12 @@ impl FuncBuilder<'_> {
             HirType::Bool,
             &origin,
         );
-        let (method, invalidity) = match method {
-            "reduce" => ("reduce", "a detached ArrayBuffer"),
-            "findLastIndex" => ("findIndexLast", "a detached or out-of-bounds ArrayBuffer"),
-            _ => (method, "a detached or out-of-bounds ArrayBuffer"),
-        };
-        self.refuse_when(
-            id,
-            invalid,
-            "TypeError",
-            &format!("Cannot perform %TypedArray%.prototype.{method} on {invalidity}"),
-        )
+        self.refuse_when(id, invalid, "TypeError", message)
     }
 
     /// The element a typed array holds, where its elements are numbers.
     pub(super) fn view_element(&self, value: ValueId) -> Option<HirType> {
-        match &self.values[value.0 as usize].ty {
-            HirType::Managed(ManagedType::View(element)) if **element != HirType::BigInt => {
-                Some((**element).clone())
-            }
-            _ => None,
-        }
+        super::typed_arrays::numeric_view_element(&self.values[value.0 as usize].ty).cloned()
     }
 
     /// `name` on the typed array `receiver`; `None` for a method that is not

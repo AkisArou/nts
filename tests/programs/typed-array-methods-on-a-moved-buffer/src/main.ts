@@ -44,3 +44,29 @@ export function emptyWindow(): string {
   buffer.resize(4);
   return String(first(view));
 }
+
+export function copyTransferred(): string {
+  const view = new Uint8Array([1, 2, 3]);
+  view.buffer.transfer();
+  try {
+    return `len ${new Float64Array(view).length}`;
+  } catch (error) {
+    return `${(error as Error).name}: ${(error as Error).message}`;
+  }
+}
+
+function copyWindow(view: Uint8Array): Int16Array {
+  return new Int16Array(view);
+}
+
+export function copyResized(): string {
+  const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+  const view = new Uint8Array(buffer, 2, 4);
+  view[0] = 9;
+  buffer.resize(4);
+  try {
+    return copyWindow(view).join();
+  } catch (error) {
+    return `${(error as Error).name}: ${(error as Error).message}`;
+  }
+}

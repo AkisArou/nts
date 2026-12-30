@@ -118,6 +118,7 @@ function digest(values: Float64Array): number {
   return sum;
 }
 
+// expect-ir: all: no call.extern(nts_view_out_of_bounds) in longOrders
 export function longOrders(seed: number): string {
   const start = Math.abs(Math.trunc(seed)) % 1000;
   const values = scrambled(300, start || 1);

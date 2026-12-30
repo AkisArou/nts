@@ -304,6 +304,7 @@ fn an_operator_that_can_raise(probe: &FuncBuilder, at: NodeId) -> bool {
 fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     probe.initialization.can_raise_at(at)
         || probe.array_constructor_may_raise(at)
+        || probe.typed_array_copy_may_raise(at)
         || probe.data_view_property_can_raise(at)
         || probe.untyped_json_parse_can_raise(at)
         || probe.view_method_can_raise(at)
@@ -1069,8 +1070,9 @@ pub(super) fn a_copy_can_contain(
     // and the caller's `try` compiled with no handler edge because
     // `throwing_symbols` does not see a parameter-held callee: the `TypeError`
     // escaped, which is the wrong answer that record was written to catch and did.
-    // Both checks raise in the current body and have no raising entry to name.
+    // These checks raise in the current body and have no raising entry to name.
     if probe.array_constructor_may_raise(call)
+        || probe.typed_array_copy_may_raise(call)
         || probe.data_view_property_can_raise(call)
         || probe.calls_empty_callback(call)
         || probe.untyped_json_parse_can_raise(call)
@@ -1195,6 +1197,7 @@ pub(super) fn a_call_that_can_raise(
     call: NodeId,
 ) -> bool {
     if probe.array_constructor_may_raise(call)
+        || probe.typed_array_copy_may_raise(call)
         || probe.data_view_property_can_raise(call)
         || probe.calls_empty_callback(call)
         || probe.untyped_json_parse_can_raise(call)

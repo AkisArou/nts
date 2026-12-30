@@ -109,9 +109,9 @@ fn view_constructions(program: &Program) -> impl Iterator<Item = TypeId> + '_ {
     made.chain(published)
 }
 
-/// A constructed view starts in bounds. Method entry only has to test that
-/// again where a reachable operation can move a buffer or the host can supply
-/// one. Retain the test when the program can get a view after any such move.
+/// A constructed view starts in bounds. A method or copying constructor only
+/// tests a view again where a reachable operation can move a buffer or the host
+/// can supply one.
 pub(super) fn fold_method_validation(program: &mut Program) -> bool {
     let checks = |kind: &OpKind| calls_runtime(kind, OUT_OF_BOUNDS);
     if !program
