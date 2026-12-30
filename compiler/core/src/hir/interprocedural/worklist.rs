@@ -221,9 +221,11 @@ impl<'p> Inventory<'p> {
                         .or_insert(contract);
                 }
             }
-            for (slot, _) in func.params.iter().enumerate() {
-                // Length annotations are themselves part of Analysis.
-                keys.insert(Destination::Length(index, slot), Facts::TOP);
+            if !inputs.shaped.growable {
+                for (slot, _) in func.params.iter().enumerate() {
+                    // Length annotations are themselves part of Analysis.
+                    keys.insert(Destination::Length(index, slot), Facts::TOP);
+                }
             }
             for (key, contract) in keys {
                 readers.entry(key).or_default().push(Reader {
@@ -459,6 +461,10 @@ pub(super) fn settle(
             );
         }
         if settled {
+            #[cfg(feature = "verify-numeric-worklist")]
+            if std::env::var_os("NTS_NUMERIC_RETURN_REVERSE").is_some() {
+                return reversed.analyses;
+            }
             return solve.analyses;
         }
     }
