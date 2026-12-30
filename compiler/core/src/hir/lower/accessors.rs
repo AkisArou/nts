@@ -833,13 +833,24 @@ impl FuncBuilder<'_> {
         member: &PropertyKey,
         accessor: MethodAccessor,
     ) -> Result<Option<Callee>, Diagnostic> {
+        self.accessor_callee_with_suffix(id, ty, member, accessor, self.raising_suffix_of(id))
+    }
+
+    pub(super) fn accessor_callee_with_suffix(
+        &mut self,
+        id: NodeId,
+        ty: TypeId,
+        member: &PropertyKey,
+        accessor: MethodAccessor,
+        suffix: &'static str,
+    ) -> Result<Option<Callee>, Diagnostic> {
         let writes = accessor == MethodAccessor::Set;
         let kind = if writes { "set" } else { "get" };
         if let Some(family) = self.hierarchy.access_families.get(ty, member) {
             if writes && family.writes.is_none() {
                 return Ok(None);
             }
-            let raising = !self.raising_suffix_of(id).is_empty();
+            let raising = !suffix.is_empty();
             if raising
                 && !self
                     .hierarchy
@@ -892,7 +903,6 @@ impl FuncBuilder<'_> {
         // ends the program on an uncaught `throw` while the flag test the site emitted
         // watched a flag nothing sets. The same answer `callee_for` gives one construct
         // over, in the one place that knows direct from virtual.
-        let suffix = self.raising_suffix_of(id);
         if self.hierarchy.overridden(ty, &key)
             && let Some(slot) = self.hierarchy.slot_for(ty, &key, false)
         {

@@ -25,13 +25,16 @@ pub(super) fn widest_closure(snapshot: &SemanticSnapshot, closures: &[ClosureInf
     closures
         .iter()
         .filter(|closure| {
-            closure.source != ClosureSource::LiteralEnvironment && closure.refusal.is_none()
+            !matches!(
+                closure.source,
+                ClosureSource::LiteralEnvironment | ClosureSource::Job { .. }
+            ) && closure.refusal.is_none()
         })
         .filter_map(|closure| {
             if let ClosureSource::Intrinsic(intrinsic) = closure.source {
                 return Some(super::realm_functions::arity(intrinsic));
             }
-            let ty = *snapshot.node_types.get(&closure.node)?;
+            let ty = closure.signature_type(snapshot)?;
             Some(signature_key(snapshot, ty)?.0.len())
         })
         .max()
@@ -167,6 +170,8 @@ pub(super) enum ClosureSource {
     Job {
         /// Which `then` it calls.
         calls: Then,
+        /// A method call has a raising entry that this job must catch.
+        raises: bool,
         /// The resolving functions it hands that `then`, by closure index:
         /// `CreateResolvingFunctions`. `None` where `then` declares no
         /// parameter for one.
@@ -181,6 +186,8 @@ pub(super) enum ClosureSource {
         /// Or one an executor's parameter names, where something reads it as a
         /// value. The node is that parameter.
         executor: bool,
+        /// A callback type from a getter's returned signature, with no parameter node.
+        signature: Option<TypeId>,
     },
     /// The reaction a `.then`, `.catch` or `.finally` on a promise subscribes:
     /// the specification's `PromiseReaction` pair and the `NewPromiseReactionJob`
@@ -198,6 +205,20 @@ pub(super) enum ClosureSource {
     /// arguments, and calls `f` with `r` as its `this` and the bound arguments
     /// before its own. The node is the call. See [`bound_functions`](fn@super::bound_functions).
     Bound,
+}
+
+impl ClosureInfo {
+    pub(super) fn signature_type(&self, snapshot: &SemanticSnapshot) -> Option<TypeId> {
+        if let ClosureSource::Resolving {
+            signature: Some(ty),
+            ..
+        } = self.source
+        {
+            Some(ty)
+        } else {
+            snapshot.node_types.get(&self.node).copied()
+        }
+    }
 }
 
 impl ClosureSource {
@@ -1012,6 +1033,7 @@ pub(super) fn collect_closures(
             .filter(|parameter| parameter.is_a_value)
             .map(|parameter| ClosureInfo {
                 source: ClosureSource::Resolving {
+                    signature: None,
                     rejects: parameter.rejects,
                     executor: true,
                 },

@@ -1,12 +1,14 @@
 //! Recognize thenables and emit the jobs that assimilate and resolve them.
 
 use super::{
-    Absent, AsyncResult, Callee, ClassTest, ClosureInfo, ClosureSource, Diagnostic, Facts, Field,
-    Func, FuncBuilder, Hierarchy, HirType, ManagedType, MemberKey, NodeId, OpKind, Origin, PAIR,
-    Param, ParamShape, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, binding_thens,
+    Absent, AsyncResult, BlockId, Callee, ClassTest, ClosureEntry, ClosureInfo, ClosureSource,
+    Diagnostic, Exit, Facts, Field, Func, FuncBuilder, Handler, Hierarchy, HirType, Layout,
+    ManagedType, MemberKey, MethodAccessor, NodeId, OpKind, Origin, PAIR, Param, ParamShape,
+    RAISING_SUFFIX, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId, binding_thens,
     closure_names, closure_type, erased_promise, in_a_slot, instantiation_suffix,
     is_anonymous_shape, is_generic_function, named, parameters_of, signature_key, syntax,
 };
+use nts_semantic_schema::{Accessor, MemberKind, PropertyRecord};
 
 /// Which `then` a [`ClosureSource::Job`] calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +16,8 @@ pub(super) enum Then {
     /// A class's own method, through the ordinary dispatch: a subclass that
     /// overrides it is the one called.
     Method(TypeId),
+    /// A callable already read from the receiver's getter, saved in the job.
+    Getter(TypeId, TypeId),
     /// The function a binding's `then` names with `@ntsCall`, called with
     /// the thenable as its first argument. The job's node is the function.
     ///
@@ -47,10 +51,12 @@ pub(super) enum Then {
 pub(super) enum Thenable {
     /// Resolved through the job at this closure index.
     Job(usize),
-    /// A job exists, and `then` can throw. See [`RAISING_THEN`]: refused where
-    /// a site proves it, and where it is merely possible the job runs and a
-    /// throw ends the program by name through the uncaught path.
-    Raises(usize),
+    /// Read the getter during resolution. Only invocation of its result is a job.
+    Getter {
+        declaration: NodeId,
+        raises: bool,
+        job: Option<usize>,
+    },
     /// A `then` no job can call, and why: refused where a site proves it, and
     /// where it is merely possible, a named stop (`nts_refused`) if one
     /// arrives.
@@ -62,8 +68,7 @@ pub(super) enum Thenable {
 /// A throw from `then` rejects the promise, so the job must catch it -- and
 /// only a plain function has a raising copy to catch a throw through, which
 /// is the same line a `try` around a call to such a method is refused at.
-const RAISING_THEN: &str = "a thenable whose `then` can throw: the job must reject with what it throws, and a \
-                            method has no raising copy to catch it through";
+const RAISING_THEN: &str = "a thenable whose `then` can throw: no raising entry can carry its exception to promise resolution";
 
 /// The census's two tables: the classes a resolve site tests for at run
 /// time, and the binding `then`s it finds from the checker's type.
@@ -138,6 +143,7 @@ pub(super) fn thenables(
     probe: &FuncBuilder,
     hierarchy: &Hierarchy,
     throwing: &rustc_hash::FxHashSet<u32>,
+    raising: &rustc_hash::FxHashSet<NodeId>,
     closures: &mut Vec<ClosureInfo>,
 ) -> Thenables {
     let mut found = rustc_hash::FxHashMap::default();
@@ -169,7 +175,7 @@ pub(super) fn thenables(
             {
                 match then.declaration {
                     Some(method) => {
-                        class_thenable(snapshot, probe, class, method, throwing, closures)
+                        class_thenable(probe, hierarchy, class, method, throwing, raising, closures)
                     }
                     None => Thenable::Refused("a thenable whose `then` has no declaration to call"),
                 }
@@ -180,9 +186,17 @@ pub(super) fn thenables(
             // answer: the specification calls a `then` whatever kind of member
             // holds it, and a site resolving with one of these would fulfil
             // with the object where node calls it.
-            nts_semantic_schema::MemberKind::Accessor(_) => Thenable::Refused(
-                "a thenable whose `then` is an accessor, which a job would have to run to find the function it calls",
-            ),
+            MemberKind::Accessor(Accessor::Get | Accessor::GetSet) => {
+                let key = MemberKey {
+                    key: then.name.clone(),
+                    accessor: MethodAccessor::Get,
+                };
+                if !hierarchy.declares_itself(class, &key) {
+                    continue;
+                }
+                getter_thenable(probe, hierarchy, class, then, throwing, raising, closures)
+            }
+            MemberKind::Accessor(Accessor::Set) => continue,
             nts_semantic_schema::MemberKind::Field => Thenable::Refused(
                 "a thenable whose `then` is a field holding a function, which a job would call through the field rather than a method",
             ),
@@ -238,14 +252,18 @@ fn binding_thenables(
             (Some(function), None) => {
                 let callbacks: Vec<NodeId> =
                     parameters_of(probe, function).into_iter().skip(1).collect();
-                thenable_job(
-                    snapshot,
-                    Then::Function,
-                    function,
-                    &callbacks,
-                    throwing,
-                    closures,
-                )
+                if declaration_raises(snapshot, function, throwing) {
+                    Thenable::Refused(RAISING_THEN)
+                } else {
+                    thenable_job(
+                        snapshot,
+                        Then::Function,
+                        function,
+                        &written_callbacks(&callbacks),
+                        false,
+                        closures,
+                    )
+                }
             }
             (None, _) => Thenable::Refused(
                 "a binding's `then` whose @ntsCall names a function this program does not define",
@@ -262,15 +280,17 @@ fn binding_thenables(
 /// The job for one class's `then`, and its resolving functions, or why there
 /// can be none.
 fn class_thenable(
-    snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
+    hierarchy: &Hierarchy,
     class: TypeId,
     method: NodeId,
     throwing: &rustc_hash::FxHashSet<u32>,
+    raising: &rustc_hash::FxHashSet<NodeId>,
     closures: &mut Vec<ClosureInfo>,
 ) -> Thenable {
     // Each refusal says which gap it is, because they are cleared by different
     // work, and a reader clearing one must not take the sentence for another.
+    let snapshot = probe.snapshot;
     if named(snapshot, class).is_none() || is_anonymous_shape(snapshot, class) {
         // Literals of one shape share a layout, and `instanceof` is a test of
         // the layout -- so it could not say whose `then` to call.
@@ -283,15 +303,104 @@ fn class_thenable(
             "a thenable generic class: its `then` has a copy per instantiation, and the job is one per declaration",
         );
     }
+    let raises = declaration_raises(snapshot, method, throwing);
+    if raises && !can_catch_then(hierarchy, class, &MemberKey::named("then"), method, raising) {
+        return Thenable::Refused(RAISING_THEN);
+    }
     let callbacks = parameters_of(probe, method);
     thenable_job(
         snapshot,
         Then::Method(class),
         method,
-        &callbacks,
-        throwing,
+        &written_callbacks(&callbacks),
+        raises,
         closures,
     )
+}
+
+fn getter_thenable(
+    probe: &FuncBuilder,
+    hierarchy: &Hierarchy,
+    class: TypeId,
+    then: &PropertyRecord,
+    throwing: &rustc_hash::FxHashSet<u32>,
+    raising: &rustc_hash::FxHashSet<NodeId>,
+    closures: &mut Vec<ClosureInfo>,
+) -> Thenable {
+    let Some(declaration) = then.declaration else {
+        return Thenable::Refused("a thenable getter with no declaration");
+    };
+    let snapshot = probe.snapshot;
+    let raises = declaration_raises(snapshot, declaration, throwing);
+    let key = MemberKey {
+        key: then.name.clone(),
+        accessor: MethodAccessor::Get,
+    };
+    if raises && !can_catch_then(hierarchy, class, &key, declaration, raising) {
+        return Thenable::Refused(RAISING_THEN);
+    }
+    let Some((parameters, _)) = signature_key(snapshot, then.ty) else {
+        if matches!(snapshot.types[then.ty.0 as usize].kind, TypeKind::Never) {
+            return Thenable::Getter {
+                declaration,
+                raises,
+                job: None,
+            };
+        }
+        return Thenable::Refused("a thenable getter whose callable type is not known");
+    };
+    if !hierarchy.closures_carry {
+        return Thenable::Refused("a thenable getter whose callable has no raising entry");
+    }
+    let callbacks: Vec<_> = parameters
+        .into_iter()
+        .map(|ty| (declaration, Some(ty)))
+        .collect();
+    match thenable_job(
+        snapshot,
+        Then::Getter(class, then.ty),
+        declaration,
+        &callbacks,
+        true,
+        closures,
+    ) {
+        Thenable::Job(job) => Thenable::Getter {
+            declaration,
+            raises,
+            job: Some(job),
+        },
+        refused => refused,
+    }
+}
+
+fn declaration_raises(
+    snapshot: &SemanticSnapshot,
+    declaration: NodeId,
+    throwing: &rustc_hash::FxHashSet<u32>,
+) -> bool {
+    throwing.iter().any(|&symbol| {
+        snapshot.symbols[symbol as usize]
+            .declarations
+            .contains(&declaration)
+    })
+}
+
+fn can_catch_then(
+    hierarchy: &Hierarchy,
+    class: TypeId,
+    key: &MemberKey,
+    declaration: NodeId,
+    raising: &rustc_hash::FxHashSet<NodeId>,
+) -> bool {
+    if hierarchy.overridden(class, key) {
+        hierarchy.slot_for(class, key, true).is_some()
+    } else {
+        raising.contains(&declaration)
+    }
+}
+
+fn written_callbacks(parameters: &[NodeId]) -> Vec<(NodeId, Option<TypeId>)> {
+    parameters.iter().map(|&node| (node, None)).collect()
 }
 
 /// The job that calls `then` -- a method, or a binding's function -- and the
@@ -301,8 +410,8 @@ fn thenable_job(
     snapshot: &SemanticSnapshot,
     calls: Then,
     declaration: NodeId,
-    parameters: &[NodeId],
-    throwing: &rustc_hash::FxHashSet<u32>,
+    parameters: &[(NodeId, Option<TypeId>)],
+    raises: bool,
     closures: &mut Vec<ClosureInfo>,
 ) -> Thenable {
     if is_generic_function(snapshot, declaration) {
@@ -311,13 +420,6 @@ fn thenable_job(
              chosen at a call site the job does not have",
         );
     }
-    // Whether `then` can throw, which a job cannot catch: see `RAISING_THEN`.
-    let symbol = snapshot
-        .symbols
-        .iter()
-        .position(|record| record.declarations.contains(&declaration))
-        .and_then(|at| u32::try_from(at).ok());
-    let raises = symbol.is_some_and(|symbol| throwing.contains(&symbol));
     if parameters.len() > 2 {
         return Thenable::Refused(
             "a thenable whose `then` takes more than the two callbacks a job passes it",
@@ -326,11 +428,10 @@ fn thenable_job(
     // Each parameter is the resolving function it will be handed, so each has
     // to be typed as a function: the resolving function's signature is that
     // type's, which is what makes the call `then` makes the call it built.
-    let is_function = |parameter: &NodeId| {
-        snapshot
-            .node_types
-            .get(parameter)
-            .is_some_and(|ty| signature_key(snapshot, *ty).is_some())
+    let is_function = |&(parameter, signature): &(NodeId, Option<TypeId>)| {
+        signature
+            .or_else(|| snapshot.node_types.get(&parameter).copied())
+            .is_some_and(|ty| signature_key(snapshot, ty).is_some())
     };
     if !parameters.iter().all(is_function) {
         return Thenable::Refused(
@@ -351,25 +452,23 @@ fn thenable_job(
     closures.push(ClosureInfo {
         source: ClosureSource::Job {
             calls,
+            raises,
             resolve,
             reject,
         },
         ..ClosureInfo::as_written(declaration)
     });
-    for (parameter, rejects) in parameters.iter().zip([false, true]) {
+    for (&(parameter, signature), rejects) in parameters.iter().zip([false, true]) {
         closures.push(ClosureInfo {
             source: ClosureSource::Resolving {
                 rejects,
                 executor: false,
+                signature,
             },
-            ..ClosureInfo::as_written(*parameter)
+            ..ClosureInfo::as_written(parameter)
         });
     }
-    if raises {
-        Thenable::Raises(job)
-    } else {
-        Thenable::Job(job)
-    }
+    Thenable::Job(job)
 }
 
 impl FuncBuilder<'_> {
@@ -386,6 +485,7 @@ impl FuncBuilder<'_> {
         index: usize,
         declaration: NodeId,
         calls: Then,
+        raises: bool,
         resolving: [Option<usize>; 2],
     ) -> Result<Func, Diagnostic> {
         let (_, name) = closure_names(index);
@@ -401,8 +501,8 @@ impl FuncBuilder<'_> {
             written: None,
         }];
         let thenable_ty = self.thenable_type(index)?;
-        self.layouts
-            .push(self.closure_layout(index, thenable_job_fields(thenable_ty.clone())));
+        let layout = self.thenable_job_layout(index, thenable_ty.clone())?;
+        self.layouts.push(layout);
         let thenable = self.push(
             OpKind::FieldGet {
                 object: receiver,
@@ -421,14 +521,75 @@ impl FuncBuilder<'_> {
         );
         let pair = self.runtime_call("nts_promise_pair", vec![promise], PAIR, origin.clone());
 
-        // What `then` is called as, and its parameters' types after the
-        // thenable: a method's own, or the named function's after its
-        // receiver, which is where the thenable goes.
+        let call = |this: &mut Self| {
+            this.call_then(
+                declaration,
+                calls,
+                raises,
+                [receiver, thenable],
+                [promise, pair],
+                resolving,
+            )
+        };
+        if raises {
+            let done = self.new_block();
+            self.reject_raised(declaration, promise, Some(pair), done, call)?;
+            self.jump_to(done);
+            self.switch_to(done);
+        } else {
+            call(self)?;
+        }
+        self.terminate(Terminator::Return(None));
+        Ok(self.finish(name, params, HirType::Void, origin, false))
+    }
+
+    fn call_then(
+        &mut self,
+        declaration: NodeId,
+        calls: Then,
+        raises: bool,
+        [receiver, thenable]: [ValueId; 2],
+        [promise, pair]: [ValueId; 2],
+        resolving: [Option<usize>; 2],
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(declaration);
+        if let Then::Getter(_, callable) = calls {
+            let ty = self
+                .represent(callable)
+                .ok_or_else(|| self.unrepresentable(declaration, "a `then` getter result"))?;
+            let method = self.push(
+                OpKind::FieldGet {
+                    object: receiver,
+                    field: 2,
+                },
+                ty,
+                origin.clone(),
+            );
+            let slot = self.hierarchy.raising_call_slot.ok_or_else(|| {
+                self.unsupported(
+                    declaration,
+                    "a thenable getter whose callable has no raising entry",
+                )
+            })?;
+            let mut args = vec![method];
+            for callback in resolving.into_iter().flatten() {
+                args.push(self.resolving_function(callback, promise, pair, &origin));
+            }
+            return self.call_a_closure_entry(
+                declaration,
+                ClosureEntry(slot),
+                Some(thenable),
+                args,
+                &HirType::Erased,
+            );
+        }
+        // A named `then` uses the ordinary method or binding ABI.
         let (callee, receiver_param, parameters, returns) = match calls {
             Then::Method(class) => {
                 let (parameters, returns) = self.method_signature(declaration)?;
+                let suffix = if raises { RAISING_SUFFIX } else { "" };
                 (
-                    self.callee_for(declaration, class, "then")?,
+                    self.method_callee(declaration, class, &MemberKey::named("then"), suffix)?,
                     None,
                     parameters,
                     returns,
@@ -453,6 +614,7 @@ impl FuncBuilder<'_> {
                 let receiver_param = (!types.is_empty()).then(|| types.remove(0));
                 (Callee::Direct(function), receiver_param, types, returns)
             }
+            Then::Getter(..) => unreachable!("handled above"),
         };
         let mut args = vec![match receiver_param {
             Some(ty) => self.coerce(thenable, &ty, declaration)?,
@@ -468,7 +630,7 @@ impl FuncBuilder<'_> {
         // For a method, the ordinary dispatch, so a subclass that overrides
         // `then` is the one called: the job is per declaring class, and the
         // value may be below it.
-        self.push(
+        Ok(self.push(
             OpKind::Call {
                 callee,
                 args,
@@ -476,9 +638,78 @@ impl FuncBuilder<'_> {
             },
             returns,
             origin.clone(),
-        );
-        self.terminate(Terminator::Return(None));
-        Ok(self.finish(name, params, HirType::Void, origin, false))
+        ))
+    }
+
+    fn reject_raised(
+        &mut self,
+        at: NodeId,
+        promise: ValueId,
+        pair: Option<ValueId>,
+        done: BlockId,
+        call: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(at);
+        let entry = self.bindings.clone();
+        self.exits.push(Exit::Handler(Handler::empty()));
+        let answered = call(self);
+        if answered.is_ok() {
+            self.emit_the_raise_test(&origin);
+        }
+        let Some(Exit::Handler(frame)) = self.exits.pop() else {
+            unreachable!("the thenable call opened a handler")
+        };
+        let answered = answered?;
+        if let Some(caught) = frame.block {
+            let carry_on = self.current;
+            self.lower_arm(|this| {
+                let thrown = this.open_handler(caught, &frame, &entry, &origin);
+                this.switch_to(caught);
+                if let Some(pair) = pair {
+                    let live = this.claim_resolution(promise, pair, &origin);
+                    let (reject, already_resolved) = this.split_on(live);
+                    this.switch_to(already_resolved);
+                    this.jump_to(done);
+                    this.switch_to(reject);
+                }
+                this.reject_with(at, promise, Some(thrown))?;
+                this.jump_to(done);
+                Ok(())
+            })?;
+            self.switch_to(carry_on);
+        }
+        Ok(answered)
+    }
+
+    fn claim_resolution(&mut self, promise: ValueId, pair: ValueId, origin: &Origin) -> ValueId {
+        self.runtime_call(
+            "nts_promise_claim",
+            vec![promise, pair],
+            HirType::Bool,
+            origin.clone(),
+        )
+    }
+
+    fn thenable_job_layout(&self, job: usize, receiver: HirType) -> Result<Layout, Diagnostic> {
+        let mut fields = thenable_job_fields(receiver);
+        let info = &self.closures[job];
+        if let ClosureSource::Job {
+            calls: Then::Getter(_, callable),
+            ..
+        } = info.source
+        {
+            let ty = self
+                .represent(callable)
+                .ok_or_else(|| self.unrepresentable(info.node, "a `then` getter result"))?;
+            fields.push(Field {
+                name: "callable".into(),
+                ty,
+                readonly: true,
+                declared_by: None,
+                written: None,
+            });
+        }
+        Ok(self.closure_layout(job, fields))
     }
 
     /// What a job holds its thenable as: an instance of the class whose
@@ -488,7 +719,7 @@ impl FuncBuilder<'_> {
         let info = &self.closures[job];
         match info.source {
             ClosureSource::Job {
-                calls: Then::Method(class),
+                calls: Then::Method(class) | Then::Getter(class, _),
                 ..
             } => Ok(HirType::Managed(ManagedType::Object(class))),
             ClosureSource::Job {
@@ -545,10 +776,11 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_resolving_function(
         &mut self,
         index: usize,
-        parameter: NodeId,
+        info: &ClosureInfo,
         rejects: bool,
         executor: bool,
     ) -> Result<Func, Diagnostic> {
+        let parameter = info.node;
         let (_, name) = closure_names(index);
         let receiver_ty = HirType::Managed(ManagedType::Object(closure_type(index)));
         let origin = self.origin(parameter);
@@ -563,7 +795,7 @@ impl FuncBuilder<'_> {
         }];
         self.layouts
             .push(self.closure_layout(index, resolving_function_fields()));
-        let function = self.snapshot.node_types.get(&parameter).copied();
+        let function = info.signature_type(self.snapshot);
         let Some((arguments, returned)) = function.and_then(|ty| signature_key(self.snapshot, ty))
         else {
             return Err(
@@ -624,12 +856,7 @@ impl FuncBuilder<'_> {
             PAIR,
             origin.clone(),
         );
-        let live = self.runtime_call(
-            "nts_promise_claim",
-            vec![promise, pair],
-            HirType::Bool,
-            origin.clone(),
-        );
+        let live = self.claim_resolution(promise, pair, &origin);
         let settles = self.new_block();
         let join = self.new_block();
         self.terminate(Terminator::Branch {
@@ -763,99 +990,85 @@ impl FuncBuilder<'_> {
     /// A candidate the census refused refuses *here*, at the site that reaches
     /// it: the census knows why and the site knows whether, and a site that
     /// did not ask would fulfil with the object where node calls its `then`.
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     pub(super) fn settle_through_thenables(
         &mut self,
         id: NodeId,
         result: &AsyncResult,
         value: ValueId,
     ) -> Result<Option<ValueId>, Diagnostic> {
-        // A binding's thenable first, from the checker's type: see
-        // `Then::Function` for why no run-time test could choose it.
+        let origin = self.origin(id);
         if let Some(job) = self.binding_thenable(id)? {
             self.check_delivery(id, job, &result.payload)?;
-            let origin = self.origin(id);
-            self.queue_thenable_job(id, job, value, result.promise, &origin)?;
-            return Ok(Some(self.push(
-                OpKind::ConstUndefined,
-                HirType::Void,
-                origin,
-            )));
+            self.queue_thenable_job(id, job, value, result.promise, None, &origin)?;
+        } else {
+            let arms = self.thenable_arms(id, result, value)?;
+            if arms.is_empty() {
+                return Ok(None);
+            }
+            self.dispatch_thenable(id, result, value, arms, &origin)?;
         }
-        let candidates = self.thenable_candidates(&self.values[value.0 as usize].ty.clone());
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        // Where the static type is the class or below it, every value that is
-        // not null is an instance: the site proves it. See `Thenable`.
-        let declared = match self.values[value.0 as usize].ty {
-            HirType::Managed(ManagedType::Object(declared)) => Some(declared),
-            _ => None,
-        };
+        Ok(Some(self.push(
+            OpKind::ConstUndefined,
+            HirType::Void,
+            origin,
+        )))
+    }
+
+    fn thenable_arms(
+        &self,
+        id: NodeId,
+        result: &AsyncResult,
+        value: ValueId,
+    ) -> Result<Vec<(TypeId, Thenable)>, Diagnostic> {
+        let ty = &self.values[value.0 as usize].ty;
         let mut arms = Vec::new();
-        for class in candidates {
-            let proven =
-                declared.is_some_and(|declared| self.hierarchy.descends_from(declared, class));
-            let arm = match self.thenables.classes.get(&class) {
-                Some(Thenable::Raises(_)) if proven => {
-                    return Err(
-                        self.unsupported(id, &format!("resolving a promise with {RAISING_THEN}"))
-                    );
+        for class in self.thenable_candidates(ty) {
+            let Some(arm) = self.thenables.classes.get(&class) else {
+                continue;
+            };
+            match *arm {
+                Thenable::Job(job) | Thenable::Getter { job: Some(job), .. } => {
+                    self.check_delivery(id, job, &result.payload)?;
                 }
-                Some(Thenable::Refused(reason)) if proven => {
+                Thenable::Refused(reason)
+                    if matches!(ty, HirType::Managed(ManagedType::Object(declared))
+                        if self.hierarchy.descends_from(*declared, class)) =>
+                {
                     return Err(self.unsupported(id, &format!("resolving a promise with {reason}")));
                 }
-                Some(Thenable::Job(job) | Thenable::Raises(job)) => Ok(*job),
-                Some(Thenable::Refused(reason)) => Err(*reason),
-                None => continue,
-            };
-            if let Ok(job) = arm {
-                self.check_delivery(id, job, &result.payload)?;
+                _ => {}
             }
-            arms.push((class, arm));
+            arms.push((class, arm.clone()));
         }
-        let origin = self.origin(id);
-        // A reference of a thenable's type can still be `null`, which is no
-        // thenable: its own node says which absence it is.
-        let erased = self.erased_from(value, id, &origin);
+        Ok(arms)
+    }
+
+    fn dispatch_thenable(
+        &mut self,
+        id: NodeId,
+        result: &AsyncResult,
+        value: ValueId,
+        arms: Vec<(TypeId, Thenable)>,
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
+        // A class reference can still be absent. Preserve its tag on that path.
+        let erased = self.erased_from(value, id, origin);
         let join = self.new_block();
+        let plain = self.new_block();
         for (class, arm) in arms {
-            let classes = self.classes_under(class);
             let test = self.push(
                 OpKind::InstanceOf {
                     value: erased,
-                    classes,
+                    classes: self.classes_under(class),
                     test: ClassTest::Class,
                 },
                 HirType::Bool,
                 origin.clone(),
             );
-            let hit = self.new_block();
-            let miss = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: test,
-                then_target: hit,
-                then_args: Vec::new(),
-                else_target: miss,
-                else_args: Vec::new(),
-            });
+            let (hit, miss) = self.split_on(test);
             self.switch_to(hit);
             match arm {
-                Ok(job) => {
-                    let thenable = self.push(
-                        OpKind::unerase(erased),
-                        HirType::Managed(ManagedType::Object(class)),
-                        origin.clone(),
-                    );
-                    self.queue_thenable_job(id, job, thenable, result.promise, &origin)?;
-                    self.terminate(Terminator::Jump {
-                        target: join,
-                        args: Vec::new(),
-                    });
-                }
-                // A value no job can resolve arrived, where the type only
-                // allowed it: stop, naming why, rather than fulfil with it.
-                Err(reason) => {
+                Thenable::Refused(reason) => {
                     let what = self.push(
                         OpKind::ConstString(format!("resolving a promise with {reason}").into()),
                         HirType::Managed(ManagedType::String),
@@ -864,18 +1077,29 @@ impl FuncBuilder<'_> {
                     self.runtime_call("nts_refused", vec![what], HirType::Void, origin.clone());
                     self.terminate(Terminator::Unreachable);
                 }
+                _ => {
+                    let object = self.push(
+                        OpKind::unerase(erased),
+                        HirType::Managed(ManagedType::Object(class)),
+                        origin.clone(),
+                    );
+                    let done = self.resolve_class_then(
+                        id,
+                        result.promise,
+                        object,
+                        (class, arm),
+                        [join, plain],
+                    )?;
+                    self.jump_to(done);
+                }
             }
             self.switch_to(miss);
         }
-        // **The miss is fulfilled through the tag**, not through `fulfil`.
-        // The payload was typed for what `then` delivers -- `await box` is a
-        // `number` -- and a value that is not a thenable is not that: where
-        // the static type declares `then`, it is only the `null` the type
-        // admits. So it is resolved as an erased value is, under its own tag.
-        // Where the payload can hold it, the typed reader at the `await` reads
-        // it; where the checker's type said it could not arrive, that reader's
-        // assertion names it rather than reading a null as a number.
-        let promise = self.erased(result.promise, Absent::Impossible, &origin);
+        self.jump_to(plain);
+        self.switch_to(plain);
+        // The fallthrough represents the original value, even if it is absent
+        // and the declared promise payload was chosen from what `then` delivers.
+        let promise = self.erased(result.promise, Absent::Impossible, origin);
         let promise = self.push(OpKind::unerase(promise), erased_promise(), origin.clone());
         self.runtime_call(
             "nts_promise_resolve_value",
@@ -883,16 +1107,61 @@ impl FuncBuilder<'_> {
             HirType::Void,
             origin.clone(),
         );
-        self.terminate(Terminator::Jump {
-            target: join,
-            args: Vec::new(),
-        });
+        self.jump_to(join);
         self.switch_to(join);
-        Ok(Some(self.push(
-            OpKind::ConstUndefined,
-            HirType::Void,
-            origin,
-        )))
+        Ok(())
+    }
+
+    fn resolve_class_then(
+        &mut self,
+        at: NodeId,
+        promise: ValueId,
+        object: ValueId,
+        (class, action): (TypeId, Thenable),
+        [join, plain]: [BlockId; 2],
+    ) -> Result<BlockId, Diagnostic> {
+        let origin = self.origin(at);
+        let (job, callable) = match action {
+            Thenable::Job(job) => (job, None),
+            Thenable::Getter {
+                declaration,
+                raises,
+                job,
+            } => {
+                let suffix = if raises { RAISING_SUFFIX } else { "" };
+                let callee = self
+                    .accessor_callee_with_suffix(
+                        declaration,
+                        class,
+                        &"then".into(),
+                        MethodAccessor::Get,
+                        suffix,
+                    )?
+                    .ok_or_else(|| self.unsupported(at, "a thenable with no `then` getter"))?;
+                let returns = self.return_type_of(declaration)?;
+                let get = |this: &mut Self| {
+                    Ok(this.push(
+                        OpKind::Call {
+                            callee,
+                            args: vec![object],
+                            frame: None,
+                        },
+                        returns,
+                        origin.clone(),
+                    ))
+                };
+                let callable = if raises {
+                    self.reject_raised(at, promise, None, join, get)?
+                } else {
+                    get(self)?
+                };
+                let Some(job) = job else { return Ok(plain) };
+                (job, Some(callable))
+            }
+            Thenable::Refused(_) => unreachable!("handled by the class dispatch"),
+        };
+        self.queue_thenable_job(at, job, object, promise, callable, &origin)?;
+        Ok(join)
     }
 
     /// Refuse where a thenable would resolve this promise with something its
@@ -918,11 +1187,9 @@ impl FuncBuilder<'_> {
             // A `then` with no `onFulfilled` never fulfils anything.
             return Ok(());
         };
-        let delivered = self
-            .snapshot
-            .node_types
-            .get(&self.closures[resolve].node)
-            .and_then(|ty| signature_key(self.snapshot, *ty))
+        let delivered = self.closures[resolve]
+            .signature_type(self.snapshot)
+            .and_then(|ty| signature_key(self.snapshot, ty))
             .and_then(|(parameters, _)| parameters.first().copied())
             .and_then(|ty| self.represent(ty))
             .map(in_a_slot);
@@ -1020,13 +1287,10 @@ impl FuncBuilder<'_> {
         };
         match self.thenables.signatures.get(&signature) {
             Some(Thenable::Job(job)) => Ok(Some(*job)),
-            Some(Thenable::Raises(_)) => {
-                Err(self.unsupported(id, &format!("resolving a promise with {RAISING_THEN}")))
-            }
             Some(Thenable::Refused(reason)) => {
                 Err(self.unsupported(id, &format!("resolving a promise with {reason}")))
             }
-            None => Ok(None),
+            Some(Thenable::Getter { .. }) | None => Ok(None),
         }
     }
 
@@ -1053,6 +1317,7 @@ impl FuncBuilder<'_> {
         job: usize,
         thenable: ValueId,
         promise: ValueId,
+        callable: Option<ValueId>,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
         let thenable_ty = self.thenable_type(job)?;
@@ -1066,8 +1331,11 @@ impl FuncBuilder<'_> {
         );
         self.field_set(object, 0, thenable, origin);
         self.field_set(object, 1, promise, origin);
-        self.layouts
-            .push(self.closure_layout(job, thenable_job_fields(thenable_ty)));
+        if let Some(callable) = callable {
+            self.field_set(object, 2, callable, origin);
+        }
+        let layout = self.thenable_job_layout(job, thenable_ty)?;
+        self.layouts.push(layout);
         self.used_closures.push(job);
         // Present whenever a class declares `then`, which is a superset of
         // there being a job -- see where the hierarchy numbers it.

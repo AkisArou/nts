@@ -462,7 +462,7 @@ fn closure_sources(
                 ..
             } => Kind::ThenMethod,
             super::ClosureSource::Job {
-                calls: super::Then::Function,
+                calls: super::Then::Function | super::Then::Getter(..),
                 ..
             } => Kind::ThenFunction,
             super::ClosureSource::Resolving { rejects: false, .. } => Kind::Resolve,

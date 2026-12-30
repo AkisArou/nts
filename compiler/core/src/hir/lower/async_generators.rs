@@ -310,7 +310,7 @@ impl FuncBuilder<'_> {
         (taken, otherwise)
     }
 
-    fn jump_to(&mut self, target: BlockId) {
+    pub(super) fn jump_to(&mut self, target: BlockId) {
         self.terminate(Terminator::Jump {
             target,
             args: Vec::new(),
@@ -493,7 +493,11 @@ impl FuncBuilder<'_> {
 
     /// `PromiseResolve` of a value only the run-time tag knows: a promise is
     /// itself, and anything else is settled into one of its own.
-    fn promise_of_erased(&mut self, at: NodeId, value: ValueId) -> Result<ValueId, Diagnostic> {
+    pub(super) fn promise_of_erased(
+        &mut self,
+        at: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(at);
         let ty = HirType::Managed(ManagedType::Promise(Box::new(HirType::Erased)));
         let promised =

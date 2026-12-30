@@ -600,9 +600,8 @@ impl FuncBuilder<'_> {
     ///
     /// Where the program has no raising entry (`Hierarchy::closures_carry` is
     /// false) the call takes the ordinary one, and a `throw` ends the program by
-    /// name through the uncaught path -- the trade [`Thenable::Raises`](super::thenable_jobs::Thenable::Raises) makes for a
-    /// job's `then`, for the same reason: the alternative is refusing every
-    /// reaction in a program because one closure somewhere cannot carry a raise.
+    /// name through the uncaught path. Otherwise one closure that cannot carry
+    /// a raise would cause every reaction in the program to refuse.
     #[allow(clippy::too_many_arguments)]
     fn call_a_reaction_handler(
         &mut self,

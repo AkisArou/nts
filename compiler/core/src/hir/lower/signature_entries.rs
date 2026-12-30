@@ -1092,7 +1092,7 @@ pub(super) fn relate_closures_to_signatures(
         else {
             continue;
         };
-        let Some(&ty) = snapshot.node_types.get(&info.node) else {
+        let Some(ty) = info.signature_type(snapshot) else {
             continue;
         };
         let Some(record) = snapshot.types.get(ty.0 as usize) else {

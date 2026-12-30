@@ -981,12 +981,13 @@ impl FuncBuilder<'_> {
             }
             ClosureSource::Job {
                 calls,
+                raises,
                 resolve,
                 reject,
-            } => Some(self.lower_thenable_job(index, info.node, calls, [resolve, reject])),
-            ClosureSource::Resolving { rejects, executor } => {
-                Some(self.lower_resolving_function(index, info.node, rejects, executor))
-            }
+            } => Some(self.lower_thenable_job(index, info.node, calls, raises, [resolve, reject])),
+            ClosureSource::Resolving {
+                rejects, executor, ..
+            } => Some(self.lower_resolving_function(index, info, rejects, executor)),
             ClosureSource::Reaction => Some(self.lower_reaction(index, info)),
             ClosureSource::Gathering => Some(self.lower_gathering(index, info)),
             ClosureSource::Bound => Some(self.lower_bound_function(index, info)),

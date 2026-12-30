@@ -193,10 +193,6 @@ impl FuncBuilder<'_> {
         if finished {
             return self.await_iterator_field(at, result, &layout, completed, &origin);
         }
-        self.check_iterator_close_value(at, &layout, yielded)?;
-        if completed != yielded {
-            self.check_iterator_close_value(at, &layout, completed)?;
-        }
         let Some(done) = self.read_iterator_done(result, &layout, &origin) else {
             return self.await_iterator_field(at, result, &layout, yielded, &origin);
         };
@@ -310,38 +306,9 @@ impl FuncBuilder<'_> {
                 if self.is_a_provided_iterator_result(&layout) {
                     return Err(self.unknown_iterator_result(at));
                 }
-                self.check_iterator_close_value(at, &layout, layout.index_of("value"))?;
                 Ok((ty, layout))
             })
             .collect()
-    }
-
-    fn check_iterator_close_value(
-        &self,
-        at: NodeId,
-        layout: &super::Layout,
-        field: Option<u32>,
-    ) -> Result<(), Diagnostic> {
-        let Some(field) = field else { return Ok(()) };
-        let ty = &layout.fields[field as usize].ty;
-        let thenable = match ty {
-            HirType::Managed(ManagedType::Object(object)) => {
-                self.member_property(*object, &"then".into()).is_some()
-                    || !self.thenable_candidates(ty).is_empty()
-            }
-            HirType::Erased => self.snapshot.types.iter().any(|record| {
-                matches!(&record.kind, nts_semantic_schema::TypeKind::Object { properties }
-                    if properties.iter().any(|member| member.name.is_name("then")))
-            }),
-            _ => false,
-        };
-        if thenable {
-            return Err(self.unsupported(
-                at,
-                "a synchronous iterator close whose `value` may be a non-Promise thenable",
-            ));
-        }
-        Ok(())
     }
 
     fn read_iterator_done(

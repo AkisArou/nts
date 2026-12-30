@@ -925,6 +925,7 @@ pub(super) fn raising_copies(
         (throwing.any.contains(&target.symbol) && eligible.contains(&target.declaration))
             .then_some(target.declaration)
     }));
+    copies.extend(thenable_raise_roots(probe, throwing, &eligible));
     // **And every eligible function, where this program has a `try` around a call at
     // all.** A closure's raising variant names its callees' raising copies exactly as
     // a plain copy does, and a closure is reached through a dispatch -- so which
@@ -1046,6 +1047,7 @@ pub(super) fn raising_copies(
         (throwing.any.contains(&target.symbol) && eligible.contains(&target.declaration))
             .then_some(target.declaration)
     }));
+    narrow.extend(thenable_raise_roots(probe, throwing, &eligible));
     let copies = close_over_callees(snapshot, probe, &eligible, narrow);
     let body_calls = raising_body_calls(probe, &copies, &[]);
     RaisingCopies {
@@ -1056,6 +1058,28 @@ pub(super) fn raising_copies(
         guarded_calls,
         body_calls,
     }
+}
+
+/// Promise resolution catches a `then` getter or method without a source `try`.
+fn thenable_raise_roots<'a>(
+    probe: &'a FuncBuilder<'_>,
+    throwing: &'a Throwing,
+    eligible: &'a rustc_hash::FxHashSet<NodeId>,
+) -> impl Iterator<Item = NodeId> + 'a {
+    throwing.bodily.iter().flat_map(|symbol| {
+        probe.snapshot.symbols[*symbol as usize]
+            .declarations
+            .iter()
+            .copied()
+            .filter(|&node| {
+                eligible.contains(&node)
+                    && matches!(
+                        probe.kind_of(node),
+                        Some(syntax::METHOD_DECLARATION | syntax::GET_ACCESSOR)
+                    )
+                    && member_dispatch_key(probe, node).is_some_and(|key| key.key.is_name("then"))
+            })
+    })
 }
 
 /// Whether every body this program would lower with [`FuncBuilder::raises`] can carry

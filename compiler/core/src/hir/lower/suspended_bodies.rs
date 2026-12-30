@@ -672,6 +672,11 @@ impl FuncBuilder<'_> {
         // runtime's queue does, as it does for every other resolved promise.
         let promise = match self.values[promise.0 as usize].ty.clone() {
             HirType::Managed(ManagedType::Promise(_)) => promise,
+            // A real promise in this value is awaited as-is, even when the
+            // other arms can require thenable resolution.
+            ty @ HirType::Erased if !self.thenable_candidates(&ty).is_empty() => {
+                self.promise_of_erased(id, promise)?
+            }
             // **What it settles with is what `then` delivers**, where the
             // operand can be a thenable -- and the checker already said what
             // that is, as the `await` expression's own type. Otherwise the

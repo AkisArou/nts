@@ -932,6 +932,7 @@ impl Shared {
             &probe,
             &hierarchy,
             &naming.raising_then,
+            &naming.raising,
             &mut closures,
         ));
         // Resolving functions enter the same erased dispatch as authored
