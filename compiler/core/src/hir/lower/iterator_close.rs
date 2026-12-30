@@ -589,7 +589,7 @@ impl FuncBuilder<'_> {
                 }
                 if matches!(mode, ReturnMode::AwaitValue) {
                     if *result == HirType::Erased {
-                        let layouts = self.iterator_return_literal_layouts(method);
+                        let layouts = self.iterator_return_layouts(method).unwrap_or_default();
                         self.await_erased_iterator_return(action.at, value, &layouts)?;
                     } else {
                         self.await_iterator_result(action.at, value, false)?;
@@ -803,11 +803,10 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    /// An erased signature does not erase the layout of an object a method
-    /// constructs. Record the layouts of its literal returns, including both
-    /// arms of a choice. The receiver check still has to see one of them
-    /// before the caller can read a field.
-    fn iterator_return_literal_layouts(&mut self, method: &Method) -> Vec<TypeId> {
+    /// An erased signature does not erase the layout of an object the method
+    /// constructs. Every written return needs a known layout before the
+    /// caller can build the reads.
+    fn iterator_return_layouts(&mut self, method: &Method) -> Option<Vec<TypeId>> {
         let mut pending = Vec::new();
         for target in &method.targets {
             pending.extend(super::children_that_run(self, target.declaration));
@@ -816,7 +815,7 @@ impl FuncBuilder<'_> {
         while let Some(node) = pending.pop() {
             let kind = self.kind_of(node);
             if kind == Some(syntax::RETURN_STATEMENT) {
-                values.extend(self.children(node).into_iter().take(1));
+                values.push(*self.children(node).first()?);
             } else if !super::names_a_body(kind) {
                 pending.extend(super::children_that_run(self, node));
             }
@@ -830,26 +829,29 @@ impl FuncBuilder<'_> {
             }
             match self.kind_of(node) {
                 Some(syntax::CONDITIONAL_EXPRESSION) => {
-                    let [_, _, yes, _, no] = self.children(node)[..] else {
-                        continue;
+                    let [_, _, Some(yes), _, Some(no)] = self.child_slots::<5>(node)? else {
+                        return None;
                     };
                     values.extend([yes, no]);
                 }
                 Some(syntax::IDENTIFIER) => {
-                    values.extend(
-                        self.const_initializer(node)
-                            .map(|(_, initializer)| initializer),
-                    );
+                    values.push(self.const_initializer(node)?.1);
                 }
                 Some(syntax::OBJECT_LITERAL_EXPRESSION) => {
-                    layouts.extend(self.literal_member_owner(node));
+                    layouts.push(self.literal_member_owner(node)?);
                 }
-                _ => {}
+                Some(syntax::NEW_EXPRESSION) => {
+                    let HirType::Managed(ManagedType::Object(ty)) = self.type_of(node)? else {
+                        return None;
+                    };
+                    layouts.push(ty);
+                }
+                _ => return None,
             }
         }
         layouts.sort_unstable();
         layouts.dedup();
-        layouts
+        Some(layouts)
     }
 
     fn finish_callable_iterator_return(

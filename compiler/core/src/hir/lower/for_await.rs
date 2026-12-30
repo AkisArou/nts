@@ -113,6 +113,12 @@ impl FuncBuilder<'_> {
         walk: &Walk,
         origin: &Origin,
     ) -> Result<(ValueId, ValueId), Diagnostic> {
+        if let Walk::Protocol { result, .. } = walk {
+            let HirType::Managed(ManagedType::Object(ty)) = result else {
+                return Err(self.unknown_iterator_result(from.at));
+            };
+            self.check_iterator_result_fields(from.at, *ty)?;
+        }
         self.across(vec![Exit::Tick(from.at)], |this| {
             this.protocol_step(from.at, walk, origin)
         })
@@ -174,12 +180,9 @@ impl FuncBuilder<'_> {
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(at);
         let HirType::Managed(ManagedType::Object(ty)) = self.values[result.0 as usize].ty else {
-            if self.values[result.0 as usize].ty == HirType::Erased {
-                return self.await_erased_iterator_return(at, result, &[]);
-            }
-            self.await_nothing(&origin);
-            return Ok(());
+            return Err(self.unknown_iterator_result(at));
         };
+        self.check_iterator_result_fields(at, ty)?;
         let layout = self.layout_of(at, ty)?;
         let yielded = layout.index_of("value");
         let completed = if self.is_a_provided_iterator_result(&layout) {
@@ -190,17 +193,12 @@ impl FuncBuilder<'_> {
         if finished {
             return self.await_iterator_field(at, result, &layout, completed, &origin);
         }
-        let Some(done) = layout.index_of("done").filter(|_| completed != yielded) else {
+        let Some(done) = self.read_iterator_done(result, &layout, &origin) else {
             return self.await_iterator_field(at, result, &layout, yielded, &origin);
         };
-        let done = self.push(
-            OpKind::FieldGet {
-                object: result,
-                field: done,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
+        if completed == yielded {
+            return self.await_iterator_field(at, result, &layout, yielded, &origin);
+        }
         let (yes, no) = self.split_on(done);
         let join = self.new_block();
         for (block, field) in [(yes, completed), (no, yielded)] {
@@ -224,20 +222,14 @@ impl FuncBuilder<'_> {
         result: ValueId,
         layouts: &[TypeId],
     ) -> Result<(), Diagnostic> {
+        if layouts.is_empty() {
+            return Err(self.unknown_iterator_result(at));
+        }
+        let layouts = self.plain_iterator_return_layouts(at, layouts)?;
         let origin = self.origin(at);
         let join = self.new_block();
         let value = self.push_block_param(join, HirType::Erased, origin.clone());
-        for &ty in layouts {
-            let layout = self.layout_of(at, ty)?;
-            // A getter needs a descriptor entry to perform the read. The
-            // cases here only license inline data-property access.
-            if self
-                .member_declaration(ty, &"value".into())
-                .is_some_and(|node| self.kind_of(node) == Some(syntax::GET_ACCESSOR))
-                || self.is_a_provided_iterator_result(&layout)
-            {
-                continue;
-            }
+        for (ty, layout) in layouts {
             let matches = self.push(
                 OpKind::InstanceOf {
                     value: result,
@@ -249,12 +241,13 @@ impl FuncBuilder<'_> {
             );
             let (yes, no) = self.split_on(matches);
             self.switch_to(yes);
+            let object = self.push(
+                OpKind::unerase(result),
+                HirType::Managed(ManagedType::Object(ty)),
+                origin.clone(),
+            );
+            self.read_iterator_done(object, &layout, &origin);
             let read = if let Some(field) = layout.index_of("value") {
-                let object = self.push(
-                    OpKind::unerase(result),
-                    HirType::Managed(ManagedType::Object(ty)),
-                    origin.clone(),
-                );
                 let read = self.push(
                     OpKind::FieldGet { object, field },
                     layout.fields[field as usize].ty.clone(),
@@ -287,6 +280,65 @@ impl FuncBuilder<'_> {
         self.switch_to(join);
         self.await_operand(at, value, &HirType::Erased)?;
         Ok(())
+    }
+
+    fn unknown_iterator_result(&self, at: NodeId) -> Diagnostic {
+        self.unsupported(
+            at,
+            "a synchronous iterator result whose `done` and `value` layout is unknown",
+        )
+    }
+
+    fn check_iterator_result_fields(&self, at: NodeId, ty: TypeId) -> Result<(), Diagnostic> {
+        for name in ["done", "value"] {
+            if self
+                .member_property(ty, &name.into())
+                .is_some_and(|member| {
+                    matches!(member.kind, nts_semantic_schema::MemberKind::Accessor(_))
+                })
+            {
+                return Err(self.unsupported(
+                    at,
+                    &format!("a synchronous iterator result with a `{name}` accessor"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn plain_iterator_return_layouts(
+        &mut self,
+        at: NodeId,
+        types: &[TypeId],
+    ) -> Result<Vec<(TypeId, super::Layout)>, Diagnostic> {
+        types
+            .iter()
+            .map(|&ty| {
+                self.check_iterator_result_fields(at, ty)?;
+                let layout = self.layout_of(at, ty)?;
+                if self.is_a_provided_iterator_result(&layout) {
+                    return Err(self.unknown_iterator_result(at));
+                }
+                Ok((ty, layout))
+            })
+            .collect()
+    }
+
+    fn read_iterator_done(
+        &mut self,
+        result: ValueId,
+        layout: &super::Layout,
+        origin: &Origin,
+    ) -> Option<ValueId> {
+        let field = layout.index_of("done")?;
+        Some(self.push(
+            OpKind::FieldGet {
+                object: result,
+                field,
+            },
+            layout.fields[field as usize].ty.clone(),
+            origin.clone(),
+        ))
     }
 
     fn await_iterator_field(
