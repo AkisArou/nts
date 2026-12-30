@@ -1479,6 +1479,9 @@ impl FuncBuilder<'_> {
                 MethodRaisingDispatch::Quiet | MethodRaisingDispatch::RefusedByOrdinaryDispatch
             );
         }
+        if super::interfaces::checked_optional_family(self, call).is_some() {
+            return self.an_interface_member_that_can_raise(call);
+        }
         // A method a copy's argument declares, rather than the bound's the checker
         // named: inside a copy, that copy's own ([`Self::members_run_at_each_argument`]).
         if let Some(groups) = self.members_run_at_each_argument(call) {

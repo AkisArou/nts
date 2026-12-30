@@ -152,6 +152,17 @@ impl Supplies {
         self.legacy.contains(&face)
     }
 
+    pub(super) fn supplies_storage(
+        &self,
+        probe: &FuncBuilder,
+        face: TypeId,
+        member: &super::PropertyKey,
+    ) -> bool {
+        self.receivers(probe, face, 0)
+            .into_iter()
+            .any(|owner| probe.literal_member_is_storage(owner, member))
+    }
+
     /// The pre-1c all-or-none guard, retained only for legacy faces. A literal
     /// owner without a direct class table prevented inferring this face.
     pub(super) fn legacy_blocks(

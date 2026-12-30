@@ -2,7 +2,7 @@
 
 use nts_semantic_schema::{SemanticSnapshot, SymbolId};
 
-use super::{FuncBuilder, NodeId, probe_kind, syntax};
+use super::{FuncBuilder, HirType, ManagedType, MemberKey, NodeId, TypeId, probe_kind, syntax};
 
 #[derive(Clone, Copy)]
 pub(super) struct CallSite {
@@ -98,6 +98,9 @@ impl CallSite {
         if member.access == self.callee {
             return Some(member);
         }
+        if self.checked_optional_method(probe).is_some() {
+            return Some(member);
+        }
         // The member itself needs a callable type for method dispatch. A cast
         // can supply that type for an unknown field, and a non-null assertion
         // can narrow a possibly missing method. Both invoke the source value.
@@ -115,6 +118,61 @@ impl CallSite {
             .chain(probe.read_type(member.access))
             .any(|ty| probe.admits_absence(ty));
         (!may_be_absent).then_some(member)
+    }
+
+    /// A non-null-asserted optional interface method still uses its method
+    /// slot. The assertion does not load a function value or end the chain.
+    pub(super) fn checked_optional_method(
+        self,
+        probe: &FuncBuilder,
+    ) -> Option<(TypeId, MemberKey)> {
+        if self.optional || self.construct || self.template.is_some() {
+            return None;
+        }
+        let mut callee = self.callee;
+        let mut asserted = false;
+        loop {
+            match probe.kind_of(callee) {
+                Some(syntax::NON_NULL_EXPRESSION) => asserted = true,
+                Some(syntax::PARENTHESIZED_EXPRESSION) => {}
+                _ => break,
+            }
+            callee = *probe.children(callee).first()?;
+        }
+        if !asserted {
+            return None;
+        }
+        let member = probe.member_reference(callee)?;
+        if self.crosses_optional_chain_boundary(probe, member) {
+            return None;
+        }
+        // Select the source contract before asking how the value is held.
+        // A field family may keep the receiver erased when its suppliers
+        // disagree, but that does not make the interface method a value call.
+        let source = *probe.snapshot.node_types.get(&member.receiver)?;
+        let source = if probe.ends_an_optional_chain(member.access) {
+            probe.present_part(source).unwrap_or(source)
+        } else {
+            source
+        };
+        let HirType::Managed(ManagedType::Object(face)) = probe.represent(source)? else {
+            return None;
+        };
+        if !probe.hierarchy.faces.contains(&face) {
+            return None;
+        }
+        let key = probe.access_key(member.access, "")?;
+        let property = super::interfaces::property(probe.snapshot, face, &key)?;
+        if !property.optional
+            || property.kind != nts_semantic_schema::MemberKind::Method
+            || probe.projected_callable(face, &key).is_some()
+        {
+            return None;
+        }
+        let method = MemberKey::method(key);
+        probe.hierarchy.declaring(face, &method)?;
+        (!super::interfaces::optional_method_uses_storage(probe, face, &method))
+            .then_some((face, method))
     }
 
     pub(super) fn arguments(self, probe: &FuncBuilder) -> Vec<NodeId> {

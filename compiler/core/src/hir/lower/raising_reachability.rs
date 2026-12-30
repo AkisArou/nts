@@ -309,6 +309,9 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || probe.typed_array_copy_may_raise(at)
         || probe.data_view_constructor_can_raise(at)
         || probe.data_view_property_can_raise(at)
+        || probe
+            .call_site(at)
+            .is_some_and(|site| site.checked_optional_method(probe).is_some())
         || probe.untyped_json_parse_can_raise(at)
         || probe.view_method_can_raise(at)
         || an_operator_that_can_raise(probe, at)
@@ -1034,6 +1037,16 @@ pub(super) fn a_copy_can_contain(
     value_held_is_carried: bool,
     call: NodeId,
 ) -> bool {
+    if let Some((root, key)) = super::interfaces::checked_optional_family(probe, call) {
+        return super::interfaces::checked_optional_dispatch(probe, call, root, &key).is_ok_and(
+            |dispatch| {
+                dispatch.methods.into_iter().all(|member| {
+                    !super::a_declaration_that_can_raise(probe.hierarchy, &throwing.any, member)
+                        || eligible.contains(&member)
+                })
+            },
+        );
+    }
     let direct = probe.super_accessor_declarations(call);
     if !direct.is_empty() {
         return direct.into_iter().all(|member| {
@@ -1211,6 +1224,9 @@ pub(super) fn a_call_that_can_raise(
         || probe.data_view_constructor_can_raise(call)
         || probe.data_view_property_can_raise(call)
         || probe.calls_empty_callback(call)
+        || probe
+            .call_site(call)
+            .is_some_and(|site| site.checked_optional_method(probe).is_some())
         || probe.untyped_json_parse_can_raise(call)
         || super::string_lengths::a_call_can_exceed_length(probe, call)
         || !probe.implicit_iterator_callees(call).is_empty()

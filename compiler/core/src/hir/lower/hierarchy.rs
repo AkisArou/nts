@@ -101,6 +101,9 @@ pub(super) struct Hierarchy {
     /// Frozen source-member and supplier inventory. An early read or repeated
     /// initialization is an error; interfaces.rs owns its one enumeration.
     pub(super) member_fillers: std::sync::OnceLock<super::interfaces::MemberFillers>,
+    /// Optional slots whose inferred supplier family had a storage or ABI
+    /// mismatch. An unlisted supplier may still have the method in JavaScript.
+    pub(super) incomplete_optional_slots: rustc_hash::FxHashSet<(TypeId, MemberKey)>,
     /// The frozen override relation, indexed by receiver and member. Nested
     /// sets allow borrowed member lookups without cloning a property spelling.
     pub(super) overridden_families: std::sync::OnceLock<OverriddenFamilies>,

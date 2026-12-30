@@ -396,10 +396,15 @@ impl FuncBuilder<'_> {
         // A union of classes, erased: a test per arm and that arm's call. Before
         // the refusal below, and only for an erased receiver -- everything else
         // reaching here has no arms to build a chain out of.
-        if held == HirType::Erased
-            && let Some(chain) = self.open_call(id, receiver, receiver_node, member, arguments)
-        {
-            return chain;
+        if held == HirType::Erased {
+            // A checked interface contract names a slot, but does not recover
+            // a receiver layout. An assertion can put another class here.
+            if super::interfaces::checked_optional_family(self, id).is_some() {
+                return Err(self.no_method_table(id, member, &held));
+            }
+            if let Some(chain) = self.open_call(id, receiver, receiver_node, member, arguments) {
+                return chain;
+            }
         }
         if let Some(call) = self.registered_class_method_call(id, receiver, &held, arguments) {
             return call;
@@ -1229,6 +1234,7 @@ impl FuncBuilder<'_> {
         }
 
         let member_key = MemberKey::method(self.required_access_key(id, &member_name)?);
+        let (receiver, type_id) = self.optional_method_receiver(id, receiver, type_id)?;
         let callee =
             self.find_method_callee(id, type_id, &member_key, self.raising_suffix_of(id))?;
         if callee.is_none() && !self.is_in_catch(self.location(id)) {
@@ -1239,6 +1245,17 @@ impl FuncBuilder<'_> {
             self.method_arguments(id, type_id, &member_name, arguments, receiver)?;
         let mut args = vec![receiver];
         args.extend(lowered);
+        self.finish_object_method(id, (type_id, &member_key), callee, args, declared_result)
+    }
+
+    fn finish_object_method(
+        &mut self,
+        id: NodeId,
+        (type_id, member_key): (TypeId, &MemberKey),
+        callee: Option<Callee>,
+        mut args: Vec<ValueId>,
+        declared_result: Option<HirType>,
+    ) -> Result<ValueId, Diagnostic> {
         // Calling a generator produces its **frame**, not the `Generator<T, …>`
         // the checker says -- that interface describes an object this compiler
         // does not build. The plain-call path says the same thing three hundred
@@ -1271,11 +1288,17 @@ impl FuncBuilder<'_> {
                 if callee.is_some() {
                     self.unrepresentable(id, "a call result")
                 } else {
-                    self.missing_method(id, &member_key)
+                    self.missing_method(id, member_key)
                 }
             })?;
+        let Some(receiver) = self.guard_optional_method_receiver(id, type_id, args[0])? else {
+            let dead = self.new_block();
+            self.switch_to(dead);
+            return Ok(self.push(OpKind::ConstUndefined, ty, self.origin(id)));
+        };
+        args[0] = receiver;
         let Some(callee) = callee else {
-            return Ok(self.stop_at_missing_method(id, self.missing_method(id, &member_key), ty));
+            return Ok(self.stop_at_missing_method(id, self.missing_method(id, member_key), ty));
         };
         let origin = self.origin(id);
         let call = self.push(
@@ -1298,6 +1321,119 @@ impl FuncBuilder<'_> {
         // fired for a method for exactly this reason.
         self.test_for_a_raise(id);
         Ok(self.note_generator_call(call, reserved))
+    }
+
+    /// A structural copy may receive a class that omits the optional member.
+    /// Use the interface slot in that case: a subclass can still supply it.
+    fn optional_method_receiver(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        actual: TypeId,
+    ) -> Result<(ValueId, TypeId), Diagnostic> {
+        let Some((face, member)) = self
+            .call_site(id)
+            .and_then(|site| site.checked_optional_method(self))
+        else {
+            return Ok((receiver, actual));
+        };
+        if self.hierarchy.declaring(actual, &member).is_some()
+            || !self.hierarchy.descends_from(actual, face)
+        {
+            return Ok((receiver, actual));
+        }
+        let wanted = HirType::Managed(ManagedType::Object(face));
+        let receiver = self.coerce(receiver, &wanted, id)?;
+        Ok((receiver, face))
+    }
+
+    fn guard_optional_method_receiver(
+        &mut self,
+        id: NodeId,
+        face: TypeId,
+        receiver: ValueId,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        if !self.hierarchy.faces.contains(&face) {
+            return Ok(Some(receiver));
+        }
+        let Some((root, key)) = super::interfaces::checked_optional_family(self, id) else {
+            return Ok(Some(receiver));
+        };
+        if !self.require_optional_method(id, receiver, root, &key)? {
+            return Ok(None);
+        }
+        // A structural copy may keep the concrete receiver type across the
+        // upcast. The virtual call must name a type that declares the slot,
+        // even if only descendants of that concrete class fill it.
+        let wanted = HirType::Managed(ManagedType::Object(face));
+        if self.values[receiver.0 as usize].ty == wanted {
+            return Ok(Some(receiver));
+        }
+        Ok(Some(self.push(
+            OpKind::Convert(receiver),
+            wanted,
+            self.origin(id),
+        )))
+    }
+
+    /// Arguments have already been evaluated. The missing arm raises here;
+    /// only the present arm can reach the virtual call.
+    fn require_optional_method(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        root: TypeId,
+        key: &MemberKey,
+    ) -> Result<bool, Diagnostic> {
+        let mut classes = super::interfaces::checked_optional_dispatch(self, id, root, key)
+            .map_err(|why| self.unsupported(id, &format!("`{}`: {why}", key.key)))?
+            .owners;
+        if let HirType::Managed(ManagedType::Object(actual)) = self.values[receiver.0 as usize].ty
+            && !self.hierarchy.faces.contains(&actual)
+        {
+            classes.retain(|class| self.hierarchy.descends_from(*class, actual));
+        }
+        let site = self.call_site(id).and_then(|site| site.member(self));
+        let message = site.map_or_else(
+            || format!("{} is not a function", key.key),
+            |member| {
+                let object = self
+                    .node(member.receiver)
+                    .text
+                    .as_ref()
+                    .and_then(|text| text.as_utf8())
+                    .unwrap_or("object");
+                let dot = if member.optional { "?." } else { "." };
+                format!("{object}{dot}{} is not a function", key.key)
+            },
+        );
+        if classes.is_empty() {
+            self.throw_provided_error(id, "TypeError", &message)?;
+            return Ok(false);
+        }
+        let origin = self.origin(id);
+        let receiver = self.erased(receiver, super::Absent::Impossible, &origin);
+        let present = self.push(
+            OpKind::InstanceOf {
+                value: receiver,
+                classes,
+                test: ClassTest::Class,
+            },
+            HirType::Bool,
+            origin,
+        );
+        let (call, missing) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: present,
+            then_target: call,
+            then_args: Vec::new(),
+            else_target: missing,
+            else_args: Vec::new(),
+        });
+        self.switch_to(missing);
+        self.throw_provided_error(id, "TypeError", &message)?;
+        self.switch_to(call);
+        Ok(true)
     }
 
     /// Resolve raising dispatch at the actual receiver, including its override

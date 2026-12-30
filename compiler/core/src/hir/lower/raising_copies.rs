@@ -710,6 +710,11 @@ pub(super) fn raising_callees_of(
     if !probe.printers.at(node).is_empty() || !probe.iterators.at(node).is_empty() {
         return callees;
     }
+    if let Some((root, key)) = super::interfaces::checked_optional_family(probe, node) {
+        return super::interfaces::checked_optional_dispatch(probe, node, root, &key)
+            .map(|dispatch| dispatch.methods)
+            .unwrap_or_default();
+    }
     // A call on a receiver a copy binds runs what each argument declares, not the
     // bound's member the checker resolved ([`FuncBuilder::members_run_at_each_argument`]).
     if let Some(groups) = probe
@@ -1197,6 +1202,11 @@ fn the_cause_below_the_gate(
     ),
     call: NodeId,
 ) -> String {
+    if let Some((root, key)) = super::interfaces::checked_optional_family(probe, call)
+        && let Err(why) = super::interfaces::checked_optional_dispatch(probe, call, root, &key)
+    {
+        return format!(": {why}");
+    }
     let named = |at: NodeId| {
         probe
             .children(at)
@@ -1515,6 +1525,9 @@ pub(super) fn a_value_held_call(
     let Some(site) = probe.call_site(call) else {
         return false;
     };
+    if site.checked_optional_method(probe).is_some() {
+        return false;
+    }
     if probe.invokes_member_value(site) {
         return true;
     }

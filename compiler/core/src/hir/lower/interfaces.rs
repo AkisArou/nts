@@ -12,7 +12,9 @@ use super::{
 };
 use nts_semantic_schema::{ParameterRecord, SignatureRecord};
 
+use super::access_families::{Family, Read, Reader, Supply};
 use super::literal_methods::{self, TableSupply};
+use super::raising_calls::ArgumentMembers;
 use super::{FuncBuilder, Hierarchy, PropertyRecord, SemanticSnapshot, TypeId, TypeKind};
 use super::{HirType, ManagedType, Param, ParamShape, in_a_slot};
 
@@ -941,8 +943,9 @@ fn collect_cast_faces(snapshot: &SemanticSnapshot, probe: &FuncBuilder, hierarch
 /// Inferred for the whole program before any slot is numbered, so everything
 /// after -- `overridden`, the slot loop, the tables, `Layout::interfaces` and so
 /// the JVM's `implements` list and `interface_fields`' guard -- sees an inferred
-/// edge as it sees a written one. Every declared member must be present,
-/// including optional methods. Each method either carries the slot's ABI or
+/// edge as it sees a written one. An optional method may be missing where
+/// an asserted call checks its slot and inherited implementations fit the ABI.
+/// Each supplied method either carries the slot's ABI or
 /// admits a projection: fewer inputs, widening into erased storage, an
 /// `extends` upcast, a narrower result, or void becoming undefined. The slot
 /// keeps the interface's signature; `virtual_returns` fills it with an adapter.
@@ -959,19 +962,10 @@ fn collect_cast_faces(snapshot: &SemanticSnapshot, probe: &FuncBuilder, hierarch
 /// and `CancelHandle`) cannot fill a row in this compilation; inference only
 /// considers allocations and declarations present in the whole program.
 pub(super) fn infer_implements(
-    snapshot: &SemanticSnapshot,
+    snapshot: &super::LoweringSnapshot<'_>,
     probe: &FuncBuilder,
     hierarchy: &mut Hierarchy,
 ) {
-    let properties = |ty: TypeId| match &snapshot.types.get(ty.0 as usize)?.kind {
-        TypeKind::Object { properties } => Some(properties),
-        #[expect(
-            clippy::match_same_arms,
-            reason = "keep audited semantic type variants explicit"
-        )]
-        TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
-        _ => None,
-    };
     // Sorted, so one compiler on one input infers in one order.
     let mut faces: Vec<TypeId> = hierarchy
         .faces
@@ -986,90 +980,12 @@ pub(super) fn infer_implements(
         .collect();
     faces.sort_unstable_by_key(|face| face.0);
     let (legacy_classes, classes) = structural_candidates(hierarchy);
+    let checked_methods = checked_optional_methods(snapshot, hierarchy);
     let mut inferred: Vec<(TypeId, TypeId)> = Vec::new();
     for face in faces {
-        let Some(wanted) = properties(face) else {
+        let Some(wanted) = object_properties(snapshot, face) else {
             continue;
         };
-        // Which members are methods is what the hierarchy says, not the
-        // member's kind: an optional method, `destroy?(): void`, is recorded as
-        // a property, and judging it by kind let `Readable#destroy(error,
-        // callback): this` fill a `destroy(error): void` slot.
-        let methods = hierarchy.declares.get(&face).cloned().unwrap_or_default();
-        let legacy = hierarchy.literal_methods.is_legacy(face);
-        let mut fitting: Vec<TypeId> = Vec::new();
-        let mut a_misfit = legacy
-            && hierarchy
-                .literal_methods
-                .legacy_blocks(probe, &legacy_classes, wanted);
-        for class in &classes {
-            if legacy
-                && legacy_classes
-                    .binary_search_by_key(&class.0, |class| class.0)
-                    .is_err()
-            {
-                continue;
-            }
-            let literal = !legacy && hierarchy.literal_methods.contains(*class);
-            if hierarchy.descends_from(*class, face) && !literal {
-                continue;
-            }
-            let Some(has) = properties(*class) else {
-                continue;
-            };
-            let found = |member: &PropertyRecord| {
-                has.iter().find(|candidate| candidate.name == member.name)
-            };
-            // **Only a class with every member the interface requires counts**:
-            // anything else never reaches a slot of it without a lie the
-            // checker was told. By name, which is wider than what TypeScript
-            // would accept -- a `size(): string` counts against `size():
-            // number` -- and so errs toward inferring nothing.
-            if !wanted
-                .iter()
-                .all(|member| member.optional || found(member).is_some())
-            {
-                continue;
-            }
-            if !legacy
-                && wanted.iter().any(|member| {
-                    methods.contains(&MemberKey::method(member.name.clone()))
-                        && found(member).is_some_and(|mine| !self::candidate(probe, mine, member))
-                })
-            {
-                continue;
-            }
-            let fits = wanted.iter().all(|member| match found(member) {
-                // An optional *method* the class lacks is not one it can be
-                // excused: the edge is inherited, and a subclass that declares
-                // the method then fills the interface's slot with whatever
-                // signature it chose. `EventEmitter` "fitted"
-                // `LegacyDestroyable` on `emit` alone, and `Readable` and
-                // `Writable` became two disagreeing implementations of its
-                // `destroy?()`.
-                None => !methods.contains(&MemberKey::method(member.name.clone())),
-                Some(found) if methods.contains(&MemberKey::method(member.name.clone())) => {
-                    if literal {
-                        hierarchy
-                            .literal_methods
-                            .fits(probe, hierarchy, *class, member)
-                    } else {
-                        hierarchy
-                            .declaring(*class, &MemberKey::method(member.name.clone()))
-                            .is_some()
-                            && self::fits(probe, hierarchy, found, member)
-                    }
-                }
-                Some(_) => true,
-            });
-            if fits {
-                if !hierarchy.descends_from(*class, face) {
-                    fitting.push(*class);
-                }
-            } else {
-                a_misfit = true;
-            }
-        }
         // **All or none.** Inferring edges gives the interface dispatch slots,
         // and a class TypeScript accepts as one that did not fit -- `take(x:
         // number | string)` where the slot is `take(x: number)` -- has no
@@ -1080,13 +996,170 @@ pub(super) fn infer_implements(
         // inferring edges must not make it reachable from interfaces that had
         // no slots. So one misfit leaves the interface as it was: a call
         // through it refused until something writes `implements`.
-        if !a_misfit {
+        let checked = checked_methods.get(&face);
+        if let Some(fitting) = infer_face(
+            probe,
+            hierarchy,
+            face,
+            wanted,
+            checked,
+            &legacy_classes,
+            &classes,
+        ) {
             inferred.extend(fitting.into_iter().map(|class| (class, face)));
+        } else if let Some(checked) = checked {
+            hierarchy
+                .incomplete_optional_slots
+                .extend(checked.iter().cloned().map(|key| (face, key)));
         }
     }
     for (class, face) in inferred {
         hierarchy.implements.entry(class).or_default().push(face);
     }
+}
+
+fn object_properties(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<&[PropertyRecord]> {
+    let TypeKind::Object { properties } = &snapshot.types.get(ty.0 as usize)?.kind else {
+        return None;
+    };
+    Some(properties)
+}
+
+fn infer_face(
+    probe: &FuncBuilder<'_>,
+    hierarchy: &Hierarchy,
+    face: TypeId,
+    wanted: &[PropertyRecord],
+    checked: Option<&rustc_hash::FxHashSet<MemberKey>>,
+    legacy_classes: &[TypeId],
+    classes: &[TypeId],
+) -> Option<Vec<TypeId>> {
+    // Which members are methods is what the hierarchy says, not the
+    // member's kind: an optional method, `destroy?(): void`, is recorded as
+    // a property, and judging it by kind let `Readable#destroy(error,
+    // callback): this` fill a `destroy(error): void` slot.
+    let methods = hierarchy.declares.get(&face).cloned().unwrap_or_default();
+    let legacy = hierarchy.literal_methods.is_legacy(face);
+    let mut fitting: Vec<TypeId> = Vec::new();
+    if legacy
+        && hierarchy
+            .literal_methods
+            .legacy_blocks(probe, legacy_classes, wanted)
+    {
+        return None;
+    }
+    for class in classes {
+        if legacy
+            && legacy_classes
+                .binary_search_by_key(&class.0, |class| class.0)
+                .is_err()
+        {
+            continue;
+        }
+        let literal = !legacy && hierarchy.literal_methods.contains(*class);
+        if hierarchy.descends_from(*class, face) && !literal {
+            continue;
+        }
+        let Some(has) = object_properties(probe.snapshot, *class) else {
+            continue;
+        };
+        let found =
+            |member: &PropertyRecord| has.iter().find(|candidate| candidate.name == member.name);
+        // **Only a class with every member the interface requires counts**:
+        // anything else never reaches a slot of it without a lie the
+        // checker was told. By name, which is wider than what TypeScript
+        // would accept -- a `size(): string` counts against `size():
+        // number` -- and so errs toward inferring nothing.
+        if !wanted
+            .iter()
+            .all(|member| member.optional || found(member).is_some())
+        {
+            continue;
+        }
+        if !legacy
+            && wanted.iter().any(|member| {
+                methods.contains(&MemberKey::method(member.name.clone()))
+                    && found(member).is_some_and(|mine| !self::candidate(probe, mine, member))
+            })
+        {
+            continue;
+        }
+        let fits = wanted.iter().all(|member| match found(member) {
+            None => {
+                let key = MemberKey::method(member.name.clone());
+                !methods.contains(&key)
+                    || checked.is_some_and(|checked| {
+                        checked.contains(&key)
+                            && accepts_missing_method(probe, hierarchy, *class, member, &key)
+                    })
+            }
+            Some(found) if methods.contains(&MemberKey::method(member.name.clone())) => {
+                if literal {
+                    hierarchy
+                        .literal_methods
+                        .fits(probe, hierarchy, *class, member)
+                } else {
+                    hierarchy
+                        .declaring(*class, &MemberKey::method(member.name.clone()))
+                        .is_some()
+                        && self::fits(probe, hierarchy, found, member)
+                }
+            }
+            Some(_) => true,
+        });
+        if !fits {
+            return None;
+        }
+        if !hierarchy.descends_from(*class, face) {
+            fitting.push(*class);
+        }
+    }
+    Some(fitting)
+}
+
+fn checked_optional_methods(
+    snapshot: &super::LoweringSnapshot<'_>,
+    hierarchy: &Hierarchy,
+) -> rustc_hash::FxHashMap<TypeId, rustc_hash::FxHashSet<MemberKey>> {
+    let mut probe = FuncBuilder::probe(snapshot);
+    probe.hierarchy = hierarchy;
+    let mut checked = rustc_hash::FxHashMap::<_, rustc_hash::FxHashSet<_>>::default();
+    for (&call, target) in &snapshot.call_targets {
+        if target
+            .callee
+            .is_none_or(|callee| probe.kind_of(callee) != Some(syntax::METHOD_SIGNATURE))
+        {
+            continue;
+        }
+        if let Some((face, key)) = probe
+            .call_site(call)
+            .and_then(|site| site.checked_optional_method(&probe))
+        {
+            let root = hierarchy.root_declaring(face, &key).unwrap_or(face);
+            checked.entry(root).or_default().insert(key);
+        }
+    }
+    checked
+}
+
+/// A checked call can observe a missing slot. Adding an implementation edge
+/// to the class must still respect the slot ABI in every subclass inheriting
+/// that edge, including those that introduce the method themselves.
+fn accepts_missing_method(
+    probe: &FuncBuilder<'_>,
+    hierarchy: &Hierarchy,
+    class: TypeId,
+    wanted: &PropertyRecord,
+    key: &MemberKey,
+) -> bool {
+    wanted.optional
+        && hierarchy.base.keys().copied().all(|child| {
+            !hierarchy.ancestors(child).any(|ancestor| ancestor == class)
+                || property(probe.snapshot, child, &wanted.name).is_none_or(|found| {
+                    hierarchy.declaring(child, key).is_some()
+                        && self::fits(probe, hierarchy, found, wanted)
+                })
+        })
 }
 
 /// Keep the original candidate list for faces whose method values still need
@@ -1124,7 +1197,11 @@ pub(super) fn interface_member_of(
     hierarchy: &Hierarchy,
     call: NodeId,
 ) -> Option<(TypeId, MemberKey)> {
-    let member = probe.call_site(call)?.member(probe)?;
+    let site = probe.call_site(call)?;
+    if let Some(family) = checked_optional_family(probe, call) {
+        return Some(family);
+    }
+    let member = site.member(probe)?;
     let ty = snapshot.node_types.get(&member.receiver).copied()?;
     if !hierarchy.faces.contains(&ty) {
         return None;
@@ -1132,6 +1209,211 @@ pub(super) fn interface_member_of(
     let key = MemberKey::method(probe.access_key(member.access, "")?);
     let root = interface_dispatch_root(hierarchy, ty, &key).unwrap_or(ty);
     Some((root, key))
+}
+
+pub(super) fn checked_optional_family(
+    probe: &FuncBuilder<'_>,
+    call: NodeId,
+) -> Option<(TypeId, MemberKey)> {
+    let (face, key) = probe.call_site(call)?.checked_optional_method(probe)?;
+    let root = interface_dispatch_root(probe.hierarchy, face, &key).unwrap_or(face);
+    Some((root, key))
+}
+
+/// A callable stored in a field keeps the existing value-call route, including
+/// the missing-field check. Once the family is built, check all its suppliers.
+pub(super) fn optional_method_uses_storage(
+    probe: &FuncBuilder<'_>,
+    face: TypeId,
+    key: &MemberKey,
+) -> bool {
+    let hierarchy = probe.hierarchy;
+    let root = hierarchy.root_declaring(face, key).unwrap_or(face);
+    let Some(fillers) = hierarchy.member_fillers.get() else {
+        return hierarchy
+            .literal_methods
+            .supplies_storage(probe, face, &key.key);
+    };
+    fillers
+        .suppliers
+        .get(&root)
+        .into_iter()
+        .flatten()
+        .copied()
+        .chain(std::iter::once(root))
+        .any(|owner| probe.literal_member_is_storage(owner, &key.key))
+}
+
+/// The concrete layouts providing this optional slot. The same supplies are
+/// used to emit the table and to seed its throwing implementations.
+fn optional_method_suppliers(
+    probe: &FuncBuilder<'_>,
+    root: TypeId,
+    key: &MemberKey,
+) -> Result<Vec<TypeId>, &'static str> {
+    use literal_methods::TableSupply;
+
+    let hierarchy = probe.hierarchy;
+    if hierarchy
+        .incomplete_optional_slots
+        .contains(&(root, key.clone()))
+    {
+        return Err("an optional method whose structural dispatch family is incomplete");
+    }
+    let fillers = hierarchy
+        .member_fillers
+        .get()
+        .expect("member fillers initialized before queries");
+    // An unimplemented face may have an ABI mismatch that blocked inference.
+    // Its empty table cannot prove the method absent.
+    if !fillers.suppliers.contains_key(&root) && !hierarchy.literal_methods.contains(root) {
+        return Err("an optional method on an interface with no dispatch suppliers");
+    }
+    let mut present = Vec::new();
+    let candidates = fillers.suppliers.get(&root).into_iter().flatten().copied();
+    for owner in candidates.chain(std::iter::once(root)) {
+        match literal_methods::table_supply(probe, owner, root, key) {
+            Some(TableSupply::Declared {
+                owner: declared, ..
+            }) if !hierarchy.faces.contains(&declared) => {
+                present.push(owner);
+            }
+            Some(TableSupply::DirectLiteral) => present.push(owner),
+            Some(TableSupply::StoredLiteral | TableSupply::UnfilledClassField) => {
+                return Err("an optional method supplied by callable storage");
+            }
+            Some(TableSupply::Declared { .. }) | None => {}
+        }
+    }
+    present.sort_unstable();
+    present.dedup();
+    Ok(present)
+}
+
+pub(super) struct OptionalMethodDispatch {
+    pub owners: Vec<TypeId>,
+    pub methods: Vec<NodeId>,
+}
+
+/// Slot dispatch and throw analysis both need the receiver's value transfers
+/// and actual field suppliers to stay inside the checked dispatch family.
+pub(super) fn checked_optional_dispatch(
+    probe: &FuncBuilder<'_>,
+    call: NodeId,
+    root: TypeId,
+    key: &MemberKey,
+) -> Result<OptionalMethodDispatch, &'static str> {
+    let receiver = probe
+        .call_site(call)
+        .and_then(|site| site.member(probe))
+        .ok_or("an optional method call without a member receiver")?
+        .receiver;
+    let hierarchy = probe.hierarchy;
+    let fillers = hierarchy
+        .member_fillers
+        .get()
+        .ok_or("an optional method whose dispatch family has not been determined")?;
+    let methods = raising_members_filling(probe.snapshot, probe, hierarchy, root, key);
+    let owners = optional_method_suppliers(probe, root, key)?;
+    if !owners
+        .iter()
+        .all(|&owner| optional_supplier_is_listed(probe, owner, root, key, &methods))
+        || probe
+            .members_run_at_each_argument(call)
+            .is_some_and(|groups| {
+                groups.iter().any(|group| match group {
+                    ArgumentMembers::Named(named) => {
+                        named.iter().any(|method| !methods.contains(method))
+                    }
+                    ArgumentMembers::Stored(_) => true,
+                    ArgumentMembers::Unresolved => false,
+                })
+            })
+    {
+        return Err("an optional method whose dispatch family includes an unlisted implementation");
+    }
+    let suppliers = fillers.suppliers.get(&root);
+    let in_family =
+        |owner| owner == root || suppliers.is_some_and(|suppliers| suppliers.contains(&owner));
+    let families = &hierarchy.access_families;
+    let source = *probe
+        .snapshot
+        .node_types
+        .get(&receiver)
+        .ok_or("an optional method whose receiver has no source contract")?;
+    let outside = "an optional method whose receiver is outside its checked dispatch family";
+    if !families.reaching(source).all(in_family) {
+        return Err(outside);
+    }
+    let covered = match probe.actual_field_read(receiver) {
+        Some(Read::Family(family)) => family
+            .supplies
+            .iter()
+            .all(|supply| field_supply_is_in_family(probe, family, supply, in_family)),
+        Some(Read::Property(property)) => probe
+            .represent(property.ty)
+            .is_some_and(|held| method_receiver_is_in_family(probe, property.ty, &held, in_family)),
+        None => probe.read_type(receiver).is_some_and(|ty| {
+            probe
+                .represent(ty)
+                .is_some_and(|held| method_receiver_is_in_family(probe, ty, &held, in_family))
+        }),
+    };
+    covered
+        .then_some(OptionalMethodDispatch { owners, methods })
+        .ok_or(outside)
+}
+
+fn field_supply_is_in_family(
+    probe: &FuncBuilder<'_>,
+    family: &Family,
+    supply: &Supply,
+    in_family: impl Fn(TypeId) -> bool,
+) -> bool {
+    if matches!(supply.reader, Reader::Undefined) {
+        return true;
+    }
+    let Some(property) = property(probe.snapshot, supply.owner, &family.member) else {
+        return false;
+    };
+    method_receiver_is_in_family(probe, property.ty, &supply.ty, in_family)
+}
+
+fn method_receiver_is_in_family(
+    probe: &FuncBuilder<'_>,
+    source: TypeId,
+    held: &HirType,
+    in_family: impl Fn(TypeId) -> bool,
+) -> bool {
+    let mut reached = probe.hierarchy.access_families.reaching(source);
+    let represented = match held {
+        HirType::Managed(ManagedType::Object(owner)) => in_family(*owner),
+        HirType::Erased => reached.next().is_some_and(&in_family),
+        _ => false,
+    };
+    represented && reached.all(in_family)
+}
+
+fn optional_supplier_is_listed(
+    probe: &FuncBuilder<'_>,
+    owner: TypeId,
+    root: TypeId,
+    key: &MemberKey,
+    members: &[NodeId],
+) -> bool {
+    match literal_methods::table_supply(probe, owner, root, key) {
+        Some(TableSupply::Declared { owner, .. }) => probe
+            .member_declaration(owner, &key.key)
+            .is_some_and(|method| members.contains(&probe.implementation_of(method))),
+        Some(TableSupply::DirectLiteral) => {
+            let declarations = probe
+                .hierarchy
+                .literal_methods
+                .method_declarations(probe, owner, key);
+            !declarations.is_empty() && declarations.iter().all(|method| members.contains(method))
+        }
+        _ => false,
+    }
 }
 
 fn interface_dispatch_root(
