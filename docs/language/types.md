@@ -118,6 +118,14 @@ not. A failed test is decided to be a catchable `TypeError` everywhere
 ([Decisions](#decisions)); the stop by name remains until every throw can
 reach its handler.
 
+A generic `!` keeps the value in its type parameter's representation. A
+move into a slot that can carry the actual absence keeps it. If the slot
+cannot carry it, the assertion fails with a named stop that skips handlers.
+For example, a missing `Map.get(k)!` produces `undefined`, which a compact
+`string | null` slot cannot carry. A member access, call, iteration, spread
+or destructuring operation on an absent value can raise the `TypeError`
+JavaScript raises at that operation.
+
 ## Interfaces are satisfied by shape
 
 TypeScript is structurally typed: a class satisfies
@@ -187,11 +195,12 @@ claim reads the wrong bytes. Today's behaviour, case by case:
 | an erased value asserted to the wrong type, by `as`, a type predicate or an assertion function | reads on | `TypeError` or a stop by name (casts, above) | L6, [decided](#decisions) |
 | a `this` that is not the declared `this:` type | reads on | stops by name ([functions.md](functions.md#this)) | L14, [decided](errors.md#decisions) |
 
-**The policy:** every case in this table behaves as node does, with one
-exception. An erased value asserted to a type it does not have throws a
+**The policy:** every case in this table behaves as node does, subject to the
+assertion rules above. An erased value asserted to a type it does not have throws a
 catchable `TypeError`, as the cast table above describes; the stop by name
 remains only until a throw through any call can reach its handler (L15,
-[errors.md](errors.md#decisions)). Reads that JavaScript answers with
+[errors.md](errors.md#decisions)). A failed generic non-null assertion at
+a slot that cannot carry its value stops by name. Reads that JavaScript answers with
 `undefined` give `undefined`, by a representation that marks the slots not
 proved written (X1 in [the JVM and Wasm](../foundations/jvm-and-wasm.md#proposed-decisions)).
 Until each case meets the policy, a wrong answer that runs is recorded under
@@ -204,13 +213,15 @@ Until each case meets the policy, a wrong answer that runs is recorded under
   one off is refused, naming it (10-28,
   [log](../records/notebooks/decisions-log.md#compiler-settings-10-28)).
   Not built yet.
-- **When a type's claim is false at run time, nts behaves as node does, with
-  one exception:** an erased value (from `any`, `unknown`, JSON or foreign
+- **When a type's claim is false at run time, nts follows the assertion
+  rules above.** An erased value (from `any`, `unknown`, JSON or foreign
   code) asserted to a type it does not have throws a catchable `TypeError`
   (10-27, [log](../records/notebooks/decisions-log.md#language-and-hosts-10-27)).
   A type predicate or an assertion function asserts as `as` does, checked
   at the first read that needs the narrowed representation (11-01,
   [log](../records/notebooks/decisions-log.md#language-11-01)).
+  A generic non-null assertion at a slot that cannot carry its value
+  stops by name and skips handlers.
 - **A literal type is tested where an erased value enters it, and is never a
   proof:** an erased value asserted to a literal type or an `enum` tests its
   value as well as its tag, and a mismatch is the same catchable `TypeError`. A

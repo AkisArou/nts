@@ -594,3 +594,114 @@ export function observedAbsencesControl(n: number): string {
     compareAbsencesControl<string | undefined>([String(n), undefined]) + " " +
     compareAbsencesControl<number | null>([n, null]);
 }
+
+function mapValue<T>(map: Map<string, T>, key: string): T {
+  return map.get(key)!;
+}
+
+function mapValueOr<T>(map: Map<string, T>, key: string, fallback: T): T {
+  try {
+    return map.get(key)!;
+  } catch {
+    return fallback;
+  }
+}
+
+class Registry<T> {
+  private readonly values = new Map<string, T>();
+  set(key: string, value: T): void { this.values.set(key, value); }
+  get(key: string): T { return this.values.get(key)!; }
+  getControl(key: string): T { return this.values.get(key) as T; }
+}
+
+type Handler = (value: number) => number;
+
+export function functionPayloads(n: number): string {
+  const plain = mapValue<(() => number) | null>(new Map([["key", () => 5]]), "key");
+  const registry = new Registry<Handler | null>();
+  registry.set("inc", x => x + 1);
+  registry.set("off", null);
+  const handler = registry.get("inc");
+  const caught = mapValueOr<Handler | null>(new Map<string, Handler | null>([
+    ["key", x => x + 1],
+  ]), "key", null);
+  return (plain === null ? 0 : plain()) + " " +
+    (handler === null ? -1 : handler(n)) + " " + (registry.get("off") === null) + " " +
+    (caught === null ? -1 : caught(n));
+}
+
+export function functionPayloadsControl(n: number): string {
+  const plain = popped<(() => number) | null>([() => 5]);
+  const registry = new Registry<Handler | null>();
+  registry.set("inc", x => x + 1);
+  registry.set("off", null);
+  const handler = registry.getControl("inc");
+  const caught = mapValueOr<Handler | undefined>(new Map<string, Handler | undefined>([
+    ["key", x => x + 1],
+  ]), "key", undefined);
+  return (plain === null ? 0 : plain()) + " " +
+    (handler === null ? -1 : handler(n)) + " " + (registry.getControl("off") === null) + " " +
+    (caught === undefined ? -1 : caught(n));
+}
+
+function lookupInCaller<T>(map: Map<string, T>, key: string): string {
+  try {
+    const value = mapValue(map, key);
+    return value == null ? "none" : String(value);
+  } catch {
+    return "caught";
+  }
+}
+
+function lookupFinally<T>(map: Map<string, T>, key: string, visits: string[]): T {
+  try {
+    return map.get(key)!;
+  } finally {
+    visits.push("finally");
+  }
+}
+
+function lookupThroughLocal<T>(map: Map<string, T>, key: string, fallback: T): T {
+  try {
+    const value = map.get(key)!;
+    const stored: T[] = [value];
+    return stored[0]!;
+  } catch {
+    return fallback;
+  }
+}
+
+function readCell(registry: Registry<Cell | undefined>, key: string): string {
+  try {
+    const value = registry.get(key);
+    return value === undefined ? "none" : String(value.id);
+  } catch {
+    return "caught";
+  }
+}
+
+// Missing reads in these copies can keep undefined. The outcome fixture
+// exercises a missing read into a slot that only carries null.
+export function missingLookups(n: number): string {
+  const map = new Map<string, string | undefined>([["key", String(n)]]);
+  const visits: string[] = [];
+  const registry = new Registry<Cell | undefined>();
+  registry.set("key", { id: n });
+  return lookupInCaller(map, "missing") + " " +
+    String(mapValueOr(map, "missing", "caught")) + " " +
+    String(lookupFinally(map, "missing", visits)) + " " + visits.join() + " " +
+    String(lookupThroughLocal(map, "missing", "caught")) + " " +
+    readCell(registry, "key") + " " + readCell(registry, "missing");
+}
+
+export function missingLookupsControl(n: number): string {
+  const map = new Map<string, number | null>([["key", n]]);
+  const visits: string[] = [];
+  const registry = new Registry<Cell | undefined>();
+  registry.set("key", { id: n });
+  return lookupInCaller(map, "missing") + " " +
+    String(mapValueOr(map, "missing", n)) + " " +
+    String(lookupFinally(map, "missing", visits)) + " " + visits.join() + " " +
+    String(lookupThroughLocal(map, "missing", n)) + " " +
+    readCell(registry, "key") + " " + readCell(registry, "missing");
+}
