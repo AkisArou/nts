@@ -123,30 +123,8 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         OpKind::Call { callee, args, .. } => match callee {
             Callee::Direct(name) => Effect::Calls(name),
             Callee::Virtual { slot, .. } => Effect::Dispatches(*slot),
-            Callee::External(name) => {
-                let handed =
-                    |inside: fn(&HirType) -> bool| args.iter().any(|arg| inside(type_of(arg)));
-                if around.exit.terminates(kind) {
-                    Effect::Nothing
-                } else if super::runtime::leaves_slots_untouched(name, around.foreign_counts)
-                    || super::runtime::makes_a_view_or_buffer(name)
-                {
-                    if handed(can_look_into) {
-                        Effect::LoadsThrough
-                    } else {
-                        Effect::Nothing
-                    }
-                } else if handed(|ty| {
-                    matches!(
-                        ty,
-                        HirType::Erased | HirType::Managed(ManagedType::Object(_))
-                    )
-                }) {
-                    Effect::Through
-                } else {
-                    Effect::Runs
-                }
-            }
+            Callee::External(_) if around.exit.terminates(kind) => Effect::Nothing,
+            Callee::External(name) => external_effect(func, name, args, around.foreign_counts),
             Callee::Native(_) | Callee::Closure { .. } => Effect::Runs,
         },
         OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. } => Effect::Suspends,
@@ -209,6 +187,34 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         | OpKind::ClosureStatic
         | OpKind::InstanceOf { .. }
         | OpKind::ViewOfClass { .. } => Effect::Nothing,
+    }
+}
+
+fn external_effect(
+    func: &Func,
+    name: &str,
+    args: &[ValueId],
+    foreign_counts: bool,
+) -> Effect<'static> {
+    let handed = |inside: fn(&HirType) -> bool| args.iter().any(|&arg| inside(&func.value(arg).ty));
+    if super::runtime::leaves_slots_untouched(name, foreign_counts)
+        || super::runtime::makes_a_view_or_buffer(name)
+    {
+        return if handed(can_look_into) {
+            Effect::LoadsThrough
+        } else {
+            Effect::Nothing
+        };
+    }
+    if handed(|ty| {
+        matches!(
+            ty,
+            HirType::Erased | HirType::Managed(ManagedType::Object(_))
+        )
+    }) {
+        Effect::Through
+    } else {
+        Effect::Runs
     }
 }
 
