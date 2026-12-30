@@ -468,9 +468,8 @@ pub struct GenericFunctions {
     /// code or a refusal is a question about the *whole* program, and this pass
     /// sees one call at a time.
     pub unpinned: FxHashMap<nts_semantic_schema::NodeId, Vec<String>>,
-    /// The type parameters whose tagged copies are named for what they hold
-    /// ([`super::separate_copies`]).
-    apart: FxHashSet<TypeId>,
+    /// What distinguishes copies that can differ despite equal machine types.
+    apart: super::separate_copies::CopyParameters,
 }
 
 /// Every instantiation of every generic function, from the calls that make one.
@@ -753,29 +752,43 @@ fn pinned_by<'a>(
 /// The type parameters that keep a function's copies apart: those its own types
 /// do ([`super::separate_copies::parameters`]), and those a call in its body
 /// hands to a callee whose own do, since the one call there names one copy.
-fn kept_apart(snapshot: &SemanticSnapshot, templates: &Templates) -> FxHashSet<TypeId> {
-    let mut apart = super::separate_copies::parameters(templates);
-    if apart.is_empty() {
+fn kept_apart(
+    snapshot: &SemanticSnapshot,
+    templates: &Templates,
+) -> super::separate_copies::CopyParameters {
+    let mut apart = super::separate_copies::CopyParameters {
+        kinds: super::separate_copies::parameters(templates),
+        ..Default::default()
+    };
+    if apart.kinds.is_empty() {
         return apart;
     }
+    let mut signatures = FxHashSet::default();
     let mut handed: Vec<(TypeId, Vec<TypeId>)> = Vec::new();
     for target in snapshot.call_targets.values() {
-        let pinned = pinned_by(snapshot, templates, target);
-        let deferred = pinned.map(|(_, _, pinned)| pinned.deferred);
-        for (parameter, bound_to) in deferred.iter().flat_map(|deferred| deferred.iter()) {
+        let Some((declaration, signature, pinned)) = pinned_by(snapshot, templates, target) else {
+            continue;
+        };
+        if signatures.insert(declaration) {
+            super::separate_copies::signature_layouts(snapshot, signature, &mut apart.layouts);
+        }
+        for (parameter, bound_to) in pinned.deferred.iter() {
             let mut mentioned = Vec::new();
             super::instantiate::parameters_in(snapshot, *bound_to, &mut mentioned);
             handed.push((*parameter, mentioned));
         }
     }
     loop {
-        let before = apart.len();
+        let before = apart.kinds.len() + apart.layouts.len();
         for (parameter, mentioned) in &handed {
-            if apart.contains(parameter) {
-                apart.extend(mentioned);
+            if apart.kinds.contains(parameter) {
+                apart.kinds.extend(mentioned);
+            }
+            if apart.layouts.contains(parameter) {
+                apart.layouts.extend(mentioned);
             }
         }
-        if apart.len() == before {
+        if apart.kinds.len() + apart.layouts.len() == before {
             return apart;
         }
     }
@@ -1479,7 +1492,7 @@ impl Bindings {
     /// and a boolean for another.
     fn join(&mut self, snapshot: &SemanticSnapshot, other: Self) {
         let spelled = |bound: &Self, parameter| {
-            let none = FxHashSet::default();
+            let none = super::separate_copies::CopyParameters::default();
             let Self {
                 substitution,
                 sources,
@@ -1592,7 +1605,7 @@ fn suffix_of(
     parameters: &[TypeId],
     substitution: &Substitution,
     sources: &Sources,
-    apart: &FxHashSet<TypeId>,
+    apart: &super::separate_copies::CopyParameters,
 ) -> String {
     let spelled: Vec<String> = parameters
         .iter()
@@ -1601,7 +1614,12 @@ fn suffix_of(
                 || "?".to_owned(),
                 |ty| {
                     let mut spelled = spell(ty);
-                    if *ty == super::HirType::Erased && apart.contains(parameter) {
+                    if let Some(source) = sources.get(parameter)
+                        && apart.layouts.contains(parameter)
+                    {
+                        use std::fmt::Write as _;
+                        let _ = write!(spelled, "_layout{}", source.0);
+                    } else if *ty == super::HirType::Erased && apart.kinds.contains(parameter) {
                         spelled += &super::separate_copies::kinds(snapshot, *parameter, sources);
                     }
                     // A tuple's arity is part of what the copy is, because the

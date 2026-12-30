@@ -17,12 +17,71 @@
 //! either is named for the kinds of value its parameter holds as well
 //! ([`kinds`]), so the two calls get a copy each.
 
-use nts_semantic_schema::{SemanticSnapshot, TypeId, TypeKind};
+use nts_semantic_schema::{SemanticSnapshot, SignatureRecord, TypeId, TypeKind};
 use rustc_hash::FxHashSet;
 
 use super::generics::{Sources, spell};
 use super::instantiate::{Owner, Templates, arguments, parameters_in};
 use super::lower::{present_parts, provided, representation, tested_parameter};
+
+/// What a function must know when choosing which calls can share a body.
+#[derive(Debug, Default)]
+pub(super) struct CopyParameters {
+    /// A caller names these layouts in its own signature. Every call to the
+    /// body must bind their parameters to the same source types.
+    pub layouts: FxHashSet<TypeId>,
+    /// The body's own types also distinguish the represented kinds of a
+    /// tagged parameter.
+    pub kinds: FxHashSet<TypeId>,
+}
+
+/// Parameters held inside a layout named at the call boundary. The checker
+/// substitutes that layout separately at each call site. A synthetic join
+/// of two source bindings can give the body a third layout.
+pub(super) fn signature_layouts(
+    snapshot: &SemanticSnapshot,
+    signature: &SignatureRecord,
+    into: &mut FxHashSet<TypeId>,
+) {
+    let mut pending = vec![signature.return_type];
+    pending.extend(signature.parameters.iter().map(|parameter| parameter.ty));
+    pending.extend(signature.this_type);
+    let mut seen = FxHashSet::default();
+    let mut held = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let Some(record) = snapshot.types.get(ty.0 as usize) else {
+            continue;
+        };
+        match &record.kind {
+            TypeKind::Object { .. } | TypeKind::Structured | TypeKind::Tuple(_)
+                if provided(snapshot, ty).is_none() =>
+            {
+                parameters_in(snapshot, ty, &mut held);
+            }
+            TypeKind::Array(element) => pending.push(*element),
+            TypeKind::Union(members) | TypeKind::Intersection(members) => {
+                pending.extend(members.iter().copied());
+            }
+            TypeKind::Function(id) => {
+                if let Some(callback) = snapshot.signatures.get(id.0 as usize) {
+                    pending.push(callback.return_type);
+                    pending.extend(callback.parameters.iter().map(|parameter| parameter.ty));
+                }
+            }
+            TypeKind::Object { .. } | TypeKind::Structured => {
+                pending.extend(arguments(snapshot, ty));
+            }
+            _ => {}
+        }
+    }
+    into.extend(
+        held.into_iter()
+            .filter(|ty| signature.type_parameters.contains(ty)),
+    );
+}
 
 /// Every type parameter of a generic function that keeps its copies apart, by
 /// the types its body and its signature mention.
