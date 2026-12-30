@@ -134,18 +134,30 @@ public final class NtsArrayL {
     }
 
     public static void set(NtsArrayL a, double at, Object value) {
-        int i = NtsArrays.writableSlot(at, a.length);
-        if (i == a.length) {
-            reserve(a, NtsArrays.checkedLength((long) i + 1));
-            a.length = i + 1;
+        int i = (int) at;
+        if (i == at && i >= 0 && i < a.length) {
+            a.items[i] = value;
+            return;
         }
+        setOutside(a, at, value);
+    }
+
+    private static void setOutside(NtsArrayL a, double at, Object value) {
+        int length = a.length;
+        int i = at == length || !a.values
+            ? NtsArrays.writableSlot(at, length) : NtsArrays.sparseSlot(at, length);
+        reserve(a, NtsArrays.checkedLength((long) i + 1));
+        if (i != length) {
+            Arrays.fill(a.items, length, i, null);
+        }
+        a.length = i + 1;
         a.items[i] = value;
     }
 
-    /** As `NtsArrayZ.set(NtsArrayZ, int, boolean)`: in place inside the length, else the `double` form. */
+    /** A store with a proved integer subscript. */
     public static void set(NtsArrayL a, int at, Object value) {
         if (at >= 0 && at < a.length) { a.items[at] = value; return; }
-        set(a, (double) at, value);
+        setOutside(a, (double) at, value);
     }
     private static void reserve(NtsArrayL a, int wanted) {
         if (wanted > a.items.length) {

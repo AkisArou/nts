@@ -375,8 +375,12 @@ the narrow type, as a `Map`'s and a `Set`'s contents do
 A slot of an `unknown[]` or a `(number | string)[]` is a tagged value, which has
 room for `undefined`, so its hole needs no stop at a read: it is an `undefined`
 whose payload is `NTS_ARRAY_HOLE` (on the JVM, the null slot nothing was stored
-in). Everything that asks the tag reads it as `undefined`. An elision and
-`new Array(n)` make holes as growth by `length` does. A program that makes none
+in). Everything that asks the tag reads it as `undefined`. An elision,
+`new Array(n)`, growth by `length`, and an indexed store beyond the length
+can all make holes. A store at the length appends, and a store further out
+writes a hole to each intervening slot on the failed side of its existing
+bounds check. A single store may leave at most 2,097,152 holes and must
+stay within the JVM's maximum array length. A program that makes no holes
 compiles as if they did not exist (`hir::holes::values`); in one that does:
 
 | Where | What a hole does |

@@ -224,21 +224,7 @@ static void nts_array_set_length_at(NtsArray *a, double n, size_t width) {
   a->header.length = want;
 }
 
-/* Growing an array of references: the new slots are holes. Capacity first, at
- * least doubled so that growing one at a time stays linear, then every new
- * slot is the sentinel. The array's storage bound is the allocator's, which
- * refuses past `NTS_MAX_LENGTH` by name. */
-static void nts_array_reserve_length(NtsArray *a, uint32_t want) {
-  if (!(want <= (uint32_t)NTS_MAX_LENGTH)) {
-    fprintf(stderr, NTS_REFUSED "an array grown past its storage bound (%u)\n",
-            want);
-    abort();
-  }
-  if (want > a->capacity) {
-    uint32_t doubled = a->capacity * 2u;
-    nts_array_grow_to(a, doubled > want ? doubled : want);
-  }
-}
+/* Growing an array of references leaves a sentinel in every new slot. */
 static void nts_array_grow_holes(NtsArray *a, uint32_t want) {
   nts_array_reserve_length(a, want);
   void **items = NTS_ITEMS(a, void *);
@@ -336,24 +322,12 @@ void nts_array_holes_filled(NtsArray *array) {
   array->header.flags &= ~NTS_ARRAY_HOLEY;
 }
 
-/* The same of a tagged value (`nts_array_is_value_hole`), whose hole is an
- * `undefined` with a mark in the payload `undefined` leaves zero. */
-static void nts_array_put_holes(NtsArray *a, uint32_t from) {
-  NtsValue hole = nts_value_of_undefined();
-  hole.payload = (uintptr_t)&nts_array_hole;
-  for (uint32_t at = from; at < a->header.length; at++) {
-    NTS_ITEMS(a, NtsValue)[at] = hole;
-  }
-}
-
 void nts_array_holes_made_value(NtsArray *array) {
-  nts_array_put_holes(array, 0u);
+  nts_array_put_value_holes(array, 0u, array->header.length);
 }
 
 void nts_array_hole_put_value(NtsArray *array, double index) {
-  NtsValue hole = nts_value_of_undefined();
-  hole.payload = (uintptr_t)&nts_array_hole;
-  NTS_ITEMS(array, NtsValue)[(uint32_t)index] = hole;
+  NTS_ITEMS(array, NtsValue)[(uint32_t)index] = nts_array_value_hole();
 }
 
 bool nts_array_hole_at_value(const NtsArray *array, double index) {
@@ -415,8 +389,8 @@ void nts_array_set_length_value(NtsArray *a, double n) {
   uint32_t length = a->header.length;
   if (n > (double)length && n == nts_to_integer(n) && n <= 4294967295.0) {
     nts_array_reserve_length(a, (uint32_t)n);
+    nts_array_put_value_holes(a, length, (uint32_t)n);
     a->header.length = (uint32_t)n;
-    nts_array_put_holes(a, length);
     return;
   }
   nts_array_set_length_at(a, n, sizeof(NtsValue));

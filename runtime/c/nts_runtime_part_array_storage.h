@@ -412,6 +412,31 @@ static void nts_array_grow_to(NtsArray *a, uint32_t wanted) {
   }
 }
 
+static void nts_array_reserve_length(NtsArray *a, uint32_t want) {
+  if (want > (uint32_t)NTS_MAX_LENGTH) {
+    fprintf(stderr, NTS_REFUSED "an array grown past its storage bound (%u)\n",
+            want);
+    abort();
+  }
+  if (want > a->capacity) {
+    uint32_t doubled = a->capacity * 2u;
+    nts_array_grow_to(a, doubled > want ? doubled : want);
+  }
+}
+
+static inline NtsValue nts_array_value_hole(void) {
+  NtsValue hole = nts_value_of_undefined();
+  hole.payload = (uintptr_t)&nts_array_hole;
+  return hole;
+}
+
+static void nts_array_put_value_holes(NtsArray *a, uint32_t from, uint32_t to) {
+  NtsValue hole = nts_array_value_hole();
+  for (uint32_t at = from; at < to; at++) {
+    NTS_ITEMS(a, NtsValue)[at] = hole;
+  }
+}
+
 /* Make room for one more element, whatever its width.
  *
  * Split out of `nts_array_push` so that an array of references grows the same
@@ -481,14 +506,46 @@ static inline void nts_array_reserve_in(NtsHeader *box, NtsArray *a) {
 }
 #endif
 
-/* The out-of-line half of `nts_slot_or_grow`. Only index == length
- * appends, since other out-of-range writes would create holes or properties.
- * A counted store reads the previous contents before replacing them. A
- * fresh counted slot holds a null pointer or an undefined tag, both zero. */
+/* Dense storage has a bounded cost even if a single index is very large.
+ * The index has already failed the in-range check. */
+static uint32_t nts_array_sparse_index(double index, uint32_t length) {
+  const double max_gap = 2097152.0;
+  const double max_length = 2147483639.0; /* The JVM array capacity limit. */
+  if (!(index > (double)length && index <= 4294967294.0 &&
+        index == (double)(uint32_t)index)) {
+    nts_bounds(index, length);
+  }
+  if (index >= max_length || index - (double)length > max_gap) {
+    fprintf(stderr,
+            NTS_REFUSED "array store at %g leaves too many holes "
+                        "at length %u\n",
+            index, length);
+    abort();
+  }
+  return (uint32_t)index;
+}
+
+static __attribute__((cold, noinline)) uint32_t
+nts_array_sparse_slot(NtsArray *a, double index, uint32_t length) {
+  if (!a->header.descriptor->erased) {
+    nts_bounds(index, length);
+  }
+  uint32_t slot = nts_array_sparse_index(index, length);
+  nts_array_reserve_length(a, slot + 1u);
+  nts_array_put_value_holes(a, length, slot);
+  /* The counted store can read the previous value before replacing it. */
+  NTS_ITEMS(a, NtsValue)[slot] = nts_value_of_undefined();
+  a->header.length = slot + 1u;
+  return slot;
+}
+
+/* The out-of-line half of `nts_slot_or_grow`. A counted store reads the
+ * previous contents before replacing them. A fresh counted slot holds a
+ * null pointer or an undefined tag, both zero. */
 uint32_t nts_append_slot(NtsArray *a, double index) {
   const uint32_t length = a->header.length;
   if (index != (double)length) {
-    nts_bounds(index, length);
+    return nts_array_sparse_slot(a, index, length);
   }
   nts_array_reserve(a);
 #ifdef NTS_PROVIDER_RC

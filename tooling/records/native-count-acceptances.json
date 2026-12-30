@@ -2,6 +2,19 @@
   "version": 1,
   "acceptances": [
     {
+      "path": "benchmarks/cases/array-copying-methods",
+      "backend": "llvm",
+      "instructions": 100699673,
+      "reps": 208,
+      "source": "f0a21f102dfaa4f0f6b32c4569bf73c8d2f0055ba05e74e4e5579a599ddbe46c",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
       "path": "benchmarks/cases/awfy-deltablue",
       "backend": "c",
       "instructions": 143829834,
@@ -26,6 +39,19 @@
       "sha256": "7940f6a1d584c9dde4c759acb1764ea18cba578499f01abf458731c0244d79ad",
       "decision": "coordinator acceptance 2026-12-29 of the first stack (#1826..#1672); cause named on #1850 (issuecomment-8197553799)",
       "issue": 1848
+    },
+    {
+      "path": "benchmarks/cases/awfy-json",
+      "backend": "llvm",
+      "instructions": 105542590,
+      "reps": 17,
+      "source": "86c72ca87909a60688054e69ffacc48771456fcc890ae386b5eeefade28dae3a",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
     },
     {
       "path": "benchmarks/cases/clbg-k-nucleotide",
@@ -78,6 +104,123 @@
       "sha256": "7940f6a1d584c9dde4c759acb1764ea18cba578499f01abf458731c0244d79ad",
       "decision": "coordinator acceptance 2026-12-29 of the first stack (#1826..#1672); cause named on #1850 (issuecomment-8197553799)",
       "issue": 1848
+    },
+    {
+      "path": "benchmarks/cases/json-build-join",
+      "backend": "c",
+      "instructions": 100144174,
+      "reps": 452,
+      "source": "a7d8f3853c683d112b5111f9ab7ffbaf8fdfb6fa242fe9208e1ce8557dd8a436",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/json-build-join",
+      "backend": "llvm",
+      "instructions": 100312034,
+      "reps": 451,
+      "source": "a7d8f3853c683d112b5111f9ab7ffbaf8fdfb6fa242fe9208e1ce8557dd8a436",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/json-parse",
+      "backend": "c",
+      "instructions": 106049544,
+      "reps": 5,
+      "source": "570271ae761131ee909d1711523f6a4d17f059875a849e18717dc63c9fb05cc9",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/json-parse",
+      "backend": "llvm",
+      "instructions": 108071370,
+      "reps": 5,
+      "source": "570271ae761131ee909d1711523f6a4d17f059875a849e18717dc63c9fb05cc9",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/json-parse-typed",
+      "backend": "c",
+      "instructions": 173713291,
+      "reps": 2,
+      "source": "f651b007f4e024c4ea9280b41452b260121a3dd62d8b131233387aebffca818d",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/json-parse-typed",
+      "backend": "llvm",
+      "instructions": 172082379,
+      "reps": 2,
+      "source": "f651b007f4e024c4ea9280b41452b260121a3dd62d8b131233387aebffca818d",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/str-compare",
+      "backend": "llvm",
+      "instructions": 100116068,
+      "reps": 935,
+      "source": "79c5b9015fcb2325bc06b3a077e241b281cf2c3292c817c9536ef6d863dd9915",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/string-sort-control",
+      "backend": "c",
+      "instructions": 100246145,
+      "reps": 50451,
+      "source": "9c12ddf078656e573f9a901500cb09f541eae877e79a67b396e317f75720a68f",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
+    },
+    {
+      "path": "benchmarks/cases/string-sort-control",
+      "backend": "llvm",
+      "instructions": 100044006,
+      "reps": 49997,
+      "source": "9c12ddf078656e573f9a901500cb09f541eae877e79a67b396e317f75720a68f",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
+      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
+      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
+      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
+      "issue": 1886
     }
   ]
 }

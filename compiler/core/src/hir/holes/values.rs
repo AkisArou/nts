@@ -7,8 +7,9 @@
 //! `undefined`, which is what JavaScript answers for most of them. The
 //! lowering marks the few that tell a hole from a stored `undefined`:
 //!
-//! - [`MADE`], where a program makes holes: an elision, `new Array(n)` (so does
-//!   a `map` whose callback shortens the array: [`maps_over_less`]);
+//! - [`MADE`], where a program makes holes: an elision, `new Array(n)`, a
+//!   checked store that can skip past the length, or a `map` whose callback
+//!   shortens the array ([`maps_over_less`]);
 //! - [`AT`], in the walks that visit only the elements an array has
 //!   (`forEach`, `some`, `every`, `filter`, `map`, `reduce`, `indexOf`): a hole
 //!   is none, and neither is an index a callback left past the end;
@@ -111,6 +112,13 @@ pub(in crate::hir) fn drop_unseen(func: &mut Func) {
 pub(in crate::hir) fn makes_holes(func: &Func) -> bool {
     marks(func)
         .any(|(name, args)| name == MADE || name == GROWS && !super::holey::shrinks(func, args))
+        || super::super::bounds::indexed_store_may_make_holes(func, |array| {
+            holds_values(&func.value(array).ty)
+        })
+}
+
+pub(in crate::hir) fn holds_values(ty: &HirType) -> bool {
+    matches!(ty, HirType::Managed(ManagedType::Array(element)) if **element == HirType::Erased)
 }
 
 /// Whether a `map` may meet the end of its array early, which leaves its

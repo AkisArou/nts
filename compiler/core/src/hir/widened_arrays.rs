@@ -758,7 +758,8 @@ impl Classes {
                 || made.iter().any(|&(function, array)| {
                     let node = node(self, function, array);
                     self.wide(node)
-                });
+                })
+                || !walks.kept.is_empty() && self.wide_stores_make_holes(program);
             let mut added = false;
             for kept in &walks.kept {
                 let receiver = node(self, kept.function, kept.receiver);
@@ -777,6 +778,15 @@ impl Classes {
                 return;
             }
         }
+    }
+
+    fn wide_stores_make_holes(&mut self, program: &Program) -> bool {
+        program.funcs.iter().enumerate().any(|(function, func)| {
+            super::bounds::indexed_store_may_make_holes(func, |array| {
+                let node = self.value(function, func, array);
+                self.wide(node)
+            })
+        })
     }
 
     /// The views of a class whose slots something else has chosen.

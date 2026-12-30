@@ -339,11 +339,11 @@ fn answers_undefined_out_of_range(func: &Func, array: ValueId) -> bool {
     )
 }
 
-/// A checked store behind a capture can use dense storage only when the index
-/// has a current slot or is the current length. A larger index creates holes.
-pub(super) fn captured_store_may_make_holes(
+/// A checked store can use dense storage only when the index has a current
+/// slot or is the current length. A larger index creates holes.
+pub(super) fn indexed_store_may_make_holes(
     func: &Func,
-    is_capture: impl Fn(ValueId) -> bool,
+    mut observes: impl FnMut(ValueId) -> bool,
 ) -> bool {
     // No program here: `Default` lets every field write store every field
     // and every call store anything.
@@ -353,7 +353,7 @@ pub(super) fn captured_store_may_make_holes(
         .into_iter()
         .filter(|access| {
             matches!(func.value(access.value).kind, OpKind::ArraySet { .. })
-                && is_capture(access.array)
+                && observes(access.array)
         })
         .peekable();
     if candidates.peek().is_none() {

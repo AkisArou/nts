@@ -4828,10 +4828,9 @@ static inline uint32_t nts_index(const NtsArray *array, double index) {
  * behind a call. `nts_append_slot` is that call, and the common path -- an
  * index already in range -- is the same two comparisons `nts_index` makes.
  *
- * **By one only.** `xs[5] = v` on a length-1 array wants four holes, and a hole
- * reads as `undefined`, which a dense array of numbers has no room for. Filling
- * them with the element's zero would be a silent wrong answer, so a sparse
- * write still aborts exactly as it does today.
+ * A store at the length appends. A store further out fills the intervening
+ * slots when the element representation has a hole: a marked `undefined`
+ * in a tagged slot.
  *
  * Under reference counting, the append initializes a new counted slot before
  * the store's ownership sequence loads its previous contents. */

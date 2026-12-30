@@ -687,8 +687,9 @@ impl FuncBuilder<'_> {
         member: NodeId,
         func: &Func,
     ) -> Result<(), Diagnostic> {
-        if crate::hir::bounds::captured_store_may_make_holes(func, |value| {
+        if crate::hir::bounds::indexed_store_may_make_holes(func, |value| {
             is_captured_array(func, value)
+                && !crate::hir::holes::values::holds_values(&func.value(value).ty)
         }) {
             return Err(self.unsupported(
                 member,

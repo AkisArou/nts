@@ -4,6 +4,7 @@ package nts.rt;
 final class NtsArrays {
     private NtsArrays() {}
     static final int MAX_ARRAY = Integer.MAX_VALUE - 8;
+    private static final int MAX_GAP = 1 << 21;
 
     static double toInteger(double x) {
         if (Double.isNaN(x)) { return 0.0; }
@@ -30,6 +31,17 @@ final class NtsArrays {
             return (int) at;
         }
         return (int) NtsRuntime.outOfRange(at, length);
+    }
+
+    /** A store that leaves a gap in dense storage has a bounded gap size. */
+    static int sparseSlot(double at, int length) {
+        if (!(at > length && at <= 4294967294.0 && at == Math.floor(at))) {
+            return (int) NtsRuntime.outOfRange(at, length);
+        }
+        if (at >= MAX_ARRAY || at - length > MAX_GAP) {
+            throw new NtsRefusal("array store at " + at + " leaves too many holes at length " + length);
+        }
+        return (int) at;
     }
 
     static int clamp(double index, int length) {
