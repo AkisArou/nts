@@ -8553,7 +8553,7 @@ tests/typescript/soundness/bivariant-object-property-spread.ts	{"kind":"invalid-
 tests/typescript/soundness/bivariant-parameter-call.ts	{"kind":"invalid-hir","validator":"CallArgumentType { func: \"inject@0obj32\", callee: \"Type32#put\", at: 1, expected: Float { bits: 64 }, found: Erased }"}
 tests/typescript/soundness/bivariant-parameter-direct.ts	{"kind":"invalid-hir","validator":"CallArgumentType { func: \"inject@0obj28\", callee: \"Type28#put\", at: 1, expected: Float { bits: 64 }, found: Erased }"}
 tests/typescript/soundness/bivariant-parameter-return.ts	{"kind":"invalid-hir","validator":"CallArgumentType { func: \"invoke@0obj28\", callee: \"Type28#put\", at: 1, expected: Float { bits: 64 }, found: Erased }"}
-tests/typescript/soundness/bivariant-promise-value-for-await.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS4009","where":"none"}]}
+tests/typescript/soundness/bivariant-promise-value-for-await.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"nts: refused: an erased value read as a number, which it is not"}}
 tests/typescript/soundness/bivariant-set-element-array-from-map.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: compareArray"}}
 tests/typescript/soundness/bivariant-set-element-call.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/soundness/bivariant-set-element-destructuring.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
