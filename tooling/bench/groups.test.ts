@@ -75,7 +75,16 @@ test("row lists read this tree's foundations in page order", () => {
 
 test("the async page owns the event-loop rows, after the foundations and primitives", () => {
   const lists = rowLists(ROOT);
-  assert.deepEqual(groupRows(readBenchmarkGroups(ROOT), "event-loop"), ["event-loop-promises", "promise-all-tuple", "event-loop-timers", "event-loop-files"]);
-  assert.deepEqual(lists.filter((list) => list.page === "docs/language/async.md").map((list) => list.name), ["event-loop", "event-loop", "event-loop", "event-loop"]);
+  const expectedRows = [
+    "event-loop-promises",
+    "promise-all-tuple",
+    "promise-all-over-set",
+    "promise-race-over-set",
+    "event-loop-timers",
+    "event-loop-files",
+  ];
+  assert.deepEqual(groupRows(readBenchmarkGroups(ROOT), "event-loop"), expectedRows);
+  const asyncLists = lists.filter((list) => list.page === "docs/language/async.md");
+  assert.deepEqual(asyncLists.map((list) => list.name), expectedRows.map(() => "event-loop"));
   assert.equal(lists.at(-1)?.page, "docs/language/async.md");
 });

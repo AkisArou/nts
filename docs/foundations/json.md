@@ -61,11 +61,11 @@ exist.
 
 - **One boundary decision.** `typed_parse` says a node is this boundary: the
   global `JSON`'s checked `parse` (a `JSON` the program declares is its own),
-  one argument typed `string`, and an assertion (`as T`, `<T>`) to a plain
-  object type. The cast-face collector, assertion lowering and synchronous
-  effects all read that one answer, so this cast makes no face and `T` keeps
-  its own layout everywhere else. Any other cast of an erased value keeps its
-  face and its field-family reads.
+  a text argument typed `string`, an omitted or explicitly absent reviver,
+  and an assertion (`as T`, `<T>`) to a plain object type. The cast-face
+  collector, assertion lowering and synchronous effects all read that one
+  answer, so this cast makes no face and `T` keeps its own layout elsewhere.
+  Any other cast of an erased value keeps its face and its field-family reads.
 - **The whole text is checked first.** The runtime's scan
   (`runtime/c/nts_json.c`) validates the complete grammar before any of `T` is
   read, so invalid JSON is always a `SyntaxError`, with V8's message word for
@@ -116,8 +116,9 @@ exist.
 - **An untyped `JSON.parse`** (`any`, `unknown`) builds a tree from the same
   tape (`hir/lower/json_parse/untyped.rs`): a dictionary for an object, an
   array of erased values for an array, and the scalars as themselves. A heap
-  stack holds open containers, and the dictionary keeps JavaScript's key order. The program narrows the answer as it
-  does any `unknown`. A reviver is refused by name.
+  stack holds open containers, and the dictionary keeps JavaScript's key
+  order. The program narrows the answer as it does any `unknown`. A reviver
+  is refused by name.
 
 `runtime/web-platform` holds a specification-exact JSON parser in TypeScript,
 which moves to `runtime/ecmascript` ([builtins](builtins.md#decisions)). A
@@ -150,6 +151,7 @@ generated parsers.
 - `json-parse`
 - `json-parse-builtin`
 - `json-parse-typed`
+- `json-parse-unknown`
 - `json-quote`
 - `json-scan`
 - `json-serialize`

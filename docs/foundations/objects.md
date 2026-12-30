@@ -603,6 +603,8 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - `array-from`
 - `array-methods`
 - `array-mutations`
+- `array-of`
+- `array-own-keys`
 - `array-predicates`
 - `arrays`
 - `bytes`
