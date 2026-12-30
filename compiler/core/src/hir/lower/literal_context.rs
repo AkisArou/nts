@@ -1,4 +1,4 @@
-//! Which member of a union an object literal is written as.
+//! The storage layout a literal is written into.
 //!
 //! A union of object types is held erased, so its representation does not say
 //! what a literal written for it is. The member does: `{ limit: 19 }` as an
@@ -16,7 +16,7 @@
 
 use super::{
     Diagnostic, FuncBuilder, HirType, Layout, ManagedType, MemberKind, NodeId, PropertyKey, TypeId,
-    TypeKind, interfaces, syntax,
+    TypeKind, elision_patterns, interfaces, syntax,
 };
 use crate::hir::instantiate::mentions_a_parameter;
 use nts_semantic_schema::{DeclarationModifiers, LiteralValue, PropertyRecord, SignatureRecord};
@@ -41,7 +41,7 @@ const fn is_primitive(kind: &TypeKind) -> bool {
     )
 }
 
-impl FuncBuilder<'_> {
+impl<'s> FuncBuilder<'s> {
     /// The object member of the union `id`, an object literal, is written as.
     ///
     /// The member that declares every key the literal writes, whose required
@@ -182,18 +182,20 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    /// The array the literal `id`, written for a union, is built as: the
-    /// union's own array member, or several held alike.
+    /// The layout of a literal written for a tuple or union.
     ///
     /// The literal's own type says what its elements are. `[{ b: 1 }]` for a
     /// `string | Json[]` is read as an array of `Json`, whose elements are held
     /// erased, and an array of pointers to `{ b: number }` is not one. A tuple
     /// of the literal's length is another member it could be, so it is left
     /// alone there.
-    pub(super) fn contextual_union_array(&self, id: NodeId) -> Option<HirType> {
+    pub(super) fn contextual_array_literal(
+        &mut self,
+        id: NodeId,
+    ) -> Result<Option<HirType>, Diagnostic> {
         let target = self.destinations(id, 0);
-        if target.len() < 2 {
-            return None;
+        if let [member] = target.as_slice() {
+            return self.contextual_tuple_literal(id, *member);
         }
         let written = self.children(id).len();
         let mut found = None;
@@ -202,7 +204,7 @@ impl FuncBuilder<'_> {
                 self.snapshot.types.get(member.0 as usize).map(|r| &r.kind)
             {
                 if written > 0 && tuple.elements.len() == written {
-                    return None;
+                    return Ok(None);
                 }
                 continue;
             }
@@ -211,11 +213,129 @@ impl FuncBuilder<'_> {
                 continue;
             }
             if mentions_a_parameter(self.snapshot, member) || found.is_some() && found != held {
-                return None;
+                return Ok(None);
             }
             found = held;
         }
-        found
+        Ok(found)
+    }
+
+    fn contextual_tuple_literal(
+        &mut self,
+        literal: NodeId,
+        target: TypeId,
+    ) -> Result<Option<HirType>, Diagnostic> {
+        let Some((positions, elements)) = self.contextual_tuple_positions(literal, target) else {
+            return Ok(None);
+        };
+        // A destination can hold its positions at one element type even
+        // when the literal's own types would require separate fields.
+        let layout = self.represent(target);
+        if matches!(&layout, Some(HirType::Managed(ManagedType::Array(element))) if **element == HirType::Erased)
+        {
+            for (element, &wanted) in elements.into_iter().zip(positions) {
+                self.check_tuple_reference(element, wanted)?;
+            }
+        }
+        Ok(layout)
+    }
+
+    fn contextual_tuple_positions(
+        &self,
+        literal: NodeId,
+        target: TypeId,
+    ) -> Option<(&'s [TypeId], Vec<NodeId>)> {
+        let TypeKind::Tuple(tuple) = &self.snapshot.types.get(target.0 as usize)?.kind else {
+            return None;
+        };
+        let elements = self.children(literal);
+        (tuple.elements.len() == elements.len()).then_some((&tuple.elements, elements))
+    }
+
+    /// What a contextual tuple position names even when the tuple stores
+    /// every element erased. The object literal must be built as that record
+    /// before it goes into the erased slot.
+    pub(super) fn contextual_tuple_element(&self, id: NodeId) -> Option<HirType> {
+        let tuple = self.operand_parent(id)?;
+        if self.kind_of(tuple) != Some(syntax::ARRAY_LITERAL_EXPRESSION) {
+            return None;
+        }
+        let destination = self.destinations(tuple, 0);
+        let [target] = destination.as_slice() else {
+            return None;
+        };
+        let (positions, elements) = self.contextual_tuple_positions(tuple, *target)?;
+        let index = elements.iter().position(|&element| element == id)?;
+        self.represent(*positions.get(index)?)
+    }
+
+    /// An erased slot does not change the class of an object. A narrowed
+    /// reference can still carry a structural owner that entered through a
+    /// union, without the layout conversion a typed slot would have asked for.
+    /// #1878 and #1879 remove this refusal once those reads can use the owner's layout.
+    fn check_tuple_reference(&mut self, element: NodeId, wanted: TypeId) -> Result<(), Diagnostic> {
+        let is_literal = self.kind_of(element) == Some(syntax::OBJECT_LITERAL_EXPRESSION);
+        let literal_owner = is_literal
+            .then(|| self.literal_member_owner(element))
+            .flatten();
+        let Some(written) =
+            literal_owner.or_else(|| self.snapshot.node_types.get(&element).copied())
+        else {
+            return Ok(());
+        };
+        let mut sources = Vec::new();
+        self.flattened(written, &mut sources);
+        let mut destinations = Vec::new();
+        self.flattened(wanted, &mut destinations);
+        for source in sources {
+            let Some(HirType::Managed(ManagedType::Object(held))) = self.represent(source) else {
+                continue;
+            };
+            let targets = self.tuple_reference_targets(source, &destinations);
+            if targets.is_empty() {
+                continue;
+            }
+            let owners = if is_literal {
+                Vec::new()
+            } else {
+                self.hierarchy.access_families.structural_owners(self, held)
+            };
+            for owner in std::iter::once(held).chain(owners) {
+                if targets
+                    .iter()
+                    .any(|&target| self.tuple_reference_fits(element, owner, target))
+                {
+                    continue;
+                }
+                return Err(self.unsupported(
+                    element,
+                    &format!(
+                        "a tuple element carrying {} whose object layout does not match {}",
+                        self.type_in_a_message(owner),
+                        self.type_in_a_message(targets[0]),
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn tuple_reference_targets(&self, source: TypeId, destinations: &[TypeId]) -> Vec<TypeId> {
+        destinations
+            .iter()
+            .filter(|&&wanted| self.can_hold(wanted, source, 0))
+            .map(|&wanted| match self.represent(wanted) {
+                Some(HirType::Managed(ManagedType::Object(target))) => Some(target),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
+
+    fn tuple_reference_fits(&mut self, element: NodeId, owner: TypeId, target: TypeId) -> bool {
+        owner == target
+            || self.extends(owner, target)
+            || self.not_a_prefix(element, owner, target).is_none()
     }
 
     /// Which of `candidates` the object literal `literal` can be: those that
@@ -593,6 +713,14 @@ impl FuncBuilder<'_> {
         {
             return None;
         }
+        // An elision pattern that accepts any iterable takes the argument
+        // erased. Its synthetic tuple describes the pattern's reads.
+        if self
+            .declared_parameter(call, at)
+            .is_some_and(|(parameter, _)| elision_patterns::takes_any_iterable(self, parameter))
+        {
+            return None;
+        }
         // The signature its arguments are converted to: a member a binding
         // spells takes the binding's, `CStrings` where lib.dom says
         // `BlobPart[]`.
@@ -653,8 +781,27 @@ impl FuncBuilder<'_> {
                 let [left, operator, right] = parts.as_slice() else {
                     return None;
                 };
-                match self.kind_of(*operator)? {
-                    syntax::EQUALS_TOKEN if *right == id => typed(*left),
+                let operator = self.kind_of(*operator)?;
+                match operator {
+                    syntax::EQUALS_TOKEN
+                    | syntax::AMPERSAND_AMPERSAND_EQUALS_TOKEN
+                    | syntax::BAR_BAR_EQUALS_TOKEN
+                    | syntax::QUESTION_QUESTION_EQUALS_TOKEN
+                        if *right == id =>
+                    {
+                        // A destructuring pattern reads values from the
+                        // source. It has no slot for the source itself.
+                        if matches!(
+                            self.kind_of(*left),
+                            Some(
+                                syntax::ARRAY_LITERAL_EXPRESSION
+                                    | syntax::OBJECT_LITERAL_EXPRESSION
+                            )
+                        ) {
+                            return None;
+                        }
+                        typed(*left)
+                    }
                     syntax::BAR_BAR_TOKEN | syntax::QUESTION_QUESTION_TOKEN => onward(),
                     syntax::AMPERSAND_AMPERSAND_TOKEN | syntax::COMMA_TOKEN if *right == id => {
                         onward()

@@ -154,6 +154,12 @@ impl FuncBuilder<'_> {
     /// Array and tuple contexts are recovered syntactically as well, before
     /// lowering has an `expecting` slot to supply them.
     fn literal_context_type(&self, id: NodeId) -> Option<HirType> {
+        let object_or_table = |ty: &HirType| {
+            matches!(
+                ty,
+                HirType::Managed(ManagedType::Object(_) | ManagedType::Table(_, _))
+            )
+        };
         // An object, or a table where the member is an index signature. Asked
         // first: an element's context otherwise reads the array literal's own
         // type, which is what the elements are rather than what they are for.
@@ -162,22 +168,9 @@ impl FuncBuilder<'_> {
                 self.held_as_a_table(member)
                     .unwrap_or(HirType::Managed(ManagedType::Object(member)))
             })
-            .or_else(|| {
-                self.contextual_type(id, 0).filter(|ty| {
-                    matches!(
-                        ty,
-                        HirType::Managed(ManagedType::Object(_) | ManagedType::Table(_, _))
-                    )
-                })
-            })
-            .or_else(|| {
-                self.expecting.clone().filter(|ty| {
-                    matches!(
-                        ty,
-                        HirType::Managed(ManagedType::Object(_) | ManagedType::Table(_, _))
-                    )
-                })
-            })
+            .or_else(|| self.contextual_tuple_element(id).filter(object_or_table))
+            .or_else(|| self.contextual_type(id, 0).filter(object_or_table))
+            .or_else(|| self.expecting.clone().filter(object_or_table))
             .or_else(|| self.type_of(id))
     }
 

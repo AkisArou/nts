@@ -936,7 +936,9 @@ impl FuncBuilder<'_> {
         // the reader after a representation gap that is not there. What is
         // missing is a type for the literal to take, and only the branch that
         // discarded `never[]` knows that.
-        let own = self.contextual_union_array(id).or_else(|| self.type_of(id));
+        let own = self
+            .contextual_array_literal(id)?
+            .or_else(|| self.type_of(id));
         // Kept because the chain below consumes `own`, and the last resort needs
         // to know whether there was a representation to settle or nothing at all.
         let own_shape = own.clone();
