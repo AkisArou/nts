@@ -23,8 +23,8 @@ use super::iterable_walks::{Head, Walk};
 use super::iterator_close::{Action, Selection};
 use super::loop_flow::Loop;
 use super::{
-    Diagnostic, FuncBuilder, GeneratorKind, HirType, ManagedType, NodeId, OpKind, Origin, Step,
-    Terminator, ValueId, syntax,
+    Absent, ClassTest, Diagnostic, FuncBuilder, GeneratorKind, HirType, ManagedType, NodeId,
+    OpKind, Origin, Step, Terminator, TypeId, ValueId, syntax,
 };
 
 /// A synchronous sequence a `for await` walks, and what a way out of the loop
@@ -174,6 +174,9 @@ impl FuncBuilder<'_> {
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(at);
         let HirType::Managed(ManagedType::Object(ty)) = self.values[result.0 as usize].ty else {
+            if self.values[result.0 as usize].ty == HirType::Erased {
+                return self.await_erased_iterator_return(at, result, &[]);
+            }
             self.await_nothing(&origin);
             return Ok(());
         };
@@ -212,6 +215,77 @@ impl FuncBuilder<'_> {
             })?;
         }
         self.switch_to(join);
+        Ok(())
+    }
+
+    pub(super) fn await_erased_iterator_return(
+        &mut self,
+        at: NodeId,
+        result: ValueId,
+        layouts: &[TypeId],
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(at);
+        let join = self.new_block();
+        let value = self.push_block_param(join, HirType::Erased, origin.clone());
+        for &ty in layouts {
+            let layout = self.layout_of(at, ty)?;
+            // A getter needs a descriptor entry to perform the read. The
+            // cases here only license inline data-property access.
+            if self
+                .member_declaration(ty, &"value".into())
+                .is_some_and(|node| self.kind_of(node) == Some(syntax::GET_ACCESSOR))
+                || self.is_a_provided_iterator_result(&layout)
+            {
+                continue;
+            }
+            let matches = self.push(
+                OpKind::InstanceOf {
+                    value: result,
+                    classes: vec![ty],
+                    test: ClassTest::Layout,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            let (yes, no) = self.split_on(matches);
+            self.switch_to(yes);
+            let read = if let Some(field) = layout.index_of("value") {
+                let object = self.push(
+                    OpKind::unerase(result),
+                    HirType::Managed(ManagedType::Object(ty)),
+                    origin.clone(),
+                );
+                let read = self.push(
+                    OpKind::FieldGet { object, field },
+                    layout.fields[field as usize].ty.clone(),
+                    origin.clone(),
+                );
+                let absent = self
+                    .declared_type_of(ty, &"value".into())
+                    .map_or(Absent::Impossible, |ty| {
+                        super::absent_of_result(self.snapshot, ty)
+                    });
+                self.erased(read, absent, &origin)
+            } else {
+                self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone())
+            };
+            self.terminate(Terminator::Jump {
+                target: join,
+                args: vec![read],
+            });
+            self.switch_to(no);
+        }
+        let reason = self.push(
+            OpKind::ConstString(
+                "an erased iterator return result whose `value` layout is unknown".into(),
+            ),
+            HirType::Managed(ManagedType::String),
+            origin.clone(),
+        );
+        self.runtime_call("nts_refused", vec![reason], HirType::Void, origin.clone());
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(join);
+        self.await_operand(at, value, &HirType::Erased)?;
         Ok(())
     }
 

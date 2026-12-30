@@ -595,6 +595,10 @@ impl FuncBuilder<'_> {
 
     pub(super) fn const_initializer(&self, at: NodeId) -> Option<(SymbolId, NodeId)> {
         let symbol = self.reference_start(at)?;
+        Some((symbol, self.const_initializer_of(symbol)?))
+    }
+
+    pub(super) fn const_initializer_of(&self, symbol: SymbolId) -> Option<NodeId> {
         let [declaration] = self.snapshot.symbols[symbol.0 as usize]
             .declarations
             .as_slice()
@@ -604,7 +608,7 @@ impl FuncBuilder<'_> {
         let [_, _, _, Some(source)] = self.child_slots::<4>(*declaration)? else {
             return None;
         };
-        (self.declaration_kind(*declaration) == VariableKind::Const).then_some((symbol, source))
+        (self.declaration_kind(*declaration) == VariableKind::Const).then_some(source)
     }
 
     fn probed_descriptor_reference(&self, at: NodeId) -> bool {

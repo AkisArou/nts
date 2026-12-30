@@ -411,16 +411,11 @@ impl FuncBuilder<'_> {
             };
             // Only AsyncFromSyncIterator reads this arm. Its slot can have a
             // different representation from the element stored on a yield.
-            let field = if self.is_iterator_return_arm(id, &layout, &name) {
-                let Some(completion) = self.iterator_completion_field(&layout) else {
-                    let want = layout.fields[field as usize].ty.clone();
-                    let zero = self.push(crate::hir::zero_of(&want), want, origin.clone());
-                    self.field_set(object, field, zero, &origin);
-                    continue;
-                };
-                completion
-            } else {
-                field
+            let Some(field) = self.literal_value_slot(id, &layout, &name, field)? else {
+                let want = layout.fields[field as usize].ty.clone();
+                let zero = self.push(crate::hir::zero_of(&want), want, origin.clone());
+                self.field_set(object, field, zero, &origin);
+                continue;
             };
             let want = layout.fields[field as usize].ty.clone();
             let (_, value) = self.property_parts(property, Some(&want))?;
@@ -439,6 +434,85 @@ impl FuncBuilder<'_> {
             ));
         }
         Ok(object)
+    }
+
+    fn literal_value_slot(
+        &mut self,
+        literal: NodeId,
+        layout: &Layout,
+        name: &PropertyKey,
+        field: u32,
+    ) -> Result<Option<u32>, Diagnostic> {
+        if !name.is_name("value") || !self.is_a_provided_iterator_result(layout) {
+            return Ok(Some(field));
+        }
+        let Some(completed) = self.iterator_completion_field(layout) else {
+            // A plain iterator result has no completion slot. Keep its
+            // existing layout and literal-only convention when no walk
+            // observes the completion.
+            let ignored = self.children(literal).iter().any(|property| {
+                let [key, initializer] = self.children(*property)[..] else {
+                    return false;
+                };
+                self.node(key).text.as_ref().and_then(|text| text.as_utf8()) == Some("done")
+                    && self.kind_of(initializer) == Some(syntax::TRUE_KEYWORD)
+            });
+            return Ok((!ignored).then_some(field));
+        };
+        if completed == field {
+            return Ok(Some(field));
+        }
+        match self.iterator_literal_done(literal)? {
+            Some(true) => Ok(Some(completed)),
+            Some(false) => Ok(Some(field)),
+            None => Err(self.unsupported(
+                literal,
+                "an awaited iterator result whose `done` does not select a fixed value slot",
+            )),
+        }
+    }
+
+    /// Select storage without evaluating the discriminator ahead of a
+    /// `value` that may occur earlier in the source.
+    fn iterator_literal_done(&mut self, literal: NodeId) -> Result<Option<bool>, Diagnostic> {
+        for property in self.children(literal).into_iter().rev() {
+            if self.kind_of(property) == Some(syntax::SPREAD_ASSIGNMENT) {
+                return Ok(None);
+            }
+            if !self
+                .property_name(property)
+                .is_ok_and(|key| key.is_name("done"))
+            {
+                continue;
+            }
+            let parts = self.children(property);
+            let source = match parts.as_slice() {
+                [_, source] => Some(*source),
+                [name] if self.kind_of(property) == Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
+                    let symbol = self.shorthand_value_symbol(*name, "done")?;
+                    self.const_initializer_of(symbol)
+                }
+                _ => None,
+            };
+            return Ok(source.and_then(|source| self.constant_iterator_done(source)));
+        }
+        Ok(Some(false))
+    }
+
+    fn constant_iterator_done(&self, mut source: NodeId) -> Option<bool> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        loop {
+            source = self.through_assertions(source);
+            if !seen.insert(source) {
+                return None;
+            }
+            match self.kind_of(source)? {
+                syntax::TRUE_KEYWORD => return Some(true),
+                syntax::FALSE_KEYWORD => return Some(false),
+                syntax::IDENTIFIER => source = self.const_initializer(source)?.1,
+                _ => return None,
+            }
+        }
     }
 
     /// A property a spread's source has, as the literal's `field` holds it.

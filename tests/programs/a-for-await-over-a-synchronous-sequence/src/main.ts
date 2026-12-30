@@ -181,11 +181,12 @@ class Completing implements Iterable<number | Promise<string>>, Iterator<number 
     return finished;
   }
   finish(): IteratorResult<number | Promise<string>, Promise<string>> {
-    return { done: true, value: Promise.reject<string>("done result") };
+    const done = true;
+    return { done, value: Promise.reject<string>("done result") };
   }
   return(): IteratorResult<number | Promise<string>, Promise<string>> {
     log.push("return called");
-    if (this.finishOnClose) return { value: Promise.reject<string>("close result"), done: true };
+    if (this.finishOnClose) return { value: Promise.reject<string>("close result"), done: (true) };
     return { value: Promise.reject<string>("unfinished close result"), done: false };
   }
 }
@@ -238,6 +239,31 @@ export function awaitTheGetterResult(n: number): Promise<string> {
     try {
       for await (const each of new ClosingThroughGetter()) {
         log.push("at " + (each + (n & 1)));
+        break;
+      }
+      log.push("completed");
+    } catch (e) {
+      log.push("caught " + String(e));
+    }
+  });
+}
+
+class ClosingThroughAny implements Iterable<number>, Iterator<number> {
+  reject: boolean;
+  constructor(reject: boolean) { this.reject = reject; }
+  [Symbol.iterator](): ClosingThroughAny { return this; }
+  next(): IteratorResult<number> { return { done: false, value: 1 }; }
+  return(): any {
+    const value = this.reject ? Promise.reject<number>("erased close result") : Promise.resolve(2);
+    return { done: true, value };
+  }
+}
+
+export function awaitTheErasedReturn(n: number): Promise<string> {
+  return traced(async () => {
+    try {
+      for await (const each of new ClosingThroughAny((n & 1) === 0)) {
+        log.push("at " + each);
         break;
       }
       log.push("completed");

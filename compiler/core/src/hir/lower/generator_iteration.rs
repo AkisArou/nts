@@ -892,42 +892,6 @@ impl FuncBuilder<'_> {
             .unwrap_or(own)
     }
 
-    /// The name and the value, with the value built at `want` where the caller
-    /// knows the slot. A table literal passes `None`: its values are erased on
-    /// the way in and there is no declared field to build one at.
-    /// Is this the `value` of an object literal spelling `{ done: true, ... }`?
-    ///
-    /// Syntactic on purpose. The question is not what the checker makes of the
-    /// literal -- it types it `IteratorReturnResult<any>`, and `any` is refused
-    /// here -- but what the author wrote, which is a slot that says nothing
-    /// beside a `done` that says so.
-    ///
-    /// Narrow on purpose too. It asks for the literal `true`, not for a value
-    /// that happens to be `true`: a `done` computed at runtime leaves the
-    /// arm undecided, and the honest answer there is today's refusal.
-    pub(super) fn is_iterator_return_arm(
-        &self,
-        literal: NodeId,
-        layout: &Layout,
-        name: &PropertyKey,
-    ) -> bool {
-        if !name.is_name("value") || !self.is_a_provided_iterator_result(layout) {
-            return false;
-        }
-        self.children(literal).iter().any(|property| {
-            let children = self.children(*property);
-            let [key, initializer] = children.as_slice() else {
-                return false;
-            };
-            self.node(*key)
-                .text
-                .as_ref()
-                .and_then(|text| text.as_utf8())
-                == Some("done")
-                && self.kind_of(*initializer) == Some(syntax::TRUE_KEYWORD)
-        })
-    }
-
     /// The layout an `IteratorResult<T>` gets, which nothing decomposes.
     ///
     /// **Provided rather than read**, the way `builtin::error_fields` is and for

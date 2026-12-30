@@ -588,7 +588,12 @@ impl FuncBuilder<'_> {
                     self.validate_iterator_return(action.at, erased)?;
                 }
                 if matches!(mode, ReturnMode::AwaitValue) {
-                    self.await_iterator_result(action.at, value, false)?;
+                    if *result == HirType::Erased {
+                        let layouts = self.iterator_return_literal_layouts(method);
+                        self.await_erased_iterator_return(action.at, value, &layouts)?;
+                    } else {
+                        self.await_iterator_result(action.at, value, false)?;
+                    }
                 }
                 Ok(())
             }
@@ -796,6 +801,55 @@ impl FuncBuilder<'_> {
         }
         self.switch_to(join);
         Ok(())
+    }
+
+    /// An erased signature does not erase the layout of an object a method
+    /// constructs. Record the layouts of its literal returns, including both
+    /// arms of a choice. The receiver check still has to see one of them
+    /// before the caller can read a field.
+    fn iterator_return_literal_layouts(&mut self, method: &Method) -> Vec<TypeId> {
+        let mut pending = Vec::new();
+        for target in &method.targets {
+            pending.extend(super::children_that_run(self, target.declaration));
+        }
+        let mut values = Vec::new();
+        while let Some(node) = pending.pop() {
+            let kind = self.kind_of(node);
+            if kind == Some(syntax::RETURN_STATEMENT) {
+                values.extend(self.children(node).into_iter().take(1));
+            } else if !super::names_a_body(kind) {
+                pending.extend(super::children_that_run(self, node));
+            }
+        }
+        let mut layouts = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(node) = values.pop() {
+            let node = self.through_assertions(node);
+            if !seen.insert(node) {
+                continue;
+            }
+            match self.kind_of(node) {
+                Some(syntax::CONDITIONAL_EXPRESSION) => {
+                    let [_, _, yes, _, no] = self.children(node)[..] else {
+                        continue;
+                    };
+                    values.extend([yes, no]);
+                }
+                Some(syntax::IDENTIFIER) => {
+                    values.extend(
+                        self.const_initializer(node)
+                            .map(|(_, initializer)| initializer),
+                    );
+                }
+                Some(syntax::OBJECT_LITERAL_EXPRESSION) => {
+                    layouts.extend(self.literal_member_owner(node));
+                }
+                _ => {}
+            }
+        }
+        layouts.sort_unstable();
+        layouts.dedup();
+        layouts
     }
 
     fn finish_callable_iterator_return(
