@@ -305,6 +305,7 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     probe.initialization.can_raise_at(at)
         || probe.array_constructor_may_raise(at)
         || probe.typed_array_copy_may_raise(at)
+        || probe.data_view_constructor_can_raise(at)
         || probe.data_view_property_can_raise(at)
         || probe.untyped_json_parse_can_raise(at)
         || probe.view_method_can_raise(at)
@@ -1073,6 +1074,7 @@ pub(super) fn a_copy_can_contain(
     // These checks raise in the current body and have no raising entry to name.
     if probe.array_constructor_may_raise(call)
         || probe.typed_array_copy_may_raise(call)
+        || probe.data_view_constructor_can_raise(call)
         || probe.data_view_property_can_raise(call)
         || probe.calls_empty_callback(call)
         || probe.untyped_json_parse_can_raise(call)
@@ -1198,6 +1200,7 @@ pub(super) fn a_call_that_can_raise(
 ) -> bool {
     if probe.array_constructor_may_raise(call)
         || probe.typed_array_copy_may_raise(call)
+        || probe.data_view_constructor_can_raise(call)
         || probe.data_view_property_can_raise(call)
         || probe.calls_empty_callback(call)
         || probe.untyped_json_parse_can_raise(call)
