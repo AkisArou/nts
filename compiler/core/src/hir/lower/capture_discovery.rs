@@ -965,10 +965,6 @@ pub(super) fn collect_closures(
 /// Only for functions something actually uses this way. A wrapper for every
 /// declaration would give a closure table to every program that has a function,
 /// and a program of ordinary calls should carry no table at all.
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep semantic text and key projection beside its existing dispatch"
-)]
 fn collect_function_values(
     snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
@@ -1079,55 +1075,6 @@ fn collect_function_values(
             }
         }
     }
-    // A shorthand property is a use as a value that the loop above cannot see.
-    //
-    // It tests `node.symbol` for `FUNCTION`, and `{ lowers }` is one node whose
-    // symbol is the *property's* -- so a function named there is never wrapped,
-    // and the reference has nothing to resolve to. The same fact that makes
-    // `shorthand_value_symbol` resolve by name makes this have to.
-    //
-    // By name against the function symbols, and only those: a shorthand naming
-    // a local or a global needs no wrapper, and this list is the one that
-    // decides which programs carry a closure table at all.
-    let spelled: Vec<&str> = snapshot
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| node.kind == NodeKind::Syntax(syntax::SHORTHAND_PROPERTY_ASSIGNMENT))
-        .filter_map(|(index, _)| {
-            let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
-            let [name] = probe.children(id)[..] else {
-                return None;
-            };
-            snapshot
-                .nodes
-                .get(name.0 as usize)?
-                .text
-                .as_ref()
-                .and_then(|text| text.as_utf8())
-        })
-        .collect();
-    if !spelled.is_empty() {
-        for record in &snapshot.symbols {
-            if !record.flags.contains(SymbolFlags::FUNCTION)
-                || !record
-                    .name
-                    .public_name()
-                    .is_some_and(|name| spelled.contains(&name))
-            {
-                continue;
-            }
-            for declaration in &record.declarations {
-                if probe.kind_of(*declaration) == Some(syntax::FUNCTION_DECLARATION)
-                    && !taken_as_a_closure(closures, *declaration)
-                    && !wrapped.contains(declaration)
-                {
-                    wrapped.push(*declaration);
-                }
-            }
-        }
-    }
-
     closures.extend(
         wrapped
             .into_iter()

@@ -977,6 +977,53 @@ impl FuncBuilder<'_> {
         self.lower_named_value(id, symbol)
     }
 
+    /// Reading a source declaration for effects still checks its binding.
+    /// An unused enum or namespace needs no object, and an unused function
+    /// or class needs no callable token.
+    pub(super) fn lower_discarded_identifier(&mut self, id: NodeId) -> Result<bool, Diagnostic> {
+        if self.kind_of(id) != Some(syntax::IDENTIFIER) {
+            return Ok(false);
+        }
+        let Some(symbol) = self.node(id).symbol else {
+            return Ok(false);
+        };
+        self.check_value_identity(id)?;
+        if let Some(result) = self.lower_named_reference_effects(id) {
+            return result.map(|()| true);
+        }
+        let target = self.denoted_symbol(symbol);
+        let declarations = &self.snapshot.symbols[target.0 as usize].declarations;
+        if declarations.is_empty()
+            || !declarations
+                .iter()
+                .all(|&declaration| self.is_linked_namespace_or_enum(declaration))
+        {
+            return Ok(false);
+        }
+        self.check_initialized(id, symbol.0)?;
+        if symbol != target {
+            self.check_initialized(id, target.0)?;
+        }
+        Ok(true)
+    }
+
+    fn is_linked_namespace_or_enum(&self, declaration: NodeId) -> bool {
+        if self.node(declaration).flags & syntax::NODE_FLAGS_AMBIENT != 0 {
+            return false;
+        }
+        match self.kind_of(declaration) {
+            Some(syntax::MODULE_DECLARATION) => true,
+            // A computed enum initializer may have effects the constant-member
+            // lowering does not implement.
+            Some(syntax::ENUM_DECLARATION) => self
+                .children(declaration)
+                .into_iter()
+                .filter(|&member| self.kind_of(member) == Some(syntax::ENUM_MEMBER))
+                .all(|member| self.snapshot.constants.contains_key(&member)),
+            _ => false,
+        }
+    }
+
     /// A read of a name no scope declares: the `ReferenceError` the language
     /// raises (`GetValue` of an unresolvable reference), with node's message.
     ///
@@ -1010,131 +1057,7 @@ impl FuncBuilder<'_> {
         Ok(self.push(OpKind::ConstUndefined, HirType::Erased, origin))
     }
 
-    /// The symbol a shorthand property's name refers to, found by name.
-    ///
-    /// The only lookup in this file that is not the checker's, and it exists
-    /// because the checker cannot answer this one from the node: `{ x }` is a
-    /// single node whose symbol is the *property's*, and the value's symbol
-    /// comes from `getShorthandAssignmentValueSymbol`, which the snapshot does
-    /// not carry. So the name is matched against what a name can denote, in the
-    /// order a scope chain would: a local first, because a local shadows.
-    ///
-    /// A shadowed name is refused rather than guessed at. Two bindings of one
-    /// name in scope means this lookup cannot tell which the checker chose, and
-    /// picking either is a coin toss that compiles.
-    ///
-    /// Module scope is every map a module-scope symbol can be in -- a constant,
-    /// a global, one whose initializer was refused, one still deferred -- plus
-    /// the named functions, which are in none of them because a function is not
-    /// a variable. Leaving the last group out is what made `{ lowers }` read as
-    /// naming nothing in scope while `lowers` on its own lowered fine.
-    pub(super) fn shorthand_value_symbol(
-        &mut self,
-        at: NodeId,
-        text: &str,
-    ) -> Result<nts_semantic_schema::SymbolId, Diagnostic> {
-        self.check_ambient_value(at)?;
-        if let Some(nts_semantic_schema::AmbientValue {
-            access: nts_semantic_schema::AmbientAccess::Read(supplier),
-            ..
-        }) = self.snapshot.ambient_values.get(&at)
-        {
-            return Ok(*supplier);
-        }
-
-        let spelled = |snapshot: &SemanticSnapshot, symbol: u32| {
-            snapshot
-                .symbols
-                .get(symbol as usize)
-                .is_some_and(|record| record.name.is_name(text.as_ref()))
-        };
-
-        let mut local = self
-            .bindings
-            .keys()
-            .copied()
-            .filter(|symbol| spelled(self.snapshot, *symbol));
-        match (local.next(), local.next()) {
-            (Some(symbol), None) => return Ok(nts_semantic_schema::SymbolId(symbol)),
-            (Some(_), Some(_)) => {
-                return Err(self.unsupported(at, "a shorthand naming a shadowed binding"));
-            }
-            _ => {}
-        }
-
-        let module = self
-            .module
-            .constants
-            .keys()
-            .chain(self.module.binding_constants.keys())
-            .chain(self.module.variables.keys())
-            .chain(self.module.unsupported.keys())
-            .chain(self.module.deferred.keys())
-            .copied()
-            .find(|symbol| spelled(self.snapshot, *symbol));
-        if let Some(symbol) = module {
-            return Ok(nts_semantic_schema::SymbolId(symbol));
-        }
-
-        // A named function used as a value. Matched the way `lower_named_value`
-        // matches it -- from the symbol to its declarations, not the other way
-        // -- because a `FUNCTION_DECLARATION` node does not carry the symbol;
-        // its name child does, and the symbol is what holds the list.
-        let function = self
-            .snapshot
-            .symbols
-            .iter()
-            .enumerate()
-            .find(|(_index, record)| {
-                record.flags.contains(SymbolFlags::FUNCTION)
-                    && record.name.is_name(text.as_ref())
-                    && record.declarations.iter().any(|declaration| {
-                        self.closures
-                            .iter()
-                            .any(|closure| closure.source.wraps() && closure.node == *declaration)
-                    })
-            });
-        if let Some((index, _)) = function {
-            return Ok(nts_semantic_schema::SymbolId(
-                u32::try_from(index).unwrap_or(u32::MAX),
-            ));
-        }
-
-        Err(self.unsupported(at, "a shorthand naming nothing in scope"))
-    }
-
-    pub(super) fn lower_shorthand_value(
-        &mut self,
-        at: NodeId,
-        name: &str,
-    ) -> Result<ValueId, Diagnostic> {
-        if self.snapshot.ambient_values.contains_key(&at) {
-            return self.lower_identifier(at);
-        }
-        let symbol = self.shorthand_value_symbol(at, name)?;
-        self.lower_named_value(at, symbol)
-    }
-
-    /// Everything a name can denote, keyed by the symbol rather than by the
-    /// node that spells it.
-    ///
-    /// Split out because one node kind cannot get its symbol from itself. A
-    /// shorthand property -- `{ x }` -- is a single node serving as both the
-    /// property name and a reference to a variable, and the checker gives it
-    /// the *property's* symbol; `getShorthandAssignmentValueSymbol` answers the
-    /// other one and the snapshot does not carry it. So that path resolves the
-    /// name by hand and arrives here with what it found, and everything after
-    /// the lookup -- the narrowing, the imports, the constants, the refused
-    /// initializers, the globals, the functions used as values, the provided
-    /// classes -- is shared rather than written twice.
-    ///
-    /// Written twice is what it was. The shorthand path had its own two-line
-    /// lookup against the local bindings, which found a narrowed local and
-    /// handed it over **unnarrowed** -- `{ first }` refused where
-    /// `{ first: first }` compiled, on the same value in the same function --
-    /// and did not look at module scope at all, so `{ lowers }` naming a
-    /// function declared twenty lines above read as "a shorthand naming nothing
-    /// in scope".
+    /// Read a checked binding, including a member resolved through a namespace.
     #[expect(
         clippy::too_many_lines,
         reason = "keep semantic text and key projection beside its existing dispatch"

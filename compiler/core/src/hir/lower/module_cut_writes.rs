@@ -1501,23 +1501,6 @@ impl FuncBuilder<'_> {
                     } else if self.member_reference(leaf).is_some() {
                         unresolved_keys.insert(self.member_access_key(leaf).map(|(_, key)| key));
                     }
-                    if self.kind_of(leaf) == Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
-                        && let Some(name) = self
-                            .name_node(leaf)
-                            .and_then(|name| self.literal_name(name))
-                    {
-                        // Shorthand carries a property symbol, even on an
-                        // assignment. Without lexical bindings, keep all
-                        // matching globals rather than assuming it is local.
-                        written.extend(self.module.variables.iter().filter_map(
-                            |(&symbol, &global)| {
-                                self.snapshot.symbols[symbol as usize]
-                                    .name
-                                    .is_name(&name)
-                                    .then_some(global)
-                            },
-                        ));
-                    }
                 });
             }
         }

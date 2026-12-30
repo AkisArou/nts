@@ -1300,9 +1300,6 @@ impl FuncBuilder<'_> {
                         .ok_or_else(|| self.unsupported(name, "a label whose name is computed"))?;
                     (key, self.lower_expression(initializer)?)
                 }
-                // `{ data }`: the value the name holds, found as an object
-                // literal's shorthand finds it -- the name's own symbol is the
-                // *property*'s, not the value's.
                 Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
                     let parts = self.syntax_children_of(property);
                     let [name] = parts[..] else {
@@ -1317,7 +1314,7 @@ impl FuncBuilder<'_> {
                         .and_then(|text| text.as_utf8())
                         .map(str::to_owned)
                         .ok_or_else(|| self.unsupported(name, "a label whose name is computed"))?;
-                    let value = self.lower_shorthand_value(name, &key)?;
+                    let value = self.lower_identifier(name)?;
                     (key, value)
                 }
                 _ => {

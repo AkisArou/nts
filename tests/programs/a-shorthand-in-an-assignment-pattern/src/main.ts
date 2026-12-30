@@ -2,22 +2,8 @@
 // variable written --- which was refused as *"a shorthand in an assignment
 // pattern, whose name resolves to the property"*.
 //
-// The refusal was right about the hazard and wrong about the remedy being
-// unavailable. The symbol the checker puts on that node **is** the property's,
-// so writing through it stores somewhere nothing reads and `x` silently keeps
-// its old value. That is the failure worth refusing over.
-//
-// But the object *literal* path has resolved the same node for as long as it
-// has existed, with `shorthand_value_symbol`: match the name against what a
-// name can denote, in the order a scope chain would --- a local first, because
-// a local shadows --- and **refuse outright when two bindings of that name are
-// in scope**, rather than picking one and compiling. The assignment path asks
-// the same question, so it asks the same function.
-//
-// `place_of`'s tail became `place_for_symbol` for this: one derivation of
-// "where does this name write", reached with the node's own symbol from
-// `place_of` and with the resolved one from here. Two copies would have been
-// the kind that drift.
+// The shorthand's identifier carries the destination binding selected by the
+// checker. The assignment uses the same place lowering as `({ x: x } = p)`.
 //
 // # The arms that are not just a value
 //
@@ -28,9 +14,6 @@
 // `writesThroughToTheGlobal` pins the other half --- a module-scope name is a
 // *store*, not a rebinding, so the write has to reach the global rather than
 // create a binding that shadows it for the rest of the function.
-//
-// Two locals of one name in scope is refused, and stays refused:
-// `blockers/a-shorthand-naming-a-shadowed-binding` holds it.
 //
 // # `({ x = 1 } = o)`, which is the same node and one more child
 //

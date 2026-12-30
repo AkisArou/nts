@@ -212,9 +212,8 @@ impl FuncBuilder<'_> {
             .and_then(|&name| self.property_key(name)))
     }
 
-    /// Method definitions only evaluate their names at creation. Other
-    /// properties, including spreads which can read getters, use the normal
-    /// literal path until their value and effect lowering can be separated.
+    /// An unused literal evaluates its keys and initializers in source order.
+    /// Spreads still need the ordinary copy path, since they can read getters.
     pub(super) fn lower_discarded_object_literal(
         &mut self,
         id: NodeId,
@@ -225,14 +224,33 @@ impl FuncBuilder<'_> {
         let members = self.children(id);
         if !members.iter().all(|&member| {
             matches!(
-                self.kind_of(member),
-                Some(syntax::METHOD_DECLARATION | syntax::GET_ACCESSOR | syntax::SET_ACCESSOR)
+                (self.kind_of(member), self.children(member).as_slice()),
+                (Some(syntax::PROPERTY_ASSIGNMENT), [_, _])
+                    | (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [_])
+                    | (
+                        Some(
+                            syntax::METHOD_DECLARATION
+                                | syntax::GET_ACCESSOR
+                                | syntax::SET_ACCESSOR
+                        ),
+                        _
+                    )
             )
         }) {
             return Ok(false);
         }
         for member in members {
             self.object_literal_member_key(member)?;
+            if matches!(
+                self.kind_of(member),
+                Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+            ) {
+                let value = self.children(member).pop().expect("checked property shape");
+                self.lower_for_its_effects(value)?;
+            }
+            if self.is_terminated() {
+                break;
+            }
         }
         Ok(true)
     }

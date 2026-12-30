@@ -1167,7 +1167,7 @@ impl FuncBuilder<'_> {
             let written = if let Some(value) = value {
                 self.lower_expression(value)?
             } else {
-                self.lower_shorthand_value(name, &key)?
+                self.lower_identifier(name)?
             };
             if given {
                 self.write_given(

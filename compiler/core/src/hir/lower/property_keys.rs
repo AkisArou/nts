@@ -1042,35 +1042,12 @@ impl FuncBuilder<'_> {
                 };
                 Ok((text, value))
             }
-            // `{ x }` — one node serving as both the field name and a reference
-            // to a variable, and the checker gives it the *property's* symbol.
-            // The variable's symbol is what `getShorthandAssignmentValueSymbol`
-            // answers, which the snapshot does not carry yet; until it does, the
-            // reference is resolved by name against what is in scope.
-            //
-            // That is sound only while the name is unambiguous, so a shadowed
-            // one is refused rather than guessed at.
-            //
-            // What the name is resolved *against* is everything a name can
-            // denote, and `lower_named_value` is what it means by that. This
-            // used to be a two-line lookup in the local bindings and nothing
-            // else, which got both halves wrong: a narrowed local was found and
-            // handed over unnarrowed, so `{ first }` refused where
-            // `{ first: first }` compiled; and a module-scope function was not
-            // found at all, so `{ lowers }` read as naming nothing in scope for
-            // a function declared in the same file.
-            // A shorthand names an existing value, so there is no expression
-            // to build at the slot -- `{ x }` hands over whatever `x` already
-            // is, and `coerce` at the caller is what reconciles it.
             Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
                 let children = self.children(id);
                 let [name] = children.as_slice() else {
                     return Err(self.unsupported(id, "a shorthand property of unexpected shape"));
                 };
-                let value = self.lower_shorthand_value(
-                    *name,
-                    text.public_name().expect("a shorthand has a public name"),
-                )?;
+                let value = self.lower_identifier(*name)?;
                 Ok((text, value))
             }
             // `property_name` refuses every other kind above, so this cannot be

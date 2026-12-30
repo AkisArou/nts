@@ -211,19 +211,18 @@ impl<'p> Capture<'p, '_> {
                 continue;
             }
             if let Some(node) = self.native_nodes[local]
-                && let Some(symbol) = node.symbol()
+                && let Some(symbol) = node.shorthand_value_symbol().or_else(|| node.symbol())
             {
-                let resolved = self.intern_symbol(symbol)?;
-                self.snapshot.nodes[index].symbol = Some(resolved);
-                let ambient = node.shorthand_ambient_symbol().unwrap_or(symbol);
-                let Some(reference) = node.ambient_reference(ambient) else {
+                // In `{ x }` the property declaration owns the key symbol.
+                // Its identifier child is a reference to the checked binding.
+                let declaration = self.intern_symbol(symbol)?;
+                self.snapshot.nodes[index].symbol = Some(declaration);
+                let Some(reference) = node.ambient_reference(symbol) else {
                     continue;
                 };
-                let declaration = self.intern_symbol(ambient)?;
-                self.snapshot.nodes[index].symbol = Some(declaration);
                 let (access, mut runtime) = match reference {
                     AmbientReference::Read => {
-                        self.resolve_ambient_read(node, ambient, declaration)?
+                        self.resolve_ambient_read(node, symbol, declaration)?
                     }
                     AmbientReference::Write => (AmbientAccess::Write, None),
                 };

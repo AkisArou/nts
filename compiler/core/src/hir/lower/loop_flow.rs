@@ -378,29 +378,10 @@ impl FuncBuilder<'_> {
     pub(super) fn assignment_target_binding(&self, target: NodeId) -> Option<u32> {
         match self.kind_of(target) {
             Some(syntax::IDENTIFIER) => self.node(target).symbol.map(|symbol| symbol.0),
-            // `({ line } = o)`: the node carries the *property's* symbol, so
-            // the binding is found by name among the ones in scope, as
-            // `shorthand_value_symbol` finds it when the store is lowered --
-            // one local of that spelling, or none carried (the store itself
-            // then refuses a shadowed name, and a global needs no carrying).
-            Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
-                let text = self.children(target).first().and_then(|name| {
-                    self.node(*name)
-                        .text
-                        .as_ref()
-                        .and_then(|text| text.as_utf8())
-                })?;
-                let mut local = self.bindings.keys().copied().filter(|symbol| {
-                    self.snapshot
-                        .symbols
-                        .get(*symbol as usize)
-                        .is_some_and(|record| record.name.is_name(text.as_ref()))
-                });
-                match (local.next(), local.next()) {
-                    (Some(symbol), None) => Some(symbol),
-                    _ => None,
-                }
-            }
+            Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => self
+                .name_node(target)
+                .and_then(|name| self.node(name).symbol)
+                .map(|symbol| symbol.0),
             _ => None,
         }
     }

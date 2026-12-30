@@ -50,9 +50,6 @@ struct AssignedElement {
     property: NodeId,
     /// Where the value goes: a target, or a nested pattern.
     destination: NodeId,
-    /// Set only for a shorthand, where the node's own symbol is the property's
-    /// and the wrong one to write through.
-    shorthand: Option<nts_semantic_schema::SymbolId>,
     /// `({ x = 1 } = o)`: the default that stands in where the read is
     /// `undefined`.
     shorthand_default: Option<NodeId>,
@@ -299,8 +296,7 @@ impl FuncBuilder<'_> {
     }
 
     /// One element of an object assignment pattern: the property it reads,
-    /// where the value goes, and for a shorthand the binding it writes and
-    /// its default.
+    /// where the value goes, and the shorthand's default.
     fn object_assignment_element(
         &mut self,
         element: NodeId,
@@ -311,81 +307,25 @@ impl FuncBuilder<'_> {
             (Some(syntax::PROPERTY_ASSIGNMENT), [from, to]) => Ok(AssignedElement {
                 property: *from,
                 destination: *to,
-                shorthand: None,
                 shorthand_default: None,
             }),
-            // `({ x } = p)`: one identifier standing for both the
-            // property *and* the variable it writes to -- and the
-            // symbol on it is the **property's**, not the variable's.
-            // Assigning through it wrote to a symbol nothing reads, so
-            // `x` kept its old value and the compiler said nothing.
-            //
-            // Resolving it needs the checker's
-            // `getShorthandAssignmentValueSymbol`, which this frontend
-            // does not ask for. Until it does, the explicit form
-            // `({ x: x } = p)` is the one that works, and this is
-            // refused rather than guessed at by name -- a guess would
-            // be wrong exactly where a local shadows an outer one.
-            // `({ x } = p)`: one identifier standing for both the
-            // property and the variable it writes to. Resolved by
-            // `shorthand_value_symbol`, which is the lookup the object
-            // *literal* path has always used for the same node --- by
-            // name, local first because a local shadows, and refusing
-            // outright when two bindings of that name are in scope
-            // rather than tossing a coin that compiles.
-            //
-            // Writing through the node's own symbol is what this
-            // refused to do, and correctly: that symbol is the
-            // property's, so the store went somewhere nothing reads and
-            // `x` silently kept its old value.
-            (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [name]) => {
-                self.shorthand_assignment(element, *name, None)
-            }
-            // `({ x = 1 } = o)`. The encoder gives the name and the
-            // default as two children, and the name resolves the same
-            // way the one-child form does --- there is no second
-            // question here, only a second child.
-            //
-            // Six files of the census slice stopped here after the
-            // one-child form started working, which is the shape of
-            // every row this compiler clears: one blocker at a time,
-            // and the next one is only visible once the first is gone.
-            // **Three children, not two.** The encoder keeps the `=`:
-            // `[identifier, EqualsToken, initializer]`, which a probe
-            // said and reading the two-child form did not. Matching
-            // `[name, default]` compiled, ran, and refused every one of
-            // these exactly as before.
+            (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [name]) => Ok(AssignedElement {
+                property: *name,
+                destination: *name,
+                shorthand_default: None,
+            }),
             (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), [name, _equals, default]) => {
-                self.shorthand_assignment(element, *name, Some(*default))
+                Ok(AssignedElement {
+                    property: *name,
+                    destination: *name,
+                    shorthand_default: Some(*default),
+                })
             }
             (Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT), _) => {
                 Err(self.unsupported(element, "a shorthand property of unexpected shape"))
             }
             _ => Err(self.unsupported(element, "an assignment pattern with a default or a rest")),
         }
-    }
-
-    /// `({ x } = p)` or `({ x = 1 } = p)`: the name is both the property and
-    /// the destination, written through the binding it resolves to.
-    fn shorthand_assignment(
-        &mut self,
-        element: NodeId,
-        name: NodeId,
-        shorthand_default: Option<NodeId>,
-    ) -> Result<AssignedElement, Diagnostic> {
-        let text = self
-            .node(name)
-            .text
-            .as_ref()
-            .and_then(|text| text.as_utf8())
-            .map(str::to_owned)
-            .ok_or_else(|| self.unsupported(element, "a shorthand without a name"))?;
-        Ok(AssignedElement {
-            property: name,
-            destination: name,
-            shorthand: Some(self.shorthand_value_symbol(name, &text)?),
-            shorthand_default,
-        })
     }
 
     pub(super) fn assign_pattern(
@@ -401,7 +341,6 @@ impl FuncBuilder<'_> {
             let AssignedElement {
                 property,
                 destination,
-                shorthand,
                 shorthand_default,
             } = if object {
                 self.object_assignment_element(element)?
@@ -409,7 +348,6 @@ impl FuncBuilder<'_> {
                 AssignedElement {
                     property: element,
                     destination: element,
-                    shorthand: None,
                     shorthand_default: None,
                 }
             };
@@ -517,10 +455,7 @@ impl FuncBuilder<'_> {
                 },
                 None => read,
             };
-            let place = match shorthand {
-                Some(symbol) => self.place_for_symbol(destination, symbol)?,
-                None => self.place_of(destination)?,
-            };
+            let place = self.place_of(destination)?;
             self.write_place(destination, &place, read)?;
         }
         Ok(())

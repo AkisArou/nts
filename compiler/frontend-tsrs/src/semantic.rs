@@ -309,7 +309,7 @@ impl<'p> Node<'p> {
     }
 
     #[must_use]
-    pub fn shorthand_ambient_symbol(self) -> Option<Symbol<'p>> {
+    pub fn shorthand_value_symbol(self) -> Option<Symbol<'p>> {
         let parent = self.native.parent()?;
         if self.native.kind() != tsrs_ast::Kind::Identifier
             || parent.kind() != tsrs_ast::Kind::ShorthandPropertyAssignment

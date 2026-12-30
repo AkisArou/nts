@@ -789,13 +789,6 @@ impl FuncBuilder<'_> {
         self.place_for_symbol(target, symbol)
     }
 
-    /// Where a *named* place writes, given the symbol it names.
-    ///
-    /// Split from [`Self::place_of`] because a shorthand in an assignment
-    /// pattern has the right node and the wrong symbol on it: `({ x } = p)` is
-    /// one node whose symbol is the **property's**, and the variable's comes
-    /// from [`Self::shorthand_value_symbol`]. Both paths answer "where does
-    /// this name write" and there is one derivation of it.
     /// A binding no assignment may change: a `const` or `using` declaration, or
     /// the name a function or class *expression* gives itself -- a binding only
     /// its own body sees, and immutable there.

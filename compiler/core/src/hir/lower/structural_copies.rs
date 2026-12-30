@@ -364,12 +364,7 @@ fn has_a_union_without_representation(probe: &FuncBuilder, implementation: NodeI
 /// by the calls `record_call` planned. By identity: a module exports the
 /// symbol naming it (the export table holds every form -- a modifier, `export
 /// { }`, `export default`, `export =`; a constructor is named by its class), or,
-/// for a function, an identifier denoting it is not a call's callee. A
-/// shorthand `{ size }` carries the property's own symbol, and the value it
-/// reads is resolved by name in scope (`shorthand_value_symbol`), which the
-/// snapshot does not record: any shorthand spelling the name counts as a
-/// reach, which can keep a declaration nothing needs but never drops one
-/// something does.
+/// for a function, a reference other than a call's callee.
 fn reached_beyond_its_calls(probe: &FuncBuilder, declaration: NodeId) -> bool {
     let constructor = probe.kind_of(declaration) == Some(syntax::CONSTRUCTOR);
     let mut owner = declaration;
@@ -402,7 +397,6 @@ fn reached_beyond_its_calls(probe: &FuncBuilder, declaration: NodeId) -> bool {
     if constructor {
         return false;
     }
-    let spelled = probe.node(name).text.clone();
     // Its overload signatures name it too, and are not uses.
     let names: Vec<NodeId> = probe
         .snapshot
@@ -421,10 +415,6 @@ fn reached_beyond_its_calls(probe: &FuncBuilder, declaration: NodeId) -> bool {
             return false;
         };
         match probe.kind_of(at) {
-            Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => probe
-                .children(at)
-                .first()
-                .is_some_and(|key| spelled.is_some() && probe.node(*key).text == spelled),
             Some(syntax::IDENTIFIER) if at != name && !names.contains(&at) => {
                 probe.node(at).symbol.map(|it| probe.denoted_symbol(it)) == Some(symbol)
                     && !probe.node(at).parent.is_some_and(|parent| {

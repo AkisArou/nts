@@ -687,6 +687,7 @@ impl FuncBuilder<'_> {
         if self.lower_function_reference_effects(operand)?
             || self.lower_discarded_bind(operand)?
             || self.evaluate_a_class_initializer(Some(operand))?
+            || self.lower_discarded_identifier(operand)?
             || self.lower_discarded_object_literal(operand)?
         {
             return Ok(());

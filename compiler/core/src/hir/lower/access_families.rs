@@ -2054,25 +2054,10 @@ impl<'a, 's> OwnDataSuppliers<'a, 's> {
         Some(())
     }
 
-    /// A shorthand name is captured as a property symbol as well as being a
-    /// value read. Until it has a value-reference index, exclude spelling
-    /// matches. Direct eval can access bindings without a symbol use, and
-    /// a private method's arguments object also holds its record arguments.
+    /// Exclude shorthand fields this flow does not project, and hidden uses
+    /// through direct eval or a private method's arguments object.
     fn no_hidden_uses(&self) -> Option<()> {
         let probe = self.probe;
-        let names: FxHashSet<_> = self
-            .bindings
-            .iter()
-            .filter_map(|&symbol| {
-                let declaration = *probe
-                    .snapshot
-                    .symbols
-                    .get(symbol.0 as usize)?
-                    .declarations
-                    .first()?;
-                probe.literal_name(probe.name_node(declaration)?)
-            })
-            .collect();
         let mut pending = vec![self.class];
         while let Some(at) = pending.pop() {
             match probe.kind_of(at) {
@@ -2105,8 +2090,8 @@ impl<'a, 's> OwnDataSuppliers<'a, 's> {
                 Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
                     if probe
                         .name_node(at)
-                        .and_then(|name| probe.literal_name(name))
-                        .is_some_and(|name| names.contains(&name)) =>
+                        .and_then(|name| probe.node(name).symbol)
+                        .is_some_and(|symbol| self.bindings.contains(&symbol)) =>
                 {
                     return None;
                 }

@@ -1490,10 +1490,7 @@ impl FuncBuilder<'_> {
                     self.names_written_by(child, into);
                 }
             }
-            // A property or element target is storage that outlives the loop on
-            // its own, and a shorthand property carries the *property's* symbol
-            // rather than the variable's -- which `assign_pattern` resolves by
-            // name and this does not have to.
+            // The name child of a shorthand is the binding it writes.
             _ => {
                 for child in self.children(target) {
                     if self.kind_of(child) == Some(syntax::IDENTIFIER) {

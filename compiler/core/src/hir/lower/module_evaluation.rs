@@ -92,7 +92,11 @@ fn module_root(probe: &FuncBuilder, id: NodeId) -> ModuleRoot {
         Some(syntax::VARIABLE_STATEMENT) => ModuleRoot::Binding,
         Some(syntax::CLASS_DECLARATION) => ModuleRoot::Class,
         Some(syntax::EXPORT_ASSIGNMENT) => match probe.child_slots::<3>(id) {
-            Some([_, _, Some(value)]) if static_default_export(probe, value) => ModuleRoot::Linked,
+            Some([_, _, Some(value)])
+                if probe.cannot_have_effects(probe.through_assertions(value)) =>
+            {
+                ModuleRoot::Linked
+            }
             Some([_, _, Some(value)]) => ModuleRoot::DefaultExport(value),
             _ => ModuleRoot::Unclaimed,
         },
@@ -114,18 +118,6 @@ fn module_root(probe: &FuncBuilder, id: NodeId) -> ModuleRoot {
         ) => ModuleRoot::Statement,
         _ => ModuleRoot::Unclaimed,
     }
-}
-
-/// A name or an aggregate of shorthand names needs no expression lowering
-/// beyond the linker's existing default-export handling.
-fn static_default_export(probe: &FuncBuilder, value: NodeId) -> bool {
-    let value = probe.through_assertions(value);
-    probe.cannot_have_effects(value)
-        || (probe.kind_of(value) == Some(syntax::OBJECT_LITERAL_EXPRESSION)
-            && probe.children(value).into_iter().all(|member| {
-                probe.kind_of(member) == Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
-                    && matches!(probe.children(member).as_slice(), [_])
-            }))
 }
 
 pub(super) fn module_root_runs(probe: &FuncBuilder, id: NodeId) -> bool {
