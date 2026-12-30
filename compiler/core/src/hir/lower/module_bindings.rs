@@ -856,13 +856,33 @@ fn add_assigned_flags(probe: &FuncBuilder, scope: &mut ModuleScope) {
         .filter_map(|(symbol, name)| {
             let global = *scope.variables.get(&symbol)?;
             let flagged = probe.assignment_state(name, &scope.types[global as usize])?;
-            probe
-                .read_unassigned_anywhere(symbol)
-                .then_some((symbol, name, global, flagged))
+            Some((symbol, name, global, flagged))
         })
         .collect();
+    if unassigned.is_empty() {
+        return;
+    }
+
+    // Imports read the declaration's slot under their own symbols.
+    let mut aliases = FxHashMap::<SymbolId, Vec<SymbolId>>::default();
+    for (index, record) in (0..=u32::MAX).zip(&probe.snapshot.symbols) {
+        if record.aliased.is_some() {
+            let alias = SymbolId(index);
+            aliases
+                .entry(probe.denoted_symbol(alias))
+                .or_default()
+                .push(alias);
+        }
+    }
+
     unassigned.sort_unstable_by_key(|(symbol, ..)| *symbol);
     for (symbol, name, global, flagged) in unassigned {
+        let aliases = aliases
+            .get(&SymbolId(symbol))
+            .map_or(&[][..], Vec::as_slice);
+        if !probe.read_unassigned_anywhere(symbol, aliases) {
+            continue;
+        }
         let flag = flagged.then(|| add_flag(probe, scope, symbol, name, "assigned"));
         scope.unassigned.insert(global, Unassigned { flag });
     }

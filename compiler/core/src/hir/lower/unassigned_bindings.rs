@@ -1,6 +1,6 @@
 //! Lower reads of bindings whose first store may not have run.
 
-use super::{Branch, Diagnostic, FuncBuilder, HirType, NodeId, OpKind, ValueId, syntax};
+use super::{Branch, Diagnostic, FuncBuilder, HirType, NodeId, OpKind, SymbolId, ValueId, syntax};
 
 #[derive(Clone, Copy)]
 enum AssignedFlag {
@@ -79,13 +79,26 @@ impl FuncBuilder<'_> {
         !self.module.unassigned.is_empty() || self.initialization.has_unassigned_cells()
     }
 
+    /// Whether evaluation needs only the expression's effects.
     pub(super) fn discards_result(&self, mut at: NodeId) -> bool {
         while let Some(parent) = self.syntactic_parent(at) {
             match self.kind_of(parent) {
-                Some(syntax::PARENTHESIZED_EXPRESSION) => at = parent,
+                Some(syntax::PARENTHESIZED_EXPRESSION) => {}
                 Some(syntax::EXPRESSION_STATEMENT | syntax::VOID_EXPRESSION) => return true,
+                Some(syntax::BINARY_EXPRESSION) => {
+                    let [left, operator, _] = self.children(parent)[..] else {
+                        return false;
+                    };
+                    if self.kind_of(operator) != Some(syntax::COMMA_TOKEN) {
+                        return false;
+                    }
+                    if at == left {
+                        return true;
+                    }
+                }
                 _ => return false,
             }
+            at = parent;
         }
         false
     }
@@ -240,27 +253,36 @@ impl FuncBuilder<'_> {
 
     /// Whether some read of the module binding `symbol` can find it before
     /// anything stored it, as [`Self::unassigned_read`] asks of one read.
-    pub(super) fn read_unassigned_anywhere(&self, symbol: u32) -> bool {
-        self.snapshot
-            .mentions_of(nts_semantic_schema::SymbolId(symbol))
-            .iter()
+    pub(super) fn read_unassigned_anywhere(&self, symbol: u32, aliases: &[SymbolId]) -> bool {
+        std::iter::once(SymbolId(symbol))
+            .chain(aliases.iter().copied())
+            .flat_map(|name| self.snapshot.mentions_of(name))
             .any(|&at| {
                 super::reads_a_name(self, at)
                     && self.assigned_value(at).is_none()
                     && !self.declares_its_name(at)
                     && self.initialization.may_read_unassigned(at, symbol)
+                    && !self.discards_result(at)
+                    && super::initialization::runtime_reference(self, at)
                     && !self.stored_before(at, symbol)
             })
     }
 
     /// Whether `at` is the name a declaration declares, rather than a read.
     pub(super) fn declares_its_name(&self, at: NodeId) -> bool {
-        self.node(at).parent.is_some_and(|parent| {
-            matches!(
-                self.kind_of(parent),
-                Some(syntax::VARIABLE_DECLARATION | syntax::BINDING_ELEMENT)
-            ) && self.children(parent).first() == Some(&at)
-        })
+        self.syntactic_parent(at)
+            .is_some_and(|parent| match self.kind_of(parent) {
+                Some(syntax::VARIABLE_DECLARATION | syntax::BINDING_ELEMENT) => {
+                    self.children(parent).first() == Some(&at)
+                }
+                Some(
+                    syntax::IMPORT_CLAUSE
+                    | syntax::IMPORT_SPECIFIER
+                    | syntax::NAMESPACE_IMPORT
+                    | syntax::EXPORT_SPECIFIER,
+                ) => true,
+                _ => false,
+            })
     }
 
     /// Whether a statement stores the binding `symbol` on every path
@@ -313,6 +335,11 @@ impl FuncBuilder<'_> {
         unassigned: UnassignedRead,
         read: ValueId,
     ) -> Result<ValueId, Diagnostic> {
+        // The slot read is dead. Lexical initialization has already been
+        // checked independently by the caller.
+        if self.discards_result(id) {
+            return Ok(read);
+        }
         let ty = &self.values[read.0 as usize].ty;
         let number = matches!(ty, HirType::Float { .. } | HirType::Int { .. });
         let use_ = super::claimed_reads::use_of(self, id);

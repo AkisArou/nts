@@ -131,6 +131,9 @@ impl FuncBuilder<'_> {
     /// Numeric and other narrow cells have no representation for var's entry
     /// value. This is an unsupported transport, never a lexical `ReferenceError`.
     pub(super) fn check_var_ready(&mut self, at: NodeId, symbol: u32, cell: ValueId) {
+        if self.discards_result(at) {
+            return;
+        }
         let origin = self.origin(at);
         let ready = self.push(
             OpKind::FieldGet {
@@ -812,6 +815,7 @@ fn analyze_cell_assignments(
                 || !runtime_reference(probe, at)
                 || probe.assigned_value(at).is_some()
                 || probe.declares_its_name(at)
+                || probe.discards_result(at)
                 || probe.stored_before(at, symbol)
             {
                 continue;
