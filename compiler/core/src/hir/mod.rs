@@ -8544,8 +8544,9 @@ struct Cuts {
     /// A global that loses its assignment: which one, why, and where the
     /// assignment was written.
     globals: Vec<(u32, Doom, nts_semantic_schema::Origin)>,
-    /// A statement whose value nothing stores: why, and where.
-    statements: Vec<(Doom, nts_semantic_schema::Origin)>,
+    /// A statement whose value nothing stores: why, which additional call was
+    /// removed, and where.
+    statements: Vec<(Doom, Option<String>, nts_semantic_schema::Origin)>,
 }
 
 fn cuts_to_report(func: &Func, doomed: &rustc_hash::FxHashMap<ValueId, Doom>) -> Cuts {
@@ -8639,7 +8640,7 @@ fn cuts_to_report(func: &Func, doomed: &rustc_hash::FxHashMap<ValueId, Doom>) ->
             }
         }
     }
-    let mut dropped: Vec<(Doom, nts_semantic_schema::Origin)> = Vec::new();
+    let mut dropped = Vec::new();
     for block in &func.blocks {
         for value in &block.ops {
             let Some(cause) = doomed.get(value) else {
@@ -8648,8 +8649,18 @@ fn cuts_to_report(func: &Func, doomed: &rustc_hash::FxHashMap<ValueId, Doom>) ->
             if covered.contains(value) || inner.contains(value) {
                 continue;
             }
-            if matches!(func.values[value.0 as usize].kind, OpKind::Call { .. }) {
-                dropped.push((cause.clone(), func.values[value.0 as usize].origin.clone()));
+            let op = &func.values[value.0 as usize];
+            if let OpKind::Call { callee, .. } = &op.kind {
+                let additional_call = match callee {
+                    // A refused argument can doom a call long before the
+                    // callee itself loses a body. The argument's refusal
+                    // alone does not say which call was removed.
+                    Callee::Direct(name) if !matches!(cause, Doom::Calls(root) if root == name) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+                dropped.push((cause.clone(), additional_call, op.origin.clone()));
             }
         }
     }
@@ -8773,13 +8784,16 @@ fn excise_from_initializer(
         ));
     }
 
-    for (cause, origin) in cuts.statements {
+    for (cause, additional_call, origin) in cuts.statements {
+        let additional_call = additional_call
+            .map(|name| format!(". The cut includes calls to `{name}`."))
+            .unwrap_or_default();
         lowered.cut_module_evaluation(nts_diagnostics::Diagnostic::error(
             "NTS1003",
             format!(
                 "this module-scope statement was dropped because it {}; the rest of the \
                  module's evaluation still runs, so the program this builds does less than \
-                 its source says",
+                 its source says{additional_call}",
                 cause.because()
             ),
             origin.location,

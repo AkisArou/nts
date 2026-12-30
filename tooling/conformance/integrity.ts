@@ -406,6 +406,7 @@ export function readCascades(text) {
   const initializers: { global: string; cause: string; site?: SourceSite }[] = [];
   const initializerReads: { global: string; read: string; site?: SourceSite }[] = [];
   const statementReads: { read: string; site?: SourceSite }[] = [];
+  const statementCallees: string[] = [];
   for (const [, file, line, col, body] of text.matchAll(/^[ \t]*(?:--[ \t]+)?(?:(.+?):(\d+):(\d+):? )?NTS1003 (.*)$/gm)) {
     if (body === undefined) continue;
     const site = file === undefined ? undefined : { file, line: Number(line), col: Number(col) };
@@ -421,6 +422,10 @@ export function readCascades(text) {
     // names the binding rather than the call it is cutting.
     const statement = /^this module-scope statement was dropped because it reads `([^`]+)`/.exec(body);
     if (statement) statementReads.push({ read: statement[1]!, site });
+    if (body.startsWith("this module-scope statement was dropped because it ")) {
+      const removed = /\. The cut includes calls to `([^`]+)`\.$/.exec(body);
+      if (removed) statementCallees.push(removed[1]!);
+    }
   }
   // A skipped module-scope statement that leaves a global unwritten says so
   // (1c12d40c9): `NTS1005 this statement, which module evaluation therefore
@@ -429,7 +434,7 @@ export function readCascades(text) {
   // Every name in the clause: `leaving `a`, `b` unwritten and `c` as it was`
   // -- the last for a binding the statement would have reassigned.
   const unwritten = [...text.matchAll(/NTS1005 this statement, which module evaluation therefore skips, leaving ([^;]+);/g)].flatMap(([, clause]) => [...clause.matchAll(/`([^`]+)`/g)].map(([, global]) => global));
-  return { calls, reads, initializers, statements, initializerReads, statementReads, unwritten };
+  return { calls, reads, initializers, statements, initializerReads, statementReads, statementCallees, unwritten };
 }
 
 /**
@@ -1013,7 +1018,10 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
 
   // A refused `module#init` is itself the report for every call it held:
   // `runtime/node/console`'s reads an uncompiled `stdout`, and all of it goes.
-  const reported = new Set([...cascades.initializers, ...cascades.statements].map((c) => c.cause));
+  const reported = new Set([
+    ...[...cascades.initializers, ...cascades.statements].map((c) => c.cause),
+    ...cascades.statementCallees,
+  ]);
   for (const { text } of statementCuts) {
     const calls = text.match(/\. The cut includes calls to (.+)\.$/)?.[1] ?? "";
     for (const [, callee] of calls.matchAll(/`([^`]+)`/g)) reported.add(callee);
@@ -1196,6 +1204,12 @@ function selfTest() {
   const namedCut = "  -- /project/main.ts:11:23 NTS1003 this module-scope statement was dropped because it calls `total`, which was refused above\n";
   const genericNamed = judge({ ...clean, prepared: `${gone(cut)}\n${namedCut}  -- /project/main.ts:11:23 ${declarationCut}\n`, refusals: "total\tsomething\n" });
   if (genericNamed.violations?.length !== 1 || genericNamed.violations[0].subject !== "a statement calling total") return `a named statement cut was counted twice: ${JSON.stringify(genericNamed)}`;
+  const cutForArgument = judge({
+    ...clean,
+    prepared: `${gone(cut)}\n  -- /project/main.ts:11:23 NTS1003 this module-scope statement was dropped because it calls \`factory\`, which was refused above; the rest still runs. The cut includes calls to \`total\`.\n`,
+    refusals: "factory\tx\ntotal\tx\n",
+  });
+  if (cutForArgument.violations?.length !== 1 || cutForArgument.violations[0].subject !== "a statement calling factory") return `a removed call was not accounted for by its argument's refusal: ${JSON.stringify(cutForArgument)}`;
   for (const extension of ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"]) {
     if (readStatementCuts(`  -- /project/main.${extension}:12:1 ${declarationCut}\n`).length !== 1) return `a ${extension} statement cut was lost`;
   }
