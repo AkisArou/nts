@@ -51,6 +51,8 @@
 //!   ([`Observers`]): the layout keeps neither, and keeping them where they
 //!   are observable is the rest of the design (#650, part 5).
 
+mod untyped;
+
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::{
     MemberKind, NodeId, NodeKind, Origin, PropertyKey, SemanticSnapshot, SymbolId, TypeId,
@@ -92,11 +94,8 @@ pub(super) struct TypedParse {
     pub target: TypeId,
 }
 
-/// Whether `id` is `JSON.parse(text) as T` (or `<T>JSON.parse(text)`) with
-/// `T` a plain object type: the one answer every reader of this boundary
-/// takes. A `JSON` the program declares is its own, and a reviver, a second
-/// argument or a text that may not be a string is not this boundary.
-pub(super) fn typed_parse(probe: &FuncBuilder<'_>, id: NodeId) -> Option<TypedParse> {
+/// The parse immediately inside an assertion, if it is the standard JSON call.
+pub(super) fn parse_assertion(probe: &FuncBuilder<'_>, id: NodeId) -> Option<NodeId> {
     let operand_at = match probe.kind_of(id)? {
         syntax::AS_EXPRESSION => 0,
         syntax::TYPE_ASSERTION_EXPRESSION => 1,
@@ -104,11 +103,19 @@ pub(super) fn typed_parse(probe: &FuncBuilder<'_>, id: NodeId) -> Option<TypedPa
     };
     let call = probe.through_parentheses(*probe.children(id).get(operand_at)?);
     let callee = probe.call_site(call)?.callee;
-    let (global, member) = probe.builtin_global_member(callee)?;
-    if global.name != "JSON" || member != "parse" {
-        return None;
-    }
-    let [text] = probe.arguments_of(call).as_slice().try_into().ok()?;
+    probe.is_json_parse(callee).then_some(call)
+}
+
+/// The asserted plain object type a reader can construct directly, from a
+/// known string and without a callable reviver.
+pub(super) fn typed_parse(probe: &FuncBuilder<'_>, id: NodeId) -> Option<TypedParse> {
+    let call = parse_assertion(probe, id)?;
+    let arguments = probe.arguments_of(call);
+    let text = match arguments.as_slice() {
+        [text] => *text,
+        [text, reviver] if probe.is_a_written_absence(*reviver) => *text,
+        _ => return None,
+    };
     let text_ty = *probe.snapshot.node_types.get(&text)?;
     if probe.represent(text_ty) != Some(STRING) || super::admits_absence(probe.snapshot, text_ty) {
         return None;
@@ -214,8 +221,28 @@ pub(super) struct Reader {
 
 #[derive(Debug, Clone)]
 enum Shape {
-    Object { ty: TypeId, members: Vec<Member> },
-    Array { element: Slot, have: HirType },
+    Object {
+        ty: TypeId,
+        members: Vec<Member>,
+    },
+    Array {
+        element: Slot,
+        have: HirType,
+    },
+    /// A reader of values whose type the program does not name ([`untyped`]).
+    Untyped,
+}
+
+/// A reader's parameter.
+fn json_param(name: &str, ty: &HirType, origin: &Origin) -> Param {
+    Param {
+        name: name.to_owned(),
+        shape: ParamShape::Ordinary,
+        ty: ty.clone(),
+        origin: origin.clone(),
+        known: Facts::TOP,
+        written: None,
+    }
 }
 
 /// What a reader reads from: the text, its tape, the entry, and the cell a
@@ -770,27 +797,10 @@ impl FuncBuilder<'_> {
                 ),
             ));
         }
-        let text = self.lower_expression(parse.text)?;
-        let text = self.coerce(text, &STRING, parse.text)?;
+        let argument = self.lower_expression(parse.text)?;
+        let text = self.coerce(argument, &STRING, parse.text)?;
+        let tape = self.json_scanned(id, text)?;
         let origin = self.origin(id);
-        let tape_ty = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
-        let tape = self.runtime_call("nts_json_tape", vec![text], tape_ty, origin.clone());
-        let status = self.tape_at(tape, 0.0, &origin);
-        let valid = self.read_is(status, 1.0, &origin);
-        let (invalid, scanned) = (self.new_block(), self.new_block());
-        self.read_branch(valid, scanned, invalid);
-
-        // Not JSON: V8's message for its first error.
-        self.switch_to(invalid);
-        let message = self.runtime_call(
-            "nts_json_syntax_message",
-            vec![text, tape],
-            STRING,
-            origin.clone(),
-        );
-        self.throw_provided_error_text(id, "SyntaxError", message)?;
-
-        self.switch_to(scanned);
         let one = self.read_number(1.0, &origin);
         let failure = self.push(
             OpKind::ArrayNew {
@@ -847,6 +857,29 @@ impl FuncBuilder<'_> {
 
         self.switch_to(matched);
         Ok(read)
+    }
+
+    /// The validated tape of the string `JSON.parse` reads.
+    fn json_scanned(&mut self, id: NodeId, text: ValueId) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let tape_ty = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
+        let tape = self.runtime_call("nts_json_tape", vec![text], tape_ty, origin.clone());
+        let status = self.tape_at(tape, 0.0, &origin);
+        let valid = self.read_is(status, 1.0, &origin);
+        let (invalid, scanned) = (self.new_block(), self.new_block());
+        self.read_branch(valid, scanned, invalid);
+
+        // Not JSON: V8's message for its first error.
+        self.switch_to(invalid);
+        let message = self.runtime_call(
+            "nts_json_syntax_message",
+            vec![text, tape],
+            STRING,
+            origin.clone(),
+        );
+        self.throw_provided_error_text(id, "SyntaxError", message)?;
+        self.switch_to(scanned);
+        Ok(tape)
     }
 
     /// The reader of an object of plain type `ty`, planned and named, with
@@ -1096,7 +1129,11 @@ impl FuncBuilder<'_> {
     /// with the mismatch's message in `failure[0]`.
     fn lower_json_reader(&mut self, reader: &Reader) -> super::Func {
         let origin = self.origin(reader.site);
+        if matches!(reader.shape, Shape::Untyped) {
+            return self.lower_untyped_reader(reader);
+        }
         let returns = match &reader.shape {
+            Shape::Untyped => HirType::Erased,
             Shape::Object { ty, .. } => HirType::Managed(ManagedType::Object(*ty)),
             Shape::Array { have, .. } => {
                 HirType::Managed(ManagedType::Array(Box::new(have.clone())))
@@ -1104,19 +1141,11 @@ impl FuncBuilder<'_> {
         };
         let tape_ty = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
         let failure_ty = HirType::Managed(ManagedType::Array(Box::new(STRING)));
-        let param = |name: &str, ty: &HirType| Param {
-            name: name.to_owned(),
-            shape: ParamShape::Ordinary,
-            ty: ty.clone(),
-            origin: origin.clone(),
-            known: Facts::TOP,
-            written: None,
-        };
         let params = vec![
-            param("text", &STRING),
-            param("tape", &tape_ty),
-            param("at", &HirType::NUMBER),
-            param("failure", &failure_ty),
+            json_param("text", &STRING, &origin),
+            json_param("tape", &tape_ty, &origin),
+            json_param("at", &HirType::NUMBER, &origin),
+            json_param("failure", &failure_ty, &origin),
         ];
         let text = self.push(OpKind::Param(0), STRING, origin.clone());
         let tape = self.push(OpKind::Param(1), tape_ty, origin.clone());
@@ -1133,6 +1162,7 @@ impl FuncBuilder<'_> {
             Shape::Object { ty, members } => {
                 self.read_object_body(context, at, *ty, members, &origin)
             }
+            Shape::Untyped => returns_null,
             Shape::Array { element, have } => {
                 self.read_array_body(context, at, element, have, &returns, &origin)
             }

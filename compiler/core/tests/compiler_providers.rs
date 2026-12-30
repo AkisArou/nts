@@ -218,7 +218,7 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
                 "Symbol.for(\"x\")"
             },
         ),
-        "JSON" => method("JSON", member, "{ a: 1 }"),
+        "JSON" => method("JSON", member, if member == "parse" { "\"42\"" } else { "{ a: 1 }" }),
         "Error" => method("Error", member, "new Error(\"x\")"),
         "console" => format!("console.{member}(\"x\"); return 1;"),
         "Object" if member == "assign" => {

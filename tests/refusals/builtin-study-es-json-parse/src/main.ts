@@ -1,4 +1,4 @@
-// expect: NTS1100 `JSON.parse`
+// expect: lowers
 //
 // Builtins study probe es-json-parse. The unchanged input is original.ts; it is
 // outside this project's include so its module-scope main() does not create a cut.

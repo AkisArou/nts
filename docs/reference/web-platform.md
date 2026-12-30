@@ -49,8 +49,7 @@ codecs, provider primitives, internal errors) is not a web global.
 `JSON.stringify` (with its replacer and `space`), `JSON.rawJSON` and
 `JSON.isRawJSON` over an erased JSON value graph, and is the oracle for the
 parsers the compiler generates ([JSON](../foundations/json.md)). It is decided
-to move to `runtime/ecmascript`, and to serve an untyped `JSON.parse` until the
-compiler parses untyped JSON itself, then to stay as the test oracle
+to move to `runtime/ecmascript` and to stay there as the test oracle
 ([JSON](../foundations/json.md#decisions)).
 
 `URL` is not here yet: the WHATWG URL implementation is `runtime/node/url`, and

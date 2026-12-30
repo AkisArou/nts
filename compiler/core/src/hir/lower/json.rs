@@ -426,6 +426,21 @@ impl FuncBuilder<'_> {
             .is_some_and(|(global, member)| global.name == "JSON" && member == "stringify")
     }
 
+    pub(super) fn lower_json_call(
+        &mut self,
+        id: NodeId,
+        callee: NodeId,
+        arguments: &[NodeId],
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        if self.is_json_stringify(callee) {
+            Some(self.lower_json_stringify(id, arguments))
+        } else if self.is_json_parse(callee) {
+            Some(self.lower_untyped_json_parse(id, arguments))
+        } else {
+            None
+        }
+    }
+
     /// `JSON.stringify(value)`: the value's writer, appending onto `""`, and
     /// the text opened up where the call gives an indent.
     pub(super) fn lower_json_stringify(

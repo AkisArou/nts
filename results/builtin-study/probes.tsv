@@ -11,7 +11,7 @@ builtin-study-es-eval	control	subject	refuses	NTS1101
 builtin-study-es-globalthis	control	subject	refuses	NTS1100
 builtin-study-es-intl-datetime	control	subject	refuses	NTS1001
 builtin-study-es-intl-number	control	subject	refuses	NTS1001
-builtin-study-es-json-parse	control	subject	refuses	NTS1100
+builtin-study-es-json-parse	control	subject	lowers	
 builtin-study-es-json-stringify	control	subject	lowers	
 builtin-study-es-localecompare	control	subject	refuses	NTS1001
 builtin-study-es-math-misc	control	subject	lowers	

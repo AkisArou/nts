@@ -1,0 +1,9 @@
+ideal 129
+allocated 63
+because work takes the same six paths on each call: three complete scans and
+because reads, and three syntax errors at the final object delimiter. A valid
+because scan constructs the dictionary, array, and nested values. An invalid
+because scan constructs its tape and error, and leaves before building values.
+because The harness checks that both paths return their owned state after the
+because catch or normal exit, as well as the steady-state allocations and
+because reference operations in the current parser and reader.

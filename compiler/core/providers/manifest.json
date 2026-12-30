@@ -281,8 +281,9 @@
       },
       "es:JSON": {
         "compiler": true,
-        "limits": "Compiler-generated stringify for representable typed or erased values; parse has no compiler provider yet.",
+        "limits": "Compiler-generated stringify for representable typed or erased values; parse at a type the program names, or at unknown.",
         "members": [
+          "parse",
           "stringify"
         ],
         "uses": []

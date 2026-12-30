@@ -203,9 +203,9 @@ const ROOTS: &[Root] = &[
         global: "JSON",
         library: "es",
         uses: &[],
-        statics: &["stringify"],
+        statics: &["parse", "stringify"],
         instances: &[],
-        limits: "Compiler-generated stringify for representable typed or erased values; parse has no compiler provider yet.",
+        limits: "Compiler-generated stringify for representable typed or erased values; parse at a type the program names, or at unknown.",
     },
     Root {
         global: "Map",
@@ -724,7 +724,7 @@ mod tests {
             .iter()
             .find(|row| row.global == "JSON")
             .expect("JSON entry");
-        assert_eq!(json.members, ["stringify"]);
+        assert_eq!(json.members, ["parse", "stringify"]);
         for &name in builtin::TYPED_ARRAYS {
             assert!(builtin::typed_array_element(name).is_some());
             assert!(providers.iter().any(|row| row.global == name));

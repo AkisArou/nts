@@ -509,8 +509,9 @@ tag and an 8-byte payload holding a double, a boolean or a reference.
 - **A member read on an erased value by a key known only at run time** is
   refused today. It is decided to go through a table of member names per type,
   found through the value's run-time descriptor, while typed code stays direct
-  ([types](../language/types.md#decisions)). Untyped JSON needs a new
-  representation for it, designed with JSON.
+  ([types](../language/types.md#decisions)). Dictionaries already answer a
+  computed key through their table, including those produced by the untyped
+  [JSON reader](json.md).
 
 ## Objects at an exported boundary
 

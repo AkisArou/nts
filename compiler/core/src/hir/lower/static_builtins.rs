@@ -445,8 +445,8 @@ impl FuncBuilder<'_> {
         if let Some(to_stderr) = self.console_method(callee) {
             return Some(self.lower_console(id, arguments, to_stderr));
         }
-        if self.is_json_stringify(callee) {
-            return Some(self.lower_json_stringify(id, arguments));
+        if let Some(answer) = self.lower_json_call(id, callee, arguments) {
+            return Some(answer);
         }
         if let Some((intrinsic, builtin)) = self.intrinsic_of(callee) {
             return Some(self.lower_intrinsic(id, intrinsic, builtin, arguments));

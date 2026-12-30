@@ -933,6 +933,16 @@ impl FuncBuilder<'_> {
         if let Some(parse) = super::json_parse::typed_parse(self, id) {
             return self.lower_typed_json_parse(id, parse);
         }
+        if matches!(
+            self.type_of(id),
+            Some(HirType::Managed(ManagedType::Object(_)))
+        ) && super::json_parse::parse_assertion(self, id).is_some()
+        {
+            return Err(self.unsupported(
+                id,
+                "a parsed JSON object asserted to a layout the typed reader cannot construct",
+            ));
+        }
         let Some(inner) = self.children(id).first().copied() else {
             return Err(self.unsupported(id, "an assertion with no operand"));
         };

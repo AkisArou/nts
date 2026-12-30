@@ -113,10 +113,11 @@ exist.
   the JDK's correctly rounded `Double.parseDouble` otherwise.
 - **On Wasm,** the generated parser reads the text after one copy into a GC
   `i16` array (proposal W8, [JVM and Wasm](jvm-and-wasm.md)).
-- **An untyped `JSON.parse`** (`any`, `unknown`) is served by the TypeScript
-  parser below until the compiler has an untyped parser of its own, whose
-  representation for untyped values is still to be designed. It is not
-  provided yet (NTS1100).
+- **An untyped `JSON.parse`** (`any`, `unknown`) builds a tree from the same
+  tape (`hir/lower/json_parse/untyped.rs`): a dictionary for an object, an
+  array of erased values for an array, and the scalars as themselves. A heap
+  stack holds open containers, and the dictionary keeps JavaScript's key order. The program narrows the answer as it
+  does any `unknown`. A reviver is refused by name.
 
 `runtime/web-platform` holds a specification-exact JSON parser in TypeScript,
 which moves to `runtime/ecmascript` ([builtins](builtins.md#decisions)). A
@@ -133,10 +134,9 @@ generated parsers.
   or undeclared keys the program can observe is refused by name until those
   are kept (#1037, 11-26,
   [log](../records/notebooks/decisions-log.md#typed-jsonparse-on-c-and-llvm-11-26)).
-- The TypeScript JSON parser serves an untyped `JSON.parse` until the compiler
-  has its own untyped parser, and then becomes the test oracle (G9; 10-28,
+- An untyped `JSON.parse` is the compiler's own parser, and the TypeScript JSON
+  parser is the test oracle (G9; 10-28,
   [log](../records/notebooks/decisions-log.md#builtins-and-globals-10-28)).
-  Not built: no untyped `JSON.parse` is provided yet.
 
 ## Rows
 
