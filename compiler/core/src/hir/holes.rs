@@ -135,7 +135,11 @@ fn edges(terminator: &Terminator) -> Vec<Edge<'_>> {
 /// 2^32 - 1 written as one is 2^32, and is none.
 #[must_use]
 pub fn constant_length(func: &Func, id: ValueId) -> Option<u32> {
-    let op = func.value(id);
+    constant_length_op(func.value(id))
+}
+
+/// The constant length before its function body has finished lowering.
+pub(super) fn constant_length_op(op: &super::Op) -> Option<u32> {
     match op.kind {
         OpKind::ConstInt(n) => u32::try_from(n).ok(),
         OpKind::ConstFloat(mut n) => {

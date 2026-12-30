@@ -100,10 +100,75 @@ impl FuncBuilder<'_> {
         }
         // A typed array's `length` is a number's: nothing it drops is counted.
         let slots = Slots::of(&element).unwrap_or(Slots::Numbers);
+        let (array, slots) = if matches!(slots, Slots::Numbers | Slots::Booleans)
+            && self.grows_a_locally_allocated_array(array, value)
+        {
+            let with_holes = HirType::Managed(ManagedType::Array(Box::new(HirType::Erased)));
+            // A second view of this array gives the representation pass the
+            // requirement that its slots hold the holes this store leaves.
+            (self.coerce(array, &with_holes, id)?, Slots::Values)
+        } else {
+            (array, slots)
+        };
         let helper = array_helpers::helper(ArrayOp::SetLength, slots)
             .ok_or_else(|| self.unsupported(id, "a length written to this array"))?;
         self.runtime_call(helper, vec![array, value], HirType::Void, origin);
         Ok(())
+    }
+
+    /// A valid constant length larger than an allocation whose length has
+    /// not grown since it was allocated in this block. A module initializer
+    /// can reload such an allocation from the global it has just filled.
+    fn grows_a_locally_allocated_array(&self, array: ValueId, length: ValueId) -> bool {
+        let op = |value: ValueId| &self.values[value.0 as usize];
+        let constant = |value| crate::hir::holes::constant_length_op(op(value));
+        let Some(length) = constant(length).filter(|length| *length != 0) else {
+            return false;
+        };
+        let block = &self.blocks[self.current.0 as usize].ops;
+        let seed = match op(array).kind {
+            OpKind::GlobalGet(global) => {
+                let Some(read_at) = block.iter().position(|&id| id == array) else {
+                    return false;
+                };
+                let Some(seed) = block[..read_at]
+                    .iter()
+                    .rev()
+                    .find_map(|&id| match op(id).kind {
+                        OpKind::GlobalSet {
+                            global: held,
+                            value,
+                        } if held == global => Some(value),
+                        _ => None,
+                    })
+                else {
+                    return false;
+                };
+                seed
+            }
+            _ => array,
+        };
+        let OpKind::ArrayNew {
+            length: initial, ..
+        } = op(seed).kind
+        else {
+            return false;
+        };
+        let Some(initial) = constant(initial).filter(|&initial| length > initial) else {
+            return false;
+        };
+        let Some(initialized_at) = block.iter().position(|&id| id == seed) else {
+            return false;
+        };
+        block[initialized_at + 1..].iter().all(|&id| {
+            let kind = &op(id).kind;
+            match kind {
+                OpKind::ArraySet { index, .. } => {
+                    constant(*index).is_some_and(|index| index < initial)
+                }
+                _ => !crate::hir::bounds::may_move_a_length(kind),
+            }
+        })
     }
 
     /// `xs[i]`, as a read. Writes are handled by the assignment lowering.
