@@ -450,11 +450,9 @@ pub(super) fn transform_with_sites(
                 // carry identity, which `canonicalize_objects`' own comment records a wrong
                 // answer from (`new B() instanceof A` answering `true`).
                 //
-                // And the copy loses nothing by it. The layout's table holds its own resumption
-                // at the generator slot, which is what `generator_dispatch` reads -- the
-                // *ordinary* one, deliberately, because a frame that arrived from elsewhere has
-                // no raising entry to dispatch at (`610befc3c`). A raising resumption is reached
-                // by **name**, so it needs no slot and no table of its own.
+                // The ordinary copy contributes the layout. After splitting,
+                // fill_raising_resumptions adds any requested raising selector
+                // to that same layout.
                 //
                 // Keyed on the id rather than on the name's suffix, because that is the
                 // invariant being kept; `function_copies` puts the plain copy first, so the
@@ -488,6 +486,7 @@ pub(super) fn transform_with_sites(
     );
     answer_for_frames(program, &layouts);
     program.layouts.extend(layouts);
+    fill_raising_resumptions(program);
     refusals.extend(declare_resumptions(program));
     refusals
 }
@@ -529,6 +528,86 @@ fn answer_for_frames(program: &mut Program, frames: &[Layout]) {
             classes.extend(added);
             classes.sort_unstable_by_key(|class| class.0);
             classes.dedup();
+        }
+    }
+}
+
+/// Lowering names the raising entry before suspended layouts or the final
+/// set of dispatch selectors exist. Resolve it only if a surviving call uses it.
+pub(super) const RAISING_RESUME_PLACEHOLDER: u32 = u32::MAX;
+
+fn fill_raising_resumptions(program: &mut Program) {
+    let Some(ordinary_slot) = program.member_origins.generator_resume else {
+        return;
+    };
+    let requested: rustc_hash::FxHashSet<_> = program
+        .funcs
+        .iter()
+        .flat_map(|func| {
+            func.blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .map(|id| &func.values[id.0 as usize])
+        })
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee:
+                    super::Callee::Virtual {
+                        slot: RAISING_RESUME_PLACEHOLDER,
+                        declared,
+                    },
+                ..
+            } => Some(declared.clone()),
+            _ => None,
+        })
+        .collect();
+    if requested.is_empty() {
+        return;
+    }
+    let slot = program
+        .layouts
+        .iter()
+        .flat_map(|layout| layout.methods.keys().copied())
+        .chain(program.member_origins.dispatch.keys().copied())
+        .max()
+        .map_or(0, |last| last + 1);
+    let mut families = rustc_hash::FxHashSet::default();
+    for layout in &mut program.layouts {
+        let Some(ordinary) = layout.methods.get(&ordinary_slot) else {
+            continue;
+        };
+        let raising = format!("{ordinary}{}", super::lower::RAISING_SUFFIX);
+        if requested.contains(&raising) {
+            layout.methods.insert(slot, raising);
+            families.extend(layout.types.iter().copied());
+        }
+    }
+    let raising_bodies: rustc_hash::FxHashMap<_, _> = program
+        .generators
+        .iter()
+        .filter_map(|body| {
+            let name = body
+                .constructor
+                .strip_suffix(super::lower::RAISING_SUFFIX)?;
+            Some((resume_name(name), body.resume.clone()))
+        })
+        .collect();
+    for layout in &mut program.layouts {
+        if layout.base.is_some_and(|base| families.contains(&base))
+            && let Some(ordinary) = layout.methods.get(&ordinary_slot)
+        {
+            let raising = raising_bodies.get(ordinary).unwrap_or(ordinary).clone();
+            layout.methods.insert(slot, raising);
+        }
+    }
+    for op in program.funcs.iter_mut().flat_map(|func| &mut func.values) {
+        if let OpKind::Call {
+            callee: super::Callee::Virtual { slot: at, .. },
+            ..
+        } = &mut op.kind
+            && *at == RAISING_RESUME_PLACEHOLDER
+        {
+            *at = slot;
         }
     }
 }
@@ -579,53 +658,47 @@ fn declare_resumptions(program: &mut Program) -> Vec<Diagnostic> {
         else {
             continue;
         };
-        let Some(name) = layout.methods.values().next().cloned() else {
-            continue;
-        };
-        if program.funcs.iter().any(|func| func.name == name) {
-            continue;
+        for (&slot, name) in &layout.methods {
+            if program.funcs.iter().any(|func| func.name == *name) {
+                continue;
+            }
+            let Some(body) = program
+                .layouts
+                .iter()
+                .filter(|frame| frame.base == Some(declared))
+                .find_map(|frame| {
+                    let overrode = frame.methods.get(&slot)?;
+                    program.funcs.iter().find(|func| func.name == *overrode)
+                })
+            else {
+                uninhabited.push((name.clone(), kind));
+                continue;
+            };
+            declare.push(resumption_declaration(body, name, declared));
         }
-        // A frame that extends this layout, and the resumption it overrode
-        // with. Whichever the walk reaches first: they agree about the
-        // signature or nothing could dispatch through the slot.
-        let Some(body) = program
-            .layouts
-            .iter()
-            .filter(|frame| frame.base == Some(declared))
-            .find_map(|frame| {
-                let overrode = frame.methods.values().next()?;
-                program.funcs.iter().find(|func| func.name == *overrode)
-            })
-        else {
-            uninhabited.push((name, kind));
-            continue;
-        };
-        let mut shell = body.clone();
-        shell.name = name;
-        // The receiver is the abstract generator rather than any one frame,
-        // which is the whole of what makes this a declaration for the slot.
-        if let Some(receiver) = shell.params.first_mut() {
-            receiver.ty = HirType::Managed(ManagedType::Object(declared));
-        }
-        // A declaration is its signature. The parameters keep their value ops
-        // because those *are* the signature in this IR; everything the body
-        // computed goes, and the single block says so. Never reached: every
-        // receiver that exists is a frame whose override filled the slot.
-        shell.values.truncate(shell.params.len());
-        shell.blocks = vec![super::Block {
-            params: Vec::new(),
-            ops: Vec::new(),
-            terminator: Terminator::Unreachable,
-        }];
-        shell.exported = false;
-        shell.initializes_receiver = false;
-        shell.async_result = None;
-        shell.frame = None;
-        shell.abstract_declaration = true;
-        declare.push(shell);
     }
     program.funcs.extend(declare);
     refuse_uninhabited(program, &uninhabited)
+}
+
+fn resumption_declaration(body: &Func, name: &str, declared: super::TypeId) -> Func {
+    let mut shell = body.clone();
+    name.clone_into(&mut shell.name);
+    if let Some(receiver) = shell.params.first_mut() {
+        receiver.ty = HirType::Managed(ManagedType::Object(declared));
+    }
+    shell.values.truncate(shell.params.len());
+    shell.blocks = vec![super::Block {
+        params: Vec::new(),
+        ops: Vec::new(),
+        terminator: Terminator::Unreachable,
+    }];
+    shell.exported = false;
+    shell.initializes_receiver = false;
+    shell.async_result = None;
+    shell.frame = None;
+    shell.abstract_declaration = true;
+    shell
 }
 
 /// Refuse every function that steps a generator through an abstract generator

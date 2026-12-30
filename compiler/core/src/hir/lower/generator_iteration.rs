@@ -20,6 +20,18 @@ pub(super) struct GeneratorClose {
     pub raises: bool,
 }
 
+/// A suspended body may run cleanup code when closed.
+pub(super) fn generator_close_runs_code(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
+    let mut found = false;
+    walk(snapshot, node, &mut |child| {
+        found = found
+            || (kind_at(snapshot, child) == Some(syntax::TRY_STATEMENT)
+                && has_finally(snapshot, child)
+                && contains_kind(snapshot, child, syntax::YIELD_EXPRESSION));
+    });
+    found
+}
+
 /// The element type of an `IteratorResult<T, …>`, where this type is one.
 ///
 /// Recognised **by name**, deliberately, and the reason is the one
@@ -205,38 +217,14 @@ impl FuncBuilder<'_> {
             ..
         } = walk
         {
-            let (frame, resume, raises) = (*frame, resume.clone(), *raises);
-            // The frame is the state and the resumption is the step, so this is
-            // one call and no loads. It answers `done`; the element it left
-            // behind is read in the body, off the same frame.
-            let answered = self.push(
-                OpKind::Call {
-                    callee: resume,
-                    args: vec![frame],
-                    frame: None,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
-            // **A raising resumption records the `throw` and answers `done`**, so a step that
-            // does not test the flag reads the raise as the end of the sequence: the loop
-            // exits normally, the handler never runs, and the flag stays set for the next
-            // `nts_raising()` anywhere in the program to misread.
-            //
-            // Here rather than at the loop that calls this, because every walk's step comes
-            // through this function and the test belongs immediately after the call that may
-            // set the flag -- the same placement `test_for_a_raise` has after an ordinary
-            // call, and the same reason: between the call and anything that branches on its
-            // result.
-            if raises {
-                self.emit_the_raise_test(origin);
-            }
-            return Ok((frame, answered));
+            let answered = self.resume_generator(id, *frame, resume.clone(), *raises, origin)?;
+            return Ok((*frame, answered));
         }
         let Walk::Protocol {
             iterator,
             next,
             next_raises,
+            next_rest,
             result,
             done,
             ..
@@ -246,10 +234,14 @@ impl FuncBuilder<'_> {
         };
         let (iterator, next, result, done, raises) =
             (*iterator, next.clone(), result.clone(), *done, *next_raises);
+        let mut args = vec![iterator];
+        if let Some(rest) = next_rest {
+            args.push(self.array_from_values(id, Vec::new(), rest)?);
+        }
         let step = self.push(
             OpKind::Call {
                 callee: next,
-                args: vec![iterator],
+                args,
                 frame: None,
             },
             result,
@@ -267,6 +259,36 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         Ok((step, answered))
+    }
+
+    /// Resumption returns `done`. Check the raise before the caller can
+    /// inspect it or read the frame's yielded value.
+    fn resume_generator(
+        &mut self,
+        at: NodeId,
+        frame: ValueId,
+        resume: Callee,
+        raises: bool,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        let direct = matches!(resume, Callee::Direct(_));
+        let done = self.push(
+            OpKind::Call {
+                callee: resume,
+                args: vec![frame],
+                frame: None,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        if raises {
+            if direct {
+                self.emit_the_raise_test(origin);
+            } else {
+                self.implicit_raise_test(at, origin)?;
+            }
+        }
+        Ok(done)
     }
 
     /// Whether a type is a generator frame, and what it yields.
@@ -316,6 +338,15 @@ impl FuncBuilder<'_> {
         sequence: NodeId,
         value: ValueId,
     ) -> Result<Walk, Diagnostic> {
+        self.generator_resumption(sequence, value, true)
+    }
+
+    fn generator_resumption(
+        &mut self,
+        sequence: NodeId,
+        value: ValueId,
+        walking: bool,
+    ) -> Result<Walk, Diagnostic> {
         let HirType::Managed(ManagedType::Object(frame)) = self.values[value.0 as usize].ty else {
             unreachable!("the caller matched an object type");
         };
@@ -329,80 +360,31 @@ impl FuncBuilder<'_> {
             } if self.generator_calls.contains(&value) => Some(name.clone()),
             _ => None,
         };
-        // **Whether the resumption this names is a raising one**, through the one strip
-        // [`without_the_raising_suffix`] exists to be.
-        //
-        // The creating call carries `@raises` exactly where [`Self::raising_suffix_of`] put
-        // it: the generator function has a raising copy *and* this site is guarded or sits
-        // in a raising body. Creating a frame cannot itself raise -- the body has not run --
-        // so the suffix there is harmless, and it is also the only thing at this point that
-        // knows both of those facts. So the resumption inherits it, deliberately now rather
-        // than by accident, and the **step** is what tests the flag.
-        let raises = made_here
-            .as_deref()
-            .is_some_and(|name| !without_the_raising_suffix(name).1.is_empty());
-        // From the *type*, which is where the answer already is: a concrete
-        // frame names the abstract generator it extends, and that is either a
-        // `Generator<T, …>` or an `AsyncGenerator<T, …>`. Reading the loop's
-        // `await` keyword instead would be a second derivation of a fact the
-        // declaration settled, and the two would disagree exactly where it
-        // matters -- `for await` over a synchronous generator is legal.
-        let asynchronous = abstract_generator_kind(
-            self.snapshot,
-            self.generator_declared(frame).unwrap_or(frame),
-        ) == Some(GeneratorKind::Async);
-        let resume = match made_here {
-            // Made **here**, so the resumption is known and the call is direct.
-            //
-            // Not an optimisation applied afterwards. On ART there is no inline
-            // cache and no free monomorphic case -- a virtual call is 1.88x to
-            // 2.06x a field read whether one class implements it or three -- and
-            // this call is on the hot path of every element of every walk. The
-            // indirect form is for the case that cannot be answered statically,
-            // not a uniform replacement for this one.
-            Some(name) => Callee::Direct(crate::hir::suspend::resume_name(&name)),
-            // Arrived from somewhere else -- a parameter, a field, a call that
-            // returned one. The frame knows which body to resume even though
-            // this call site does not, so the slot the abstract generator
-            // declares answers it.
-            //
-            // **And that slot holds the ordinary resumption, so a guarded step through it
-            // cannot carry a `throw`.** The frame's body ends the program on an uncaught one
-            // where the handler here would have caught it:
-            // `outcomes/a-generator-passed-in-and-stepped-inside-a-try-ends-the-program`, the
-            // JVM lane's, whose `sumOf(upTo(limit))` crosses a parameter. Refused by name
-            // rather than left to end the program, which is the raising row's own rule where a
-            // raise cannot be carried.
-            //
-            // **A raising resume slot is the fix and is deliberately not built**, measured
-            // rather than argued: the slot would be a *fifth* uniform index -- a word per
-            // descriptor in every program, on `raising_call_slot`'s terms, and ungated for the
-            // same reason its doc gives (a syntactic probe cannot be sound here, because which
-            // bodies get copies is decided in `naming`, after this). And `runtime/node` makes
-            // **zero** indirect generator steps: `stream`, `fs`, `readline` and `util` emit no
-            // `call.virtual[..] Generator*#resume` and no `@raises__resume` at all. So the slot
-            // would be width paid for a dispatch the corpora never make, and the refusal costs
-            // them nothing. The JVM lane cleared the design and it is in the plan; what it
-            // waits on is a population that dispatches there.
-            None if !asynchronous && self.a_try_in_this_function_would_catch() => {
-                return Err(self.unsupported(
-                    sequence,
-                    "a `for...of` inside a `try` over a generator this site did not make -- it \
-                     arrived as a parameter, a field or another call's result, so the step \
-                     dispatches at the resumption slot, which holds the ordinary body, and a \
-                     `throw` from it would end the program rather than reach this handler",
-                ));
+        let declared = self.generator_declared(frame).unwrap_or(frame);
+        let asynchronous =
+            abstract_generator_kind(self.snapshot, declared) == Some(GeneratorKind::Async);
+        let (resume, raises) = if let Some(name) = made_here {
+            let raises = !without_the_raising_suffix(&name).1.is_empty();
+            (
+                Callee::Direct(crate::hir::suspend::resume_name(&name)),
+                raises,
+            )
+        } else {
+            let raises = !asynchronous
+                && (self.raises
+                    || self.a_try_in_this_function_would_catch()
+                    || self.a_walk_closed_from_here_runs_code()
+                    || self.async_body.is_some())
+                && self.generator_walk_raises(sequence, declared, walking)?;
+            let mut resume = self.generator_dispatch(sequence, declared)?;
+            if raises {
+                let Callee::Virtual { slot, declared } = &mut resume else {
+                    unreachable!("a generator dispatch has a frame slot");
+                };
+                *slot = crate::hir::suspend::RAISING_RESUME_PLACEHOLDER;
+                declared.push_str(super::RAISING_SUFFIX);
             }
-            None if !asynchronous && self.a_walk_closed_from_here_runs_code() => {
-                return Err(self.unsupported(
-                    sequence,
-                    "a `for...of` over a generator this site did not make, inside a walk whose \
-                     close runs code -- the step dispatches at the resumption slot, which holds \
-                     the ordinary body, and a `throw` from it would end the program without \
-                     closing the walk",
-                ));
-            }
-            None => self.generator_dispatch(sequence, frame)?,
+            (resume, raises)
         };
         let Some(layout) = self.generator_element(frame) else {
             return Err(self.unsupported(sequence, "a generator whose element was not reserved"));
@@ -432,6 +414,58 @@ impl FuncBuilder<'_> {
             raises,
             queue,
         })
+    }
+
+    fn generator_walk_raises(
+        &self,
+        at: NodeId,
+        declared: TypeId,
+        walking: bool,
+    ) -> Result<bool, Diagnostic> {
+        let Some(targets) = self
+            .iterators
+            .generator_targets(declared)
+            .filter(|_| walking)
+        else {
+            // Written calls and untracked frames use the ordinary selector.
+            self.check_untracked_generator_step(at)?;
+            return Ok(false);
+        };
+        let mut raises = false;
+        for target in targets {
+            if !self.throwing.contains(&target.symbol) {
+                continue;
+            }
+            if !self.raising.contains(&target.declaration) {
+                return Err(
+                    self.unsupported(at, "a generator whose raising resumption is unavailable")
+                );
+            }
+            raises = true;
+        }
+        Ok(raises)
+    }
+
+    fn check_untracked_generator_step(&self, at: NodeId) -> Result<(), Diagnostic> {
+        if self.a_try_in_this_function_would_catch() {
+            return Err(self.unsupported(
+                at,
+                "a `for...of` inside a `try` over a generator this site did not make -- it \
+                 arrived as a parameter, a field or another call's result, so the step \
+                 dispatches at the resumption slot, which holds the ordinary body, and a \
+                 `throw` from it would end the program rather than reach this handler",
+            ));
+        }
+        if self.a_walk_closed_from_here_runs_code() {
+            return Err(self.unsupported(
+                at,
+                "a `for...of` over a generator this site did not make, inside a walk whose \
+                 close runs code -- the step dispatches at the resumption slot, which holds \
+                 the ordinary body, and a `throw` from it would end the program without \
+                 closing the walk",
+            ));
+        }
+        Ok(())
     }
 
     /// What the `n`th generator yields, from the reservation the lowering made.
@@ -515,8 +549,8 @@ impl FuncBuilder<'_> {
                  parameter for",
             ));
         }
-        // **Through `generator_walk`, not through a second copy of it.** It is
-        // what decides whether the resumption is named directly -- a frame made
+        // **Share the walk's resumption selector.** It decides whether the
+        // resumption is named directly -- a frame made
         // by a call in this function -- or dispatched through a slot, and
         // asking that question again here got it wrong: `generator_dispatch`
         // wants a *layout* for the frame, and a frame made here has a synthetic
@@ -524,7 +558,7 @@ impl FuncBuilder<'_> {
         // g.next()` refused with `an object type that is not in the snapshot`.
         let Walk::Generator {
             resume, element, ..
-        } = self.generator_walk(member, frame)?
+        } = self.generator_resumption(member, frame, false)?
         else {
             return Err(self.unsupported(id, "a generator whose walk is not a frame"));
         };
@@ -587,7 +621,11 @@ impl FuncBuilder<'_> {
     /// way out it lowered -- every `finally` around it runs -- and answers
     /// `done` unless a `finally` yields again. Not started, it finishes without
     /// running anything; finished, it stays so. Either answers `done`.
-    pub(super) fn close_generator(&mut self, close: &GeneratorClose, origin: &Origin) -> ValueId {
+    pub(super) fn close_generator(
+        &mut self,
+        close: &GeneratorClose,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
         const STATE: HirType = HirType::Int {
             bits: 32,
             signed: true,
@@ -639,18 +677,13 @@ impl FuncBuilder<'_> {
             closing,
             origin,
         );
-        let answered = self.push(
-            OpKind::Call {
-                callee: close.resume.clone(),
-                args: vec![close.frame],
-                frame: None,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
-        if close.raises {
-            self.emit_the_raise_test(origin);
-        }
+        let answered = self.resume_generator(
+            close.at,
+            close.frame,
+            close.resume.clone(),
+            close.raises,
+            origin,
+        )?;
         self.terminate(Terminator::Jump {
             target: join,
             args: vec![answered],
@@ -669,7 +702,7 @@ impl FuncBuilder<'_> {
             args: vec![yes],
         });
         self.switch_to(join);
-        done
+        Ok(done)
     }
 
     /// The body of a walk over a generator, which a way out of it closes: a
@@ -697,12 +730,12 @@ impl FuncBuilder<'_> {
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(close.at);
         if pending.is_none() {
-            self.close_generator(close, &origin);
+            self.close_generator(close, &origin)?;
             return Ok(());
         }
         let close = close.clone();
         self.close_discarding(close.at, |this| {
-            this.close_generator(&close, &origin);
+            this.close_generator(&close, &origin)?;
             Ok(())
         })
     }
@@ -716,16 +749,7 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Object(ty)) = &self.values[frame.0 as usize].ty else {
             return true;
         };
-        let runs = |node: NodeId| {
-            let mut found = false;
-            walk(self.snapshot, node, &mut |child| {
-                found = found
-                    || (kind_at(self.snapshot, child) == Some(syntax::TRY_STATEMENT)
-                        && has_finally(self.snapshot, child)
-                        && contains_kind(self.snapshot, child, syntax::YIELD_EXPRESSION));
-            });
-            found
-        };
+        let runs = |node| generator_close_runs_code(self.snapshot, node);
         if is_generator_frame(*ty) {
             return self
                 .generators
@@ -781,7 +805,7 @@ impl FuncBuilder<'_> {
         if arguments.len() > 1 {
             return Err(self.unsupported(id, "a `return()` with more than one argument"));
         }
-        let walk = self.generator_walk(member, frame)?;
+        let walk = self.generator_resumption(member, frame, false)?;
         let Some(close) = Self::generator_close_of(&walk, id) else {
             return Err(self.unsupported(id, "a `return()` on a value that is not a generator"));
         };
@@ -808,7 +832,7 @@ impl FuncBuilder<'_> {
             self.lower_expression(*argument)?;
         }
         let origin = self.origin(member);
-        let done = self.close_generator(&close, &origin);
+        let done = self.close_generator(&close, &origin)?;
         let yielded = self.push(
             OpKind::FieldGet {
                 object: frame,

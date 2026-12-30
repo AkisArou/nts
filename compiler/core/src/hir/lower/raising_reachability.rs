@@ -1493,7 +1493,13 @@ pub(super) fn calls_guarded_by_a_try(
             guarded_a_call = true;
             continue;
         } else {
-            super::async_generators::rejecting_regions(probe, id)
+            let rejecting = super::async_generators::rejecting_regions(probe, id);
+            // A for-await rejection guard already covers the iterator and its body.
+            if rejecting.is_empty() && probe.iterators.generator_close_guard(id) {
+                iterator_close::guarded_regions(probe, id)
+            } else {
+                rejecting
+            }
         };
         // The first child is the guarded block. A `catch` body is not guarded
         // by this `try` -- a throw there reaches the handler *above* -- and

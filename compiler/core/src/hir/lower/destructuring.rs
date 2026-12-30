@@ -1140,7 +1140,7 @@ impl FuncBuilder<'_> {
         if let Some(close) = Self::generator_close_of(&walk, pattern) {
             match done {
                 None => {
-                    self.close_generator(&close, &origin);
+                    self.close_generator(&close, &origin)?;
                 }
                 Some(done) => {
                     let closing = self.new_block();
@@ -1153,7 +1153,7 @@ impl FuncBuilder<'_> {
                         else_args: Vec::new(),
                     });
                     self.switch_to(closing);
-                    self.close_generator(&close, &origin);
+                    self.close_generator(&close, &origin)?;
                     self.terminate(Terminator::Jump {
                         target: after,
                         args: Vec::new(),

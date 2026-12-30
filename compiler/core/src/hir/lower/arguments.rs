@@ -443,11 +443,15 @@ impl FuncBuilder<'_> {
         // Falling back on "not an array" rather than on `None` covers both, and
         // is the one phrasing where the two sides cannot disagree.
         self.parameter_type_id(call, at)
-            .and_then(|ty| match self.represent(ty) {
-                Some(array @ HirType::Managed(ManagedType::Array(_))) => Some(array),
-                _ => self.tuple_union_as_array(ty),
-            })
+            .and_then(|ty| self.packed_rest_array(ty))
             .ok_or_else(|| self.unsupported(call, "a rest parameter of unrepresentable type"))
+    }
+
+    pub(super) fn packed_rest_array(&self, ty: TypeId) -> Option<HirType> {
+        match self.represent(ty) {
+            Some(array @ HirType::Managed(ManagedType::Array(_))) => Some(array),
+            _ => self.tuple_union_as_array(ty),
+        }
     }
 
     fn split_rest(

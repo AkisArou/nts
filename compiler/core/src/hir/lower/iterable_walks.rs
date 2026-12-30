@@ -209,6 +209,7 @@ pub(super) enum Walk {
         /// `next()` on it, resolved once instead of per iteration.
         next: Callee,
         next_raises: bool,
+        next_rest: Option<HirType>,
         /// What `next()` hands back, and where the two fields sit in it.
         result: HirType,
         done: u32,
@@ -534,8 +535,9 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Object(iterator_id)) = iterator_ty else {
             return Err(self.unsupported(sequence, "an iterator that is not an object"));
         };
-        let (next, next_raises) =
-            self.implicit_method(sequence, iterator_id, &MemberKey::named("next"))?;
+        let next_member = MemberKey::named("next");
+        let (next, next_raises) = self.implicit_method(sequence, iterator_id, &next_member)?;
+        let next_rest = self.implicit_next_rest(sequence, iterator_id, &next_member)?;
         let Some(result) = self.member_returns(iterator_id, &PropertyKey::Name("next".into()))
         else {
             return Err(self.unsupported(sequence, "a `next()` whose result has no representation"));
@@ -561,6 +563,7 @@ impl FuncBuilder<'_> {
             iterator,
             next,
             next_raises,
+            next_rest,
             result,
             done,
             value: value_at,

@@ -96,8 +96,17 @@ struct Site {
 }
 
 #[derive(Default)]
+struct GeneratorFamily {
+    named: Vec<Target>,
+    has_untracked_body: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Plan {
     sites: FxHashMap<NodeId, Site>,
+    generator_families: FxHashMap<TypeId, GeneratorFamily>,
+    generator_steps: FxHashMap<NodeId, TypeId>,
+    generator_close_guards: FxHashSet<NodeId>,
     methods: FxHashMap<(TypeId, super::MemberKey), Option<Rc<Method>>>,
     /// Written iterator result types consumed by `AsyncFromSyncIterator`.
     awaited_results: FxHashSet<TypeId>,
@@ -106,10 +115,14 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn new(probe: &FuncBuilder<'_>, generators: &FxHashMap<NodeId, usize>) -> Self {
         let mut plan = Self::default();
+        plan.collect_generator_families(probe, generators);
         let mut closes = FxHashMap::default();
         for at in 0..probe.snapshot.nodes.len() {
             let Ok(at) = u32::try_from(at) else { break };
             let at = NodeId(at);
+            if !plan.generator_families.is_empty() && plan.record_generator_step(probe, at) {
+                continue;
+            }
             let conversions = plan.conversion_methods(probe, at);
             if !conversions.is_empty() {
                 plan.sites.insert(
@@ -182,6 +195,98 @@ impl Plan {
             plan.sites.insert(at, site);
         }
         plan
+    }
+
+    fn collect_generator_families(
+        &mut self,
+        probe: &FuncBuilder<'_>,
+        generators: &FxHashMap<NodeId, usize>,
+    ) {
+        for &declaration in generators.keys() {
+            let Some(ty) = probe.declared_result_type(declaration) else {
+                continue;
+            };
+            let ty = probe.generator_in_context(declaration, ty);
+            if abstract_generator_kind(probe.snapshot, ty) != Some(super::GeneratorKind::Sync) {
+                continue;
+            }
+            let family = self.generator_families.entry(ty).or_default();
+            if probe.kind_of(declaration) != Some(syntax::FUNCTION_EXPRESSION)
+                && let Some(symbol) = probe
+                    .name_node(declaration)
+                    .and_then(|name| probe.node(name).symbol)
+                    .map(|symbol| symbol.0)
+            {
+                family.named.push(Target {
+                    declaration,
+                    symbol,
+                });
+            } else {
+                family.has_untracked_body = true;
+            }
+        }
+        for family in self.generator_families.values_mut() {
+            family.named.sort_by_key(|target| target.declaration);
+        }
+    }
+
+    fn record_generator_step(&mut self, probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+        let Some(input) = input_of(probe, at) else {
+            return false;
+        };
+        let (input, forced) = probe.sequence_source(input);
+        let Some(HirType::Managed(ManagedType::Object(ty))) = probe.type_of(input) else {
+            return false;
+        };
+        if forced.is_some() || !self.generator_families.contains_key(&ty) {
+            return false;
+        }
+        let Some(targets) = self.generator_targets(ty) else {
+            return true;
+        };
+        if targets.iter().any(|target| {
+            super::generator_iteration::generator_close_runs_code(
+                probe.snapshot,
+                target.declaration,
+            )
+        }) {
+            self.generator_close_guards.insert(at);
+        }
+        // A generator constructor written here already has a source call edge
+        // to the precise body. A step through any other value uses its family.
+        if probe
+            .snapshot
+            .call_targets
+            .get(&input)
+            .is_none_or(|target| {
+                target.callee.is_none_or(|callee| {
+                    !probe
+                        .node(callee)
+                        .modifiers
+                        .contains(nts_semantic_schema::DeclarationModifiers::GENERATOR)
+                })
+            })
+        {
+            self.generator_steps.insert(at, ty);
+        }
+        true
+    }
+
+    pub(super) fn generator_close_guard(&self, at: NodeId) -> bool {
+        self.generator_close_guards.contains(&at)
+    }
+
+    /// An untracked body may raise, so its family cannot certify a raising dispatch.
+    pub(super) fn generator_targets(&self, ty: TypeId) -> Option<&[Target]> {
+        let family = self.generator_families.get(&ty)?;
+        (!family.has_untracked_body).then_some(family.named.as_slice())
+    }
+
+    fn generator_targets_at(&self, at: NodeId) -> &[Target] {
+        self.generator_steps
+            .get(&at)
+            .and_then(|&ty| self.generator_targets(ty))
+            .unwrap_or_default()
     }
 
     pub(super) fn awaits_result(&self, ty: TypeId) -> bool {
@@ -269,6 +374,7 @@ impl Plan {
             .iter()
             .take(count)
             .flat_map(|method| &method.targets)
+            .chain(self.generator_targets_at(at))
             .map(|target| Reached::Body(target.symbol))
     }
 
@@ -276,6 +382,7 @@ impl Plan {
         self.at(at)
             .iter()
             .flat_map(|method| &method.targets)
+            .chain(self.generator_targets_at(at))
             .filter(|target| throwing.contains(&target.symbol))
             .map(|target| target.declaration)
             .collect()
@@ -380,6 +487,50 @@ fn bare_rest(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
 }
 
 impl FuncBuilder<'_> {
+    /// A protocol step supplies zero source arguments. An authored rest
+    /// parameter still occupies one machine argument, a fresh empty array.
+    pub(super) fn implicit_next_rest(
+        &self,
+        at: NodeId,
+        receiver: TypeId,
+        key: &super::MemberKey,
+    ) -> Result<Option<HirType>, Diagnostic> {
+        let Some(method) = self
+            .iterators
+            .methods
+            .get(&(receiver, key.clone()))
+            .cloned()
+            .flatten()
+            .or_else(|| Method::resolve(self, receiver, key).map(Rc::new))
+        else {
+            return Ok(None);
+        };
+        let params: Vec<_> = method
+            .targets
+            .iter()
+            .map(|target| self.parameters_declared_by(target.declaration))
+            .collect();
+        if !params.iter().flatten().any(|(_, _, rest)| *rest) {
+            return Ok(None);
+        }
+        let rest = |params: &[(Option<TypeId>, bool, bool)]| match params {
+            [(Some(ty), _, true)] => self.packed_rest_array(*ty),
+            _ => None,
+        };
+        let first = params.first().and_then(|params| rest(params));
+        if let Some(first) = first
+            && params
+                .iter()
+                .all(|params| rest(params).as_ref() == Some(&first))
+        {
+            return Ok(Some(first));
+        }
+        Err(self.unsupported(
+            at,
+            "a walk whose next() implementations disagree about the packed rest parameter",
+        ))
+    }
+
     pub(super) fn potential_implicit_calls(
         &self,
         at: NodeId,

@@ -70,12 +70,15 @@ live in a frame object, so nothing is held on a suspended native stack:
 and so do stepping one by hand with `next()` and closing it with `return()`. A
 `for...of` over a generator allocates nothing per element, and one left early
 closes the generator, which runs every `finally` around the `yield` it stopped
-at. Refused, by name:
+at. A throw that escapes a resumption completes the generator and reaches
+the handler of the walk or a caller. If a throw already left a walk's body,
+it takes precedence over a throw from closing the generator.
+
+Refused, by name:
 
 - the value of a `yield` (`const v = yield x`, a two-way generator, and the
   `next(v)` that sends it) and the value of a `yield*`;
-- calling a generator's `throw()` by hand;
-- a `for...of` inside a `try` over a generator another function made.
+- calling a generator's `throw()` by hand.
 
 ## Async generators and `for await`
 
