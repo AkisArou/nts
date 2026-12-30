@@ -737,6 +737,18 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
         "nts_value_number_or" => (types::VALUE, "numberOr", "(Lnts/rt/NtsValue;D)D"),
         "nts_is_date" => (types::VALUE, "isDate", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_regexp" => (types::VALUE, "isRegExp", "(Lnts/rt/NtsValue;)Z"),
+        "nts_regexp_new" => (
+            types::REGEXP,
+            "literal",
+            "(Lnts/rt/NtsRegExp$Matcher;)Lnts/rt/NtsRegExp;",
+        ),
+        "nts_regexp_test" => (
+            types::REGEXP,
+            "test",
+            "(Lnts/rt/NtsRegExp;Ljava/lang/String;)Z",
+        ),
+        "nts_regexp_last_index" => (types::REGEXP, "lastIndex", "(Lnts/rt/NtsRegExp;)D"),
+        "nts_regexp_set_last_index" => (types::REGEXP, "setLastIndex", "(Lnts/rt/NtsRegExp;D)V"),
         // One class serves both, so these two read a bit rather than test a
         // type; see `NtsValue.isMap`. The C lane spells it the same way --
         // `nts_is_map_like(value, holds_values)` -- for the same reason.
@@ -5960,6 +5972,11 @@ impl Emitter<'_> {
             // Native column compaction has no JVM reading. Keep the logical
             // numeric value for the existing runtime-call argument shape.
             OpKind::DispatchSlot(slot) => code.const_double(origin, pool, f64::from(*slot)),
+            OpKind::RegExpMatcher(matcher) => {
+                let id = self.program.regexps.index(matcher);
+                self.regexp_matchers.borrow_mut().insert(id);
+                crate::regexp::load(code, pool, origin, self.shape.package, id);
+            }
             _ => return Err(refuse(self.func, "a literal this backend does not spell")),
         }
         Ok(Placed::OnStack)
@@ -9468,23 +9485,11 @@ impl Emitter<'_> {
     }
 }
 
-/// An operation this backend declines whatever its result would be stored
-/// as. Slot assignment asks first: a `RegExpMatcher`'s result is a native
-/// descriptor pointer, and refusing that as "a value of unrepresentable type"
-/// would hide which operation the JVM lacks.
-pub(crate) fn declined_before_storage(kind: &OpKind) -> Option<String> {
-    matches!(kind, OpKind::RegExpMatcher(_)).then(|| unsupported(kind))
-}
-
 /// What a refusal calls an operation this slice does not implement.
 fn unsupported(kind: &OpKind) -> String {
     match kind {
         OpKind::ConstNull | OpKind::ConstUndefined => "an absent value".to_owned(),
         OpKind::RefusedString => "the refused string".to_owned(),
-        OpKind::RegExpMatcher(_) => {
-            "a compiled RegExp literal's matcher (`RegExpMatcher`), which only C and LLVM generate"
-                .to_owned()
-        }
         OpKind::ClosureStatic => "a function used as a value".to_owned(),
         OpKind::CellReady { .. } => "a captured binding".to_owned(),
         OpKind::Retain(_) | OpKind::Release(_) => {

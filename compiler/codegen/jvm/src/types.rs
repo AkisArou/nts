@@ -739,11 +739,7 @@ pub const SET: &str = "nts/rt/NtsSet";
 pub const JSON: &str = "nts/rt/NtsJson";
 /// A `Date`: a `double` and an identity, and the two operations that reach it.
 pub const DATE: &str = "nts/rt/NtsDate";
-/// A `RegExp`'s storage. No JVM operation builds or matches one yet: a
-/// compiled literal is C's and LLVM's (`OpKind::RegExpMatcher`), so a body that
-/// makes or tests one declines by name. The class is what lets a field, a
-/// parameter or a return hold one, so the class around it is written and a
-/// declined body's stub has a descriptor to be called through.
+/// A `RegExp`'s identity and index, backed by an immutable generated matcher.
 pub const REGEXP: &str = "nts/rt/NtsRegExp";
 /// A symbol: a description and an identity, and five operations.
 pub const SYMBOL: &str = "nts/rt/NtsSymbol";

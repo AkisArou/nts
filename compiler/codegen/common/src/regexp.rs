@@ -176,6 +176,11 @@ impl<'a> MatcherIndex<'a> {
     }
 
     #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
     pub fn index(&self, matcher: &Matcher) -> usize {
         self.entries[&(&matcher.source, matcher.flags)].0
     }

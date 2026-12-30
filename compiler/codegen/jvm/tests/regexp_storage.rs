@@ -1,19 +1,10 @@
-//! A class holding a `RegExp` is written on the JVM, and a body that tests one
-//! declines into a stub its callers link to.
-//!
-//! The JVM runs no compiled matcher yet (`OpKind::RegExpMatcher` is C's and
-//! LLVM's), so `matches` below declines. Before `RegExp` had a JVM class, the
-//! field made `Holder` a class this backend could not write, and the decline's
-//! stub was skipped because its descriptor named that unwritten class: every
-//! caller kept a reference to `Program.Holder$matches` that nothing held, and
-//! anything naming `Holder` failed with `NoClassDefFoundError` (runtime/node's
-//! glob matcher and web-platform's URL pattern components, ea2bf6bb).
-//! The control differs only in the field's type.
+//! A `RegExp` field and its methods use JVM storage through construction and calls.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common;
 use crate::scratch;
 use nts_frontend_ts::Frontend;
+use std::path::Path;
 
 const SUBJECT: &str = "export class Holder {\n\
        readonly pattern: RegExp;\n\
@@ -63,11 +54,7 @@ fn program_listing(name: &str, emitted: &nts_codegen_jvm::Emitted) -> Option<Str
         return None;
     };
     let dir = scratch::StdScratchDir::in_std_target(name);
-    for class in &emitted.classes {
-        let path = dir.join(class.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &class.bytes).unwrap();
-    }
+    write_classes(&dir, emitted);
     let listed = nts_codegen_jvm::toolchain::command(&disassembler)
         .args(["-c", "-p", "-cp"])
         .arg(&*dir)
@@ -83,15 +70,23 @@ fn program_listing(name: &str, emitted: &nts_codegen_jvm::Emitted) -> Option<Str
     Some(String::from_utf8_lossy(&listed.stdout).replace('"', ""))
 }
 
+fn write_classes(dir: &Path, emitted: &nts_codegen_jvm::Emitted) {
+    for class in &emitted.classes {
+        let path = dir.join(class.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &class.bytes).unwrap();
+    }
+}
+
 /// Every generated class some written class names is written; the program
 /// class declares `Holder#matches`'s implementation with a `Holder` receiver,
 /// a string and a boolean answer; `ask` calls exactly that method; and its
-/// body refuses at run time exactly when `refuses` says the backend declined it.
+/// body calls the generated matcher runtime only for the `RegExp` field.
 fn assert_linked(
     name: &str,
     program: &nts_core::hir::Program,
     emitted: &nts_codegen_jvm::Emitted,
-    refuses: bool,
+    regexp: bool,
 ) {
     let written: Vec<&str> = emitted
         .classes
@@ -148,35 +143,15 @@ fn assert_linked(
         "`ask` does not call {target}:\n{ask}"
     );
     let body = common::method_listing(&listing, &implementation);
-    assert_eq!(
-        body.contains("nts/rt/NtsRuntime.refused:"),
-        refuses,
-        "`{implementation}` should {}refuse at run time:\n{body}",
-        if refuses { "" } else { "not " }
-    );
+    assert_eq!(body.contains("nts/rt/NtsRegExp.test:"), regexp, "{body}");
+    assert!(!body.contains("nts/rt/NtsRuntime.refused:"), "{body}");
 }
 
 #[test]
-fn a_class_holding_a_regexp_is_written_and_its_declined_method_keeps_a_stub() {
+fn a_class_holding_a_regexp_is_written_and_links() {
     let (program, emitted) = emitted("jvm-regexp-storage", SUBJECT);
+    assert!(emitted.diagnostics.is_empty(), "{:?}", emitted.diagnostics);
     assert_linked("jvm-regexp-storage-classes", &program, &emitted, true);
-    // The decline names what the JVM lacks, and nothing else is refused.
-    assert!(
-        emitted
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("nts_regexp_test")),
-        "{:?}",
-        emitted.diagnostics
-    );
-    assert!(
-        emitted
-            .diagnostics
-            .iter()
-            .all(|diagnostic| diagnostic.message.contains("nts_regexp_")),
-        "{:?}",
-        emitted.diagnostics
-    );
 }
 
 #[test]
@@ -189,34 +164,124 @@ fn the_same_class_holding_a_string_is_written_and_links() {
         &emitted,
         false,
     );
+    assert!(
+        !emitted
+            .classes
+            .iter()
+            .any(|class| class.binary_name.contains("/regexp/"))
+    );
 }
 
-/// A literal's matcher is the operation the JVM lacks, and the decline names
-/// it. Slot assignment once refused its descriptor result first, as "a value
-/// of unrepresentable type: a native pointer to void", which named no `RegExp`
-/// at all (`tests/programs/regexp-literal-test`).
 #[test]
-fn a_regexp_literal_declines_by_its_matcher() {
+fn equal_regexp_literals_share_one_generated_matcher() {
     let (_, emitted) = emitted(
         "jvm-regexp-literal",
-        "export function doubled(value: string): boolean { return /a{2}/.test(value); }\n",
+        "export function first(value: string): boolean { return /a{2}/.test(value); }\n\
+         export function second(value: string): boolean { return /a{2}/.test(value); }\n",
     );
+    assert!(emitted.diagnostics.is_empty(), "{:?}", emitted.diagnostics);
+    let matchers: Vec<_> = emitted
+        .classes
+        .iter()
+        .filter(|class| class.binary_name.starts_with("nts/gen/regexp/Matcher"))
+        .collect();
+    assert_eq!(matchers.len(), 1);
+    let class = nts_jvm_emitter::read::class_file(&matchers[0].bytes).unwrap();
+    assert!(class.methods.iter().any(|method| {
+        method.name == "search" && method.descriptor == "(Ljava/lang/String;I)I"
+    }));
+}
+
+#[test]
+fn regexp_matcher_classes_are_in_the_producer_inventory() {
+    let (_, emitted) = emitted(
+        "jvm-regexp-inventory",
+        "export function accepts(value: string): boolean { return /abc/.test(value); }\n",
+    );
+    assert!(emitted.diagnostics.is_empty(), "{:?}", emitted.diagnostics);
     assert!(
         emitted
-            .diagnostics
+            .classes
             .iter()
-            .any(|diagnostic| diagnostic.code == "NTS4001"
-                && diagnostic.message.contains("`RegExpMatcher`")
-                && diagnostic.message.contains("`doubled`")),
-        "{:?}",
-        emitted.diagnostics
+            .any(|class| class.binary_name.contains("/regexp/Matcher")),
+        "the verifier must receive a generated matcher class"
     );
+    let Some(java) = common::tool("java") else {
+        eprintln!("SKIP regexp_matcher_classes_are_in_the_producer_inventory: no JDK");
+        return;
+    };
+    let dir = scratch::StdScratchDir::in_std_target("jvm-regexp-inventory-classes");
+    write_classes(&dir, &emitted);
+    let jar = dir.join("nts-runtime.jar");
+    std::fs::write(&jar, nts_codegen_jvm::program_runtime(&emitted).jar).unwrap();
+    let class_path = std::env::join_paths([&*dir, &jar]).unwrap();
+    let output = nts_codegen_jvm::toolchain::command(java)
+        .args(["-Xverify:all", "-cp"])
+        .arg(class_path)
+        .arg(crate::repo_input::file(
+            "tooling/conformance/JvmVerify.java",
+        ))
+        .arg(&*dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let listing = String::from_utf8(output.stdout).unwrap();
+    let count = emitted.classes.len();
     assert!(
-        emitted
-            .diagnostics
-            .iter()
-            .all(|diagnostic| !diagnostic.message.contains("unrepresentable type")),
-        "{:?}",
-        emitted.diagnostics
+        listing.contains(&format!("VERIFIED {count} OF {count}")),
+        "{listing}"
+    );
+    assert!(!listing.contains("UNPAIRED"), "{listing}");
+}
+
+#[test]
+fn supplementary_regexp_sets_can_exceed_one_classfile_constant() {
+    let Some(java) = common::tool("java") else {
+        eprintln!("SKIP supplementary_regexp_sets_can_exceed_one_classfile_constant: no JDK");
+        return;
+    };
+    let pattern = |count| -> String {
+        (0..count)
+            .map(|index| char::from_u32(0x10000 + 2 * index).unwrap())
+            .collect()
+    };
+    let source = format!(
+        "export function small(s: string): boolean {{ return /^[{}]$/u.test(s); }}\n\
+         export function huge(s: string): boolean {{ return /^[{}]$/u.test(s); }}",
+        pattern(8000),
+        pattern(9000),
+    );
+    let (_, emitted) = emitted("jvm-large-regexp-set", &source);
+    assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+    let dir = scratch::StdScratchDir::in_std_target("jvm-large-regexp-set-classes");
+    write_classes(&dir, &emitted);
+    let jar = dir.join("nts-runtime.jar");
+    std::fs::write(&jar, nts_codegen_jvm::program_runtime(&emitted).jar).unwrap();
+    let driver = dir.join("CheckLargeRegExp.java");
+    std::fs::write(
+        &driver,
+        "import nts.gen.Program;
+         class CheckLargeRegExp {
+             public static void main(String[] args) {
+                 for (int point : new int[] {0x10000, 0x10001, 0x12aaa, 0x12aab,
+                                            0x13e80, 0x1464e, 0x1464f}) {
+                     String text = new String(Character.toChars(point));
+                     System.out.println(Program.small(text) + \" \" + Program.huge(text));
+                 }
+             }
+         }",
+    )
+    .unwrap();
+    let class_path = std::env::join_paths([&*dir, &jar]).unwrap();
+    let output = nts_codegen_jvm::toolchain::command(java)
+        .args(["-Xverify:all", "-cp"])
+        .arg(class_path)
+        .arg(driver)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "true true\nfalse false\ntrue true\nfalse false\nfalse true\nfalse true\nfalse false\n"
     );
 }

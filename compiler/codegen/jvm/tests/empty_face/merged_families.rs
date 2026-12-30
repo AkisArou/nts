@@ -250,6 +250,7 @@ fn rendered(program: &Program, name: &str) -> Result<Body, Diagnostic> {
     let emitter = body::Emitter::new(types::DEFAULT_PACKAGE, &facts, func, &plan, false)?;
     emitter
         .emit(&mut Pool::default())
+        .map(|(body, _)| body)
         .map_err(|error| error.diagnostic)
 }
 

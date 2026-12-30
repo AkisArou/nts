@@ -146,6 +146,7 @@ type BatchOperations={
   removeScratch:(scratch:string)=>void;
   log:(line:string)=>void;
   error:(line:string)=>void;
+  disagreements?: typeof programDisagreements;
   write?: (plan:RunPlan,rows:Parameters<NonNullable<Parameters<typeof finishBenchmarks>[4]['write']>>[0])=>Promise<void>;
 };
 const localBatch:BatchOperations={
@@ -188,7 +189,7 @@ async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: s
   incomplete.sort((a, b) => a.entry.name.localeCompare(b.entry.name));
   if (plan) return {status: await finishBenchmarks(plan, all, completed, incomplete, {binary,parentEnv:io.env,log:io.log,...(io.write?{write:rows=>io.write!(plan,rows)}:{})})};
   const backend = env.NTS_BACKEND ?? "c";
-  const disagreements = programDisagreements(backend);
+  const disagreements = (io.disagreements ?? programDisagreements)(backend);
   const failures = summary(mode, backend, completed, incomplete, disagreements,io.log);
   if (incomplete.length) {
     // Setup/pressure evidence retains its shared hold policy. With only

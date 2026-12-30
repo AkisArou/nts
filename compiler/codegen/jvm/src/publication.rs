@@ -268,6 +268,10 @@ impl Output {
         &self.classes
     }
 
+    pub(super) fn extend(&mut self, classes: Vec<Class>) {
+        self.classes.extend(classes);
+    }
+
     pub(super) fn finish(mut self, class: Class) -> Vec<Class> {
         assert_eq!(
             class.binary_name, self.program,

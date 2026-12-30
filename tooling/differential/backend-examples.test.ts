@@ -8,10 +8,20 @@ import {programDisagreements, type ScopedDisagreement} from "../gate/verdict-pol
 import {framedFailureIdentity} from "../gate/failure-identity.ts";
 
 const agrees = decodeCheck("legacy", 0, "checked 29 cases across 1 function(s)\nagreed on every case");
+const disagreements = {
+  ...programDisagreements("jvm"),
+  "scoped-fixture": {
+    reason: "two known backend declines",
+    failures: [
+      ["backend_declined", JSON.stringify(["backend", "NTS4001", "a declined operation (in `first`)"])],
+      ["backend_declined", JSON.stringify(["backend", "NTS4001", "a declined call (in `second`)"])],
+    ],
+  } satisfies ScopedDisagreement,
+};
 const run = (rows: [string, DecodedCheck][]) => {
   const stdout: string[] = [], stderr: string[] = [];
   const result = backendExamples([["control", agrees], ...rows], {backend: "jvm", floor: 1, label: "control",
-    limits: new Map(), sourceRoots: new Map()},
+    limits: new Map(), sourceRoots: new Map(), disagreements},
     line => stdout.push(line), line => stderr.push(line));
   return {...result, stdout: stdout.join("\n"), stderr: stderr.join("\n")};
 };
@@ -75,20 +85,9 @@ const observed = (entry: ScopedDisagreement): CheckRefusal[] => entry.failures.m
   return {stage, code, message};
 });
 
-const scoped = Object.entries(programDisagreements("jvm"))
-  .filter((entry): entry is [string, ScopedDisagreement] => typeof entry[1] !== "string");
+const scoped = [["scoped-fixture", disagreements["scoped-fixture"]]] as const;
 
 test("a scoped JVM allowance accepts exactly its observed failures, and fewer of them", () => {
-  assert.deepEqual(scoped.map(([name]) => name).sort(), [
-    "a-regexp-backreference-under-i",
-    "a-regexp-backreference-under-i-control",
-    "a-regexp-stored-in-erased-storage",
-    "c-refusal-prunes-regexp-control",
-    "regexp-case-folding",
-    "regexp-literal-test",
-    "regexp-sticky-retry",
-    "regexp-unicode-property-escapes",
-  ]);
   for (const [name, entry] of scoped) {
     const refusals = observed(entry);
     const accepted = run([[name, declined(refusals)]]);
@@ -104,9 +103,8 @@ test("a scoped JVM allowance keeps a timeout, invalid HIR or another refusal red
     const refusals = observed(entry);
     const invalid: DecodedCheck = {...agrees, outcome: Outcome.INVALID_HIR, report: {version: 4, status: "error", counts: null,
       oracle: null, refusals: [], disagreements: [], aborts: [], error: {kind: "preparation", source: null, message: "invalid HIR"}}};
-    // The literal path's refusal before its matcher was named (#1474's review).
     const unnamed = declined([...refusals.slice(1),
-      {stage: "backend", code: "NTS4001", message: "a value of unrepresentable type: a native pointer to void (in `subject`)"}]);
+      {stage: "backend", code: "NTS4001", message: "another operation (in `first`)"}]);
     for (const record of [timedOut, invalid, unnamed]) {
       const refused = run([[name, record]]);
       assert.equal(refused.status, 1, `${name} ${record.outcome} passed:\n${refused.stdout}`);
@@ -132,6 +130,7 @@ async function programsBatch(name: string, record: DecodedCheck) {
   let stdout = "", stderr = "";
   const status = await runBatch("programs", name, false, {
     env: {NTS_BACKEND: "jvm", NTS_BIN: "/virtual/nts"},
+    disagreements: () => disagreements,
     entries: () => [{name, project: `/virtual/${name}/tsconfig.json`, fixture: `tests/programs/${name}`, consumer: "program"}],
     read: () => undefined, exists: () => false, width: () => 1,
     observe: async () => ({record, exitCode: consumerExit(record, "program")}),

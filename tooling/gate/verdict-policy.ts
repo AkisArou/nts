@@ -38,68 +38,10 @@ const PROGRAM_DISAGREEMENTS: Readonly<Record<string, ProgramDisagreement>> = Obj
   "typed-array-aliasing": "node 26 answers 302 for a resizable ArrayBuffer with maxByteLength 2^31-1 or 2^32-1; nts throws RangeError. The old 2 GiB address-space oracle bound made node fail too",
 });
 
-const backendDeclined = (code: string, message: string): AllowedFailure =>
-  ["backend_declined", JSON.stringify(["backend", code, message])];
-
-/** The JVM's RegExp declines until #1541 for a program that only tests literals. */
-const jvmRegExpLiteralDeclines = (literals: readonly string[]): AllowedFailure[] =>
-  literals.map(name => backendDeclined("NTS4001",
-    `a compiled RegExp literal's matcher (\`RegExpMatcher\`), which only C and LLVM generate (in \`${name}\`)`));
-
-/**
- * The JVM's RegExp declines until #1541: `tested` calls `nts_regexp_test`,
- * and each of `literals` compiles a literal's matcher.
- */
-const jvmRegExpDeclines = (tested: string, literals: readonly string[]): AllowedFailure[] => [
-  backendDeclined("NTS4001", `a call to \`nts_regexp_test\`, which this backend has no name for -- the helper may exist in \`runtime/jvm\` already and be missing from the tables \`external\` consults, which is how the coercions were refused and how the networking intrinsics were (in \`${tested}\`)`),
-  ...jvmRegExpLiteralDeclines(literals),
-];
-
 const JVM_PROGRAM_DISAGREEMENTS: typeof PROGRAM_DISAGREEMENTS = Object.freeze({
   ...PROGRAM_DISAGREEMENTS,
   "a-quiet-getter-beside-a-raising-one-in-an-access-family-control": "NTS4001: interface field accessor dispatch through getters requires JVM stateful interfaces; owned by #1196",
   "an-async-source-returned-through-an-empty-interface": "NTS4001: the nominal cast into the empty AsyncIterable target would fail JVM verification; owned by #995",
-  "a-regexp-backreference-under-i": Object.freeze({
-    reason: "NTS4001: RegExp literals and test are declined until JVM matchers land, owned by #1541",
-    failures: jvmRegExpDeclines("matches", ["canonicalize", "captures", "repeats", "indices"]),
-  }),
-  "a-regexp-backreference-under-i-control": Object.freeze({
-    reason: "NTS4001: RegExp literals and test are declined until JVM matchers land, owned by #1541",
-    failures: jvmRegExpDeclines("matches", ["canonicalize", "captures", "repeats", "indices"]),
-  }),
-  "a-regexp-stored-in-erased-storage": Object.freeze({
-    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`), owned by #1541",
-    failures: jvmRegExpDeclines("tested", ["inAMapOfUnknown", "inARecordOfUnknown", "inAMapOfAUnion",
-      "inASetOfAUnion", "inASetOfAnOptional", "concatenatedToAnOptional", "concatenatedToRegExps"]),
-  }),
-  "c-refusal-prunes-regexp-control": Object.freeze({
-    reason: "NTS4001: RegExp literals are declined on the JVM until its generated matchers land (each literal's `RegExpMatcher`); owned by #1541",
-    failures: jvmRegExpLiteralDeclines(["f", "surviving"]),
-  }),
-  "regexp-literal-test": Object.freeze({
-    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
-    failures: jvmRegExpDeclines("matches", ["subject", "finiteRepeats", "priorityAndProgress", "identity",
-      "utf16", "nestedRepeat", "erasedMatcher"]),
-  }),
-  "regexp-case-folding": Object.freeze({
-    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
-    failures: jvmRegExpDeclines("matches", ["legacy", "unicode", "legacyClasses", "unicodeClasses",
-      "properties", "searches"]),
-  }),
-  "regexp-unicode-property-escapes": Object.freeze({
-    reason: "NTS4001: RegExp operations are declined on the JVM until its generated matchers land (`nts_regexp_test` and each literal's `RegExpMatcher`); owned by #1541",
-    failures: jvmRegExpDeclines("matches", ["letters", "lettersControl", "negated", "aliases", "pairs",
-      "pairsControl", "searches", "searchesControl", "sticky", "runs", "escapes", "escapesControl",
-      "nothing", "nothingControl", "unicodeSets", "unicodeSetsControl", "classStrings", "classStringsControl",
-      "unicodeSetsIgnoreCase", "unicodeSetsIgnoreCaseControl"]),
-  }),
-  "regexp-sticky-retry": Object.freeze({
-    reason: "NTS4001: RegExp literals are declined on the JVM until its generated matchers land (each literal's `RegExpMatcher`); owned by #1541",
-    failures: jvmRegExpLiteralDeclines(["stickyHit", "stickyAgain", "stickyMiss", "stickyUnicodeAtPair",
-      "stickyUnicodeInsidePair", "stickyUnicodeAfterPair", "slidingHit", "slidingUnicode", "slidingUnicodeSkip",
-      "emptySliding", "emptySticky", "emptyAlternatives", "emptyAlternativesSticky", "emptyFirstAlternative",
-      "emptyLastAlternative", "endSticky", "endStickyAtEnd"]),
-  }),
 });
 
 export function programDisagreements(backend: string): typeof PROGRAM_DISAGREEMENTS {

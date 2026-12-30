@@ -19,6 +19,8 @@
 //! block and nothing else reads it, the branch consumes it directly. That is
 //! the shape almost every conditional has.
 
+use std::{cell::RefCell, collections::BTreeSet};
+
 use crate::program::JvmProgram;
 use nts_codegen_common::symbols::jvm_member_name;
 use nts_codegen_common::{Copy, block_order, destruct, edge_copies};
@@ -381,7 +383,10 @@ fn crossing_values(
 pub(crate) fn rematerialised(func: &Func, value: ValueId) -> bool {
     let op = &func.values[value.0 as usize];
     match op.kind {
-        OpKind::ConstBool(_) | OpKind::ConstFloat(_) | OpKind::DispatchSlot(_) => true,
+        OpKind::ConstBool(_)
+        | OpKind::ConstFloat(_)
+        | OpKind::DispatchSlot(_)
+        | OpKind::RegExpMatcher(_) => true,
         OpKind::ConstInt(_) => !matches!(op.ty, HirType::BigInt),
         _ => false,
     }
@@ -505,6 +510,8 @@ pub struct Emitter<'a> {
     pub(crate) uses: Vec<u32>,
     pub(crate) char_codes: rustc_hash::FxHashSet<ValueId>,
     pub(crate) order: Vec<BlockId>,
+    /// Descriptors actually loaded by this body, including rematerialized reads.
+    pub(crate) regexp_matchers: RefCell<BTreeSet<usize>>,
 }
 
 impl<'a> Emitter<'a> {
@@ -598,9 +605,6 @@ impl<'a> Emitter<'a> {
         }
         for value in wanted {
             let at = value.0 as usize;
-            if let Some(what) = crate::ops::declined_before_storage(&func.values[at].kind) {
-                return Err(refuse(func, &what));
-            }
             if slots.get(at).copied().flatten().is_some() {
                 continue;
             }
@@ -730,11 +734,12 @@ impl<'a> Emitter<'a> {
                 .collect(),
             uses,
             order,
+            regexp_matchers: RefCell::default(),
         })
     }
 
     /// Allocate the extra slots the emission itself needs, then write the body.
-    pub fn emit(mut self, pool: &mut Pool) -> Result<Body, Declined> {
+    pub fn emit(mut self, pool: &mut Pool) -> Result<(Body, BTreeSet<usize>), Declined> {
         let materializes = self.materializes();
         // Two frames' worth of question, answered before emitting rather than
         // after, because the prologue has to come first in the byte stream.
@@ -774,10 +779,11 @@ impl<'a> Emitter<'a> {
             code.bind(label);
             self.block(&mut code, pool, block, self.order.get(at + 1).copied())?;
         }
-        code.finish(pool).map_err(|error| Declined {
+        let body = code.finish(pool).map_err(|error| Declined {
             too_long: matches!(error, nts_jvm_emitter::code::Error::CodeTooLong(_)),
             diagnostic: refuse(self.func, &format!("{error}")),
-        })
+        })?;
+        Ok((body, self.regexp_matchers.into_inner()))
     }
 
     /// Whether anything in this function has to turn a comparison into a 0 or

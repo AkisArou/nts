@@ -56,6 +56,7 @@ mod optional;
 mod program;
 pub mod program_runtime;
 mod publication;
+mod regexp;
 pub use program::JvmProgram;
 mod intcall;
 pub mod ops;
@@ -75,6 +76,8 @@ mod split_faces;
 pub mod types;
 mod unbox;
 pub mod widen;
+
+use std::collections::BTreeSet;
 
 use nts_core::hir::{FunctionName, Printed, Program};
 use nts_diagnostics::Diagnostic;
@@ -138,6 +141,7 @@ pub fn runtime_jar() -> std::borrow::Cow<'static, [u8]> {
 pub struct Emitted {
     pub classes: Vec<Class>,
     pub diagnostics: Vec<Diagnostic>,
+    regexp_unicode_data: bool,
 }
 
 impl Emitted {
@@ -259,6 +263,7 @@ fn emit_program(
         return (
             Emitted {
                 classes: Vec::new(),
+                regexp_unicode_data: false,
                 diagnostics: naming
                     .into_iter()
                     .map(|reason| {
@@ -337,6 +342,7 @@ fn emit_program(
     let templates = nts_core::hir::templates::present(program);
     let plan = widen::plan(package, program);
     let mut declined: Vec<(&nts_core::hir::Func, Diagnostic)> = Vec::new();
+    let mut regexp_matchers = BTreeSet::new();
     // An alias or namespace can publish a function whose own declaration has
     // no export modifier. Preserve those entries using the recorded surface.
 
@@ -356,7 +362,15 @@ fn emit_program(
         if func.abstract_declaration || program.is_signature_only(&func.name) {
             continue;
         }
-        match render(package, program, func, &plan, &mut pool, templates) {
+        match render(
+            package,
+            program,
+            func,
+            &plan,
+            &mut pool,
+            templates,
+            &mut regexp_matchers,
+        ) {
             Ok((name, signature, rendered)) => {
                 // javac cannot reference synthetic methods, while generated
                 // bytecode can. Public free functions keep their source entry;
@@ -414,6 +428,7 @@ fn emit_program(
             Emitted {
                 classes: Vec::new(),
                 diagnostics,
+                regexp_unicode_data: false,
             },
             too_long,
         );
@@ -436,20 +451,21 @@ fn emit_program(
         &program_origin(program),
         &mut publications,
     ));
-    let published = match publications.materialize(&plan, &handed_to, &reactions, &mut diagnostics)
-    {
-        Ok(published) => published,
-        Err(conflicts) => {
-            diagnostics.extend(conflicts);
-            return (
-                Emitted {
-                    classes: Vec::new(),
-                    diagnostics,
-                },
-                too_long,
-            );
-        }
-    };
+    let mut published =
+        match publications.materialize(&plan, &handed_to, &reactions, &mut diagnostics) {
+            Ok(published) => published,
+            Err(conflicts) => {
+                diagnostics.extend(conflicts);
+                return (
+                    Emitted {
+                        classes: Vec::new(),
+                        diagnostics,
+                        regexp_unicode_data: false,
+                    },
+                    too_long,
+                );
+            }
+        };
 
     finish_classes(
         package,
@@ -460,6 +476,30 @@ fn emit_program(
         &mut builder,
         &mut pool,
     );
+    let (matchers, regexp_unicode_data) = match regexp::emit(
+        package,
+        &program.regexps,
+        &regexp_matchers,
+        &program_origin(program),
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            diagnostics.push(Diagnostic::error(
+                "NTS4004",
+                format!("a generated RegExp class could not be written: {error}"),
+                program_origin(program).location,
+            ));
+            return (
+                Emitted {
+                    classes: Vec::new(),
+                    diagnostics,
+                    regexp_unicode_data: false,
+                },
+                too_long,
+            );
+        }
+    };
+    published.extend(matchers);
     match member_pairs::attribute(program, published.classes(), &builder) {
         Ok(attribute) => builder
             .attributes
@@ -474,6 +514,7 @@ fn emit_program(
         Ok(class) => Emitted {
             classes: published.finish(class),
             diagnostics,
+            regexp_unicode_data,
         },
         Err(error) => {
             diagnostics.push(Diagnostic::error(
@@ -484,6 +525,7 @@ fn emit_program(
             Emitted {
                 classes: Vec::new(),
                 diagnostics,
+                regexp_unicode_data: false,
             }
         }
     };
@@ -1878,12 +1920,14 @@ fn render(
     plan: &widen::Plan,
     pool: &mut Pool,
     templates: bool,
+    regexp_matchers: &mut BTreeSet<usize>,
 ) -> Result<(String, String, nts_jvm_emitter::Body), body::Declined> {
     pool.transaction(|pool| {
         let emitter = body::Emitter::new(package, program, func, plan, templates)?;
         let signature = body::signature(package, program, func)
             .ok_or_else(|| body::refuse(func, "a signature with no representation"))?;
-        let rendered = emitter.emit(pool)?;
+        let (rendered, matchers) = emitter.emit(pool)?;
+        regexp_matchers.extend(matchers);
         Ok((body::method_name(&func.name), signature, rendered))
     })
 }

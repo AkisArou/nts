@@ -171,7 +171,7 @@ export function withinAllowance(backend: string, name: string, record: DecodedCh
 
 export function backendExamples(
   examples: readonly (readonly [string, DecodedCheck])[],
-  policy: {backend: string; floor: number; label: string} & PartialPolicy,
+  policy: {backend: string; floor: number; label: string; disagreements?: Readonly<Record<string, ProgramDisagreement>>} & PartialPolicy,
   log: (line: string) => void, error: (line: string) => void,
 ): {status: 0 | 1; failures?: FailureRow[]; completedFailures: number} {
   const rows: ExampleRow[] = examples.map(([name, record]) => ({name, record, ...exampleVerdict(name, record)}));
@@ -193,7 +193,7 @@ export function backendExamples(
   // A floor alone can absorb a wrong answer as the corpus grows. The LLVM
   // floor of 327 hid a hypot sabotage on 2026-09-27. Exact agreement permits
   // only named allowances, and clearing one is progress.
-  const allowed = programDisagreements(policy.backend);
+  const allowed = policy.disagreements ?? programDisagreements(policy.backend);
   const named = (row: typeof rows[number]) => Object.hasOwn(allowed, row.name);
   const outside = behind.filter(row => named(row) && !withinAllowance(policy.backend, row.name, row.record, allowed[row.name]!));
   const unexpected = behind.filter(row => !named(row) || outside.includes(row));

@@ -1,8 +1,9 @@
 //! The runtime an emitted program ships: the runtime jar less the classes its
 //! own classes never name, and the notices what remains carries.
 //!
-//! The jar is built ahead of time and holds every runtime class. Most are one
-//! runtime every program shares; the normalization classes carry the Unicode
+//! The jar is built ahead of time and holds every runtime class. Matcher
+//! scratch and set readers ship when referenced by generated classes.
+//! The normalization classes carry the Unicode
 //! tables (`NtsNormalizeTables`, about 25 KB, and `NtsNormalizeCompatTables`),
 //! which only a program that normalizes reaches. So they come in two groups,
 //! and a program ships a group exactly when one of its classes names the
@@ -91,20 +92,52 @@ pub enum Normalization {
 /// When an emitted class cannot be read back, which would be an emitter bug.
 #[must_use]
 pub fn normalization(emitted: &Emitted) -> Normalization {
-    let mut needs = Normalization::None;
-    for class in &emitted.classes {
-        let references = nts_jvm_emitter::read::class_references(&class.bytes)
-            .unwrap_or_else(|error| panic!("{}: {error:?}", class.binary_name));
-        for name in references {
-            if name == NORMALIZE_COMPAT {
-                return Normalization::Compatibility;
-            }
-            if name == NORMALIZE {
-                needs = Normalization::Canonical;
+    RuntimeFeatures::of(emitted).normalization
+}
+
+struct RuntimeFeatures {
+    normalization: Normalization,
+    regexp_set: bool,
+    regexp_scratch: bool,
+}
+
+impl RuntimeFeatures {
+    fn of(emitted: &Emitted) -> Self {
+        let mut features = Self {
+            normalization: Normalization::None,
+            regexp_set: false,
+            regexp_scratch: false,
+        };
+        for class in &emitted.classes {
+            let references = nts_jvm_emitter::read::class_references(&class.bytes)
+                .unwrap_or_else(|error| panic!("{}: {error:?}", class.binary_name));
+            for name in references {
+                features.observe(&name);
             }
         }
+        features
     }
-    needs
+
+    fn observe(&mut self, name: &str) {
+        match name {
+            NORMALIZE_COMPAT => self.normalization = Normalization::Compatibility,
+            NORMALIZE => self.normalization = self.normalization.max(Normalization::Canonical),
+            crate::regexp::SET => self.regexp_set = true,
+            crate::regexp::SCRATCH => self.regexp_scratch = true,
+            _ => {}
+        }
+    }
+
+    fn ships(&self, entry: &str, notice: bool) -> bool {
+        if entry == UNICODE_NOTICE {
+            return notice;
+        }
+        match entry.strip_suffix(".class") {
+            Some(crate::regexp::SET) => self.regexp_set,
+            Some(crate::regexp::SCRATCH) => self.regexp_scratch,
+            _ => entry_group(entry) <= self.normalization,
+        }
+    }
 }
 
 /// The runtime `emitted` ships: [`crate::runtime_jar`] less the groups it does
@@ -116,13 +149,14 @@ pub fn normalization(emitted: &Emitted) -> Normalization {
 /// rules out for the embedded one.
 #[must_use]
 pub fn program_runtime(emitted: &Emitted) -> ProgramRuntime {
-    let needs = normalization(emitted);
-    let jar = select(&crate::runtime_jar(), |entry| entry_group(entry) <= needs)
+    let needs = RuntimeFeatures::of(emitted);
+    let notice = needs.normalization != Normalization::None || emitted.regexp_unicode_data;
+    let jar = select(&crate::runtime_jar(), |entry| needs.ships(entry, notice))
         .unwrap_or_else(|error| panic!("the runtime jar: {error}"));
-    let notices = if needs == Normalization::None {
-        Vec::new()
-    } else {
+    let notices = if notice {
         vec![(UNICODE_NOTICE, nts_unicode::LICENSE)]
+    } else {
+        Vec::new()
     };
     ProgramRuntime { jar, notices }
 }

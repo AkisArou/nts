@@ -202,18 +202,12 @@ export function classStringsControl(): string {
 
 const FOLDS = ["a", "A", "k", "K", "\u212A", "s", "S", "\u017F", "1", "ab", "AB", "aB"];
 
-/** Under `i`, `v` complements folded characters, so `\P{Ll}` and
- *  `[^\p{Ll}]` agree, and operations see each character's folding. */
-export function unicodeSetsIgnoreCase(): string {
-  return (
-    each(/^\P{Ll}$/iv, FOLDS) + each(/^[^\p{Ll}]$/iv, FOLDS) + each(/^[\w--\q{k}]$/iv, FOLDS) +
-    each(/^[\p{Lu}&&k]$/iv, FOLDS) + each(/^\W$/iv, FOLDS) + each(/^[\q{AB}&&\q{ab}]$/iv, FOLDS)
-  );
-}
-
-/** The same patterns under `u`, where `\P{Ll}` is complemented before folding. */
+/** Under `v` the operands fold before set operations, including complement.
+ *  Under `u` a property escape complements before folding. */
 export function unicodeSetsIgnoreCaseControl(): string {
   return (
+    each(/^\P{Ll}$/iv, FOLDS) + each(/^[^\p{Ll}]$/iv, FOLDS) +
+    each(/^[\p{Lu}&&k]$/iv, FOLDS) + each(/^\W$/iv, FOLDS) + each(/^[\q{AB}&&\q{ab}]$/iv, FOLDS) +
     each(/^\P{Ll}$/iu, FOLDS) + each(/^[^\p{Ll}]$/iu, FOLDS) + each(/^[\w]$/iu, FOLDS) +
     each(/^k$/iu, FOLDS) + each(/^\W$/iu, FOLDS) + each(/^ab$/iu, FOLDS)
   );

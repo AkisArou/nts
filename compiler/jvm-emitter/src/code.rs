@@ -150,9 +150,10 @@ struct Fixup {
     /// Where the branch instruction starts -- offsets are relative to this,
     /// not to the operand.
     from: u16,
-    /// Where the two-byte operand sits.
+    /// Where the signed branch operand sits.
     operand: u16,
     label: Label,
+    wide: bool,
 }
 
 /// A finished method body, and everything the `Code` attribute needs.
@@ -723,6 +724,7 @@ impl Code {
             from,
             operand,
             label: target,
+            wide: false,
         });
     }
 
@@ -762,6 +764,31 @@ impl Code {
 
     pub fn goto(&mut self, origin: &Origin, target: Label) {
         self.branch(origin, insn::GOTO, target, 0);
+    }
+
+    /// Pop an integer and dispatch by keys supplied in ascending order.
+    pub fn lookup_switch(&mut self, origin: &Origin, default: Label, cases: &[(i32, Label)]) {
+        let from = self.offset();
+        let padding = (3 - from % 4) as usize;
+        self.emit(origin, &[0xab, 0, 0, 0][..=padding], 1, 0);
+        self.switch_target(origin, from, default);
+        let count = u32::try_from(cases.len()).expect("switch case count");
+        self.emit(origin, &count.to_be_bytes(), 0, 0);
+        for &(key, target) in cases {
+            self.emit(origin, &key.to_be_bytes(), 0, 0);
+            self.switch_target(origin, from, target);
+        }
+    }
+
+    fn switch_target(&mut self, origin: &Origin, from: u16, label: Label) {
+        let operand = self.offset();
+        self.emit(origin, &[0; 4], 0, 0);
+        self.fixups.push(Fixup {
+            from,
+            operand,
+            label,
+            wide: true,
+        });
     }
 
     /// `ireturn`..`areturn`, or `return` for `None`.
@@ -1017,6 +1044,14 @@ impl Code {
         if self.bytes.len() > 65_534 {
             self.fail(Error::CodeTooLong(self.bytes.len()));
         }
+        self.resolve_branches();
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        self.finish_body()
+    }
+
+    fn resolve_branches(&mut self) {
         for fixup in &self.fixups {
             let Some(Some(to)) = self.labels.get(fixup.label.0 as usize).copied() else {
                 if self.error.is_none() {
@@ -1025,7 +1060,8 @@ impl Code {
                 continue;
             };
             let distance = i64::from(to) - i64::from(fixup.from);
-            let Ok(narrow) = i16::try_from(distance) else {
+            let width = if fixup.wide { 4 } else { 2 };
+            if !fixup.wide && i16::try_from(distance).is_err() {
                 if self.error.is_none() {
                     self.error = Some(Error::BranchOutOfRange {
                         at: fixup.from,
@@ -1033,18 +1069,15 @@ impl Code {
                     });
                 }
                 continue;
-            };
-            let [hi, lo] = narrow.to_be_bytes();
-            if let Some(slot) = self.bytes.get_mut(fixup.operand as usize) {
-                *slot = hi;
             }
-            if let Some(slot) = self.bytes.get_mut(fixup.operand as usize + 1) {
-                *slot = lo;
+            let start = usize::from(fixup.operand);
+            if let Some(operand) = self.bytes.get_mut(start..start + width) {
+                operand.copy_from_slice(&distance.to_be_bytes()[8 - width..]);
             }
         }
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+    }
+
+    fn finish_body(mut self) -> Result<Body, Error> {
         // The method's entry frame is implicit, and a branch back to it is not:
         // a loop at the first instruction names its frame like any other. Only
         // a method whose slots are all parameters has one there, since a
