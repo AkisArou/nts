@@ -264,15 +264,7 @@ impl FuncBuilder<'_> {
             .get(index)
             .is_some_and(|symbol| self.initialization.class_cell(*symbol));
         let assignment_flag = self.has_cell_assignment_flag(index, &ty);
-        let unassigned = self
-            .boxed
-            .get(index)
-            .is_some_and(|symbol| self.initialization.unassigned_cell(*symbol).is_some());
-        let variant = if unassigned {
-            self.closures.cell_index(index, &ty, assignment_flag)
-        } else {
-            index
-        };
+        let variant = self.closures.cell_index(index, &ty, assignment_flag);
         let cell = cell_type(variant);
         let mut fields = if readiness_only {
             Vec::new()

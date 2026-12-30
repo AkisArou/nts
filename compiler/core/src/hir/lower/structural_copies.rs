@@ -117,7 +117,7 @@ impl Structural {
 /// body must not copy every call in the program into that body's builder.
 #[derive(Default)]
 pub(super) struct CallContext<'a> {
-    pub(super) generic: Option<&'a rustc_hash::FxHashMap<NodeId, String>>,
+    pub(super) generic: Option<&'a crate::hir::generics::GenericFunctions>,
     pub(super) structural: Option<&'a Structural>,
     original: Option<&'a rustc_hash::FxHashMap<NodeId, (String, Retyped)>>,
     within: Option<&'a rustc_hash::FxHashMap<NodeId, (String, Retyped)>>,
@@ -137,7 +137,10 @@ impl<'a> CallContext<'a> {
             .and_then(|calls| calls.get(&call))
             .or_else(|| self.class.and_then(|calls| calls.get(&call)))
             .or_else(|| self.structural(call).map(|(suffix, _)| suffix))
-            .or_else(|| self.generic.and_then(|calls| calls.get(&call)))
+            .or_else(|| {
+                self.generic
+                    .and_then(|functions| functions.at_call.get(&call))
+            })
     }
 }
 

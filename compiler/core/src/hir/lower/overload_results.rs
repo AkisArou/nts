@@ -676,7 +676,7 @@ mod tests {
         );
         assert_eq!(found.at_call, before_calls);
         let mut builder = FuncBuilder::probe(&indexed);
-        builder.calls.generic = Some(&found.at_call);
+        builder.calls.generic = Some(&found);
         structural.wire_calls(&mut builder, "");
         assert!(builder.calls.suffix(ordinary).is_none());
         assert_eq!(builder.calls.suffix(shaped).unwrap(), "@shape");

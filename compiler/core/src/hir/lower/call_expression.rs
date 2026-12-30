@@ -740,11 +740,60 @@ impl FuncBuilder<'_> {
         // compiler calls it, and the call throws there.
         let refusing = matches!(&callee, Callee::External(name)
             if crate::hir::string_limit::refuses(name));
-        let answer = self.finish_call_typed(id, callee, args, lent, declaration, None)?;
+        let array_view = matches!(callee, Callee::Direct(_))
+            .then(|| self.generic_result_array_view(id, declaration?))
+            .flatten();
+        let returns = array_view.as_ref().map(|(stored, _)| stored.clone());
+        let answer = self.finish_call_typed(id, callee, args, lent, declaration, returns)?;
         if refusing {
             self.guard_refusal(id, answer)?;
         }
-        Ok(answer)
+        match array_view {
+            Some((_, view)) => self.coerce(answer, &view, id),
+            None => Ok(answer),
+        }
+    }
+
+    /// An array of presence intersections uses the copy's slots. A concrete
+    /// caller may see a narrower element type in the instantiated signature.
+    /// Pass the same array across the call and settle its slots with its readers.
+    fn generic_result_array_view(
+        &self,
+        call: NodeId,
+        declaration: NodeId,
+    ) -> Option<(HirType, HirType)> {
+        let view @ HirType::Managed(ManagedType::Array(_)) = self.call_result_type(call)? else {
+            return None;
+        };
+        let copies = self.calls.generic?.copies.get(&declaration)?;
+        let suffix = self.calls.suffix(call)?;
+        let copy = copies.iter().find(|copy| &copy.suffix == suffix)?;
+        let result = self.declared_result_type(declaration)?;
+        let TypeKind::Array(element) = self.snapshot.types.get(result.0 as usize)?.kind else {
+            return None;
+        };
+        let TypeKind::Intersection(members) = &self.snapshot.types.get(element.0 as usize)?.kind
+        else {
+            return None;
+        };
+        super::absence::tested_parameter(self.snapshot, members)?;
+        let context = super::representations::Representation {
+            substitution: &copy.substitution,
+            sources: &copy.sources,
+            cast_faces: &self.hierarchy.cast_faces,
+        };
+        let stored = super::representations::representation_within(
+            self.snapshot,
+            result,
+            &mut Vec::new(),
+            &context,
+        )?;
+        let (HirType::Managed(ManagedType::Array(from)), HirType::Managed(ManagedType::Array(to))) =
+            (&stored, &view)
+        else {
+            return None;
+        };
+        crate::hir::widened_arrays::viewable(from, to).then_some((stored, view))
     }
 
     /// [`Self::finish_call`] for a call that is not the node at `id` -- one a

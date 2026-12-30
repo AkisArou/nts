@@ -1002,7 +1002,7 @@ impl Shared {
         builder.construct_target = copy.constructs;
         builder.class_instances = std::rc::Rc::clone(&self.class_instances);
         builder.thenables = std::rc::Rc::clone(&self.thenables);
-        builder.calls.generic = Some(&self.generics.at_call);
+        builder.calls.generic = Some(&self.generics);
         // A structural call names its copy the same way a generic one does, so
         // the naming site needs no second question -- one map, two sources.
         //
