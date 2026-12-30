@@ -21,4 +21,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-fixed-own-key-walk/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/regexp-prioritized-search/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/two-copies-of-one-generic-with-different-pairs/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/number-argument-presence/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

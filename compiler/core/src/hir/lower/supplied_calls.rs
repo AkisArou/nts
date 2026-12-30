@@ -50,6 +50,15 @@ struct Targets {
 }
 
 impl Targets {
+    fn argument_count(&self, bodies: &[ArgumentCount], opaque: ArgumentCount) -> ArgumentCount {
+        self.known
+            .iter()
+            .map(|&at| bodies[at])
+            .chain(self.open.then_some(opaque))
+            .max()
+            .unwrap_or_default()
+    }
+
     fn needs_supplied_entry(
         &self,
         needs_supplied: impl Fn(&usize) -> bool,
@@ -224,6 +233,56 @@ struct BodyShape {
     fixed: usize,
     rest: Option<HirType>,
     empty_number: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum ArgumentCount {
+    #[default]
+    Unobserved,
+    First,
+    All,
+}
+
+impl ArgumentCount {
+    fn after_prefix(self, positions: usize) -> Self {
+        if positions > 0 && self == Self::First {
+            Self::Unobserved
+        } else {
+            self
+        }
+    }
+}
+
+fn opaque_argument_count(bodies: &[ArgumentCount], callable: &BTreeSet<usize>) -> ArgumentCount {
+    callable
+        .iter()
+        .map(|&at| bodies[at])
+        .max()
+        .unwrap_or_default()
+}
+
+fn forward_argument_counts(
+    bodies: &mut [ArgumentCount],
+    bound: &BoundEntries,
+    callable: &BTreeSet<usize>,
+) -> ArgumentCount {
+    loop {
+        let opaque = opaque_argument_count(bodies, callable);
+        let mut changed = false;
+        for (&(at, _), forward) in bound {
+            let count = forward
+                .targets
+                .argument_count(bodies, opaque)
+                .after_prefix(forward.bound.len());
+            if count > bodies[at] {
+                bodies[at] = count;
+                changed = true;
+            }
+        }
+        if !changed {
+            return opaque;
+        }
+    }
 }
 
 fn shape_of(body: &Func, empty_number: bool) -> BodyShape {
@@ -516,31 +575,30 @@ pub(super) fn select(
         .enumerate()
         .filter_map(|(at, group)| group.known.contains(&at).then_some(at))
         .collect();
-    let mut supplied_bodies: BTreeSet<_> = bodies
+    let mut argument_counts: Vec<_> = bodies
         .iter()
-        .enumerate()
-        .filter_map(|(at, shape)| {
-            shape
-                .as_ref()
-                .is_some_and(|body| body.rest.is_some() || body.empty_number)
-                .then_some(at)
+        .map(|body| match body {
+            Some(body) if body.rest.is_some() => ArgumentCount::All,
+            Some(body) if body.empty_number => ArgumentCount::First,
+            _ => ArgumentCount::Unobserved,
         })
         .collect();
     // Opaque arrivals can hide any compiled rest body. With no such body,
     // fixed-arity foreign callbacks can use their existing positional entry.
-    let opaque_needs_supplied_entry = callable.iter().any(|at| supplied_bodies.contains(at));
+    let opaque = opaque_argument_count(&argument_counts, &callable);
     let has_tuples = arrivals
         .uniform_sites
         .iter()
         .any(|site| site.tuple_absences.is_some());
-    let site_targets = if opaque_needs_supplied_entry || has_tuples {
+    let site_targets = if opaque != ArgumentCount::Unobserved || has_tuples {
         site_targets(program, arrivals, &by_name, &layouts)
     } else {
         FxHashMap::default()
     };
-    let mut bound = if supplied_bodies.is_empty() {
-        BoundEntries::default()
-    } else {
+    let mut bound = if argument_counts
+        .iter()
+        .any(|count| *count != ArgumentCount::Unobserved)
+    {
         bound_entries(
             program,
             arrivals,
@@ -549,28 +607,11 @@ pub(super) fn select(
             &site_targets,
             &groups,
         )
+    } else {
+        BoundEntries::default()
     };
-    loop {
-        let additions: Vec<_> = bound
-            .iter()
-            .filter_map(|(&(at, _), forward)| {
-                forward
-                    .targets
-                    .needs_supplied_entry(
-                        |at| supplied_bodies.contains(at),
-                        opaque_needs_supplied_entry,
-                    )
-                    .then_some(at)
-            })
-            .collect();
-        let len = supplied_bodies.len();
-        supplied_bodies.extend(additions);
-        if len == supplied_bodies.len() {
-            break;
-        }
-    }
-    bound.retain(|(at, _), _| supplied_bodies.contains(at));
-    let needs_supplied = |at: &usize| supplied_bodies.contains(at);
+    let opaque = forward_argument_counts(&mut argument_counts, &bound, &callable);
+    bound.retain(|&(at, _), _| argument_counts[at] != ArgumentCount::Unobserved);
     // A bound body looks fixed to the typed-entry optimizer. Keep its
     // signatures uniform when it forwards to an array-rest body.
     let forwarding_layouts: BTreeSet<_> = bound.keys().map(|&(at, _)| at).collect();
@@ -598,7 +639,12 @@ pub(super) fn select(
         let group = site_targets
             .get(&(function, site.answered))
             .unwrap_or(&groups[signature]);
-        let supplied = group.needs_supplied_entry(needs_supplied, opaque_needs_supplied_entry);
+        let positions =
+            site.supplied_args().len() - UNIFORM_ARGUMENTS - usize::from(site.spread.is_some());
+        let supplied = group
+            .argument_count(&argument_counts, opaque)
+            .after_prefix(positions)
+            != ArgumentCount::Unobserved;
         if !supplied && site.written_when_fixed {
             use_written_call(&mut program.funcs[function], site);
             continue;
@@ -626,7 +672,9 @@ pub(super) fn select(
         let packed = shape.packed;
         let slot = variants.slot(original, shape, signature, group, &callable);
         if packed {
-            let classes = supplied_classes(program, group, &callable, needs_supplied);
+            let classes = supplied_classes(program, group, &callable, |&at| {
+                argument_counts[at].after_prefix(positions) != ArgumentCount::Unobserved
+            });
             dispatch_supplied(&mut program.funcs[function], site, slot, classes);
             continue;
         }
@@ -648,9 +696,11 @@ pub(super) fn select(
     // Every class whose supplied entry observes how many arguments arrived:
     // an array-rest body, or a bound wrapper that can reach one. A positional
     // entry pads to its width, so none of these may be recovered to it.
-    program.supplied_count_observers = supplied_bodies
+    program.supplied_count_observers = argument_counts
         .iter()
-        .flat_map(|&at| program.layouts[at].types.iter().copied())
+        .enumerate()
+        .filter(|&(_, count)| *count != ArgumentCount::Unobserved)
+        .flat_map(|(at, _)| program.layouts[at].types.iter().copied())
         .collect();
     untyped
 }
