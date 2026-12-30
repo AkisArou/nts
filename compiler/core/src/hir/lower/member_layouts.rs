@@ -1373,17 +1373,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Object(type_id)) => type_id,
             _ => return None,
         };
-        let name = self
-            .children(parent)
-            .first()
-            .and_then(|at| self.literal_name(*at))?;
-        let record = self.snapshot.types.get(type_id.0 as usize)?;
-        let TypeKind::Object { properties } = &record.kind else {
-            return None;
-        };
-        let declared = properties
-            .iter()
-            .find(|property| property.name.is_name(name.as_ref()))?;
+        let declared = self.literal_field_schema(parent, type_id)?;
         // **The same answer `fields_of` gave the slot**, which is the fix the
         // `a-property-typed-exactly-null` fixture asked for in as many words:
         // "the contextual type at the literal should come from the layout the
@@ -1394,12 +1384,26 @@ impl FuncBuilder<'_> {
         //
         // So `{ value: null }` got a field and the `null` written into it was
         // still refused, because this asked the checker again and got nothing.
-        if self.holds_only_absences(declared.ty) {
+        if self.holds_only_absences(declared) {
             return Some(HirType::Erased);
         }
-        match self.represent_passed(declared.ty)? {
+        match self.represent_passed(declared)? {
             HirType::Void | HirType::Never => Some(HirType::Erased),
             held => Some(held),
         }
+    }
+    pub(super) fn literal_field_schema(&self, parent: NodeId, type_id: TypeId) -> Option<TypeId> {
+        let name = self
+            .children(parent)
+            .first()
+            .and_then(|at| self.literal_name(*at))?;
+        let record = self.snapshot.types.get(type_id.0 as usize)?;
+        let TypeKind::Object { properties } = &record.kind else {
+            return None;
+        };
+        properties
+            .iter()
+            .find(|property| property.name.is_name(name.as_ref()))
+            .map(|property| property.ty)
     }
 }

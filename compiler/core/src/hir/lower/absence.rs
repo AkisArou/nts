@@ -287,7 +287,9 @@ impl FuncBuilder<'_> {
         if crate::hir::tags::payload_is_a_reference(have) && self.is_nullable_method_this(id) {
             return Absent::Undefined;
         }
-        let Some(&ty) = self.snapshot.node_types.get(&id) else {
+        let Some(ty) = super::assertions::forwarded::carried_parameter(self, id)
+            .or_else(|| self.snapshot.node_types.get(&id).copied())
+        else {
             return Absent::Impossible;
         };
         self.absence_of_type(ty, have, undefined_is_the_other_arm)
@@ -694,7 +696,8 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.actual_field_read(node) {
             return read.absences(self);
         }
-        let ty = self.read_type(node)?;
+        let ty = super::assertions::forwarded::carried_parameter(self, node)
+            .or_else(|| self.read_type(node))?;
         if self.hierarchy.cast_faces.contains(&ty) {
             return None;
         }

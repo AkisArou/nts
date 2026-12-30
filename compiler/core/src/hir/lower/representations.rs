@@ -820,9 +820,9 @@ pub(super) fn representation_of_union(
     union_representation(snapshot, members, &mut Vec::new(), subst)
 }
 
-/// What a test for `null` or `undefined` leaves of a type parameter
-/// ([`tested_parameter`]): what the parameter is, and where it is tagged for an
-/// absence the test took away, what is left without it.
+/// The payload type at an intersection that narrows a type parameter for
+/// absence ([`tested_parameter`]). A non-null assertion that forwards to the
+/// parameter's own storage keeps the carrier in assertion lowering instead.
 fn what_a_test_left(
     snapshot: &SemanticSnapshot,
     ty: TypeId,

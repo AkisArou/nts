@@ -278,6 +278,7 @@ impl FuncBuilder<'_> {
             .retyped_symbols
             .get(&symbol)
             .cloned()
+            .or_else(|| super::assertions::forwarded::binding_carrier(self, declaration))
             .or_else(|| self.type_of(name))
             .or_else(|| self.evolving_storage(symbol))?;
         Some(if claimed_reads::holds_a_claim(self, declaration) {
@@ -912,10 +913,13 @@ impl FuncBuilder<'_> {
         symbol: nts_semantic_schema::SymbolId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        if self.values[value.0 as usize].ty == HirType::Erased
-            && claimed_reads::names_a_claim(self, symbol)
-        {
-            return claimed_reads::narrowed(self, id, value);
+        if self.values[value.0 as usize].ty == HirType::Erased {
+            if super::assertions::forwarded::reads_forwarded_binding(self, symbol, id) {
+                return Ok(value);
+            }
+            if claimed_reads::names_a_claim(self, symbol) {
+                return claimed_reads::narrowed(self, id, value);
+            }
         }
         self.narrowed(id, value)
     }

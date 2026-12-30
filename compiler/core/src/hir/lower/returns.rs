@@ -268,6 +268,11 @@ impl FuncBuilder<'_> {
             if generic_values::is_canonical(self.snapshot, info) {
                 return Some(HirType::Erased);
             }
+            if let Some(carrier) =
+                super::assertions::forwarded::contextual_arrow_carrier(self, info.node)
+            {
+                return Some(carrier);
+            }
             let declared = *self.snapshot.node_types.get(&info.node)?;
             return self.represent_result(signature_key(self.snapshot, declared)?.1);
         }
@@ -402,6 +407,9 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn declared_return(&self, id: NodeId) -> Option<HirType> {
+        if let Some(carrier) = super::assertions::forwarded::contextual_arrow_carrier(self, id) {
+            return Some(carrier);
+        }
         // A getter's node type is the property it defines, including when
         // that property type is inferred.
         if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {

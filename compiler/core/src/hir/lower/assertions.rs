@@ -10,6 +10,7 @@ use super::{
 };
 use crate::hir::tags;
 
+pub(super) mod forwarded;
 mod literals;
 
 #[derive(Debug, Clone)]
@@ -29,7 +30,8 @@ enum Check {
 
 /// The check an assertion needs before its payload is read.
 ///
-/// `x!` is checked only where its target is a reference: after it the program
+/// A forwarded generic value can keep its existing carrier. Otherwise `x!`
+/// is checked where its target is a reference: after it the program
 /// trusts the pointer, folds its own `=== null` guards away and dereferences
 /// it, so a null that got through is a crash rather than a JavaScript answer.
 /// A scalar target has no pointer to trust, so it stays the type-only claim it
@@ -162,19 +164,17 @@ pub(super) fn lower(
         return Ok(value);
     }
     let source = builder.children(id).first().copied().unwrap_or(id);
-    let plan = check(builder, id);
-    // Widening to unknown preserves the runtime type instead of using the
-    // assertion's checker type as evidence for a later cast.
-    if builder.type_of(id) == Some(HirType::Erased)
-        && !matches!(plan, Some(Check::Literals { .. } | Check::LiteralBudget))
-    {
-        if actual_is_unerasable(builder, value) {
-            return Err(builder.unsupported(
-                id,
-                "an assertion to unknown from a value with no erased representation",
-            ));
+    if let Some(carrier) = forwarded::carrier(builder, id) {
+        if carrier == builder.values[value.0 as usize].ty {
+            return Ok(value);
         }
-        return builder.coerce(value, &HirType::Erased, source);
+        if carrier == HirType::Erased {
+            return builder.coerce(value, &carrier, source);
+        }
+    }
+    let plan = check(builder, id);
+    if let Some(erased) = widen_to_erased(builder, id, source, value, plan.as_ref()) {
+        return erased;
     }
     ensure_erasable(builder, id, value, plan.as_ref())?;
     // A membership check belongs to the cast itself. An access that follows
@@ -265,6 +265,28 @@ pub(super) fn lower(
         return super::claimed_reads::narrowed(builder, id, value);
     }
     builder.narrowed(id, value)
+}
+
+/// Widening to unknown keeps the runtime type available for any later cast.
+fn widen_to_erased(
+    builder: &mut FuncBuilder<'_>,
+    id: NodeId,
+    source: NodeId,
+    value: ValueId,
+    plan: Option<&Check>,
+) -> Option<Result<ValueId, Diagnostic>> {
+    if builder.type_of(id) != Some(HirType::Erased)
+        || matches!(plan, Some(Check::Literals { .. } | Check::LiteralBudget))
+    {
+        return None;
+    }
+    if actual_is_unerasable(builder, value) {
+        return Some(Err(builder.unsupported(
+            id,
+            "an assertion to unknown from a value with no erased representation",
+        )));
+    }
+    Some(builder.coerce(value, &HirType::Erased, source))
 }
 
 fn recover_matching(

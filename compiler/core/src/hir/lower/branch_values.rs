@@ -1166,12 +1166,12 @@ impl FuncBuilder<'_> {
         }
         let condition = self.lower_expression(condition)?;
         let condition = self.truthy(id, condition);
-        self.lower_branching_value(
-            id,
-            condition,
-            Branch::Expression(when_true),
-            Branch::Expression(when_false),
-        )
+        let then_branch = Branch::Expression(when_true);
+        let else_branch = Branch::Expression(when_false);
+        if let Some(carrier) = super::assertions::forwarded::choice_carrier(self, id) {
+            return self.lower_branching_value_at(id, carrier, condition, then_branch, else_branch);
+        }
+        self.lower_branching_value(id, condition, then_branch, else_branch)
     }
 
     /// `a ?? b` -- `a` unless `a` is absent.

@@ -249,7 +249,10 @@ pub(super) fn stays_erased(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
         };
         read = inner;
     }
-    (claimed(builder, read) && asks(builder, read)) || builder.asks_an_unassigned_binding(read)
+    ((claimed(builder, read)
+        || super::assertions::forwarded::carrier(builder, read) == Some(HirType::Erased))
+        && asks(builder, read))
+        || builder.asks_an_unassigned_binding(read)
 }
 
 /// Whether `read`, which has a form answering NaN where it is absent, is the

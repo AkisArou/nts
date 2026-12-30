@@ -678,7 +678,7 @@ impl FuncBuilder<'_> {
         &self,
         signature: nts_semantic_schema::SignatureId,
         argument: usize,
-    ) -> Option<HirType> {
+    ) -> Option<TypeId> {
         let signature = self.snapshot.signatures.get(signature.0 as usize)?;
         let parameter = signature.parameters.get(argument).or_else(|| {
             signature
@@ -687,16 +687,54 @@ impl FuncBuilder<'_> {
                 .filter(|parameter| parameter.rest)
         })?;
         if !parameter.rest {
-            return self.represent_passed(parameter.ty);
+            return Some(parameter.ty);
         }
         let from = signature.parameters.len() - 1;
         match &self.snapshot.types.get(parameter.ty.0 as usize)?.kind {
-            TypeKind::Array(element) => self.represent_passed(*element),
-            TypeKind::Tuple(tuple) => {
-                self.represent_passed(*tuple.elements.get(argument.checked_sub(from)?)?)
-            }
+            TypeKind::Array(element) => Some(*element),
+            TypeKind::Tuple(tuple) => tuple.elements.get(argument.checked_sub(from)?).copied(),
             _ => None,
         }
+    }
+
+    /// The checked parameter of a runtime argument. Unlike the syntax
+    /// projection used for contextual layout inference, a type argument or an
+    /// optional-call token takes no position in this list.
+    pub(super) fn argument_slot_type(&self, call: NodeId, id: NodeId) -> Option<TypeId> {
+        let site = self.invocation(call)?;
+        let argument = site
+            .arguments(self)
+            .iter()
+            .position(|&argument| argument == id)?;
+        self.parameter_filled_by(self.contextual_call_signature(site)?, argument)
+    }
+
+    fn contextual_call_signature(
+        &self,
+        site: super::call_site::CallSite,
+    ) -> Option<nts_semantic_schema::SignatureId> {
+        self.snapshot
+            .call_targets
+            .get(&site.id)
+            .map(|target| target.signature)
+            // A call through a *value* has no resolved target:
+            // `(callback as Callback<string>)(null, resolved)` names no
+            // declaration for the checker to point at. The callee's own
+            // type is a signature, which is the same answer reached from
+            // the other end, and it is how a node-style callback is
+            // always invoked -- seven of the sites in the profile.
+            .or_else(|| {
+                let ty = *self.snapshot.node_types.get(&site.callee)?;
+                match self.snapshot.types.get(ty.0 as usize)?.kind {
+                    TypeKind::Function(signature) => Some(signature),
+                    #[expect(
+                        clippy::match_same_arms,
+                        reason = "keep audited semantic type variants explicit"
+                    )]
+                    TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
+                    _ => None,
+                }
+            })
     }
 
     /// Whether the member access `parent`, read off receiver `id`, answers
@@ -824,30 +862,8 @@ impl FuncBuilder<'_> {
                     return self.contextual_type(parent, depth + 1);
                 }
                 let argument = site.contextual_argument(self, id)?;
-                let signature = self
-                    .snapshot
-                    .call_targets
-                    .get(&parent)
-                    .map(|target| target.signature)
-                    // A call through a *value* has no resolved target:
-                    // `(callback as Callback<string>)(null, resolved)` names no
-                    // declaration for the checker to point at. The callee's own
-                    // type is a signature, which is the same answer reached from
-                    // the other end, and it is how a node-style callback is
-                    // always invoked -- seven of the sites in the profile.
-                    .or_else(|| {
-                        let ty = *self.snapshot.node_types.get(&site.callee)?;
-                        match self.snapshot.types.get(ty.0 as usize)?.kind {
-                            TypeKind::Function(signature) => Some(signature),
-                            #[expect(
-                                clippy::match_same_arms,
-                                reason = "keep audited semantic type variants explicit"
-                            )]
-                            TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
-                            _ => None,
-                        }
-                    })?;
-                self.parameter_filled_by(signature, argument)
+                let signature = self.contextual_call_signature(site)?;
+                self.represent_passed(self.parameter_filled_by(signature, argument)?)
             }
             // The receiver of `x.m()`, for the same reason.
             // `{ signals: {} }` -- an object literal's property value, whose
