@@ -150,7 +150,12 @@ impl Sweeps<'_> {
         self.inputs
     }
 
-    pub(super) fn check_barrier(&self, expected: &Epoch, actual: CheckedEpoch<'_>, location: &str) {
+    pub(super) fn check_barrier(
+        &self,
+        expected: &Epoch,
+        actual: &CheckedEpoch<'_>,
+        location: &str,
+    ) {
         let program = self.inputs.storage.program;
         assert_eq!(
             expected.settled, actual.settled,

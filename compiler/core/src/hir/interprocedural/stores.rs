@@ -41,7 +41,7 @@ fn element_stores<'p>(inputs: &Inputs<'p>, plan: &mut Inventory<'p>) {
                     opaque.insert(element);
                 }
                 Some(elements::Arrival::Store(element, value)) => {
-                    arrivals.push((index, element, value))
+                    arrivals.push((index, element, value));
                 }
                 None => {}
             }

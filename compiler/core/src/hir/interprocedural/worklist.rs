@@ -32,7 +32,7 @@ impl Destination<'_> {
         match self {
             Self::Param(func, slot) => facts.params[func][slot] = next.unwrap_or(Facts::TOP),
             Self::Length(func, slot) => {
-                facts.param_lengths[func][slot] = next.unwrap_or(Facts::TOP)
+                facts.param_lengths[func][slot] = next.unwrap_or(Facts::TOP);
             }
             Self::Whole(key) => key.set(&mut facts.whole, next),
         }
@@ -435,7 +435,9 @@ pub(super) fn settle(
     let mut solve = Solve::new(inputs, plan);
     #[cfg(any(test, feature = "verify-numeric-worklist"))]
     let (mut reversed, mut oracle) = (Solve::new(inputs, plan), super::rounds::Sweeps::new(inputs));
-    for _epoch in 0..ROUND_CAP {
+    for epoch in 0..ROUND_CAP {
+        #[cfg(not(any(test, feature = "verify-numeric-worklist")))]
+        let _ = epoch;
         solve.analyze(inputs, caps, false);
         let settled = !solve.barrier();
         #[cfg(any(test, feature = "verify-numeric-worklist"))]
@@ -448,7 +450,7 @@ pub(super) fn settle(
                 &expected,
                 settled,
                 inputs.feedback,
-                _epoch,
+                epoch,
                 "forward",
             );
             reversed.check(
@@ -456,7 +458,7 @@ pub(super) fn settle(
                 &expected,
                 reversed_settled,
                 inputs.feedback,
-                _epoch,
+                epoch,
                 "reverse",
             );
         }
@@ -526,7 +528,7 @@ impl Solve<'_> {
         let location = format!("numeric feedback {feedback}, epoch {epoch}, {order}");
         oracle.check_barrier(
             expected,
-            super::rounds::CheckedEpoch {
+            &super::rounds::CheckedEpoch {
                 analyses: &self.analyses,
                 raw: &raw,
                 crossing: &self.crossing,

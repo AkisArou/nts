@@ -182,7 +182,9 @@ pub fn analyze_assuming(
     let plan = worklist::Inventory::build(&inputs);
     let mut analyses = worklist::settle(&inputs, &plan, &caps);
 
-    for _feedback in 1..=FEEDBACK_CAP {
+    for feedback in 1..=FEEDBACK_CAP {
+        #[cfg(not(any(test, feature = "verify-numeric-worklist")))]
+        let _ = feedback;
         let counted = loops
             .iter()
             .zip(&analyses)
@@ -199,7 +201,7 @@ pub fn analyze_assuming(
         caps = next;
         let inputs = Inputs {
             #[cfg(any(test, feature = "verify-numeric-worklist"))]
-            feedback: _feedback,
+            feedback,
             ..inputs
         };
         analyses = worklist::settle(&inputs, &plan, &caps);

@@ -188,8 +188,8 @@ fn connect_positions(joins: &mut Joins, sources: &[Option<Node>], targets: &[Opt
     }
 }
 
-fn record_arguments<'p>(
-    plan: &mut Inventory<'p>,
+fn record_arguments(
+    plan: &mut Inventory<'_>,
     caller: usize,
     slots: &[Option<Node>],
     args: &[ValueId],
