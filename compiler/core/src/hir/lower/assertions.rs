@@ -385,7 +385,7 @@ pub(super) fn disallowed(
     )
 }
 
-fn absence_tags(parts: super::absence::Parts) -> Vec<u32> {
+fn absence_tags(parts: &super::absence::Parts) -> Vec<u32> {
     [(parts.null, tags::NULL), (parts.undefined, tags::UNDEFINED)]
         .into_iter()
         .filter_map(|(present, tag)| present.then_some(tag))
@@ -403,7 +403,7 @@ pub(super) fn read_forwarded_parameter(
 ) -> Option<Result<ValueId, Diagnostic>> {
     let parameter = forwarded::parameter(builder, source)?;
     let allowed = if builder.represent(parameter).as_ref() == Some(want) {
-        absence_tags(builder.parts_of(parameter))
+        absence_tags(&builder.parts_of(parameter))
     } else if forwarded::payload(builder, source).as_ref() == Some(want) {
         Vec::new()
     } else {

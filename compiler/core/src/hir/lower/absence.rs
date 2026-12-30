@@ -1206,73 +1206,82 @@ impl FuncBuilder<'_> {
             if self.values[operand.0 as usize].ty != HirType::Erased {
                 return Ok(self.concrete_absence_test(id, operator, value, operand, written));
             }
-            let value = operand;
-            let origin = self.origin(id);
-            let tag_value = self.push(
-                OpKind::TagOf { value },
-                HirType::Int {
-                    bits: 32,
-                    signed: false,
-                },
-                origin.clone(),
-            );
-            let unsigned = HirType::Int {
+            Ok(self.tagged_absence_test(id, operator, operand, written))
+        })())
+    }
+
+    fn tagged_absence_test(
+        &mut self,
+        id: NodeId,
+        operator: u16,
+        value: ValueId,
+        written: u32,
+    ) -> ValueId {
+        let origin = self.origin(id);
+        let tag_value = self.push(
+            OpKind::TagOf { value },
+            HirType::Int {
                 bits: 32,
                 signed: false,
-            };
-            let positive = matches!(
-                operator,
-                syntax::EQUALS_EQUALS_TOKEN | syntax::EQUALS_EQUALS_EQUALS_TOKEN
-            );
-            let strict = matches!(
-                operator,
-                syntax::EQUALS_EQUALS_EQUALS_TOKEN | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
-            );
-            let op = if positive { BinOp::Eq } else { BinOp::Ne };
+            },
+            origin.clone(),
+        );
+        let unsigned = HirType::Int {
+            bits: 32,
+            signed: false,
+        };
+        let positive = matches!(
+            operator,
+            syntax::EQUALS_EQUALS_TOKEN | syntax::EQUALS_EQUALS_EQUALS_TOKEN
+        );
+        let strict = matches!(
+            operator,
+            syntax::EQUALS_EQUALS_EQUALS_TOKEN | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
+        );
+        let op = if positive { BinOp::Eq } else { BinOp::Ne };
 
-            // One comparison per tag the operator asks about. `===` asks about
-            // the one that was written; `==` asks about both, because `null ==
-            // undefined` is true and is the whole reason the loose operator is
-            // still worth writing.
-            let against = |builder: &mut Self, tag: u32| {
-                let wanted = builder.push(
-                    OpKind::ConstInt(i128::from(tag)),
-                    unsigned.clone(),
-                    origin.clone(),
-                );
-                builder.push(
-                    OpKind::Binary {
-                        op,
-                        lhs: tag_value,
-                        rhs: wanted,
-                    },
-                    HirType::Bool,
-                    origin.clone(),
-                )
-            };
-            if strict {
-                return Ok(against(self, written));
-            }
-            let undefined = against(self, crate::hir::tags::UNDEFINED);
-            let null = against(self, crate::hir::tags::NULL);
-            // De Morgan rather than a negation: `x == null` is "either", and
-            // `x != null` is "neither", so the same two comparisons combine
-            // one way or the other.
-            let join = if positive {
-                BinOp::BitOr
-            } else {
-                BinOp::BitAnd
-            };
-            Ok(self.push(
+        // One comparison per tag the operator asks about. `===` asks about
+        // the one that was written; `==` asks about both, because `null ==
+        // undefined` is true and is the whole reason the loose operator is
+        // still worth writing.
+        let against = |builder: &mut Self, tag: u32| {
+            let wanted = builder.push(
+                OpKind::ConstInt(i128::from(tag)),
+                unsigned.clone(),
+                origin.clone(),
+            );
+            builder.push(
                 OpKind::Binary {
-                    op: join,
-                    lhs: undefined,
-                    rhs: null,
+                    op,
+                    lhs: tag_value,
+                    rhs: wanted,
                 },
                 HirType::Bool,
-                origin,
-            ))
-        })())
+                origin.clone(),
+            )
+        };
+        if strict {
+            return against(self, written);
+        }
+        let undefined = against(self, crate::hir::tags::UNDEFINED);
+        let null = against(self, crate::hir::tags::NULL);
+        // De Morgan rather than a negation: `x == null` is "either", and
+        // `x != null` is "neither", so the same two comparisons combine
+        // one way or the other.
+        let join = if positive {
+            BinOp::BitOr
+        } else {
+            BinOp::BitAnd
+        };
+        self.push(
+            OpKind::Binary {
+                op: join,
+                lhs: undefined,
+                rhs: null,
+            },
+            HirType::Bool,
+            origin,
+        )
     }
 
     /// A generic read may keep a tag until it reaches this comparison, or

@@ -80,7 +80,7 @@ fn every_body_builder_borrows_the_one_program_context() {
             ));
             assert_eq!(
                 builder.calls.generic.map(std::ptr::from_ref),
-                Some(std::ptr::from_ref(&shared.generics.at_call))
+                Some(std::ptr::from_ref(&shared.generics))
             );
             assert_eq!(
                 builder.calls.structural.map(std::ptr::from_ref),

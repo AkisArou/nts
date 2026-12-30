@@ -213,12 +213,7 @@ impl FuncBuilder<'_> {
                 self.kind_of(name),
                 Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN)
             ) {
-                let value = if let Some(initializer) = initializer {
-                    super::assertions::present_payload(self, initializer, value)?
-                } else {
-                    value
-                };
-                self.bind_pattern(name, value, PatternScope::Local)?;
+                self.bind_local_pattern(name, initializer, value)?;
                 continue;
             }
             if let Some(place) = existing {
@@ -270,6 +265,20 @@ impl FuncBuilder<'_> {
             self.mark_initialized(declaration, symbol.0);
         }
         Ok(())
+    }
+
+    fn bind_local_pattern(
+        &mut self,
+        name: NodeId,
+        initializer: Option<NodeId>,
+        value: ValueId,
+    ) -> Result<(), Diagnostic> {
+        let value = if let Some(initializer) = initializer {
+            super::assertions::present_payload(self, initializer, value)?
+        } else {
+            value
+        };
+        self.bind_pattern(name, value, PatternScope::Local)
     }
 
     /// The representation a local declaration holds its value at.
