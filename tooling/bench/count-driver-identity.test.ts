@@ -75,7 +75,7 @@ test("#1478 preserves the native identity for nts-bench naming the string limit 
 });
 
 const acceptance = (driver: string, path = "benchmarks/cases/fib"): CountAcceptance => ({
-  path, backend: "c", perOp: 100, source: "a".repeat(64), driver, commit: "b".repeat(40),
+  path, backend: "c", instructions: 100, reps: 1, source: "a".repeat(64), driver, commit: "b".repeat(40),
   evidence: "~/.cache/nts-scratch/1/count.log", sha256: "c".repeat(64), decision: "a decision", issue: 1,
 });
 const revision = "d".repeat(40);
@@ -206,7 +206,7 @@ test("after a revert restores verified's driver, a stranded approval stays red u
   const path = "benchmarks/cases/fib", source = "a".repeat(64), A = "1".repeat(64), B = "2".repeat(64);
   const evidence = "fresh count at the restored driver\n", read = () => Buffer.from(evidence);
   const sha256 = createHash("sha256").update(evidence).digest("hex");
-  const approvalAt = (driver: string, perOp: number): CountAcceptance => ({ ...acceptance(driver, path), source, perOp, sha256 });
+  const approvalAt = (driver: string, instructions: number): CountAcceptance => ({ ...acceptance(driver, path), source, instructions, sha256 });
   const counted = (instructions: number) => ({ kind: "counted" as const, instructions, reps: 10 });
   const compare = (acceptances: CountAcceptance[]) => compareCounts({
     backend: "c", revision: "d".repeat(40), band: 1, acceptances, readEvidence: read,

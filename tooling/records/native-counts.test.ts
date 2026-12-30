@@ -33,7 +33,7 @@ test("a rise past the band is red, and nothing of the run is accepted", () => {
 const towers = "benchmarks/cases/awfy-towers";
 const evidence = "retained count run with an agreeing repeat\n";
 const approval: CountAcceptance = {
-  path: towers, backend: "llvm", perOp: 657_380, source: SOURCE, driver: DRIVER, commit: OLDER,
+  path: towers, backend: "llvm", instructions: 657_380, reps: 1, source: SOURCE, driver: DRIVER, commit: OLDER,
   evidence: "~/.cache/nts-scratch/1337/core.log", sha256: createHash("sha256").update(evidence).digest("hex"),
   decision: "towers decision", issue: 1337,
 };
@@ -76,7 +76,7 @@ test("the approved reproduced rise becomes the new baseline and its verified rec
 });
 
 test("an approval covers an observation or repeat at the upper edge of the column's band", () => {
-  const input = { ...approvalInput(), band: 2, acceptances: [{ ...approval, perOp: 660_000 }] };
+  const input = { ...approvalInput(), band: 2, acceptances: [{ ...approval, instructions: 660_000 }] };
   const atApproval = new Map([[towers, counted(660_000 * 154, 154)]]);
   const atEdge = new Map([[towers, counted(660_132 * 154, 154)]]);
   for (const [observations, repeats] of [[atEdge, atApproval], [atApproval, atEdge]] as const) {
@@ -88,7 +88,7 @@ test("an approval covers an observation or repeat at the upper edge of the colum
 });
 
 test("an observation or repeat past the approval's band drops it and makes the rise red", () => {
-  const input = { ...approvalInput(), band: 2, acceptances: [{ ...approval, perOp: 660_000 }] };
+  const input = { ...approvalInput(), band: 2, acceptances: [{ ...approval, instructions: 660_000 }] };
   const atEdge = new Map([[towers, counted(660_132 * 154, 154)]]);
   const pastEdge = new Map([[towers, counted(660_132 * 154 + 1, 154)]]);
   for (const [observations, repeats] of [[pastEdge, atEdge], [atEdge, pastEdge]] as const) {
@@ -100,6 +100,32 @@ test("an observation or repeat past the approval's band drops it and makes the r
     assert.match(result.droppedAcceptances[0]!.text, /approval #1337 .*exceeds the approved count by more than the 2 bp band/);
   }
 });
+
+for (const { backend, approved, reps, before, observed, repeat, above } of [
+  { backend: "c", approved: { instructions: 100_047_907, reps: 65_248 }, reps: 65_333,
+    before: 100_049_056, observed: 100_179_736, repeat: 100_179_725, above: 100_198_278 },
+  { backend: "llvm", approved: { instructions: 100_048_422, reps: 65_036 }, reps: 65_121,
+    before: 100_047_690, observed: 100_177_935, repeat: 100_177_931, above: 100_199_218 },
+] as const) {
+  const path = "benchmarks/cases/event-state";
+  const input = {
+    ...approvalInput(), backend, base: base({ [path]: { instructions: before, reps } }, backend),
+    identities: identities(path), acceptances: [{ ...approval, path, backend, ...approved }],
+  };
+  test(`${backend} event-state's recorded count is within the exact approval's band`, () => {
+    const result = compareCounts({ ...input, observations: new Map([[path, counted(observed, reps)]]),
+      repeats: new Map([[path, counted(repeat, reps)]]) });
+    assert.equal(verdictOf([result]), "pass");
+    assert.deepEqual(result.acceptedRises.map(line => line.path), [path]);
+  });
+  test(`${backend} event-state still fails about 2 bp above the exact approval`, () => {
+    const counts = new Map([[path, counted(above, reps)]]);
+    const result = compareCounts({ ...input, observations: counts, repeats: counts });
+    assert.equal(verdictOf([result]), "fail");
+    assert.deepEqual(result.rose.map(line => line.path), [path]);
+    assert.deepEqual(result.droppedAcceptances.map(line => line.cause), ["count"]);
+  });
+}
 
 test("an approval requires a repeat and only covers its own cell", () => {
   const input = approvalInput();
@@ -186,7 +212,8 @@ test("malformed acceptance data refuses the entire named file", t => {
     [{ ...record, unexpected: true }, /acceptance file has fields/],
     [{ ...record, acceptances: [approval, { ...approval, unknown: true }] }, /acceptance 2 has fields/],
     [{ ...record, acceptances: [approval, { ...approval, issue: 42 }] }, /duplicate acceptance/],
-    [{ ...record, acceptances: [{ ...approval, perOp: 657_380.5 }] }, /approved count is not a positive whole number/],
+    [{ ...record, acceptances: [{ ...approval, instructions: 657_380.5 }] }, /approved instructions is not a positive whole number/],
+    [{ ...record, acceptances: [{ ...approval, reps: 0 }] }, /approved repetitions is not a positive whole number/],
   ] as const) {
     writeFileSync(file, JSON.stringify(invalid));
     assert.throws(() => readCountAcceptances(file), (error: Error) => error.message.includes(file) && detail.test(error.message));

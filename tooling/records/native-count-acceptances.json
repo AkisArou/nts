@@ -4,7 +4,8 @@
     {
       "path": "benchmarks/cases/awfy-deltablue",
       "backend": "c",
-      "perOp": 47943278,
+      "instructions": 143829834,
+      "reps": 3,
       "source": "d997a94d3a9398c69abbe2bc99f7ba5a97f5595502e0eaf7da6589edd8c7a211",
       "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
       "commit": "09945f691f281c6d98b7303b1ea789d52e6d139b",
@@ -16,7 +17,8 @@
     {
       "path": "benchmarks/cases/awfy-deltablue",
       "backend": "llvm",
-      "perOp": 47998730,
+      "instructions": 143996191,
+      "reps": 3,
       "source": "d997a94d3a9398c69abbe2bc99f7ba5a97f5595502e0eaf7da6589edd8c7a211",
       "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
       "commit": "09945f691f281c6d98b7303b1ea789d52e6d139b",
@@ -28,7 +30,8 @@
     {
       "path": "benchmarks/cases/clbg-k-nucleotide",
       "backend": "c",
-      "perOp": 14055423,
+      "instructions": 112443380,
+      "reps": 8,
       "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
       "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
       "commit": "fc0cb07a8e943082cd2f64af06ada01cd17872c9",
@@ -40,7 +43,8 @@
     {
       "path": "benchmarks/cases/clbg-k-nucleotide",
       "backend": "llvm",
-      "perOp": 14061481,
+      "instructions": 112491842,
+      "reps": 8,
       "source": "9feff02a5d8977b9d8ef0aa11279fc5e20f73c635ce50dc6e27b95fe23bd05dd",
       "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
       "commit": "fc0cb07a8e943082cd2f64af06ada01cd17872c9",
@@ -52,7 +56,8 @@
     {
       "path": "benchmarks/cases/event-state",
       "backend": "c",
-      "perOp": 1533,
+      "instructions": 100047907,
+      "reps": 65248,
       "source": "1a5751378c41de32a53bde533e50f5620f16c944a3fb657c6756387f0e431782",
       "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
       "commit": "09945f691f281c6d98b7303b1ea789d52e6d139b",
@@ -64,7 +69,8 @@
     {
       "path": "benchmarks/cases/event-state",
       "backend": "llvm",
-      "perOp": 1538,
+      "instructions": 100048422,
+      "reps": 65036,
       "source": "1a5751378c41de32a53bde533e50f5620f16c944a3fb657c6756387f0e431782",
       "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
       "commit": "09945f691f281c6d98b7303b1ea789d52e6d139b",

@@ -535,7 +535,7 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   git('add','tooling/bench/src/main.rs');git('commit','--quiet','-m','change the count driver');
   const candidateDriver=countDriverIdentity(root,git('rev-parse','HEAD'),tools);assert.notEqual(mainDriver,candidateDriver);
   const acceptancesFile=join(root,'tooling/records/native-count-acceptances.json'),policy=readFileSync(acceptancesFile);
-  const row=(driver:string,path:string)=>({path,backend:'c',perOp:100,source:'a'.repeat(64),driver,commit:'b'.repeat(40),
+  const row=(driver:string,path:string)=>({path,backend:'c',instructions:100,reps:1,source:'a'.repeat(64),driver,commit:'b'.repeat(40),
     evidence:'~/.cache/nts-scratch/1/count.log',sha256:'c'.repeat(64),decision:'fixture decision',issue:1});
   const acceptances=(...rows:object[])=>writeFileSync(acceptancesFile,JSON.stringify({version:1,acceptances:rows},null,2)+'\n');
   const check=()=>spawnSync(process.execPath,['tooling/bench/build-records.ts','--check-identities','--output',records],{cwd:root,env:hostEnv,encoding:'utf8'});

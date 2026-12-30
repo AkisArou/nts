@@ -8493,7 +8493,7 @@ const countSteps = ["native-counts"];
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const towersEvidence = "two measurements at 657,380\n";
 const towersApproval = {
-  path: "benchmarks/cases/awfy-towers", backend: "llvm" as const, perOp: 657_380, source: "b".repeat(64), driver: "c".repeat(64),
+  path: "benchmarks/cases/awfy-towers", backend: "llvm" as const, instructions: 657_380, reps: 1, source: "b".repeat(64), driver: "c".repeat(64),
   commit: "a".repeat(40), evidence: "~/.cache/nts-scratch/1337/core.log", sha256: sha256(towersEvidence), decision: "towers decision", issue: 1337,
 };
 const towersIdentity = { source: towersApproval.source, driver: towersApproval.driver };

@@ -113,7 +113,7 @@ test("a probe reports the dropped LLVM approval before an incompatible C base dr
   const identities = new Map([[path, { source, driver: incompatible }]]);
   const comparisons = checkProbeBase(commit, base, identities, incompatible, [{
     path, backend: "llvm", source, driver, commit, evidence: "~/.cache/nts-scratch/1337/core.log",
-    sha256: "e".repeat(64), perOp: 657_380, decision: "towers decision", issue: 1337,
+    sha256: "e".repeat(64), instructions: 657_380, reps: 1, decision: "towers decision", issue: 1337,
   }]);
   assert.equal(verdictOf(comparisons), "fail");
   assert.equal(comparisons.flatMap(comparisonLines).filter(line => line.includes("dropped approval")).length, 1);

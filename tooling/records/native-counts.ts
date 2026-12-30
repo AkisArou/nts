@@ -56,8 +56,8 @@ const positive = (value: unknown, what: string): number => {
 const casePath = /^benchmarks\/cases\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const ACCEPTANCES = fileInput(new URL("./native-count-acceptances.json", import.meta.url));
 
-export interface CountAcceptance extends CountIdentity {
-  path: string; backend: CountBackend; perOp: number; commit: string;
+export interface CountAcceptance extends CountRow {
+  path: string; backend: CountBackend;
   evidence: string; sha256: string; decision: string; issue: number;
 }
 
@@ -83,7 +83,7 @@ function readAcceptanceRecord(file: string, read: () => string): CountAcceptance
     const seen = new Set<string>();
     return record.acceptances.map((value: unknown, index: number) => {
       const label = `acceptance ${index + 1}`, row = object(value, label);
-      fields(row, ["path", "backend", "perOp", "source", "driver", "commit", "evidence", "sha256", "decision", "issue"], label);
+      fields(row, ["path", "backend", "instructions", "reps", "source", "driver", "commit", "evidence", "sha256", "decision", "issue"], label);
       assert.ok(typeof row.path === "string" && casePath.test(row.path), `${label}: invalid benchmark case path`);
       assert.ok(row.backend === "c" || row.backend === "llvm", `${label}: invalid backend`);
       const name = `${row.path} (${row.backend})`;
@@ -94,7 +94,8 @@ function readAcceptanceRecord(file: string, read: () => string): CountAcceptance
         /^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(row.evidence.slice(`~/.cache/nts-scratch/${issue}/`.length)),
       `${name}: expected an evidence file in issue #${issue}'s scratch`);
       assert.ok(typeof row.decision === "string" && row.decision.trim() !== "" && !/[\r\n]/.test(row.decision), `${name}: missing or invalid owner decision reference`);
-      return { path: row.path, backend: row.backend, perOp: positive(row.perOp, `${name}'s approved count`),
+      return { path: row.path, backend: row.backend,
+        instructions: positive(row.instructions, `${name}'s approved instructions`), reps: positive(row.reps, `${name}'s approved repetitions`),
         source: hex(row.source, 64, `${name}'s source`), driver: hex(row.driver, 64, `${name}'s driver`), commit: hex(row.commit, 40, `${name}'s measuring commit`),
         evidence: row.evidence, sha256: hex(row.sha256, 64, `${name}'s evidence SHA-256`), decision: row.decision, issue };
     });
@@ -148,7 +149,7 @@ export function strandedDriverNote(entry: CountAcceptance, before: string, after
 }
 
 const acceptanceDigest = (entry: CountAcceptance): string => createHash("sha256").update(JSON.stringify(entry)).digest("hex");
-const acceptanceName = (entry: CountAcceptance): string => `approval #${entry.issue} (${entry.decision}), ${entry.perOp} per op measured at ${entry.commit}`;
+const acceptanceName = (entry: CountAcceptance): string => `approval #${entry.issue} (${entry.decision}), ${perOp(entry)} per op measured at ${entry.commit}`;
 const readAcceptanceEvidence = (path: string): Uint8Array => readFileSync(join(homedir(), path.slice(2)));
 
 /** An empty policy keeps the original probe key. Entry order has no effect on comparison. */
@@ -407,7 +408,7 @@ export function compareCounts({ backend, base, revision, identities, observation
         const matching = approval.matching.get(path);
         const line = `${text}; its repeat agrees (${perOp(again)} per op)`;
         if (matching && [observed, again].every(count =>
-          changeBasisPoints({ instructions: matching.entry.perOp, reps: 1 }, count).exceeds(band) <= 0)) {
+          changeBasisPoints(matching.entry, count).exceeds(band) <= 0)) {
           // A rise within the approval is already red if its evidence failed.
           if (matching.evidenceValid) {
             const { entry } = matching;

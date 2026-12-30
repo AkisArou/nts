@@ -884,7 +884,7 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   row inside its band keeps the base's row and its measured commit, so rises
   inside the band never accumulate. A case that is gone leaves the snapshot.
 - **Owner-approved rises.** The reviewed `tooling/records/native-count-acceptances.json`
-  file binds each approval to one case and backend, a whole count per operation,
+  file binds each approval to one case and backend, its measured instruction count and repetitions,
   the case source and count driver identities, and the measuring commit. It also
   names the owner decision and issue and the evidence file in the issue's kept
   scratch, with its SHA-256. Core and culprit probes read the file beside their
