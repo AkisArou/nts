@@ -450,6 +450,9 @@ impl FuncBuilder<'_> {
         function: ValueId,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
+        if let Some(intrinsic) = self.intrinsic_of_value(function) {
+            return Err(self.unsupported(id, &format!("binding builtin `{}`", intrinsic.0)));
+        }
         let Some(index) = self
             .closures
             .iter()
@@ -573,7 +576,14 @@ impl FuncBuilder<'_> {
                 // `stored_capture` refused the pair, as "a parameter this copy
                 // re-typed" where no copy was involved
                 // (`blockers/a-function-expression-captured-by-another`).
-                self.children(declaration).into_iter().find(|child| {
+                let children = self.children(declaration);
+                if let Some(initializer) =
+                    super::declaration_initializer(&children, name, |at| self.kind_of(at))
+                    && let Some(index) = self.realm_closure_index(initializer)
+                {
+                    return Some(HirType::Managed(ManagedType::Object(closure_type(index))));
+                }
+                children.into_iter().find(|child| {
                     matches!(
                         self.kind_of(*child),
                         Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
@@ -1019,6 +1029,11 @@ impl FuncBuilder<'_> {
         type_id: TypeId,
         member_name: &str,
     ) -> Result<ValueId, Diagnostic> {
+        if member_name == "length"
+            && let Some(length) = self.intrinsic_length(id, type_id)
+        {
+            return Ok(length);
+        }
         if let Some(answer) = self.function_name(id, value, type_id, member_name)? {
             return Ok(answer);
         }

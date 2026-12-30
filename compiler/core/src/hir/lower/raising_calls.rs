@@ -471,6 +471,9 @@ impl FuncBuilder<'_> {
     /// have the same problem -- and the constants stay the single source of the
     /// sentence, which is the reason they exist.
     fn calls_a_closure(&self, call: NodeId) -> bool {
+        if self.calls_intrinsic_callback(call) {
+            return true;
+        }
         // A constructor reached by `super()` never dispatches at a closure
         // slot, even if the checker supplied no declaration for the call.
         !erased_calls::inline_method(self, call)
@@ -839,6 +842,7 @@ impl FuncBuilder<'_> {
     /// reachable entries** across all 29 runtime corpora.
     pub(super) fn a_raising_body_carries_this_call(&self, id: NodeId) -> Result<(), Diagnostic> {
         if !self.raises
+            || self.intrinsic_constructor_check(id)
             || self.tested_for_a_raise(id)
             || erased_calls::inline_method(self, id)
             || self.calls_empty_callback(id)
@@ -1418,8 +1422,11 @@ impl FuncBuilder<'_> {
     /// the snapshot is the host's, and a `new` of a provided error is this
     /// compiler's own.
     fn calls_compiled_code(&self, call: NodeId) -> bool {
-        if erased_calls::inline_method(self, call) {
+        if erased_calls::inline_method(self, call) || self.intrinsic_constructor_check(call) {
             return false;
+        }
+        if self.calls_intrinsic_callback(call) {
+            return true;
         }
         // A function value of this program, called through `call` or `apply`.
         if self.through_call_or_apply(call).is_some() {

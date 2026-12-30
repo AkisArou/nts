@@ -220,6 +220,7 @@ impl FuncBuilder<'_> {
         let [target] = children.as_slice() else {
             return Err(self.unsupported(id, "a `delete` of unexpected shape"));
         };
+        self.refuse_realm_member_write(*target)?;
         if let Some(result) = self.probe_class_prototype_delete(*target) {
             result?;
             return Ok(self.unknown_cut_value(id, HirType::Bool));
@@ -694,6 +695,7 @@ impl FuncBuilder<'_> {
 
     pub(super) fn place_of(&mut self, target: NodeId) -> Result<Place, Diagnostic> {
         self.check_ambient_value_root(target)?;
+        self.refuse_realm_member_write(target)?;
         // **Parentheses around a target change nothing about where it writes.**
         // `(x) = 5`, `(x)++`, `(o.k) = 7` and `for ((v) of xs)` are all
         // ordinary JavaScript -- the grammar's *cover* production, which is why
@@ -847,6 +849,7 @@ impl FuncBuilder<'_> {
         target: NodeId,
         symbol: nts_semantic_schema::SymbolId,
     ) -> Result<Place, Diagnostic> {
+        self.refuse_realm_binding_write(target, symbol)?;
         self.request_capture(symbol.0);
         if let Some(declaration) = self.initialization.uninitialized_local(target, symbol.0) {
             return Ok(Place::UninitializedBinding {

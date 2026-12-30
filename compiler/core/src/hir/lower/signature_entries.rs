@@ -1,13 +1,13 @@
 //! Publish callable signature layouts and entry bridges.
 
 use super::{
-    Absent, Arrival, Arrivals, Block, Callee, ClosureInfo, ClosureSource, Facts, Func, FuncBuilder,
-    Hierarchy, HirType, Layout, LayoutCollector, Location, LoweringSnapshot, ManagedType, NodeId,
-    NodeKind, Op, OpKind, Origin, Param, ParamShape, Program, RAISING_SUFFIX, SemanticSnapshot,
-    Shared, Terminator, TypeId, TypeKind, ValueId, closure_names, declaration_shell, erasable,
-    fill_raising_member_slots, is_a_declaration_path, is_signature_name, member_origins,
-    objects_in, representation, result_crosses, shared_generator_result, signature_name, syntax,
-    uniform_inputs, virtual_returns,
+    Absent, Arrival, Arrivals, Block, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
+    FuncBuilder, Hierarchy, HirType, Layout, LayoutCollector, Location, LoweringSnapshot,
+    ManagedType, NodeId, NodeKind, Op, OpKind, Origin, Param, ParamShape, Program, RAISING_SUFFIX,
+    SemanticSnapshot, Shared, Terminator, TypeId, TypeKind, ValueId, closure_names,
+    declaration_shell, erasable, fill_raising_member_slots, is_a_declaration_path,
+    is_signature_name, member_origins, objects_in, representation, result_crosses,
+    shared_generator_result, signature_name, syntax, uniform_inputs, virtual_returns,
 };
 
 /// Closures whose `#call` disagrees with a slot they were admitted into.
@@ -1283,20 +1283,26 @@ impl FuncBuilder<'_> {
     /// name: this is the only place in the compiler where "this closure was let
     /// into that slot" is visible, and the arm it sits in returns the pointer
     /// unchanged a line later.
-    pub(super) fn record_arrival(&mut self, have: &HirType, want: &HirType, id: NodeId) {
+    pub(super) fn record_arrival(
+        &mut self,
+        have: &HirType,
+        want: &HirType,
+        id: NodeId,
+    ) -> Result<(), Diagnostic> {
         let (
             HirType::Managed(ManagedType::Object(from)),
             HirType::Managed(ManagedType::Object(to)),
         ) = (have, want)
         else {
-            return;
+            return Ok(());
         };
         if from == to {
-            return;
+            return Ok(());
         }
         let Some((params, ret)) = signature_key(self.snapshot, *to) else {
-            return;
+            return Ok(());
         };
+        self.check_intrinsic_signature(id, *from, &params)?;
         if self
             .layouts
             .iter()
@@ -1304,7 +1310,7 @@ impl FuncBuilder<'_> {
             .is_some_and(|layout| is_signature_name(&layout.name))
         {
             self.arrivals.signature_flows.push((*from, *to));
-            return;
+            return Ok(());
         }
         // A builder holds only the layouts it discovered itself, so a closure
         // made by another builder -- one a closure body captured and returns
@@ -1324,7 +1330,7 @@ impl FuncBuilder<'_> {
         };
         if !closure {
             self.arrivals.opaque_arrivals.push((*from, *to));
-            return;
+            return Ok(());
         }
         let parameters = params.iter().map(|t| self.represent(*t)).collect();
         let kinds = params
@@ -1341,5 +1347,6 @@ impl FuncBuilder<'_> {
             returns,
             kinds,
         });
+        Ok(())
     }
 }

@@ -28,6 +28,9 @@ pub(super) fn widest_closure(snapshot: &SemanticSnapshot, closures: &[ClosureInf
             closure.source != ClosureSource::LiteralEnvironment && closure.refusal.is_none()
         })
         .filter_map(|closure| {
+            if let ClosureSource::Intrinsic(intrinsic) = closure.source {
+                return Some(super::realm_functions::arity(intrinsic));
+            }
             let ty = *snapshot.node_types.get(&closure.node)?;
             Some(signature_key(snapshot, ty)?.0.len())
         })
@@ -132,6 +135,8 @@ pub(super) enum ClosureSource {
     /// is the same object everywhere it is written. An event emitter removing
     /// a listener depends on exactly that.
     Function,
+    /// One immutable function object per observed realm intrinsic.
+    Intrinsic(crate::hir::features::IntrinsicId),
     /// A **method** used as a value, whose receiver the closure carries.
     ///
     /// `const g = c.twice` is a function object that remembers `c`. A free
@@ -1010,6 +1015,7 @@ pub(super) fn collect_closures(
             }),
     );
     closures.extend(literal_environments);
+    super::realm_functions::collect(&probe, &mut closures);
     closures
 }
 

@@ -1,4 +1,4 @@
-//! Select the lossless uniform ABI for signatures a rest closure can reach.
+//! Select the lossless uniform ABI for callables that observe which arguments were supplied.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -50,12 +50,12 @@ struct Targets {
 }
 
 impl Targets {
-    fn can_reach_rest(
+    fn needs_supplied_entry(
         &self,
-        has_rest: impl Fn(&usize) -> bool,
-        opaque_can_reach_rest: bool,
+        needs_supplied: impl Fn(&usize) -> bool,
+        opaque_needs_supplied_entry: bool,
     ) -> bool {
-        self.known.iter().any(has_rest) || (self.open && opaque_can_reach_rest)
+        self.known.iter().any(needs_supplied) || (self.open && opaque_needs_supplied_entry)
     }
 
     fn positional_call(
@@ -223,9 +223,10 @@ fn target_groups(
 struct BodyShape {
     fixed: usize,
     rest: Option<HirType>,
+    empty_number: bool,
 }
 
-fn shape_of(body: &Func) -> BodyShape {
+fn shape_of(body: &Func, empty_number: bool) -> BodyShape {
     let params = body.params.get(1..).unwrap_or_default();
     let rest = params
         .last()
@@ -233,20 +234,21 @@ fn shape_of(body: &Func) -> BodyShape {
     BodyShape {
         fixed: params.len() - usize::from(rest.is_some()),
         rest: rest.map(|param| param.ty.clone()),
+        empty_number,
     }
 }
 
-fn rest_classes(
+fn supplied_classes(
     program: &Program,
     group: &Targets,
     callable: &BTreeSet<usize>,
-    has_rest: impl Fn(&usize) -> bool,
+    needs_supplied: impl Fn(&usize) -> bool,
 ) -> Vec<TypeId> {
     group
         .known
         .iter()
         .chain(callable.iter().filter(|_| group.open))
-        .filter(|at| has_rest(at))
+        .filter(|at| needs_supplied(at))
         .filter_map(|&at| closure_class(program, at))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -265,13 +267,15 @@ fn body_shapes(
     program: &Program,
     by_name: &FxHashMap<String, usize>,
     slot: u32,
+    number: Option<TypeId>,
 ) -> Vec<Option<BodyShape>> {
     program
         .layouts
         .iter()
         .map(|layout| {
             let name = layout.methods.get(&slot)?;
-            Some(shape_of(&program.funcs[*by_name.get(name)?]))
+            let empty_number = number.is_some_and(|ty| layout.types.contains(&ty));
+            Some(shape_of(&program.funcs[*by_name.get(name)?], empty_number))
         })
         .collect()
 }
@@ -465,8 +469,13 @@ impl PositionalSpreads {
         let width = entry.params.len().saturating_sub(UNIFORM_ARGUMENTS);
         let mut builder = FuncBuilder::probe(snapshot);
         let fixed = key.1.widest().min(width);
-        let adapter =
-            builder.supplied_entry(name.clone(), entry, (fixed, None), &key.2, Some(&key.1))?;
+        let adapter = builder.supplied_entry(
+            name.clone(),
+            entry,
+            (fixed, None, false),
+            &key.2,
+            Some(&key.1),
+        )?;
         program.funcs.push(adapter);
         self.0.insert(key, name.clone());
         Some(name)
@@ -483,6 +492,7 @@ pub(super) fn select(
     entries: &[SignatureEntry],
     program: &mut Program,
     first_slot: usize,
+    number: Option<TypeId>,
 ) -> BTreeSet<usize> {
     let Some(written_slot) = program.closure_slot else {
         return BTreeSet::new();
@@ -499,36 +509,36 @@ pub(super) fn select(
         .enumerate()
         .flat_map(|(at, layout)| layout.types.iter().map(move |ty| (*ty, at)))
         .collect();
-    let bodies = body_shapes(program, &by_name, written_slot);
+    let bodies = body_shapes(program, &by_name, written_slot, number);
     let groups = target_groups(program, arrivals, entries, &layouts);
     let callable: BTreeSet<_> = groups
         .iter()
         .enumerate()
         .filter_map(|(at, group)| group.known.contains(&at).then_some(at))
         .collect();
-    let mut rest_bodies: BTreeSet<_> = bodies
+    let mut supplied_bodies: BTreeSet<_> = bodies
         .iter()
         .enumerate()
         .filter_map(|(at, shape)| {
             shape
                 .as_ref()
-                .is_some_and(|body| body.rest.is_some())
+                .is_some_and(|body| body.rest.is_some() || body.empty_number)
                 .then_some(at)
         })
         .collect();
     // Opaque arrivals can hide any compiled rest body. With no such body,
     // fixed-arity foreign callbacks can use their existing positional entry.
-    let opaque_can_reach_rest = callable.iter().any(|at| rest_bodies.contains(at));
+    let opaque_needs_supplied_entry = callable.iter().any(|at| supplied_bodies.contains(at));
     let has_tuples = arrivals
         .uniform_sites
         .iter()
         .any(|site| site.tuple_absences.is_some());
-    let site_targets = if opaque_can_reach_rest || has_tuples {
+    let site_targets = if opaque_needs_supplied_entry || has_tuples {
         site_targets(program, arrivals, &by_name, &layouts)
     } else {
         FxHashMap::default()
     };
-    let mut bound = if rest_bodies.is_empty() {
+    let mut bound = if supplied_bodies.is_empty() {
         BoundEntries::default()
     } else {
         bound_entries(
@@ -546,18 +556,21 @@ pub(super) fn select(
             .filter_map(|(&(at, _), forward)| {
                 forward
                     .targets
-                    .can_reach_rest(|at| rest_bodies.contains(at), opaque_can_reach_rest)
+                    .needs_supplied_entry(
+                        |at| supplied_bodies.contains(at),
+                        opaque_needs_supplied_entry,
+                    )
                     .then_some(at)
             })
             .collect();
-        let len = rest_bodies.len();
-        rest_bodies.extend(additions);
-        if len == rest_bodies.len() {
+        let len = supplied_bodies.len();
+        supplied_bodies.extend(additions);
+        if len == supplied_bodies.len() {
             break;
         }
     }
-    bound.retain(|(at, _), _| rest_bodies.contains(at));
-    let has_rest = |at: &usize| rest_bodies.contains(at);
+    bound.retain(|(at, _), _| supplied_bodies.contains(at));
+    let needs_supplied = |at: &usize| supplied_bodies.contains(at);
     // A bound body looks fixed to the typed-entry optimizer. Keep its
     // signatures uniform when it forwards to an array-rest body.
     let forwarding_layouts: BTreeSet<_> = bound.keys().map(|&(at, _)| at).collect();
@@ -566,7 +579,7 @@ pub(super) fn select(
         .enumerate()
         .filter_map(|(at, group)| {
             group
-                .can_reach_rest(|at| forwarding_layouts.contains(at), false)
+                .needs_supplied_entry(|at| forwarding_layouts.contains(at), false)
                 .then_some(at)
         })
         .collect();
@@ -585,12 +598,12 @@ pub(super) fn select(
         let group = site_targets
             .get(&(function, site.answered))
             .unwrap_or(&groups[signature]);
-        let rest = group.can_reach_rest(has_rest, opaque_can_reach_rest);
-        if !rest && site.written_when_fixed {
+        let supplied = group.needs_supplied_entry(needs_supplied, opaque_needs_supplied_entry);
+        if !supplied && site.written_when_fixed {
             use_written_call(&mut program.funcs[function], site);
             continue;
         }
-        if !rest && site.spread.is_none() {
+        if !supplied && site.spread.is_none() {
             continue;
         }
         let func = &program.funcs[function];
@@ -598,7 +611,7 @@ pub(super) fn select(
             continue;
         };
         let shape = shape_at(site, func);
-        if !rest {
+        if !supplied {
             let call = group.positional_call(program, &bodies, &callable, signature, original);
             if shape.packed || call.widest() <= shape.positions {
                 continue;
@@ -613,7 +626,7 @@ pub(super) fn select(
         let packed = shape.packed;
         let slot = variants.slot(original, shape, signature, group, &callable);
         if packed {
-            let classes = rest_classes(program, group, &callable, has_rest);
+            let classes = supplied_classes(program, group, &callable, needs_supplied);
             dispatch_supplied(&mut program.funcs[function], site, slot, classes);
             continue;
         }
@@ -635,7 +648,7 @@ pub(super) fn select(
     // Every class whose supplied entry observes how many arguments arrived:
     // an array-rest body, or a bound wrapper that can reach one. A positional
     // entry pads to its width, so none of these may be recovered to it.
-    program.supplied_count_observers = rest_bodies
+    program.supplied_count_observers = supplied_bodies
         .iter()
         .flat_map(|&at| program.layouts[at].types.iter().copied())
         .collect();
@@ -873,7 +886,14 @@ fn publish(
                 route,
             )
         } else {
-            builder.supplied_entry(name.clone(), entry, (fixed, rest), &variant.shape, None)
+            let empty_number = shape.is_some_and(|shape| shape.empty_number);
+            builder.supplied_entry(
+                name.clone(),
+                entry,
+                (fixed, rest, empty_number),
+                &variant.shape,
+                None,
+            )
         };
         if let Some(function) = function {
             layout.methods.insert(variant.slot, name);

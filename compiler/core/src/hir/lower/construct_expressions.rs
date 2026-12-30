@@ -519,6 +519,9 @@ impl FuncBuilder<'_> {
             .ok_or_else(|| self.unsupported(id, "a `new` with no callee"))?;
         let callee = site.callee;
         self.check_value_identity(callee)?;
+        if let Some(construction) = self.lower_nonconstructor(id, callee) {
+            return construction;
+        }
         // **A bound Java class is constructed on the other side, and this has
         // to come before the name is required.** Everything below -- the
         // layout, the allocation, the constructor call -- describes building an

@@ -66,7 +66,7 @@ pub(super) fn narrowed(
         return builder.narrowed(at, read);
     };
     let use_ = use_of(builder, at);
-    if use_ == Use::Asks {
+    if use_ == Use::Asks || passes_held_receiver_as_erased(builder, at) {
         return Ok(read);
     }
     let Some(null_is) = use_.null_reads_as(tag) else {
@@ -322,8 +322,8 @@ pub(super) fn names_a_claim(
 /// whether it is there. The name holds the value the read answered, absence
 /// included, and each use of it is a use of the read.
 ///
-/// Within one function: a closure keeps a capture at the type the checker
-/// gives the name.
+/// A builtin receiver is observed by tag even through a closure. Other
+/// consumers currently retain the read within one function.
 pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> bool {
     if builder.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION)
         || builder.declaration_kind(declaration) != nts_semantic_schema::VariableKind::Const
@@ -345,13 +345,37 @@ pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> b
     }
     let owner = super::closed_calls::enclosing_function(builder, declaration);
     let mentions = builder.snapshot.mentions_of(symbol);
-    owner.is_some()
-        && mentions
-            .iter()
-            .all(|&at| super::closed_calls::enclosing_function(builder, at) == owner)
-        && mentions
-            .iter()
-            .any(|&at| at != name && at != declaration && asks(builder, at))
+    (!builder.is_module_scope(declaration) && has_intrinsic_receiver_use(builder, symbol))
+        || owner.is_some()
+            && mentions
+                .iter()
+                .all(|&at| super::closed_calls::enclosing_function(builder, at) == owner)
+            && mentions
+                .iter()
+                .any(|&at| at != name && at != declaration && asks(builder, at))
+}
+
+fn has_intrinsic_receiver_use(
+    builder: &FuncBuilder<'_>,
+    symbol: nts_semantic_schema::SymbolId,
+) -> bool {
+    builder.snapshot.mentions_of(symbol).iter().any(|&at| {
+        let at = builder.replay_outer_value(at);
+        builder
+            .syntactic_parent(at)
+            .is_some_and(|call| builder.is_intrinsic_receiver_argument(call, at))
+    })
+}
+
+/// An erased argument can already carry every result of the original read.
+fn passes_held_receiver_as_erased(builder: &FuncBuilder<'_>, at: NodeId) -> bool {
+    builder.expecting_at == Some(at)
+        && builder.expecting == Some(HirType::Erased)
+        && builder.kind_of(at) == Some(syntax::IDENTIFIER)
+        && builder
+            .node(at)
+            .symbol
+            .is_some_and(|symbol| has_intrinsic_receiver_use(builder, symbol))
 }
 
 /// The tag a read at `at` must carry and the stop's words, where its type is
@@ -435,6 +459,9 @@ fn classify_use(builder: &FuncBuilder<'_>, node: NodeId, numeric_types: bool) ->
             | syntax::ELEMENT_ACCESS_EXPRESSION
             | syntax::CALL_EXPRESSION,
         ) if builder.optional_chain_link(parent) == (Some(at), true) => Use::Asks,
+        Some(syntax::CALL_EXPRESSION) if builder.is_intrinsic_receiver_argument(parent, at) => {
+            Use::Asks
+        }
         // Held as it came, for the name's own uses to take.
         Some(syntax::VARIABLE_DECLARATION) if holds_a_claim(builder, parent) => Use::Asks,
         // The condition, which is tested for truthiness and nothing else.

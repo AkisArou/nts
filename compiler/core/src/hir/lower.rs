@@ -1535,6 +1535,7 @@ pub fn lower_within(
             &signature_entries,
             &mut lowered.program,
             hierarchy.table_size(),
+            realm_functions::number_constructor(&closures),
         );
         typed_signatures::type_signature_calls(
             snapshot,
@@ -2852,6 +2853,7 @@ mod queued_generators;
 mod raising_calls;
 mod raising_copies;
 mod raising_reachability;
+mod realm_functions;
 mod realm_reads;
 mod receiver_binding;
 mod reference_index;

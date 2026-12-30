@@ -1,5 +1,6 @@
 //! Read or update array elements and lower array methods, choosing counted-element helpers where ownership requires them.
 
+use super::iteration_callbacks::IterationCallback;
 use super::{
     Absent, ArrayFill, BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType,
     MethodsOf, NodeId, NumericBuiltin, OpKind, Origin, Step, Terminator, TypeKind, UnOp, ValueId,
@@ -176,6 +177,9 @@ impl FuncBuilder<'_> {
         self.check_ambient_value_root(id)?;
         self.check_native_brand_read(id)?;
         if let Some(read) = self.lower_realm_function_metadata(id) {
+            return read;
+        }
+        if let Some(read) = self.lower_realm_function(id) {
             return read;
         }
         if self.checked_computed_static_member(id).is_some() {
@@ -881,7 +885,17 @@ impl FuncBuilder<'_> {
         // [`Self::lower_iteration`].
         if let Some(walked) = iteration_method(&name) {
             let (callback, seed) = self.iteration_arguments(id, &name, walked, arguments)?;
-            self.require_written_callback(id, &name, callback)?;
+            // Reading a function value can have effects before the seed is evaluated.
+            let callback = if let Some(intrinsic) = self.intrinsic_callback(callback) {
+                IterationCallback::Intrinsic {
+                    at: callback,
+                    intrinsic,
+                    callable: self.lower_expression(callback)?,
+                }
+            } else {
+                self.require_written_callback(id, &name, callback)?;
+                IterationCallback::Written(callback)
+            };
             let seed = match seed {
                 Some(seed) => Some(self.lower_seed(id, seed)?),
                 None => None,

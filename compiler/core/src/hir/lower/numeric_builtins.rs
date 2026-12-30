@@ -6,7 +6,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NumberFormat {
+pub(super) enum NumberFormat {
     Fixed,
     Precision,
     Exponential,
@@ -38,7 +38,7 @@ impl FuncBuilder<'_> {
     /// Lifted out of [`Self::lower_method_call`] for length, and the split is
     /// where it would be anyway: everything here is about the *argument* having
     /// a domain, and nothing above it is.
-    fn lower_radix_to_string(
+    pub(super) fn lower_radix_to_string(
         &mut self,
         id: NodeId,
         value: ValueId,
@@ -240,7 +240,7 @@ impl FuncBuilder<'_> {
         Ok(result)
     }
 
-    fn number_format_default(
+    pub(super) fn number_format_default(
         &mut self,
         value: ValueId,
         format: NumberFormat,
@@ -360,6 +360,17 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         let digits = self.builtin_number_argument((id, source), builtin, 1, digits)?;
         let digits = self.coerce(digits, &HirType::NUMBER, source)?;
+        self.format_with_number_width(id, value, digits, format, origin)
+    }
+
+    pub(super) fn format_with_number_width(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        digits: ValueId,
+        format: NumberFormat,
+        origin: Origin,
+    ) -> Result<ValueId, Diagnostic> {
         let digits = self.lower_to_integer_or_infinity(digits, &origin);
         let out_of_range = self.new_block();
         let carry_on = self.new_block();

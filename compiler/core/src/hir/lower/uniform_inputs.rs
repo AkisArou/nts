@@ -190,7 +190,7 @@ impl FuncBuilder<'_> {
         &mut self,
         name: String,
         entry: &Func,
-        (arity, rest): (usize, Option<&HirType>),
+        (arity, rest, empty_number): (usize, Option<&HirType>, bool),
         shape: &SuppliedShape,
         positional: Option<&PositionalCall>,
     ) -> Option<Func> {
@@ -224,10 +224,18 @@ impl FuncBuilder<'_> {
         let undefined = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
         let mut args = vec![ValueId(0), value(super::super::UNIFORM_THIS)];
         for at in 0..arity {
+            // Number() is +0, while Number(undefined) is NaN. Only a
+            // supplied-sequence adapter can distinguish the two.
+            let missing = if empty_number && at == 0 && positions.is_empty() {
+                let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+                self.erase_supplied(zero, &HirType::NUMBER, Absent::Impossible, origin)
+            } else {
+                undefined
+            };
             let raw = if let Some(&raw) = positions.get(at) {
                 raw
             } else if shape.packed {
-                self.read_packed_position(shape, &spreads, at, rest.is_some(), undefined, origin)
+                self.read_packed_position(shape, &spreads, at, rest.is_some(), missing, origin)
             } else if shape.spread.is_some() {
                 let index = at - shape.positions;
                 let offset = self.argument_index(index, origin);
@@ -237,11 +245,11 @@ impl FuncBuilder<'_> {
                     .as_ref()
                     .filter(|_| rest.is_none())
                     .and_then(|absences| absences.get(index).copied());
-                self.spread_position(spread, offset, undefined, origin, |builder| {
+                self.spread_position(spread, offset, missing, origin, |builder| {
                     builder.erase_spread_at(spread, offset, positional, origin)
                 })
             } else {
-                undefined
+                missing
             };
             args.push(raw);
         }

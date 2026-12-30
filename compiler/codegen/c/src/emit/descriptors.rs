@@ -383,10 +383,15 @@ pub(super) fn emit_object_descriptors(
         // header. `NTS_IMMORTAL` is what keeps reference counting away from
         // storage that was never allocated and must never be freed.
         if demand.static_closures.contains(&index) {
+            let immutable = if layout.is_intrinsic(program) {
+                "const "
+            } else {
+                ""
+            };
             writer.line(
                 origin,
                 format!(
-                    "static {name} {} = {{{{&__nts_desc_{name}, NTS_IMMORTAL, 0, 0}}}};",
+                    "static {immutable}{name} {} = {{{{&__nts_desc_{name}, NTS_IMMORTAL, 0, 0}}}};",
                     static_closure_name(layout)
                 ),
             );

@@ -118,11 +118,26 @@ pub(super) fn static_closure_text(
     context: &Context<'_>,
 ) -> Result<String, Diagnostic> {
     let layout = layout_of(context.program, &op.ty, &op.origin)?;
-    Ok(format!("{name} = &{};", static_closure_name(layout)))
+    let address = static_closure_address(context.program, layout);
+    Ok(format!("{name} = {address};"))
 }
 
 pub(super) fn static_closure_name(layout: &nts_core::hir::Layout) -> String {
     format!("__nts_fnval_{}", object_type_name(layout))
+}
+
+pub(super) fn static_closure_address(
+    program: &nts_core::hir::Program,
+    layout: &nts_core::hir::Layout,
+) -> String {
+    let name = static_closure_name(layout);
+    if layout.is_intrinsic(program) {
+        // The managed ABI uses one pointer type for static and heap objects.
+        // Its retain and release paths honor the immortal header.
+        format!("({} *)&{name}", object_type_name(layout))
+    } else {
+        format!("&{name}")
+    }
 }
 
 /// A C struct per object type, and its descriptor.

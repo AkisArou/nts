@@ -436,6 +436,16 @@ impl FuncBuilder<'_> {
         operand: NodeId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
+        self.ordinary_number_hint(site, operand, value, false)
+    }
+
+    pub(super) fn ordinary_number_hint(
+        &mut self,
+        site: NodeId,
+        operand: NodeId,
+        value: ValueId,
+        intrinsic: bool,
+    ) -> Result<ValueId, Diagnostic> {
         let HirType::Managed(ManagedType::Object(type_id)) =
             self.values[value.0 as usize].ty.clone()
         else {
@@ -445,7 +455,7 @@ impl FuncBuilder<'_> {
         self.require_ordinary_primitive_conversion(operand, type_id)?;
         for member in ["valueOf", "toString"] {
             let Some((answers, returns)) =
-                self.conversion_member(site, operand, type_id, member)?
+                self.conversion_member(site, operand, type_id, member, intrinsic)?
             else {
                 continue;
             };
@@ -507,6 +517,7 @@ impl FuncBuilder<'_> {
         operand: NodeId,
         type_id: TypeId,
         member: &str,
+        intrinsic: bool,
     ) -> Result<Option<(bool, HirType)>, Diagnostic> {
         if iterator_calls::Method::resolve(self, type_id, &MemberKey::named(member))
             .is_none_or(|method| method.targets.is_empty())
@@ -547,11 +558,12 @@ impl FuncBuilder<'_> {
         // the descriptor and carries its own raising entries, as it did before
         // this site learned to call members -- and a `valueOf` is refused,
         // having no such conversion to fall back on.
-        if !self
-            .iterators
-            .at(site)
-            .iter()
-            .any(|method| method.receiver == type_id && method.key == MemberKey::named(member))
+        if !intrinsic
+            && !self
+                .iterators
+                .at(site)
+                .iter()
+                .any(|method| method.receiver == type_id && method.key == MemberKey::named(member))
         {
             if member == "toString" {
                 return Ok(None);

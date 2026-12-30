@@ -57,6 +57,9 @@ pub(super) enum Written {
 pub(super) fn written(probe: &FuncBuilder, closure: &ClosureInfo) -> Written {
     match closure.source {
         ClosureSource::Bound => Written::Bound,
+        ClosureSource::Intrinsic(intrinsic) => {
+            Written::Is(super::realm_functions::name(intrinsic).to_owned())
+        }
         ClosureSource::Authored
         | ClosureSource::LiteralEnvironment
         | ClosureSource::Function

@@ -510,7 +510,7 @@ impl FuncBuilder<'_> {
             if let Some(why) = self.result_of_another_layout(id, &have, want) {
                 return Err(self.unsupported(id, &why));
             }
-            self.record_arrival(&have, want, id);
+            self.record_arrival(&have, want, id)?;
             if Self::tagged_collection_view(&have, want) {
                 return Ok(self.collection_view(id, value, want.clone()));
             }

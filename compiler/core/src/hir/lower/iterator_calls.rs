@@ -238,11 +238,18 @@ impl Plan {
     /// `FuncBuilder::ordinary_to_primitive` refuses a call this did not list.
     fn conversion_methods(&mut self, probe: &FuncBuilder<'_>, at: NodeId) -> Vec<Rc<Method>> {
         let mut methods = Vec::new();
-        for operand in converted_operands(probe, at) {
-            let Some(HirType::Managed(ManagedType::Object(receiver))) = probe.type_of(operand)
-            else {
-                continue;
-            };
+        let receivers = if probe.intrinsic_number_conversion_at(at) {
+            self.value_of.clone()
+        } else {
+            converted_operands(probe, at)
+                .into_iter()
+                .filter_map(|operand| match probe.type_of(operand) {
+                    Some(HirType::Managed(ManagedType::Object(receiver))) => Some(receiver),
+                    _ => None,
+                })
+                .collect()
+        };
+        for receiver in receivers {
             for key in ["valueOf", "toString"] {
                 if let Some(method) =
                     self.resolve_method(probe, receiver, &super::MemberKey::named(key))

@@ -225,6 +225,9 @@ impl FuncBuilder<'_> {
         // `v1` rightly has no declaration.
         if ty.0 >= crate::hir::SYNTHETIC_TYPE_FLOOR {
             let info = self.closures.get(closure_index(ty))?;
+            if let super::ClosureSource::Intrinsic(intrinsic) = info.source {
+                return Some(super::realm_functions::result_type(intrinsic));
+            }
             if generic_values::is_canonical(self.snapshot, info) {
                 return Some(HirType::Erased);
             }

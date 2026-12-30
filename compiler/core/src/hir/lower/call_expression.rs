@@ -551,6 +551,7 @@ impl FuncBuilder<'_> {
             .symbol
             .is_some_and(|symbol| self.bindings.contains_key(&symbol.0));
         if locally_bound
+            || self.intrinsic_binding(callee_node).is_some()
             || (declaration.is_none()
                 && self.is_function_typed(callee_node)
                 && !self.names_a_declared_function(callee_node))

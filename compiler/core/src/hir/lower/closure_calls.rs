@@ -567,6 +567,20 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let mut args = vec![receiver];
+        if self.intrinsic_of_value(receiver).is_some()
+            && arguments
+                .iter()
+                .all(|&at| self.kind_of(at) != Some(syntax::SPREAD_ELEMENT))
+        {
+            // The intrinsic itself interprets each value. A signature such as
+            // toPrecision's optional number grants no conversion at this site.
+            for &argument in arguments {
+                let raw = self.lower_expecting(argument, &HirType::Erased)?;
+                args.push(self.erase_uniform_argument(raw, id, Some((argument, None)))?);
+            }
+            let callee = self.closure_callee(id, callee_node, receiver)?;
+            return self.finish_closure_call(id, receiver, this, callee, args);
+        }
         self.argument_sources
             .insert(id, UniformArguments::default());
         args.extend(self.lower_arguments_on(id, arguments, receiver)?);

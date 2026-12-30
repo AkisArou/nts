@@ -75,7 +75,7 @@ use calls::{native_column, virtual_signature};
 use context::{Context, Emission, HelperName};
 use fields::c_member_at;
 use functions::{FrameSlots, format_signature, signature, value_name};
-use layouts::{layout_of, static_closure_name};
+use layouts::layout_of;
 use literals::c_string;
 #[cfg(test)]
 use literals::integer_literal;

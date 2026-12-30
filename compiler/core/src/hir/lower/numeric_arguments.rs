@@ -426,11 +426,29 @@ impl FuncBuilder<'_> {
         self.tagged_builtin_number(at, value, undefined)
     }
 
-    fn tagged_builtin_number(
+    pub(super) fn tagged_builtin_number(
         &mut self,
         at: NodeId,
         value: ValueId,
         undefined: Undefined,
+    ) -> Result<ValueId, Diagnostic> {
+        self.tagged_number(at, value, undefined, false)
+    }
+
+    pub(super) fn tagged_explicit_number(
+        &mut self,
+        at: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.tagged_number(at, value, Undefined::ToNumber, true)
+    }
+
+    fn tagged_number(
+        &mut self,
+        at: NodeId,
+        value: ValueId,
+        undefined: Undefined,
+        explicit: bool,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(at);
         let tag = self.push(OpKind::TagOf { value }, I32, origin.clone());
@@ -449,7 +467,7 @@ impl FuncBuilder<'_> {
         let number = self.push(OpKind::unerase(value), HirType::NUMBER, origin);
         merge.jump(self, number);
         self.switch_to(cold);
-        self.non_number_builtin(at, (value, tag), undefined, &merge)?;
+        self.non_number_builtin(at, (value, tag), undefined, explicit, &merge)?;
         self.switch_to(merge.block);
         Ok(merge.value)
     }
@@ -459,6 +477,7 @@ impl FuncBuilder<'_> {
         at: NodeId,
         (value, tag): (ValueId, ValueId),
         undefined: Undefined,
+        explicit: bool,
         merge: &NumericMerge,
     ) -> Result<(), Diagnostic> {
         let absent = self.new_block();
@@ -476,6 +495,9 @@ impl FuncBuilder<'_> {
         merge.jump(self, default);
         self.switch_to(next);
         for (expected, name) in [(tags::SYMBOL, "Symbol"), (tags::BIGINT, "BigInt")] {
+            if explicit && expected == tags::BIGINT {
+                continue;
+            }
             let throwing = self.new_block();
             let next = self.new_block();
             let matches = is_tag(self, at, tag, expected);
@@ -491,7 +513,7 @@ impl FuncBuilder<'_> {
             self.terminate(Terminator::Unreachable);
             self.switch_to(next);
         }
-        self.primitive_builtin_number(at, value, tag, merge);
+        self.primitive_builtin_number(at, value, tag, explicit, merge);
         Ok(())
     }
 
@@ -510,10 +532,12 @@ impl FuncBuilder<'_> {
         at: NodeId,
         value: ValueId,
         tag: ValueId,
+        explicit: bool,
         merge: &NumericMerge,
     ) {
         let primitive = self.new_block();
-        for allowed in [tags::BOOLEAN, tags::STRING, tags::NULL] {
+        let allowed = [tags::BOOLEAN, tags::STRING, tags::NULL];
+        for allowed in allowed.into_iter().chain(explicit.then_some(tags::BIGINT)) {
             let next = self.new_block();
             let matches = is_tag(self, at, tag, allowed);
             self.terminate(Terminator::Branch {
@@ -532,8 +556,12 @@ impl FuncBuilder<'_> {
         self.runtime_call("nts_refused", vec![reason], HirType::Void, origin.clone());
         self.terminate(Terminator::Unreachable);
         self.switch_to(primitive);
-        let converted =
-            self.runtime_call("nts_value_to_number", vec![value], HirType::NUMBER, origin);
+        let helper = if explicit {
+            "nts_value_to_number_explicit"
+        } else {
+            "nts_value_to_number"
+        };
+        let converted = self.runtime_call(helper, vec![value], HirType::NUMBER, origin);
         merge.jump(self, converted);
     }
 
@@ -559,7 +587,7 @@ impl FuncBuilder<'_> {
     }
 }
 
-const I32: HirType = HirType::Int {
+pub(super) const I32: HirType = HirType::Int {
     bits: 32,
     signed: true,
 };
@@ -584,7 +612,12 @@ impl NumericMerge {
     }
 }
 
-fn is_tag(builder: &mut FuncBuilder<'_>, at: NodeId, tag: ValueId, expected: u32) -> ValueId {
+pub(super) fn is_tag(
+    builder: &mut FuncBuilder<'_>,
+    at: NodeId,
+    tag: ValueId,
+    expected: u32,
+) -> ValueId {
     let origin = builder.origin(at);
     let expected = builder.push(OpKind::ConstInt(i128::from(expected)), I32, origin.clone());
     builder.push(

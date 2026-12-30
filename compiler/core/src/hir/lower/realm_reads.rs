@@ -11,14 +11,14 @@ use crate::hir::features::{
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
-struct RealmOperand {
-    at: NodeId,
-    global: CheckedGlobalReference,
-    object: &'static RealmObject,
+pub(super) struct RealmOperand {
+    pub(super) at: NodeId,
+    pub(super) global: CheckedGlobalReference,
+    pub(super) object: &'static RealmObject,
 }
 
 impl FuncBuilder<'_> {
-    fn realm_key(&self, member: MemberReference) -> Option<String> {
+    pub(super) fn realm_key(&self, member: MemberReference) -> Option<String> {
         if member.optional {
             return None;
         }
@@ -36,7 +36,7 @@ impl FuncBuilder<'_> {
     /// ECMAScript global, and bracket keys must have a proven runtime value.
     /// No intermediate object escapes when the observation is a catalogue
     /// query. Bindings still owe the same initialization check as direct calls.
-    fn known_realm_object(&self, mut at: NodeId) -> Option<RealmOperand> {
+    pub(super) fn known_realm_object(&self, mut at: NodeId) -> Option<RealmOperand> {
         let mut path = Vec::new();
         loop {
             at = self.through_assertions(at);
@@ -78,10 +78,14 @@ impl FuncBuilder<'_> {
         if !matches!(name.as_str(), "name" | "length") {
             return None;
         }
-        let operand = self.known_realm_object(member.receiver)?;
-        operand.object.function?;
+        let operand = self.known_realm_object(member.receiver);
+        let object = match &operand {
+            Some(operand) => operand.object,
+            None => compiler_realm_object(self.intrinsic_binding(member.receiver)?.0)?,
+        };
+        object.function?;
         let RealmPropertyKind::Data { value, .. } =
-            operand.object.own_property(RealmKey::String(&name))?.kind
+            object.own_property(RealmKey::String(&name))?.kind
         else {
             return None;
         };
@@ -91,8 +95,33 @@ impl FuncBuilder<'_> {
             RealmValue::Intrinsic(_) => return None,
         };
         Some((|| {
-            self.check_global_reference_initialized(operand.at, &operand.global)?;
+            if let Some(operand) = operand {
+                self.check_global_reference_initialized(operand.at, &operand.global)?;
+            } else {
+                self.lower_expression(member.receiver)?;
+            }
             Ok(self.push(operation, ty, self.origin(at)))
+        })())
+    }
+
+    pub(super) fn lower_realm_typeof(
+        &mut self,
+        at: NodeId,
+        receiver: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let operand = self.known_realm_object(receiver)?;
+        let spelling = if operand.object.function.is_some() {
+            "function"
+        } else {
+            "object"
+        };
+        Some((|| {
+            self.check_global_reference_initialized(operand.at, &operand.global)?;
+            Ok(self.push(
+                OpKind::ConstString(spelling.into()),
+                STRING,
+                self.origin(at),
+            ))
         })())
     }
 

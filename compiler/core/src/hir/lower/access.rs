@@ -531,6 +531,9 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.lower_realm_function_metadata(id) {
             return read;
         }
+        if let Some(read) = self.lower_realm_function(id) {
+            return read;
+        }
         // `Colour.Red` is a constant, and the checker has already worked out
         // which one: it gives the access a *literal* type carrying the value.
         // So there is nothing to look up at run time and no object to look it

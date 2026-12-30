@@ -5,6 +5,7 @@ use super::{
     Place, Step, Terminator, ValueId, absent_argument, syntax,
 };
 use crate::hir::array_helpers::{self, ArrayOp, Slots};
+use crate::hir::features::IntrinsicId;
 
 /// Whose built-in method a call is, where one name means two things:
 /// `lastIndexOf` is an array's and a string's, and they disagree about
@@ -112,6 +113,16 @@ pub(super) enum Iteration {
 }
 
 impl Iteration {
+    /// Walks that bypass a hole in a reference slot before calling the callback.
+    /// A seedless reduce uses its separate first-element read.
+    fn skips_reference_holes(self, from_first: bool) -> bool {
+        match self {
+            Self::ForEach | Self::Any | Self::All | Self::Filter => true,
+            Self::Reduce => !from_first,
+            Self::Map | Self::FindIndex | Self::Find => false,
+        }
+    }
+
     /// How many callback parameters this lowering binds.
     ///
     /// The index and the array are the ones every callback of these *may*
@@ -188,6 +199,16 @@ pub(super) enum CallbackResult {
     /// A typed array's `find`: the element the callback was given. It is not
     /// read again after the loop, since the callback may have written there.
     Take { symbol: u32, element: ValueId },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum IterationCallback {
+    Written(NodeId),
+    Intrinsic {
+        at: NodeId,
+        intrinsic: IntrinsicId,
+        callable: ValueId,
+    },
 }
 
 /// Where a `return` inside an inlined callback body goes.
@@ -551,7 +572,7 @@ impl FuncBuilder<'_> {
         id: NodeId,
         receiver: ValueId,
         element_ty: &HirType,
-        callback: NodeId,
+        callback: IterationCallback,
         walked: Walked,
         seed: Option<ValueId>,
     ) -> Result<ValueId, Diagnostic> {
@@ -561,22 +582,16 @@ impl FuncBuilder<'_> {
             method,
         } = walked;
         let backwards = direction == Direction::Backward;
-        if !self.inlines_as_a_callback(callback) {
-            return Err(self.unsupported(
-                callback,
-                &format!(
-                    "a `{method}` callback that reads its own `this`, whose body is not inlined"
-                ),
-            ));
-        }
-        let (parameters, body) = self.callback_shape(callback, kind, method)?;
-        let names = parameters.as_slice();
+        let (parameters, body) = match callback {
+            IterationCallback::Written(at) => self.written_iteration_body(at, kind, method)?,
+            IterationCallback::Intrinsic { at, .. } => (Vec::new(), at),
+        };
         // Where the element is, which is not "the last one" once an index may
         // follow it. `reduce` takes the accumulator first, everything else
         // takes the element first, and the index -- when the callback asks for
         // one -- is always after both.
         let element_at = usize::from(matches!(kind, Iteration::Reduce));
-        let element_symbol = match names.get(element_at) {
+        let element_symbol = match parameters.get(element_at) {
             Some(symbol) => *symbol,
             None => self.synthetic_symbol(),
         };
@@ -619,7 +634,7 @@ impl FuncBuilder<'_> {
         };
         let mut synthetic = vec![index];
         synthetic.extend(accumulator);
-        let carried = self.carried_across(body, &synthetic, names);
+        let carried = self.carried_across(body, &synthetic, &parameters);
 
         let produced = self.iteration_result_array(id, receiver, kind, length, &origin)?;
 
@@ -637,10 +652,10 @@ impl FuncBuilder<'_> {
         let step_names = StepNames {
             index,
             element: element_symbol,
-            position: names.get(element_at + 1).copied(),
-            array: names.get(element_at + 2).copied(),
+            position: parameters.get(element_at + 1).copied(),
+            array: parameters.get(element_at + 2).copied(),
             fold: matches!(kind, Iteration::Reduce)
-                .then(|| accumulator.zip(names.first().copied()))
+                .then(|| accumulator.zip(parameters.first().copied()))
                 .flatten(),
         };
         // The slot's own question comes before the read, which answers a hole
@@ -649,17 +664,7 @@ impl FuncBuilder<'_> {
             self.pass_over_a_value_hole(kind, (receiver, at), produced, &record);
         }
         let value = self.bind_step(receiver, element_ty, step_names, &origin);
-        // A hole is not an element to these walks: `forEach`, `some`, `every`,
-        // `filter` and a seeded `reduce` skip it. `map`, `find` and a seedless
-        // `reduce` read it, which stops by name in a holey type until such a
-        // read may be undefined. Asked of every array of references and
-        // folded to `false` for a type no growth reaches (`hir::holes`).
-        let skips_holes = match kind {
-            Iteration::ForEach | Iteration::Any | Iteration::All | Iteration::Filter => true,
-            Iteration::Reduce => !from_first,
-            Iteration::Map | Iteration::FindIndex | Iteration::Find => false,
-        };
-        if skips_holes {
+        if kind.skips_reference_holes(from_first) {
             self.pass_over_a_reference_hole(&record, value, element_ty, &origin);
         }
 
@@ -670,7 +675,19 @@ impl FuncBuilder<'_> {
             (produced, accumulator),
             (index, value),
         )?;
-        self.lower_callback_body(id, body, result, record.depth, method)?;
+        let delivery = CallbackReturn {
+            depth: record.depth,
+            result,
+        };
+        let fold = accumulator.filter(|_| kind == Iteration::Reduce);
+        self.deliver_iteration_callback(
+            (id, method),
+            callback,
+            body,
+            delivery,
+            fold,
+            [value, at, receiver],
+        )?;
         self.end_loop(
             &record,
             Step::Count {
@@ -687,6 +704,49 @@ impl FuncBuilder<'_> {
             accumulator,
             origin,
         )
+    }
+
+    fn written_iteration_body(
+        &mut self,
+        callback: NodeId,
+        kind: Iteration,
+        method: &str,
+    ) -> Result<(Vec<u32>, NodeId), Diagnostic> {
+        if !self.inlines_as_a_callback(callback) {
+            return Err(self.unsupported(
+                callback,
+                &format!(
+                    "a `{method}` callback that reads its own `this`, whose body is not inlined"
+                ),
+            ));
+        }
+        self.callback_shape(callback, kind, method)
+    }
+
+    fn deliver_iteration_callback(
+        &mut self,
+        (id, method): (NodeId, &str),
+        callback: IterationCallback,
+        body: NodeId,
+        delivery: CallbackReturn,
+        accumulator: Option<u32>,
+        inputs: [ValueId; 3],
+    ) -> Result<(), Diagnostic> {
+        let IterationCallback::Intrinsic {
+            at,
+            intrinsic,
+            callable,
+        } = callback
+        else {
+            return self.lower_callback_body(id, body, delivery.result, delivery.depth, method);
+        };
+        let mut args = vec![callable];
+        args.extend(accumulator.map(|symbol| self.bindings[&symbol]));
+        args.extend(inputs);
+        let entry = self.closure_callee(id, at, callable)?;
+        let ty = super::realm_functions::result_type(intrinsic);
+        let answer = self.call_a_closure_entry(id, entry, None, args, &ty)?;
+        self.deliver(id, &delivery.result, delivery.depth, Some(answer))
     }
 
     /// What a walk does at an index an array of erased values has no element

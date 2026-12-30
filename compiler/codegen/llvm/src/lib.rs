@@ -1595,12 +1595,17 @@ fn descriptors(
         // `NTS_IMMORTAL` in the count word is what keeps reference counting
         // away from storage that was never allocated and must never be freed.
         if wants_a_static_instance(program, layout) {
+            let storage = if layout.is_intrinsic(program) {
+                "constant"
+            } else {
+                "global"
+            };
             // The header spelled out rather than named: `%NtsHeader` is
             // declared further down the module, and a named struct type has to
             // exist before an initializer uses it.
             let _ = writeln!(
                 out,
-                "@{} = internal global {{ ptr, i64, i32, i32 }} \
+                "@{} = internal {storage} {{ ptr, i64, i32, i32 }} \
                  {{ ptr @nts_desc_{tag}, i64 {}, i32 0, i32 0 }}",
                 static_closure_name(layout),
                 nts_core::hir::layout::IMMORTAL

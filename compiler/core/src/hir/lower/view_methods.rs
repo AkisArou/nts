@@ -8,7 +8,7 @@
 //! ([`FuncBuilder::lower_iteration`]); what is here is what differs. A
 //! `BigInt64Array`'s elements are not numbers, and its methods stay refused.
 
-use super::iteration_callbacks::{Iteration, iteration_method};
+use super::iteration_callbacks::{Iteration, IterationCallback, iteration_method};
 use super::{
     Absent, ArrayFill, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
     OpKind, Origin, Place, PropertyKey, Terminator, UnOp, ValueId, syntax,
@@ -120,7 +120,14 @@ impl FuncBuilder<'_> {
             };
             self.validate_view(id, receiver, name)?;
             return self
-                .lower_iteration(id, receiver, &element, callback, walked, seed)
+                .lower_iteration(
+                    id,
+                    receiver,
+                    &element,
+                    IterationCallback::Written(callback),
+                    walked,
+                    seed,
+                )
                 .map(Some);
         }
         let answer = match name {

@@ -500,6 +500,9 @@ impl FuncBuilder<'_> {
             .children(id)
             .first()
             .ok_or_else(|| self.unsupported(id, "`typeof` with no operand"))?;
+        if let Some(answer) = self.lower_realm_typeof(id, operand) {
+            return answer;
+        }
         if let Some(answered) = self.typeof_before_the_type(id, operand) {
             return answered;
         }

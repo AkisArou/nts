@@ -1075,7 +1075,8 @@ pub(super) fn a_copy_can_contain(
     // `throwing_symbols` does not see a parameter-held callee: the `TypeError`
     // escaped, which is the wrong answer that record was written to catch and did.
     // These checks raise in the current body and have no raising entry to name.
-    if probe.array_constructor_may_raise(call)
+    if probe.intrinsic_constructor_check(call)
+        || probe.array_constructor_may_raise(call)
         || probe.typed_array_copy_may_raise(call)
         || probe.data_view_constructor_can_raise(call)
         || probe.data_view_property_can_raise(call)
@@ -1157,7 +1158,8 @@ pub(super) fn a_copy_can_contain(
             ArgumentMembers::Unresolved => true, // Refused before emitting a call.
         });
     }
-    if a_value_held_call(snapshot, probe, call)
+    if probe.calls_intrinsic_callback(call)
+        || a_value_held_call(snapshot, probe, call)
         || probe.reason_without_a_leaf(call) == Some(A_FUNCTION_WRITTEN_AS_A_VALUE)
     {
         return value_held_is_carried;
@@ -1201,7 +1203,9 @@ pub(super) fn a_call_that_can_raise(
     throwing: &Throwing,
     call: NodeId,
 ) -> bool {
-    if probe.array_constructor_may_raise(call)
+    if probe.intrinsic_constructor_check(call)
+        || probe.calls_intrinsic_callback(call)
+        || probe.array_constructor_may_raise(call)
         || probe.typed_array_copy_may_raise(call)
         || probe.data_view_constructor_can_raise(call)
         || probe.data_view_property_can_raise(call)
@@ -1255,6 +1259,9 @@ pub(super) fn a_call_that_can_raise(
     }
     // `f.call(r)` can raise what `f` can ([`FuncBuilder::through_call_or_apply`]).
     let callee = probe.through_call_or_apply(call).unwrap_or(site.callee);
+    if callee != site.callee && probe.realm_function(callee).is_some() {
+        return true;
+    }
     // **A symbol is not a function, and asking the set about one that names no body is
     // how this said "cannot raise" about a call to a closure.** `walk_one_declaration`
     // classifies a callee into [`Reached`] -- a body, the walked declaration's own

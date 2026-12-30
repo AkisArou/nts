@@ -976,6 +976,9 @@ impl FuncBuilder<'_> {
         info: &ClosureInfo,
     ) -> Option<Result<Func, Diagnostic>> {
         match info.source {
+            ClosureSource::Intrinsic(intrinsic) => {
+                Some(self.lower_intrinsic_body(index, info, intrinsic))
+            }
             ClosureSource::Job {
                 calls,
                 resolve,

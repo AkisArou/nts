@@ -974,6 +974,9 @@ impl FuncBuilder<'_> {
         let Some(symbol) = self.node(id).symbol else {
             return self.throw_unresolved_reference(id);
         };
+        if let Some(read) = self.lower_realm_function(id) {
+            return read;
+        }
         self.lower_named_value(id, symbol)
     }
 

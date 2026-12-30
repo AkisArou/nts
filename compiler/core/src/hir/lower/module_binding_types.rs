@@ -220,13 +220,18 @@ pub(super) fn closure_typed_global(
         // between two *declarations* would call directly while a decided choice
         // between two *arrows* refused -- and nothing about the slot explains the
         // difference.
-        .map(|node| probe.decided_arm(node))
-        .filter(|node| {
-            matches!(
-                probe.kind_of(*node),
-                Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
-            )
-        })?;
+        .map(|node| probe.decided_arm(node))?;
+    if let Some(intrinsic) = probe.realm_function(node)
+        && let Some(index) = super::realm_functions::closure_index_of(closures, intrinsic)
+    {
+        return Some(HirType::Managed(ManagedType::Object(closure_type(index))));
+    }
+    if !matches!(
+        probe.kind_of(node),
+        Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
+    ) {
+        return None;
+    }
     // A refused closure has no layout to name, so the binding falls through to
     // the ordinary path and is refused there with its own reason.
     //

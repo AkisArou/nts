@@ -211,6 +211,22 @@ impl FuncBuilder<'_> {
         callee: NodeId,
         arguments: &[NodeId],
     ) -> Option<Result<ValueId, Diagnostic>> {
+        if let Some((global, operation)) = self.builtin_global_member(callee)
+            && global.library == nts_semantic_schema::Library::Es
+            && matches!(
+                (global.name.as_str(), operation.as_str()),
+                (
+                    "Object" | "Reflect",
+                    "defineProperty" | "setPrototypeOf" | "preventExtensions"
+                ) | ("Object", "defineProperties" | "freeze" | "seal" | "assign")
+                    | ("Reflect", "deleteProperty" | "set")
+            )
+            && let Some(&receiver) = arguments.first()
+            && (operation != "assign" || arguments.len() > 1)
+            && let Err(diagnostic) = self.refuse_realm_mutation(id, receiver)
+        {
+            return Some(Err(diagnostic));
+        }
         if let Some(result) = self.probe_reflection_result(id) {
             return Some(result);
         }
@@ -334,46 +350,8 @@ impl FuncBuilder<'_> {
         if self.is_standard_array_constructor(callee) {
             return Some(self.lower_array_call(id, callee));
         }
-        // `GtkStringObject.new("x")`: a C function as a static member of a
-        // class value, which has no value to be a receiver.
-        if self.kind_of(callee) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
-            && let [target, member] = self.children(callee).as_slice()
-            && let Some(declaration) = self.static_native(id, *target)
-        {
-            return Some(self.lower_static_native(id, declaration, *member, arguments));
-        }
-        // A declaration of a `GObject` class's, `@ntsIntrinsic gobject.*`
-        // (`lower/gobject.rs`).
-        if let Some(intrinsic) = self.gobject_intrinsic(id) {
-            return Some(self.lower_gobject_intrinsic(id, intrinsic, arguments));
-        }
-        if let Some(decl) = self
-            .snapshot
-            .call_targets
-            .get(&id)
-            .and_then(|target| target.callee)
-            && self
-                .node(decl)
-                .native
-                .as_ref()
-                .and_then(|n| n.abi.as_deref())
-                == Some("intrinsic")
-            && !self.has_a_body(decl)
-        {
-            match self.declared_name(decl).as_deref() {
-                Some("addrOf") => return Some(self.native_address_of(id, arguments)),
-                Some(name @ ("local" | "sizeof" | "malloc" | "free" | "copy")) => {
-                    return Some(self.native_storage(id, name, arguments));
-                }
-                Some("unsafeDowncast") => return Some(self.native_downcast(id, arguments)),
-                Some("stringFrom") => return Some(self.native_string_from(id, arguments)),
-                Some("pointerBits") => return Some(self.native_pointer_bits(id, arguments)),
-                Some("bytesFrom") => return Some(self.native_bytes_from(id, arguments)),
-                Some("selector") if self.in_objc_module(decl) => {
-                    return Some(self.lower_selector(id, arguments));
-                }
-                _ => {}
-            }
+        if let Some(result) = self.lower_native_special_call(id, callee, arguments) {
+            return Some(result);
         }
 
         // `Number.parseInt` and `Number.parseFloat` before the intrinsic table,
@@ -402,6 +380,13 @@ impl FuncBuilder<'_> {
         if let Some((global, member)) = self.builtin_global_member(callee) {
             if let Err(problem) = self.check_global_reference_initialized(callee, &global) {
                 return Some(Err(problem));
+            }
+            if global.library == nts_semantic_schema::Library::Es
+                && global.name == "Reflect"
+                && member == "construct"
+                && let Some(result) = self.reflect_intrinsic_construct(id, arguments)
+            {
+                return Some(result);
             }
             if self.kind_of(callee) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
                 && global.name == "Error"
@@ -458,6 +443,56 @@ impl FuncBuilder<'_> {
             return Some(settled);
         }
         self.lower_promise_static(id, callee, arguments)
+    }
+
+    fn lower_native_special_call(
+        &mut self,
+        id: NodeId,
+        callee: NodeId,
+        arguments: &[NodeId],
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        // `GtkStringObject.new("x")`: a C function as a static member of a
+        // class value, which has no value to be a receiver.
+        if self.kind_of(callee) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+            && let [target, member] = self.children(callee).as_slice()
+            && let Some(declaration) = self.static_native(id, *target)
+        {
+            return Some(self.lower_static_native(id, declaration, *member, arguments));
+        }
+        // A declaration of a `GObject` class's, `@ntsIntrinsic gobject.*`
+        // (`lower/gobject.rs`).
+        if let Some(intrinsic) = self.gobject_intrinsic(id) {
+            return Some(self.lower_gobject_intrinsic(id, intrinsic, arguments));
+        }
+        if let Some(decl) = self
+            .snapshot
+            .call_targets
+            .get(&id)
+            .and_then(|target| target.callee)
+            && self
+                .node(decl)
+                .native
+                .as_ref()
+                .and_then(|n| n.abi.as_deref())
+                == Some("intrinsic")
+            && !self.has_a_body(decl)
+        {
+            match self.declared_name(decl).as_deref() {
+                Some("addrOf") => return Some(self.native_address_of(id, arguments)),
+                Some(name @ ("local" | "sizeof" | "malloc" | "free" | "copy")) => {
+                    return Some(self.native_storage(id, name, arguments));
+                }
+                Some("unsafeDowncast") => return Some(self.native_downcast(id, arguments)),
+                Some("stringFrom") => return Some(self.native_string_from(id, arguments)),
+                Some("pointerBits") => return Some(self.native_pointer_bits(id, arguments)),
+                Some("bytesFrom") => return Some(self.native_bytes_from(id, arguments)),
+                Some("selector") if self.in_objc_module(decl) => {
+                    return Some(self.lower_selector(id, arguments));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The numeric intrinsic belonging to the receiver's checked global.

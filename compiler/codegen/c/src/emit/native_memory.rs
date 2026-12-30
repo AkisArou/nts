@@ -1,9 +1,10 @@
 //! Native payloads have no managed header. C independently checks the shared
 //! layout calculator on every emitted definition.
+use super::layouts::static_closure_address;
 use super::{
     CodeWriter, Diagnostic, Emission as Program, Func, HirType, ManagedType, OpKind, Origin,
     Spelling, c_type_of, layout_of, native_function_type, native_prototype, return_c_type,
-    static_closure_name, value_name, virtual_signature,
+    value_name, virtual_signature,
 };
 use nts_codegen_common::symbols::native_member;
 use std::fmt::Write as _;
@@ -1004,7 +1005,7 @@ pub(super) fn bridges(
                 (
                     signature.clone(),
                     compiled,
-                    (!*context).then(|| static_closure_name(layout)),
+                    (!*context).then(|| static_closure_address(program, layout)),
                     *once,
                     dispatched,
                     bridging,
@@ -1030,7 +1031,7 @@ pub(super) fn bridges(
         // the last parameter, which is the closure C was lent and hands back.
         let last = signature.parameters.len().saturating_sub(1);
         let mut arguments = match receiver {
-            Some(receiver) => vec![format!("&{receiver}")],
+            Some(receiver) => vec![receiver.clone()],
             None => vec![format!(
                 "({})__nts_a{last}",
                 c_type_of(program, &compiled.params[0].ty, &compiled.params[0].origin)?

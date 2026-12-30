@@ -110,7 +110,8 @@ impl FuncBuilder<'_> {
     /// one answer the cell is opened with -- at its declaration or early, by
     /// a closure written above it -- and every capture reads it at.
     ///
-    /// A closure's synthetic class first: the checker types a closure by its
+    /// A held claim keeps its tag through the capture. A closure's synthetic
+    /// class next: the checker types a closure by its
     /// signature, which no layout hangs on (`closure_bound_to`). Then an
     /// evolving `let`'s storage, and never a mention's type: the checker types
     /// a mention that writes it `Evolving` and one that reads it by what
@@ -118,6 +119,9 @@ impl FuncBuilder<'_> {
     /// a storage there is no type the cell could be. Anything else is the
     /// mention's type, which a declared name's every mention shares.
     pub(super) fn cell_holds(&self, symbol: u32, at: NodeId) -> Option<HirType> {
+        if super::claimed_reads::names_a_claim(self, nts_semantic_schema::SymbolId(symbol)) {
+            return Some(HirType::Erased);
+        }
         // Use the declaration in both builders, so narrowing a reference in
         // the reader cannot change the allocated cell's payload.
         let unassigned = self.initialization.unassigned_cell(symbol);
@@ -1180,7 +1184,15 @@ impl FuncBuilder<'_> {
         // A cell returns above, and must: what `bindings` holds for a
         // captured-and-written name is the cell rather than the value, so narrowing
         // it would re-type the cell.
-        let value = self.narrowed(capture.at, value)?;
+        let value = if held == HirType::Erased
+            && super::claimed_reads::names_a_claim(
+                self,
+                nts_semantic_schema::SymbolId(capture.symbol),
+            ) {
+            value
+        } else {
+            self.narrowed(capture.at, value)?
+        };
         let have = self.values[value.0 as usize].ty.clone();
         if let (
             HirType::Managed(ManagedType::Object(have)),

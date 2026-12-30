@@ -649,6 +649,7 @@ pub enum StaticDeclaration {
 pub enum StaticValueKind {
     Authored,
     Function,
+    Intrinsic,
     Method,
     ThenMethod,
     ThenFunction,
@@ -2764,6 +2765,18 @@ pub struct FieldArm {
 }
 
 impl Layout {
+    /// Realm singletons have no writable storage, including their immortal header.
+    #[must_use]
+    pub fn is_intrinsic(&self, program: &Program) -> bool {
+        self.types.iter().any(|ty| {
+            program
+                .member_origins
+                .values
+                .get(ty)
+                .is_some_and(|source| source.kind == StaticValueKind::Intrinsic)
+        })
+    }
+
     /// Width of an identity-indexed native row before native preparation.
     #[must_use]
     pub fn raw_method_span(&self) -> usize {

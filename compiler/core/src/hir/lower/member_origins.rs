@@ -429,6 +429,17 @@ fn closure_sources(
         })
         .collect();
     for (index, closure) in closures.iter().enumerate() {
+        if let super::ClosureSource::Intrinsic(intrinsic) = closure.source {
+            program.member_origins.values.insert(
+                super::closure_type(index),
+                StaticValueSource {
+                    declaration: StaticDeclaration::Provided(intrinsic.0.to_owned()),
+                    kind: Kind::Intrinsic,
+                    variant: StaticValueVariant::Original,
+                },
+            );
+            continue;
+        }
         let declaration = closure_binding(snapshot, &declarations, closure.node)
             .map(StaticDeclaration::Named)
             .or_else(|| {
@@ -440,7 +451,9 @@ fn closure_sources(
             })
             .unwrap_or(StaticDeclaration::Unavailable);
         let kind = match closure.source {
-            super::ClosureSource::LiteralEnvironment => continue,
+            super::ClosureSource::LiteralEnvironment | super::ClosureSource::Intrinsic(_) => {
+                continue;
+            }
             super::ClosureSource::Authored => Kind::Authored,
             super::ClosureSource::Function | super::ClosureSource::PrivateMethod => Kind::Function,
             super::ClosureSource::Method => Kind::Method,
