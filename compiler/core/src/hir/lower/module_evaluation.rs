@@ -60,6 +60,11 @@ pub(super) fn runs_a_static_initializer(probe: &FuncBuilder, id: NodeId) -> bool
                 && matches!(probe.child_slots::<5>(member), Some([_, _, _, _, Some(_)])))
     }) || probe.static_named_prototype(id).is_some()
         || probe.member_named_at_run_time(id).is_some()
+        || probe.children(id).into_iter().any(|member| {
+            probe
+                .computed_class_member_key(member)
+                .is_some_and(|key| probe.sequenced_class_key(key).is_some())
+        })
 }
 
 /// Every source-file child belongs to a lowering path. The syntax schema
@@ -1269,11 +1274,12 @@ impl FuncBuilder<'_> {
             ModuleRoot::Class => {
                 self.lower_module_heritage(statement)?;
                 self.lower_static_fields(statement)?;
-                if let Some(symbol) = self
-                    .children(statement)
-                    .into_iter()
-                    .find(|at| self.kind_of(*at) == Some(syntax::IDENTIFIER))
-                    .and_then(|name| self.node(name).symbol)
+                if !self.is_terminated()
+                    && let Some(symbol) = self
+                        .children(statement)
+                        .into_iter()
+                        .find(|at| self.kind_of(*at) == Some(syntax::IDENTIFIER))
+                        .and_then(|name| self.node(name).symbol)
                 {
                     self.mark_initialized(statement, symbol.0);
                 }

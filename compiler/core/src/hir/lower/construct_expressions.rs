@@ -1039,6 +1039,9 @@ impl FuncBuilder<'_> {
         member: &str,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
+        if member == "constructor" && self.calls_symbol_constructor(id) {
+            return self.reject_symbol_construction(id, arguments);
+        }
         // A constructor whose base makes the instance: `super(...)` is where
         // `this` comes from.
         if member == "constructor"

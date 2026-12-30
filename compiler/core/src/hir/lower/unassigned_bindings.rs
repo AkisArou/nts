@@ -308,6 +308,18 @@ impl FuncBuilder<'_> {
                     }
                 }
                 Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION) => {}
+                Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT) => {
+                    if let Some((_, [head, _, body])) = super::for_each_parts(self, parent)
+                        && child == body
+                        && self.kind_of(self.through_parentheses(head)) == Some(syntax::IDENTIFIER)
+                        && self.assignment_target_binding(self.through_parentheses(head))
+                            == Some(symbol)
+                    {
+                        // The assignment has succeeded on every entry to the
+                        // body. The iterable and the loop exit have no such proof.
+                        return true;
+                    }
+                }
                 Some(syntax::CONSTRUCTOR) => return false,
                 Some(kind) if super::names_a_body(Some(kind)) || super::declares_a_class(kind) => {
                     return false;

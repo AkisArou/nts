@@ -3,7 +3,7 @@
 use super::module_bindings::{EvaluationDisposition, InitializerDisposition, InitializerTarget};
 use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, LoweringSnapshot, NodeId, OpKind, PatternScope, Place,
-    ValueId, declares_a_class, names_a_class_element, syntax,
+    ValueId, declares_a_class, names_a_class_element, property_keys::PropertyKey, syntax,
 };
 
 /// Reads that happen before the module declaring them has evaluated.
@@ -494,9 +494,50 @@ impl FuncBuilder<'_> {
     /// the class ran on with the key's effect dropped.
     pub(super) fn member_named_at_run_time(&self, class: NodeId) -> Option<NodeId> {
         self.children(class).into_iter().find(|&member| {
-            self.computed_class_member_key(member)
-                .is_some_and(|key| !self.names_one_member(key))
+            self.computed_class_member_key(member).is_some_and(|key| {
+                !self.names_one_member(key) && self.sequenced_class_key(key).is_none()
+            })
         })
+    }
+
+    /// A comma expression can run effects before yielding one known key.
+    /// Use the same key the layout selects for the completed expression.
+    pub(super) fn sequenced_class_key(&self, key: NodeId) -> Option<String> {
+        let Some(PropertyKey::Name(name)) = self.checked_expression_key(key) else {
+            return None;
+        };
+        let expression = self.through_parentheses(key);
+        let children = self.children(expression);
+        let [_, operator, rhs] = children.as_slice() else {
+            return None;
+        };
+        (self.kind_of(expression) == Some(syntax::BINARY_EXPRESSION)
+            && self.kind_of(*operator) == Some(syntax::COMMA_TOKEN)
+            && self.proven_member_name(*rhs).as_deref() == Some(name.as_str()))
+        .then_some(name)
+    }
+
+    fn lower_class_keys(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        for member in self.children(class) {
+            let Some(key) = self.computed_class_member_key(member) else {
+                continue;
+            };
+            if self.names_one_member(key) {
+                continue;
+            }
+            if let Some(name) = self.sequenced_class_key(key) {
+                self.lower_selected_public_key(key, &name)?;
+                if self.is_terminated() {
+                    break;
+                }
+                continue;
+            }
+            if self.ambient_in_operand(key).is_some() {
+                self.lower_expression(key)?;
+            }
+            return Err(self.unsupported(member, "a member whose name the program computes"));
+        }
+        Ok(())
     }
 
     pub(super) fn computed_class_member_key(&self, member: NodeId) -> Option<NodeId> {
@@ -565,14 +606,18 @@ impl FuncBuilder<'_> {
         {
             return Err(self.unsupported(class, "an unresolved class definition in a cut"));
         }
-        self.lower_ambient_heritage(class)?;
-        if let Some(member) = self.member_named_at_run_time(class) {
-            if let Some(key) = self.computed_class_member_key(member)
-                && self.ambient_in_operand(key).is_some()
-            {
-                self.lower_expression(key)?;
-            }
-            return Err(self.unsupported(member, "a member whose name the program computes"));
+        if let Some(base) = self.inline_heritage_class(class) {
+            self.lower_module_heritage(base)?;
+            self.lower_static_fields(base)?;
+        } else {
+            self.lower_ambient_heritage(class)?;
+        }
+        if self.is_terminated() {
+            return Ok(());
+        }
+        self.lower_class_keys(class)?;
+        if self.is_terminated() {
+            return Ok(());
         }
         // **A static member named `prototype` throws before any of them runs**:
         // the constructor's own `prototype` is neither writable nor

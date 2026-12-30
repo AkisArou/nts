@@ -268,10 +268,62 @@ impl FuncBuilder<'_> {
         if let Some(target) = written {
             self.target_names(target, into);
         }
+        if let Some(symbol) = self.for_each_catch_binding(root)
+            && !into.contains(&symbol)
+        {
+            into.push(symbol);
+        }
 
         for child in &self.node(root).children {
             self.assigned_symbols(*child, into);
         }
+    }
+
+    /// Annex B gives a simple `var` loop head inside `catch (name)` two
+    /// symbols: the declaration hoists a var, while each iteration writes the
+    /// catch parameter. Track the latter as a write for joins and captures.
+    pub(super) fn for_each_catch_binding(&self, at: NodeId) -> Option<u32> {
+        if !matches!(
+            self.kind_of(at),
+            Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT)
+        ) {
+            return None;
+        }
+        let (_, [head, _, _]) = super::for_each_parts(self, at)?;
+        if self.kind_of(head) != Some(syntax::VARIABLE_DECLARATION_LIST) {
+            return None;
+        }
+        let declaration = *self.children(head).first()?;
+        if self.declaration_kind(declaration) != nts_semantic_schema::VariableKind::Var {
+            return None;
+        }
+        let name = self.name_node(declaration)?;
+        if self.kind_of(name) != Some(syntax::IDENTIFIER) {
+            return None;
+        }
+        let spelling = self.node(name).text.as_ref()?;
+        for owner in std::iter::successors(self.node(at).parent, |at| self.node(*at).parent) {
+            let kind = self.kind_of(owner);
+            if super::names_a_body(kind) || kind == Some(syntax::CONSTRUCTOR) {
+                break;
+            }
+            if kind == Some(syntax::CATCH_CLAUSE)
+                && let Some(parameter) = self
+                    .children(owner)
+                    .into_iter()
+                    .find(|&child| self.kind_of(child) == Some(syntax::VARIABLE_DECLARATION))
+                && let Some(binding) = self.name_node(parameter)
+                && self.kind_of(binding) == Some(syntax::IDENTIFIER)
+                && self.node(binding).text.as_ref() == Some(spelling)
+            {
+                return self
+                    .node(parameter)
+                    .symbol
+                    .or(self.node(binding).symbol)
+                    .map(|id| id.0);
+            }
+        }
+        None
     }
 
     /// The target a node writes itself -- the left of an assignment, compound

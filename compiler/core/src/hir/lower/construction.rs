@@ -971,6 +971,9 @@ impl FuncBuilder<'_> {
             }
             Some((|| {
                 self.read_constructor_binding(callee, &reference)?;
+                if self.calls_symbol_constructor(id) {
+                    return self.reject_symbol_construction(id, &self.arguments_of(id));
+                }
                 self.lower_source_class_construction(id, callee, declaration)
             })())
         } else {
@@ -1430,6 +1433,9 @@ impl FuncBuilder<'_> {
     }
 
     fn nominal_heritage(&self, class: NodeId, at: NodeId) -> bool {
+        if self.symbol_heritage(class) {
+            return true;
+        }
         let at = self.through_assertions(at);
         if self.kind_of(at) == Some(syntax::NULL_KEYWORD) {
             return true;
@@ -1453,6 +1459,106 @@ impl FuncBuilder<'_> {
             _ => None,
         };
         reference.is_some_and(|reference| self.fixed_heritage_reference(class, &reference))
+    }
+
+    /// Symbol is a valid, effect-free heritage operand even though it has no
+    /// construct signature and the checker supplies no instance base for it.
+    fn symbol_heritage(&self, class: NodeId) -> bool {
+        let Some(at) = self.extends_operand(class) else {
+            return false;
+        };
+        let at = self.through_parentheses(at);
+        self.kind_of(at) == Some(syntax::IDENTIFIER)
+            && self.node(at).symbol.is_some_and(|symbol| {
+                self.checked_global_identity(symbol)
+                    .is_some_and(|global| global.library == Library::Es && global.name == "Symbol")
+            })
+    }
+
+    /// Find a call reaching Symbol's rejecting constructor through an
+    /// implicit chain of source constructors or an explicit super call.
+    pub(super) fn calls_symbol_constructor(&self, at: NodeId) -> bool {
+        let Some(site) = self.invocation(at) else {
+            return false;
+        };
+        let is_super = self.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD);
+        let class = if is_super {
+            self.enclosing_class(at)
+        } else if site.construct {
+            self.static_class_reference(site.callee)
+                .map(|(class, _)| class)
+        } else {
+            return false;
+        };
+        let Some(mut class) = class else {
+            return false;
+        };
+        let mut seen = FxHashSet::default();
+        let mut skip_constructor = is_super;
+        while seen.insert(class) {
+            if !skip_constructor && the_constructor_declared_by(self, class).is_some() {
+                return false;
+            }
+            if self.symbol_heritage(class) {
+                return true;
+            }
+            let Some(operand) = self.extends_operand(class) else {
+                return false;
+            };
+            if let Some(inline) = self.inline_heritage_class(class) {
+                class = inline;
+            } else if let Some((base, reference)) = self.static_class_reference(operand)
+                && self.fixed_heritage_reference(class, &reference)
+            {
+                class = base;
+            } else {
+                return false;
+            }
+            skip_constructor = false;
+        }
+        false
+    }
+
+    pub(super) fn reject_symbol_construction(
+        &mut self,
+        at: NodeId,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        for &argument in arguments {
+            if self.kind_of(argument) == Some(syntax::SPREAD_ELEMENT) {
+                return Err(self.unsupported(argument, "a spread argument to a Symbol constructor"));
+            }
+            self.lower_for_its_effects(argument)?;
+        }
+        let origin = self.origin(at);
+        let always = self.push(
+            super::OpKind::ConstBool(true),
+            HirType::Bool,
+            origin.clone(),
+        );
+        self.refuse_when(at, always, "TypeError", "Symbol is not a constructor")?;
+        match self.type_of(at) {
+            None | Some(HirType::Void | HirType::Erased) => {
+                Ok(self.push(super::OpKind::ConstUndefined, HirType::Void, origin))
+            }
+            Some(ty) => self.zero_of(at, ty, "the unreachable result of a Symbol constructor"),
+        }
+    }
+
+    /// An inline class expression has its own nominal identity. Its
+    /// definition still runs at the heritage evaluation site.
+    pub(super) fn inline_heritage_class(&self, class: NodeId) -> Option<NodeId> {
+        let operand = self.through_assertions(self.extends_operand(class)?);
+        if self.kind_of(operand) != Some(syntax::CLASS_EXPRESSION) {
+            return None;
+        }
+        let instance = instance_type_of(self.snapshot, operand)?;
+        let derived = instance_type_of(self.snapshot, class)?;
+        let base = *self.snapshot.base_types.get(&derived)?.first()?;
+        (instance == base
+            || class_symbol(self.snapshot, instance)
+                .is_some_and(|symbol| class_symbol(self.snapshot, base) == Some(symbol)))
+        .then_some(operand)
     }
 
     fn fixed_heritage_reference(&self, class: NodeId, reference: &ReferencedValue) -> bool {
@@ -1488,6 +1594,9 @@ impl FuncBuilder<'_> {
         let Some(at) = self.evaluated_heritage(class) else {
             return Ok(());
         };
+        if self.inline_heritage_class(class).is_some() {
+            return Ok(());
+        }
         // The shared class definition path handles this case, including keys
         // evaluated along the ambient namespace chain.
         if self.ambient_in_operand(at).is_some() {

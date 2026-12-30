@@ -303,6 +303,7 @@ fn an_operator_that_can_raise(probe: &FuncBuilder, at: NodeId) -> bool {
 
 fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     probe.initialization.can_raise_at(at)
+        || probe.calls_symbol_constructor(at)
         || probe.array_constructor_may_raise(at)
         || probe.typed_array_copy_may_raise(at)
         || probe.data_view_constructor_can_raise(at)

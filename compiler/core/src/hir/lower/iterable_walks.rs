@@ -1871,6 +1871,11 @@ impl FuncBuilder<'_> {
         let mut carried: Vec<u32> = index.into_iter().collect();
         self.assigned_symbols(body, &mut carried);
         self.carry_what_the_head_assigns(&head, &mut carried);
+        if let Some(symbol) = self.for_each_catch_binding(id)
+            && !carried.contains(&symbol)
+        {
+            carried.push(symbol);
+        }
         let mut declared: Vec<u32> = element_symbols.iter().flatten().copied().collect();
         self.declared_by_the_head(&head, &mut declared);
         self.declared_symbols(body, &mut declared);
