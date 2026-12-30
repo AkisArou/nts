@@ -394,8 +394,8 @@ function popped<T>(xs: T[]): T {
 
 
 function poppedControl<T>(xs: T[]): T {
-  let value = (xs[0] as T);
-  value = (xs.pop() as T);
+  let value: T = xs[0]!;
+  value = xs.pop()!;
   return value;
 }
 
@@ -407,8 +407,8 @@ function shifted<T>(xs: T[]): T {
 
 
 function shiftedControl<T>(xs: T[]): T {
-  let value = (xs[0] as T);
-  while (xs.length > 0) value = (xs.shift() as T);
+  let value: T = xs[0]!;
+  while (xs.length > 0) value = xs.shift()!;
   return value;
 }
 
