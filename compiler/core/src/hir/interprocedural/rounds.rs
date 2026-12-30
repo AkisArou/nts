@@ -138,17 +138,8 @@ impl<'a> Sweeps<'a> {
 
 #[cfg(any(test, feature = "verify-numeric-worklist"))]
 impl Sweeps<'_> {
-    pub(super) fn check(&self, actual: &Self, expected: &Epoch, found: &Epoch, epoch: u32) {
-        let location = format!("numeric feedback {}, epoch {epoch}", self.inputs.feedback);
-        self.check_barrier(
-            expected,
-            &found.analyses,
-            &found.raw,
-            &actual.crossing,
-            &actual.changes,
-            found.settled,
-            &location,
-        );
+    pub(super) fn inputs(&self) -> &Inputs<'_> {
+        self.inputs
     }
 
     pub(super) fn check_barrier(

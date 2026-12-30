@@ -146,6 +146,7 @@ pub struct Analysis {
     /// every consumer of an analysis already holds one, and threading a
     /// whole-program flag beside it would mean two things to keep in step.
     growable: bool,
+    exhausted: bool,
     /// How long the array each parameter points at can be, per slot.
     param_lengths: Vec<Facts>,
     /// What each field this function touches held where another function, or
@@ -233,6 +234,10 @@ impl Analysis {
 }
 
 impl Analysis {
+    pub(super) fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
     /// What each field held where something else could see it. A value stored
     /// and overwritten through the same reference before then is not here --
     /// which is the difference between a field's contents and its stores.
@@ -916,6 +921,116 @@ pub struct Whole {
     pub growable: bool,
 }
 
+/// A whole-program lookup and the key used to wake its readers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum WholeKey<'p> {
+    Return(&'p str),
+    Slot(u32),
+    Field(super::TypeId, u32),
+    Element(&'p super::HirType),
+    Global(u32),
+}
+
+impl<'p> WholeKey<'p> {
+    pub(super) fn get(self, whole: &Whole) -> Option<Facts> {
+        match self {
+            Self::Return(name) => whole.returns.get(name),
+            Self::Slot(slot) => whole.slot_returns.get(&slot),
+            Self::Field(ty, field) => whole.field_facts.get(&(ty, field)),
+            Self::Element(ty) => whole.element_facts.get(ty),
+            Self::Global(global) => whole.global_facts.get(&global),
+        }
+        .copied()
+    }
+
+    pub(super) fn set(self, whole: &mut Whole, fact: Option<Facts>) {
+        fn set<K: Eq + std::hash::Hash>(
+            map: &mut FxHashMap<K, Facts>,
+            key: K,
+            fact: Option<Facts>,
+        ) {
+            if let Some(fact) = fact {
+                map.insert(key, fact);
+            } else {
+                map.remove(&key);
+            }
+        }
+        match self {
+            Self::Return(name) => set(&mut whole.returns, name.to_owned(), fact),
+            Self::Slot(slot) => set(&mut whole.slot_returns, slot, fact),
+            Self::Field(ty, field) => set(&mut whole.field_facts, (ty, field), fact),
+            Self::Element(ty) => set(&mut whole.element_facts, ty.clone(), fact),
+            Self::Global(global) => set(&mut whole.global_facts, global, fact),
+        }
+    }
+
+    fn call(callee: &'p Callee, written: &Written) -> Option<(WholeKey<'p>, Facts)> {
+        let kind = |name| written.returns.get(name).copied().unwrap_or(Facts::TOP);
+        Some(match callee {
+            Callee::Direct(name) => (WholeKey::Return(name), kind(name)),
+            Callee::Virtual { slot, declared } => (WholeKey::Slot(*slot), kind(declared)),
+            Callee::Closure { slot } => (WholeKey::Slot(*slot), Facts::TOP),
+            Callee::External(_) | Callee::Native(_) => return None,
+        })
+    }
+
+    fn field(object: &super::HirType, field: u32) -> Option<Self> {
+        match object {
+            super::HirType::Managed(super::ManagedType::Object(ty)) => {
+                Some(Self::Field(*ty, field))
+            }
+            _ => None,
+        }
+    }
+
+    fn elements(array: &'p super::HirType) -> Option<(WholeKey<'p>, Facts)> {
+        match array {
+            super::HirType::Managed(super::ManagedType::Array(element))
+                if matches!(**element, super::HirType::Int { .. }) =>
+            {
+                Some((
+                    WholeKey::Element(element),
+                    held_by(element).unwrap_or(Facts::TOP),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// All possible whole-program reads of an operation. Tuple or local field
+/// facts can bypass the lookup, but only when their value-dependent guards
+/// succeed.
+pub(super) fn whole_read<'a>(
+    func: &'a Func,
+    kind: &'a OpKind,
+    written: &Written,
+) -> Option<(WholeKey<'a>, Facts)> {
+    match kind {
+        OpKind::Call { callee, .. } => WholeKey::call(callee, written),
+        OpKind::FieldGet { object, field } => {
+            let ty = &func.value(*object).ty;
+            Some((
+                WholeKey::field(ty, *field)?,
+                written_field(written, ty, *field),
+            ))
+        }
+        OpKind::GlobalGet(global) => Some((
+            WholeKey::Global(*global),
+            written.globals.get(global).copied().unwrap_or(Facts::TOP),
+        )),
+        OpKind::ArrayGet { array, .. } => WholeKey::elements(&func.value(*array).ty),
+        _ => None,
+    }
+}
+
+fn read_whole(context: &Context, (key, contract): (WholeKey<'_>, Facts)) -> Facts {
+    let found = key.get(context.whole).unwrap_or(Facts::TOP);
+    // A closure read and an unrecognized machine width have no written
+    // contract. TOP is the identity for the canonical intervals.
+    found.narrow(contract)
+}
+
 /// What the rest of the program contributes to one function's analysis.
 ///
 /// The scalar kinds slots were **written** as (`docs/records/notebooks/scalar-numbers.md`,
@@ -1458,6 +1573,7 @@ fn solve_shaped(
             less_than,
             refined: entry.into_iter().map(Option::unwrap_or_default).collect(),
             growable: context.whole.growable,
+            exhausted: false,
             param_lengths: context.param_lengths.to_vec(),
             observed,
             #[cfg(any(test, feature = "verify-numeric-worklist"))]
@@ -1620,6 +1736,7 @@ fn unknown(func: &Func, context: &Context, mut observed: Observed) -> Analysis {
         // no guard refinement. There is no consumer-specific completion flag.
         refined: vec![Refinements::default(); func.blocks.len()],
         growable: true,
+        exhausted: true,
         param_lengths: vec![Facts::TOP; func.params.len()],
         observed,
         #[cfg(any(test, feature = "verify-numeric-worklist"))]
@@ -1705,16 +1822,20 @@ fn merge(slot: &mut Option<Relations>, arriving: Relations) {
 /// contract. A written scalar kind's range is justified by store obligations
 /// and boundary guards; `Param::known` alone carries no arrival proof.
 fn parameter_facts(func: &Func, context: &Context, slot: u32) -> Facts {
-    let represented = func.params.get(slot as usize).map_or(Facts::TOP, |param| {
-        param.written.map_or_else(
-            || held_by(&param.ty).unwrap_or(Facts::TOP),
-            |kind| kind.facts_on(context.written.targets),
-        )
-    });
+    let represented = parameter_contract(func, context.written, slot);
     context
         .params
         .get(slot as usize)
         .map_or(represented, |from_callers| from_callers.narrow(represented))
+}
+
+pub(super) fn parameter_contract(func: &Func, written: &Written, slot: u32) -> Facts {
+    func.params.get(slot as usize).map_or(Facts::TOP, |param| {
+        param.written.map_or_else(
+            || held_by(&param.ty).unwrap_or(Facts::TOP),
+            |kind| kind.facts_on(written.targets),
+        )
+    })
 }
 
 /// What a call is worth, whoever it is calling.
@@ -1724,37 +1845,16 @@ fn parameter_facts(func: &Func, context: &Context, slot: u32) -> Facts {
 /// tables are the complete list, so the join is sound. One of the runtime's own
 /// has a known result. Anything else is a wall.
 fn call_result(context: &Context, callee: &Callee) -> Facts {
-    // A method's override can't write its result wider than the declaration
-    // it overrides (Q1), so the declaration's kind holds for the dispatch.
-    let written = |name: &String| {
-        context
-            .written
-            .returns
-            .get(name)
-            .copied()
-            .unwrap_or(Facts::TOP)
-    };
+    // An override's result obeys the contract of the overridden method.
+    if let Some((key, written)) = WholeKey::call(callee, context.written) {
+        let found = key.get(context.whole).unwrap_or(Facts::TOP);
+        return if matches!(callee, Callee::Closure { .. }) {
+            found
+        } else {
+            found.narrow(written)
+        };
+    }
     match callee {
-        Callee::Direct(name) => context
-            .whole
-            .returns
-            .get(name)
-            .copied()
-            .unwrap_or(Facts::TOP)
-            .narrow(written(name)),
-        Callee::Virtual { slot, declared } => context
-            .whole
-            .slot_returns
-            .get(slot)
-            .copied()
-            .unwrap_or(Facts::TOP)
-            .narrow(written(declared)),
-        Callee::Closure { slot } => context
-            .whole
-            .slot_returns
-            .get(slot)
-            .copied()
-            .unwrap_or(Facts::TOP),
         Callee::External(name) => runtime_result(name)
             .or_else(|| foreign_result(name))
             .unwrap_or(Facts::TOP),
@@ -1764,6 +1864,9 @@ fn call_result(context: &Context, callee: &Callee) -> Facts {
             super::native::Type::Scalar(kind) => kind.facts_on(context.written.targets),
             _ => Facts::TOP,
         },
+        Callee::Direct(_) | Callee::Virtual { .. } | Callee::Closure { .. } => {
+            unreachable!("compiled calls have a crossing key")
+        }
     }
 }
 
@@ -2145,31 +2248,16 @@ fn bit_field_facts(
     Facts::new(least, greatest, true, false, false)
 }
 
-/// What a field of an object of this type can hold.
-fn field_facts(context: &Context, object: &super::HirType, field: u32) -> Facts {
-    let super::HirType::Managed(super::ManagedType::Object(ty)) = object else {
-        return Facts::TOP;
-    };
-    context
-        .whole
-        .field_facts
-        .get(&(*ty, field))
-        .copied()
-        .unwrap_or(Facts::TOP)
-        .narrow(written_field(context, object, field))
-}
-
 /// What the program's own types say a field of an object of this type holds:
 /// a written `c_int` field is in `int`'s range on every target, whatever a
 /// store's value was proven to be. Every read is narrowed by it, a read this
 /// path already knows the value of included -- that one lost it once, and a
 /// `c_int` property handed to C stopped being provably an `int`.
-fn written_field(context: &Context, object: &super::HirType, field: u32) -> Facts {
+fn written_field(written: &Written, object: &super::HirType, field: u32) -> Facts {
     let super::HirType::Managed(super::ManagedType::Object(ty)) = object else {
         return Facts::TOP;
     };
-    context
-        .written
+    written
         .fields
         .get(&(*ty, field))
         .copied()
@@ -2304,26 +2392,10 @@ fn transfer_op(
         OpKind::Call { callee, args, .. } => operand_result(callee, args, refinements, facts)
             .unwrap_or_else(|| call_result(context, callee)),
         // What was stored into this field, anywhere in the program.
-        OpKind::FieldGet { object, field } => {
-            field_facts(context, &func.values[object.0 as usize].ty, *field)
+        OpKind::FieldGet { .. } | OpKind::GlobalGet(_) => {
+            whole_read(func, &op.kind, context.written)
+                .map_or(Facts::TOP, |read| read_whole(context, read))
         }
-        // The same idea for the third kind of storage. Absent is TOP, which is
-        // what an exported global gets: a writer outside the compiled set is
-        // not in any join this program can take.
-        OpKind::GlobalGet(global) => context
-            .whole
-            .global_facts
-            .get(global)
-            .copied()
-            .unwrap_or(Facts::TOP)
-            .narrow(
-                context
-                    .written
-                    .globals
-                    .get(global)
-                    .copied()
-                    .unwrap_or(Facts::TOP),
-            ),
         // What anything in the program stored into an array of this type,
         // but *only once the storage agrees*.
         //
@@ -2364,16 +2436,8 @@ fn transfer_op(
             super::HirType::Managed(super::ManagedType::Array(element))
                 if matches!(**element, super::HirType::Int { .. }) =>
             {
-                let stored = context
-                    .whole
-                    .element_facts
-                    .get(element.as_ref())
-                    .copied()
-                    .unwrap_or(Facts::TOP);
-                match held_by(element) {
-                    Some(width) => stored.narrow(width),
-                    None => stored,
-                }
+                WholeKey::elements(&func.value(*array).ty)
+                    .map_or(Facts::TOP, |read| read_whole(context, read))
             }
             // **A view's element knows its width and nothing else.** The
             // width *is* a range: a `Uint8Array`'s element is 0 to 255 by
@@ -2504,7 +2568,7 @@ fn transfer_block(
         let known = match &op.kind {
             OpKind::FieldGet { object, field } => held.get(&(*object, *field)).map(|now| {
                 now.facts.narrow(written_field(
-                    context,
+                    context.written,
                     &func.values[object.0 as usize].ty,
                     *field,
                 ))

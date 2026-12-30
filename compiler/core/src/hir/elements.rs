@@ -47,85 +47,73 @@ use super::{Callee, HirType, ManagedType, OpKind, Program};
 /// What the elements of each array type can hold.
 pub type ElementFacts = FxHashMap<HirType, Facts>;
 
+/// One allocation seed, write, or array arriving from outside the program.
+pub(super) enum Arrival<'p> {
+    Store(&'p HirType, Option<super::ValueId>),
+    Opaque(&'p HirType),
+}
+
+pub(super) fn arrival<'p>(func: &'p super::Func, op: &'p super::Op) -> Option<Arrival<'p>> {
+    fn element(ty: &HirType) -> Option<&HirType> {
+        match ty {
+            HirType::Managed(ManagedType::Array(element)) => Some(element),
+            _ => None,
+        }
+    }
+    match &op.kind {
+        OpKind::ArrayNew { .. } => Some(Arrival::Store(element(&op.ty)?, None)),
+        OpKind::ArraySet { array, value, .. } => Some(Arrival::Store(
+            element(&func.value(*array).ty)?,
+            Some(*value),
+        )),
+        OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            ..
+        } if matches!(name.as_str(), "nts_array_fill" | "nts_array_push") => Some(Arrival::Store(
+            element(&func.value(*args.first()?).ty)?,
+            Some(*args.get(1)?),
+        )),
+        // An external array producer has unseen writers. A helper returning
+        // its receiver adds no writers.
+        OpKind::Call {
+            callee: Callee::External(name),
+            ..
+        } if !super::array_helpers::hands_back(name) => Some(Arrival::Opaque(element(&op.ty)?)),
+        OpKind::Call {
+            callee: Callee::Native(_),
+            ..
+        } => Some(Arrival::Opaque(element(&op.ty)?)),
+        _ => None,
+    }
+}
+
 /// Join every store into every array, by element type.
 pub(super) fn analyze(
     program: &Program,
     analyses: &[Analysis],
     exposed: &rustc_hash::FxHashSet<HirType>,
 ) -> ElementFacts {
-    // An allocation leaves zeros, and `new Array(n)` is reachable as an element
-    // nothing wrote. Seeded per element type as the stores are found, so a type
-    // no array of which is ever allocated here stays absent.
-    let mut stored: ElementFacts = FxHashMap::default();
-    let mut opaque: rustc_hash::FxHashSet<HirType> = rustc_hash::FxHashSet::default();
-
+    let mut stored = ElementFacts::default();
+    let mut opaque = rustc_hash::FxHashSet::default();
     for (index, func) in program.funcs.iter().enumerate() {
         for op in &func.values {
-            match &op.kind {
-                OpKind::ArrayNew { .. } => {
-                    if let HirType::Managed(ManagedType::Array(element)) = &op.ty {
-                        let entry = stored
-                            .entry((**element).clone())
-                            .or_insert(Facts::constant(0.0));
-                        *entry = entry.join(Facts::constant(0.0));
-                    }
-                }
-                OpKind::ArraySet { array, value, .. } => {
-                    let HirType::Managed(ManagedType::Array(element)) =
-                        &func.values[array.0 as usize].ty
-                    else {
-                        continue;
-                    };
+            match arrival(func, op) {
+                Some(Arrival::Store(element, value)) => {
                     let entry = stored
-                        .entry((**element).clone())
+                        .entry(element.clone())
                         .or_insert(Facts::constant(0.0));
-                    *entry = entry.join(analyses[index].get(*value));
-                }
-                // `fill` writes one value into every slot, and `push` appends
-                // one. Both are stores that no `ArraySet` records.
-                OpKind::Call {
-                    callee: Callee::External(name),
-                    args,
-                    ..
-                } => {
-                    let writes = matches!(name.as_str(), "nts_array_fill" | "nts_array_push");
-                    if !writes {
-                        // Anything else that hands back an array built
-                        // elsewhere. `slice` and `reverse` return this
-                        // program's own array, so they say nothing new.
-                        if let HirType::Managed(ManagedType::Array(element)) = &op.ty
-                            && !super::array_helpers::hands_back(name)
-                        {
-                            opaque.insert((**element).clone());
-                        }
-                        continue;
-                    }
-                    let (Some(array), Some(value)) = (args.first(), args.get(1)) else {
-                        continue;
-                    };
-                    let HirType::Managed(ManagedType::Array(element)) =
-                        &func.values[array.0 as usize].ty
-                    else {
-                        continue;
-                    };
-                    let entry = stored
-                        .entry((**element).clone())
-                        .or_insert(Facts::constant(0.0));
-                    *entry = entry.join(analyses[index].get(*value));
-                }
-                OpKind::Call {
-                    callee: Callee::Native(_),
-                    ..
-                } => {
-                    if let HirType::Managed(ManagedType::Array(element)) = &op.ty {
-                        opaque.insert((**element).clone());
+                    if let Some(value) = value {
+                        *entry = entry.join(analyses[index].get(value));
                     }
                 }
-                _ => {}
+                Some(Arrival::Opaque(element)) => {
+                    opaque.insert(element);
+                }
+                None => {}
             }
         }
     }
-
     stored.retain(|element, _| !opaque.contains(element) && !exposed.contains(element));
     stored
 }

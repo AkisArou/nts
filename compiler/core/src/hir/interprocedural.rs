@@ -42,7 +42,12 @@
 //! and stayed floating point — three runtime helper calls per iteration for
 //! arithmetic that fits in a register.
 
+mod joins;
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 mod rounds;
+mod sites;
+mod stores;
+mod worklist;
 
 use rustc_hash::FxHashMap;
 
@@ -98,7 +103,10 @@ const FEEDBACK_CAP: u32 = 4;
 /// of a map with one entry per function, per function, per round: quadratic in
 /// the size of the module, and on `runtime/node/stream` three quarters of the
 /// compile.
-#[derive(Clone, PartialEq)]
+#[cfg_attr(
+    any(test, feature = "verify-numeric-worklist"),
+    derive(Clone, PartialEq)
+)]
 struct Crossing {
     /// Facts for each function's parameters, by function index.
     params: Vec<Vec<Facts>>,
@@ -164,7 +172,8 @@ pub fn analyze_assuming(
         #[cfg(any(test, feature = "verify-numeric-worklist"))]
         feedback: 0,
     };
-    let mut analyses = settle(&inputs, &caps);
+    let plan = worklist::Inventory::build(&inputs);
+    let mut analyses = worklist::settle(&inputs, &plan, &caps);
 
     for _feedback in 1..=FEEDBACK_CAP {
         let counted = program
@@ -183,7 +192,7 @@ pub fn analyze_assuming(
             feedback: _feedback,
             ..inputs
         };
-        analyses = settle(&inputs, &caps);
+        analyses = worklist::settle(&inputs, &plan, &caps);
     }
     analyses
 }
@@ -317,27 +326,6 @@ impl Inputs<'_> {
     }
 }
 
-/// Run the parameter and return fixpoint to convergence, given loop bounds.
-fn settle(inputs: &Inputs<'_>, caps: &[FxHashMap<ValueId, Facts>]) -> Vec<Analysis> {
-    let mut rounds = rounds::Sweeps::new(inputs);
-    #[cfg(any(test, feature = "verify-numeric-worklist"))]
-    let mut oracle = rounds::Sweeps::new(inputs);
-    for _epoch in 0..ROUND_CAP {
-        let step = rounds.step(caps);
-        #[cfg(not(any(test, feature = "verify-numeric-worklist")))]
-        let _ = &step.raw;
-        #[cfg(any(test, feature = "verify-numeric-worklist"))]
-        {
-            let expected = oracle.step(caps);
-            oracle.check(&rounds, &expected, &step, _epoch);
-        }
-        if step.settled {
-            return step.analyses;
-        }
-    }
-    inputs.fallback(caps)
-}
-
 impl Crossing {
     /// What crosses between functions when nothing is known to: every
     /// parameter unknown, and every return, field, element
@@ -360,6 +348,7 @@ impl Crossing {
 }
 
 /// How many rounds each whole-program fact has changed in. See [`WIDEN_AFTER`].
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 #[derive(Default)]
 struct Changes {
     /// By function and parameter slot.
@@ -377,6 +366,7 @@ struct Changes {
 /// widened join of this round and the last. That can only grow, and grows by
 /// jumps to the thresholds [`facts::widen`] knows, so it stops. `None` is an
 /// absent entry, TOP at the use, and a widened fact that reaches it stays.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 fn widen_one(changes: &mut u32, previous: Option<Facts>, next: Option<Facts>) -> Option<Facts> {
     widen_one_toward(changes, previous, next, &[])
 }
@@ -431,6 +421,7 @@ fn comparison_thresholds(func: &Func) -> Vec<f64> {
 }
 
 /// [`widen_one`] over a map of facts, an absent entry being TOP.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 fn widened<K: Clone + Eq + std::hash::Hash>(
     changes: &mut FxHashMap<K, u32>,
     previous: &FxHashMap<K, Facts>,
@@ -452,6 +443,7 @@ fn widened<K: Clone + Eq + std::hash::Hash>(
 /// `only`, where given, names the functions whose slots widen at all; every
 /// other slot takes this round's join as it is. See [`on_a_call_cycle`] for
 /// why that is sound for parameters.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 fn widened_slots(
     changes: &mut FxHashMap<(usize, usize), u32>,
     previous: &[Vec<Facts>],
@@ -493,6 +485,7 @@ fn widened_slots(
 /// The edges are [`targets_of`]'s from every call in a block, the edges
 /// [`arguments`] carries facts along; the components are
 /// [`super::strongly_connected`]'s.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 fn on_a_call_cycle(
     program: &Program,
     by_name: &FxHashMap<&str, usize>,
@@ -534,6 +527,7 @@ fn on_a_call_cycle(
 /// Kleene iteration over the whole system and not a monotone drift that can
 /// never take anything back. What keeps it from climbing forever is
 /// [`widened_slots`], not this.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 fn arguments(
     program: &Program,
     analyses: &[Analysis],
@@ -641,6 +635,7 @@ fn unproven_params(func: &Func) -> Vec<Facts> {
 /// The join over every implementation the slot holds. A slot with no
 /// implementations is absent rather than BOTTOM: it means the tables are not
 /// built yet, which is TOP at the use.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 fn slot_return_facts(
     program: &Program,
     in_slot: &FxHashMap<u32, Vec<usize>>,
@@ -663,6 +658,7 @@ fn slot_return_facts(
 }
 
 /// What each function was proven to return, by name.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 fn return_facts(program: &Program, analyses: &[Analysis]) -> FxHashMap<String, Facts> {
     let mut returns = FxHashMap::default();
     for (index, func) in program.funcs.iter().enumerate() {

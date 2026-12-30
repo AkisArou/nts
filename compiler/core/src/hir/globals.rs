@@ -76,17 +76,7 @@ pub type GlobalFacts = FxHashMap<u32, Facts>;
 /// [`super::fields::representations`], and for the same reason.
 #[must_use]
 pub fn analyze(program: &Program, analyses: &[Analysis]) -> GlobalFacts {
-    // Seeded with the declaration's starting value, so a global nothing ever
-    // stores into is decided by that alone rather than by an empty join --
-    // which is BOTTOM, and BOTTOM would claim anything.
-    let mut stored: GlobalFacts = FxHashMap::default();
-    for (index, global) in program.globals.iter().enumerate() {
-        if global.exported || !matches!(global.ty, HirType::Float { .. } | HirType::Int { .. }) {
-            continue;
-        }
-        let at = u32::try_from(index).unwrap_or(u32::MAX);
-        stored.insert(at, Facts::constant(global.initial));
-    }
+    let mut stored = initial(program);
 
     for (index, func) in program.funcs.iter().enumerate() {
         for op in &func.values {
@@ -101,6 +91,22 @@ pub fn analyze(program: &Program, analyses: &[Analysis]) -> GlobalFacts {
             *entry = entry.join(analyses[index].get(*value));
         }
     }
+    stored
+}
+
+pub(super) fn initial(program: &Program) -> GlobalFacts {
+    // Seeded with the declaration's starting value, so a global nothing ever
+    // stores into is decided by that alone rather than by an empty join --
+    // which is BOTTOM, and BOTTOM would claim anything.
+    let mut stored: GlobalFacts = FxHashMap::default();
+    for (index, global) in program.globals.iter().enumerate() {
+        if global.exported || !matches!(global.ty, HirType::Float { .. } | HirType::Int { .. }) {
+            continue;
+        }
+        let at = u32::try_from(index).unwrap_or(u32::MAX);
+        stored.insert(at, Facts::constant(global.initial));
+    }
+
     stored
 }
 

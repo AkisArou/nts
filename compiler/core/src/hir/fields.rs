@@ -626,29 +626,36 @@ pub fn lengths(program: &Program, analyses: &[Analysis]) -> FieldFacts {
 /// array it was handed, which is why `xs.fill(0).length` means something, and it
 /// is how three of the Are We Fast Yet benchmarks make their working set.
 fn allocated_length(func: &super::Func, analysis: &Analysis, value: super::ValueId) -> Facts {
+    length_source(func, value).map_or_else(|fixed| fixed, |length| analysis.get(length))
+}
+
+pub(super) fn length_source(
+    func: &super::Func,
+    value: super::ValueId,
+) -> Result<super::ValueId, Facts> {
     let mut at = value;
     for _ in 0..8 {
         match &func.values[at.0 as usize].kind {
-            OpKind::ArrayNew { length, .. } => return analysis.get(*length),
+            OpKind::ArrayNew { length, .. } => return Ok(*length),
             // The absent reference contributes no length, and excluding it
             // costs no safety: reading `length` through a null array faults,
             // and so does the bounds check that would have read it. A
             // constructor writing `this.rows = null` before the real array
             // arrives is otherwise enough to make every index into that field
             // checked forever.
-            OpKind::ConstNull | OpKind::ConstUndefined => return Facts::BOTTOM,
+            OpKind::ConstNull | OpKind::ConstUndefined => return Err(Facts::BOTTOM),
             OpKind::Call {
                 callee: super::Callee::External(name),
                 args,
                 ..
             } if super::array_helpers::hands_back(name) => match args.first() {
                 Some(receiver) => at = *receiver,
-                None => return Facts::TOP,
+                None => return Err(Facts::TOP),
             },
-            _ => return Facts::TOP,
+            _ => return Err(Facts::TOP),
         }
     }
-    Facts::TOP
+    Err(Facts::TOP)
 }
 
 /// Whether two layouts put `field` at the same place, holding the same thing.
@@ -748,7 +755,7 @@ impl<'p> StorageGroups<'p> {
 }
 
 /// Whether a field holds a number, which is the only thing this domain models.
-fn is_number(program: &Program, layout: usize, field: u32) -> bool {
+pub(super) fn is_number(program: &Program, layout: usize, field: u32) -> bool {
     program.layouts[layout]
         .fields
         .get(field as usize)
