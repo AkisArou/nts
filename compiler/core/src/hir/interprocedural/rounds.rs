@@ -1,7 +1,7 @@
 //! Full sweeps used to check the scheduled solve at each frozen epoch.
 
 use super::*;
-use crate::hir::{HirType, Terminator, TypeId};
+use crate::hir::{BlockId, HirType, Terminator, TypeId, strongly_connected};
 
 pub(super) struct Sweeps<'a> {
     inputs: &'a Inputs<'a>,
@@ -331,7 +331,7 @@ fn widened_slots(
 ///
 /// The edges are [`targets_of`]'s from every call in a block, the edges
 /// [`arguments`] carries facts along; the components are
-/// [`super::strongly_connected`]'s.
+/// [`strongly_connected`]'s.
 fn on_a_call_cycle(
     program: &Program,
     by_name: &FxHashMap<&str, usize>,
@@ -356,7 +356,7 @@ fn on_a_call_cycle(
             out
         })
         .collect();
-    let component = super::strongly_connected(&edges);
+    let component = strongly_connected(&edges);
     let mut size: FxHashMap<usize, usize> = FxHashMap::default();
     for id in &component {
         *size.entry(*id).or_default() += 1;
@@ -391,7 +391,7 @@ fn arguments(
         // fact hands the callee a bound one past the end, and an index one
         // past the end is exactly the one a bounds check cannot remove.
         for (at, block) in func.blocks.iter().enumerate() {
-            let at = super::BlockId(u32::try_from(at).unwrap_or(0));
+            let at = BlockId(u32::try_from(at).unwrap_or(0));
             for value in &block.ops {
                 let OpKind::Call { callee, args, .. } = &func.values[value.0 as usize].kind else {
                     continue;
@@ -458,7 +458,7 @@ fn return_facts(program: &Program, analyses: &[Analysis]) -> FxHashMap<String, F
             // parameter stayed a double, and its loop counted in floating point
             // -- `json-build-append` spent a fifth of its time there.
             if let Terminator::Return(Some(value)) = block.terminator {
-                let at = super::BlockId(u32::try_from(at).unwrap_or(0));
+                let at = BlockId(u32::try_from(at).unwrap_or(0));
                 result = result.join(analyses[index].get_at(at, value));
             }
         }

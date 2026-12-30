@@ -2,6 +2,7 @@ use super::*;
 use crate::hir::{Absent, Block, Callee, Func, Op, Program, reachable::Roots};
 use nts_diagnostics::{Location, SourceId, Span};
 use nts_semantic_schema::Origin;
+use rustc_hash::FxHashSet;
 
 fn body(name: String, kind: OpKind) -> Func {
     let origin = Origin::source(Location {
