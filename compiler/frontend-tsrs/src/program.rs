@@ -1144,6 +1144,9 @@ impl<'s, S: ViewPhase> File<'s, S> {
     pub(crate) fn preserves_const_enums(self) -> bool {
         self.project.program.options().should_preserve_const_enums()
     }
+    pub(crate) fn compiler_options(self) -> P<tsrs_core::CompilerOptions> {
+        self.project.program.options()
+    }
     pub(crate) fn intern_string(self, bytes: &[u8]) -> crate::JsString<'s> {
         self.project.strings.intern(bytes)
     }

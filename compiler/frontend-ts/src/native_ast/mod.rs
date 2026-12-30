@@ -269,8 +269,7 @@ impl<'p> Captured<'p> {
     }
 }
 
-// V8 includes the function's source in the catchable error raised by `extends`.
-// Capture it from the checked text, including trivia inside the function span.
+// V8 includes the function's JavaScript source in the catchable heritage error.
 fn heritage_arrow_source(node: Node<'_>) -> Option<nts_semantic_schema::JsText> {
     let mut parent = node.parent()?;
     while native_syntax::to_semantic(parent.kind()) == Some(syntax::PARENTHESIZED_EXPRESSION) {
@@ -281,7 +280,7 @@ fn heritage_arrow_source(node: Node<'_>) -> Option<nts_semantic_schema::JsText> 
     {
         return None;
     }
-    node.raw().map(Into::into)
+    node.arrow_runtime_source().map(Into::into)
 }
 
 fn text(node: Node<'_>, kind: u16) -> Option<nts_semantic_schema::JsText> {

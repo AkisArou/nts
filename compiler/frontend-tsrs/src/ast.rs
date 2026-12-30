@@ -161,6 +161,52 @@ impl<'p, S: ViewPhase> Node<'p, S> {
         self.file.text().get(start as usize..end as usize)
     }
 
+    /// The JavaScript spelling observed when an arrow is printed in an error.
+    /// Checked JavaScript already has that spelling. TypeScript's emitter
+    /// removes types and prints the resulting expression.
+    #[must_use]
+    pub fn arrow_runtime_source(self) -> Option<String> {
+        if self.native.kind() != Kind::ArrowFunction {
+            return None;
+        }
+        let _scope = self.file.native_scope();
+        if !self
+            .native
+            .subtree_facts()
+            .intersects(tsrs_ast::SubtreeFacts::ContainsTypeScript)
+        {
+            return self.raw().map(str::to_owned);
+        }
+        let compiler_options = self.file.compiler_options();
+        let context = tsrs_printer::new_emit_context();
+        let resolver = tsrs_binder::new_reference_resolver(
+            compiler_options,
+            tsrs_binder::ReferenceResolverHooks::<()>::default(),
+        );
+        let options = tsrs_transformers::TransformOptions {
+            context,
+            compiler_options,
+            resolver: tsrs_transformers::ReferenceResolverRef::Plain(resolver),
+            emit_resolver: None,
+            get_emit_module_format_of_file: std::rc::Rc::new(|_| tsrs_core::ModuleKind::NONE),
+            content_mapper_extension_rewrites: Vec::new(),
+            use_case_sensitive_file_names: true,
+        };
+        let eraser = tsrs_transformers::tstransforms::new_type_eraser_transformer(&options)?;
+        let node = eraser.visitor().visit_node(Some(self.native))?;
+        let mut writer = tsrs_printer::new_text_writer("\n", 4);
+        let mut printer = tsrs_printer::new_printer(
+            tsrs_printer::PrinterOptions {
+                target: compiler_options.get_emit_script_target(),
+                ..Default::default()
+            },
+            tsrs_printer::PrintHandlers::default(),
+            Some(context),
+        );
+        printer.write(node, Some(self.file.native_source()), writer.as_mut(), None);
+        Some(writer.string())
+    }
+
     #[must_use]
     pub fn literal(self) -> Option<Literal<'p>> {
         let _scope = self.file.native_scope();
