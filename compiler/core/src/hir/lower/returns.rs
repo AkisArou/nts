@@ -274,7 +274,9 @@ impl FuncBuilder<'_> {
                 return Some(carrier);
             }
             let declared = *self.snapshot.node_types.get(&info.node)?;
-            return self.represent_result(signature_key(self.snapshot, declared)?.1);
+            let result = signature_key(self.snapshot, declared)?.1;
+            return super::assertions::forwarded::inferred_result(self, info.node, result)
+                .or_else(|| self.represent_result(result));
         }
         let record = self.snapshot.types.get(ty.0 as usize)?;
         let nts_semantic_schema::TypeKind::Function(signature) = record.kind else {
@@ -420,10 +422,10 @@ impl FuncBuilder<'_> {
                 .copied()
                 .and_then(|ty| self.represent_result(ty));
         }
-        if let Some(returned) = self
-            .declared_result_type(id)
-            .and_then(|returned| self.represent_result(returned))
-        {
+        if let Some(returned) = self.declared_result_type(id).and_then(|returned| {
+            super::assertions::forwarded::inferred_result(self, id, returned)
+                .or_else(|| self.represent_result(returned))
+        }) {
             return Some(returned);
         }
         if let Some(returned) = self.contextual_return(id) {

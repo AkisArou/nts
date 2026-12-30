@@ -304,6 +304,12 @@ impl FuncBuilder<'_> {
         if have == *want {
             return Ok(value);
         }
+        if have == HirType::Erased
+            && let Some(narrowed) =
+                super::assertions::read_forwarded_parameter(self, id, source, value, want)
+        {
+            return narrowed;
+        }
         // A literal-null binding can answer at the use's representation.
         // Keep the GlobalGet until preparation can prove module evaluation
         // still assigns it. A ConstNull here would survive a cut initializer.

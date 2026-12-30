@@ -74,6 +74,14 @@ impl Parts {
     }
 }
 
+fn pointer_absence(mut parts: Parts, undefined_is_the_other_arm: bool) -> Absent {
+    // An explicit undefined has no other meaning, even on an optional path.
+    if undefined_is_the_other_arm && (parts.null || !parts.present.is_empty()) {
+        parts.undefined = false;
+    }
+    parts.absent()
+}
+
 /// The parts of `ty`, **the one answer to whether a value may be absent**.
 ///
 /// Through a type parameter, what any call sharing this copy gave for it
@@ -287,9 +295,14 @@ impl FuncBuilder<'_> {
         if crate::hir::tags::payload_is_a_reference(have) && self.is_nullable_method_this(id) {
             return Absent::Undefined;
         }
-        let Some(ty) = super::assertions::forwarded::carried_parameter(self, id)
-            .or_else(|| self.snapshot.node_types.get(&id).copied())
-        else {
+        if let Some(value) = super::assertions::forwarded::carried_value(self, id) {
+            return if crate::hir::tags::payload_is_a_reference(have) {
+                pointer_absence(value.parts(self), undefined_is_the_other_arm)
+            } else {
+                Absent::Impossible
+            };
+        }
+        let Some(&ty) = self.snapshot.node_types.get(&id) else {
             return Absent::Impossible;
         };
         self.absence_of_type(ty, have, undefined_is_the_other_arm)
@@ -326,12 +339,7 @@ impl FuncBuilder<'_> {
         // present string, and reading it crashed. (The repair rode in with
         // 86528f0c4 and was dropped with it; it does not depend on that
         // commit's array storage.)
-        let mut parts = self.parts_of(ty);
-        // `undefined` alone is its own answer, and not the other arm's.
-        if undefined_is_the_other_arm && (parts.null || !parts.present.is_empty()) {
-            parts.undefined = false;
-        }
-        parts.absent()
+        pointer_absence(self.parts_of(ty), undefined_is_the_other_arm)
     }
 
     /// [`parts_within`] this copy.
@@ -696,13 +704,16 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.actual_field_read(node) {
             return read.absences(self);
         }
-        let ty = super::assertions::forwarded::carried_parameter(self, node)
-            .or_else(|| self.read_type(node))?;
-        if self.hierarchy.cast_faces.contains(&ty) {
-            return None;
-        }
-        self.snapshot.types.get(ty.0 as usize)?;
-        let parts = self.parts_of(ty);
+        let parts = if let Some(value) = super::assertions::forwarded::carried_value(self, node) {
+            value.parts(self)
+        } else {
+            let ty = self.read_type(node)?;
+            if self.hierarchy.cast_faces.contains(&ty) {
+                return None;
+            }
+            self.snapshot.types.get(ty.0 as usize)?;
+            self.parts_of(ty)
+        };
         // **Which absences, not how many members carry them**: `void` and
         // `undefined` are one value, so `undefined | void` carries one absence.
         // Listed twice, `x?.m() === undefined` for a `void` `m` was taken for a

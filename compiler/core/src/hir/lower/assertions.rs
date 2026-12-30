@@ -165,12 +165,7 @@ pub(super) fn lower(
     }
     let source = builder.children(id).first().copied().unwrap_or(id);
     if let Some(carrier) = forwarded::carrier(builder, id) {
-        if carrier == builder.values[value.0 as usize].ty {
-            return Ok(value);
-        }
-        if carrier == HirType::Erased {
-            return builder.coerce(value, &carrier, source);
-        }
+        return builder.coerce(value, &carrier, source);
     }
     let plan = check(builder, id);
     if let Some(erased) = widen_to_erased(builder, id, source, value, plan.as_ref()) {
@@ -379,6 +374,42 @@ pub(super) fn disallowed(
         HirType::Bool,
         origin,
     )
+}
+
+/// An optional source may carry more absences than the parameter. Check
+/// only those extra tags when a concrete parameter slot needs its payload.
+pub(super) fn read_forwarded_parameter(
+    builder: &mut FuncBuilder<'_>,
+    id: NodeId,
+    source: NodeId,
+    value: ValueId,
+    want: &HirType,
+) -> Option<Result<ValueId, Diagnostic>> {
+    let forwarded::Carrier::Assertion { source, parameter } =
+        forwarded::carried_value(builder, source)?
+    else {
+        return None;
+    };
+    if source == parameter || builder.represent(parameter).as_ref() != Some(want) {
+        return None;
+    }
+    let source = builder.parts_of(source);
+    let target = builder.parts_of(parameter);
+    for (extra, tag) in [
+        (source.null && !target.null, tags::NULL),
+        (source.undefined && !target.undefined, tags::UNDEFINED),
+    ] {
+        if extra {
+            let absent = tag_matches(builder, id, value, tag);
+            decline_when(
+                builder,
+                id,
+                absent,
+                "The native slot cannot hold this absent value",
+            );
+        }
+    }
+    Some(builder.read_narrowed_representation(id, value, want.clone()))
 }
 
 fn tag_matches(builder: &mut FuncBuilder<'_>, id: NodeId, value: ValueId, tag: u32) -> ValueId {

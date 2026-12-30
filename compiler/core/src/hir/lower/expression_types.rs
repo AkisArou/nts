@@ -385,7 +385,7 @@ impl FuncBuilder<'_> {
         self.read_narrowed_representation(id, value, want)
     }
 
-    fn read_narrowed_representation(
+    pub(super) fn read_narrowed_representation(
         &mut self,
         id: NodeId,
         value: ValueId,
@@ -695,18 +695,6 @@ impl FuncBuilder<'_> {
             TypeKind::Tuple(tuple) => tuple.elements.get(argument.checked_sub(from)?).copied(),
             _ => None,
         }
-    }
-
-    /// The checked parameter of a runtime argument. Unlike the syntax
-    /// projection used for contextual layout inference, a type argument or an
-    /// optional-call token takes no position in this list.
-    pub(super) fn argument_slot_type(&self, call: NodeId, id: NodeId) -> Option<TypeId> {
-        let site = self.invocation(call)?;
-        let argument = site
-            .arguments(self)
-            .iter()
-            .position(|&argument| argument == id)?;
-        self.parameter_filled_by(self.contextual_call_signature(site)?, argument)
     }
 
     fn contextual_call_signature(

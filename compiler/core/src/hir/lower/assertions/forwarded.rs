@@ -1,61 +1,177 @@
-//! A non-null assertion can forward a generic value to a slot of its own type.
+//! Keep the source representation of a non-null assertion in a nullable generic copy.
 
 use super::{FuncBuilder, HirType, NodeId, TypeId, syntax};
-use crate::hir::lower::absence::{parts_within, tested_parameter};
-use nts_semantic_schema::{SymbolId, TypeKind, VariableKind};
+use crate::hir::lower::absence::{Parts, parts_within, tested_parameter};
+use nts_semantic_schema::{SymbolId, TypeKind, walk};
+use rustc_hash::FxHashMap;
 
-/// The checker uses `T & {}` for `x!`. That is also the type of a read
-/// after a real test, so representation selection alone cannot tell whether
-/// presence was established. Forward the carrier when this particular use
-/// puts the value back into a slot declared to hold T.
-pub(in crate::hir::lower) fn carrier(
-    probe: &FuncBuilder<'_>,
-    assertion: NodeId,
-) -> Option<HirType> {
-    probe.represent(carried_parameter(probe, assertion)?)
+/// `T & {}` can describe a value after a real test, or the result of `x!`.
+/// The latter still carries the original value.
+#[derive(Clone)]
+pub(in crate::hir::lower) enum Carrier {
+    Assertion { source: TypeId, parameter: TypeId },
+    Choice(Vec<TypeId>),
 }
 
-/// The source type whose absence a forwarded assertion still carries, used
-/// where a consumer asks which absence a null pointer stands for.
-pub(in crate::hir::lower) fn carried_parameter(
+impl Carrier {
+    fn members(&self) -> &[TypeId] {
+        match self {
+            Self::Assertion { source, .. } => std::slice::from_ref(source),
+            Self::Choice(members) => members,
+        }
+    }
+
+    fn representation(&self, probe: &FuncBuilder<'_>) -> Option<HirType> {
+        match self {
+            Self::Assertion { source, .. } => probe.represent(*source),
+            Self::Choice(members) => probe.represent_union(members),
+        }
+    }
+
+    pub(in crate::hir::lower) fn parts(&self, probe: &FuncBuilder<'_>) -> Parts {
+        let mut joined = Parts::default();
+        for &member in self.members() {
+            let part = probe.parts_of(member);
+            joined.present.extend(part.present);
+            joined.null |= part.null;
+            joined.undefined |= part.undefined;
+        }
+        joined
+    }
+}
+
+pub(in crate::hir::lower) fn carrier(probe: &FuncBuilder<'_>, id: NodeId) -> Option<HirType> {
+    carried_value(probe, id)?.representation(probe)
+}
+
+pub(in crate::hir::lower) fn carried_value(probe: &FuncBuilder<'_>, id: NodeId) -> Option<Carrier> {
+    if probe.sources.is_empty() {
+        return None;
+    }
+    carried(probe, id, &mut FxHashMap::default())
+}
+
+/// Follow value-producing expressions and use the schema from the storage
+/// they read. Writes through an explicit annotation use the annotation.
+fn carried(
+    probe: &FuncBuilder<'_>,
+    id: NodeId,
+    aliases: &mut FxHashMap<NodeId, Option<Carrier>>,
+) -> Option<Carrier> {
+    let at = probe.through_parentheses(id);
+    match probe.kind_of(at)? {
+        syntax::IDENTIFIER => {
+            let ty = *probe.snapshot.node_types.get(&at)?;
+            match &probe.snapshot.types.get(ty.0 as usize)?.kind {
+                TypeKind::Intersection(_) | TypeKind::Union(_) => {}
+                _ => return None,
+            }
+            let declaration = declaration_of(probe, probe.node(at).symbol?)?;
+            let initializer = initializer(probe, declaration)?;
+            if let Some(source) = aliases.get(&declaration) {
+                return source.clone();
+            }
+            // Mark this declaration before following its initializer. Other
+            // arms reuse the result, and a cycle supplies no source evidence.
+            aliases.insert(declaration, None);
+            let source = carried(probe, initializer, aliases);
+            aliases.insert(declaration, source.clone());
+            source
+        }
+        syntax::CONDITIONAL_EXPRESSION => choice(probe, at, aliases),
+        syntax::NON_NULL_EXPRESSION => {
+            let parameter = asserted_parameter(probe, at)?;
+            let source = assertion_source(probe, at, parameter)?;
+            Some(Carrier::Assertion { source, parameter })
+        }
+        _ => None,
+    }
+}
+
+fn assertion_source(
     probe: &FuncBuilder<'_>,
     assertion: NodeId,
+    parameter: TypeId,
 ) -> Option<TypeId> {
-    let assertion = probe.through_parentheses(assertion);
-    let parameter = asserted_parameter(probe, assertion)?;
-    let (value, parent) = consumer(probe, assertion)?;
-    let forwards = if probe.kind_of(parent) == Some(syntax::VARIABLE_DECLARATION) {
-        forwarding_binding(probe, parent, parameter, 0).is_some()
-    } else {
-        super::super::claimed_reads::asks(probe, value)
-            || destination(probe, value, 0)
-                .is_some_and(|slot| holds_parameter(probe, slot, parameter))
-    };
-    forwards.then_some(parameter)
+    let operand = *probe.children(assertion).first()?;
+    // A bracket read uses the element storage, even with noUncheckedIndexedAccess.
+    if probe.kind_of(operand) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
+        && let Some(receiver) = probe.children(operand).first()
+        && let Some(container) = probe.snapshot.node_types.get(receiver)
+        && matches!(probe.snapshot.types[container.0 as usize].kind,
+            TypeKind::Array(element) if element == parameter)
+    {
+        return Some(parameter);
+    }
+    let source = probe.read_type(operand)?;
+    Some(match &probe.snapshot.types[source.0 as usize].kind {
+        TypeKind::Union(members) if members.contains(&parameter) => source,
+        _ => parameter,
+    })
 }
 
-/// A union that contains T can also take every value of T, including its
-/// null or undefined. Payload-only destinations keep the assertion check.
-fn holds_parameter(probe: &FuncBuilder<'_>, slot: TypeId, parameter: TypeId) -> bool {
-    slot == parameter
-        || matches!(&probe.snapshot.types[slot.0 as usize].kind,
-            TypeKind::Union(members) if members.contains(&parameter))
-}
-
-/// Pick an absence-capable join for a choice that forwards one of these reads.
-pub(in crate::hir::lower) fn choice_carrier(
+fn choice(
     probe: &FuncBuilder<'_>,
-    choice: NodeId,
-) -> Option<HirType> {
-    let slot = destination(probe, choice, 0)?;
-    let [_, _, Some(left), _, Some(right)] = probe.child_slots::<5>(choice)? else {
+    id: NodeId,
+    aliases: &mut FxHashMap<NodeId, Option<Carrier>>,
+) -> Option<Carrier> {
+    let [_, _, Some(left), _, Some(right)] = probe.child_slots::<5>(id)? else {
         return None;
     };
-    [left, right]
-        .into_iter()
-        .filter_map(|arm| asserted_parameter(probe, probe.through_parentheses(arm)))
-        .any(|parameter| holds_parameter(probe, slot, parameter))
-        .then(|| probe.represent(slot))
+    let left_carried = carried(probe, left, aliases);
+    let right_carried = carried(probe, right, aliases);
+    if left_carried.is_none() && right_carried.is_none() {
+        return None;
+    }
+    let mut members = Vec::new();
+    for (arm, value) in [(left, left_carried), (right, right_carried)] {
+        if let Some(value) = value {
+            members.extend_from_slice(value.members());
+        } else {
+            members.push(probe.read_type(arm)?);
+        }
+    }
+    members.sort_unstable();
+    members.dedup();
+    Some(Carrier::Choice(members))
+}
+
+/// A signature inferred from a claim must carry the absence when a return
+/// can pass the original value through. A written signature owns its ABI.
+pub(in crate::hir::lower) fn inferred_result(
+    probe: &FuncBuilder<'_>,
+    callable: NodeId,
+    result: TypeId,
+) -> Option<HirType> {
+    use crate::hir::lower::raising_reachability::names_a_body;
+
+    let TypeKind::Intersection(members) = &probe.snapshot.types.get(result.0 as usize)?.kind else {
+        return None;
+    };
+    tested_parameter(probe.snapshot, members)?;
+    if walk::child(probe.snapshot, callable, "type").is_some() {
+        return None;
+    }
+    let body = walk::child(probe.snapshot, callable, "body")?;
+    if probe.kind_of(body) != Some(syntax::BLOCK) {
+        return carrier(probe, body);
+    }
+    let mut returned = Vec::new();
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        let kind = probe.kind_of(node);
+        if kind == Some(syntax::RETURN_STATEMENT) {
+            if let Some(&value) = probe.children(node).first()
+                && let Some(carried) = carried_value(probe, value)
+            {
+                returned.extend_from_slice(carried.members());
+            }
+        } else if !names_a_body(kind) && kind != Some(syntax::CONSTRUCTOR) {
+            pending.extend(probe.children(node));
+        }
+    }
+    (!returned.is_empty())
+        .then(|| probe.represent_union(&returned))
         .flatten()
 }
 
@@ -94,7 +210,7 @@ fn asserted_parameter(probe: &FuncBuilder<'_>, assertion: NodeId) -> Option<Type
     if probe.kind_of(assertion) != Some(syntax::NON_NULL_EXPRESSION) {
         return None;
     }
-    let ty = probe.read_type(assertion)?;
+    let ty = *probe.snapshot.node_types.get(&assertion)?;
     let TypeKind::Intersection(members) = &probe.snapshot.types.get(ty.0 as usize)?.kind else {
         return None;
     };
@@ -118,155 +234,26 @@ fn consumer(probe: &FuncBuilder<'_>, mut value: NodeId) -> Option<(NodeId, NodeI
     }
 }
 
-/// Read the declared slot before selecting its HIR type. A nullable and a
-/// non-null object can have the same pointer representation.
-fn destination(probe: &FuncBuilder<'_>, id: NodeId, depth: u8) -> Option<TypeId> {
-    if depth > 8 {
-        return None;
-    }
-    let (value, parent) = consumer(probe, id)?;
-    match probe.kind_of(parent)? {
-        syntax::RETURN_STATEMENT => probe.declared_result_type(probe.enclosing_callable(parent)?),
-        syntax::ARROW_FUNCTION if probe.children(parent).last() == Some(&value) => {
-            contextual_arrow_parameter(probe, parent).or_else(|| probe.declared_result_type(parent))
-        }
-        syntax::CONDITIONAL_EXPRESSION if probe.children(parent).first() != Some(&value) => {
-            destination(probe, parent, depth + 1)
-        }
-        syntax::VARIABLE_DECLARATION
-            if matches!(
-                probe.kind_of(probe.through_parentheses(value)),
-                Some(syntax::ARRAY_LITERAL_EXPRESSION | syntax::OBJECT_LITERAL_EXPRESSION)
-            ) =>
-        {
-            let [_, _, annotation, Some(initializer)] = probe.child_slots::<4>(parent)? else {
-                return None;
-            };
-            (initializer == value).then_some(())?;
-            probe.read_type(annotation?)
-        }
-        syntax::ARRAY_LITERAL_EXPRESSION => {
-            let container = destination(probe, parent, depth + 1)?;
-            if let TypeKind::Tuple(positions) =
-                &probe.snapshot.types.get(container.0 as usize)?.kind
-            {
-                let position = probe
-                    .children(parent)
-                    .iter()
-                    .position(|&child| child == value)?;
-                positions.elements.get(position).copied()
-            } else {
-                array_element(probe, container)
-            }
-        }
-        syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT => {
-            let literal = probe.syntactic_parent(parent)?;
-            let record = destination(probe, literal, depth + 1)?;
-            probe.literal_field_schema(parent, record)
-        }
-        syntax::BINARY_EXPRESSION => {
-            let [target, _, _] = probe.children(parent)[..] else {
-                return None;
-            };
-            if probe.assigned_value(target) != Some(value) || !probe.discards_result(parent) {
-                return None;
-            }
-            assignment_type(probe, target, depth + 1)
-        }
-        _ => probe.argument_slot_type(parent, value),
-    }
-}
-
-fn assignment_type(probe: &FuncBuilder<'_>, target: NodeId, depth: u8) -> Option<TypeId> {
-    match probe.kind_of(target)? {
-        syntax::IDENTIFIER => {
-            let symbol = probe.node(target).symbol?;
-            let [declaration] = probe.snapshot.symbols.get(symbol.0 as usize)?.declarations[..]
-            else {
-                return None;
-            };
-            let parameter = binding_parameter(probe, declaration)?;
-            forwarding_binding(probe, declaration, parameter, depth)?;
-            Some(parameter)
-        }
-        syntax::ELEMENT_ACCESS_EXPRESSION => {
-            let array = *probe.children(target).first()?;
-            array_element(probe, probe.read_type(array)?)
-        }
-        _ => None,
-    }
-}
-
-fn array_element(probe: &FuncBuilder<'_>, container: TypeId) -> Option<TypeId> {
-    match probe.snapshot.types.get(container.0 as usize)?.kind {
-        TypeKind::Array(element) => Some(element),
-        _ => None,
-    }
-}
-
-fn binding_parameter(probe: &FuncBuilder<'_>, declaration: NodeId) -> Option<TypeId> {
-    let [_, _, _, Some(initializer)] = probe.child_slots::<4>(declaration)? else {
+fn declaration_of(probe: &FuncBuilder<'_>, symbol: SymbolId) -> Option<NodeId> {
+    let [declaration] = probe.snapshot.symbols.get(symbol.0 as usize)?.declarations[..] else {
         return None;
     };
-    asserted_parameter(probe, probe.through_parentheses(initializer))
+    (probe.kind_of(declaration) == Some(syntax::VARIABLE_DECLARATION)).then_some(declaration)
 }
 
-/// An inferred local can hold a forwarded value if all its reads forward
-/// it too. This matters for `const saved = xs[i]!; xs[j] = saved`. A local
-/// later read as a present payload must still check the assertion.
-fn forwarding_binding(
-    probe: &FuncBuilder<'_>,
-    declaration: NodeId,
-    parameter: TypeId,
-    depth: u8,
-) -> Option<SymbolId> {
+fn initializer(probe: &FuncBuilder<'_>, declaration: NodeId) -> Option<NodeId> {
     if probe.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION) {
         return None;
     }
-    let [Some(name), _, annotation, _] = probe.child_slots::<4>(declaration)? else {
+    let [_, _, None, Some(initializer)] = probe.child_slots::<4>(declaration)? else {
         return None;
     };
-    match annotation {
-        Some(annotation) if probe.read_type(annotation) == Some(parameter) => {}
-        None if probe.declaration_kind(declaration) == VariableKind::Const => {}
-        _ => return None,
-    }
-    let symbol = probe.node(name).symbol?;
-    let owner = probe.enclosing_callable(declaration)?;
-    probe
-        .snapshot
-        .mentions_of(symbol)
-        .iter()
-        .all(|&read| {
-            read == name
-                || probe.enclosing_callable(read) == Some(owner)
-                    && (probe.assigned_value(read).is_some()
-                        || destination(probe, read, depth + 1)
-                            .is_some_and(|slot| holds_parameter(probe, slot, parameter)))
-        })
-        .then_some(symbol)
+    Some(probe.through_parentheses(initializer))
 }
 
 pub(in crate::hir::lower) fn binding_carrier(
     probe: &FuncBuilder<'_>,
     declaration: NodeId,
 ) -> Option<HirType> {
-    let parameter = binding_parameter(probe, declaration)?;
-    forwarding_binding(probe, declaration, parameter, 0)?;
-    probe.represent(parameter)
-}
-
-pub(in crate::hir::lower) fn reads_forwarded_binding(
-    probe: &FuncBuilder<'_>,
-    symbol: SymbolId,
-    id: NodeId,
-) -> bool {
-    let [declaration] = probe.snapshot.symbols[symbol.0 as usize].declarations[..] else {
-        return false;
-    };
-    probe.kind_of(declaration) == Some(syntax::VARIABLE_DECLARATION)
-        && binding_parameter(probe, declaration).is_some_and(|parameter| {
-            destination(probe, id, 0).is_some_and(|slot| holds_parameter(probe, slot, parameter))
-                && forwarding_binding(probe, declaration, parameter, 0).is_some()
-        })
+    carrier(probe, initializer(probe, declaration)?)
 }

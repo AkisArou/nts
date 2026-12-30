@@ -901,7 +901,11 @@ impl FuncBuilder<'_> {
             &self.values[else_value.0 as usize].ty,
         ) {
             (HirType::Erased, from_then, from_else)
-                if from_then == from_else && *from_then != HirType::Erased =>
+                if from_then == from_else
+                    && *from_then != HirType::Erased
+                    && !(self.kind_of(id) == Some(syntax::CONDITIONAL_EXPRESSION)
+                        && super::assertions::forwarded::carrier(self, id)
+                            == Some(HirType::Erased)) =>
             {
                 from_then.clone()
             }
@@ -1162,16 +1166,32 @@ impl FuncBuilder<'_> {
         // the call.
         if let Some(taken) = self.decided_condition_value(condition) {
             self.lower_expression(condition)?;
-            return self.lower_expression(if taken { when_true } else { when_false });
+            let arm = if taken { when_true } else { when_false };
+            return self.lower_decided_arm(id, arm);
         }
         let condition = self.lower_expression(condition)?;
         let condition = self.truthy(id, condition);
         let then_branch = Branch::Expression(when_true);
         let else_branch = Branch::Expression(when_false);
-        if let Some(carrier) = super::assertions::forwarded::choice_carrier(self, id) {
-            return self.lower_branching_value_at(id, carrier, condition, then_branch, else_branch);
-        }
         self.lower_branching_value(id, condition, then_branch, else_branch)
+    }
+
+    fn lower_decided_arm(&mut self, choice: NodeId, arm: NodeId) -> Result<ValueId, Diagnostic> {
+        let value = self.lower_expression(arm)?;
+        let carrier = super::assertions::forwarded::carrier(self, choice).or_else(|| {
+            let ty = *self.snapshot.node_types.get(&choice)?;
+            if self.represent(ty) != Some(HirType::Erased) {
+                return None;
+            }
+            let parts = self.parts_of(ty);
+            // The chosen arm, not the entire choice, knows what its null
+            // pointer means. Preserve the tag before passing on the result.
+            (parts.null && parts.undefined).then_some(HirType::Erased)
+        });
+        match carrier {
+            Some(carrier) => self.coerce_from(value, &carrier, choice, arm),
+            None => Ok(value),
+        }
     }
 
     /// `a ?? b` -- `a` unless `a` is absent.
