@@ -243,6 +243,7 @@ impl FuncBuilder<'_> {
             // iterable without being an array, are a different question and
             // fall through to being refused by name.
             ("Array", "from", [argument]) => Some(self.lower_array_from(id, *argument)),
+            ("Array", "of", _) => Some(self.lower_array_of(id, arguments)),
             // The two-argument form is two features wearing one name. With an
             // iterable it is `map` fused into the walk, which the callback
             // machinery does for `xs.map(f)` and would have to do here; with

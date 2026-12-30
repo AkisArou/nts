@@ -17,6 +17,34 @@ enum Part {
 }
 
 impl FuncBuilder<'_> {
+    /// `Array.of(a, b)`: `[a, b]`, whose one number is an element and not a
+    /// length.
+    pub(super) fn lower_array_of(
+        &mut self,
+        id: NodeId,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let ty = self.allocated_array_type(id)?;
+        self.materialize(id, &ty)?;
+        let origin = self.origin(id);
+        if let [only] = arguments
+            && self.kind_of(*only) == Some(syntax::SPREAD_ELEMENT)
+        {
+            return self.lower_spread_copy(*only, &ty, &origin);
+        }
+        if arguments
+            .iter()
+            .any(|argument| self.kind_of(*argument) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return self.lower_mixed_literal(arguments, &ty, &origin);
+        }
+        let values = arguments
+            .iter()
+            .map(|argument| Ok((*argument, self.lower_expression(*argument)?)))
+            .collect::<Result<Vec<_>, Diagnostic>>()?;
+        self.array_from_values(id, values, &ty)
+    }
+
     pub(super) fn is_standard_array_constructor(&self, callee: NodeId) -> bool {
         self.checked_global_reference(callee).is_some_and(|global| {
             global.library == nts_semantic_schema::Library::Es && global.name == "Array"

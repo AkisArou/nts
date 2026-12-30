@@ -20,6 +20,7 @@
         "members": [
           "from",
           "isArray",
+          "of",
           "prototype.at",
           "prototype.concat",
           "prototype.every",

@@ -74,7 +74,7 @@ const ROOTS: &[Root] = &[
         global: "Array",
         library: "es",
         uses: &[Construct],
-        statics: &["from", "isArray"],
+        statics: &["from", "isArray", "of"],
         instances: &[
             "at",
             "concat",
