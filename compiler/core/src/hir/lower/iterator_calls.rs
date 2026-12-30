@@ -185,7 +185,7 @@ impl Plan {
             {
                 let next = plan.resolve_method(probe, receiver, &super::MemberKey::named("next"));
                 site.unknown |= next.is_none();
-                site.methods.extend(next);
+                site.methods.extend(next.iter().cloned());
                 site.steps = site.methods.len();
                 if !frame
                     && !super::iterator_close::guarded_regions(probe, at).is_empty()
@@ -201,7 +201,7 @@ impl Plan {
                     site.close = Some(selection);
                 }
                 if !frame && awaits_result(probe, at) {
-                    plan.record_awaited_results(probe, receiver, &site);
+                    plan.record_awaited_results(probe, receiver, next.as_deref(), &site);
                 }
             }
             plan.sites.insert(at, site);
@@ -305,15 +305,24 @@ impl Plan {
         self.awaited_results.contains(&ty)
     }
 
-    fn record_awaited_results(&mut self, probe: &FuncBuilder<'_>, receiver: TypeId, site: &Site) {
-        let next = &site.methods[1];
-        self.awaited_results
-            .extend(probe.member_return_type(receiver, &next.key.key));
-        self.awaited_results.extend(
-            next.targets
-                .iter()
-                .filter_map(|target| probe.declared_result_type(target.declaration)),
-        );
+    fn record_awaited_results(
+        &mut self,
+        probe: &FuncBuilder<'_>,
+        receiver: TypeId,
+        next: Option<&Method>,
+        site: &Site,
+    ) {
+        // A protocol lookup can be unresolved. Close methods can still be
+        // recorded, but they do not supply the result of `next`.
+        if let Some(next) = next {
+            self.awaited_results
+                .extend(probe.member_return_type(receiver, &next.key.key));
+            self.awaited_results.extend(
+                next.targets
+                    .iter()
+                    .filter_map(|target| probe.declared_result_type(target.declaration)),
+            );
+        }
         if let Some(close) = &site.close {
             self.awaited_results.extend(close.return_types(probe));
         }
