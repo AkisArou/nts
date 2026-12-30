@@ -981,9 +981,12 @@ impl FuncBuilder<'_> {
                 origin,
             ));
         }
-        let origin = self.origin(id);
         let element = HirType::Managed(ManagedType::String);
         let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
+        if let Some(held) = self.indexed_elements(table) {
+            return self.array_own_column(id, (table, &held), Column::Keys, &ty);
+        }
+        let origin = self.origin(id);
         self.over_own_keys(
             (id, argument),
             table,

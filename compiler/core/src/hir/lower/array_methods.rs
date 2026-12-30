@@ -255,6 +255,17 @@ impl FuncBuilder<'_> {
         if matches!(self.values[array.0 as usize].ty, HirType::NativePointer(_)) {
             return self.native_load(id, array, index);
         }
+        if self.values[index.0 as usize].ty == HirType::Managed(ManagedType::String)
+            && (matches!(
+                self.values[array.0 as usize].ty,
+                HirType::Managed(ManagedType::Array(_))
+            ) || self.erased_but_proven_an_array(id, array))
+        {
+            return Err(self.unsupported(
+                id,
+                "an array or tuple element read with a computed string key",
+            ));
+        }
         // The element's representation comes from the *array*, not from the
         // access node's type. Under `noUncheckedIndexedAccess` — which is what
         // TypeScript actually knows — that type is `number | undefined`, and

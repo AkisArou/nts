@@ -84,9 +84,10 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   `name` as well, so the type is corrected before anything reads it: the copy
   has no such field, and a read of one is refused by name, being `undefined`
   where the type says a string (`hir/lower/error_copies.rs`).
-- **An array's or a typed array's entries** use its occupied indices as string
-  keys. `Object.entries` and `Object.values` visit them in ascending order,
-  including elements holding `undefined` (`hir/lower/array_own_keys.rs`).
+- **An array's or a typed array's own keys** are its occupied indices as
+  strings. `Object.keys`, `Object.entries` and `Object.values` visit them in
+  ascending order, including elements holding `undefined`
+  (`hir/lower/array_own_keys.rs`).
 - **Presence** (`"k" in o`, `Object.hasOwn`, a key's place in the list above,
   and `{ k: 1, ...o }`, which keeps its own `k` where `o` has none) reads the
   same bit. Its position is a fact about the layout, so every type of one shape
@@ -243,8 +244,9 @@ already and applies the permutation by cycles without another snapshot.
 - **A hole in an array of numbers reads as 0** on C and LLVM, a recorded wrong
   answer (`tests/outcomes/a-hole-in-an-array-of-numbers-reads-as-zero`). A
   reserved NaN marking holes is proposed (X1 in
-  [the JVM and Wasm](jvm-and-wasm.md)). Growing such an array by `length`
-  stops by name.
+  [the JVM and Wasm](jvm-and-wasm.md)). Where assigning to `length` is proven
+  to grow the allocation, its slots hold tagged values for the holes. Growing
+  a packed array stops by name.
 - **Holes in an array of references** are [their own section](#holes).
 - **Tuples** of mixed element types are laid out as structs, and
   `Array.isArray` is true of them.
@@ -258,7 +260,9 @@ array of references (`string[]`, `C[]`, `(C | undefined)[]`) marks each with
 one immortal sentinel, `NTS_ARRAY_HOLE`, distinct from a stored `undefined`
 (the null pointer), and sets `NTS_ARRAY_HOLEY` in the array's header. An array
 of erased values marks its own ([below](#holes-in-an-array-of-erased-values)).
-Every other element kind still stops by name where it would grow by `length`.
+A known growth of an ordinary number or boolean array may thus choose tagged
+slots before it grows. A length store that would grow any remaining packed
+kind stops by name.
 
 **Packed and holey, by proof** (`hir::holes::holey`). An element type is
 *holey* where a growth by `length` not proved to shrink (a constant 0 is

@@ -1,4 +1,4 @@
-//! `Object.values` and `Object.entries` of an array or a typed
+//! `Object.keys`, `Object.values` and `Object.entries` of an array or a typed
 //! array: one element per index it has, ascending. A hole is not one.
 //!
 //! An array here has no properties beside its elements and its length, which
@@ -14,6 +14,7 @@ use crate::hir::array_helpers::ArrayOp;
 /// What each index gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Column {
+    Keys,
     Values,
     Entries,
 }
@@ -69,22 +70,28 @@ impl FuncBuilder<'_> {
         if can_have_holes && crate::hir::widened_arrays::may_hold_values(element) {
             self.pass_over_a_value_hole(Iteration::Filter, (sequence, at), None, &record);
         }
-        let read = self.push(
-            OpKind::ArrayGet {
-                array: sequence,
-                index: at,
-                checked: true,
-            },
-            element.clone(),
-            origin.clone(),
-        );
-        self.pass_over_a_reference_hole(&record, read, element, &origin);
-        let given = match column {
-            Column::Values => self.coerce(read, &answers, id)?,
-            Column::Entries => {
+        let reads = column != Column::Keys
+            || (crate::hir::tags::payload_is_a_reference(element) && element.counting().is_none());
+        let read = reads.then(|| {
+            let read = self.push(
+                OpKind::ArrayGet {
+                    array: sequence,
+                    index: at,
+                    checked: true,
+                },
+                element.clone(),
+                origin.clone(),
+            );
+            self.pass_over_a_reference_hole(&record, read, element, &origin);
+            read
+        });
+        let given = match (column, read) {
+            (Column::Values, Some(read)) => self.coerce(read, &answers, id)?,
+            (Column::Entries, Some(read)) => {
                 let key = self.index_as_a_key(at, &origin);
                 self.pair_of(id, &answers, [key, read])?
             }
+            _ => self.index_as_a_key(at, &origin),
         };
         self.runtime_call(push, vec![out, given], HirType::NUMBER, origin);
         self.end_loop(
