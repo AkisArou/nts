@@ -232,7 +232,13 @@ fn present_receiver(
         && let Some(want @ HirType::Managed(_)) =
             super::assertions::forwarded::payload(builder, node)
     {
-        super::assertions::read_payload(builder, node, value, want, &[tags::NULL, tags::UNDEFINED])?
+        super::assertions::read_payload(
+            builder,
+            node,
+            value,
+            want,
+            super::assertions::PayloadUse::DeferredReceiver,
+        )?
     } else {
         value
     };

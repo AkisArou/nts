@@ -231,9 +231,18 @@ pub(super) fn of_registered(
     faces: &std::collections::BTreeMap<super::TypeId, super::SignatureFace>,
     ty: &super::HirType,
 ) -> Option<u32> {
+    of_registered_with(ty, |face| faces.contains_key(&face))
+}
+
+/// During lowering the checker types identify the signature faces that the
+/// prepared program will register.
+pub(super) fn of_registered_with(
+    ty: &super::HirType,
+    is_signature_face: impl FnOnce(super::TypeId) -> bool,
+) -> Option<u32> {
     match ty {
         super::HirType::Managed(ManagedType::Object(ty))
-            if super::is_closure_type(*ty) || faces.contains_key(ty) =>
+            if super::is_closure_type(*ty) || is_signature_face(*ty) =>
         {
             Some(FUNCTION)
         }

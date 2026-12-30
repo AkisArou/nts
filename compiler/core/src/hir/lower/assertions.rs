@@ -385,13 +385,6 @@ pub(super) fn disallowed(
     )
 }
 
-fn absence_tags(parts: &super::absence::Parts) -> Vec<u32> {
-    [(parts.null, tags::NULL), (parts.undefined, tags::UNDEFINED)]
-        .into_iter()
-        .filter_map(|(present, tag)| present.then_some(tag))
-        .collect()
-}
-
 /// A concrete slot can read the intersection's payload, if its layout is
 /// the payload's layout. A slot of T also accepts T's own absences.
 pub(super) fn read_forwarded_parameter(
@@ -402,14 +395,31 @@ pub(super) fn read_forwarded_parameter(
     want: &HirType,
 ) -> Option<Result<ValueId, Diagnostic>> {
     let parameter = forwarded::parameter(builder, source)?;
-    let allowed = if builder.represent(parameter).as_ref() == Some(want) {
-        absence_tags(&builder.parts_of(parameter))
+    let usage = if builder.represent(parameter).as_ref() == Some(want) {
+        let parts = builder.parts_of(parameter);
+        PayloadUse::ParameterSlot {
+            null: parts.null,
+            undefined: parts.undefined,
+        }
     } else if forwarded::payload(builder, source).as_ref() == Some(want) {
-        Vec::new()
+        PayloadUse::ConcreteSlot
     } else {
         return None;
     };
-    Some(read_payload(builder, id, value, want.clone(), &allowed))
+    Some(read_payload(builder, id, value, want.clone(), usage))
+}
+
+pub(super) enum PayloadUse {
+    /// The declared type already supplies the payload's contract.
+    ParameterSlot {
+        null: bool,
+        undefined: bool,
+    },
+    ConcreteSlot,
+    /// JavaScript throws on an absent operand.
+    Operation,
+    /// The access guard checks absence after evaluating the key or arguments.
+    DeferredReceiver,
 }
 
 /// The one checked projection of a generic carrier. A receiver may defer its
@@ -419,23 +429,9 @@ pub(super) fn read_payload(
     id: NodeId,
     value: ValueId,
     want: HirType,
-    allowed: &[u32],
+    usage: PayloadUse,
 ) -> Result<ValueId, Diagnostic> {
-    if builder.values[value.0 as usize].ty == HirType::Erased {
-        let tag = tags::of_representation(&want)
-            .ok_or_else(|| builder.unrepresentable(id, "a generic payload"))?;
-        let matches = tag_matches(builder, id, value, tag);
-        let wrong = disallowed(builder, id, value, matches, allowed);
-        reject_when(
-            builder,
-            id,
-            wrong,
-            "TypeError",
-            "The value has no matching native payload",
-        )?;
-        return builder.read_narrowed_representation(id, value, want);
-    }
-    if allowed.is_empty()
+    if matches!(usage, PayloadUse::Operation)
         && let Some(absent) = builder.absence_of(id, value)
     {
         reject_when(
@@ -446,7 +442,39 @@ pub(super) fn read_payload(
             "The value has no present payload",
         )?;
     }
-    Ok(value)
+    if builder.values[value.0 as usize].ty != HirType::Erased {
+        return Ok(value);
+    }
+    if let PayloadUse::ParameterSlot { null, undefined } = usage {
+        for (excluded, tag) in [(!null, tags::NULL), (!undefined, tags::UNDEFINED)] {
+            if excluded {
+                let absent = tag_matches(builder, id, value, tag);
+                decline_when(
+                    builder,
+                    id,
+                    absent,
+                    "The native slot cannot hold this absent value",
+                );
+            }
+        }
+    } else {
+        let tag = tags::of_registered_with(&want, |face| builder.is_a_signature(face))
+            .ok_or_else(|| builder.unrepresentable(id, "a generic payload"))?;
+        let matches = tag_matches(builder, id, value, tag);
+        let allowed: &[u32] = if matches!(usage, PayloadUse::DeferredReceiver) {
+            &[tags::NULL, tags::UNDEFINED]
+        } else {
+            &[]
+        };
+        let wrong = disallowed(builder, id, value, matches, allowed);
+        decline_when(
+            builder,
+            id,
+            wrong,
+            "The value has no matching native payload",
+        );
+    }
+    builder.read_narrowed_representation(id, value, want)
 }
 
 pub(super) fn present_payload(
@@ -455,7 +483,7 @@ pub(super) fn present_payload(
     value: ValueId,
 ) -> Result<ValueId, Diagnostic> {
     match forwarded::payload(builder, id) {
-        Some(want) => read_payload(builder, id, value, want, &[]),
+        Some(want) => read_payload(builder, id, value, want, PayloadUse::Operation),
         None => Ok(value),
     }
 }
